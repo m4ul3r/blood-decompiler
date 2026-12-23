@@ -4,154 +4,241 @@ namespace lift
 /// More stack parameters than this mean that the stack was misread.
 priv const MOST_ON_STACK: u64 = 512
 
-/// How often one function may be analyzed again because a callee turned out different. Parameters
-/// are only ever added, so this is for results that keep changing around a cycle of calls.
-priv const MOST_ROUNDS: u64 = 8
-
-/// A function on the way down to the callees that have to be analyzed first.
-priv struct Visit {
-    addr: u64
-    callees: Vec<u64>
-    next: u64
+/// The result of analyzing a function, and what others said about it and its callees at the time.
+pub struct Finished {
+    lifted: Lifted
+    signature: abi.Signature
+    /// When that was, in terms of `World.clock`.
+    at: u64
+    basis: Basis
 }
 
-priv fn World.callees(w: World, g: cfg.Graph) -> Vec<u64> {
-    let targets: Vec<u64> = []
-    let seen: Set<u64> = Set.new()
-    for b in g.blocks {
-        for i in b.insns {
-            if i.operands[0] is .Target(stub) && w.tables.name(i.name) == "call" {
-                let to = w.image.target_of(stub)
-                if seen.insert(to) { targets.push(to) }
+/// What callers have shown about a function, as far as lifting it depends on that.
+@derive(Copy, Eq)
+priv struct Basis {
+    words: u64
+    /// See `World.shown_parameters`. Always 0 if the function does not pass on what it was given.
+    shown: u64
+    is_pair: bool
+    is_extended: bool
+}
+
+/// What callers have shown about a function, as far as its result depends on that.
+@derive(Copy, Eq)
+priv struct Demand { has_callers: bool, is_used: bool, is_wide: bool, is_pair: bool, float: Option<abi.Kind> }
+
+/// Something that one function shows about another.
+@derive(Copy)
+priv enum Note {
+    /// It uses what the other leaves in the first vector register, and as a number if `is_number`.
+    Float { to: u64, kind: abi.Kind, is_number: bool }
+    SecondFloat(u64)
+    /// It uses the second word of the result.
+    Pair(u64)
+    /// It uses more than the low 32 bits of the result.
+    Wide(u64)
+    /// It uses the result, for more than returning it if `is_real`.
+    Used { to: u64, is_real: bool }
+    /// It has so many words on the stack for the other.
+    Words { to: u64, count: u64 }
+    /// It has something in the first `count` argument registers.
+    Given { to: u64, count: u64 }
+    /// It has nothing in the argument register after the first `count`.
+    Limit { to: u64, count: u64 }
+}
+
+/// What analyzing a function showed.
+priv struct Finding {
+    lifted: Lifted
+    signature: abi.Signature
+    returns: bool
+    /// It leaves nothing that could be the second word of a result.
+    is_single: bool
+    /// See `World.starved`.
+    is_starved: bool
+    basis: Basis
+    demand: Demand
+    at: u64
+    notes: Vec<Note>
+}
+
+priv enum Outcome {
+    Done(Finding)
+    /// See `Attempt.Waits`.
+    Waits(Vec<u64>)
+}
+
+/// What came of analyzing the function at `addr`.
+priv struct Report {
+    addr: u64
+    jumps: Jumps
+    outcome: Outcome
+}
+
+priv fn World.basis(w: World, addr: u64, is_doubtful: bool) -> Basis {
+    Basis { words: w.words.get_cloned(addr) ?? 0, shown: if is_doubtful { w.shown_parameters(addr) } else { 0 }, is_pair: w.pairs.contains(addr), is_extended: w.float_results.get_cloned(addr) == .Some(.Extended) }
+}
+
+priv fn World.demand(w: World, addr: u64) -> Demand {
+    Demand { has_callers: w.callers.contains(addr), is_used: w.results.contains(addr), is_wide: w.wide_results.contains(addr), is_pair: w.pairs.contains(addr), float: w.float_results.get_cloned(addr) }
+}
+
+/// Notes that callers of the function at `addr` are told something else about it from now on.
+priv fn World.touch(mut w: World, addr: u64) {
+    w.clock += 1
+    w.changed.insert(addr, w.clock)
+}
+
+/// Whether another analysis of the function at `addr` would come out like the last one.
+priv fn World.is_current(w: World, addr: u64) -> bool {
+    let .Some(last) = w.finished.get_view(addr) else { return false }
+    if last.basis != w.basis(addr, w.doubtful.contains(addr)) { return false }
+    for to in last.lifted.callees { if (w.changed.get_cloned(to) ?? 0) > last.at { return false } }
+    true
+}
+
+/// Lifts `f` with everything that is known by now, and with the result that callers have been told about.
+priv fn World.lift_once_more(w: World, f: elf.Function) -> (Jumps, Result<Finished, Vec<u64>>) {
+    let j = w.jumps.get_cloned(f.addr) ?? Jumps.new()
+    match w.lift(f, mut j) {
+        .Waits(callees) => (j, .Err(callees))
+        .Done(done) => {
+            let lifted = done
+            let (kind, pair) = if w.found.get_view(f.addr) is .Some(s) { (s.result, s.pair) } else { w.decide_result(lifted) }
+            let signature = finish(w.convention, mut lifted, kind, pair)
+            lifted.f.compact()
+            (j, .Ok(Finished { lifted, signature, at: w.clock, basis: w.basis(f.addr, w.doubtful.contains(f.addr)) }))
+        }
+    }
+}
+
+/// `new` with at least the parameters that callers were told about in `old`. A function may turn out not to
+/// need some, but taking them away again could go on forever.
+priv fn agreed(old: abi.Signature, new: abi.Signature) -> abi.Signature {
+    let ints = [k for k in new.params if !k.is_float()]
+    let floats = [k for k in new.params if k.is_float()]
+    let had: (u64, u64) = (0, 0)
+    for k in old.params { if k.is_float() { had.1 += 1; if had.1 > floats.len() { floats.push(k) } } else { had.0 += 1; if had.0 > ints.len() { ints.push(k) } } }
+    for k in floats { ints.push(k) }
+    abi.Signature { params: ints, ..new.clone() }
+}
+
+/// Makes sure that `take_finished` has each of the `functions`, and that calls fit what they call.
+///
+/// Among functions that call each other in circles, some may still change after `settle` has given up on
+/// them. Their callers are lifted again then.
+pub fn World.finish_all(mut w: World, functions: Vec<elf.Function>) needs { std.tasks.Tasks } {
+    loop {
+        let rest: Vec<elf.Function> = []
+        for f in functions { if !w.is_current(f.addr) { rest.push(f.clone()) } }
+        if rest.len() == 0 { return }
+        let made = std.tasks.par_map_dynamic(rest.view_of(), 1, { f => w.lift_once_more(f) })
+        let new: Vec<u64> = []
+        for k in 0..rest.len() {
+            let (j, last) = made[k].clone()
+            w.jumps.insert(rest[k].addr, j)
+            match last {
+                .Ok(done) => {
+                    let addr = rest[k].addr
+                    let last = done
+                    let is_known = w.kept.get_view(addr) is .Some(kept) && kept == last.lifted.kept
+                    if w.found.get_view(addr) is .Some(told) {
+                        last.signature = agreed(told, last.signature)
+                        if told != last.signature { is_known = false }
+                    }
+                    if !is_known {
+                        w.kept.insert(addr, last.lifted.kept.clone())
+                        w.found.insert(addr, last.signature.clone())
+                        w.touch(addr)
+                    }
+                    w.finished.insert(addr, last)
+                }
+                .Err(callees) => for to in callees { new.push(to) }
             }
         }
-        if b.exit is .Tail(stub) {
-            let to = w.image.target_of(stub)
-            if seen.insert(to) { targets.push(to) }
-        }
-    }
-    targets
-}
-
-/// Learns the signature of every function `g` calls directly.
-pub fn World.learn_callees(mut w: World, g: cfg.Graph) {
-    for to in w.callees(g) {
-        w.add_caller(to, g.entry)
-        w.learn(to)
+        if new.len() > 0 { w.learn(new) }
     }
 }
 
-priv fn World.add_caller(mut w: World, to: u64, from: u64) {
+/// The function at `addr` as its last analysis left it, and its signature.
+pub fn World.take_finished(mut w: World, addr: u64) -> Option<(Lifted, abi.Signature)> {
+    let Finished { lifted, signature, .. } = move w.finished.remove(addr)?
+    .Some((lifted, signature))
+}
+
+pub fn World.add_caller(mut w: World, to: u64, from: u64) {
     let callers = w.callers.get_cloned(to) ?? []
     if callers.contains(from) { return }
     // The first caller overrules what the function's own code suggests.
-    if callers.len() == 0 && w.found.get_view(to) is .Some(s) && (s.pair || w.trusting.contains(to)) { w.mark_stale(to) }
+    if callers.len() == 0 && ((w.found.get_view(to) is .Some(s) && s.pair) || w.trusting.contains(to)) { w.mark_stale(to) }
     callers.push(from)
     w.callers.insert(to, callers)
 }
 
-priv fn World.mark_stale(mut w: World, addr: u64) {
-    if w.found.contains(addr) && w.stale_set.insert(addr) { w.stale.push(addr) }
+/// Has the function at `addr` analyzed again, unless its first analysis is still to come.
+pub fn World.mark_stale(mut w: World, addr: u64) {
+    if (w.found.contains(addr) || w.running.contains(addr)) && w.stale_set.insert(addr) { w.stale.push(addr) }
 }
 
-/// The function at `addr`, if its signature still has to be worked out.
-priv fn World.unstudied(w: World, addr: u64) -> Option<elf.Function> {
-    if w.found.contains(addr) || w.busy.contains(addr) || w.signature(addr) is .Some(_) { return .None }
-    let f = w.image.function_at(addr)?
-    if f.addr != addr { return .None }
-    .Some(f.to_owned())
-}
-
-/// Learns the signature of the function at `start`, and whether it returns.
-///
-/// Callees come first. A callee that is already waiting for this function, because they call each
-/// other, is taken to have no parameters at first. Whoever relied on that is analyzed again.
-pub fn World.learn(mut w: World, start: u64) {
-    let path: Vec<Visit> = []
-    w.descend(mut path, start)
-    while path.len() > 0 {
-        let top = path.len() - 1
-        if path[top].next < path[top].callees.len() {
-            let to = path[top].callees[path[top].next]
-            path[top].next += 1
-            w.descend(mut path, to)
-            continue
-        }
-        let addr = path[top].addr
-        path.truncate(top)
-        w.study(addr)
-        w.busy.remove(addr)
+/// Analyzes the function at `addr` with what is known so far.
+pub fn World.study(w: World, addr: u64) -> Report {
+    let jumps = w.jumps.get_cloned(addr) ?? Jumps.new()
+    let f = if w.image.function_at(addr) is .Some(known) { known.to_owned() } else { elf.Function { name: "", addr, size: 0, is_part: false } }
+    let lifted = match w.lift(f, mut jumps) {
+        .Waits(callees) => return Report { addr, jumps, outcome: .Waits(callees) }
+        .Done(done) => done
     }
-    w.settle()
-}
-
-/// Analyzes functions again until all of them agree with what their callees and callers show.
-pub fn World.settle(mut w: World) {
-    if w.busy.len() > 0 || w.is_settling { return }
-    w.is_settling = true
-    let rounds: Map<u64, u64> = Map.new()
-    let next: u64 = 0
-    while next < w.stale.len() {
-        let addr = w.stale[next]
-        next += 1
-        w.stale_set.remove(addr)
-        let count = (rounds.get_cloned(addr) ?? 0) + 1
-        if count > MOST_ROUNDS { continue }
-        rounds.insert(addr, count)
-        w.study(addr)
-    }
-    w.stale.clear()
-    w.is_settling = false
-}
-
-priv fn World.descend(mut w: World, mut path: Vec<Visit>, addr: u64) {
-    let Some(f) = w.unstudied(addr) else { return }
-    w.busy.insert(addr)
-    let callees = w.callees(cfg.build(w.image, w.tables, f, w.hints))
-    for to in callees { w.add_caller(to, addr) }
-    path.push(Visit { addr, callees, next: 0 })
-}
-
-/// Analyzes the function at `addr`, and marks its callers if that changes what they were told.
-priv fn World.study(mut w: World, addr: u64) {
-    let .Some(f) = w.image.function_at(addr) else { return }
-    let lifted = w.lift(f.to_owned())
-    let changed = !returns(lifted.f) && w.hints.stops.insert(addr)
-    if w.can_be_pair(lifted) { w.single.remove(addr) } else { w.single.insert(addr) }
+    let is_doubtful = w.doubtful.contains(addr) || lifted.dropped || lifted.trusted
+    let returns = returns(lifted.f)
+    let is_single = !w.can_be_pair(lifted)
     let (kind, pair) = w.decide_result(lifted)
-    let s = finish(w.convention, mut lifted, kind, pair)
+    let signature = finish(w.convention, mut lifted, kind, pair)
     // It may pass on what it does not look at.
-    if w.doubtful.contains(addr) { s.ignored = 0 }
-    if !(w.found.get_view(addr) is .Some(old) && old == s) { changed = true }
+    if is_doubtful { signature.ignored = 0 }
+    let notes: Vec<Note> = []
+    w.note_results(addr, lifted.f, mut notes)
+    let is_starved = w.note_arguments(addr, lifted, mut notes)
+    lifted.f.compact()
+    Report { addr, jumps, outcome: .Done(Finding { lifted, signature, returns, is_single, is_starved, basis: w.basis(addr, is_doubtful), demand: w.demand(addr), at: w.clock, notes }) }
+}
+
+/// Adds what the analysis of the function at `addr` showed, and marks the functions that this changes
+/// something for.
+pub fn World.apply(mut w: World, addr: u64, move found: Finding) {
+    let Finding { lifted, signature, returns, is_single, is_starved, basis, demand, at, notes } = move found
+    for to in lifted.callees { w.add_caller(to, addr) }
+    w.busy.remove(addr)
+    w.surveys.insert(addr, lifted.survey.clone())
+    w.used.insert(addr, lifted.used)
+    if is_starved { w.starved.insert(addr) }
+    if lifted.hands_over { w.hands_over.insert(addr) }
+    if (lifted.dropped || lifted.trusted) && w.doubtful.insert(addr) { w.touch(addr) }
+    if lifted.trusted && !w.callers.contains(addr) { w.trusting.insert(addr) }
+    let changed = !returns && w.stops.insert(addr)
+    if is_single { w.single.insert(addr) } else { w.single.remove(addr) }
+    if !(w.found.get_view(addr) is .Some(old) && old == signature) { changed = true }
     if !(w.kept.get_view(addr) is .Some(old) && old == lifted.kept) { changed = true }
-    w.found.insert(addr, s)
+    w.found.insert(addr, signature.clone())
     w.kept.insert(addr, lifted.kept.clone())
-    w.note_results(addr, lifted.f)
-    w.note_arguments(addr, lifted)
+    for n in notes { w.heed(n) }
+    // Others that were analyzed at the same time may have shown more about it. Among them can be a callee
+    // that only turned up while this one was lifted.
+    let is_behind = w.demand(addr) != demand
+    for to in lifted.callees { if (w.changed.get_cloned(to) ?? 0) > at { is_behind = true } }
+    if is_behind { w.mark_stale(addr) }
+    w.finished.insert(addr, Finished { lifted, signature, at, basis })
     if !changed { return }
+    w.touch(addr)
     // Callers that have not been analyzed yet will see the new signature anyway.
     for caller in w.callers.get_cloned(addr) ?? [] { w.mark_stale(caller) }
 }
 
-/// Studies the functions that `f`, the function at `entry`, calls through a register or a table of
-/// addresses, now that it is known which they are. Returns whether there were any new ones.
-pub fn World.learn_targets(mut w: World, f: ir.Func, entry: u64) -> bool {
-    let found: Vec<u64> = []
-    for c in f.calls {
-        let .Direct(to) = c.callee else { continue }
-        if w.image.function_at(to) is .Some(callee) && callee.addr == to { w.add_caller(to, entry) }
-        if w.unstudied(to) is .Some(_) { found.push(to) }
-    }
-    for to in found { w.learn(to) }
-    found.len() > 0
-}
-
-/// Notes which callees return a second word that `f` uses, and which ones return something although
+/// Collects which callees return a second word that `f` uses, and which ones return something although
 /// nothing about them shows it.
 ///
 /// Passing it on in `rdx` does not count: that is where the third argument goes, and callers may
 /// leave out one that the callee ignores.
-priv fn World.note_results(mut w: World, addr: u64, f: ir.Func) {
+priv fn World.note_results(w: World, addr: u64, f: ir.Func, mut notes: Vec<Note>) {
     let users = f.users(f.live())
     // Returning something on only shows that it is a result if this function surely has one.
     let returned: Set<u32> = Set.new()
@@ -160,37 +247,63 @@ priv fn World.note_results(mut w: World, addr: u64, f: ir.Func) {
         let n = f.nodes[i]
         if n.op != .CallExtra || users[i].len() == 0 || f.forward[i] != i.to_u32() { continue }
         let .Direct(to) = f.calls[n.call_index()].callee else { continue }
-        if ir.extra_of(n) == .SecondFloat { w.second_floats.insert(to) }
-        if ir.extra_of(n) == .Float {
-            let kind: abi.Kind = match n.bits { 32 => .Float, 80 => .Extended, _ => .Double }
-            w.note_import(to, kind, false)
-            if w.image.function_at(to) is .Some(_) && (n.bits == 80 || is_float_like(f, users, i.to_u32())) && !w.float_results.contains(to) {
-                w.float_results.insert(to, kind)
-                if w.signature(to) is .Some(s) && !s.result.is_float() { w.mark_stale(to) }
-            }
+        match ir.extra_of(n) {
+            .SecondFloat => notes.push(.SecondFloat(to))
+            .Float => notes.push(.Float { to, kind: match n.bits { 32 => .Float, 80 => .Extended, _ => .Double }, is_number: n.bits == 80 || is_float_like(f, users, i.to_u32()) })
+            .High => if !w.pairs.contains(to) && !w.single.contains(to) && is_second_word(f, users, i.to_u32()) { notes.push(.Pair(to)) }
         }
-        if ir.extra_of(n) != .High { continue }
-        if w.pairs.contains(to) || w.single.contains(to) || !is_second_word(f, users, i.to_u32()) { continue }
-        w.note_import(to, .Long, true)
-        if w.image.function_at(to) is .None { continue }
-        w.pairs.insert(to)
-        w.mark_stale(to)
     }
     let stored: Set<u32> = Set.new()
     for b in f.blocks { for s in b.stmts { if s is .Store { value, .. } { stored.insert(f.resolve(value)) } } }
     for c in f.calls {
         let .Direct(to) = c.callee else { continue }
-        if !w.wide_results.contains(to) && is_used_whole(f, users, stored, f.resolve(c.node)) {
-            w.wide_results.insert(to)
-            if w.found.get_view(to) is .Some(s) && s.result == .Int { w.mark_stale(to) }
+        let id = f.resolve(c.node)
+        if !w.wide_results.contains(to) && is_used_whole(f, users, stored, id) { notes.push(.Wide(to)) }
+        if is_used_here(f, users, Set.new(), id) { notes.push(.Used { to, is_real: is_used_here(f, users, returned, id) }) }
+    }
+}
+
+/// Takes note of what one function shows about another, and has the other one analyzed again if that
+/// changes something for it.
+priv fn World.heed(mut w: World, note: Note) {
+    match note {
+        .SecondFloat(to) => { let _ = w.second_floats.insert(to) }
+        .Float { to, kind, is_number } => {
+            w.note_import(to, kind, false)
+            if !is_number || w.image.function_at(to) is .None || w.float_results.contains(to) { return }
+            w.float_results.insert(to, kind)
+            if w.signature(to) is .Some(s) && !s.result.is_float() { w.mark_stale(to) }
         }
-        if !is_used_here(f, users, Set.new(), f.resolve(c.node)) { continue }
-        w.note_import(to, .Long, false)
-        if !is_used_here(f, users, returned, f.resolve(c.node)) { continue }
-        if w.results.contains(to) || w.image.function_at(to) is .None { continue }
-        if !(w.signature(to) is .Some(s) && (s.result == .Void || s.result.is_float())) { continue }
-        w.results.insert(to)
-        w.mark_stale(to)
+        .Pair(to) => {
+            if w.pairs.contains(to) || w.single.contains(to) { return }
+            w.note_import(to, .Long, true)
+            if w.image.function_at(to) is .None { return }
+            w.pairs.insert(to)
+            w.mark_stale(to)
+        }
+        .Wide(to) => if w.wide_results.insert(to) && w.found.get_view(to) is .Some(s) && s.result == .Int { w.mark_stale(to) }
+        .Used { to, is_real } => {
+            w.note_import(to, .Long, false)
+            if !is_real || w.results.contains(to) || w.image.function_at(to) is .None { return }
+            if !(w.signature(to) is .Some(s) && (s.result == .Void || s.result.is_float())) { return }
+            w.results.insert(to)
+            w.mark_stale(to)
+        }
+        .Words { to, count } => {
+            if count <= (w.words.get_cloned(to) ?? 0) { return }
+            w.words.insert(to, count)
+            if w.hands_over.contains(to) { w.mark_stale(to) }
+        }
+        .Given { to, count } => {
+            if count <= (w.given.get_cloned(to) ?? 0) { return }
+            w.given.insert(to, count)
+            if w.starved.contains(to) { w.mark_stale(to) }
+        }
+        .Limit { to, count } => {
+            if count >= (w.limits.get_cloned(to) ?? w.convention.int_count) { return }
+            w.limits.insert(to, count)
+            if count < (w.given.get_cloned(to) ?? 0) { w.mark_stale(to) }
+        }
     }
 }
 
@@ -305,32 +418,26 @@ priv fn World.is_left_over(w: World, lifted: Lifted, id: u32) -> bool {
     true
 }
 
-/// Notes how many arguments the function at `addr` seems to give each of its callees.
-priv fn World.note_arguments(mut w: World, addr: u64, lifted: Lifted) {
+/// Collects how many arguments the function at `addr` seems to give each of its callees. Returns whether
+/// it passes on more than callers have shown it to have.
+priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec<Note>) -> bool {
     let f: view ir.Func = lifted.f
     let own = w.given.get_cloned(addr) ?? 0
-    let used = w.used.get_cloned(addr) ?? 0
-    if used > own { own = used }
+    if lifted.used > own { own = lifted.used }
+    let is_starved = lifted.dropped
     for c in f.calls {
         let .Direct(to) = c.callee else { continue }
-        if c.words > (w.words.get_cloned(to) ?? 0) {
-            w.words.insert(to, c.words)
-            if w.hands_over.contains(to) { w.mark_stale(to) }
-        }
+        if c.words > 0 { notes.push(.Words { to, count: c.words }) }
         // What it passes on without touching it only counts if it was given that itself.
         let shown = if c.passed_on < own { c.passed_on } else { own }
-        if c.passed_on > own { w.starved.insert(addr) }
+        if c.passed_on > own { is_starved = true }
         if c.written > shown { shown = c.written }
         let set: u64 = 0
         while set < c.registers.len() && !w.is_left_over(lifted, c.registers[set]) { set += 1 }
-        if set < c.registers.len() && set < (w.limits.get_cloned(to) ?? 6) {
-            w.limits.insert(to, set)
-            if set < (w.given.get_cloned(to) ?? 0) { w.mark_stale(to) }
-        }
-        if shown <= (w.given.get_cloned(to) ?? 0) { continue }
-        w.given.insert(to, shown)
-        if w.starved.contains(to) { w.mark_stale(to) }
+        if set < c.registers.len() { notes.push(.Limit { to, count: set }) }
+        if shown > 0 { notes.push(.Given { to, count: shown }) }
     }
+    is_starved
 }
 
 /// Notes that a caller uses a result of the function at `to`, if nothing else says what it returns.
@@ -343,12 +450,6 @@ priv fn World.note_import(mut w: World, to: u64, kind: abi.Kind, pair: bool) {
     if s.result == .Void || !kind.is_float() { s.result = kind }
     if pair { s.pair = true }
     w.imports.insert(to, s)
-}
-
-/// `finish`, with the result that callers have been told about.
-pub fn World.finish_as_known(w: World, addr: u64, mut lifted: Lifted) -> abi.Signature {
-    let (kind, pair) = if w.found.get_view(addr) is .Some(s) { (s.result, s.pair) } else { w.decide_result(lifted) }
-    finish(w.convention, mut lifted, kind, pair)
 }
 
 /// What the function returns, and whether that is two words.

@@ -117,7 +117,39 @@ priv fn sweep_words(code: [u8], addr: u64, mut out: std.bytes.Bytes) {
     }
 }
 
-priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+/// How many functions to print at once.
+priv const PART: u64 = 1024
+
+/// A function on its way through the last steps.
+priv struct Printing {
+    fun: elf.Function
+    lifted: Option<(lift.Lifted, abi.Signature)>
+    ready: Option<emit.Prepared>
+    made: Option<emit.Output>
+}
+
+/// Prints `functions`, which have all been analyzed.
+priv fn print_all(mut w: lift.World, functions: Vec<elf.Function>) -> Vec<emit.Output> needs { std.tasks.Tasks } {
+    let jobs: Vec<Printing> = []
+    for f in functions { jobs.push(Printing { fun: f.clone(), lifted: w.take_finished(f.addr), ready: .None, made: .None }) }
+    std.tasks.par_for_chunks_mut(mut jobs, 1, { _, mut job =>
+        if job[0].lifted.take() is .Some((lifted, signature)) { job[0].ready = .Some(emit.prepare(w, job[0].fun.clone(), move lifted, move signature)) }
+    })
+    // Functions of a unit that share a variable have to agree on its type.
+    let known: Map<u64, emit.Global> = Map.new()
+    if w.is_exact { for j in jobs { if j.ready is .Some(ready) { emit.absorb_globals(mut known, ready.globals) } } }
+    std.tasks.par_for_chunks_mut(mut jobs, 1, { _, mut job =>
+        if job[0].ready.take() is .Some(ready) {
+            let own = ready.globals.clone()
+            job[0].made = .Some(emit.print(w, move ready, if w.is_exact { known } else { own }, w.is_exact))
+        }
+    })
+    let out: Vec<emit.Output> = []
+    for j in move jobs { if j.made is .Some(made) { out.push(made) } }
+    out
+}
+
+priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Exit } {
     if args.len() < 2 {
         std.sys.Stdio.eprintln(USAGE)
         fail Exit { code: 2 }
@@ -141,44 +173,36 @@ priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sy
         "decompile" | "unit" => {
             let w = lift.World.new(load_to_lift(args[1])?)
             let targets = pick_functions(w.image, args)?
-            let known: Map<u64, emit.Global> = Map.new()
-            if args[0] == "unit" {
-                w.is_exact = true
-                // The compiler that builds this adds its own code to start `main`.
-                if w.image.function_named("main") is .Some(_) { targets.retain { f => f.addr != w.image.entry } }
-                for f in targets { w.learn(f.addr) }
-                w.settle()
-                // Functions that share a variable have to agree on its type first.
-                let ready: Vec<emit.Prepared> = []
-                for f in targets { ready.push(emit.prepare(mut w, f.clone())) }
-                for p in ready { emit.absorb_globals(mut known, p.globals) }
-                let made: Vec<emit.Output> = []
-                for p in move ready {
-                    let text = emit.print(w, move p, known, true)
-                    text.data.for_each { at, g => if !known.contains(at) { known.insert(at, g.clone()) } }
-                    made.push(text)
-                }
-                out.push_str(emit.unit(w, made, args.len() == 2))
+            w.is_exact = args[0] == "unit"
+            // The compiler that builds a unit adds its own code to start `main`.
+            if w.is_exact && w.image.function_named("main") is .Some(_) { targets.retain { f => f.addr != w.image.entry } }
+            w.learn([f.addr for f in targets])
+            w.finish_all(targets)
+            if w.is_exact {
+                out.push_str(emit.unit(w, print_all(mut w, targets), args.len() == 2))
                 return
             }
-            for f in targets { w.learn(f.addr) }
-            w.settle()
             let shown: Set<u64> = Set.new()
-            for k in 0..targets.len() {
-                if k > 0 { out.push_byte('\n') }
-                let ready = emit.prepare(mut w, targets[k].clone())
-                let own = ready.globals.clone()
-                let made = emit.print(w, move ready, own, false)
-                out.push_str(emit.tables(w, made, mut shown))
-                out.push_str(made.text)
+            let is_first = true
+            // The reader of the first functions does not have to wait for the last ones.
+            for part in 0..(targets.len() + PART - 1) / PART {
+                let end = if (part + 1) * PART < targets.len() { (part + 1) * PART } else { targets.len() }
+                for made in print_all(mut w, targets.view_of()[part * PART..end].to_vec()) {
+                    if !is_first { out.push_byte('\n') }
+                    is_first = false
+                    out.push_str(emit.tables(w, made, mut shown))
+                    out.push_str(made.text)
+                }
             }
         }
         "ir" => {
             let w = lift.World.new(load_to_lift(args[1])?)
             for name in args.view_of()[2..] {
                 let f = find_function(w.image, name)?
-                w.learn(f.addr)
-                let lifted = w.lift(f)
+                w.learn([f.addr])
+                w.finish_all([f.clone()])
+                let .Some((lifted, _)) = w.take_finished(f.addr) else { continue }
+                lifted.f.recall()
                 lifted.f.tidy()
                 out.push_str("${f.name}:\n")
                 out.push_str(lifted.f.dump())
@@ -195,7 +219,9 @@ priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sy
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let out = std.bytes.Bytes.new()
-    let code = try { run(std.os.args(), mut out)?; 0u8 } catch { Exit { code } => code }
+    let code = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        try { run(std.os.args(), mut out)?; 0u8 } catch { Exit { code } => code }
+    }
     // A closed pipe (`| head`) is a normal way for a reader to stop.
     try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => return code }
     code

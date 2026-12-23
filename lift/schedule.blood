@@ -1,0 +1,201 @@
+/// Decides which functions to analyze when, and gives them to as many threads as there are.
+///
+/// Each function comes after those that it calls. All functions that are ready at the same time are
+/// analyzed at once, with what was known before any of them. What that shows is added to `World`
+/// afterwards, one function after the other. So the result does not depend on the number of threads.
+namespace lift
+
+/// How often one function may be analyzed again because something it depends on changed. Parameters are
+/// only ever added, so this is for results that keep changing around a cycle of calls.
+priv const MOST_ROUNDS: u64 = 8
+
+/// Functions call each other in circles, so somewhere in each circle a call has to be left out of the
+/// order. That is the one that leads back to a function which waits for this one already.
+priv struct Schedule {
+    /// How many functions each one still waits for.
+    open: Map<u64, u64>
+    /// The functions that wait for each one.
+    waiting: Map<u64, Vec<u64>>
+    /// The ones that do not wait for anything.
+    ready: Vec<u64>
+}
+
+priv fn Schedule.new() -> Schedule { Schedule { open: Map.new(), waiting: Map.new(), ready: [] } }
+
+/// Lets the function at `addr` wait for the one at `callee`.
+priv fn Schedule.wait_for(mut s: Schedule, addr: u64, callee: u64) {
+    s.open.insert(addr, (s.open.get_cloned(addr) ?? 0) + 1)
+    let others = s.waiting.remove(callee) ?? []
+    others.push(addr)
+    s.waiting.insert(callee, others)
+}
+
+/// The function at `addr` has been analyzed.
+priv fn Schedule.finish(mut s: Schedule, addr: u64) {
+    for other in s.waiting.remove(addr) ?? [] {
+        let left = (s.open.get_cloned(other) ?? 1) - 1
+        s.open.insert(other, left)
+        if left == 0 { s.ready.push(other) }
+    }
+}
+
+/// The function at `addr` and all that wait for it, or for one that does.
+priv fn Schedule.above(s: Schedule, addr: u64) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let work: Vec<u64> = [addr]
+    while (try work.pop()).ok() is .Some(at) {
+        if !out.insert(at) { continue }
+        for other in s.waiting.get_cloned(at) ?? [] { work.push(other) }
+    }
+    out
+}
+
+/// Looks at the code of the functions in `starts` and of all that they lead to, as far as that has not
+/// been done. Returns the new ones.
+priv fn World.explore(mut w: World, starts: Vec<u64>) -> Set<u64> needs { std.tasks.Tasks } {
+    let out: Set<u64> = Set.new()
+    let next: Vec<u64> = []
+    for to in starts { if w.unstudied(to) is .Some(_) { w.busy.insert(to); next.push(to) } }
+    while next.len() > 0 {
+        let wave = std.mem.take(mut next)
+        let surveys = std.tasks.par_map_dynamic(wave.view_of(), 8, { addr => if w.image.function_at(addr) is .Some(f) { w.survey(w.graph_of(f.to_owned())) } else { Survey.new() } })
+        for k in 0..wave.len() {
+            out.insert(wave[k])
+            for to in surveys[k].callees { if w.unstudied(to) is .Some(_) { w.busy.insert(to); next.push(to) } }
+            w.surveys.insert(wave[k], surveys[k].clone())
+        }
+    }
+    out
+}
+
+/// Adds the functions in `starts`, and all new ones that they lead to. None of them waits for those in
+/// `above`, which wait for them.
+priv fn Schedule.add(mut s: Schedule, mut w: World, starts: Vec<u64>, above: Set<u64>) needs { std.tasks.Tasks } {
+    let new = w.explore(starts)
+    // Whether the callees of a function are done. Until then, it is on the path to the one in question.
+    let is_past: Map<u64, bool> = Map.new()
+    for start in starts {
+        if !new.contains(start) || is_past.contains(start) { continue }
+        let path: Vec<(u64, u64)> = [(start, 0)]
+        is_past.insert(start, false)
+        while path.len() > 0 {
+            let top = path.len() - 1
+            let (addr, k) = path[top]
+            let callee = if w.surveys.get_view(addr) is .Some(survey) && k < survey.callees.len() { Option.Some(survey.callees[k]) } else { Option<u64>.None }
+            let Some(to) = callee else {
+                path.truncate(top)
+                is_past.insert(addr, true)
+                let place = w.order.len()
+                w.order.insert(addr, place)
+                if (s.open.get_cloned(addr) ?? 0) == 0 { s.ready.push(addr) }
+                continue
+            }
+            path[top] = (addr, k + 1)
+            w.add_caller(to, addr)
+            if !new.contains(to) {
+                if w.busy.contains(to) && !above.contains(to) { s.wait_for(addr, to) }
+                continue
+            }
+            match is_past.get_cloned(to) {
+                .Some(false) => ()
+                .Some(true) => s.wait_for(addr, to)
+                .None => {
+                    s.wait_for(addr, to)
+                    is_past.insert(to, false)
+                    path.push((to, 0))
+                }
+            }
+        }
+    }
+}
+
+/// Lets the function at `addr` wait for functions that only turned up while it was lifted.
+priv fn Schedule.postpone(mut s: Schedule, mut w: World, addr: u64, callees: Vec<u64>) needs { std.tasks.Tasks } {
+    let above = s.above(addr)
+    s.add(mut w, callees, above)
+    for to in callees { if w.busy.contains(to) && !above.contains(to) { s.wait_for(addr, to) } }
+    if (s.open.get_cloned(addr) ?? 0) == 0 { s.ready.push(addr) }
+}
+
+/// Analyzes the functions at `batch`, all with what is known now.
+priv fn World.study_all(mut w: World, batch: Vec<u64>) -> Vec<Report> needs { std.tasks.Tasks } {
+    w.running = Set.new()
+    for addr in batch { w.running.insert(addr) }
+    if batch.len() == 1 { return [w.study(batch[0])] }
+    std.tasks.par_map_dynamic(batch.view_of(), 1, { addr => w.study(addr) })
+}
+
+/// Learns the signature of the functions in `starts`, whether they return, and the same about all
+/// functions that they lead to.
+///
+/// Callees come first. A callee that waits for the function in turn, because they call each other, is
+/// taken to have no parameters at first. Whoever relied on that is analyzed again.
+pub fn World.learn(mut w: World, starts: Vec<u64>) needs { std.tasks.Tasks } {
+    w.learn_first(starts)
+    w.settle()
+}
+
+priv fn World.learn_first(mut w: World, starts: Vec<u64>) needs { std.tasks.Tasks } {
+    let s = Schedule.new()
+    s.add(mut w, starts, Set.new())
+    while s.ready.len() > 0 {
+        let batch = std.mem.take(mut s.ready)
+        let reports = w.study_all(batch)
+        for r in move reports {
+            let Report { addr, jumps, outcome } = move r
+            w.jumps.insert(addr, jumps)
+            match move outcome {
+                .Waits(callees) => s.postpone(mut w, addr, callees)
+                .Done(finding) => { w.apply(addr, move finding); s.finish(addr) }
+            }
+        }
+    }
+}
+
+/// Analyzes functions again until all of them agree with what their callees and callers show.
+priv fn World.settle(mut w: World) needs { std.tasks.Tasks } {
+    let rounds: Map<u64, u64> = Map.new()
+    while w.stale.len() > 0 {
+        let all = std.mem.take(mut w.stale)
+        // What changes about a function can change its callers, so those come later.
+        let late: Set<u64> = Set.new()
+        for addr in all {
+            let place = w.order.get_cloned(addr) ?? 0
+            for caller in w.callers.get_cloned(addr) ?? [] { if w.stale_set.contains(caller) && (w.order.get_cloned(caller) ?? 0) > place { late.insert(caller) } }
+        }
+        let batch: Vec<u64> = []
+        for addr in all {
+            if late.contains(addr) { w.stale.push(addr); continue }
+            w.stale_set.remove(addr)
+            let count = (rounds.get_cloned(addr) ?? 0) + 1
+            if count > MOST_ROUNDS { continue }
+            rounds.insert(addr, count)
+            batch.push(addr)
+        }
+        let reports = w.study_all(batch)
+        for r in move reports {
+            let Report { addr, jumps, outcome } = move r
+            w.jumps.insert(addr, jumps)
+            match move outcome {
+                .Waits(callees) => {
+                    w.learn_first(callees)
+                    w.mark_stale(addr)
+                }
+                .Done(finding) => w.apply(addr, move finding)
+            }
+        }
+    }
+}
+
+test "functions wait for those they call, except around a circle" {
+    let s = Schedule.new()
+    // 1 calls 2 and 3, and 2 calls 3.
+    s.wait_for(1, 2)
+    s.wait_for(1, 3)
+    s.wait_for(2, 3)
+    assert s.above(3).len() == 3 && s.above(2).len() == 2 && s.above(1).len() == 1
+    s.finish(3)
+    assert s.ready == [2]
+    s.finish(2)
+    assert s.ready == [2, 1]
+}
