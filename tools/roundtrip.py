@@ -322,8 +322,9 @@ def unpack_result(kind, word):
 class Arm64:
     """Builds with cross compilers, and lets tools/arm64_runner.c make the calls under qemu-aarch64."""
 
-    # Without the last one GCC would fuse additions and multiplications that the original keeps apart.
-    flags = [*FLAGS, "-ffp-contract=off"]
+    # A unit has `char` for numbers with a sign, which it is not on ARM otherwise. Without the last flag
+    # GCC would fuse additions and multiplications that the original keeps apart.
+    flags = [*FLAGS, "-fsigned-char", "-ffp-contract=off"]
     COMPILERS = {"gcc": ["aarch64-linux-gnu-gcc"], "clang": ["clang", "--target=aarch64-linux-gnu"]}
 
     def compiler(self, name):
