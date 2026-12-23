@@ -1,0 +1,386 @@
+/// Builds SSA form while lifting, following Braun et al., "Simple and Efficient Construction of
+/// Static Single Assignment Form" (2013): a read looks for the last write along the block's
+/// predecessors and creates a phi only where paths meet.
+namespace lift
+
+/// Variable numbers: 0 to 15 are the general registers, then these.
+pub const FLAGS: u32 = 16
+/// The low and high 64 bits of `xmm0` to `xmm15`.
+pub const XMM_LOW: u32 = 17
+pub const XMM_HIGH: u32 = 33
+/// The eight registers of the x87 unit, from the one that is used first.
+pub const X87: u32 = 49
+/// Its control word, and the flags of its last comparison.
+pub const X87_CONTROL: u32 = 57
+pub const X87_STATUS: u32 = 58
+/// The first stack slot that is treated as a variable.
+pub const SLOTS: u32 = 59
+
+/// Bytes `offset..offset + size` from the entry stack pointer, held in a variable.
+@derive(Copy, Eq)
+pub struct Slot {
+    pub offset: i64
+    pub size: u8
+    /// Holds a caller's register or the stack protector's cookie, which no pointer in the
+    /// function can reach.
+    pub saved: bool
+}
+
+pub struct Lifter {
+    pub f: ir.Func
+    /// The block being lifted.
+    pub block: u32
+    pub slots: Vec<Slot>
+    /// The slot that covers each byte offset.
+    priv slot_at: Map<i64, u32>
+    priv width: u64
+    /// The value of each variable at the end of each block: `block * width + variable`.
+    priv defs: Vec<u32>
+    priv sealed: Vec<bool>
+    /// Phis that wait for a block's remaining predecessors.
+    priv waiting: Vec<Vec<u64>>
+    priv frames: Vec<[i64; 16]>
+    /// Every register at each return, by variable number.
+    pub exits: Vec<Vec<u32>>
+    /// Registers that this block wrote and has not read since, by variable number.
+    pub unread: [bool; 33]
+    /// The lowest known value of the stack pointer.
+    pub deepest: i64
+    /// Memory that the function reserved on its stack while running.
+    pub arrays: Vec<u32>
+    /// Instructions after which nothing is known about the stack pointer.
+    pub lost_stack: Vec<u64>
+    /// For each of them: the address as the code computed it, the array, and the instruction.
+    pub grown: Vec<(u32, u32, u64)>
+    /// What the stack pointer was set to where loops that are not complete yet decide what that is,
+    /// with the instruction.
+    pub open_tops: Vec<(u32, u64)>
+    /// The stack pointer at each call.
+    pub tops: Vec<u32>
+    /// What `rep movs` copies: the instruction, where to, and how many bytes.
+    pub copies: Vec<(u64, u32, u64)>
+    /// Calls for which nothing was found on the stack, although the callee uses what is there.
+    pub lost_arguments: Vec<u64>
+    /// The instruction being lifted sets the flags, so its result may not be what it is for.
+    pub sets_flags: bool
+    /// The places on the stack that hold control words of the x87 unit. Only the compiler puts those
+    /// there, so no pointer of the program leads to them.
+    pub private: Set<i64>
+    /// Values in `rdx` that are there for more than a caller: the function reads them again, or only
+    /// wants the flags that come with them.
+    pub flagged: Set<u32>
+    /// The addresses of a program linked at a fixed place, as `start..end`. Its instructions hold
+    /// addresses of data as plain numbers.
+    pub fixed: (u64, u64)
+    /// See `outgoing_arguments`.
+    outgoing: Outgoing
+    pub registers: RegisterStack
+    /// How many x87 registers are in use at this point.
+    pub height: i64
+    /// The function changes how the x87 unit computes, so the output has to do that as well.
+    pub sets_control: bool
+    /// Values of the control word that were taken to have certain bits, given as a mask and what the
+    /// bits are. See `Lifter.control_bits`.
+    pub assumed: Vec<(u32, u64, u64)>
+    /// How many words of parameters the function has on the stack, as far as that is known.
+    pub own_words: u64
+    /// It ends by jumping to an unknown function, with all argument registers in use.
+    pub hands_over: bool
+    /// How many words on the stack the arguments of a call take up so far.
+    pub stack_used: u64
+    /// Where each block that ends in a jump table goes, as an address.
+    pub jump_values: Map<u32, u32>
+    /// See `argument_rooms`.
+    pub rooms: Set<u64>
+    /// What this block pushed where the stack pointer has no fixed offset, with the address of each.
+    pub pushed: Vec<(u32, u32)>
+    /// Which of `rax` and `xmm0` each block wrote last.
+    pub last_result: Vec<Wrote>
+    /// What each block does with `rax`, and with `rdx`, which holds the second word of a result.
+    pub rax: Vec<Trail>
+    pub rdx: Vec<Trail>
+    pub xmm0: Vec<Trail>
+    /// What calls left in registers that they may change.
+    pub left_over: Set<u32>
+    /// Values that `pop` read from memory. Compilers also use it as a short way to free some stack.
+    pub popped: Set<u32>
+}
+
+@derive(Copy, Eq)
+pub enum Wrote { Neither, Int, Float }
+
+@derive(Copy, Eq)
+pub enum Access { Untouched, Read, Write }
+
+/// Whether what a block did last with a register makes sense only if something after it needs the
+/// register: a move into it, or a copy to another one that could have used it directly.
+@derive(Copy, Eq)
+pub enum Purpose { Untouched, Later, Now }
+
+/// What a block does with one register, apart from returning it.
+@derive(Copy)
+pub struct Trail { pub first: Access, pub last: Purpose }
+
+priv const UNTOUCHED: Trail = Trail { first: .Untouched, last: .Untouched }
+
+priv fn Trail.note(mut t: Trail, access: Access) {
+    if t.first == .Untouched { t.first = access }
+    t.last = .Now
+}
+
+/// A lifter for a function whose `blocks` already know their predecessors.
+pub fn Lifter.new(move blocks: Vec<ir.Block>, move slots: Vec<Slot>, move frames: Vec<[i64; 16]>) -> Lifter {
+    let count = blocks.len()
+    let width = SLOTS.to_u64() + slots.len()
+    let slot_at: Map<i64, u32> = Map.new()
+    for i in 0..slots.len() {
+        for b in 0..slots[i].size.to_i64() { slot_at.insert(slots[i].offset + b, i.to_u32()) }
+    }
+    let f = ir.Func.new()
+    f.blocks = blocks
+    let waiting: Vec<Vec<u64>> = []
+    for _ in 0..count { waiting.push([]) }
+    Lifter {
+        f, block: 0, slots, slot_at, width, defs: Vec.filled(count * width, ir.NONE), sealed: Vec.filled(count, false),
+        waiting, frames, exits: [], unread: [false; 33], deepest: 0, sets_flags: false, flagged: Set.new(), private: Set.new(), registers: RegisterStack.unused(), height: 0, sets_control: false, assumed: [], popped: Set.new(), left_over: Set.new(), own_words: 0, hands_over: false, stack_used: 0, fixed: (0, 0), jump_values: Map.new(), outgoing: Outgoing.new(), arrays: [], lost_stack: [], grown: [], open_tops: [], tops: [], copies: [], lost_arguments: [], pushed: [], rooms: Set.new(), last_result: Vec.filled(count, Wrote.Neither),
+        rax: Vec.filled(count, UNTOUCHED), rdx: Vec.filled(count, UNTOUCHED), xmm0: Vec.filled(count, UNTOUCHED),
+    }
+}
+
+/// Notes what the function leaves in each register when it returns from here.
+pub fn Lifter.record_exit(mut l: Lifter) {
+    let values: Vec<u32> = []
+    l.unread[2] = false
+    for v in 0..X87 { values.push(if v == FLAGS { ir.NONE } else { l.read(v) }) }
+    l.exits.push(values)
+}
+
+/// How many ways to a return wrote `xmm0` after `rax`, less how many did it the other way round.
+pub fn Lifter.float_lead(l: Lifter) -> i64 {
+    let lead: i64 = 0
+    let seen: Vec<bool> = Vec.filled(l.f.blocks.len(), false)
+    let work: Vec<u32> = []
+    for b in 0..l.f.blocks.len() { if l.f.blocks[b].end is .Return { .. } { work.push(b.to_u32()) } }
+    while (try work.pop()).ok() is .Some(b) {
+        if seen[b] { continue }
+        seen[b] = true
+        match l.last_result[b] {
+            .Int => lead -= 1
+            .Float => lead += 1
+            .Neither => for p in l.f.blocks[b].preds { work.push(p) }
+        }
+    }
+    lead
+}
+
+/// Moves up to this point say nothing about what the function returns.
+pub fn Lifter.forget_moves(mut l: Lifter) {
+    if l.rax[l.block].last == .Later { l.rax[l.block].last = .Now }
+    if l.rdx[l.block].last == .Later { l.rdx[l.block].last = .Now }
+    if l.xmm0[l.block].last == .Later { l.xmm0[l.block].last = .Now }
+}
+
+/// Whether the function moves something into the register, or spares it, although nothing on the way
+/// to a return reads the register again. That is pointless unless callers do.
+pub fn Lifter.leaves(l: Lifter, trail: Vec<Trail>) -> bool {
+    for b in 0..l.f.blocks.len() {
+        if trail[b].last != .Later { continue }
+        let returns = l.f.blocks[b].end is .Return { .. }
+        let seen: Set<u32> = Set.new()
+        let work: Vec<u32> = l.f.blocks[b].end.targets()
+        let read = false
+        while (try work.pop()).ok() is .Some(at) {
+            if !seen.insert(at) || trail[at].first == .Write { continue }
+            if trail[at].first == .Read { read = true; break }
+            if l.f.blocks[at].end is .Return { .. } { returns = true }
+            for to in l.f.blocks[at].end.targets() { work.push(to) }
+        }
+        if returns && !read { return true }
+    }
+    false
+}
+
+/// How wide a variable is, in bits.
+pub fn Lifter.bits_of(l: Lifter, variable: u32) -> u8 {
+    if variable == FLAGS || variable == X87_STATUS { return 8 }
+    if variable == X87_CONTROL { return 16 }
+    if variable < X87 { 64 } else if variable < SLOTS { 80 } else { l.slots[variable - SLOTS].size * 8 }
+}
+
+/// Gives every variable that holds `from` at this point the value `to`.
+pub fn Lifter.rename(mut l: Lifter, from: u32, to: u32) {
+    let first = l.block.to_u64() * l.width
+    for at in first..first + l.width { if l.defs[at] != ir.NONE && l.f.resolve(l.defs[at]) == from { l.defs[at] = to } }
+}
+
+/// The variable's value at this point in the current block.
+pub fn Lifter.read(mut l: Lifter, variable: u32) -> u32 {
+    let block = l.block
+    if variable == 2 && l.unread[2] { let value = l.read_in(block, 2); l.flagged.insert(value) }
+    if variable < XMM_HIGH { l.unread[variable] = false }
+    if variable == 0 { l.rax[block].note(.Read) }
+    if variable == 2 { l.rdx[block].note(.Read) }
+    if variable == XMM_LOW { l.xmm0[block].note(.Read) }
+    l.read_in(block, variable)
+}
+
+pub fn Lifter.write(mut l: Lifter, variable: u32, value: u32) {
+    if variable < XMM_HIGH { l.unread[variable] = true }
+    if variable == 0 { l.last_result[l.block] = .Int; l.rax[l.block].note(.Write) }
+    if variable == 2 { l.rdx[l.block].note(.Write); if l.sets_flags { l.flagged.insert(value) } }
+    if variable == FLAGS { l.sets_flags = true }
+    if variable == 4 && l.f.node(value).op == .Frame && l.f.node(value).imm.to_i64() < l.deepest { l.deepest = l.f.node(value).imm.to_i64() }
+    if variable == XMM_LOW { l.last_result[l.block] = .Float; l.xmm0[l.block].note(.Write) }
+    l.defs[l.block.to_u64() * l.width + variable.to_u64()] = value
+}
+
+priv fn Lifter.read_in(mut l: Lifter, block: u32, variable: u32) -> u32 {
+    let at = block.to_u64() * l.width + variable.to_u64()
+    if l.defs[at] != ir.NONE { return l.f.resolve(l.defs[at]) }
+    let bits = l.bits_of(variable)
+    let value = if variable < 16 && l.frames[block][variable] != UNKNOWN {
+        l.f.frame(l.frames[block][variable])
+    } else if block == 0 {
+        l.f.input(variable, bits)
+    } else if !l.sealed[block] {
+        l.waiting[block].push(l.f.phis.len())
+        l.f.phi(block, variable, bits)
+    } else if l.f.blocks[block].preds.len() == 1 {
+        let from = l.f.blocks[block].preds[0]
+        l.read_in(from, variable)
+    } else {
+        let index = l.f.phis.len()
+        let phi = l.f.phi(block, variable, bits)
+        // The phi stands for the variable while its own arguments are looked up, so loops end.
+        l.defs[at] = phi
+        l.fill_phi(index)
+        l.f.resolve(phi)
+    }
+    l.defs[at] = value
+    value
+}
+
+/// What `variable` is at the end of `block`, if that shows without looking past a merge.
+pub fn Lifter.leaves_in(l: Lifter, block: u32, variable: u32) -> Option<u32> {
+    let at = block
+    for _ in 0..64 {
+        let value = l.defs[at.to_u64() * l.width + variable.to_u64()]
+        if value != ir.NONE { return .Some(value) }
+        if l.f.blocks[at].preds.len() != 1 { break }
+        at = l.f.blocks[at].preds[0]
+    }
+    .None
+}
+
+priv fn Lifter.fill_phi(mut l: Lifter, index: u64) {
+    let block = l.f.phis[index].block
+    let variable = l.f.phis[index].variable
+    for p in 0..l.f.blocks[block].preds.len() {
+        let from = l.f.blocks[block].preds[p]
+        let arg = l.read_in(from, variable)
+        l.f.phis[index].args.push(arg)
+    }
+    let _ = l.f.drop_trivial_phi(index)
+}
+
+/// Tells the lifter that every predecessor of `block` has been lifted.
+pub fn Lifter.seal(mut l: Lifter, block: u32) {
+    if l.sealed[block] { return }
+    l.sealed[block] = true
+    let waiting = std.mem.take(mut l.waiting[block])
+    for index in waiting { l.fill_phi(index) }
+}
+
+pub fn Lifter.push(mut l: Lifter, s: ir.Stmt) { l.f.blocks[l.block].stmts.push(s) }
+
+/// The slot that holds all of `offset..offset + bytes`.
+priv fn Lifter.slot_for(l: Lifter, addr: u32, bytes: u64) -> Option<(u32, u64)> {
+    let n = l.f.node(addr)
+    if n.op != .Frame { return .None }
+    let offset = n.imm.to_i64()
+    let .Some(s) = l.slot_at.get_cloned(offset) else { return .None }
+    let slot = l.slots[s]
+    let delta = (offset - slot.offset).to_u64()
+    if delta + bytes > slot.size.to_u64() { return .None }
+    .Some((s, delta))
+}
+
+/// Reads `bits` bits of memory, or the variable that stands for that part of the stack.
+pub fn Lifter.load(mut l: Lifter, addr: u32, bits: u8) -> u32 {
+    if l.slot_for(addr, bits.to_u64() / 8) is .Some((s, delta)) {
+        let whole = l.read(SLOTS + s)
+        if delta == 0 { return l.f.trunc(bits, whole) }
+        let size = l.slots[s].size * 8
+        let amount = l.f.constant(size, delta * 8)
+        let shifted = l.f.bin(.Shr, size, whole, amount)
+        return l.f.trunc(bits, shifted)
+    }
+    let value = l.f.load(addr, bits)
+    l.push(.Load(value))
+    value
+}
+
+pub fn Lifter.store(mut l: Lifter, addr: u32, value: u32) {
+    let bits = l.f.node(value).bits
+    if l.slot_for(addr, bits.to_u64() / 8) is .Some((s, delta)) {
+        if bits == l.slots[s].size * 8 {
+            l.write(SLOTS + s, value)
+        } else {
+            let old = l.read(SLOTS + s)
+            let merged = l.f.insert(old, value, delta * 8)
+            l.write(SLOTS + s, merged)
+        }
+        return
+    }
+    l.push(.Store { addr: l.f.resolve(addr), value: l.f.resolve(value) })
+}
+
+/// Reads a general-purpose register at the width the instruction uses.
+pub fn Lifter.reg(mut l: Lifter, r: x86.Reg) -> u32 {
+    let whole = l.read(r.num.to_u32())
+    if r.class == .High {
+        let eight = l.f.constant(64, 8)
+        let shifted = l.f.bin(.Shr, 64, whole, eight)
+        return l.f.trunc(8, shifted)
+    }
+    l.f.trunc(r.size * 8, whole)
+}
+
+/// Writes a general-purpose register. A 32-bit write clears the upper half, and a narrower one
+/// keeps the other bits.
+pub fn Lifter.set_reg(mut l: Lifter, r: x86.Reg, value: u32) {
+    let variable = r.num.to_u32()
+    let whole = if r.size >= 4 {
+        l.f.zext(64, value)
+    } else {
+        let old = l.read(variable)
+        l.f.insert(old, value, if r.class == .High { 8 } else { 0 })
+    }
+    l.write(variable, whole)
+}
+
+/// The address a memory operand names.
+pub fn Lifter.address(mut l: Lifter, i: x86.Insn, m: x86.Mem) -> u32 {
+    if i.absolute(m) is .Some(at) {
+        // Code that can be loaded anywhere has no use for other fixed addresses. Compilers write one
+        // on purpose where a null pointer would be used.
+        if m.base == x86.RIP || (at >= l.fixed.0 && at < l.fixed.1) { l.f.addresses.insert(at) }
+        return l.f.constant(64, at)
+    }
+    let sum = l.f.constant(64, 0)
+    if m.base != x86.NO_REG { sum = l.read(m.base.to_u32()) }
+    if m.index != x86.NO_REG {
+        let index = l.read(m.index.to_u32())
+        let scale = l.f.constant(64, m.scale.to_u64())
+        let scaled = l.f.bin(.Mul, 64, index, scale)
+        sum = l.f.bin(.Add, 64, sum, scaled)
+    }
+    let disp = l.f.constant(64, m.disp.to_u64())
+    if m.disp.to_u64() >= l.fixed.0 && m.disp.to_u64() < l.fixed.1 { l.f.addresses.insert(m.disp.to_u64()) }
+    sum = l.f.bin(.Add, 64, sum, disp)
+    if m.addr32 {
+        let low = l.f.trunc(32, sum)
+        sum = l.f.zext(64, low)
+    }
+    sum
+}

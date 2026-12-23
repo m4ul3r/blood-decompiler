@@ -1,0 +1,287 @@
+/// C types, and how each variable gets one from the way it is used.
+namespace emit
+
+@derive(Copy, Eq)
+pub enum Sort { Void, Int, Uint, Float, Pointer, Pair }
+
+/// A C type. `of` and `of_bits` describe what a pointer points to.
+@derive(Copy, Eq)
+pub struct Type { pub sort: Sort, pub bits: u8, pub of: Sort, pub of_bits: u8 }
+
+pub const VOID: Type = Type { sort: .Void, bits: 0, of: .Void, of_bits: 0 }
+/// Two words that a function returns together.
+pub const PAIR: Type = Type { sort: .Pair, bits: 128, of: .Void, of_bits: 0 }
+
+pub fn int_type(bits: u8) -> Type { Type { sort: .Int, bits, of: .Void, of_bits: 0 } }
+pub fn uint_type(bits: u8) -> Type { Type { sort: .Uint, bits, of: .Void, of_bits: 0 } }
+pub fn float_type(bits: u8) -> Type { Type { sort: .Float, bits, of: .Void, of_bits: 0 } }
+pub fn pointer_to(of: Sort, bits: u8) -> Type { Type { sort: .Pointer, bits: 64, of, of_bits: bits } }
+
+priv fn scalar_name(sort: Sort, bits: u8) -> str {
+    match sort {
+        .Void => "void"
+        .Float => if bits == 32 { "float" } else if bits == 64 { "double" } else { "long double" }
+        .Int => if bits == 8 { "char" } else { "int${bits}_t" }
+        .Uint => if bits == 1 { "bool" } else { "uint${bits}_t" }
+        .Pointer => "void *"
+        .Pair => "struct pair"
+    }
+}
+
+/// The type as C writes it in a cast.
+pub fn Type.name(t: Type) -> str {
+    if t.sort == .Pointer { "${scalar_name(t.of, t.of_bits)} *" } else { scalar_name(t.sort, t.bits) }
+}
+
+/// The type and a name, as a declaration writes them.
+pub fn Type.declare(t: Type, name: str) -> str {
+    if t.sort == .Pointer { "${t.name()}$name" } else { "${t.name()} $name" }
+}
+
+pub fn Type.is_integer(t: Type) -> bool { t.sort == .Int || t.sort == .Uint }
+
+pub fn result_type(s: abi.Signature) -> Type { if s.pair { PAIR } else { type_of_kind(s.result) } }
+
+pub fn type_of_kind(k: abi.Kind) -> Type {
+    match k {
+        .Void => VOID
+        .Byte => uint_type(8)
+        .Short => int_type(16)
+        .Int => int_type(32)
+        .Uint => uint_type(32)
+        .Long => int_type(64)
+        .Ulong => uint_type(64)
+        .Pointer => pointer_to(.Void, 0)
+        .Text => pointer_to(.Int, 8)
+        .Float => float_type(32)
+        .Double => float_type(64)
+        .Extended => float_type(80)
+    }
+}
+
+/// An address split into `base + index * scale + offset`. Missing parts are `ir.NONE`.
+@derive(Copy)
+pub struct Place { pub base: u32, pub index: u32, pub scale: u64, pub offset: i64 }
+
+/// Splits an address, without looking inside values that have variables of their own.
+pub fn split_address(f: ir.Func, plan: Plan, id: u32) -> Place {
+    let at = f.resolve(id)
+    let place = Place { base: ir.NONE, index: ir.NONE, scale: 1, offset: 0 }
+    if plan.is_named(at) { place.base = at; return place }
+    let n = f.nodes[at]
+    if n.op == .Const { place.offset = n.imm.to_i64(); return place }
+    if n.op == .Add && f.as_const(n.b) is .Some(k) {
+        place.offset = k.to_i64()
+        at = f.resolve(n.a)
+        n = f.nodes[at]
+        // `table[i]` for bytes looks like a pointer `i` with a large offset.
+        if f.addresses.contains(k) && !(n.op == .Mul && f.as_const(n.b) is .Some(_) && !plan.is_named(at)) { place.index = at; return place }
+        if plan.is_named(at) { place.base = at; return place }
+    }
+    if n.op != .Add {
+        if n.op == .Mul && f.as_const(n.b) is .Some(k) && k <= 64 { place.index = f.resolve(n.a); place.scale = k } else { place.base = at }
+        return place
+    }
+    let left = f.resolve(n.a)
+    let right = f.resolve(n.b)
+    // The scaled or widened side is the index.
+    if index_score(f, plan, left) > index_score(f, plan, right) { let _ = std.mem.swap(mut left, mut right) }
+    place.base = left
+    let r = f.nodes[right]
+    if !plan.is_named(right) && r.op == .Mul && f.as_const(r.b) is .Some(k) && k <= 64 { place.index = f.resolve(r.a); place.scale = k } else { place.index = right }
+    place
+}
+
+priv fn index_score(f: ir.Func, plan: Plan, id: u32) -> u64 {
+    if id.to_u64() < plan.roles.len() {
+        if plan.roles[id] == .Pointer { return 0 }
+        if plan.roles[id] == .Index { return 5 }
+    }
+    if plan.is_named(id) { return 2 }
+    if f.node(id).op == .Load { 1 } else { 3 }
+}
+
+/// One access through a pointer.
+@derive(Copy)
+priv struct Access { bits: u8, sort: Sort, offset: i64, scale: u64 }
+
+priv struct Evidence { signed: u64, unsigned: u64, floating: bool, pointer: bool, text: bool, accesses: Vec<Access> }
+
+/// How a load or stored value of this width is best declared: `Void` when nothing says.
+priv fn sort_of_value(f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, id: u32) -> Sort {
+    if plan.floating.len() > id.to_u64() && plan.floating[id] { return .Float }
+    let signed: u64 = 0
+    let unsigned: u64 = 0
+    for u in users[id] {
+        if u == ir.NONE { continue }
+        match f.nodes[u].op {
+            .Sext | .Slt | .Sle | .Sar | .Sdiv | .Srem | .IntToFloat => signed += 1
+            .Zext | .Ult | .Ule | .Shr | .Udiv | .Urem => unsigned += 1
+            _ => ()
+        }
+    }
+    if unsigned > signed { .Uint } else if signed > 0 { .Int } else { .Void }
+}
+
+priv struct Inference { evidence: Vec<Evidence> }
+
+priv fn Inference.at(mut inf: Inference, plan: Plan, id: u32) -> Option<u32> {
+    if plan.is_named(id) && plan.variable[id] != ir.NONE { .Some(plan.variable[id]) } else { .None }
+}
+
+priv fn Inference.vote(mut inf: Inference, plan: Plan, id: u32, is_signed: bool) {
+    if inf.at(plan, id) is .Some(v) { if is_signed { inf.evidence[v].signed += 1 } else { inf.evidence[v].unsigned += 1 } }
+}
+
+priv fn Inference.access(mut inf: Inference, f: ir.Func, plan: Plan, addr: u32, bits: u8, sort: Sort) {
+    let place = split_address(f, plan, addr)
+    if place.base == ir.NONE || plan.roles[place.base] == .Index { return }
+    if inf.at(plan, place.base) is .Some(v) {
+        inf.evidence[v].accesses.push(Access { bits, sort, offset: place.offset, scale: if place.index == ir.NONE { 0 } else { place.scale } })
+    }
+}
+
+priv fn Inference.kind(mut inf: Inference, plan: Plan, id: u32, k: abi.Kind) {
+    let Some(v) = inf.at(plan, id) else { return }
+    match k {
+        .Text => inf.evidence[v].text = true
+        .Pointer => inf.evidence[v].pointer = true
+        .Int | .Long => inf.evidence[v].signed += 1
+        .Uint | .Ulong => inf.evidence[v].unsigned += 1
+        _ => ()
+    }
+}
+
+/// What a pointer with these accesses points to: one element type if they all agree.
+priv fn element_of(accesses: Vec<Access>) -> (Sort, u8) {
+    let bits = accesses[0].bits
+    // The size of a `long double` is not that of its value.
+    if bits == 80 { return (.Uint, 8) }
+    let bytes = bits.to_i64() / 8
+    let sort: Sort = .Void
+    let anchored = false
+    for a in accesses {
+        if a.bits != bits || a.offset % bytes != 0 || (a.scale != 0 && a.scale != bytes.to_u64()) { return (.Uint, 8) }
+        if a.offset == 0 || a.scale != 0 { anchored = true }
+        if a.sort == .Float { sort = .Float } else if a.sort != .Void && sort != .Float { sort = if sort == .Int { .Int } else { a.sort } }
+    }
+    // Only fields at fixed offsets: more likely a structure than an array.
+    if !anchored { return (.Uint, 8) }
+    (if sort == .Void { .Int } else { sort }, bits)
+}
+
+/// The type of each variable in `plan`.
+pub fn infer_types(f: ir.Func, plan: Plan, w: lift.World) -> Vec<Type> {
+    let inf = Inference { evidence: [] }
+    for _ in plan.variables { inf.evidence.push(Evidence { signed: 0, unsigned: 0, floating: false, pointer: false, text: false, accesses: [] }) }
+    let users = f.users(plan.live)
+    for i in 0..plan.live.len() {
+        let id = i.to_u32()
+        if !plan.live[i] || f.resolve(id) != id { continue }
+        let n = f.nodes[i]
+        if inf.at(plan, id) is .Some(v) && plan.floating[i] { inf.evidence[v].floating = true }
+        let a = f.resolve(n.a)
+        let b = f.resolve(n.b)
+        match n.op {
+            .Slt | .Sle | .Sdiv | .Srem => { inf.vote(plan, a, true); inf.vote(plan, b, true) }
+            .Ult | .Ule | .Udiv | .Urem => { inf.vote(plan, a, false); inf.vote(plan, b, false) }
+            .Sar | .Sext | .IntToFloat => inf.vote(plan, a, true)
+            .Shr | .Zext => inf.vote(plan, a, false)
+            .Load => inf.access(f, plan, a, n.bits, sort_of_value(f, plan, users, id))
+            .Call => {
+                if f.calls[n.imm].callee is .Direct(to) && w.signature(to) is .Some(s) {
+                    let ints: u64 = 0
+                    for k in s.params {
+                        if k.is_float() { continue }
+                        if ints < f.calls[n.imm].args.len() { let arg = f.resolve(f.calls[n.imm].args[ints]); inf.kind(plan, arg, k) }
+                        ints += 1
+                    }
+                    inf.kind(plan, id, s.result)
+                }
+            }
+            _ => ()
+        }
+    }
+    for b in f.blocks {
+        for s in b.stmts {
+            if s is .Store { addr, value } {
+                let v = f.resolve(value)
+                inf.access(f, plan, addr, f.nodes[v].bits, if plan.floating[v] { .Float } else { .Void })
+            }
+        }
+    }
+    let out: Vec<Type> = []
+    for v in 0..plan.variables.len() {
+        let e = inf.evidence[v]
+        let bits = plan.variables[v].bits
+        out.push(if e.floating && bits >= 32 {
+            float_type(bits)
+        } else if bits == 64 && e.accesses.len() > 0 {
+            let (of, size) = element_of(e.accesses)
+            if e.text && size == 8 { pointer_to(.Int, 8) } else { pointer_to(of, size) }
+        } else if bits == 64 && e.text {
+            pointer_to(.Int, 8)
+        } else if bits == 64 && e.pointer {
+            pointer_to(.Void, 0)
+        } else if bits == 1 || e.unsigned > e.signed {
+            uint_type(bits)
+        } else {
+            int_type(bits)
+        })
+    }
+    spread_pointers(f, plan, mut out)
+    out
+}
+
+/// Gives a pointer's type to the variables it is copied to, compared with or computed from.
+priv fn spread_pointers(f: ir.Func, plan: Plan, mut types: Vec<Type>) {
+    let links: Vec<(u32, u32)> = []
+    for i in 0..plan.live.len() {
+        let id = i.to_u32()
+        if !plan.live[i] || f.resolve(id) != id { continue }
+        let n = f.nodes[i]
+        let (left, right): (u32, Vec<u32>) = match n.op {
+            .Phi => (id, f.operands(id))
+            .Add if plan.is_named(id) => (id, [base_inside(f, plan, id)])
+            .Eq | .Ne | .Ult | .Ule => (f.resolve(n.a), [f.resolve(n.b)])
+            _ => continue
+        }
+        let x = base_of(f, plan, left)
+        for other in right {
+            if other == ir.NONE { continue }
+            let y = base_of(f, plan, other)
+            if x != ir.NONE && y != ir.NONE && plan.variable[x] != plan.variable[y] { links.push((plan.variable[x], plan.variable[y])) }
+        }
+    }
+    let is_index: Vec<bool> = Vec.filled(types.len(), false)
+    for v in 0..types.len() { for id in plan.variables[v].members { if plan.roles[id] == .Index { is_index[v] = true } } }
+    loop {
+        let changed = false
+        for (x, y) in links {
+            for (from, to) in [(x, y), (y, x)] {
+                if is_index[to] { continue }
+                if types[from].sort != .Pointer || types[from].of == .Void { continue }
+                let open = types[to].bits == 64 && (types[to].is_integer() || (types[to].sort == .Pointer && types[to].of == .Void))
+                if open { types[to] = types[from]; changed = true }
+            }
+        }
+        if !changed { return }
+    }
+}
+
+/// The named value that an address is counted from, or `NONE`.
+priv fn base_of(f: ir.Func, plan: Plan, id: u32) -> u32 {
+    if f.nodes[id].bits != 64 { return ir.NONE }
+    if plan.is_named(id) { id } else { base_inside(f, plan, id) }
+}
+
+priv fn base_inside(f: ir.Func, plan: Plan, id: u32) -> u32 {
+    let n = f.nodes[id]
+    if n.op != .Add { return ir.NONE }
+    let left = f.resolve(n.a)
+    let right = f.resolve(n.b)
+    if f.nodes[right].op == .Const { return if plan.is_named(left) { left } else { base_inside(f, plan, left) } }
+    if index_score(f, plan, left) > index_score(f, plan, right) { let _ = std.mem.swap(mut left, mut right) }
+    // Two plain variables could be either way around.
+    if plan.is_named(left) && !plan.is_named(right) { left } else { ir.NONE }
+}

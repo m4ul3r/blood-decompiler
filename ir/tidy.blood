@@ -1,0 +1,312 @@
+/// Rearranges blocks so that they read like source: straight runs become one block, chains of
+/// tests become `&&` and `||`, and the range check before a jump table becomes its default.
+namespace ir
+
+/// Makes `to`'s predecessor `old` be `new` instead.
+priv fn Func.rename_pred(mut f: Func, to: u32, old: u32, new: u32) {
+    for i in 0..f.blocks[to].preds.len() { if f.blocks[to].preds[i] == old { f.blocks[to].preds[i] = new } }
+}
+
+/// The value each current phi of `block` receives from `pred`, paired with the phi's index.
+pub fn Func.incoming(f: Func, pred: u32, block: u32) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    let at = NONE.to_u64()
+    for i in 0..f.blocks[block].preds.len() { if f.blocks[block].preds[i] == pred { at = i } }
+    if at == NONE.to_u64() { return out }
+    for p in f.phis_of(block) { if f.phi_is_current(p) && at < f.phis[p].args.len() { out.push((p, f.resolve(f.phis[p].args[at]))) } }
+    out
+}
+
+/// Joins every block to the one that always runs just before it.
+priv fn Func.join_runs(mut f: Func) -> bool {
+    let changed = false
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        loop {
+            let .Jump(to) = f.blocks[b].end else { break }
+            if to == b.to_u32() || f.blocks[to].preds.len() != 1 { break }
+            let stmts = std.mem.take(mut f.blocks[to].stmts)
+            f.blocks[b].stmts.append_move(move stmts)
+            let end = std.mem.replace(mut f.blocks[to].end, End.Stop)
+            for next in end.targets() { f.rename_pred(next, to, b.to_u32()) }
+            f.blocks[b].end = end
+            f.blocks[to].preds.clear()
+            if b == 0 || f.blocks[b].stmts.len() == 0 { f.blocks[b].addr = f.blocks[to].addr }
+            f.move_phis(to, b.to_u32())
+            for t in 0..f.traps.len() { if f.traps[t].1 == to { f.traps[t] = (f.traps[t].0, b.to_u32()) } }
+            reachable[to] = false
+            changed = true
+        }
+    }
+    changed
+}
+
+/// The nodes each live node is used by. Uses by statements and block ends are `NONE`.
+pub fn Func.users(f: Func, live: Vec<bool>) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for _ in 0..f.nodes.len() { out.push([]) }
+    let reachable = f.reachable()
+    for i in 0..f.nodes.len() {
+        if !live[i] || f.resolve(i.to_u32()) != i.to_u32() { continue }
+        for used in f.operands(i.to_u32()) { out[used].push(i.to_u32()) }
+    }
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            if s is .Store { addr, value } { out[f.resolve(addr)].push(NONE); out[f.resolve(value)].push(NONE) }
+        }
+        match f.blocks[b].end {
+            .Branch { cond, .. } => out[f.resolve(cond)].push(NONE)
+            .Switch { value, .. } => out[f.resolve(value)].push(NONE)
+            .Return { value, float, high } => for r in [value, float, high] { if r != NONE { out[f.resolve(r)].push(NONE) } }
+            .Unknown(target) => out[f.resolve(target)].push(NONE)
+            _ => ()
+        }
+    }
+    out
+}
+
+/// The nodes `id` reads, including a phi's or call's arguments.
+pub fn Func.operands(f: Func, id: u32) -> Vec<u32> {
+    let n = f.node(id)
+    let out: Vec<u32> = []
+    match n.op {
+        .Phi => for a in f.phis[n.imm].args { out.push(f.resolve(a)) }
+        .Call => {
+            for a in f.calls[n.imm].args { out.push(f.resolve(a)) }
+            for a in f.calls[n.imm].floats { out.push(f.resolve(a)) }
+            if f.calls[n.imm].callee is .Pointer(p) { out.push(f.resolve(p)) }
+        }
+        .CallExtra => out.push(f.calls[n.call_index()].node)
+        _ => for a in [n.a, n.b, n.c] { if a != NONE { out.push(f.resolve(a)) } }
+    }
+    out
+}
+
+/// The nodes that `id` is computed from, and itself, up to what is no computation: inputs, loads, calls
+/// and phis.
+pub fn Func.parts_of(f: Func, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [f.resolve(id)]
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        out.push(at)
+        if f.nodes[at].op.is_pure() { work.append_move(f.operands(at)) }
+    }
+    out
+}
+
+/// Whether every use of `id` ends up in the one condition `root`.
+priv fn Func.only_feeds(f: Func, users: Vec<Vec<u32>>, id: u32, root: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [id]
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        if at == root {
+            if users[at].len() != 1 || users[at][0] != NONE { return false }
+            continue
+        }
+        for u in users[at] {
+            if u == NONE || (!f.nodes[u].op.is_pure() && f.nodes[u].op != .Load) { return false }
+            work.push(u)
+        }
+    }
+    true
+}
+
+/// The most operations in the second test of an `&&` that depend on what it loads.
+priv const LONGEST_TEST: u64 = 32
+
+/// How many operations in the text for `id` depend on one of `loads`, counting each as often as it is
+/// written there.
+priv fn Func.text_after(f: Func, id: u32, loads: Set<u32>, mut known: Map<u32, u64>) -> u64 {
+    let at = f.resolve(id)
+    if known.get_cloned(at) is .Some(size) { return size }
+    let size: u64 = if loads.contains(at) { 1 } else { 0 }
+    if size > 0 || f.nodes[at].op.is_pure() {
+        for a in f.operands(at) { size = size.saturating_add(f.text_after(a, loads, mut known)) }
+        if size > 0 { size = size.saturating_add(1) }
+    }
+    known.insert(at, size)
+    size
+}
+
+/// Whether block `b` only decides where to go next: it has no effects, and what it loads is used
+/// only for that decision. As part of an `&&`, none of that can have a variable, so it has to be
+/// short.
+priv fn Func.only_decides(f: Func, b: u32, live: Vec<bool>, users: Vec<Vec<u32>>) -> bool {
+    let .Branch { cond, .. } = f.blocks[b].end else { return false }
+    let loads: Set<u32> = Set.new()
+    for s in f.blocks[b].stmts {
+        let .Load(raw) = s else { return false }
+        let id = f.resolve(raw)
+        if !live[id] { continue }
+        if !f.only_feeds(users, id, f.resolve(cond)) { return false }
+        loads.insert(id)
+    }
+    let sizes: Map<u32, u64> = Map.new()
+    if loads.len() > 0 && f.text_after(cond, loads, mut sizes) > LONGEST_TEST { return false }
+    for p in f.phis_of(b) { if f.phi_is_current(p) && live[f.phis[p].node] { return false } }
+    true
+}
+
+/// Folds `if (a) { if (b) goto yes; } goto no;` into `if (a && b)`, and its three relatives.
+///
+/// Loads in the second test keep their place: they are only evaluated when the first test asks for
+/// them, exactly as `&&` and `||` do.
+priv fn Func.fold_tests(mut f: Func) -> bool {
+    let live = f.live()
+    let users = f.users(live)
+    let reachable = f.reachable()
+    let changed = false
+    let a: u64 = 0
+    while a < f.blocks.len() {
+        if reachable[a] && f.fold_test(a, live, users) {
+            // The test after that may be foldable as well.
+            changed = true
+        } else { a += 1 }
+    }
+    changed
+}
+
+/// Does this for the test at the end of block `a`.
+priv fn Func.fold_test(mut f: Func, a: u64, live: Vec<bool>, users: Vec<Vec<u32>>) -> bool {
+    let .Branch { cond, yes, no } = f.blocks[a].end else { return false }
+    for second_is_yes in [true, false] {
+        let b = if second_is_yes { yes } else { no }
+        let shared = if second_is_yes { no } else { yes }
+        if f.blocks[b].preds.len() != 1 || b == a.to_u32() || b == shared { continue }
+        let .Branch { cond: next, yes: y, no: n } = f.blocks[b].end else { continue }
+        if (y != shared && n != shared) || y == b || n == b || !f.only_decides(b, live, users) { continue }
+        let other = if y == shared { n } else { y }
+        if other == shared || other == a.to_u32() && f.blocks[other].preds.contains(a.to_u32()) { continue }
+        // The shared block must not be able to tell which test sent control there.
+        let from_a = f.incoming(a.to_u32(), shared)
+        let from_b = f.incoming(b, shared)
+        let same = true
+        for i in 0..from_a.len() { if from_a[i].1 != from_b[i].1 && live[f.phis[from_a[i].0].node] { same = false } }
+        if !same { continue }
+        // The condition that leads to `other`.
+        let first = if second_is_yes { cond } else { f.negate(cond) }
+        let then = if other == y { next } else { f.negate(next) }
+        let both = f.bin(.LogicalAnd, 1, first, then)
+        f.remove_edge(b, shared)
+        f.rename_pred(other, b, a.to_u32())
+        f.blocks[b].preds.clear()
+        f.blocks[b].end = .Stop
+        f.blocks[b].stmts.clear()
+        // Keep the first test's order so that conditions read top to bottom.
+        f.blocks[a].end = if second_is_yes {
+            .Branch { cond: both, yes: other, no: shared }
+        } else {
+            .Branch { cond: f.negate(both), yes: shared, no: other }
+        }
+        return true
+    }
+    false
+}
+
+/// Turns `if (x > last) goto other; switch (x)` into a switch with `other` as its default.
+priv fn Func.fold_defaults(mut f: Func) -> bool {
+    let live = f.live()
+    for b in 0..f.blocks.len() {
+        let .Switch { value, cases, default } = f.blocks[b].end else { continue }
+        if default != NONE || f.blocks[b].preds.len() != 1 || cases.len() == 0 { continue }
+        let idle = true
+        for s in f.blocks[b].stmts { if s is .Load(id) && !live[f.resolve(id)] { continue }; idle = false }
+        if !idle { continue }
+        let from = f.blocks[b].preds[0]
+        let .Branch { cond, yes, no } = f.blocks[from].end else { continue }
+        let other = if yes == b.to_u32() { no } else { yes }
+        if !f.checks_range(cond, yes == b.to_u32(), value, cases) { continue }
+        // Table entries for missing cases also go to the default. Those edges merge, so they have
+        // to carry the same values.
+        let same = true
+        let direct = f.incoming(from, other)
+        let tabled = f.incoming(b.to_u32(), other)
+        for i in 0..tabled.len() { if tabled[i].1 != direct[i].1 && live[f.phis[tabled[i].0].node] { same = false } }
+        if !same { continue }
+        let kept: Vec<Case> = []
+        for c in cases { if c.block != other { kept.push(Case { value: c.value, block: c.block }) } }
+        let to: Vec<u32> = []
+        for c in kept { if !to.contains(c.block) { to.push(c.block) } }
+        let tested = value
+        f.remove_edge(b.to_u32(), other)
+        for t in to { f.rename_pred(t, b.to_u32(), from) }
+        f.blocks[b].preds.clear()
+        f.blocks[b].end = .Stop
+        f.blocks[b].stmts.clear()
+        f.blocks[from].end = .Switch { value: tested, cases: kept, default: other }
+        return true
+    }
+    false
+}
+
+/// Whether `cond` holds exactly when `value` is one of `cases`.
+priv fn Func.checks_range(f: Func, cond: u32, holds: bool, value: u32, cases: Vec<Case>) -> bool {
+    let n = f.node(cond)
+    if n.op != .Ult { return false }
+    let first = cases[0].value
+    let (tested, count) = if holds {
+        let .Some(k) = f.as_const(n.b) else { return false }
+        (f.resolve(n.a), k)
+    } else {
+        let .Some(k) = f.as_const(n.a) else { return false }
+        (f.resolve(n.b), k + 1)
+    }
+    if count != cases.len() { return false }
+    let m = mask(f.node(value).bits)
+    let t = f.node(tested)
+    // The check may be on `x - first` while the switch is on `x`.
+    if tested == f.resolve(value) { return first == 0 }
+    t.op == .Add && f.resolve(t.a) == f.resolve(value) && f.is_const(t.b, (0u64).wrapping_sub(first) & m)
+}
+
+/// Narrows parameters and call results whose upper bits nothing reads, so that an `int` parameter
+/// is 32 bits wide instead of a truncated register.
+priv fn Func.narrow_sources(mut f: Func) -> bool {
+    let live = f.live()
+    let users = f.users(live)
+    let changed = false
+    for i in 0..live.len() {
+        let id = i.to_u32()
+        if !live[i] || f.resolve(id) != id { continue }
+        let n = f.nodes[id]
+        if (n.op != .Input && n.op != .Call && n.op != .CallExtra) || n.bits != 64 || users[id].len() == 0 { continue }
+        let width: u8 = 0
+        for u in users[id] {
+            if u == NONE || f.nodes[u].op != .Trunc { width = 64; break }
+            if f.nodes[u].bits > width { width = f.nodes[u].bits }
+        }
+        if width == 64 { continue }
+        let small = if n.op == .Input {
+            f.input(n.imm.to_u32(), width)
+        } else {
+            f.nodes[id].bits = width
+            id
+        }
+        for u in users[id] {
+            let bits = f.nodes[u].bits
+            let part = f.trunc(bits, small)
+            f.replace(u, part)
+        }
+        changed = true
+    }
+    changed
+}
+
+/// Applies every rearrangement until none fits.
+pub fn Func.tidy(mut f: Func) {
+    if f.narrow_sources() { f.settle() }
+    if f.restore_divisions() { f.settle() }
+    loop {
+        let changed = f.join_runs()
+        if f.fold_defaults() { changed = true }
+        if f.fold_tests() { changed = true }
+        if !changed { break }
+    }
+    f.settle()
+    let _ = f.join_runs()
+}

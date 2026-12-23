@@ -1,0 +1,220 @@
+/// Decides which stack slots can be treated as variables.
+///
+/// A slot is a variable only if every access to it is visible: nothing else may overlap it, and no
+/// pointer into the stack may reach it. A pointer to an object reaches everything above it, up to
+/// the saved registers, because its size is not known. Keeping too much in memory costs
+/// readability, but a wrongly promoted slot would make the output wrong.
+namespace lift
+
+/// A stack address that the function computes with, passes on or stores.
+@derive(Copy)
+priv struct Escape {
+    offset: i64
+    /// What is added to it can be negative, so memory below is in reach as well.
+    both_ways: bool
+}
+
+/// Whether the index in `address`, a sum with a stack address, runs up from a negative number.
+///
+/// Compilers like to count up to zero from below, with the base at the array's end. An index from
+/// anywhere else is taken to be valid for an array that starts at the base.
+pub fn counts_from_below(f: ir.Func, address: u32) -> bool {
+    let work: Vec<u32> = [address]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        if raw == ir.NONE { continue }
+        let id = f.resolve(raw)
+        if !seen.insert(id) { continue }
+        let n = f.nodes[id]
+        match n.op {
+            .Add | .Sub | .Mul | .Shl | .Zext | .Sext | .Trunc => { work.push(n.a); work.push(n.b) }
+            .Phi => for raw in f.phis[n.imm].args {
+                let arg = f.node(raw)
+                if arg.op == .Neg || (arg.op == .Const && ir.signed(arg.imm, arg.bits) < 0) { return true }
+                work.push(raw)
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// The stack addresses from which a pointer walks down, as when a number is written backwards into
+/// the end of a buffer.
+pub fn walked_down(f: ir.Func, live: Vec<bool>) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = []
+    for i in 0..f.nodes.len() {
+        if !live[i] || f.resolve(i.to_u32()) != i.to_u32() { continue }
+        let n = f.nodes[i]
+        let goes_down = n.op == .Sub || (n.op == .Add && f.as_const(n.b) is .Some(k) && ir.signed(k, n.bits) < 0)
+        if goes_down && n.bits == 64 && f.node(n.a).op == .Phi { work.push(f.resolve(n.a)) }
+    }
+    while (try work.pop()).ok() is .Some(id) {
+        if !seen.insert(id) { continue }
+        for raw in f.phis[f.nodes[id].imm].args {
+            let arg = f.resolve(raw)
+            if f.nodes[arg].op == .Phi { work.push(arg) }
+            if f.nodes[arg].op == .Frame { out.insert(f.nodes[arg].imm.to_i64()) }
+        }
+    }
+    out
+}
+
+/// Stack memory the function touches directly, and stack addresses it lets out of sight.
+priv struct Uses {
+    accesses: Vec<(i64, u64)>
+    escapes: Vec<Escape>
+    /// Offsets that only ever receive a caller's register or the cookie.
+    saved: Set<i64>
+    unsaved: Set<i64>
+}
+
+priv fn frame_offset(f: ir.Func, id: u32) -> Option<i64> {
+    if id == ir.NONE { return .None }
+    let n = f.node(id)
+    if n.op == .Frame { .Some(n.imm.to_i64()) } else { .None }
+}
+
+/// Registers a function must restore before it returns.
+priv fn is_preserved(register: u64) -> bool { register == 3 || register == 5 || (register >= 12 && register <= 15) }
+
+priv fn stack_uses(f: ir.Func) -> Uses {
+    let u = Uses { accesses: [], escapes: [], saved: Set.new(), unsaved: Set.new() }
+    let live = f.live()
+    let reachable = f.reachable()
+    let whole: Vec<u32> = []
+    // Where something is read that matters.
+    let read: Set<i64> = Set.new()
+    for i in 0..f.nodes.len() { if live[i] && f.nodes[i].op == .Load && frame_offset(f, f.nodes[i].a) is .Some(at) { read.insert(at) } }
+    // Functions with arrays of variable length keep the stack pointer on the stack, to go back there.
+    // Unless some pointer leads to it, that does not let the address out of sight.
+    let has_arrays = false
+    for c in f.calls { if c.callee is .Helper(at) && f.asms[at] == "__builtin_alloca" { has_arrays = true } }
+    let unread: Vec<(i64, i64)> = []
+    // `(base, sum)` for each stack address with something added to it.
+    let sums: Vec<(i64, u32)> = []
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            match s {
+                .Load(id) => {
+                    let n = f.node(id)
+                    if live[f.resolve(id)] && frame_offset(f, n.a) is .Some(at) { u.accesses.push((at, n.bits.to_u64() / 8)) }
+                }
+                .Store { addr, value } => {
+                    let place = frame_offset(f, addr)
+                    if has_arrays && place is .Some(at) && !read.contains(at) && frame_offset(f, value) is .Some(to) { unread.push((at, to)) } else { whole.push(value) }
+                    if place is .Some(at) {
+                        let v = f.node(value)
+                        u.accesses.push((at, v.bits.to_u64() / 8))
+                        if v.op == .Canary || (v.op == .Input && is_preserved(v.imm)) { u.saved.insert(at) } else { u.unsaved.insert(at) }
+                    }
+                }
+                .Call(_) | .Asm(_) => ()
+            }
+        }
+        match f.blocks[b].end {
+            .Return { value, high, .. } => { whole.push(value); whole.push(high) }
+            .Unknown(target) => whole.push(target)
+            _ => ()
+        }
+    }
+    for i in 0..f.nodes.len() {
+        if !live[i] || f.resolve(i.to_u32()) != i.to_u32() { continue }
+        let n = f.nodes[i]
+        match n.op {
+            .Phi => for arg in f.phis[n.imm].args { whole.push(arg) }
+            .Call => {
+                for arg in f.calls[n.imm].args { whole.push(arg) }
+                if f.calls[n.imm].callee is .Pointer(p) { whole.push(p) }
+            }
+            .Load => ()
+            .Add => {
+                if frame_offset(f, n.a) is .Some(at) { sums.push((at, i.to_u32())) } else { whole.push(n.a) }
+                whole.push(n.b)
+            }
+            .Sub => {
+                if frame_offset(f, n.a) is .Some(at) { u.escapes.push(Escape { offset: at, both_ways: true }) } else { whole.push(n.a) }
+                whole.push(n.b)
+            }
+            _ => { whole.push(n.a); whole.push(n.b); whole.push(n.c) }
+        }
+    }
+    let down = walked_down(f, live)
+    for id in whole { if frame_offset(f, id) is .Some(at) { u.escapes.push(Escape { offset: at, both_ways: down.contains(at) }) } }
+    for (at, sum) in sums { u.escapes.push(Escape { offset: at, both_ways: counts_from_below(f, sum) }) }
+    loop {
+        let hidden: Vec<(i64, i64)> = []
+        let before = u.escapes.len()
+        for (at, to) in unread { if is_exposed(u.escapes, [], at, 8) { u.escapes.push(Escape { offset: to, both_ways: down.contains(to) }) } else { hidden.push((at, to)) } }
+        if u.escapes.len() == before { return u }
+        unread = hidden
+    }
+}
+
+/// Nobody passes more bytes of arguments on the stack.
+pub const MOST_STACK_ARGUMENTS: i64 = 0x10000
+
+/// Whether a pointer that escaped can reach `offset..offset + size`.
+priv fn is_exposed(escapes: Vec<Escape>, walls: Vec<i64>, offset: i64, size: i64) -> bool {
+    for e in escapes {
+        let from = e.offset
+        if from >= offset + size { if e.both_ways || from > MOST_STACK_ARGUMENTS { return true }; continue }
+        // Pointers to locals stay below the return address, and below the saved registers.
+        let end: i64 = if from < 0 { 0 } else { std.i64.MAX }
+        for wall in walls { if wall > from && wall < end { end = wall } }
+        if offset < end { return true }
+    }
+    false
+}
+
+/// The slots among the stack memory that `f` still accesses. `known` already are variables. No
+/// pointer leads to `private` places.
+priv fn find_slots(f: ir.Func, known: Vec<Slot>, private: Set<i64>) -> Vec<Slot> {
+    let u = stack_uses(f)
+    let walls = [s.offset for s in known if s.saved]
+    for at in u.saved.items_view() { if !u.unsaved.contains(at) { walls.push(at) } }
+    let accesses = u.accesses.clone()
+    accesses.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    let out: Vec<Slot> = []
+    let i: u64 = 0
+    while i < accesses.len() {
+        // Accesses that overlap form one slot if the widest of them covers the rest. Arguments on
+        // the stack take up 8 bytes each, even when a structure puts two fields there.
+        let (start, widest) = accesses[i]
+        if start >= 8 && start % 8 + widest.to_i64() <= 8 { start -= start % 8; widest = 8 }
+        let end = start + widest.to_i64()
+        // Two of them at once are not one variable.
+        let covered = start < 8 || start % 8 == 0
+        i += 1
+        while i < accesses.len() && accesses[i].0 < end {
+            let reach = accesses[i].0 + accesses[i].1.to_i64()
+            if reach > end { covered = false; end = reach }
+            i += 1
+        }
+        for s in known { if s.offset < end && start < s.offset + s.size.to_i64() { covered = false } }
+        // The return address belongs to the caller.
+        if !covered || widest > 8 || (start < 8 && end > 0) { continue }
+        let saved = walls.contains(start)
+        if !saved && !private.contains(start) && is_exposed(u.escapes, walls, start, widest.to_i64()) { continue }
+        out.push(Slot { offset: start, size: widest.to_u8(), saved })
+    }
+    out
+}
+
+/// The slots that are still safe after lifting with them as variables.
+priv fn drop_aliased(f: ir.Func, slots: Vec<Slot>, private: Set<i64>) -> Vec<Slot> {
+    let u = stack_uses(f)
+    let walls = [s.offset for s in slots if s.saved]
+    let out: Vec<Slot> = []
+    for s in slots {
+        let size = s.size.to_i64()
+        let touched = false
+        for (at, bytes) in u.accesses { if at < s.offset + size && s.offset < at + bytes.to_i64() { touched = true } }
+        if touched || (!s.saved && !private.contains(s.offset) && is_exposed(u.escapes, walls, s.offset, size)) { continue }
+        out.push(s)
+    }
+    out
+}

@@ -1,0 +1,376 @@
+/// Brings a freshly lifted function to its simplest form: removes phis that carry one value,
+/// rebuilds what depended on them, narrows phis, and drops branches that cannot be taken.
+namespace ir
+
+/// Replaces phi `index` if all its arguments are one value. Returns whether it did.
+pub fn Func.drop_trivial_phi(mut f: Func, index: u64) -> bool {
+    let id = f.phis[index].node
+    if f.forward[id] != id { return false }
+    let only = NONE
+    for i in 0..f.phis[index].args.len() {
+        let arg = f.resolve(f.phis[index].args[i])
+        if arg == id || arg == only { continue }
+        if only != NONE { return false }
+        only = arg
+    }
+    if only == NONE { only = f.undef(f.nodes[id].bits) }
+    f.forward[id] = only
+    true
+}
+
+priv fn Func.drop_trivial_phis(mut f: Func) -> bool {
+    let changed = false
+    loop {
+        let again = false
+        for i in 0..f.phis.len() { if f.drop_trivial_phi(i) { again = true } }
+        if !again { break }
+        changed = true
+    }
+    changed
+}
+
+/// Replaces groups of phis that only pass one value around among themselves.
+///
+/// Loops with several entries leave these. Each phi in the group merges different nodes, so none
+/// of them is trivial on its own. This assumes that phis agree until something shows otherwise.
+priv fn Func.drop_phi_cycles(mut f: Func) -> bool {
+    // The one value each phi carries, `NONE` before any is known, or the phi itself.
+    let carries: Vec<u32> = Vec.filled(f.phis.len(), NONE)
+    loop {
+        let changed = false
+        for i in 0..f.phis.len() {
+            let own = f.phis[i].node
+            if f.forward[own] != own || carries[i] == own { continue }
+            let value = NONE
+            for raw in f.phis[i].args {
+                let arg = f.resolve(raw)
+                let v = if f.nodes[arg].op == .Phi { carries[f.nodes[arg].imm] } else { arg }
+                if v == NONE || v == value { continue }
+                if value != NONE { value = own; break }
+                value = v
+            }
+            if value == carries[i] { continue }
+            // Changing one's mind happens once, so this ends.
+            carries[i] = if carries[i] == NONE { value } else { own }
+            changed = true
+        }
+        if !changed { break }
+    }
+    let dropped = false
+    for i in 0..f.phis.len() {
+        let own = f.phis[i].node
+        if f.forward[own] != own || carries[i] == own || carries[i] == NONE { continue }
+        f.forward[own] = f.resolve(carries[i])
+        dropped = true
+    }
+    dropped
+}
+
+/// Whether phi `index` is still in use.
+pub fn Func.phi_is_current(f: Func, index: u64) -> bool { f.forward[f.phis[index].node] == f.phis[index].node }
+
+/// Rebuilds every node whose operands were replaced.
+priv fn Func.rewrite(mut f: Func) -> bool {
+    let changed = false
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        if f.forward[id] != id { continue }
+        let n = f.nodes[i]
+        let stale = (n.a != NONE && f.forward[n.a] != n.a) || (n.b != NONE && f.forward[n.b] != n.b) || (n.c != NONE && f.forward[n.c] != n.c)
+        if !stale { continue }
+        changed = true
+        if n.op == .Load {
+            f.nodes[i].a = f.resolve(n.a)
+            continue
+        }
+        if !n.op.is_pure() { continue }
+        let new = f.rebuild(n)
+        if new != id { f.replace(id, new) } else { f.nodes[i].a = f.resolve(n.a); f.nodes[i].b = f.resolve(n.b); f.nodes[i].c = f.resolve(n.c) }
+    }
+    changed
+}
+
+/// Turns a condition of merged flags into a merge of conditions.
+///
+/// Two paths that each compare and then share one conditional jump leave the flags in a phi.
+priv fn Func.split_conditions(mut f: Func) -> bool {
+    let changed = false
+    let made: Map<(u32, u64), u32> = Map.new()
+    let work: Vec<u32> = []
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if n.op == .Condition && f.forward[i] == i.to_u32() && f.node(n.a).op == .Phi { work.push(i.to_u32()) }
+    }
+    while (try work.pop()).ok() is .Some(id) {
+        if f.forward[id] != id { continue }
+        let n = f.nodes[id]
+        let flags = f.resolve(n.a)
+        if f.nodes[flags].op != .Phi { continue }
+        let source = f.nodes[flags].imm
+        let phi = made.get_cloned((flags, n.imm)) ?? NONE
+        if phi == NONE {
+            let block = f.phis[source].block
+            let index = f.phis.len()
+            phi = f.phi(block, f.phis[source].variable, 1)
+            made.insert((flags, n.imm), phi)
+            for a in 0..f.phis[source].args.len() {
+                let arg = f.condition(n.imm.to_u8(), f.phis[source].args[a])
+                f.phis[index].args.push(arg)
+                if f.node(arg).op == .Condition { work.push(f.resolve(arg)) }
+            }
+        }
+        f.replace(id, phi)
+        changed = true
+    }
+    changed
+}
+
+/// Marks every node that the function's effects and results depend on.
+pub fn Func.live(f: Func) -> Vec<bool> { f.needed(true, true, true) }
+
+/// Marks every node the function's effects depend on, and also what it returns in `rax` if `ints`,
+/// in `xmm0` if `floats` and in `rdx` if `highs`.
+pub fn Func.needed(f: Func, ints: bool, floats: bool, highs: bool) -> Vec<bool> {
+    let live: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    let work: Vec<u32> = []
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            match s {
+                .Load(_) => ()
+                .Call(id) => work.push(id)
+                .Store { addr, value } => { work.push(addr); work.push(value) }
+                .Asm(_) => ()
+            }
+        }
+        match f.blocks[b].end {
+            .Branch { cond, .. } => work.push(cond)
+            .Switch { value, .. } => work.push(value)
+            .Return { value, float, high } => { if ints { work.push(value) }; if floats { work.push(float) }; if highs { work.push(high) } }
+            .Unknown(target) => work.push(target)
+            .Jump(_) | .Stop => ()
+        }
+    }
+    while (try work.pop()).ok() is .Some(raw) {
+        if raw == NONE { continue }
+        let id = f.resolve(raw)
+        if live[id] { continue }
+        live[id] = true
+        let n = f.nodes[id]
+        match n.op {
+            .Phi => for arg in f.phis[n.imm].args { work.push(arg) }
+            .Call => {
+                for arg in f.calls[n.imm].args { work.push(arg) }
+                for arg in f.calls[n.imm].floats { work.push(arg) }
+                if f.calls[n.imm].callee is .Pointer(p) { work.push(p) }
+            }
+            .CallExtra => work.push(f.calls[n.call_index()].node)
+            _ => { work.push(n.a); work.push(n.b); work.push(n.c) }
+        }
+    }
+    live
+}
+
+/// Which blocks can be reached from the entry.
+pub fn Func.reachable(f: Func) -> Vec<bool> {
+    let seen: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    if f.blocks.len() == 0 { return seen }
+    seen[0] = true
+    let work: Vec<u32> = [0]
+    while (try work.pop()).ok() is .Some(b) {
+        for to in f.blocks[b].end.targets() {
+            if !seen[to] { seen[to] = true; work.push(to) }
+        }
+    }
+    seen
+}
+
+/// Forgets the edge `from -> to`, with its phi arguments.
+pub fn Func.remove_edge(mut f: Func, from: u32, to: u32) {
+    let at = NONE.to_u64()
+    for i in 0..f.blocks[to].preds.len() { if f.blocks[to].preds[i] == from { at = i } }
+    if at == NONE.to_u64() { return }
+    let _ = try f.blocks[to].preds.remove(at)
+    for p in f.phis_of(to) {
+        if at < f.phis[p].args.len() { let _ = try f.phis[p].args.remove(at) }
+    }
+}
+
+/// Resolves branches on constants and unlinks the blocks that become unreachable.
+priv fn Func.drop_dead_branches(mut f: Func) -> bool {
+    let changed = false
+    for b in 0..f.blocks.len() {
+        let taken = NONE
+        let dropped = NONE
+        if f.blocks[b].end is .Branch { cond, yes, no } && f.as_const(cond) is .Some(k) {
+            taken = if k != 0 { yes } else { no }
+            dropped = if k != 0 { no } else { yes }
+        }
+        if taken == NONE { continue }
+        f.blocks[b].end = .Jump(taken)
+        if dropped != taken { f.remove_edge(b.to_u32(), dropped) }
+        changed = true
+    }
+    if !changed { return false }
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if reachable[b] { continue }
+        for to in f.blocks[b].end.targets() { f.remove_edge(b.to_u32(), to) }
+        f.blocks[b].end = .Stop
+        f.blocks[b].stmts.clear()
+    }
+    true
+}
+
+/// How a phi's arguments were widened.
+@derive(Copy, Eq)
+priv enum Widening { Zero, Sign, Unused }
+
+/// Replaces phis whose upper bits carry nothing by narrower ones.
+///
+/// Registers are 64 bits wide, so an `int` that crosses a loop arrives as a 64-bit phi of extended
+/// values, or as one whose uses all truncate it.
+priv fn Func.narrow_phis(mut f: Func, how: Widening, width: u8) -> bool {
+    let count = f.phis.len()
+    let live = f.live()
+    // Start from every candidate and strike out the ones that break the pattern, so that phis
+    // which only refer to each other are found together.
+    let ok: Vec<bool> = []
+    for i in 0..count {
+        let id = f.phis[i].node
+        ok.push(f.forward[id] == id && live[id] && f.nodes[id].bits > width)
+    }
+    if how == .Unused { f.strike_wide_uses(live, width, mut ok) } else { f.strike_wide_values(how, width, mut ok) }
+    let new: Vec<u32> = Vec.filled(count, NONE)
+    let any = false
+    for i in 0..count {
+        if !ok[i] { continue }
+        any = true
+        new[i] = f.phi(f.phis[i].block, f.phis[i].variable, width)
+    }
+    if !any { return false }
+    for i in 0..count {
+        if !ok[i] { continue }
+        let bits = f.nodes[f.phis[i].node].bits
+        let wide = if how == .Sign { f.sext(bits, new[i]) } else { f.zext(bits, new[i]) }
+        f.replace(f.phis[i].node, wide)
+    }
+    for i in 0..count {
+        if !ok[i] { continue }
+        let index = f.nodes[new[i]].imm
+        for a in 0..f.phis[i].args.len() {
+            let arg = f.trunc(width, f.phis[i].args[a])
+            f.phis[index].args.push(arg)
+        }
+    }
+    true
+}
+
+/// Strikes out phis with an argument that was not widened from `width` bits.
+priv fn Func.strike_wide_values(f: Func, how: Widening, width: u8, mut ok: Vec<bool>) {
+    let count = f.phis.len()
+    for pass in 0..2 {
+        loop {
+            let struck = false
+            for i in 0..count {
+                if ok[i] && !f.args_fit(i, how, width, ok) { ok[i] = false; struck = true }
+            }
+            if !struck { break }
+        }
+        if pass == 1 || (how == .Zero && width == 32) { return }
+        // Small constants fit every width, so something has to show that this one is meant.
+        let shown: Vec<bool> = Vec.filled(count, false)
+        loop {
+            let grew = false
+            for i in 0..count {
+                if !ok[i] || shown[i] { continue }
+                for raw in f.phis[i].args {
+                    let n = f.node(raw)
+                    let extended = (n.op == .Zext || n.op == .Sext) && f.node(n.a).bits == width
+                    if extended || (n.op == .Phi && shown[n.imm]) { shown[i] = true; grew = true; break }
+                }
+            }
+            if !grew { break }
+        }
+        for i in 0..count { if !shown[i] { ok[i] = false } }
+    }
+}
+
+priv fn Func.args_fit(f: Func, index: u64, how: Widening, width: u8, ok: Vec<bool>) -> bool {
+    for raw in f.phis[index].args {
+        let n = f.node(raw)
+        let fits = match n.op {
+            .Const if n.bits == 64 && f.addresses.contains(n.imm) => false
+            .Const => if how == .Zero { n.imm <= mask(width) } else { (signed(n.imm, width).to_u64() & mask(n.bits)) == n.imm }
+            .Zext => { let from = f.node(n.a).bits; from < width || (how == .Zero && from == width) }
+            .Sext => how == .Sign && f.node(n.a).bits <= width
+            .Phi => ok[n.imm]
+            _ => false
+        }
+        if !fits { return false }
+    }
+    true
+}
+
+/// Strikes out phis with a use that looks at more than the low `width` bits.
+priv fn Func.strike_wide_uses(f: Func, live: Vec<bool>, width: u8, mut ok: Vec<bool>) {
+    let whole: Vec<u32> = []
+    for i in 0..f.nodes.len() {
+        if !live[i] || f.forward[i] != i.to_u32() { continue }
+        let n = f.nodes[i]
+        if n.op == .Phi || (n.op == .Trunc && n.bits <= width) { continue }
+        whole.push(n.a)
+        whole.push(n.b)
+        whole.push(n.c)
+        if n.op == .Call {
+            for arg in f.calls[n.imm].args { whole.push(arg) }
+            for arg in f.calls[n.imm].floats { whole.push(arg) }
+            if f.calls[n.imm].callee is .Pointer(p) { whole.push(p) }
+        }
+    }
+    for b in f.blocks {
+        for s in b.stmts {
+            if s is .Store { addr, value } { whole.push(addr); whole.push(value) }
+        }
+        match b.end {
+            .Switch { value, .. } => whole.push(value)
+            .Return { value, float, high } => { whole.push(value); whole.push(float); whole.push(high) }
+            .Unknown(target) => whole.push(target)
+            _ => ()
+        }
+    }
+    // A phi that is used whole uses its phi arguments whole.
+    while (try whole.pop()).ok() is .Some(raw) {
+        if raw == NONE { continue }
+        let n = f.node(raw)
+        if n.op != .Phi || !ok[n.imm] { continue }
+        ok[n.imm] = false
+        for arg in f.phis[n.imm].args { whole.push(arg) }
+    }
+    for i in 0..f.phis.len() {
+        if ok[i] || !f.phi_is_current(i) || !live[f.phis[i].node] || f.nodes[f.phis[i].node].bits <= width { continue }
+        for arg in f.phis[i].args {
+            let n = f.node(arg)
+            if n.op == .Phi { ok[n.imm] = false }
+        }
+    }
+}
+
+/// Repeats every pass until nothing changes.
+pub fn Func.settle(mut f: Func) {
+    let widths: [u8; 3] = [8, 16, 32]
+    // Every pass shrinks something, so this ends on its own. The limit is for the passes' bugs.
+    for _ in 0..200 {
+        let changed = f.drop_trivial_phis()
+        if f.drop_phi_cycles() { changed = true }
+        if f.rewrite() { changed = true }
+        if f.split_conditions() { changed = true }
+        if f.drop_dead_branches() { changed = true }
+        if changed { continue }
+        for width in widths {
+            if f.narrow_phis(.Zero, width) || f.narrow_phis(.Sign, width) || f.narrow_phis(.Unused, width) { changed = true; break }
+        }
+        if !changed { return }
+    }
+}

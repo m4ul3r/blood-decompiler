@@ -1,0 +1,881 @@
+/// What each integer instruction does, as IR.
+namespace lift
+
+/// `ir.Input` numbers for the thread pointer and the other segment base, above any stack slot's.
+pub const FS_BASE: u32 = 0x1000_0000
+pub const GS_BASE: u32 = 0x1000_0001
+
+/// The address of a memory operand, including its segment.
+pub fn Lifter.place(mut l: Lifter, i: x86.Insn, m: x86.Mem) -> u32 {
+    let at = l.address(i, m)
+    if m.seg != x86.SEG_FS && m.seg != x86.SEG_GS { return at }
+    let base = l.f.input(if m.seg == x86.SEG_FS { FS_BASE } else { GS_BASE }, 64)
+    l.f.bin(.Add, 64, base, at)
+}
+
+/// Reads memory, folding constants the program cannot change.
+pub fn Lifter.read_memory(mut l: Lifter, w: World, addr: u32, bits: u8) -> u32 {
+    if l.f.as_const(addr) is .Some(at) && w.read_only(at, bits) is .Some(value) {
+        if w.image.relocations.pointers.contains(at) || (bits == 64 && w.image.may_point_to(value)) { l.f.addresses.insert(value) }
+        // The program may ask whether a weak symbol exists.
+        if bits == 64 && w.image.extern_at(value) is .Some(e) && e.is_weak { return l.f.intern(ir.Node { op: .Weak, bits, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: value }) }
+        return l.f.constant(bits, value)
+    }
+    l.load(addr, bits)
+}
+
+/// Whether the immediate operand of `i` can be an address. Those have 64 bits, but a move to the lower
+/// half of a register clears the rest.
+priv fn loads_address(w: World, i: x86.Insn) -> bool {
+    let name: view str = w.tables.name(i.name)
+    let is_wide = match i.operands[0] { .Reg(r) => r.size == 8 || (r.size == 4 && name == "mov"), .Mem(m) => m.size == 8, .Imm { .. } => name == "push", _ => false }
+    is_wide && (name == "mov" || name == "movabs" || name == "add" || name == "sub" || name == "cmp" || name == "push")
+}
+
+/// The value of an operand.
+pub fn Lifter.get(mut l: Lifter, w: World, i: x86.Insn, o: x86.Operand) -> u32 {
+    match o {
+        .Reg(r) => match r.class {
+            .Gpr | .High => l.reg(r)
+            .Vector => l.read(XMM_LOW + r.num.to_u32())
+            _ => l.f.undef(r.size * 8)
+        }
+        .Mem(m) => {
+            // `fs:0x28` is where the C library keeps the stack protector's cookie.
+            if m.seg == x86.SEG_FS && m.disp == 0x28 && m.base == x86.NO_REG && m.index == x86.NO_REG && m.size == 8 { return l.f.canary() }
+            let at = l.place(i, m)
+            l.read_memory(w, at, m.size * 8)
+        }
+        .Imm { value, size } => {
+            if size >= 4 && w.image.may_point_to(value.to_u64()) && loads_address(w, i) { l.f.addresses.insert(value.to_u64()) }
+            l.f.constant(if size == 0 { 8 } else { size * 8 }, value.to_u64())
+        }
+        .Target(at) => l.f.constant(64, at)
+        .None => l.f.constant(64, 0)
+    }
+}
+
+/// Writes a general-purpose register or memory.
+pub fn Lifter.put(mut l: Lifter, i: x86.Insn, o: x86.Operand, value: u32) {
+    match o {
+        .Reg(r) => l.set_reg(r, value)
+        .Mem(m) => { let at = l.place(i, m); l.store(at, value) }
+        _ => ()
+    }
+}
+
+/// The operand's width in bits, or 0 for the registers beyond `xmm`, which have no model.
+priv fn width_of(o: x86.Operand) -> u8 {
+    let bytes: u8 = match o { .Reg(r) => r.size, .Mem(m) => m.size, .Imm { size, .. } => size, _ => 8 }
+    if bytes < 32 { bytes * 8 } else { 0 }
+}
+
+/// The carry flag as it stands.
+priv fn Lifter.carry(mut l: Lifter) -> u32 { let flags = l.read(FLAGS); l.f.condition(2, flags) }
+
+priv fn Lifter.set_flags(mut l: Lifter, flags: u32) { l.write(FLAGS, flags) }
+
+priv fn Lifter.set_carry(mut l: Lifter, carry: u32) {
+    let old = l.read(FLAGS)
+    let flags = l.f.flags_with_carry(old, carry)
+    l.write(FLAGS, flags)
+}
+
+priv fn Lifter.lose_flags(mut l: Lifter) { let flags = l.f.undef(8); l.write(FLAGS, flags) }
+
+/// `((x ^ r) & (y ^ r)) < 0`: both inputs of an addition had the sign its result lacks.
+priv fn Lifter.sign_lost(mut l: Lifter, bits: u8, x: u32, y: u32, r: u32) -> u32 {
+    let p = l.f.bin(.Xor, bits, x, r)
+    let q = l.f.bin(.Xor, bits, y, r)
+    let both = l.f.bin(.And, bits, p, q)
+    let zero = l.f.constant(bits, 0)
+    l.f.bin(.Slt, 1, both, zero)
+}
+
+priv fn Lifter.lift_add(mut l: Lifter, bits: u8, a: u32, b: u32) -> u32 {
+    let r = l.f.bin(.Add, bits, a, b)
+    let carry = l.f.bin(.Ult, 1, r, a)
+    let flags = if l.f.as_const(b) is .Some(k) && k != (1u64 << (bits.to_u64() - 1)) {
+        // Every flag but carry matches subtracting the opposite, which compares better.
+        let opposite = l.f.constant(bits, (0u64).wrapping_sub(k))
+        l.f.flags_sub(a, opposite, carry)
+    } else {
+        let overflow = l.sign_lost(bits, a, b, r)
+        l.f.flags_result(r, carry, overflow)
+    }
+    l.set_flags(flags)
+    r
+}
+
+/// `a + b + carry`, or `a - b - carry`.
+priv fn Lifter.lift_with_carry(mut l: Lifter, bits: u8, a: u32, b: u32, subtract: bool) -> u32 {
+    let carry = l.carry()
+    let wide = l.f.zext(bits, carry)
+    let op: ir.Op = if subtract { .Sub } else { .Add }
+    let first = l.f.bin(op, bits, a, b)
+    let r = l.f.bin(op, bits, first, wide)
+    let order = if subtract { l.f.bin(.Ult, 1, a, b) } else { l.f.bin(.Ult, 1, r, a) }
+    let same = if subtract { l.f.bin(.Eq, 1, a, b) } else { l.f.bin(.Eq, 1, r, a) }
+    let tied = l.f.bin(.LogicalAnd, 1, same, carry)
+    let out = l.f.bin(.LogicalOr, 1, order, tied)
+    let overflow = if subtract {
+        let not_b = l.f.un(.Not, bits, b)
+        l.sign_lost(bits, a, not_b, r)
+    } else {
+        l.sign_lost(bits, a, b, r)
+    }
+    let flags = l.f.flags_result(r, out, overflow)
+    l.set_flags(flags)
+    r
+}
+
+/// Shifts and rotates. The processor uses only the low five or six bits of the count.
+priv fn Lifter.lift_shift(mut l: Lifter, w: World, i: x86.Insn, op: ir.Op) {
+    let to = i.operands[0]
+    let bits = width_of(to)
+    let limit: u64 = if bits == 64 { 63 } else { 31 }
+    let a = l.get(w, i, to)
+    let raw = l.get(w, i, i.operands[1])
+    let limit_node = l.f.constant(8, limit)
+    let low = l.f.bin(.And, 8, raw, limit_node)
+    if l.f.as_const(low) is .Some(n) {
+        if n == 0 { return }
+        let count = l.f.constant(bits, if op == .Rol || op == .Ror { n % bits.to_u64() } else { n })
+        let r = if n >= bits.to_u64() && (op == .Shl || op == .Shr) { l.f.constant(bits, 0) } else { l.f.bin(op, bits, a, count) }
+        l.put(i, to, r)
+        if op == .Rol || op == .Ror || n > bits.to_u64() { l.lose_flags(); return }
+        // The carry is the last bit shifted out.
+        let position = if op == .Shl { bits.to_u64() - n } else { n - 1 }
+        let bit = l.f.constant(bits, 1u64 << position)
+        let kept = l.f.bin(.And, bits, a, bit)
+        let zero = l.f.constant(bits, 0)
+        let carry = l.f.bin(.Ne, 1, kept, zero)
+        let flags = l.f.flags_result(r, carry, ir.NONE)
+        l.set_flags(flags)
+        return
+    }
+    if bits < 32 {
+        // A count can exceed a narrow operand's width, so shift at 32 bits, where it cannot.
+        let wide = if op == .Sar { l.f.sext(32, a) } else { l.f.zext(32, a) }
+        let count = l.f.zext(32, low)
+        if op == .Shl || op == .Shr || op == .Sar {
+            let shifted = l.f.bin(op, 32, wide, count)
+            let r = l.f.trunc(bits, shifted)
+            l.put(i, to, r)
+        } else {
+            let turns = l.f.constant(bits, bits.to_u64() - 1)
+            let small = l.f.zext(bits, low)
+            let count = l.f.bin(.And, bits, small, turns)
+            let r = l.f.bin(op, bits, a, count)
+            l.put(i, to, r)
+        }
+    } else {
+        let count = l.f.zext(bits, low)
+        let r = l.f.bin(op, bits, a, count)
+        l.put(i, to, r)
+    }
+    // A count of zero leaves the flags alone, so compilers never read them here.
+    l.lose_flags()
+}
+
+/// `shld` and `shrd`: shifts `a` and fills the gap from `b`.
+priv fn Lifter.lift_double_shift(mut l: Lifter, w: World, i: x86.Insn, left: bool) {
+    let to = i.operands[0]
+    let bits = width_of(to)
+    let a = l.get(w, i, to)
+    let b = l.get(w, i, i.operands[1])
+    let raw = l.get(w, i, i.operands[2])
+    let limit = l.f.constant(8, if bits == 64 { 63 } else { 31 })
+    let low = l.f.bin(.And, 8, raw, limit)
+    let count = l.f.zext(bits, low)
+    let width = l.f.constant(bits, bits.to_u64())
+    let rest = l.f.bin(.Sub, bits, width, count)
+    let main = l.f.bin(if left { .Shl } else { .Shr }, bits, a, count)
+    let fill = l.f.bin(if left { .Shr } else { .Shl }, bits, b, rest)
+    let joined = l.f.bin(.Or, bits, main, fill)
+    let zero = l.f.constant(8, 0)
+    let none = l.f.bin(.Eq, 1, low, zero)
+    let r = l.f.select(none, a, joined)
+    l.put(i, to, r)
+    l.lose_flags()
+}
+
+/// One-operand `mul` and `imul`: a double-width product in `rdx:rax`.
+priv fn Lifter.lift_wide_multiply(mut l: Lifter, w: World, i: x86.Insn, is_signed: bool) {
+    let bits = width_of(i.operands[0])
+    let b = l.get(w, i, i.operands[0])
+    let size = bits / 8
+    let a = l.reg(x86.Reg { class: .Gpr, num: x86.RAX, size })
+    if bits == 8 {
+        let x = if is_signed { l.f.sext(16, a) } else { l.f.zext(16, a) }
+        let y = if is_signed { l.f.sext(16, b) } else { l.f.zext(16, b) }
+        let product = l.f.bin(.Mul, 16, x, y)
+        l.set_reg(x86.Reg { class: .Gpr, num: x86.RAX, size: 2 }, product)
+        l.lose_flags()
+        return
+    }
+    let low = l.f.bin(.Mul, bits, a, b)
+    let high = l.f.bin(if is_signed { .MulHighS } else { .MulHighU }, bits, a, b)
+    l.set_reg(x86.Reg { class: .Gpr, num: x86.RAX, size }, low)
+    l.set_reg(x86.Reg { class: .Gpr, num: x86.RDX, size }, high)
+    let zero = l.f.constant(bits, 0)
+    let expected = if is_signed { let n = l.f.constant(bits, bits.to_u64() - 1); l.f.bin(.Sar, bits, low, n) } else { zero }
+    let lost = l.f.bin(.Ne, 1, high, expected)
+    let unknown = l.f.undef(bits)
+    let flags = l.f.flags_result(unknown, lost, lost)
+    l.set_flags(flags)
+}
+
+/// `div` and `idiv` of `rdx:rax`.
+priv fn Lifter.lift_divide(mut l: Lifter, w: World, i: x86.Insn, is_signed: bool) {
+    let bits = width_of(i.operands[0])
+    let d = l.get(w, i, i.operands[0])
+    l.lose_flags()
+    if bits == 8 {
+        let ax = l.reg(x86.Reg { class: .Gpr, num: x86.RAX, size: 2 })
+        let wide = if is_signed { l.f.sext(16, d) } else { l.f.zext(16, d) }
+        let q = l.f.bin(if is_signed { .Sdiv } else { .Udiv }, 16, ax, wide)
+        let r = l.f.bin(if is_signed { .Srem } else { .Urem }, 16, ax, wide)
+        l.f.traps.push((q, l.block))
+        l.f.traps.push((r, l.block))
+        let low = l.f.trunc(8, q)
+        let high = l.f.trunc(8, r)
+        l.set_reg(x86.Reg { class: .Gpr, num: x86.RAX, size: 1 }, low)
+        l.set_reg(x86.Reg { class: .High, num: x86.RAX, size: 1 }, high)
+        return
+    }
+    let size = bits / 8
+    let low = l.reg(x86.Reg { class: .Gpr, num: x86.RAX, size })
+    let high = l.reg(x86.Reg { class: .Gpr, num: x86.RDX, size })
+    let q = l.f.wide_divide(if is_signed { .WideSdiv } else { .WideUdiv }, high, low, d)
+    let r = l.f.wide_divide(if is_signed { .WideSrem } else { .WideUrem }, high, low, d)
+    l.f.traps.push((q, l.block))
+    l.f.traps.push((r, l.block))
+    l.set_reg(x86.Reg { class: .Gpr, num: x86.RAX, size }, q)
+    l.set_reg(x86.Reg { class: .Gpr, num: x86.RDX, size }, r)
+}
+
+/// Notes a move from `from` to `to`, which has no other effect. See `Purpose`.
+priv fn Lifter.note_move(mut l: Lifter, from: x86.Operand, to: x86.Operand) {
+    let .Reg(r) = to else { return }
+    if r.class != .Gpr { return }
+    // Shifts need their count in `cl`, so copies to there say nothing.
+    let is_copy = from is .Reg(a) && a.class == .Gpr && a.num == x86.RAX && r.num != x86.RCX
+    if r.num == x86.RAX || is_copy { l.rax[l.block].last = .Later }
+    if r.num == x86.RDX { l.rdx[l.block].last = .Later }
+}
+
+/// The shift count in `o` as the processor uses it: modulo the operand's width.
+priv fn Lifter.shift_count(mut l: Lifter, w: World, i: x86.Insn, o: x86.Operand, bits: u8) -> u32 {
+    let whole = l.get(w, i, o)
+    let low = l.f.trunc(8, whole)
+    let limit = l.f.constant(8, bits.to_u64() - 1)
+    let used = l.f.bin(.And, 8, low, limit)
+    l.f.zext(bits, used)
+}
+
+/// `bt` and its relatives. A memory operand with a register index can reach outside it.
+priv fn Lifter.lift_bit(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
+    let to = i.operands[0]
+    let bits = width_of(to)
+    if to is .Mem(_) && i.operands[1] is .Reg(_) { return false }
+    let a = l.get(w, i, to)
+    let raw = l.get(w, i, i.operands[1])
+    let sized = if l.f.node(raw).bits < bits { l.f.zext(bits, raw) } else { l.f.trunc(bits, raw) }
+    let limit = l.f.constant(bits, bits.to_u64() - 1)
+    let index = l.f.bin(.And, bits, sized, limit)
+    let shifted = l.f.bin(.Shr, bits, a, index)
+    let one = l.f.constant(bits, 1)
+    let bit = l.f.bin(.And, bits, shifted, one)
+    let zero = l.f.constant(bits, 0)
+    let carry = l.f.bin(.Ne, 1, bit, zero)
+    let flags = l.f.flags_result(a, carry, ir.NONE)
+    l.set_flags(flags)
+    if name == "bt" { return true }
+    let selected = l.f.bin(.Shl, bits, one, index)
+    let r = match name {
+        "bts" => l.f.bin(.Or, bits, a, selected)
+        "btc" => l.f.bin(.Xor, bits, a, selected)
+        _ => { let kept = l.f.un(.Not, bits, selected); l.f.bin(.And, bits, a, kept) }
+    }
+    l.put(i, to, r)
+    true
+}
+
+/// `movs`, `stos` and `lods` move by one element, or by `rcx` elements with `rep`.
+priv fn Lifter.lift_string(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
+    let memory = if name == "lods" { i.operands[1] } else { i.operands[0] }
+    let size = width_of(memory) / 8
+    let di = l.read(x86.RDI.to_u32())
+    let si = l.read(x86.RSI.to_u32())
+    let step = l.f.constant(64, size.to_u64())
+    let accumulator = x86.Reg { class: .Gpr, num: x86.RAX, size }
+    let advance = step
+    if i.rep != 0 {
+        if name == "lods" { return false }
+        let count = l.read(x86.RCX.to_u32())
+        advance = l.f.bin(.Mul, 64, count, step)
+        // Nothing in C does this for elements wider than a byte, so it is a call to a helper that
+        // the printed prelude defines.
+        let value = if name == "stos" { l.reg(accumulator) } else { si }
+        let known = if name == "movs" { l.f.as_const(count) } else { Option<u64>.None }
+        if known is .Some(n) && w.copied.contains(i.addr) {
+            // Every word of it is an argument.
+            for k in 0..n {
+                let offset = l.f.constant(64, k * size.to_u64())
+                let from = l.f.bin(.Add, 64, si, offset)
+                let to = l.f.bin(.Add, 64, di, offset)
+                let part = l.read_memory(w, from, size * 8)
+                l.store(to, part)
+            }
+        } else {
+            if known is .Some(n) { l.copies.push((i.addr, di, n.wrapping_mul(size.to_u64()))) }
+            l.call_helper("rep_${name}${size * 8}", [di, value, count])
+        }
+        let zero = l.f.constant(64, 0)
+        l.write(x86.RCX.to_u32(), zero)
+    } else if name == "stos" {
+        let value = l.reg(accumulator)
+        l.store(di, value)
+    } else if name == "movs" {
+        let value = l.read_memory(w, si, size * 8)
+        l.store(di, value)
+    } else {
+        let value = l.read_memory(w, si, size * 8)
+        l.set_reg(accumulator, value)
+    }
+    if name != "lods" { let next = l.f.bin(.Add, 64, di, advance); l.write(x86.RDI.to_u32(), next) }
+    if name != "stos" { let next = l.f.bin(.Add, 64, si, advance); l.write(x86.RSI.to_u32(), next) }
+    // Where these registers end up is a side effect, not an argument for the next call.
+    for r in [x86.RCX, x86.RDI, x86.RSI] { l.unread[r] = false }
+    true
+}
+
+/// Calls a function that exists only in the decompiler's output.
+pub fn Lifter.call_helper(mut l: Lifter, name: str, args: Vec<u32>) -> u32 {
+    let index = l.f.calls.len()
+    let node = l.f.fresh(ir.Node { op: .Call, bits: 64, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: index })
+    let helper = l.f.asms.len().to_u32()
+    l.f.asms.push("$name")
+    l.f.calls.push(ir.Call { node, addr: 0, callee: .Helper(helper), args: args.clone(), floats: [], certain: args.len(), certain_floats: 0, written: 0, passed_on: 0, registers: [], on_stack: [], words: 0 })
+    l.push(.Call(node))
+    node
+}
+
+/// Lifts an integer instruction. Returns false if `name` is not one this file knows.
+pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
+    let to = i.operands[0]
+    let from = i.operands[1]
+    let bits = width_of(to)
+    if to is .Reg(r) && r.class != .Gpr && r.class != .High { return false }
+    if from is .Reg(r) && r.class != .Gpr && r.class != .High { return false }
+    match name {
+        "nop" | "endbr64" | "pause" | "cld" | "prefetchnta" | "prefetcht0" | "prefetcht1" | "prefetcht2" | "prefetchw" => ()
+        "mov" | "movabs" => {
+            let v = l.get(w, i, from)
+            l.put(i, to, v)
+            l.note_move(from, to)
+        }
+        "movzx" => { let v = l.get(w, i, from); let r = l.f.zext(bits, v); l.put(i, to, r); l.note_move(from, to) }
+        "movsx" | "movsxd" => { let v = l.get(w, i, from); let r = l.f.sext(bits, v); l.put(i, to, r); l.note_move(from, to) }
+        "movbe" => { let v = l.get(w, i, from); let r = l.f.un(.Bswap, bits, v); l.put(i, to, r) }
+        "movnti" => { let v = l.get(w, i, from); l.put(i, to, v) }
+        "lea" => if from is .Mem(m) {
+            let at = l.address(i, m)
+            let r = l.f.trunc(bits, at)
+            l.put(i, to, r)
+        }
+        "push" => {
+            let v = l.get(w, i, to)
+            let wide = l.f.sext(64, v)
+            l.push_stack(wide)
+        }
+        "pop" => {
+            let v = l.pop_stack()
+            // Any other value can also be somewhere else.
+            if l.f.node(v).op == .Load { l.popped.insert(v) }
+            l.put(i, to, v)
+        }
+        "leave" => {
+            let bp = l.read(x86.RBP.to_u32())
+            l.write(x86.RSP.to_u32(), bp)
+            let v = l.pop_stack()
+            l.write(x86.RBP.to_u32(), v)
+        }
+        "add" => { let a = l.get(w, i, to); let b = l.get(w, i, from); let r = l.lift_add(bits, a, b); l.put(i, to, r) }
+        "sub" | "cmp" => {
+            let a = l.get(w, i, to)
+            let b = l.get(w, i, from)
+            let flags = l.f.flags_sub(a, b, ir.NONE)
+            l.set_flags(flags)
+            if name == "sub" { let r = l.f.bin(.Sub, bits, a, b); l.put(i, to, r) }
+        }
+        "adc" | "sbb" => {
+            let a = l.get(w, i, to)
+            let b = l.get(w, i, from)
+            let r = l.lift_with_carry(bits, a, b, name == "sbb")
+            l.put(i, to, r)
+        }
+        "and" | "or" | "xor" | "test" => {
+            let a = l.get(w, i, to)
+            let b = l.get(w, i, from)
+            let r = l.f.bin(match name { "or" => .Or, "xor" => .Xor, _ => .And }, bits, a, b)
+            let flags = l.f.flags_logic(r)
+            l.set_flags(flags)
+            // `or [rsp], 0` only touches the page.
+            if name == "test" || (to is .Mem(_) && r == a) { return true }
+            l.put(i, to, r)
+        }
+        "inc" | "dec" => {
+            // These leave the carry alone.
+            let carry = l.carry()
+            let a = l.get(w, i, to)
+            let change = l.f.constant(bits, if name == "inc" { std.u64.MAX } else { 1 })
+            let flags = l.f.flags_sub(a, change, carry)
+            let r = l.f.bin(.Sub, bits, a, change)
+            l.set_flags(flags)
+            l.put(i, to, r)
+        }
+        "clc" | "stc" => { let carry = l.f.constant(1, if name == "stc" { 1 } else { 0 }); l.set_carry(carry) }
+        "cmc" => { let old = l.carry(); let carry = l.f.negate(old); l.set_carry(carry) }
+        "neg" => {
+            let a = l.get(w, i, to)
+            let zero = l.f.constant(bits, 0)
+            let flags = l.f.flags_sub(zero, a, ir.NONE)
+            l.set_flags(flags)
+            let r = l.f.un(.Neg, bits, a)
+            l.put(i, to, r)
+        }
+        "not" => { let a = l.get(w, i, to); let r = l.f.un(.Not, bits, a); l.put(i, to, r) }
+        "shl" => l.lift_shift(w, i, .Shl)
+        "shr" => l.lift_shift(w, i, .Shr)
+        "sar" => l.lift_shift(w, i, .Sar)
+        "rol" => l.lift_shift(w, i, .Rol)
+        "ror" => l.lift_shift(w, i, .Ror)
+        "shld" => l.lift_double_shift(w, i, true)
+        "shrd" => l.lift_double_shift(w, i, false)
+        "shlx" | "shrx" | "sarx" => {
+            let a = l.get(w, i, from)
+            let amount = l.shift_count(w, i, i.operands[2], bits)
+            let r = l.f.bin(match name { "shlx" => .Shl, "shrx" => .Shr, _ => .Sar }, bits, a, amount)
+            l.put(i, to, r)
+        }
+        "rorx" => {
+            let a = l.get(w, i, from)
+            let .Imm { value, .. } = i.operands[2] else { return false }
+            let amount = l.f.constant(bits, value.to_u64() & (bits.to_u64() - 1))
+            let r = l.f.bin(.Ror, bits, a, amount)
+            l.put(i, to, r)
+        }
+        "andn" => {
+            let a = l.get(w, i, from)
+            let b = l.get(w, i, i.operands[2])
+            let not = l.f.un(.Not, bits, a)
+            let r = l.f.bin(.And, bits, b, not)
+            let flags = l.f.flags_logic(r)
+            l.set_flags(flags)
+            l.put(i, to, r)
+        }
+        "blsr" | "blsi" | "blsmsk" => {
+            let a = l.get(w, i, from)
+            let zero = l.f.constant(bits, 0)
+            let one = l.f.constant(bits, 1)
+            let other = if name == "blsi" { l.f.un(.Neg, bits, a) } else { l.f.bin(.Sub, bits, a, one) }
+            let r = l.f.bin(if name == "blsmsk" { .Xor } else { .And }, bits, a, other)
+            let carry = l.f.bin(if name == "blsi" { .Ne } else { .Eq }, 1, a, zero)
+            let never = l.f.constant(1, 0)
+            let flags = l.f.flags_result(r, carry, never)
+            l.set_flags(flags)
+            l.put(i, to, r)
+        }
+        "bzhi" => {
+            let a = l.get(w, i, from)
+            let index = l.get(w, i, i.operands[2])
+            let low = l.f.trunc(8, index)
+            let wide = l.f.zext(bits, low)
+            let width = l.f.constant(bits, bits.to_u64())
+            let fits = l.f.bin(.Ult, 1, wide, width)
+            let one = l.f.constant(bits, 1)
+            let amount = l.shift_count(w, i, i.operands[2], bits)
+            let bit = l.f.bin(.Shl, bits, one, amount)
+            let mask = l.f.bin(.Sub, bits, bit, one)
+            let kept = l.f.bin(.And, bits, a, mask)
+            let r = l.f.select(fits, kept, a)
+            let carry = l.f.negate(fits)
+            let never = l.f.constant(1, 0)
+            let flags = l.f.flags_result(r, carry, never)
+            l.set_flags(flags)
+            l.put(i, to, r)
+        }
+        "mulx" => {
+            let a = l.reg(x86.Reg { class: .Gpr, num: x86.RDX, size: bits / 8 })
+            let b = l.get(w, i, i.operands[2])
+            let low = l.f.bin(.Mul, bits, a, b)
+            let high = l.f.bin(.MulHighU, bits, a, b)
+            l.put(i, from, low)
+            l.put(i, to, high)
+        }
+        "rcr" | "rcl" => {
+            let .Imm { value, .. } = from else { return false }
+            if value != 1 { return false }
+            let a = l.get(w, i, to)
+            let carry = l.carry()
+            let wide = l.f.zext(bits, carry)
+            let one = l.f.constant(bits, 1)
+            let last = l.f.constant(bits, bits.to_u64() - 1)
+            let right = name == "rcr"
+            let moved = l.f.bin(if right { .Shr } else { .Shl }, bits, a, one)
+            let brought = if right { l.f.bin(.Shl, bits, wide, last) } else { wide }
+            let r = l.f.bin(.Or, bits, moved, brought)
+            let gone = if right { a } else { l.f.bin(.Shr, bits, a, last) }
+            let bit = l.f.trunc(1, gone)
+            let unknown = l.f.undef(bits)
+            let flags = l.f.flags_result(unknown, bit, ir.NONE)
+            l.set_flags(flags)
+            l.put(i, to, r)
+        }
+        "cpuid" => {
+            let a = l.reg(x86.Reg { class: .Gpr, num: x86.RAX, size: 4 })
+            let c = l.reg(x86.Reg { class: .Gpr, num: x86.RCX, size: 4 })
+            let leaf = l.f.zext(64, a)
+            let part = l.f.zext(64, c)
+            for (register, which) in [(x86.RAX, "cpuid_a"), (3u8, "cpuid_b"), (x86.RCX, "cpuid_c"), (x86.RDX, "cpuid_d")] {
+                let r = l.f.packed(which, leaf, part, ir.NONE)
+                l.write(register.to_u32(), r)
+            }
+        }
+        "rdsspq" => { let old = l.get(w, i, to); let v = l.f.packed("shadow_stack", old, ir.NONE, ir.NONE); l.put(i, to, v) }
+        "xgetbv" => {
+            let c = l.reg(x86.Reg { class: .Gpr, num: x86.RCX, size: 4 })
+            let index = l.f.zext(64, c)
+            for (register, which) in [(x86.RAX, "xgetbv_low"), (x86.RDX, "xgetbv_high")] {
+                let r = l.f.packed(which, index, ir.NONE, ir.NONE)
+                l.f.traps.push((r, l.block))
+                l.write(register.to_u32(), r)
+            }
+        }
+        "imul" => {
+            if i.count == 1 { l.lift_wide_multiply(w, i, true); return true }
+            let a = l.get(w, i, if i.count == 3 { from } else { to })
+            let b = l.get(w, i, if i.count == 3 { i.operands[2] } else { from })
+            let r = l.f.bin(.Mul, bits, a, b)
+            let high = l.f.bin(.MulHighS, bits, a, b)
+            let last = l.f.constant(bits, bits.to_u64() - 1)
+            let expected = l.f.bin(.Sar, bits, r, last)
+            let lost = l.f.bin(.Ne, 1, high, expected)
+            let unknown = l.f.undef(bits)
+            let flags = l.f.flags_result(unknown, lost, lost)
+            l.set_flags(flags)
+            l.put(i, to, r)
+        }
+        "mul" => l.lift_wide_multiply(w, i, false)
+        "div" => l.lift_divide(w, i, false)
+        "idiv" => l.lift_divide(w, i, true)
+        "cdqe" | "cwde" | "cbw" => {
+            let size: u8 = match name { "cdqe" => 8, "cwde" => 4, _ => 2 }
+            let a = l.reg(x86.Reg { class: .Gpr, num: x86.RAX, size: size / 2 })
+            let r = l.f.sext(size * 8, a)
+            l.set_reg(x86.Reg { class: .Gpr, num: x86.RAX, size }, r)
+        }
+        "cqo" | "cdq" | "cwd" => {
+            let size: u8 = match name { "cqo" => 8, "cdq" => 4, _ => 2 }
+            let a = l.reg(x86.Reg { class: .Gpr, num: x86.RAX, size })
+            let last = l.f.constant(size * 8, size.to_u64() * 8 - 1)
+            let r = l.f.bin(.Sar, size * 8, a, last)
+            l.set_reg(x86.Reg { class: .Gpr, num: x86.RDX, size }, r)
+        }
+        "bswap" => { let a = l.get(w, i, to); let r = l.f.un(.Bswap, bits, a); l.put(i, to, r) }
+        "bsf" | "bsr" | "tzcnt" | "lzcnt" | "popcnt" => {
+            let a = l.get(w, i, from)
+            let zero = l.f.constant(bits, 0)
+            let empty = l.f.bin(.Eq, 1, a, zero)
+            let found = l.f.un(match name { "popcnt" => .PopCount, "bsf" | "tzcnt" => .LowBit, _ => .HighBit }, bits, a)
+            let width = l.f.constant(bits, bits.to_u64())
+            let r = match name {
+                "tzcnt" => l.f.select(empty, width, found)
+                "lzcnt" => {
+                    let last = l.f.constant(bits, bits.to_u64() - 1)
+                    let leading = l.f.bin(.Sub, bits, last, found)
+                    l.f.select(empty, width, leading)
+                }
+                _ => found
+            }
+            // `bsf` and `bsr` set the zero flag for a zero source; the counting forms set carry.
+            let counts = name == "tzcnt" || name == "lzcnt"
+            let flags = l.f.flags_result(if counts { r } else { a }, if counts { empty } else { ir.NONE }, ir.NONE)
+            l.set_flags(flags)
+            l.put(i, to, r)
+        }
+        "bt" | "bts" | "btr" | "btc" => return l.lift_bit(w, i, name)
+        "xchg" => {
+            // `xchg ax, ax` is how assemblers write a two-byte no-op.
+            if to == from { return true }
+            let a = l.get(w, i, to)
+            let b = l.get(w, i, from)
+            l.put(i, to, b)
+            l.put(i, from, a)
+        }
+        "xadd" => {
+            let a = l.get(w, i, to)
+            let b = l.get(w, i, from)
+            let r = l.lift_add(bits, a, b)
+            l.put(i, from, a)
+            l.put(i, to, r)
+        }
+        "cmpxchg" => {
+            let accumulator = x86.Reg { class: .Gpr, num: x86.RAX, size: bits / 8 }
+            let old = l.get(w, i, to)
+            let expected = l.reg(accumulator)
+            let new = l.get(w, i, from)
+            let flags = l.f.flags_sub(expected, old, ir.NONE)
+            let same = l.f.bin(.Eq, 1, expected, old)
+            let stored = l.f.select(same, new, old)
+            l.set_flags(flags)
+            l.put(i, to, stored)
+            l.set_reg(accumulator, old)
+        }
+        "movs" | "stos" | "lods" => return l.lift_string(w, i, name)
+        _ => {
+            if cfg.condition_code(name, "set") is .Some(cc) {
+                let flags = l.read(FLAGS)
+                let c = l.f.condition(cc, flags)
+                let r = l.f.zext(8, c)
+                l.put(i, to, r)
+                l.note_move(from, to)
+                return true
+            }
+            if cfg.condition_code(name, "cmov") is .Some(cc) {
+                let flags = l.read(FLAGS)
+                let c = l.f.condition(cc, flags)
+                let a = l.get(w, i, to)
+                let b = l.get(w, i, from)
+                let r = l.f.select(c, b, a)
+                l.put(i, to, r)
+                return true
+            }
+            return false
+        }
+    }
+    true
+}
+
+/// More bytes than this below an array of variable length are another array.
+priv const MOST_ARGUMENT_ROOM: u64 = 512
+
+/// Makes sense of an instruction that moved the stack pointer from `before` by an amount that only
+/// the running program knows: it made room for an array of variable length, or called `alloca`.
+pub fn Lifter.grow_stack(mut l: Lifter, before: u32, addr: u64) {
+    let now = l.read(x86.RSP.to_u32())
+    let n = l.f.node(now)
+    // It may also be back at the last array, or where paths with and without one met.
+    if n.op == .Frame || l.arrays.contains(now) || now == l.f.resolve(before) || (n.op == .Phi && l.f.phis[n.imm].variable == x86.RSP.to_u32()) { return }
+    if l.rooms.contains(addr) { return }
+    if n.op == .Phi { l.open_tops.push((now, addr)); return }
+    // Back to where it was before the first array, which the function kept on the stack.
+    if l.f.spilled(now) is .Some(top) && l.f.node(top).op == .Frame { l.write(x86.RSP.to_u32(), top); return }
+    let size = l.f.bin(.Sub, 64, before, now)
+    if l.f.reaches(size, now) || l.f.mentions_frame(size) { l.lost_stack.push(addr); return }
+    let array = l.call_helper("__builtin_alloca", [size])
+    l.arrays.push(array)
+    if !l.moves_up(now) { l.lost_stack.push(addr) }
+    // Copies of the new stack pointer are pointers to the array. Another path may make room for its
+    // own array of the same size, at the same address.
+    l.grown.push((l.f.resolve(now), array, addr))
+    let from = l.f.resolve(now)
+    l.rename(from, array)
+}
+
+/// The code can use the address of an array before it moves the stack pointer there. Moves the call
+/// that was just added for the array in front of whatever uses the address `from`. Returns false if
+/// that is in another block.
+priv fn Lifter.moves_up(mut l: Lifter, from: u32) -> bool {
+    for b in 0..l.f.blocks.len() {
+        let first = Option<u64>.None
+        for k in 0..l.f.blocks[b].stmts.len() {
+            if first is .None && l.f.mentions(l.f.blocks[b].stmts[k], from) { first = .Some(k) }
+        }
+        let Some(at) = first else { continue }
+        if b != l.block { return false }
+        let last = l.f.blocks[b].stmts.len() - 1
+        if at >= last { continue }
+        let call = l.f.blocks[b].stmts[last]
+        for k in 0..last - at { l.f.blocks[b].stmts[last - k] = l.f.blocks[b].stmts[last - k - 1] }
+        l.f.blocks[b].stmts[at] = call
+    }
+    true
+}
+
+/// Whether `s` uses the value `id`.
+priv fn ir.Func.mentions(f: ir.Func, s: ir.Stmt, id: u32) -> bool {
+    match s {
+        .Load(at) => f.reaches(f.node(at).a, id)
+        .Store { addr, value } => f.reaches(addr, id) || f.reaches(value, id)
+        .Call(at) => { for a in f.operands(at) { if f.reaches(a, id) { return true } }; false }
+        .Asm(_) => false
+    }
+}
+
+/// Whether the stack pointer can be at `id`: in the frame, at an array, or at either.
+priv fn Lifter.is_top(l: Lifter, id: u32) -> bool {
+    let at = l.f.resolve(id)
+    let n = l.f.nodes[at]
+    if n.op == .Frame || (n.op == .Phi && l.f.phis[n.imm].variable == x86.RSP.to_u32()) { return true }
+    for a in l.arrays { if l.f.resolve(a) == at { return true } }
+    false
+}
+
+/// Replaces the address of an array as the code computed it by the array.
+pub fn Lifter.settle(mut l: Lifter) {
+    let count: Map<u32, u64> = Map.new()
+    for (from, _, _) in l.grown { count.insert(from, (count.get_cloned(from) ?? 0) + 1) }
+    for (from, array, _) in l.grown.clone() { if count.get_cloned(from) == .Some(1) { l.f.replace(from, array) } }
+    l.f.settle()
+}
+
+/// Notes where it is still not clear what the stack pointer is.
+pub fn Lifter.check_stack(mut l: Lifter) {
+    for (top, at) in l.open_tops { if !l.is_top(top) { l.lost_stack.push(at) } }
+    if l.grown.len() == 0 { return }
+    let live = l.f.live()
+    for (from, _, at) in l.grown.clone() { if live[from] && l.f.resolve(from) == from && !l.lost_stack.contains(at) { l.lost_stack.push(at) } }
+}
+
+/// Makes arrays of variable length larger where the function also uses the memory just below them,
+/// to leave arguments for calls. Returns how far below the frame it does so on paths without one.
+priv fn make_room_below(mut f: ir.Func) -> i64 {
+    let live = f.live()
+    let room: Map<u32, u64> = Map.new()
+    let lowest: i64 = 0
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if !live[i] || f.resolve(i.to_u32()) != i.to_u32() || n.op != .Add { continue }
+        let .Some(k) = f.as_const(n.b) else { continue }
+        let below = (0u64).wrapping_sub(k)
+        if below == 0 || below > MOST_ARGUMENT_ROOM { continue }
+        let work: Vec<u32> = [f.resolve(n.a)]
+        let seen: Set<u32> = Set.new()
+        while (try work.pop()).ok() is .Some(at) {
+            if !seen.insert(at) { continue }
+            let base = f.nodes[at]
+            match base.op {
+                .Phi if f.phis[base.imm].variable == x86.RSP.to_u32() => for a in f.phis[base.imm].args { work.push(f.resolve(a)) }
+                .Frame if at != f.resolve(n.a) => if base.imm.to_i64() - below.to_i64() < lowest { lowest = base.imm.to_i64() - below.to_i64() }
+                .Call if f.array_size(at) != ir.NONE => if below > (room.get_cloned(at) ?? 0) { room.insert(at, below) }
+                _ => ()
+            }
+        }
+    }
+    if room.len() == 0 { return lowest }
+    for at in room.keys() {
+        let more = ((room.get_cloned(at) ?? 0) + 15) & ~15u64
+        let index = f.nodes[at].imm
+        let extra = f.constant(64, more)
+        let size = f.bin(.Add, 64, f.calls[index].args[0], extra)
+        f.calls[index].args[0] = size
+        let whole = f.fresh(f.nodes[at])
+        f.calls[index].node = whole
+        for b in 0..f.blocks.len() {
+            for k in 0..f.blocks[b].stmts.len() { if f.blocks[b].stmts[k] is .Call(id) && f.resolve(id) == at { f.blocks[b].stmts[k] = .Call(whole) } }
+        }
+        let start = f.bin(.Add, 64, whole, extra)
+        f.replace(at, start)
+    }
+    f.settle()
+    lowest
+}
+
+/// Compilers reserve whole pages first and the rest of an array after that. Makes one array of the two.
+priv fn merge_arrays(mut f: ir.Func) {
+    let changed = false
+    for b in 0..f.blocks.len() {
+        for k in 0..f.blocks[b].stmts.len() {
+            let id = if f.blocks[b].stmts[k] is .Call(call) { f.resolve(call) } else { continue }
+            let pages = f.array_size(id)
+            if pages == ir.NONE { continue }
+            let n = f.node(pages)
+            if n.op != .And || !f.is_const(n.b, 0xffff_ffff_ffff_f000) { continue }
+            let .Some((block, at)) = f.next_array(b.to_u32(), k + 1) else { continue }
+            let rest = if f.blocks[block].stmts[at] is .Call(call) { f.resolve(call) } else { continue }
+            let size = f.array_size(rest)
+            let m = f.node(size)
+            if m.op == .Zext { m = f.node(m.a) }
+            let .Some(mask) = if m.op == .And { f.as_const(m.b) } else { Option<u64>.None } else { continue }
+            let low = f.trunc(m.bits, n.a)
+            if (mask >> 12) != 0 || low != f.resolve(m.a) { continue }
+            let both = f.constant(64, 0xffff_ffff_ffff_f000 | mask)
+            let whole = f.bin(.And, 64, f.resolve(n.a), both)
+            let index = f.nodes[id].imm
+            let array = f.fresh(f.nodes[id])
+            f.calls[index].args[0] = whole
+            f.calls[index].node = array
+            f.blocks[b].stmts[k] = .Call(array)
+            let _ = try f.blocks[block].stmts.remove(at)
+            let middle = f.bin(.Add, 64, array, size)
+            f.replace(rest, array)
+            f.replace(id, middle)
+            changed = true
+        }
+    }
+    if changed { f.settle() }
+}
+
+/// The size of the array that the call `id` makes room for, or `ir.NONE` if it does something else.
+priv fn ir.Func.array_size(f: ir.Func, id: u32) -> u32 {
+    let call: view ir.Call = f.calls[f.node(id).imm]
+    if call.callee is .Helper(name) && f.asms[name] == "__builtin_alloca" { f.resolve(call.args[0]) } else { ir.NONE }
+}
+
+/// Where the next array is made after statement `k` of `block`, if no other call happens on the way.
+priv fn ir.Func.next_array(f: ir.Func, block: u32, k: u64) -> Option<(u32, u64)> {
+    let b = block
+    let from = k
+    for _ in 0..4 {
+        for i in from..f.blocks[b].stmts.len() {
+            match f.blocks[b].stmts[i] {
+                .Call(id) => return if f.array_size(id) != ir.NONE { .Some((b, i)) } else { .None }
+                .Asm(_) => return .None
+                _ => ()
+            }
+        }
+        let .Jump(to) = f.blocks[b].end else { return .None }
+        if f.blocks[to].preds.len() != 1 { return .None }
+        b = to
+        from = 0
+    }
+    .None
+}
+
+priv fn ir.Func.reaches(f: ir.Func, from: u32, to: u32) -> bool {
+    let work: Vec<u32> = [from]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let id = f.resolve(raw)
+        if id == f.resolve(to) { return true }
+        if seen.insert(id) { for a in f.operands(id) { work.push(a) } }
+    }
+    false
+}
+
+priv fn ir.Func.mentions_frame(f: ir.Func, id: u32) -> bool {
+    for a in f.parts_of(id) { if f.nodes[a].op == .Frame { return true } }
+    false
+}
+
+priv fn Lifter.push_stack(mut l: Lifter, value: u32) {
+    let sp = l.read(x86.RSP.to_u32())
+    let eight = l.f.constant(64, 8)
+    let new = l.f.bin(.Sub, 64, sp, eight)
+    l.write(x86.RSP.to_u32(), new)
+    l.store(new, value)
+    // Below an array of variable length, C has no memory for this. A call may take it from here.
+    if l.f.node(new).op != .Frame { l.pushed.push((new, l.f.resolve(value))) }
+}
+
+priv fn Lifter.pop_stack(mut l: Lifter) -> u32 {
+    let sp = l.read(x86.RSP.to_u32())
+    let value = l.load(sp, 64)
+    let eight = l.f.constant(64, 8)
+    let new = l.f.bin(.Add, 64, sp, eight)
+    l.write(x86.RSP.to_u32(), new)
+    value
+}

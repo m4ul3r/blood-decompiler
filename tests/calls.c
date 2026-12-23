@@ -1,0 +1,339 @@
+// Calls, stack frames, jump tables and data layouts that once came out wrong, for tools/roundtrip.py:
+// see roundtrip.c for what the `//@` lines mean.
+#include <stdarg.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+#define KEEP __attribute__((noinline))
+#define RARE __attribute__((noinline, cold))
+
+// The caller knows which registers a recursive function leaves alone, and keeps values in them.
+static KEEP int depth(int n) { return n <= 0 ? 0 : 1 + depth(n - 1 - (n & 1)); }
+//@ i64 keeps_over_recursion i32 i64 i64
+KEEP long keeps_over_recursion(int n, long a, long b) { long c = a * 3 + b; int d = depth(n & 31); return c * d + a - b; }
+
+// More named parameters than there are registers, and then the rest.
+static KEEP long sum_rest(int a, int b, int c, int d, int e, int f, int g, int count, ...) {
+    va_list rest;
+    va_start(rest, count);
+    long sum = a - b + c - d + e - f + g;
+    for (int i = 0; i < count; i++) sum = sum * 3 + va_arg(rest, int);
+    va_end(rest);
+    return sum;
+}
+//@ i64 many_named i32 i32 i32
+KEEP long many_named(int a, int b, int c) { return sum_rest(a, b, c, a ^ b, b ^ c, a & c, 7, a & 3, b, c, a); }
+
+static KEEP double sum_mixed(const char *kinds, ...) {
+    va_list rest;
+    va_start(rest, kinds);
+    double sum = 0;
+    for (; *kinds; kinds++) sum = sum * 0.5 + (*kinds == 'i' ? va_arg(rest, int) : *kinds == 'l' ? (double)va_arg(rest, long) : va_arg(rest, double));
+    va_end(rest);
+    return sum;
+}
+//@ f64 mixed_rest i32 f64 i64
+KEEP double mixed_rest(int a, double b, long c) { return sum_mixed("idlddid", a, b, c, b * 2, b - 1, a + 1, 0.25) + sum_mixed("i", a); }
+
+// A structure passed by value lies on the stack, in front of other arguments.
+struct wide { long a, b, c; int d; };
+static KEEP long by_value(int k, struct wide s, long tail) { return k * s.a + s.b - s.c * 2 + s.d + tail; }
+//@ i64 pass_by_value i64 i64 i32
+KEEP long pass_by_value(long a, long b, int k) { struct wide s = { a, b, a ^ b, k }; return by_value(k, s, a - b) + s.d; }
+static KEEP long eight_and_struct(long a, long b, long c, long d, long e, long f, long g, struct wide s, int h) { return a - b + c - d + e - f + g * s.a - s.d + h; }
+//@ i64 struct_among_arguments i64 i64 i32
+KEEP long struct_among_arguments(long a, long b, int k) { struct wide s = { b, a, k, k + 1 }; return eight_and_struct(a, b, k, 4, a + 5, b + 6, 7, s, k ^ 8); }
+
+// Only the callers know how large it is.
+struct large { int v[12]; long rest; };
+static KEEP long by_index(struct large s, int k) { long sum = s.rest; for (int i = 0; i < 12; i++) sum = sum * 3 + s.v[(i + k) & 7]; return sum + s.v[(k & 3) + 8]; }
+//@ i64 indexed_struct i32 i32 i32*
+KEEP long indexed_struct(int k, int a, const int *p) { struct large s; for (int i = 0; i < 12; i++) s.v[i] = p[i] - a; s.rest = k; return by_index(s, a) - by_index(s, k); }
+struct gaps { long first; long unset; int last[4]; };
+static KEEP long skips_gaps(struct gaps s, int k) { return s.first * 3 - s.last[k & 3]; }
+//@ i64 struct_with_gaps i32 i64
+KEEP long struct_with_gaps(int k, long a) { struct gaps s; s.first = a; for (int i = 0; i < 4; i++) s.last[i] = k * (i + 1); return skips_gaps(s, k) + skips_gaps(s, k + 1); }
+struct huge { u8 v[600]; int count; };
+static KEEP long by_far(struct huge s, int k) { long sum = 0; for (int i = 0; i < s.count; i++) sum = sum * 7 + s.v[(i * k) & 511]; return sum; }
+//@ i64 huge_struct i32 u8*
+KEEP long huge_struct(int k, const u8 *p) { struct huge s; for (int i = 0; i < 600; i++) s.v[i] = p[i & 63] + i; s.count = 40; return by_far(s, k); }
+
+// Arguments below an array whose size is only known at run time.
+static KEEP long eight(const int *v, int n, long c, long d, long e, long f, long g, long h) { long s = c - d + e - f + g * 3 - h; for (int i = 0; i < n; i++) s = s * 5 + v[i]; return s; }
+//@ i64 below_array i32 i32*
+KEEP long below_array(int n, const int *p) {
+    int size = (n & 15) + 1;
+    int own[size];
+    for (int i = 0; i < size; i++) own[i] = p[i] ^ n;
+    return eight(own, size, n, p[0], p[1], p[2], p[3], n + 1) + own[size - 1];
+}
+
+// The upper half of the register counts, because the caller knows that it is 0.
+static KEEP u32 low_half(u64 v) { return (u32)(v * 0x9e3779b97f4a7c15ul >> 29); }
+//@ u64 widens_result u64
+KEEP u64 widens_result(u64 v) { return low_half(v) + (1ul << 33); }
+
+// A number that goes from one call straight to the next, past a pointer.
+static KEEP float ratio(int a, int b) { return (float)a / (float)(b | 1); }
+static KEEP void put(float *to, int at, float v) { to[at & 3] += v; }
+//@ f32 passes_result i32 i32 f32*
+KEEP float passes_result(int a, int b, float *to) { put(to, a, ratio(a, b)); put(to, b, ratio(b, a)); return to[a & 3]; }
+
+// Both halves of a result, one of them kept over another call.
+struct pair { long first, second; };
+static KEEP struct pair split(long v, long by) { struct pair p = { v / by, v % by }; return p; }
+//@ i64 keeps_second i64 i64
+KEEP long keeps_second(long a, long b) { struct pair p = split(a, (b & 1023) + 1), q = split(b, (p.second & 7) + 1); return p.second * 3 + q.first - q.second; }
+
+// Functions that a pointer selects, with numbers of both kinds.
+static KEEP double blend(double a, int k, double b) { return a * k + b; }
+static KEEP double other_blend(double a, int k, double b) { return b - a / (k | 1); }
+static KEEP double apply(double (*f)(double, int, double), double a, double b, int k) { return f(a, k, b) + f(b, k + 1, a); }
+//@ f64 applies i32 f64 f64
+KEEP double applies(int k, double a, double b) { return apply(k & 1 ? blend : other_blend, a, b, k); }
+
+// The program can change this table, so jumping through it is a call and not a `switch`.
+typedef long (*handler)(long, long);
+static KEEP long handle_sum(long a, long b) { return a + b * 3; }
+static KEEP long handle_difference(long a, long b) { return a * 5 - b; }
+static KEEP long handle_first(long a, long b) { (void)b; return a ^ 0x55; }
+static KEEP long handle_logic(long a, long b) { return (a & b) - (a | b); }
+static handler handlers[4] = { handle_sum, handle_difference, handle_first, handle_logic };
+KEEP void set_handler(int k, handler f) { handlers[k & 3] = f; }
+//@ i64 calls_handler i32 i64 i64
+KEEP long calls_handler(int k, long a, long b) { return handlers[k & 3](a, b); }
+
+// Handing over to another function with the same arguments puts those back where they came from.
+typedef long (*taker)(long, long, long, long, long, long, long *, long, int);
+static KEEP long takes_nine(long a, long b, long c, long d, long e, long f, long *g, long h, int i) { return a - b + c - d + e - f + *g * 3 - h + i; }
+static taker next_taker = takes_nine;
+KEEP void set_taker(taker f) { next_taker = f; }
+static KEEP long hands_over(long a, long b, long c, long d, long e, long f, long *g, long h, int i) {
+    if (*g < h) {
+        do { if (a > 9) return takes_nine(i, h, a, b, c, d, g, e, 1); *g += 1 + (i & 7); a += *g & 1; } while (*g < h);
+    }
+    return next_taker(a, b, c, d, e, f, g, h, i);
+}
+//@ i64 calls_through i32 i64 i64
+KEEP long calls_through(int i, long a, long b) { long g = i & 15; return hands_over(a & 7, b, a, a ^ b, b - 1, a + 2, &g, (b & 31) + 3, i) + g; }
+
+// Only the caller shows that this one has any arguments on the stack.
+static KEEP long wraps(long a, long b, long c, long d, long e, long f, long *g, long h, int i) { return next_taker(a, b, c, d, e, f, g, h, i); }
+//@ i64 calls_wrapper i32 i64 i64
+KEEP long calls_wrapper(int i, long a, long b) { long g = i & 15; return wraps(a, b, i, a ^ b, b - 1, a + 2, &g, b & 31, i) + g; }
+
+// One global number that is read with either sign.
+static short level;
+static KEEP int above(int k) { return level > k; }
+static KEEP u32 as_unsigned(void) { return (u16)level; }
+//@ i64 both_signs i32 i32
+KEEP long both_signs(int a, int k) { level = (short)a; return above(k) * 100000l + as_unsigned(); }
+
+// Indexes below 0 in 64 bits, and unsigned ones that wrap in 32.
+//@ i64 before_pointer i32* i32
+KEEP long before_pointer(const int *p, int k) { const int *q = p + 9; long s = 0; for (long i = -8 - (k & 1); i < 0; i++) s = s * 3 + q[i]; return s; }
+//@ i64 wrapping_index i32* u32
+KEEP long wrapping_index(const int *p, u32 k) { u32 at = 4 - (k & 3); return p[(u32)(at - 1)] - p[at + 5] + p[(u64)at * 2]; }
+
+//@ i64 sign_bits i64
+KEEP long sign_bits(long v) { return ((signed char)v >> 7) + ((long)(short)(v >> 8) >> 15) * 3 + ((long)((u64)v << 40) >> 63) * 5; }
+//@ i64 double_minus i32 i64
+KEEP long double_minus(int k, long v) { long t = -(long)(k < 1); return v - -t; }
+
+// Cases far from 0, below it, and in a part of a byte's range that only the callers ensure.
+static volatile int far_start = 0x40081230;
+//@ i32 far_cases i32 i32
+KEEP int far_cases(int k, int a) {
+    switch (far_start + (k & 15)) {
+    case 0x40081230: return a * 3;
+    case 0x40081231: return a ^ 77;
+    case 0x40081232: return a - 9;
+    case 0x40081233: return a | 5;
+    case 0x40081235: return a & 1000;
+    case 0x40081236: return ~a;
+    case 0x40081239: return a / 7;
+    default: return k;
+    }
+}
+//@ i32 negative_cases i32 i32
+KEEP int negative_cases(int k, int a) {
+    switch (k % 8) {
+    case -6: return a * 3;
+    case -5: return a ^ 77;
+    case -4: return a - 9;
+    case -3: return a | 5;
+    case -2: return a & 1000;
+    case -1: return ~a;
+    case 0: return a / 7;
+    default: return k;
+    }
+}
+static KEEP int kind(u8 c, int a) {
+    if (c > 0x2d) return 5;
+    switch (c) {
+    case 0x21: return a * 3;
+    case 0x23: return a ^ 77;
+    case 0x24: return a - 9;
+    case 0x26: return a | 5;
+    case 0x27: return a & 1000;
+    case 0x2a: return ~a;
+    case 0x2d: return a / 7;
+    default: return 1;
+    }
+}
+//@ i32 ensured_cases i32 i32
+KEEP int ensured_cases(int k, int a) { return kind((u8)(0x21 + (k & 15)), a) + kind((u8)(0x23 + (k & 7)), a); }
+
+// The compiler moves a case that rarely runs out of the function.
+static RARE long rare(long a) { return a * 11 + 3; }
+//@ i64 rare_case i32 i64 i64
+KEEP long rare_case(int k, long a, long b) {
+    switch (k & 7) {
+    case 0: return a + b;
+    case 1: return a - b;
+    case 2: a = rare(a) ^ b; b = rare(b + a); return a * 3 - b;
+    case 3: return a ^ b;
+    case 4: return a & b;
+    case 5: a = rare(b) + a; break;
+    case 6: return a | b;
+    }
+    return a * 7 - b;
+}
+
+// A loop around a `switch`: at first, only the case for the first round is known.
+//@ i64 cases_in_loop i32 i32 i32*
+KEEP long cases_in_loop(int a, int b, const int *p) {
+    u8 x = 1;
+    u16 y = 1, z = 1;
+    for (int i = 0; i < 16; i++) {
+        switch (i & 7) {
+        case 2: z ^= (a * (b ? i : b)) > 1; // fallthrough
+        case 4: x ^= -a; // fallthrough
+        case 5: y += p[a & 15] | 1; // fallthrough
+        case 6: break;
+        case 7: y = y ? a : z; // fallthrough
+        default: y |= ((int8_t)p[a & 15] & z) - (b == p[x & 15]);
+        }
+    }
+    return p[y & 15] * 0x7ffl + z;
+}
+
+// An interpreter jumps from each of its cases, through a table that covers every byte.
+//@ i64 threaded u8* i64
+KEEP long threaded(const u8 *code, long a) {
+    static const void *const targets[256] = { [0 ... 40] = &&add, [41 ... 90] = &&twice, [91 ... 97] = &&less, [98 ... 99] = &&swap, [100 ... 200] = &&flip, [201 ... 254] = &&skip, [255] = &&end };
+    const u8 *last = code + 60;
+    long b = 1;
+#define NEXT do { if (code >= last) goto end; goto *targets[*code++]; } while (0)
+    NEXT;
+add: a += b; b ^= code[-1]; NEXT;
+twice: a = a * 2 + 1; NEXT;
+less: b -= a < 0 ? 3 : code[-1]; NEXT;
+swap: { long t = a; a = b; b = t; } NEXT;
+flip: a = ~a - *code; NEXT;
+skip: code += 1; NEXT;
+end: return a ^ b * 3;
+#undef NEXT
+}
+
+// Nothing checks the number, because only the callers know that no other can occur.
+static KEEP int order(int op, long a, long b) {
+    if (a == b) { switch (op) { case 0: case 1: case 2: return 1; case 3: return b > 7; case 4: case 5: return 0; default: __builtin_unreachable(); } }
+    switch (op) { case 0: return a < b; case 1: return a <= b; case 2: return a == b; case 3: return a != b; case 4: return a > b; case 5: return a * 3 >= b; default: __builtin_unreachable(); }
+}
+//@ i32 orders i32 i64 i64
+KEEP int orders(int op, long a, long b) { int s = 0; for (int i = 0; i < 6; i++) s = s * 2 + order((int)((u32)(op + i) % 6), a & 15, b & 15); return s; }
+
+// One bit is always set, so nothing checks the number.
+//@ i64 certain_bit i64 i64
+KEEP long certain_bit(long a, long b) { switch ((a | 10) & 7) { case 1: return 9; case 2: return b + 1; case 3: return b ^ a; case 4: return 8; case 6: return b * 3; case 7: return a - b; default: return b; } }
+//@ i64 below_zero i64 i64
+KEEP long below_zero(long a, long b) { switch (a) { case -7: return b + 1; case -6: return b ^ a; case -5: return b * 3; case -4: return a - b; case -3: return b / 3; case -2: return ~b; case -1: return b << 2; case 0: return b >> 3; } return b; }
+
+// Only callers can tell that the upper half of the result matters.
+//@ u64 wide_result i64 i32 i32
+KEEP u64 wide_result(long a, int b, int c) { u32 v = (u32)(a >> (b & 63)); return c ? v << (b & 31) : v; }
+
+// What is loaded here only changes bits that get lost, going around in circles until then.
+//@ u32 lost_bits i32* u32
+KEEP u32 lost_bits(const int *p, u32 a) {
+    u32 v = a;
+    for (int i = 0; i < 3; i++) for (int k = 0; k < 3; k++) { v ^= 0x80000000u * ((v >> (p[i] & 31)) + (a & k)); v -= a >> k; }
+    return v & 15;
+}
+
+// Only the low word of a register goes into the vector, along with whatever was above it before.
+//@ u16 spread_word i8 i32*
+KEEP u16 spread_word(int8_t a, const int *p) {
+    u16 v = p[a & 15] & a;
+    for (int i = 0; i < 16; i++) { if (7 < p[i]) continue; v = a - (u32)-i % 3; }
+    return (u64)(a && v) % 2;
+}
+
+// The second test of an `&&` loads what everything after it depends on. Written out in full, that would
+// triple with every step.
+//@ i32 long_test i32* i32
+KEEP int long_test(int *p, int n) {
+    if (n != 0) {
+        u32 a = p[n & 15];
+#define STEP a = (a ^ (a >> 3)) * (a | 5);
+#define STEPS STEP STEP STEP STEP STEP
+        STEPS STEPS STEPS STEPS
+#undef STEPS
+#undef STEP
+        if (a > 0x70000000) { p[1]--; return 2; }
+    }
+    p[0]++;
+    return 1;
+}
+
+// The compiler doubles a truth value and takes that for the number of the case.
+//@ i32 doubled_index i32 i32 i32*
+KEEP int doubled_index(int a, int b, int *p) {
+    long k = (long)(a != 0) * 2;
+    for (int i = 0; i < 16; i++) p[i] += b / 3 + i * 8;
+    switch (k) { case 0: p[1] = b; return b + 1; case 1: p[2]--; return a * b; case 2: p[3] ^= b; return a - b; case 3: return p[b & 15]; case 4: p[4] = 7; return 4; case 5: return a ^ 77; case 6: p[a & 15]++; return b * 9; }
+    return -1;
+}
+
+// Jumping to a function from an array of structures looks like a jump table with large steps.
+static KEEP int first_size(int *p, const int *q) { *p = q[1] * 3; return 1; }
+static KEEP int second_size(int *p, const int *q) { *p ^= q[0]; return p[3] & 7; }
+static const struct filter { long id; int (*size)(int *, const int *); int fixed[10]; } filters[] = { { 3, 0, { 9 } }, { 5, first_size, { 1 } }, { 7, second_size, { 2 } }, { 1, 0, { 77 } } };
+//@ i32 filter_size i32* i64
+KEEP int filter_size(int *p, long id) {
+    const struct filter *f = 0;
+    for (int k = 0; k < 4; k++) if (filters[k].id == (id & 7)) { f = &filters[k]; break; }
+    if (!f) return 8;
+    if (f->size) return f->size(p, p + 2);
+    *p = f->fixed[0];
+    return 0;
+}
+
+// GCC moves a minus into the divisor, which must not happen to the decompiled form: the smallest number
+// divided by -1 traps.
+//@ i32 minus_quotient i32 i32 i32
+KEEP int minus_quotient(int a, int b, int c) { a = (int)((u32)a << 31); return -((u32)(a / ((b & 3) + 1)) + c); }
+//@ i32 quotient_times i32 i32 i32
+KEEP int quotient_times(int a, int b, int c) { a = (int)((u32)a << 31); return (u32)(a / ((b & 3) + 1)) * -7 + c; }
+
+// Twice a byte takes nine bits.
+//@ u64 doubled_byte u16 i32 i8*
+KEEP u64 doubled_byte(u16 a, int b, const int8_t *p) { u8 v = b || a; v *= b; v += (a ? 0 : 1) ^ p[b & 15]; return (u16)(v + v); }
+
+// Unrolled, every comparison is part of the next one.
+//@ i32 nested_comparisons i32 u32*
+KEEP int nested_comparisons(int v, const u32 *p) { u8 r = v; for (int i = 0; i < 24; i++) r = p[i] > (u32)(r < (u8)p[(i + 1) % 24]); return r; }
+// Vectors whose halves are combined, with the sign made separately.
+//@ i64 combined_halves i64* i32
+KEEP long combined_halves(long *p, int k) { short v = p[k & 15]; for (int i = 0; i < 8; i++) { v += 1; p[k & 7] ^= v * 2; } return p[k & 7]; }
+
+// Pointers that are not aligned, and one to the end of a table.
+struct __attribute__((packed)) entry { u8 kind; const char *name; };
+static const struct entry entries[] = { { 1, "first" }, { 2, "second" }, { 3, "third" }, { 9, "other" } };
+//@ i32 unaligned_names i32
+KEEP int unaligned_names(int k) { const struct entry *e = &entries[(u32)k % 4]; return e->kind * 1000 + e->name[1] + (int)strlen(e->name); }
+static const char *const names[] = { "zero", "one", "two", "three", "four" };
+//@ i32 from_the_end i32
+KEEP int from_the_end(int k) { int n = 0; for (const char *const *p = names + 5; p-- != names;) n = n * 7 + (*p)[k & 1]; return n; }

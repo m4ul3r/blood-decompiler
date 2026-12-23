@@ -1,0 +1,757 @@
+/// Rebuilds structured statements from the control-flow graph.
+///
+/// Blocks are placed by the dominator tree, after Ramsey, "Beyond Relooper" (2022): a block that
+/// several paths reach goes after the statement those paths come from, and any other goes inside
+/// the branch that leads to it. A jump that is not simply "carry on" becomes `break`, `continue`,
+/// `return`, or, when nothing else fits, `goto`.
+namespace emit
+
+@derive(Copy, Eq)
+pub enum Test { Forever, Before, After }
+
+pub enum Tree {
+    /// Variable `to` = the expression for a value.
+    Assign { to: u32, value: u32 }
+    /// One variable to another.
+    Move { to: u32, from: u32 }
+    /// A second result of the call just made.
+    Second { to: u32, value: u32 }
+    Store { addr: u32, value: u32 }
+    /// A call whose result nobody uses.
+    Eval(u32)
+    Asm(u32)
+    If { cond: u32, yes: Vec<Tree>, no: Vec<Tree> }
+    /// `init` and `step` are empty except in a `for` loop, which tests before its body. `index` is
+    /// the loop's place in `Flow.loops`.
+    Loop { check: Test, cond: u32, index: u32, init: Vec<Tree>, step: Vec<Tree>, body: Vec<Tree> }
+    Switch { value: u32, arms: Vec<Arm> }
+    Return(u32)
+    Break
+    Continue
+    Goto(u32)
+    Label(u32)
+    Unresolved(u32)
+}
+
+pub struct Arm { pub values: Vec<u64>, pub is_default: bool, pub body: Vec<Tree> }
+
+/// A statement that `break` or `continue` can refer to.
+@derive(Copy, Eq)
+priv enum Frame { Loop { header: u32, follow: u32 }, Switch { follow: u32 } }
+
+pub struct Builder {
+    pub f: ir.Func
+    pub plan: Plan
+    pub flow: Flow
+    /// Blocks that are being placed somewhere other than where the dominator tree puts them.
+    priv held: Vec<bool>
+    priv placed: Vec<bool>
+    /// Loop headers whose loop has been opened.
+    priv opened: Vec<bool>
+    /// Blocks that only return, which are repeated instead of jumped to.
+    priv returns: Vec<bool>
+    priv frames: Vec<Frame>
+}
+
+/// The statements of `f`.
+pub fn build(move f: ir.Func, move plan: Plan, move flow: Flow) -> (Builder, Vec<Tree>) {
+    let count = f.blocks.len()
+    let b = Builder {
+        f, plan, flow, held: Vec.filled(count, false), placed: Vec.filled(count, false),
+        opened: Vec.filled(count, false), returns: [], frames: [],
+    }
+    for k in 0..count { b.returns.push(b.only_returns(k.to_u32())) }
+    let out: Vec<Tree> = []
+    b.region(0, ir.NONE, mut out)
+    // The dominator tree places every reachable block, so this only catches this file's mistakes:
+    // code must never go missing.
+    for k in 0..count {
+        if b.flow.rank[k] != ir.NONE && !b.placed[k] && !b.returns[k] { b.region(k.to_u32(), ir.NONE, mut out) }
+    }
+    let used: Set<u32> = Set.new()
+    find_gotos(out, mut used)
+    let kept = drop_labels(move out, used)
+    let shaped = b.shape(move kept)
+    (b, shaped)
+}
+
+priv fn Builder.only_returns(b: Builder, block: u32) -> bool {
+    if b.flow.rank[block] == ir.NONE || b.flow.forward[block] < 2 || b.flow.loop_at[block] != ir.NONE { return false }
+    let .Return { value, float, .. } = b.f.blocks[block].end else { return false }
+    for s in b.f.blocks[block].stmts { if s is .Load(id) && !b.plan.live[b.f.resolve(id)] { continue }; return false }
+    // The value has to be known on each way in: one of the block's phis, or something older.
+    for id in [value, float] {
+        if id == ir.NONE { continue }
+        let n = b.f.node(id)
+        if n.op == .Phi || n.op == .Const || b.plan.is_named(b.f.resolve(id)) { continue }
+        return false
+    }
+    !b.plan.before.contains(Point { block, index: 0 })
+}
+
+/// The merge blocks that go after `block`'s own code, in order.
+priv fn Builder.merges(b: Builder, block: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in b.flow.children[block] {
+        if b.held[c] || b.returns[c] || b.placed[c] { continue }
+        if b.flow.forward[c] >= 2 { out.push(c) }
+    }
+    out
+}
+
+/// Places `block` and everything it dominates. Control that falls off the end reaches `next`.
+priv fn Builder.region(mut b: Builder, block: u32, next: u32, mut out: Vec<Tree>) {
+    out.push(.Label(block))
+    b.placed[block] = true
+    let index = b.flow.loop_at[block]
+    if index == ir.NONE || b.opened[block] { b.sequence(block, next, mut out); return }
+    b.opened[block] = true
+    let follow = b.loop_follow(index, next)
+    let moved = follow != ir.NONE && follow != next
+    if moved { b.held[follow] = true }
+    b.frames.push(.Loop { header: block, follow })
+    let body: Vec<Tree> = []
+    b.sequence(block, block, mut body)
+    b.frames.truncate(b.frames.len() - 1)
+    out.push(.Loop { check: .Forever, cond: ir.NONE, index, init: [], step: [], body })
+    if moved {
+        b.held[follow] = false
+        b.region(follow, next, mut out)
+    }
+}
+
+/// Which block to put after a loop: the exit that most looks like the rest of the function.
+priv fn Builder.loop_follow(b: Builder, index: u32, next: u32) -> u32 {
+    let best = next
+    let best_score: u64 = 0
+    let header = b.flow.loops[index].header
+    let latches = b.flow.loops[index].latches.clone()
+    for from in b.flow.order {
+        if !b.flow.loops[index].body[from] { continue }
+        for to in b.f.blocks[from].end.targets() {
+            if b.flow.loops[index].body[to] || b.returns[to] { continue }
+            // Only blocks this loop dominates can be moved, besides the one that follows anyway.
+            if to != next && (!b.flow.dominates(header, to) || b.held[to]) { continue }
+            let score: u64 = 2
+            if from == header { score += 6 }
+            if latches.contains(from) { score += 4 }
+            if to == next { score += 3 } else {
+                let weight = b.flow.weight(to)
+                score += if weight > 8 { 8 } else { weight }
+                // An early `return` inside a loop belongs there.
+                if weight == 1 && b.f.blocks[to].end is .Return { .. } && b.f.blocks[to].stmts.len() == 0 { score -= 2 }
+            }
+            if score > best_score { best_score = score; best = to }
+        }
+    }
+    best
+}
+
+/// A block's statements and how it ends, then the blocks where its branches meet again.
+priv fn Builder.sequence(mut b: Builder, block: u32, next: u32, mut out: Vec<Tree>) {
+    b.statements(block, mut out)
+    let merges = b.merges(block)
+    if b.f.blocks[block].end is .Switch { .. } {
+        b.switch_statement(block, next, merges, mut out)
+        return
+    }
+    b.finish(block, if merges.len() > 0 { merges[0] } else { next }, mut out)
+    for k in 0..merges.len() {
+        let after = if k + 1 < merges.len() { merges[k + 1] } else { next }
+        b.region(merges[k], after, mut out)
+    }
+}
+
+priv fn Builder.compute_before(b: Builder, block: u32, index: u32, mut out: Vec<Tree>) {
+    if b.plan.before.get_cloned(Point { block, index }) is .Some(list) {
+        for id in list { out.push(.Assign { to: b.plan.variable[id], value: id }) }
+    }
+}
+
+priv fn Builder.statements(mut b: Builder, block: u32, mut out: Vec<Tree>) {
+    let count = b.f.blocks[block].stmts.len()
+    for i in 0..count {
+        b.compute_before(block, i.to_u32(), mut out)
+        match b.f.blocks[block].stmts[i] {
+            .Load(raw) => {
+                let id = b.f.resolve(raw)
+                if b.plan.live[id] && b.plan.is_named(id) { out.push(.Assign { to: b.plan.variable[id], value: id }) }
+            }
+            .Call(raw) => {
+                let id = b.f.resolve(raw)
+                // A call's text goes where its first live result does; any other result is taken from
+                // its register afterwards.
+                let written = !b.plan.is_named(id) && !b.is_unused(id)
+                if b.plan.is_named(id) && b.plan.has_uses[id] { out.push(.Assign { to: b.plan.variable[id], value: id }); written = true }
+                for k in b.plan.extras_of(id) {
+                    out.push(if written { .Second { to: b.plan.variable[k], value: k } } else { .Assign { to: b.plan.variable[k], value: k } })
+                    written = true
+                }
+                if !written { out.push(.Eval(id)) }
+            }
+            .Store { addr, value } => out.push(.Store { addr: b.f.resolve(addr), value: b.f.resolve(value) })
+            .Asm(text) => out.push(.Asm(text))
+        }
+    }
+    b.compute_before(block, count.to_u32(), mut out)
+}
+
+/// Whether no expression will contain this call.
+priv fn Builder.is_unused(b: Builder, id: u32) -> bool {
+    !b.plan.has_uses[id]
+}
+
+/// The opposite of a condition, in its simplest form that can be written in the same place.
+///
+/// Equal values are one node, so the simplest form may be a value that has a variable, which is
+/// not assigned yet where `cond` is tested.
+priv fn Builder.opposite(mut b: Builder, cond: u32) -> u32 {
+    let out = b.f.negate(cond)
+    let known = b.plan.reads_of_use(b.f, cond)
+    for r in b.plan.reads_of_use(b.f, out) {
+        if !known.contains(r) { return b.f.fresh(ir.Node { op: .LogicalNot, bits: 1, a: b.f.resolve(cond), b: ir.NONE, c: ir.NONE, imm: 0 }) }
+    }
+    out
+}
+
+/// The assignments that give `to`'s phis their values on the way from `from`.
+///
+/// They happen at once, so an assignment waits until nothing else needs its variable's old value.
+/// If they all wait on each other, one value goes through a temporary.
+priv fn Builder.copies(mut b: Builder, from: u32, to: u32, mut out: Vec<Tree>) {
+    let waiting: Vec<(u32, u32, u32)> = []
+    for (phi, arg) in b.f.incoming(from, to) {
+        let node = b.f.phis[phi].node
+        if !b.plan.live[node] || b.f.nodes[arg].op == .Undef { continue }
+        let target = b.plan.variable[node]
+        if b.plan.is_named(arg) && b.plan.variable[arg] == target { continue }
+        waiting.push((target, arg, ir.NONE))
+    }
+    while waiting.len() > 0 {
+        let chosen = waiting.len()
+        for k in 0..waiting.len() {
+            let blocked = false
+            for other in 0..waiting.len() {
+                if other != k && waiting[other].2 == ir.NONE && b.reads_variable(waiting[other].1, waiting[k].0) { blocked = true }
+            }
+            if !blocked { chosen = k; break }
+        }
+        if chosen == waiting.len() {
+            let first: u64 = 0
+            while waiting[first].2 != ir.NONE { first += 1 }
+            let (target, arg, _) = waiting[first]
+            let temporary = b.plan.variables.len().to_u32()
+            b.plan.variables.push(Variable { members: [arg], bits: b.f.nodes[arg].bits })
+            out.push(.Assign { to: temporary, value: arg })
+            waiting[first] = (target, arg, temporary)
+            continue
+        }
+        let (target, arg, temporary) = waiting[chosen]
+        out.push(if temporary != ir.NONE { .Move { to: target, from: temporary } } else { .Assign { to: target, value: arg } })
+        let _ = try waiting.remove(chosen)
+    }
+}
+
+priv fn Builder.reads_variable(b: Builder, id: u32, variable: u32) -> bool {
+    for r in b.plan.reads_of_use(b.f, id) { if b.plan.variable[r] == variable { return true } }
+    false
+}
+
+/// Goes from one block to another: places the target here, falls through to it, or jumps.
+priv fn Builder.edge(mut b: Builder, from: u32, to: u32, next: u32, mut out: Vec<Tree>) {
+    if b.returns[to] {
+        let .Return { value, float, .. } = b.f.blocks[to].end else { return }
+        let id = if value != ir.NONE { b.f.resolve(value) } else if float != ir.NONE { b.f.resolve(float) } else { ir.NONE }
+        for (phi, arg) in b.f.incoming(from, to) { if id != ir.NONE && b.f.phis[phi].node == id { id = arg; break } }
+        out.push(.Return(id))
+        return
+    }
+    b.copies(from, to, mut out)
+    if b.flow.idom[to] == from && b.flow.forward[to] == 1 && !b.held[to] && !b.placed[to] {
+        b.region(to, next, mut out)
+        return
+    }
+    if to != next { out.push(b.jump(to)) }
+}
+
+priv fn Builder.jump(b: Builder, to: u32) -> Tree {
+    let innermost = true
+    for k in 0..b.frames.len() {
+        match b.frames[b.frames.len() - 1 - k] {
+            .Loop { header, follow } => {
+                if to == header { return .Continue }
+                return if innermost && to == follow { .Break } else { .Goto(to) }
+            }
+            .Switch { follow } => {
+                if innermost && to == follow { return .Break }
+                innermost = false
+            }
+        }
+    }
+    .Goto(to)
+}
+
+priv fn Builder.finish(mut b: Builder, block: u32, next: u32, mut out: Vec<Tree>) {
+    match b.f.blocks[block].end {
+        .Jump(to) => { let target = to; b.edge(block, target, next, mut out) }
+        .Branch { cond, yes, no } => {
+            let c = b.f.resolve(cond)
+            let first = yes
+            let second = no
+            let left: Vec<Tree> = []
+            let right: Vec<Tree> = []
+            b.edge(block, first, next, mut left)
+            b.edge(block, second, next, mut right)
+            out.push(.If { cond: c, yes: left, no: right })
+        }
+        .Return { value, float, .. } => out.push(.Return(if value != ir.NONE { b.f.resolve(value) } else if float != ir.NONE { b.f.resolve(float) } else { ir.NONE }))
+        .Unknown(target) => out.push(.Unresolved(b.f.resolve(target)))
+        .Switch { .. } | .Stop => ()
+    }
+}
+
+priv fn Builder.switch_statement(mut b: Builder, block: u32, next: u32, merges: Vec<u32>, mut out: Vec<Tree>) {
+    let .Switch { value, cases, default } = b.f.blocks[block].end else { return }
+    let tested = b.f.resolve(value)
+    let otherwise = default
+    // The last block where paths meet is what follows the switch. Other meeting points that are
+    // targets themselves are cases that others fall into.
+    let follow = if merges.len() > 0 { merges[merges.len() - 1] } else { next }
+    let targets: Vec<(u32, Vec<u64>)> = []
+    for c in cases {
+        let seen = false
+        for t in 0..targets.len() { if targets[t].0 == c.block { targets[t].1.push(c.value); seen = true } }
+        if !seen { targets.push((c.block, [c.value])) }
+    }
+    if otherwise != ir.NONE {
+        let seen = false
+        for t in targets { if t.0 == otherwise { seen = true } }
+        if !seen { targets.push((otherwise, [])) }
+    }
+    let after: Vec<u32> = []
+    for m in merges {
+        let is_target = false
+        for t in targets { if t.0 == m { is_target = true } }
+        if m == follow || !is_target { after.push(m) }
+    }
+    for m in after { b.held[m] = true }
+    b.frames.push(.Switch { follow: if after.len() > 0 { after[0] } else { next } })
+    let arms: Vec<Arm> = []
+    for t in 0..targets.len() {
+        let to = targets[t].0
+        let body: Vec<Tree> = []
+        b.copies(block, to, mut body)
+        let mine = b.flow.idom[to] == block && !b.held[to] && !b.placed[to] && !b.returns[to]
+        if mine {
+            // A case may run into the next one if entering that one needs no assignments.
+            let below = if t + 1 < targets.len() { targets[t + 1].0 } else { ir.NONE }
+            let falls = below != ir.NONE && b.flow.idom[below] == block && !b.held[below] && !b.placed[below]
+                && !b.returns[below] && b.enters_freely(block, below)
+            b.region(to, if falls { below } else { ir.NONE }, mut body)
+        } else {
+            body.clear()
+            b.edge(block, to, ir.NONE, mut body)
+        }
+        let is_default = to == otherwise
+        if is_default && targets[t].1.len() == 0 && body.len() == 1 && body[0] is .Break { continue }
+        arms.push(Arm { values: targets[t].1.clone(), is_default, body })
+    }
+    b.frames.truncate(b.frames.len() - 1)
+    out.push(.Switch { value: tested, arms })
+    for m in after { b.held[m] = false }
+    for k in 0..after.len() {
+        let below = if k + 1 < after.len() { after[k + 1] } else { next }
+        b.region(after[k], below, mut out)
+    }
+}
+
+/// Whether going from `from` to `to` assigns nothing.
+priv fn Builder.enters_freely(b: Builder, from: u32, to: u32) -> bool {
+    for (phi, arg) in b.f.incoming(from, to) {
+        let node = b.f.phis[phi].node
+        if b.plan.live[node] && !(b.plan.is_named(arg) && b.plan.variable[arg] == b.plan.variable[node]) { return false }
+    }
+    true
+}
+
+/// Turns a simplified loop body into the plainest loop statement that does the same.
+priv fn Builder.push_loop(mut b: Builder, index: u32, move body: Vec<Tree>, mut out: Vec<Tree>) {
+    let made = body
+    if made.len() > 0 && made[made.len() - 1] is .Continue { made.truncate(made.len() - 1) }
+    // A loop that only ends by returning reads better with the `return` after it.
+    if made.len() > 0 && !breaks(made) {
+        for at in [0u64, made.len() - 1] {
+            let result = ir.NONE
+            let cond = ir.NONE
+            if made[at] is .If { cond: c, yes, no } && no.len() == 0 && yes.len() == 1 && yes[0] is .Return(id) { cond = c; result = id }
+            if cond == ir.NONE || (at > 0 && continues(made)) { continue }
+            made[at] = .If { cond, yes: [.Break], no: [] }
+            b.push_loop(index, move made, mut out)
+            out.push(.Return(result))
+            return
+        }
+    }
+    // `while (1) { if (c) break; ... }` is `while (!c) { ... }`.
+    if made.len() > 0 && leaves_when(made[0]) is .Some(cond) {
+        let stay = b.opposite(cond)
+        let _ = try made.remove(0)
+        b.push_test_first(stay, index, move made, mut out)
+        return
+    }
+    // `while (1) { ...; if (c) break; }` is `do { ... } while (!c)`, unless something continues:
+    // that would now run the test.
+    let last = made.len()
+    if last > 0 && leaves_when(made[last - 1]) is .Some(cond) && !continues(made) {
+        let stay = b.opposite(cond)
+        made.truncate(last - 1)
+        if b.enters_when(index, stay) is .Some(top) {
+            b.push_test_first(top, index, move made, mut out)
+        } else {
+            out.push(.Loop { check: .After, cond: stay, index, init: [], step: [], body: made })
+        }
+        return
+    }
+    out.push(.Loop { check: .Forever, cond: ir.NONE, index, init: [], step: [], body: made })
+}
+
+/// The condition under which `t` is just `break`.
+priv fn leaves_when(t: Tree) -> Option<u32> {
+    if t is .If { cond, yes, no } && no.len() == 0 && yes.len() == 1 && yes[0] is .Break { return .Some(cond) }
+    .None
+}
+
+/// Whether anything in `list` breaks out of the loop it is in.
+priv fn breaks(list: Vec<Tree>) -> bool {
+    for t in list {
+        match t {
+            .Break => return true
+            .If { yes, no, .. } => if breaks(yes) || breaks(no) { return true }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Whether anything in `list` continues the loop it is in.
+priv fn continues(list: Vec<Tree>) -> bool {
+    for t in list {
+        match t {
+            .Continue => return true
+            .If { yes, no, .. } => if continues(yes) || continues(no) { return true }
+            .Switch { arms, .. } => for a in arms { if continues(a.body) { return true } }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Adds a loop that tests first, as `for` when a variable is set before it and changed at its end.
+priv fn Builder.push_test_first(b: Builder, cond: u32, index: u32, move body: Vec<Tree>, mut out: Vec<Tree>) {
+    let init: Vec<Tree> = []
+    let step: Vec<Tree> = []
+    let size = body.len()
+    if size > 0 && !continues(body) && body[size - 1] is .Assign { to, value } {
+        let tested = false
+        for r in b.plan.reads_of_use(b.f, cond) { if b.plan.variable[r] == to { tested = true } }
+        let changes = false
+        for r in b.expression_reads(value) { if b.plan.variable[r] == to { changes = true } }
+        let start = if tested && changes { b.find_start(to, out) } else { ir.NONE.to_u64() }
+        if start != ir.NONE.to_u64() {
+            let variable = to
+            let next = value
+            step.push(.Assign { to: variable, value: next })
+            body.truncate(size - 1)
+            if (try out.remove(start)).ok() is .Some(t) { init.push(t) }
+        }
+    }
+    out.push(.Loop { check: .Before, cond, index, init, step, body })
+}
+
+/// What the right-hand side of an assignment of `id` reads.
+priv fn Builder.expression_reads(b: Builder, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if b.plan.is_named(id) { b.plan.reads(b.f, id, mut out) }
+    if out.len() == 0 { return b.plan.reads_of_use(b.f, id) }
+    out
+}
+
+/// Where in `out` variable `to` gets its first value, if that assignment could just as well come
+/// last.
+priv fn Builder.find_start(b: Builder, to: u32, out: Vec<Tree>) -> u64 {
+    let none = ir.NONE.to_u64()
+    let written: Vec<u32> = []
+    for k in 0..out.len() {
+        let at = out.len() - 1 - k
+        let .Assign { to: target, value } = out[at] else { return none }
+        let reads = b.expression_reads(value)
+        if target == to {
+            for r in reads { if written.contains(b.plan.variable[r]) { return none } }
+            // A call or load would move past the assignments in between.
+            return if k == 0 || b.f.nodes[value].op.is_pure() && !touches_memory(b.f, b.plan, value) { at } else { none }
+        }
+        for r in reads { if b.plan.variable[r] == to { return none } }
+        written.push(target)
+    }
+    none
+}
+
+/// Whether the expression for `id` contains a load or a call.
+priv fn touches_memory(f: ir.Func, plan: Plan, id: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work = f.operands(id)
+    while (try work.pop()).ok() is .Some(at) {
+        if plan.is_named(at) || !seen.insert(at) { continue }
+        let op = f.nodes[at].op
+        if op == .Load || op == .Call { return true }
+        work.append_move(f.operands(at))
+    }
+    false
+}
+
+/// For a loop that tests `cond` at its end: the same test for its start, if it is known to hold the
+/// first time.
+///
+/// Compilers turn `while (c)` into `if (c) do ... while (c)`. The two are the same when the test
+/// before the loop is `cond` with each loop variable at its first value.
+priv fn Builder.enters_when(mut b: Builder, index: u32, cond: u32) -> Option<u32> {
+    let header = b.flow.loops[index].header
+    if b.flow.loops[index].latches.len() != 1 || b.flow.forward[header] != 1 { return .None }
+    let latch = b.flow.loops[index].latches[0]
+    let at_top: Map<u32, u32> = Map.new()
+    let at_entry: Map<u32, u32> = Map.new()
+    let outside = ir.NONE
+    for p in b.f.blocks[header].preds { if p != latch && b.flow.rank[p] != ir.NONE { outside = p } }
+    if outside == ir.NONE { return .None }
+    let firsts = b.f.incoming(outside, header)
+    for (phi, next) in b.f.incoming(latch, header) {
+        let node = b.f.phis[phi].node
+        if !b.plan.live[node] { continue }
+        // The value for the next round has to be one that the variable will really hold.
+        at_top.insert(next, node)
+        for (other, first) in firsts { if other == phi { at_entry.insert(next, first) } }
+    }
+    let Some(top) = b.substitute(index, cond, mut at_top) else { return .None }
+    let sizes: Map<u32, u64> = Map.new()
+    if b.text_size(top, mut sizes) > LONGEST_TEST { return .None }
+    let Some(entry) = b.substitute(index, cond, mut at_entry) else { return .None }
+    if b.f.is_const(entry, 1) || b.is_known(entry, outside, header) { return .Some(top) }
+    .None
+}
+
+/// The most operations in a test that moves to the start of its loop. It is written without the
+/// variables that the loop computes for it.
+priv const LONGEST_TEST: u64 = 16
+
+/// How many operations the text for `id` has, counting a value as often as it is written there.
+priv fn Builder.text_size(b: Builder, id: u32, mut known: Map<u32, u64>) -> u64 {
+    let at = b.f.resolve(id)
+    if b.plan.is_named(at) || !b.f.nodes[at].op.is_pure() { return 0 }
+    if known.get_cloned(at) is .Some(size) { return size }
+    let size: u64 = 1
+    for a in b.f.operands(at) { size = size.saturating_add(b.text_size(a, mut known)) }
+    known.insert(at, size)
+    size
+}
+
+/// `id` with values replaced, or `.None` if it needs something else that the loop computes. `with` also
+/// remembers what was done before.
+priv fn Builder.substitute(mut b: Builder, index: u32, id: u32, mut with: Map<u32, u32>) -> Option<u32> {
+    let at = b.f.resolve(id)
+    if with.get_cloned(at) is .Some(new) { return .Some(new) }
+    let n = b.f.nodes[at]
+    match n.op {
+        .Const | .Input | .Frame | .Canary | .Weak => return .Some(at)
+        .Phi => return if b.flow.loops[index].body[b.f.phis[n.imm].block] { .None } else { .Some(at) }
+        .Load | .Call | .CallExtra | .Undef => {
+            // Fine if it was computed before the loop.
+            for block in 0..b.f.blocks.len() {
+                if !b.flow.loops[index].body[block] { continue }
+                for s in b.f.blocks[block].stmts {
+                    match s { .Load(x) | .Call(x) => if b.f.resolve(x) == at { return .None }, _ => () }
+                }
+            }
+            return if n.op == .Load || n.op == .Call { .Some(at) } else { .None }
+        }
+        _ => ()
+    }
+    let parts: [u32; 3] = [n.a, n.b, n.c]
+    for k in 0..3u64 {
+        if parts[k] == ir.NONE { continue }
+        let Some(new) = b.substitute(index, parts[k], mut with) else { return .None }
+        parts[k] = new
+    }
+    let out = b.f.rebuild(ir.Node { a: parts[0], b: parts[1], c: parts[2], ..n })
+    // A value with a variable has to be assigned before the loop, too.
+    if b.plan.is_named(out) && b.plan.place.get_cloned(out) is .Some(block) && b.flow.loops[index].body[block] { return .None }
+    with.insert(at, out)
+    .Some(out)
+}
+
+/// Whether some test on the way to the edge `from -> to` already showed that `cond` holds.
+priv fn Builder.is_known(mut b: Builder, cond: u32, from: u32, to: u32) -> bool {
+    let block = from
+    let into = to
+    loop {
+        if b.f.blocks[block].end is .Branch { cond: c, yes, no } && yes != no {
+            let test_node = c
+            // Before the edge itself, a side counts only if nothing else leads into it.
+            let on_yes = (block == from && yes == into) || (b.flow.forward[yes] == 1 && b.flow.dominates(yes, into))
+            let on_no = (block == from && no == into) || (b.flow.forward[no] == 1 && b.flow.dominates(no, into))
+            if on_yes != on_no {
+                let fact = if on_yes { b.f.resolve(test_node) } else { b.f.negate(test_node) }
+                if b.implies(fact, cond) { return true }
+            }
+        }
+        if block == 0 || b.flow.idom[block] == block { return false }
+        into = block
+        block = b.flow.idom[block]
+    }
+}
+
+/// Whether `fact` shows that `cond` holds.
+priv fn Builder.implies(b: Builder, fact: u32, cond: u32) -> bool {
+    let x = b.f.resolve(fact)
+    let y = b.f.resolve(cond)
+    if x == y { return true }
+    let n = b.f.nodes[x]
+    if n.op == .LogicalAnd { return b.implies(n.a, y) || b.implies(n.b, y) }
+    // `0 < n` shows that `n` is not 0.
+    let m = b.f.nodes[y]
+    if m.op == .Ne && (n.op == .Slt || n.op == .Ult) {
+        let a = b.f.resolve(n.a)
+        let c = b.f.resolve(n.b)
+        let p = b.f.resolve(m.a)
+        let q = b.f.resolve(m.b)
+        return (a == p && c == q) || (a == q && c == p)
+    }
+    false
+}
+
+/// Whether control never runs past the end of `list`.
+priv fn jumps(list: Vec<Tree>) -> bool {
+    if list.len() == 0 { return false }
+    match list[list.len() - 1] {
+        .Return(_) | .Break | .Continue | .Goto(_) | .Unresolved(_) => true
+        .If { yes, no, .. } => jumps(yes) && jumps(no)
+        _ => false
+    }
+}
+
+/// Simplifies `if` statements and loops throughout `list`.
+priv fn Builder.shape(mut b: Builder, move list: Vec<Tree>) -> Vec<Tree> {
+    let out: Vec<Tree> = []
+    for t in move list {
+        match move t {
+            .If { cond, yes, no } => {
+                let yes = b.shape(move yes)
+                let no = b.shape(move no)
+                b.push_if(cond, move yes, move no, mut out)
+            }
+            .Loop { index, body, .. } => {
+                let body = b.shape(move body)
+                b.push_loop(index, move body, mut out)
+            }
+            .Switch { value, arms } => {
+                let made: Vec<Arm> = []
+                for a in move arms {
+                    let Arm { values, is_default, body } = move a
+                    made.push(Arm { values, is_default, body: b.shape(move body) })
+                }
+                out.push(.Switch { value, arms: made })
+            }
+            other => out.push(other)
+        }
+    }
+    out
+}
+
+priv fn Builder.push_if(mut b: Builder, test_node: u32, move left: Vec<Tree>, move right: Vec<Tree>, mut out: Vec<Tree>) {
+    let cond = test_node
+    let yes = left
+    let no = right
+    if yes.len() == 0 {
+        if no.len() == 0 && !calls(b.f, cond) { return }
+        let _ = std.mem.swap(mut yes, mut no)
+        cond = b.opposite(cond)
+    }
+    // A branch that leaves needs no `else`, and the shorter one reads best up front.
+    let leaves = jumps(yes)
+    if jumps(no) && (!leaves || size_of(no) < size_of(yes)) {
+        let _ = std.mem.swap(mut yes, mut no)
+        cond = b.opposite(cond)
+        leaves = true
+    }
+    if leaves && no.len() > 0 {
+        out.push(.If { cond, yes, no: [] })
+        out.append_move(move no)
+        return
+    }
+    // `if (a) { if (b) x; }` is `if (a && b) x;`.
+    if no.len() == 0 && yes.len() == 1 && yes[0] is .If { cond: second, no: inner, .. } && inner.len() == 0 {
+        let both = b.f.bin(.LogicalAnd, 1, cond, second)
+        for t in move yes { if move t is .If { yes: body, .. } { out.push(.If { cond: both, yes: body, no: [] }) } }
+        return
+    }
+    out.push(.If { cond, yes, no })
+}
+
+/// Whether evaluating `id` calls something.
+priv fn calls(f: ir.Func, id: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [f.resolve(id)]
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        let op = f.nodes[at].op
+        if op == .Call { return true }
+        if op != .Phi && op != .Input && op != .CallExtra { work.append_move(f.operands(at)) }
+    }
+    false
+}
+
+priv fn size_of(list: Vec<Tree>) -> u64 {
+    let total: u64 = 0
+    for t in list {
+        total += match t {
+            .Label(_) => 0
+            .If { yes, no, .. } => 1 + size_of(yes) + size_of(no)
+            .Loop { body, .. } => 1 + size_of(body)
+            .Switch { arms, .. } => { let n: u64 = 1; for a in arms { n += size_of(a.body) }; n }
+            _ => 1
+        }
+    }
+    total
+}
+
+priv fn find_gotos(list: Vec<Tree>, mut out: Set<u32>) {
+    for t in list {
+        match t {
+            .Goto(to) => { out.insert(to) }
+            .If { yes, no, .. } => { find_gotos(yes, mut out); find_gotos(no, mut out) }
+            .Loop { body, .. } => find_gotos(body, mut out)
+            .Switch { arms, .. } => for a in arms { find_gotos(a.body, mut out) }
+            _ => ()
+        }
+    }
+}
+
+/// Removes the labels that nothing jumps to.
+priv fn drop_labels(move list: Vec<Tree>, used: Set<u32>) -> Vec<Tree> {
+    let out: Vec<Tree> = []
+    for t in move list {
+        match move t {
+            .Label(b) => if used.contains(b) { out.push(.Label(b)) }
+            .If { cond, yes, no } => out.push(.If { cond, yes: drop_labels(move yes, used), no: drop_labels(move no, used) })
+            .Loop { check, cond, index, init, step, body } => out.push(.Loop { check, cond, index, init, step, body: drop_labels(move body, used) })
+            .Switch { value, arms } => {
+                let made: Vec<Arm> = []
+                for a in move arms {
+                    let Arm { values, is_default, body } = move a
+                    made.push(Arm { values, is_default, body: drop_labels(move body, used) })
+                }
+                out.push(.Switch { value, arms: made })
+            }
+            other => out.push(other)
+        }
+    }
+    out
+}

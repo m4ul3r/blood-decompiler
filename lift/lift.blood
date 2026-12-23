@@ -1,0 +1,332 @@
+/// Lifts a whole function: builds its graph, translates each block, and repeats while that
+/// uncovers new stack variables or jump targets.
+namespace lift
+
+/// A lifted function and what could not be worked out about it.
+pub struct Lifted {
+    pub f: ir.Func
+    pub slots: Vec<Slot>
+    /// Registers that always hold on return what they held on entry.
+    pub kept: Vec<u32>
+    /// See `Lifter.float_lead`.
+    pub float_lead: i64
+    /// See `Lifter.leaves`.
+    pub leaves_rax: bool
+    pub leaves_rdx: bool
+    pub leaves_xmm0: bool
+    /// See `Lifter.popped` and `Lifter.left_over`.
+    pub popped: Set<u32>
+    pub left_over: Set<u32>
+    /// Returns a `long double`.
+    pub extended: bool
+    /// The lowest known value of the stack pointer.
+    pub deepest: i64
+    /// See `Lifter.flagged`.
+    pub flagged: Set<u32>
+    pub variadic: Option<Variadic>
+    pub problems: Vec<str>
+}
+
+/// The registers no path through the function changes.
+priv fn kept_registers(l: Lifter) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for v in 0..X87 {
+        if v == FLAGS || l.exits.len() == 0 { continue }
+        let same = true
+        for values in l.exits { let n = l.f.node(values[v]); if n.op != .Input || n.imm != v.to_u64() { same = false } }
+        if same { out.push(v) }
+    }
+    out
+}
+
+/// Lifts one instruction that is not a jump.
+priv fn Lifter.insn(mut l: Lifter, w: World, i: x86.Insn) {
+    let name: view str = w.tables.name(i.name)
+    l.sets_flags = false
+    if name == "call" { let _ = l.call(w, i, false); return }
+    let moves_stack = gpr64(i.operands[0]) is .Some(4) && i.count == 2 && name != "cmp" && name != "test"
+    let before = if moves_stack { l.read(x86.RSP.to_u32()) } else { ir.NONE }
+    if l.integer(w, i, name) {
+        if moves_stack { l.grow_stack(before, i.addr) }
+        return
+    }
+    if l.vector(w, i, name) || l.x87(w, i, name) { return }
+    l.unmodelled(w, i)
+}
+
+/// The condition of a conditional jump, as a one-bit value.
+priv fn Lifter.branch_condition(mut l: Lifter, w: World, i: x86.Insn, cc: u8) -> u32 {
+    if cc < 16 { let flags = l.read(FLAGS); return l.f.condition(cc, flags) }
+    let counter = l.read(x86.RCX.to_u32())
+    let zero = l.f.constant(64, 0)
+    if cc == cfg.CC_RCX_ZERO { return l.f.bin(.Eq, 1, counter, zero) }
+    if cc == cfg.CC_ECX_ZERO {
+        let low = l.f.trunc(32, counter)
+        let zero = l.f.constant(32, 0)
+        return l.f.bin(.Eq, 1, low, zero)
+    }
+    // `loop` counts down, and its two variants also test the zero flag.
+    let one = l.f.constant(64, 1)
+    let left = l.f.bin(.Sub, 64, counter, one)
+    l.write(x86.RCX.to_u32(), left)
+    let more = l.f.bin(.Ne, 1, left, zero)
+    let name: view str = w.tables.name(i.name)
+    if name == "loop" { return more }
+    let flags = l.read(FLAGS)
+    let equal = l.f.condition(if name == "loope" { 4 } else { 5 }, flags)
+    l.f.bin(.LogicalAnd, 1, more, equal)
+}
+
+/// The empty IR blocks for `g`, with their predecessors. Graph block `n` is IR block `n + 1`.
+priv fn skeleton(g: cfg.Graph) -> Vec<ir.Block> {
+    let out: Vec<ir.Block> = [ir.Block { addr: g.entry, stmts: [], end: .Stop, preds: [] }]
+    for b in g.blocks { out.push(ir.Block { addr: b.start, stmts: [], end: .Stop, preds: [] }) }
+    if g.index.get_cloned(g.entry) is .Some(first) {
+        out[0].end = .Jump(first + 1)
+        out[first.to_u64() + 1].preds.push(0)
+    }
+    for n in 0..g.blocks.len() {
+        for to in g.blocks[n].exit.targets() {
+            if g.index.get_cloned(to) is .Some(t) { out[t.to_u64() + 1].preds.push(n.to_u32() + 1) }
+        }
+    }
+    out
+}
+
+/// Blocks in an order that visits predecessors first where it can.
+priv fn lifting_order(g: cfg.Graph) -> Vec<u32> {
+    let post: Vec<u32> = []
+    let .Some(first) = g.index.get_cloned(g.entry) else { return post }
+    let seen: Vec<bool> = Vec.filled(g.blocks.len(), false)
+    let stack: Vec<(u32, u64)> = [(first, 0)]
+    seen[first] = true
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let (block, at) = stack[top]
+        let targets = g.blocks[block].exit.targets()
+        if at >= targets.len() {
+            post.push(block)
+            stack.truncate(top)
+            continue
+        }
+        stack[top] = (block, at + 1)
+        if g.index.get_cloned(targets[at]) is .Some(next) && !seen[next] {
+            seen[next] = true
+            stack.push((next, 0))
+        }
+    }
+    post.reverse()
+    post
+}
+
+priv fn translate(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgoing) -> Lifter {
+    let l = translate_with(w, g, slots, outgoing, w.register_stack(g))
+    if l.computes_as_assumed() { return l }
+    let registers = RegisterStack.unused()
+    registers.lost = true
+    translate_with(w, g, slots, outgoing, registers)
+}
+
+priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgoing, move registers: RegisterStack) -> Lifter {
+    let l = Lifter.new(skeleton(g), slots.clone(), frame_offsets(w.tables, g))
+    l.outgoing = outgoing.clone()
+    l.own_words = w.words.get_cloned(g.entry) ?? 0
+    for s in slots { if s.offset >= 8 && (s.offset.to_u64() - 8) / 8 >= l.own_words { l.own_words = (s.offset.to_u64() - 8) / 8 + 1 } }
+    l.fixed = w.image.fixed
+    l.f.is_movable = l.fixed.1 == 0
+    l.registers = registers
+    let done: Vec<bool> = Vec.filled(g.blocks.len() + 1, false)
+    done[0] = true
+    l.seal(0)
+    for n in lifting_order(g) {
+        let block = n + 1
+        l.block = block
+        l.unread = [false; 33]
+        l.pushed.clear()
+        l.rooms = argument_rooms(w.tables, g, n)
+        l.enter_x87(n.to_u64())
+        l.seal_ready(done, block)
+        let b = g.blocks[n]
+        let last = b.insns.len()
+        // The jump at the end is handled with the exit.
+        let jumps = match b.exit { .Next(_) | .Stop => false, .Tail(_) => last > 0, _ => true }
+        let body = if jumps && last > 0 { last - 1 } else { last }
+        for k in 0..body { l.insn(w, b.insns[k]) }
+        let end = l.end_of(w, g, n)
+        l.f.blocks[block].end = end
+        done[block] = true
+        for to in b.exit.targets() {
+            if g.index.get_cloned(to) is .Some(t) { l.seal_ready(done, t + 1) }
+        }
+    }
+    l
+}
+
+/// Seals `block` once every predecessor has been lifted.
+priv fn Lifter.seal_ready(mut l: Lifter, done: Vec<bool>, block: u32) {
+    for p in l.f.blocks[block].preds { if !done[p] { return } }
+    l.seal(block)
+}
+
+priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32) -> ir.End {
+    let b = g.blocks[n]
+    match b.exit {
+        .Next(to) | .Jump(to) => {
+            let next = block_at(g, to)
+            // Code after a call that never returns may run past the end of the function.
+            if next == ir.NONE { .Stop } else { .Jump(next) }
+        }
+        .Branch { cc, taken, next } => {
+            let cond = l.branch_condition(w, b.insns[b.insns.len() - 1], cc)
+            let yes = block_at(g, taken)
+            let no = block_at(g, next)
+            if yes == ir.NONE || no == ir.NONE { return .Stop }
+            if yes == no { .Jump(yes) } else { .Branch { cond, yes, no } }
+        }
+        .Table(targets) if targets.len() == 1 => {
+            let i = b.insns[b.insns.len() - 1]
+            let value = l.get(w, i, i.operands[0])
+            l.jump_values.insert(n + 1, value)
+            let only = block_at(g, targets[0])
+            if only == ir.NONE { .Stop } else { .Jump(only) }
+        }
+        .Table(targets) => {
+            let i = b.insns[b.insns.len() - 1]
+            let target = l.get(w, i, i.operands[0])
+            l.jump_values.insert(n + 1, target)
+            let cases: Vec<ir.Case> = []
+            let first = w.first_cases.get_cloned(i.addr) ?? 0
+            for k in 0..targets.len() {
+                let block = block_at(g, targets[k])
+                if block != ir.NONE { cases.push(ir.Case { value: if w.label_jumps.contains(i.addr) { targets[k] } else { first.wrapping_add(k) }, block }) }
+            }
+            .Switch { value: target, cases, default: ir.NONE }
+        }
+        .Return => l.return_end()
+        .Tail(to) => {
+            let addr = if b.insns.len() > 0 { b.insns[b.insns.len() - 1].addr } else { b.start }
+            let _ = l.call_to(w, addr, .Direct(w.image.target_of(to)), true)
+            l.return_end()
+        }
+        .Indirect => {
+            let i = b.insns[b.insns.len() - 1]
+            let import = cfg.import_slot(w.image, i) is .Some(_)
+            if import || w.pointer_tails.contains((g.entry, i.addr)) {
+                let _ = l.call(w, i, true)
+                return l.return_end()
+            }
+            .Unknown(l.get(w, i, i.operands[0]))
+        }
+        .Stop => .Stop
+    }
+}
+
+priv fn Lifter.return_end(mut l: Lifter) -> ir.End {
+    let rax = l.rax[l.block]
+    let rdx = l.rdx[l.block]
+    let xmm0 = l.xmm0[l.block]
+    l.record_exit()
+    let value = l.read(x86.RAX.to_u32())
+    let float = if l.registers.returns { l.extended_result() } else { l.read(XMM_LOW) }
+    let high = l.read(x86.RDX.to_u32())
+    l.rax[l.block] = rax
+    l.rdx[l.block] = rdx
+    l.xmm0[l.block] = xmm0
+    .Return { value, float, high }
+}
+
+priv fn block_at(g: cfg.Graph, addr: u64) -> u32 {
+    if g.index.get_cloned(addr) is .Some(n) { n + 1 } else { ir.NONE }
+}
+
+/// Functions have fewer jump tables nested in each other than this.
+priv const MOST_ROUNDS_OF_JUMPS: u64 = 24
+
+priv fn World.graph(w: World, f: elf.Function) -> cfg.Graph {
+    let g = cfg.build(w.image, w.tables, f, w.hints)
+    skip_probes(w.tables, mut g)
+    g
+}
+
+/// Lifts `f`, resolving its jump tables and callees' signatures along the way.
+pub fn World.lift(mut w: World, f: elf.Function) -> Lifted {
+    let g = w.graph(f)
+    // Each round can resolve jump tables that expose blocks with more of them.
+    let round: u64 = 0
+    loop {
+        round += 1
+        w.learn_callees(g)
+        g = w.graph(f)
+        let first = translate(w, g, [], Outgoing.new())
+        // Calls through a register can turn out to go to a function that was not studied yet.
+        if w.learn_targets(first.f) { continue }
+        first.settle()
+        let slots = find_slots(first.f, [], first.private)
+        let outgoing = outgoing_arguments(mut first)
+        let l = first
+        let rounds: u64 = 0
+        loop {
+            l = translate(w, g, slots, outgoing)
+            l.settle()
+            // A slot reached through a pointer the first pass could not see is memory after all.
+            let kept = drop_aliased(l.f, slots, l.private)
+            // The other way round, pointers that were kept in slots may turn out to go nowhere else.
+            let more = if rounds < 3 { find_slots(l.f, slots, l.private) } else { [] }
+            if kept.len() == slots.len() && more.len() == 0 { break }
+            slots = kept
+            for s in more { slots.push(s) }
+            rounds += 1
+        }
+        // A jump may turn out to have more targets than the ones that are known so far.
+        let targets: Vec<u32> = []
+        for b in l.jump_values.keys() { if l.jump_values.get_cloned(b) is .Some(id) { targets.push(id) } }
+        l.f.drop_unused_bits(targets)
+        let changed = w.resolve_jumps(l, g)
+        if w.find_copied(l) { changed = true }
+        if !changed || round >= MOST_ROUNDS_OF_JUMPS {
+            let trimmed = trim_guesses(w, mut l.f, w.shown_parameters(f.addr), w.pairs.contains(f.addr))
+            w.used.insert(f.addr, trimmed.used)
+            if trimmed.dropped { w.starved.insert(f.addr) }
+            if l.hands_over { w.hands_over.insert(f.addr) }
+            if trimmed.dropped || trimmed.trusted { w.doubtful.insert(f.addr) }
+            if trimmed.trusted && !w.callers.contains(f.addr) { w.trusting.insert(f.addr) }
+            narrow_float_results(mut l.f)
+            l.check_stack()
+            merge_arrays(mut l.f)
+            let lowest = make_room_below(mut l.f)
+            if lowest < l.deepest { l.deepest = lowest }
+            let unnamed = w.name_switches(mut l.f)
+            let variadic = find_variadic(l.f)
+            if variadic is .Some(v) { let shown = v; restore_va_start(mut l.f, mut shown); variadic = .Some(shown) }
+            let problems = g.problems.clone()
+            if l.registers.lost { problems.push("the register stack of the x87 unit could not be traced") }
+            if changed { problems.push("the jump tables did not settle") }
+            for b in unnamed { problems.push("what the switch at the end of block 0x${elf.hex(l.f.blocks[b].addr)} depends on was not found") }
+            for at in l.lost_arguments { problems.push("what the call at 0x${elf.hex(at)} passes on the stack was not found") }
+            for at in l.lost_stack { problems.push("the stack pointer moves in a way that was not understood at 0x${elf.hex(at)}") }
+            for b in g.blocks {
+                let end = if b.insns.len() > 0 { b.insns[b.insns.len() - 1] } else { continue }
+                if b.exit is .Table(_) && w.guessed_tables.contains(end.addr) { problems.push("the number of cases of the switch at 0x${elf.hex(end.addr)} is a guess") }
+                if b.exit is .Next(to) && !g.index.contains(to) && w.tables.name(end.name) != "call" { problems.push("the code at 0x${elf.hex(end.addr)} runs past the end of the function") }
+                if b.exit is .Table(targets) {
+                    let lost = false
+                    for to in targets { if to != NO_CODE && !g.index.contains(to) { lost = true } }
+                    if lost { problems.push("the switch at 0x${elf.hex(end.addr)} has cases in code that was not found") }
+                }
+                if b.exit is .Jump(to) && !g.index.contains(to) { problems.push("the jump at 0x${elf.hex(end.addr)} goes to code that was not found") }
+            }
+            for b in l.f.blocks { if b.end is .Unknown(_) { problems.push("the jump at the end of block 0x${elf.hex(b.addr)} has unknown targets") } }
+            let kept = kept_registers(l)
+            let float_lead = l.float_lead()
+            let leaves_rax = l.leaves(l.rax)
+            let leaves_rdx = l.leaves(l.rdx)
+            let leaves_xmm0 = l.leaves(l.xmm0)
+            let popped: Set<u32> = Set.new()
+            for id in l.popped.items_view() { popped.insert(l.f.resolve(id)) }
+            let flagged: Set<u32> = Set.new()
+            for id in l.flagged.items_view() { flagged.insert(l.f.bare(id)) }
+            return Lifted { f: l.f, slots, kept, float_lead, leaves_rax, leaves_rdx, leaves_xmm0, popped, left_over: l.left_over, extended: l.registers.returns, deepest: l.deepest, flagged, variadic, problems }
+        }
+        g = w.graph(f)
+    }
+}

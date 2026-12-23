@@ -1,0 +1,660 @@
+/// Chooses which values become variables, where each is computed, and which values can share one.
+///
+/// Everything else is written inline where it is used. A load moves to its use only if no store or
+/// call lies between them, and a call only if nothing at all does.
+namespace emit
+
+/// Where something is evaluated: a block, and a statement in it. The index after the last statement
+/// is the block's end, and the one after that is the edge to the next block.
+@derive(Copy, Eq, Hash)
+pub struct Point { pub block: u32, pub index: u32 }
+
+priv const NOWHERE: Point = Point { block: ir.NONE, index: 0 }
+
+/// How a value is used.
+@derive(Copy, Eq)
+priv enum Site {
+    /// By a statement, a block's end, or a phi on the edge out of a block.
+    At(Point)
+    /// As an operand of this node, which is evaluated wherever that node is.
+    Inside(u32)
+}
+
+/// A C variable. Values that are never needed at the same time share one.
+pub struct Variable { pub members: Vec<u32>, pub bits: u8 }
+
+pub struct Plan {
+    pub live: Vec<bool>
+    /// Values that have a variable.
+    pub named: Vec<bool>
+    /// Pure values to compute just before a point, in order.
+    pub before: Map<Point, Vec<u32>>
+    /// The block that computes each of them.
+    pub place: Map<u32, u32>
+    /// The variable of each named value, as an index into `variables`.
+    pub variable: Vec<u32>
+    pub variables: Vec<Variable>
+    /// Values used as `float` or `double`.
+    pub floating: Vec<bool>
+    pub roles: Vec<Role>
+    /// Values that something reads.
+    pub has_uses: Vec<bool>
+    /// The results of each call that arrive in `rdx` or `xmm0` and are used.
+    pub extras: Map<u32, Vec<u32>>
+    /// Divisions computed where it is not known yet whether the program gets to them. Dividing by zero
+    /// must not stop it there.
+    pub early: Set<u32>
+}
+
+/// The used results of the call at node `id` other than the one in `rax`.
+pub fn Plan.extras_of(p: Plan, id: u32) -> Vec<u32> { p.extras.get_cloned(id) ?? [] }
+
+pub fn Plan.is_named(p: Plan, id: u32) -> bool { id.to_u64() < p.named.len() && p.named[id] }
+
+/// The operations in the expression for `id`, not counting conversions, up to a limit.
+priv fn weight_of(f: ir.Func, id: u32, depth: u64) -> u64 {
+    let n = f.node(id)
+    if depth > 8 { return 8 }
+    let own: u64 = match n.op {
+        .Const | .Input | .Phi | .Call | .CallExtra | .Undef | .Canary | .Weak => return 0
+        .Frame => return 0
+        .Zext | .Sext | .Trunc => 0
+        _ => 1
+    }
+    let total = own
+    for a in [n.a, n.b, n.c] { if a != ir.NONE { total += weight_of(f, a, depth + 1) } }
+    total
+}
+
+priv struct Planner {
+    /// Calls with a used result besides the one in `rax`.
+    has_extras: Set<u32>
+    /// The blocks where each division that could trap is computed.
+    traps: Map<u32, Vec<u32>>
+    sites: Vec<Vec<Site>>
+    /// Where each load or call stands in program order.
+    stands: Vec<Point>
+    /// Some load has no place of its own, because a folded `&&` guards it.
+    has_guarded: bool
+    /// Where each value is evaluated.
+    evaluated: Vec<Point>
+    /// Values written more than once in the output.
+    repeated: Vec<bool>
+    named: Vec<bool>
+    /// Values with a variable, users before operands.
+    computed: Vec<(Point, u32)>
+    /// Small values that an earlier attempt named without any gain.
+    inline_only: Set<u32>
+    early: Set<u32>
+}
+
+/// Values with this many operations get a variable at any price. Written out wherever they are used, a
+/// chain of them would double with every link.
+priv const HEAVY: u64 = 24
+
+priv fn collect_sites(f: ir.Func, flow: Flow, live: Vec<bool>, inline_only: Set<u32>) -> Planner {
+    let count = f.nodes.len()
+    let p = Planner {
+        has_extras: Set.new(), traps: Map.new(),
+        sites: [], stands: Vec.filled(count, NOWHERE), has_guarded: false, evaluated: Vec.filled(count, NOWHERE),
+        repeated: Vec.filled(count, false), named: Vec.filled(count, false), computed: [],
+        inline_only: inline_only.clone(), early: Set.new(),
+    }
+    for _ in 0..count { p.sites.push([]) }
+    for b in flow.order {
+        let last = f.blocks[b].stmts.len().to_u32()
+        for i in 0..last {
+            let here = Point { block: b, index: i }
+            match f.blocks[b].stmts[i] {
+                .Load(id) => p.stands[f.resolve(id)] = here
+                .Call(id) => {
+                    let call = f.resolve(id)
+                    p.stands[call] = here
+                    for a in f.operands(call) { p.sites[a].push(.At(here)) }
+                }
+                .Store { addr, value } => {
+                    p.sites[f.resolve(addr)].push(.At(here))
+                    p.sites[f.resolve(value)].push(.At(here))
+                }
+                .Asm(_) => ()
+            }
+        }
+        let end = Point { block: b, index: last }
+        match f.blocks[b].end {
+            .Branch { cond, .. } => p.sites[f.resolve(cond)].push(.At(end))
+            .Switch { value, .. } => p.sites[f.resolve(value)].push(.At(end))
+            .Return { value, float, .. } => {
+                if value != ir.NONE { p.sites[f.resolve(value)].push(.At(end)) }
+                if float != ir.NONE { p.sites[f.resolve(float)].push(.At(end)) }
+            }
+            .Unknown(target) => p.sites[f.resolve(target)].push(.At(end))
+            _ => ()
+        }
+        let edge = Point { block: b, index: last + 1 }
+        for to in f.blocks[b].end.targets() {
+            for (phi, arg) in f.incoming(b, to) { if live[f.phis[phi].node] { p.sites[arg].push(.At(edge)) } }
+        }
+    }
+    for i in 0..count {
+        let id = i.to_u32()
+        if !live[i] || f.resolve(id) != id { continue }
+        let op = f.nodes[i].op
+        if op == .Load && p.stands[i].block == ir.NONE { p.has_guarded = true }
+        if op == .Phi || op == .Call || op == .CallExtra { continue }
+        for a in f.operands(id) { p.sites[a].push(.Inside(id)) }
+    }
+    p
+}
+
+/// Live values so that each comes after the ones it is an operand of.
+priv fn users_first(f: ir.Func, live: Vec<bool>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    for i in 0..f.nodes.len() {
+        if live[i] && f.resolve(i.to_u32()) == i.to_u32() { visit(f, i.to_u32(), mut seen, mut out) }
+    }
+    out.reverse()
+    out
+}
+
+priv fn visit(f: ir.Func, id: u32, mut seen: Vec<bool>, mut out: Vec<u32>) {
+    if seen[id] { return }
+    seen[id] = true
+    let op = f.nodes[id].op
+    if op != .Phi && op != .Call && op != .CallExtra { for a in f.operands(id) { visit(f, a, mut seen, mut out) } }
+    out.push(id)
+}
+
+/// The latest point before every use in `points`.
+priv fn before_all(f: ir.Func, flow: Flow, points: Vec<Point>) -> Point {
+    let block = points[0].block
+    for p in points { block = flow.common(block, p.block) }
+    // Without a use in that block, the value is needed when the block ends.
+    let index = f.blocks[block].stmts.len().to_u32() + 1
+    for p in points { if p.block == block && p.index < index { index = p.index } }
+    Point { block, index }
+}
+
+/// Whether anything between two points of one block could change what a load reads.
+priv fn writes_between(f: ir.Func, from: Point, to: Point) -> bool {
+    for i in (from.index + 1)..to.index {
+        if i.to_u64() >= f.blocks[from.block].stmts.len() { return false }
+        match f.blocks[from.block].stmts[i] { .Store { .. } | .Call(_) | .Asm(_) => return true, .Load(_) => () }
+    }
+    false
+}
+
+/// Whether a call can be written inside the expression that uses its result.
+priv fn call_can_move(f: ir.Func, p: Planner, live: Vec<bool>, id: u32, to: Point) -> bool {
+    let from = p.stands[id]
+    if to.block != from.block || p.sites[id].len() != 1 || writes_between(f, from, to) { return false }
+    for i in (from.index + 1)..to.index {
+        if i.to_u64() >= f.blocks[from.block].stmts.len() { break }
+        if f.blocks[from.block].stmts[i] is .Load(other) && live[f.resolve(other)] { return false }
+    }
+    // Past the end of the block, the call would only run on one of the branches.
+    if to.index.to_u64() > f.blocks[from.block].stmts.len() && !(f.blocks[from.block].end is .Jump(_)) { return false }
+    // `c ? f() : 0` and `c && f()` would call it conditionally.
+    let at = id
+    loop {
+        let .Inside(user) = p.sites[at][0] else { return true }
+        let op = f.nodes[user].op
+        if op == .Select || op == .LogicalAnd || op == .LogicalOr || p.repeated[user] || p.named[user] { return false }
+        at = user
+    }
+}
+
+/// The divisions in `id` that could be by zero when `block` computes them, although the program does
+/// not divide there. `.None` if something in it cannot be computed there at all, such as a load that a
+/// folded `&&` guards.
+priv fn Planner.risks_in(p: Planner, f: ir.Func, flow: Flow, id: u32, block: u32) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    if f.traps.len() == 0 && !p.has_guarded { return .Some(out) }
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        if raw == ir.NONE { continue }
+        let at = f.resolve(raw)
+        let n = f.nodes[at]
+        if n.op == .Load && p.stands[at].block == ir.NONE { return .None }
+        if !n.op.is_pure() || n.op == .Const || !seen.insert(at) { continue }
+        if f.may_trap(at) {
+            let safe = false
+            for b in p.traps.get_cloned(at) ?? [] { if flow.rank[b] != ir.NONE && flow.dominates(b, block) { safe = true } }
+            if !safe {
+                match n.op { .Udiv | .Urem | .Sdiv | .Srem => out.push(at), _ => return .None }
+            }
+        }
+        work.push(n.a)
+        work.push(n.b)
+        work.push(n.c)
+    }
+    .Some(out)
+}
+
+/// The block before all loops around `block` that `id` does not depend on, if there are any.
+priv fn Planner.before_loops(p: Planner, f: ir.Func, flow: Flow, id: u32, block: u32) -> Option<u32> {
+    let around = [k for k in 0..flow.loops.len() if flow.loops[k].body[block]]
+    if around.len() == 0 { return .None }
+    let made_in: Vec<u32> = []
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        if raw == ir.NONE { continue }
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Phi => made_in.push(f.phis[n.imm].block)
+            .Load | .Call => { if p.stands[at].block == ir.NONE { return .None }; made_in.push(p.stands[at].block) }
+            .CallExtra => work.push(f.calls[n.call_index()].node)
+            _ => { work.push(n.a); work.push(n.b); work.push(n.c) }
+        }
+    }
+    let best = Option<u32>.None
+    let size: u64 = 0
+    for k in around {
+        let inside = false
+        for b in made_in { if flow.loops[k].body[b] { inside = true } }
+        if inside || flow.loops[k].size <= size { continue }
+        size = flow.loops[k].size
+        best = .Some(flow.idom[flow.loops[k].header])
+    }
+    best
+}
+
+priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, id: u32) {
+    let n = f.nodes[id]
+    if n.op == .Phi || n.op == .Input || n.op == .CallExtra { p.named[id] = true; return }
+    if p.sites[id].len() == 0 { return }
+    let points: Vec<Point> = []
+    let repeated = p.sites[id].len() > 1
+    let only_addresses = true
+    let feeds_phi = false
+    for s in p.sites[id] {
+        match s {
+            .At(at) => {
+                points.push(at)
+                if at.index.to_u64() > f.blocks[at.block].stmts.len() { feeds_phi = true }
+                let is_address = at.index.to_u64() < f.blocks[at.block].stmts.len() && f.blocks[at.block].stmts[at.index] is .Store { addr, .. } && f.resolve(addr) == id
+                if !is_address { only_addresses = false }
+            }
+            .Inside(user) => {
+                points.push(p.evaluated[user])
+                if p.repeated[user] { repeated = true }
+                if f.nodes[user].op != .Load { only_addresses = false }
+            }
+        }
+    }
+    let at = before_all(f, flow, points)
+    match n.op {
+        // Two words fit no variable, so they are put together where they are returned.
+        .Const | .Frame | .Canary | .Weak | .Undef | .Pair => p.evaluated[id] = at
+        .Load => {
+            let from = p.stands[id]
+            // A load that a folded `&&` guards has no place of its own and stays in the condition.
+            let stays = from.block != ir.NONE && (repeated || at.block != from.block || writes_between(f, from, at))
+            p.named[id] = stays
+            p.repeated[id] = repeated && !stays
+            p.evaluated[id] = if stays { from } else { at }
+        }
+        .Call => {
+            p.named[id] = p.has_extras.contains(id) || !call_can_move(f, p, live, id, at)
+            p.evaluated[id] = p.stands[id]
+        }
+        _ => {
+            let weight = weight_of(f, id, 0)
+            let limit: u64 = if feeds_phi && !p.inline_only.contains(id) { 1 } else if only_addresses { 8 } else { 3 }
+            let several = p.sites[id].len() > 1 || repeated
+            if several && weight >= limit && p.risks_in(f, flow, id, at.block) is .Some(risks) && (risks.len() == 0 || weight >= HEAVY) {
+                p.named[id] = true
+                for r in risks { p.early.insert(r) }
+                if risks.len() == 0 && p.before_loops(f, flow, id, at.block) is .Some(block) && p.risks_in(f, flow, id, block) is .Some(more) && more.len() == 0 {
+                    at = Point { block, index: f.blocks[block].stmts.len().to_u32() }
+                }
+            }
+            p.repeated[id] = several && !p.named[id]
+            p.evaluated[id] = at
+            if p.named[id] {
+                let last = f.blocks[at.block].stmts.len().to_u32()
+                p.computed.push((Point { block: at.block, index: if at.index > last { last } else { at.index } }, id))
+            }
+        }
+    }
+}
+
+/// Whether `id` comes from integer registers or arithmetic. Meeting a floating-point number later
+/// does not make it one: that takes a conversion of its bits.
+priv fn is_integer_only(f: ir.Func, id: u32) -> bool {
+    let n = f.nodes[id]
+    match n.op {
+        .Input => n.imm < lift.XMM_LOW.to_u64() || n.imm >= lift.SLOTS.to_u64()
+        .Frame | .Canary | .Weak | .Call | .Add | .Sub | .Mul | .Neg | .Shl | .Shr | .Sar | .Sext | .Udiv | .Urem | .Sdiv | .Srem | .MulHighU | .MulHighS => true
+        _ => n.op.is_comparison()
+    }
+}
+
+/// Values that are used as an address, or for arithmetic with integers.
+priv fn find_counted(f: ir.Func, live: Vec<bool>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if !live[i] || f.resolve(i.to_u32()) != i.to_u32() { continue }
+        match n.op {
+            .Load | .Add | .Sub | .Mul | .Neg | .Shl | .Shr | .Sar | .Sext | .Zext | .Udiv | .Urem | .Sdiv | .Srem | .Slt | .Sle | .Ult | .Ule | .IntToFloat => for a in f.operands(i.to_u32()) { out[a] = true }
+            .Call => for a in f.calls[n.imm].args { out[f.resolve(a)] = true }
+            _ => ()
+        }
+    }
+    for b in f.blocks { for s in b.stmts { if s is .Store { addr, .. } { out[f.resolve(addr)] = true } } }
+    out
+}
+
+/// Values that some operation treats as floating point.
+priv fn find_floating(f: ir.Func, live: Vec<bool>) -> Vec<bool> {
+    let counted = find_counted(f, live)
+    let out: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        if !live[i] || f.resolve(id) != id { continue }
+        let n = f.nodes[i]
+        if n.op.is_float() { out[i] = true }
+        // Only floating-point parameters arrive in vector registers.
+        if n.op == .Input && n.imm >= lift.XMM_LOW.to_u64() && n.imm < lift.X87.to_u64() { out[i] = true }
+        if n.bits == 80 { out[i] = true }
+        if n.op == .CallExtra && n.imm >= ir.EXTRA_FLOAT { out[i] = true }
+        let reads_float = match n.op {
+            .Fadd | .Fsub | .Fmul | .Fdiv | .Fmin | .Fmax | .Fsqrt | .Fneg | .Fabs | .FloatCast | .FloatToInt | .Feq | .Flt | .Fle | .Funordered => true
+            _ => false
+        }
+        if reads_float { for a in f.operands(id) { out[a] = true } }
+        if n.op == .Call { for a in f.calls[n.imm].floats { out[f.resolve(a)] = true } }
+    }
+    for b in f.blocks { if b.end is .Return { float, .. } && float != ir.NONE { out[f.resolve(float)] = true } }
+    // What arrives in an integer register is no number of that kind, even if it moves on to another.
+    for i in 0..f.nodes.len() { if f.nodes[i].op == .Input && f.nodes[i].imm < lift.XMM_LOW.to_u64() { out[i] = false } }
+    // Phis and choices pass the property along in both directions.
+    loop {
+        let changed = false
+        for i in 0..f.nodes.len() {
+            let id = i.to_u32()
+            if !live[i] || f.resolve(id) != id { continue }
+            let n = f.nodes[i]
+            if f.is_sign_change(id) {
+                let inner = f.resolve(n.a)
+                if out[i] != out[inner] { out[i] = true; out[inner] = true; changed = true }
+                continue
+            }
+            if n.op != .Phi && n.op != .Select { continue }
+            let parts = f.operands(id)
+            if n.op == .Select { let _ = try parts.remove(0) }
+            let any = out[i]
+            for a in parts { if out[a] && f.nodes[a].op != .Const { any = true } }
+            if !any { continue }
+            if !out[i] && !counted[i] { out[i] = true; changed = true }
+            for a in parts { if !out[a] && !counted[a] && !is_integer_only(f, a) { out[a] = true; changed = true } }
+        }
+        if !changed { return out }
+    }
+}
+
+/// Decides how every value of `f` is written.
+pub fn Plan.new(f: ir.Func, flow: Flow) -> Plan {
+    let inline_only: Set<u32> = Set.new()
+    loop {
+        let plan = Plan.attempt(f, flow, inline_only)
+        // `next = i + 1` earns a variable only if it can be the same variable as `i`.
+        let before = inline_only.len()
+        let shares: Vec<bool> = Vec.filled(f.nodes.len(), false)
+        for p in 0..f.phis.len() {
+            if !f.phi_is_current(p) || !plan.live[f.phis[p].node] { continue }
+            for raw in f.phis[p].args { let a = f.resolve(raw); if plan.variable[a] == plan.variable[f.phis[p].node] { shares[a] = true } }
+        }
+        for i in 0..f.nodes.len() {
+            let id = i.to_u32()
+            if plan.named[i] && plan.live[i] && !shares[i] && f.nodes[i].op.is_pure() && weight_of(f, id, 0) < 3 { inline_only.insert(id) }
+        }
+        if inline_only.len() == before { return plan }
+    }
+}
+
+priv fn Plan.attempt(f: ir.Func, flow: Flow, inline_only: Set<u32>) -> Plan {
+    let live = f.live()
+    let extras: Map<u32, Vec<u32>> = Map.new()
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if n.op == .CallExtra && live[i] && f.resolve(i.to_u32()) == i.to_u32() { extras.push_entry(f.resolve(f.calls[n.call_index()].node), i.to_u32()) }
+    }
+    let p = collect_sites(f, flow, live, inline_only)
+    for call in extras.keys() { p.has_extras.insert(call) }
+    for (raw, block) in f.traps {
+        let id = f.resolve(raw)
+        while f.nodes[id].op == .Zext || f.nodes[id].op == .Trunc { id = f.resolve(f.nodes[id].a) }
+        if f.may_trap(id) { p.traps.push_entry(id, block) }
+    }
+    for id in users_first(f, live) { p.decide(f, flow, live, id) }
+    let before: Map<Point, Vec<u32>> = Map.new()
+    // Operands were decided after their users, and have to be computed first.
+    p.computed.reverse()
+    let place: Map<u32, u32> = Map.new()
+    for (at, id) in p.computed { before.push_entry(at, id); place.insert(id, at.block) }
+    let floating = find_floating(f, live)
+    let has_uses = [sites.len() > 0 for sites in p.sites]
+    let roles = find_roles(f, live)
+    let plan = Plan { live, roles, named: p.named, has_uses, extras, before, place, early: p.early, variable: Vec.filled(f.nodes.len(), ir.NONE), variables: [], floating }
+    plan.share_variables(f, flow)
+    plan
+}
+
+/// The variables an expression reads, stopping at named values. `id` itself is written out even if
+/// it is named.
+pub fn Plan.reads(p: Plan, f: ir.Func, id: u32, mut out: Vec<u32>) {
+    let at = f.resolve(id)
+    let op = f.nodes[at].op
+    if op == .Phi || op == .Input || op == .Call || op == .CallExtra { return }
+    p.reads_inline(f, at, mut out)
+}
+
+/// Like `reads`, but a call written inline reads its arguments.
+priv fn Plan.reads_inline(p: Plan, f: ir.Func, id: u32, mut out: Vec<u32>) {
+    let seen: Set<u32> = Set.new()
+    p.collect_reads(f, id, mut seen, mut out)
+}
+
+/// `seen` has the values that were already looked into, since one expression can use a value often.
+priv fn Plan.collect_reads(p: Plan, f: ir.Func, id: u32, mut seen: Set<u32>, mut out: Vec<u32>) {
+    for a in f.operands(id) {
+        if !seen.insert(a) { continue }
+        if p.is_named(a) { if !out.contains(a) { out.push(a) } } else { p.collect_reads(f, a, mut seen, mut out) }
+    }
+}
+
+/// The variables that writing `id` where it is used would read.
+pub fn Plan.reads_of_use(p: Plan, f: ir.Func, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = f.resolve(id)
+    if p.is_named(at) { out.push(at) } else { p.reads_inline(f, at, mut out) }
+    out
+}
+
+/// Something that reads variables and then may write one.
+priv struct Event { reads: Vec<u32>, writes: u32 }
+
+priv struct Liveness {
+    events: Vec<Vec<Event>>
+    /// The bit of each named value in a set of them.
+    bit: Vec<u32>
+    /// How many words such a set takes.
+    words: u64
+    /// For each block, the values needed after it.
+    after: Vec<u64>
+    /// The block and event that defines each named value.
+    defined: Vec<Point>
+    /// The last event in a block that reads a value.
+    last_read: Map<Point, u32>
+}
+
+priv fn Plan.events_of(p: Plan, f: ir.Func, block: u32) -> Vec<Event> {
+    // Event 0 stands for the block's phis, and for the parameters in the entry block.
+    let out: Vec<Event> = [Event { reads: [], writes: ir.NONE }]
+    let last = f.blocks[block].stmts.len().to_u32()
+    for i in 0..last + 1 {
+        if p.before.get_cloned(Point { block, index: i }) is .Some(list) {
+            for id in list {
+                let reads: Vec<u32> = []
+                p.reads(f, id, mut reads)
+                out.push(Event { reads, writes: id })
+            }
+        }
+        if i == last { break }
+        match f.blocks[block].stmts[i] {
+            .Load(raw) => {
+                let id = f.resolve(raw)
+                if !p.is_named(id) || !p.live[id] { continue }
+                let reads: Vec<u32> = []
+                p.reads(f, id, mut reads)
+                out.push(Event { reads, writes: id })
+            }
+            .Call(raw) => {
+                let id = f.resolve(raw)
+                let reads: Vec<u32> = []
+                p.reads_inline(f, id, mut reads)
+                out.push(Event { reads, writes: if p.is_named(id) { id } else { ir.NONE } })
+                for k in p.extras_of(id) { out.push(Event { reads: [], writes: k }) }
+            }
+            .Store { addr, value } => {
+                let reads = p.reads_of_use(f, addr)
+                for r in p.reads_of_use(f, value) { if !reads.contains(r) { reads.push(r) } }
+                out.push(Event { reads, writes: ir.NONE })
+            }
+            .Asm(_) => ()
+        }
+    }
+    let reads: Vec<u32> = []
+    match f.blocks[block].end {
+        .Branch { cond, .. } => reads = p.reads_of_use(f, cond)
+        .Switch { value, .. } => reads = p.reads_of_use(f, value)
+        .Return { value, float, .. } => {
+            if value != ir.NONE { reads = p.reads_of_use(f, value) }
+            if float != ir.NONE { for r in p.reads_of_use(f, float) { reads.push(r) } }
+        }
+        .Unknown(target) => reads = p.reads_of_use(f, target)
+        _ => ()
+    }
+    out.push(Event { reads, writes: ir.NONE })
+    out
+}
+
+priv fn Plan.liveness(p: Plan, f: ir.Func, flow: Flow) -> Liveness {
+    let count = f.nodes.len()
+    let l = Liveness { events: [], bit: Vec.filled(count, ir.NONE), words: 0, after: [], defined: Vec.filled(count, NOWHERE), last_read: Map.new() }
+    for b in 0..f.blocks.len() { l.events.push(if flow.rank[b] != ir.NONE { p.events_of(f, b.to_u32()) } else { [] }) }
+    let bits: u32 = 0
+    for i in 0..count { if p.named[i] { l.bit[i] = bits; bits += 1 } }
+    l.words = (bits.to_u64() + 63) / 64
+    l.after = Vec.filled(l.words * f.blocks.len(), 0)
+    for i in 0..count {
+        if !p.live[i] || f.resolve(i.to_u32()) != i.to_u32() { continue }
+        if f.nodes[i].op == .Input { l.defined[i] = Point { block: 0, index: 0 } }
+        if f.nodes[i].op == .Phi { l.defined[i] = Point { block: f.phis[f.nodes[i].imm].block, index: 0 } }
+    }
+    for b in flow.order {
+        for e in 0..l.events[b].len() {
+            let here = Point { block: b, index: e.to_u32() }
+            if l.events[b][e].writes != ir.NONE { l.defined[l.events[b][e].writes] = here }
+            for r in l.events[b][e].reads { l.last_read.insert(Point { block: b, index: r }, e.to_u32()) }
+        }
+        // Values handed to the next block's phis are read after everything else.
+        for to in f.blocks[b].end.targets() {
+            for (phi, arg) in f.incoming(b, to) {
+                if !p.live[f.phis[phi].node] { continue }
+                for r in p.reads_of_use(f, arg) { l.last_read.insert(Point { block: b, index: r }, l.events[b].len().to_u32()) }
+            }
+        }
+    }
+    // What each block defines, and what it needs from before it.
+    let defines: Vec<u64> = Vec.filled(l.after.len(), 0)
+    let before: Vec<u64> = Vec.filled(l.after.len(), 0)
+    for i in 0..count {
+        let block = l.defined[i].block
+        if l.bit[i] != ir.NONE && block != ir.NONE { set_bit(mut defines, block.to_u64() * l.words, l.bit[i]) }
+    }
+    for at in l.last_read.keys() { if l.bit[at.index] != ir.NONE && l.defined[at.index].block != at.block { set_bit(mut before, at.block.to_u64() * l.words, l.bit[at.index]) } }
+    loop {
+        let changed = false
+        for k in 0..flow.order.len() {
+            let b = flow.order[flow.order.len() - 1 - k]
+            let own = b.to_u64() * l.words
+            for to in f.blocks[b].end.targets() {
+                let next = to.to_u64() * l.words
+                for w in 0..l.words { l.after[own + w] |= before[next + w] }
+            }
+            for w in 0..l.words {
+                let needed = before[own + w] | (l.after[own + w] & ~defines[own + w])
+                if needed != before[own + w] { before[own + w] = needed; changed = true }
+            }
+        }
+        if !changed { return l }
+    }
+}
+
+priv fn set_bit(mut words: Vec<u64>, start: u64, bit: u32) { words[start + bit.to_u64() / 64] |= 1u64 << (bit % 64).to_u64() }
+
+/// Whether the value `x` is still needed after `at`.
+priv fn Liveness.needed_after(l: Liveness, x: u32, at: Point) -> bool {
+    let d = l.defined[x]
+    if d.block == at.block && d.index > at.index { return false }
+    if l.bit[x] != ir.NONE && (l.after[at.block.to_u64() * l.words + l.bit[x].to_u64() / 64] >> (l.bit[x] % 64).to_u64()) & 1 != 0 { return true }
+    if l.last_read.get_cloned(Point { block: at.block, index: x }) is .Some(e) { e > at.index } else { false }
+}
+
+priv fn Liveness.overlap(l: Liveness, x: u32, y: u32) -> bool {
+    if l.defined[x] == l.defined[y] { return true }
+    l.needed_after(x, l.defined[y]) || l.needed_after(y, l.defined[x])
+}
+
+/// Gives each named value a variable, and lets a phi share one with the values that flow into it.
+priv fn Plan.share_variables(mut p: Plan, f: ir.Func, flow: Flow) {
+    let l = p.liveness(f, flow)
+    let groups: Vec<Vec<u32>> = []
+    let defined: Vec<Vec<u32>> = Vec.filled(f.blocks.len(), [])
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        if p.named[i] && p.live[i] && f.resolve(id) == id && l.defined[i].block != ir.NONE { defined[l.defined[i].block].push(id) }
+    }
+    // Number variables in the order the code defines them.
+    for b in flow.order {
+        for id in defined[b] {
+            p.variable[id] = groups.len().to_u32()
+            groups.push([id])
+        }
+    }
+    // Values that go around a loop matter most, so join those first.
+    for around in [true, false] {
+        for i in 0..f.phis.len() {
+            let phi = f.phis[i].node
+            if !f.phi_is_current(i) || !p.live[phi] { continue }
+            let block = f.phis[i].block
+            for k in 0..f.phis[i].args.len() {
+                if flow.dominates(block, f.blocks[block].preds[k]) != around { continue }
+                let arg = f.resolve(f.phis[i].args[k])
+                if !p.is_named(arg) || f.nodes[arg].bits != f.nodes[phi].bits || p.floating[arg] != p.floating[phi] { continue }
+                let into = p.variable[phi]
+                let from = p.variable[arg]
+                if into == from { continue }
+                let clash = false
+                for x in groups[into] { for y in groups[from] { if l.overlap(x, y) { clash = true } } }
+                if clash { continue }
+                let moved = std.mem.take(mut groups[from])
+                for y in moved { p.variable[y] = into; groups[into].push(y) }
+            }
+        }
+    }
+    let numbers: Vec<u32> = Vec.filled(groups.len(), ir.NONE)
+    for g in 0..groups.len() {
+        if groups[g].len() == 0 { continue }
+        numbers[g] = p.variables.len().to_u32()
+        p.variables.push(Variable { members: groups[g].clone(), bits: f.nodes[groups[g][0]].bits })
+    }
+    for i in 0..p.variable.len() { if p.variable[i] != ir.NONE { p.variable[i] = numbers[p.variable[i]] } }
+}

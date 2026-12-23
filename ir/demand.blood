@@ -1,0 +1,206 @@
+/// Finds out which bits of each value matter, going backwards from what the program does with them.
+///
+/// Writing a part of a register keeps the rest, which is often left over from something else. When
+/// nothing needs that rest, the value does not depend on it.
+namespace ir
+
+priv struct Demand {
+    f: view Func
+    /// The bits of each node that something needs.
+    bits: Vec<u64>
+    /// Nodes that got more of them since their operands were looked at.
+    work: Vec<u32>
+}
+
+priv fn Demand.want(mut d: Demand, id: u32, bits: u64) {
+    if id == NONE { return }
+    let at = d.f.resolve(id)
+    let more = d.bits[at] | (bits & mask(d.f.nodes[at].bits))
+    if more == d.bits[at] { return }
+    d.bits[at] = more
+    d.work.push(at)
+}
+
+/// Every bit up to the highest one in `bits`: carries only move up.
+priv fn up_to_highest(bits: u64) -> u64 { if bits == 0 { 0 } else { std.u64.MAX >> bits.leading_zeros() } }
+
+/// All of each lane of `width` bits that has one of `bits`.
+priv fn whole_lanes(bits: u64, width: u64) -> u64 {
+    let out: u64 = 0
+    let lane = mask(width.to_u8())
+    let at: u64 = 0
+    while at < 64 { if (bits >> at) & lane != 0 { out |= lane << at }; at += width }
+    out
+}
+
+/// The width of the lanes that a packed operation works on separately, or 64 if there are none.
+priv fn lane_width(index: u64) -> u64 {
+    let name = PACKED[index]
+    // These move lanes around, or take the second operand as a number.
+    for other in ["zip", "pack", "shuffle", "permute", "signs", "madd", "sad", "sh", "sar", "widen"] { if name.starts_with(other) { return 64 } }
+    if name.ends_with("8x8") { 8 } else if name.ends_with("16x4") { 16 } else if name.ends_with("32x2") { 32 } else { 64 }
+}
+
+/// Passes on what the users of `at` need of it to its operands.
+priv fn Demand.spread(mut d: Demand, at: u32) {
+    let n = d.f.nodes[at]
+    let bits = d.bits[at]
+    let all = std.u64.MAX
+    match n.op {
+        .Phi => for k in 0..d.f.phis[n.imm].args.len() { let a = d.f.phis[n.imm].args[k]; d.want(a, bits) }
+        .Call | .CallExtra | .Const | .Input | .Undef | .Frame | .Canary | .Weak => ()
+        .And | .Or | .Xor => {
+            // A constant on one side can settle bits of the other.
+            let k = d.f.as_const(n.b)
+            let left = if k is .Some(c) { if n.op == .And { bits & c } else if n.op == .Or { bits & ~c } else { bits } } else { bits }
+            d.want(n.a, left)
+            d.want(n.b, bits)
+        }
+        .Not | .Trunc => d.want(n.a, bits)
+        .Zext => d.want(n.a, bits)
+        .Sext => {
+            let from = d.f.node(n.a).bits
+            let sign = if (bits & ~mask(from)) != 0 { 1u64 << (from - 1).to_u64() } else { 0 }
+            d.want(n.a, bits | sign)
+        }
+        .Mul if d.f.as_const(n.b) is .Some(_) => {
+            // This also stands for a shift, which pushes the highest bits out.
+            let k = d.f.node(n.b).imm
+            d.want(n.a, up_to_highest(bits) >> (if k == 0 { 0 } else { k.trailing_zeros() }))
+            d.want(n.b, all)
+        }
+        .Add | .Sub | .Mul => { d.want(n.a, up_to_highest(bits)); d.want(n.b, up_to_highest(bits)) }
+        .Neg => d.want(n.a, up_to_highest(bits))
+        .Shr => {
+            let by = d.f.as_const(n.b) ?? 64
+            d.want(n.a, if by < 64 { bits << by } else { all })
+            d.want(n.b, all)
+        }
+        .Sar => {
+            let by = d.f.as_const(n.b) ?? 64
+            // The highest bits all come from the sign.
+            let sign = 1u64 << (n.bits - 1).to_u64()
+            d.want(n.a, if by < n.bits.to_u64() { (bits << by) | (if (bits << by) >> by != bits || ((bits << by) & ~mask(n.bits)) != 0 { sign } else { 0 }) } else { all })
+            d.want(n.b, all)
+        }
+        .Insert => {
+            let part = mask(d.f.node(n.b).bits)
+            d.want(n.a, bits & ~(part << n.imm))
+            d.want(n.b, (bits >> n.imm) & part)
+        }
+        .Select => { d.want(n.a, all); d.want(n.b, bits); d.want(n.c, bits) }
+        .Packed if PACKED[n.imm].starts_with("zip_") => {
+            // The lanes of the result come from both sides in turn, and all from one half of each.
+            let width: u64 = if PACKED[n.imm].ends_with("8x8") { 8 } else { 16 }
+            let start: u64 = if PACKED[n.imm].starts_with("zip_high") { 32 } else { 0 }
+            let left: u64 = 0
+            let right: u64 = 0
+            for k in 0..64 / width {
+                if (bits >> (k * width)) & mask(width.to_u8()) == 0 { continue }
+                let lane = mask(width.to_u8()) << (start + k / 2 * width)
+                if k % 2 == 0 { left |= lane } else { right |= lane }
+            }
+            d.want(n.a, left)
+            d.want(n.b, right)
+        }
+        .Packed if PACKED[n.imm] == "shuffle_u16x4" && d.f.as_const(n.b) is .Some(_) => {
+            let order = d.f.node(n.b).imm
+            let lanes: u64 = 0
+            for k in 0..4u64 { if (bits >> (k * 16)) & 0xffff != 0 { lanes |= 0xffff << ((order >> (k * 2)) % 4 * 16) } }
+            d.want(n.a, lanes)
+            d.want(n.b, all)
+        }
+        .Packed if lane_width(n.imm) < 64 => {
+            let lanes = whole_lanes(bits, lane_width(n.imm))
+            d.want(n.a, lanes)
+            d.want(n.b, lanes)
+            d.want(n.c, all)
+        }
+        _ => { d.want(n.a, all); d.want(n.b, all); d.want(n.c, all) }
+    }
+}
+
+/// The bits of each node that the effects of the function depend on, and the values in `kept`.
+priv fn demanded(f: Func, kept: Vec<u32>) -> Vec<u64> {
+    let d = Demand { f: f, bits: Vec.filled(f.nodes.len(), 0), work: [] }
+    let all = std.u64.MAX
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            match s {
+                .Store { addr, value } => { d.want(addr, all); d.want(value, all) }
+                .Call(id) => for a in f.operands(f.resolve(id)) { d.want(a, all) }
+                _ => ()
+            }
+        }
+        match f.blocks[b].end {
+            .Branch { cond, .. } => d.want(cond, all)
+            .Switch { value, .. } => d.want(value, all)
+            .Return { value, float, high } => { d.want(value, all); d.want(float, all); d.want(high, all) }
+            .Unknown(target) => d.want(target, all)
+            _ => ()
+        }
+    }
+    for id in kept { d.want(id, all) }
+    while (try d.work.pop()).ok() is .Some(at) { d.spread(at) }
+    d.bits
+}
+
+/// Whether a value depends on others, rather than being there from the start or the result of a call.
+priv fn is_computed(op: Op) -> bool {
+    match op { .Const | .Input | .Undef | .Frame | .Canary | .Weak | .Call | .CallExtra => false, _ => true }
+}
+
+/// Whether `id` was replaced by way of one of the nodes in `gone`, or is one.
+priv fn Func.leads_to(f: Func, id: u32, gone: Vec<bool>) -> bool {
+    let at = id
+    loop {
+        if at.to_u64() < gone.len() && gone[at] { return true }
+        if f.forward[at] == at { return false }
+        at = f.forward[at]
+    }
+}
+
+/// Makes sure that nobody finds the nodes in `gone` any more. What replaces them is the same only for
+/// those who use them now: whoever builds such an expression again may need all of it.
+priv fn Func.forget(mut f: Func, gone: Vec<bool>) {
+    let nodes: Vec<Node> = []
+    f.known.for_each { n, id => if f.leads_to(id, gone) { nodes.push(n) } }
+    for n in nodes { f.known.remove(n) }
+    let keys: Vec<u64> = []
+    f.narrowed.for_each { key, id => if f.leads_to(id, gone) { keys.push(key) } }
+    for key in keys { f.narrowed.remove(key) }
+}
+
+/// Cuts the ties of values to bits that nothing needs, apart from those in `kept`. Returns whether
+/// there were any.
+pub fn Func.drop_unused_bits(mut f: Func, kept: Vec<u32>) -> bool {
+    let wanted = demanded(f, kept)
+    let live = f.live()
+    let gone: Vec<bool> = Vec.filled(wanted.len(), false)
+    let changed = false
+    for i in 0..wanted.len() {
+        let n = f.nodes[i]
+        if !live[i] || f.forward[i] != i.to_u32() { continue }
+        // Without any use, it only goes around in circles, or to places that throw it away. What it is
+        // made from goes as well, so nothing may still load or divide by that.
+        gone[i] = if wanted[i] == 0 { is_computed(n.op) } else { n.op == .Insert && (wanted[i] & ~(mask(f.node(n.b).bits) << n.imm)) == 0 }
+        if gone[i] { changed = true }
+    }
+    if !changed { return false }
+    f.forget(gone)
+    for i in 0..wanted.len() {
+        if !gone[i] { continue }
+        let n = f.nodes[i]
+        let new = if n.bits == 80 { f.undef(80) } else { f.constant(n.bits, 0) }
+        if wanted[i] != 0 {
+            let low = f.zext(n.bits, n.b)
+            let amount = f.constant(n.bits, n.imm)
+            new = f.bin(.Shl, n.bits, low, amount)
+        }
+        f.replace(i.to_u32(), new)
+    }
+    f.settle()
+    true
+}

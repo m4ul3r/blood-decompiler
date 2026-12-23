@@ -1,0 +1,795 @@
+/// SSE instructions as IR. Each `xmm` register is two 64-bit halves.
+namespace lift
+
+/// Notes a move to `to`, which has no other effect. See `Purpose`.
+priv fn Lifter.note_vector_move(mut l: Lifter, to: x86.Operand) { if vector_reg(to) is .Some(r) && r == 0 { l.xmm0[l.block].last = .Later } }
+
+priv fn vector_reg(o: x86.Operand) -> Option<u32> {
+    if o is .Reg(r) && r.class == .Vector { .Some(r.num.to_u32()) } else { .None }
+}
+
+/// The low 64 bits of an operand.
+priv fn Lifter.low(mut l: Lifter, w: World, i: x86.Insn, o: x86.Operand) -> u32 { l.scalar(w, i, o, 64) }
+
+/// The high 64 bits of a 128-bit operand.
+priv fn Lifter.high(mut l: Lifter, w: World, i: x86.Insn, o: x86.Operand) -> u32 {
+    if vector_reg(o) is .Some(r) { return l.read(XMM_HIGH + r) }
+    if o is .Mem(m) {
+        let at = l.place(i, m)
+        let eight = l.f.constant(64, 8)
+        let next = l.f.bin(.Add, 64, at, eight)
+        return l.read_memory(w, next, 64)
+    }
+    l.f.undef(64)
+}
+
+/// The low `bits` bits of a vector register, or that much memory.
+priv fn Lifter.scalar(mut l: Lifter, w: World, i: x86.Insn, o: x86.Operand, bits: u8) -> u32 {
+    if vector_reg(o) is .Some(r) { let whole = l.read(XMM_LOW + r); return l.f.trunc(bits, whole) }
+    if o is .Mem(m) { let at = l.place(i, m); return l.read_memory(w, at, bits) }
+    l.f.undef(bits)
+}
+
+/// Writes both halves of a register, or 16 bytes of memory.
+priv fn Lifter.set_vector(mut l: Lifter, i: x86.Insn, o: x86.Operand, low: u32, high: u32) {
+    if vector_reg(o) is .Some(r) {
+        l.write(XMM_LOW + r, low)
+        l.write(XMM_HIGH + r, high)
+    } else if o is .Mem(m) {
+        let at = l.place(i, m)
+        let eight = l.f.constant(64, 8)
+        let next = l.f.bin(.Add, 64, at, eight)
+        l.store(at, low)
+        l.store(next, high)
+    }
+}
+
+priv fn scalar_op(name: str) -> Option<(ir.Op, u8)> {
+    let bits: u8 = if name.ends_with("sd") { 64 } else if name.ends_with("ss") { 32 } else { return .None }
+    let op: ir.Op = match name[..name.len() - 2] {
+        "add" => .Fadd
+        "sub" => .Fsub
+        "mul" => .Fmul
+        "div" => .Fdiv
+        "min" => .Fmin
+        "max" => .Fmax
+        _ => return .None
+    }
+    .Some((op, bits))
+}
+
+/// The 32-bit lane `index` of a pair of halves.
+priv fn Lifter.lane(mut l: Lifter, low: u32, high: u32, index: u64) -> u32 {
+    let half = if index < 2 { low } else { high }
+    let amount = l.f.constant(64, (index & 1) * 32)
+    let shifted = l.f.bin(.Shr, 64, half, amount)
+    l.f.trunc(32, shifted)
+}
+
+/// The lanes that a letter in a mnemonic stands for, in bits.
+priv fn width_of_letter(c: u8) -> u8 { match c { 'b' => 8, 'w' => 16, 'd' => 32, _ => 64 } }
+
+/// The bits of `b` where `mask` is set, and those of `a` elsewhere.
+priv fn Lifter.blend(mut l: Lifter, a: u32, b: u32, mask: u32) -> u32 {
+    let other = l.f.un(.Not, 64, mask)
+    let kept = l.f.bin(.And, 64, a, other)
+    let taken = l.f.bin(.And, 64, b, mask)
+    l.f.bin(.Or, 64, kept, taken)
+}
+
+priv fn Lifter.join_lanes(mut l: Lifter, first: u32, second: u32) -> u32 {
+    let base = l.f.zext(64, first)
+    l.f.insert(base, second, 32)
+}
+
+/// Lifts a vector or scalar floating-point instruction. Returns false if it is not modelled.
+pub fn Lifter.vector(mut l: Lifter, w: World, i: x86.Insn, full: str) -> bool {
+    for n in 0..i.count.to_u64() {
+        // The upper halves of `ymm` registers are not tracked.
+        if i.operands[n] is .Reg(r) && r.class == .Vector && r.size == 32 { return false }
+        if i.operands[n] is .Mem(m) && m.size == 32 { return false }
+    }
+    let to = i.operands[0]
+    let vex = full.starts_with("v")
+    let name: view str = if vex { full[1..] } else { full }
+    let touches = vector_reg(to) is .Some(_) || vector_reg(i.operands[1]) is .Some(_) || name == "cvttsd2si" || name == "cvttss2si"
+    if !touches { return full == "vzeroupper" }
+    // AVX names the first source separately; SSE overwrites it, and may name a third one.
+    let separate = vex && i.count >= 3 && !(i.operands[2] is .Imm)
+    let x = if separate { i.operands[1] } else { to }
+    let y = if separate { i.operands[2] } else { i.operands[1] }
+
+    if scalar_op(name) is .Some((op, bits)) {
+        let a = l.scalar(w, i, x, bits)
+        let b = l.scalar(w, i, y, bits)
+        let r = if op == .Fmin || op == .Fmax {
+            // The processor returns the second operand when they are equal or either is NaN.
+            let first = if op == .Fmin { l.f.bin(.Flt, 1, a, b) } else { l.f.bin(.Flt, 1, b, a) }
+            l.f.select(first, a, b)
+        } else {
+            l.f.bin(op, bits, a, b)
+        }
+        l.set_scalar(w, i, to, x, r)
+        return true
+    }
+    match name {
+        "movaps" | "movapd" | "movups" | "movupd" | "movdqa" | "movdqu" | "lddqu" | "movntps" | "movntpd" | "movntdq" | "movntdqa" => {
+            let low = l.low(w, i, i.operands[1])
+            let high = l.high(w, i, i.operands[1])
+            l.set_vector(i, to, low, high)
+            l.note_vector_move(to)
+        }
+        "movss" | "movsd" => {
+            let bits: u8 = if name == "movss" { 32 } else { 64 }
+            if to is .Mem(m) {
+                let v = l.scalar(w, i, i.operands[1], bits)
+                let at = l.place(i, m)
+                l.store(at, v)
+            } else if y is .Mem(_) {
+                let v = l.scalar(w, i, y, bits)
+                let low = l.f.zext(64, v)
+                let zero = l.f.constant(64, 0)
+                l.set_vector(i, to, low, zero)
+            } else {
+                let v = l.scalar(w, i, y, bits)
+                l.set_scalar(w, i, to, x, v)
+            }
+            l.note_vector_move(to)
+        }
+        "movd" | "movq" => {
+            let bits: u8 = if name == "movd" { 32 } else { 64 }
+            let v = if vector_reg(i.operands[1]) is .Some(_) { l.scalar(w, i, i.operands[1], bits) } else { l.get(w, i, i.operands[1]) }
+            if vector_reg(to) is .Some(_) {
+                let low = l.f.zext(64, v)
+                let zero = l.f.constant(64, 0)
+                l.set_vector(i, to, low, zero)
+                l.note_vector_move(to)
+            } else {
+                l.put(i, to, v)
+            }
+        }
+        "movlps" | "movlpd" | "movhps" | "movhpd" => {
+            let upper = name.starts_with("movh")
+            if to is .Mem(m) {
+                let v = if upper { l.high(w, i, i.operands[1]) } else { l.low(w, i, i.operands[1]) }
+                let at = l.place(i, m)
+                l.store(at, v)
+            } else {
+                let v = l.scalar(w, i, y, 64)
+                let low = if upper { l.low(w, i, x) } else { v }
+                let high = if upper { v } else { l.high(w, i, x) }
+                l.set_vector(i, to, low, high)
+            }
+        }
+        "movlhps" | "punpcklqdq" | "unpcklpd" => {
+            let low = l.low(w, i, x)
+            let high = l.low(w, i, y)
+            l.set_vector(i, to, low, high)
+        }
+        "movhlps" => { let low = l.high(w, i, y); let high = l.high(w, i, x); l.set_vector(i, to, low, high) }
+        "punpckhqdq" | "unpckhpd" => { let low = l.high(w, i, x); let high = l.high(w, i, y); l.set_vector(i, to, low, high) }
+        "unpcklps" | "punpckldq" => {
+            let a = l.low(w, i, x)
+            let b = l.low(w, i, y)
+            let a0 = l.lane(a, a, 0)
+            let b0 = l.lane(b, b, 0)
+            let a1 = l.lane(a, a, 1)
+            let b1 = l.lane(b, b, 1)
+            let low = l.join_lanes(a0, b0)
+            let high = l.join_lanes(a1, b1)
+            l.set_vector(i, to, low, high)
+        }
+        "pshufd" => {
+            let low = l.low(w, i, i.operands[1])
+            let high = l.high(w, i, i.operands[1])
+            let .Imm { value, .. } = i.operands[2] else { return false }
+            let order = value.to_u64()
+            let a = l.lane(low, high, order & 3)
+            let b = l.lane(low, high, (order >> 2) & 3)
+            let c = l.lane(low, high, (order >> 4) & 3)
+            let d = l.lane(low, high, (order >> 6) & 3)
+            let first = l.join_lanes(a, b)
+            let second = l.join_lanes(c, d)
+            l.set_vector(i, to, first, second)
+        }
+        "pxor" | "xorps" | "xorpd" | "pand" | "andps" | "andpd" | "por" | "orps" | "orpd" | "pandn" | "andnps" | "andnpd" => {
+            let op: ir.Op = if name.contains("xor") { .Xor } else if name.contains("and") { .And } else { .Or }
+            let a = l.low(w, i, x)
+            let b = l.low(w, i, y)
+            let c = l.high(w, i, x)
+            let d = l.high(w, i, y)
+            if name.contains("andn") { a = l.f.un(.Not, 64, a); c = l.f.un(.Not, 64, c) }
+            let low = l.f.bin(op, 64, a, b)
+            let high = l.f.bin(op, 64, c, d)
+            l.set_vector(i, to, low, high)
+        }
+        "paddq" | "psubq" => {
+            let op: ir.Op = if name == "paddq" { .Add } else { .Sub }
+            let a = l.low(w, i, x)
+            let b = l.low(w, i, y)
+            let c = l.high(w, i, x)
+            let d = l.high(w, i, y)
+            let low = l.f.bin(op, 64, a, b)
+            let high = l.f.bin(op, 64, c, d)
+            l.set_vector(i, to, low, high)
+        }
+        "pmovsxbw" | "pmovsxbd" | "pmovsxbq" | "pmovsxwd" | "pmovsxwq" | "pmovsxdq" | "pmovzxbw" | "pmovzxbd" | "pmovzxbq" | "pmovzxwd" | "pmovzxwq" | "pmovzxdq" => {
+            let source = l.low(w, i, i.operands[1])
+            let is_signed = name.contains("sx")
+            let letters: [u8] = name
+            let from = width_of_letter(letters[6])
+            let into = width_of_letter(letters[7])
+            let halves: [u32; 2] = [0; 2]
+            for half in 0..2u64 {
+                let count = 64 / into.to_u64()
+                let start = l.f.constant(64, half * count * from.to_u64())
+                let part = l.f.bin(.Shr, 64, source, start)
+                if count == 4 { halves[half] = l.f.packed(if is_signed { "widen_i8x4" } else { "widen_u8x4" }, part, ir.NONE, ir.NONE); continue }
+                let first = l.f.trunc(from, part)
+                let low = if is_signed { l.f.sext(into, first) } else { l.f.zext(into, first) }
+                if count == 1 { halves[half] = low; continue }
+                let next = l.f.constant(64, from.to_u64())
+                let rest = l.f.bin(.Shr, 64, part, next)
+                let second = l.f.trunc(from, rest)
+                let high = if is_signed { l.f.sext(into, second) } else { l.f.zext(into, second) }
+                halves[half] = l.join_lanes(low, high)
+            }
+            l.set_vector(i, to, halves[0], halves[1])
+        }
+        "pblendw" | "blendps" | "blendpd" => {
+            let .Imm { value, .. } = i.operands[i.count.to_u64() - 1] else { return false }
+            let lanes: u64 = match name { "pblendw" => 4, "blendps" => 2, _ => 1 }
+            let halves: [u32; 2] = [0; 2]
+            for half in 0..2u64 {
+                let mask: u64 = 0
+                for k in 0..lanes { if (value.to_u64() >> (half * lanes + k) & 1) != 0 { mask |= ir.mask((64 / lanes).to_u8()) << (k * (64 / lanes)) } }
+                let m = l.f.constant(64, mask)
+                let (a, b) = if half == 0 { (l.low(w, i, x), l.low(w, i, y)) } else { (l.high(w, i, x), l.high(w, i, y)) }
+                halves[half] = l.blend(a, b, m)
+            }
+            l.set_vector(i, to, halves[0], halves[1])
+        }
+        "pblendvb" | "blendvps" | "blendvpd" => {
+            let choice = i.operands[i.count.to_u64() - 1]
+            let halves: [u32; 2] = [0; 2]
+            for half in 0..2u64 {
+                let (a, b, c) = if half == 0 { (l.low(w, i, x), l.low(w, i, y), l.low(w, i, choice)) } else { (l.high(w, i, x), l.high(w, i, y), l.high(w, i, choice)) }
+                // Only the sign of each lane counts.
+                let zero = l.f.constant(64, 0)
+                let last = l.f.constant(64, 63)
+                let m = match name { "pblendvb" => l.f.packed("gt_i8x8", zero, c, ir.NONE), "blendvps" => l.f.packed("gt_i32x2", zero, c, ir.NONE), _ => l.f.bin(.Sar, 64, c, last) }
+                halves[half] = l.blend(a, b, m)
+            }
+            l.set_vector(i, to, halves[0], halves[1])
+        }
+        "pcmpeqq" | "pcmpgtq" => {
+            let halves: [u32; 2] = [0; 2]
+            for half in 0..2u64 {
+                let (a, b) = if half == 0 { (l.low(w, i, x), l.low(w, i, y)) } else { (l.high(w, i, x), l.high(w, i, y)) }
+                let holds = if name == "pcmpeqq" { l.f.bin(.Eq, 1, a, b) } else { l.f.bin(.Slt, 1, b, a) }
+                let wide = l.f.zext(64, holds)
+                halves[half] = l.f.un(.Neg, 64, wide)
+            }
+            l.set_vector(i, to, halves[0], halves[1])
+        }
+        "insertps" => {
+            let .Imm { value, .. } = i.operands[i.count.to_u64() - 1] else { return false }
+            let order = value.to_u64()
+            let low = l.low(w, i, x)
+            let high = l.high(w, i, x)
+            let lanes = [l.lane(low, high, 0), l.lane(low, high, 1), l.lane(low, high, 2), l.lane(low, high, 3)]
+            let source_low = l.low(w, i, y)
+            // From memory, there is just one number to insert.
+            lanes[(order >> 4) & 3] = if y is .Mem(_) { l.f.trunc(32, source_low) } else { let source_high = l.high(w, i, y); l.lane(source_low, source_high, (order >> 6) & 3) }
+            let zero = l.f.constant(32, 0)
+            for k in 0..4u64 { if (order >> k & 1) != 0 { lanes[k] = zero } }
+            let first = l.join_lanes(lanes[0], lanes[1])
+            let second = l.join_lanes(lanes[2], lanes[3])
+            l.set_vector(i, to, first, second)
+        }
+        "pclmulqdq" => {
+            let .Imm { value, .. } = i.operands[i.count.to_u64() - 1] else { return false }
+            let a = if (value & 1) != 0 { l.high(w, i, x) } else { l.low(w, i, x) }
+            let b = if (value & 16) != 0 { l.high(w, i, y) } else { l.low(w, i, y) }
+            let low = l.f.packed("clmul_low", a, b, ir.NONE)
+            let high = l.f.packed("clmul_high", a, b, ir.NONE)
+            l.set_vector(i, to, low, high)
+        }
+        "palignr" => {
+            let .Imm { value, .. } = i.operands[i.count.to_u64() - 1] else { return false }
+            // The two registers as one number of 32 bytes, from which 16 are taken.
+            let zero = l.f.constant(64, 0)
+            let words = [l.low(w, i, y), l.high(w, i, y), l.low(w, i, x), l.high(w, i, x), zero, zero]
+            let first = (value.to_u64() & 0xff) / 8
+            let bits = (value.to_u64() & 7) * 8
+            if first > 3 { l.set_vector(i, to, zero, zero); return true }
+            let halves = [zero, zero]
+            for k in 0..2u64 {
+                let near = words[first + k]
+                if bits == 0 { halves[k] = near; continue }
+                let down = l.f.constant(64, bits)
+                let up = l.f.constant(64, 64 - bits)
+                let kept = l.f.bin(.Shr, 64, near, down)
+                let brought = l.f.bin(.Shl, 64, words[first + k + 1], up)
+                halves[k] = l.f.bin(.Or, 64, kept, brought)
+            }
+            l.set_vector(i, to, halves[0], halves[1])
+        }
+        "psrldq" | "pslldq" => {
+            let source = if vex { i.operands[1] } else { to }
+            let amount = if vex { i.operands[2] } else { i.operands[1] }
+            let .Imm { value, .. } = amount else { return false }
+            let low = l.low(w, i, source)
+            let high = l.high(w, i, source)
+            let zero = l.f.constant(64, 0)
+            let bytes = value.to_u64()
+            let right = name == "psrldq"
+            if bytes > 15 { l.set_vector(i, to, zero, zero); return true }
+            // Shift across the two halves, a byte count at a time.
+            let near = if right { low } else { high }
+            let far = if right { high } else { low }
+            if bytes >= 8 { near = far; far = zero; bytes -= 8 }
+            let down = l.f.constant(64, bytes * 8)
+            let up = l.f.constant(64, 64 - bytes * 8)
+            let along: ir.Op = if right { .Shr } else { .Shl }
+            let against: ir.Op = if right { .Shl } else { .Shr }
+            let moved = if bytes == 0 { near } else {
+                let kept = l.f.bin(along, 64, near, down)
+                let carried = l.f.bin(against, 64, far, up)
+                l.f.bin(.Or, 64, kept, carried)
+            }
+            let rest = if bytes == 0 { far } else { l.f.bin(along, 64, far, down) }
+            if right { l.set_vector(i, to, moved, rest) } else { l.set_vector(i, to, rest, moved) }
+        }
+        "sqrtsd" | "sqrtss" => {
+            let bits: u8 = if name == "sqrtsd" { 64 } else { 32 }
+            let v = l.scalar(w, i, y, bits)
+            let r = l.f.un(.Fsqrt, bits, v)
+            l.set_scalar(w, i, to, x, r)
+        }
+        "cvtsi2sd" | "cvtsi2ss" => {
+            let v = l.get(w, i, y)
+            let r = l.f.un(.IntToFloat, if name == "cvtsi2sd" { 64 } else { 32 }, v)
+            l.set_scalar(w, i, to, x, r)
+        }
+        "cvttsd2si" | "cvttss2si" => {
+            let v = l.scalar(w, i, i.operands[1], if name == "cvttsd2si" { 64 } else { 32 })
+            let .Reg(r) = to else { return false }
+            let n = l.f.un(.FloatToInt, r.size * 8, v)
+            l.set_reg(r, n)
+        }
+        "cvtss2sd" => { let v = l.scalar(w, i, y, 32); let r = l.f.un(.FloatCast, 64, v); l.set_scalar(w, i, to, x, r) }
+        "cvtsd2ss" => { let v = l.scalar(w, i, y, 64); let r = l.f.un(.FloatCast, 32, v); l.set_scalar(w, i, to, x, r) }
+        "cvtps2pd" => {
+            let v = l.scalar(w, i, i.operands[1], 64)
+            let a = l.lane(v, v, 0)
+            let b = l.lane(v, v, 1)
+            let low = l.f.un(.FloatCast, 64, a)
+            let high = l.f.un(.FloatCast, 64, b)
+            l.set_vector(i, to, low, high)
+        }
+        "cvtpd2ps" => {
+            let a = l.low(w, i, i.operands[1])
+            let b = l.high(w, i, i.operands[1])
+            let first = l.f.un(.FloatCast, 32, a)
+            let second = l.f.un(.FloatCast, 32, b)
+            let low = l.join_lanes(first, second)
+            let zero = l.f.constant(64, 0)
+            l.set_vector(i, to, low, zero)
+        }
+        "ucomisd" | "comisd" | "ucomiss" | "comiss" => {
+            let bits: u8 = if name.ends_with("sd") { 64 } else { 32 }
+            let a = l.scalar(w, i, to, bits)
+            let b = l.scalar(w, i, i.operands[1], bits)
+            let flags = l.f.intern(ir.Node { op: .FlagsFloat, bits: 8, a, b, c: ir.NONE, imm: 0 })
+            l.write(FLAGS, flags)
+        }
+        _ => return l.packed(w, i, name, vex, x, y)
+    }
+    true
+}
+
+/// The operation that an instruction does on each half, by the names in `ir.PACKED`.
+priv fn half_by_half(name: str) -> Option<view str> {
+    let found: view str = match name {
+        "paddb" => "add_i8x8"
+        "paddw" => "add_i16x4"
+        "paddd" => "add_i32x2"
+        "psubb" => "sub_i8x8"
+        "psubw" => "sub_i16x4"
+        "psubd" => "sub_i32x2"
+        "pcmpeqb" => "eq_i8x8"
+        "pcmpeqw" => "eq_i16x4"
+        "pcmpeqd" => "eq_i32x2"
+        "pcmpgtb" => "gt_i8x8"
+        "pcmpgtw" => "gt_i16x4"
+        "pcmpgtd" => "gt_i32x2"
+        "pmullw" => "mul_i16x4"
+        "pmulld" => "mul_i32x2"
+        "pmulhw" => "mulh_i16x4"
+        "pmulhuw" => "mulh_u16x4"
+        "pmaddwd" => "madd_i16x4"
+        "psadbw" => "sad_u8x8"
+        "pminsb" => "min_i8x8"
+        "pminub" => "min_u8x8"
+        "pminsw" => "min_i16x4"
+        "pminuw" => "min_u16x4"
+        "pminsd" => "min_i32x2"
+        "pminud" => "min_u32x2"
+        "pmaxsb" => "max_i8x8"
+        "pmaxub" => "max_u8x8"
+        "pmaxsw" => "max_i16x4"
+        "pmaxuw" => "max_u16x4"
+        "pmaxsd" => "max_i32x2"
+        "pmaxud" => "max_u32x2"
+        "pavgb" => "avg_u8x8"
+        "pavgw" => "avg_u16x4"
+        "paddsb" => "adds_i8x8"
+        "paddsw" => "adds_i16x4"
+        "paddusb" => "adds_u8x8"
+        "paddusw" => "adds_u16x4"
+        "psubsb" => "subs_i8x8"
+        "psubsw" => "subs_i16x4"
+        "psubusb" => "subs_u8x8"
+        "psubusw" => "subs_u16x4"
+        "addps" => "add_f32x2"
+        "subps" => "sub_f32x2"
+        "mulps" => "mul_f32x2"
+        "divps" => "div_f32x2"
+        "minps" => "min_f32x2"
+        "maxps" => "max_f32x2"
+        _ => return .None
+    }
+    .Some(found)
+}
+
+/// The comparisons that `cmpsd` and its relatives make, by their last operand.
+priv const CONDITIONS: [str; 8] = ["eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"]
+
+/// The result of such a comparison on operands of `bits` bits: all ones or zero.
+priv fn Lifter.float_condition(mut l: Lifter, name: str, bits: u8, a: u32, b: u32) -> Option<u32> {
+    let (op, opposite): (ir.Op, bool) = match name {
+        "eq" => (.Feq, false)
+        "lt" => (.Flt, false)
+        "le" => (.Fle, false)
+        "unord" => (.Funordered, false)
+        "neq" => (.Feq, true)
+        "nlt" => (.Flt, true)
+        "nle" => (.Fle, true)
+        "ord" => (.Funordered, true)
+        _ => return .None
+    }
+    let c = l.f.bin(op, 1, a, b)
+    if opposite { c = l.f.un(.LogicalNot, 1, c) }
+    .Some(l.f.sext(bits, c))
+}
+
+/// Lifts an instruction that works on several numbers at once.
+priv fn Lifter.packed(mut l: Lifter, w: World, i: x86.Insn, name: str, vex: bool, x: x86.Operand, y: x86.Operand) -> bool {
+    let to = i.operands[0]
+    let from = i.operands[1]
+    if half_by_half(name) is .Some(op) {
+        let a = l.low(w, i, x)
+        let b = l.low(w, i, y)
+        let c = l.high(w, i, x)
+        let d = l.high(w, i, y)
+        // Comparing a register with itself is the usual way to get all ones.
+        if name.starts_with("pcmpeq") && a == b && c == d {
+            let ones = l.f.constant(64, std.u64.MAX)
+            l.set_vector(i, to, ones, ones)
+            return true
+        }
+        let low = l.f.packed(op, a, b, ir.NONE)
+        let high = l.f.packed(op, c, d, ir.NONE)
+        l.set_vector(i, to, low, high)
+        return true
+    }
+    if name == "cmpsd" || name == "cmpss" || name == "cmppd" || name == "cmpps" {
+        let .Imm { value, .. } = i.operands[i.count.to_u64() - 1] else { return false }
+        if value < 0 || value > 7 { return false }
+        let condition: view str = CONDITIONS[value.to_u64()]
+        let bits: u8 = if name.ends_with("sd") || name.ends_with("pd") { 64 } else { 32 }
+        if name.ends_with("sd") || name.ends_with("ss") {
+            let a = l.scalar(w, i, x, bits)
+            let b = l.scalar(w, i, y, bits)
+            let Some(r) = l.float_condition(condition, bits, a, b) else { return false }
+            l.set_scalar(w, i, to, x, r)
+            return true
+        }
+        let halves: [u32; 2] = [0; 2]
+        for half in 0..2u64 {
+            let a = if half == 0 { l.low(w, i, x) } else { l.high(w, i, x) }
+            let b = if half == 0 { l.low(w, i, y) } else { l.high(w, i, y) }
+            if bits == 64 {
+                let Some(r) = l.float_condition(condition, 64, a, b) else { return false }
+                halves[half] = r
+                continue
+            }
+            let (a0, a1) = l.lanes(a)
+            let (b0, b1) = l.lanes(b)
+            let Some(first) = l.float_condition(condition, 32, a0, b0) else { return false }
+            let Some(second) = l.float_condition(condition, 32, a1, b1) else { return false }
+            halves[half] = l.join_lanes(first, second)
+        }
+        l.set_vector(i, to, halves[0], halves[1])
+        return true
+    }
+    match name {
+        "addpd" | "subpd" | "mulpd" | "divpd" => {
+            let op: ir.Op = match name { "addpd" => .Fadd, "subpd" => .Fsub, "mulpd" => .Fmul, _ => .Fdiv }
+            let a = l.low(w, i, x)
+            let b = l.low(w, i, y)
+            let c = l.high(w, i, x)
+            let d = l.high(w, i, y)
+            let low = l.f.bin(op, 64, a, b)
+            let high = l.f.bin(op, 64, c, d)
+            l.set_vector(i, to, low, high)
+        }
+        "minpd" | "maxpd" => {
+            let halves: [u32; 2] = [0; 2]
+            for half in 0..2u64 {
+                let a = if half == 0 { l.low(w, i, x) } else { l.high(w, i, x) }
+                let b = if half == 0 { l.low(w, i, y) } else { l.high(w, i, y) }
+                let first = if name == "minpd" { l.f.bin(.Flt, 1, a, b) } else { l.f.bin(.Flt, 1, b, a) }
+                halves[half] = l.f.select(first, a, b)
+            }
+            l.set_vector(i, to, halves[0], halves[1])
+        }
+        "sqrtpd" => {
+            let a = l.low(w, i, from)
+            let b = l.high(w, i, from)
+            let low = l.f.un(.Fsqrt, 64, a)
+            let high = l.f.un(.Fsqrt, 64, b)
+            l.set_vector(i, to, low, high)
+        }
+        "pmuludq" | "pmuldq" => {
+            let a = l.low(w, i, x)
+            let b = l.low(w, i, y)
+            let c = l.high(w, i, x)
+            let d = l.high(w, i, y)
+            let low = l.wide_product(a, b, name == "pmuldq")
+            let high = l.wide_product(c, d, name == "pmuldq")
+            l.set_vector(i, to, low, high)
+        }
+        "psllw" | "pslld" | "psllq" | "psrlw" | "psrld" | "psrlq" | "psraw" | "psrad" => {
+            let source = if vex { from } else { to }
+            let amount = if vex { i.operands[2] } else { from }
+            let low = l.low(w, i, source)
+            let high = l.high(w, i, source)
+            let count = if amount is .Imm { value, .. } { l.f.constant(64, value.to_u64()) } else { l.low(w, i, amount) }
+            let first = l.shift_lanes(name, low, count)
+            let second = l.shift_lanes(name, high, count)
+            l.set_vector(i, to, first, second)
+        }
+        "punpcklbw" | "punpcklwd" | "punpckhbw" | "punpckhwd" => {
+            let upper = name.starts_with("punpckh")
+            let a = if upper { l.high(w, i, x) } else { l.low(w, i, x) }
+            let b = if upper { l.high(w, i, y) } else { l.low(w, i, y) }
+            let bytes = name.ends_with("bw")
+            let low = l.f.packed(if bytes { "zip_low_i8x8" } else { "zip_low_i16x4" }, a, b, ir.NONE)
+            let high = l.f.packed(if bytes { "zip_high_i8x8" } else { "zip_high_i16x4" }, a, b, ir.NONE)
+            l.set_vector(i, to, low, high)
+        }
+        "pmovzxbw" | "pmovzxwd" => {
+            let a = l.low(w, i, from)
+            let zero = l.f.constant(64, 0)
+            let bytes = name == "pmovzxbw"
+            let low = l.f.packed(if bytes { "zip_low_i8x8" } else { "zip_low_i16x4" }, a, zero, ir.NONE)
+            let high = l.f.packed(if bytes { "zip_high_i8x8" } else { "zip_high_i16x4" }, a, zero, ir.NONE)
+            l.set_vector(i, to, low, high)
+        }
+        "pmovzxdq" | "pmovsxdq" => {
+            let v = l.low(w, i, from)
+            let (a, b) = l.lanes(v)
+            let low = if name == "pmovzxdq" { l.f.zext(64, a) } else { l.f.sext(64, a) }
+            let high = if name == "pmovzxdq" { l.f.zext(64, b) } else { l.f.sext(64, b) }
+            l.set_vector(i, to, low, high)
+        }
+        "punpckhdq" | "unpckhps" => {
+            let a = l.high(w, i, x)
+            let b = l.high(w, i, y)
+            let (a0, a1) = l.lanes(a)
+            let (b0, b1) = l.lanes(b)
+            let low = l.join_lanes(a0, b0)
+            let high = l.join_lanes(a1, b1)
+            l.set_vector(i, to, low, high)
+        }
+        "packsswb" | "packssdw" | "packuswb" | "packusdw" => {
+            let op: view str = match name { "packsswb" => "pack_i16_i8", "packssdw" => "pack_i32_i16", "packuswb" => "pack_i16_u8", _ => "pack_i32_u16" }
+            let a = l.low(w, i, x)
+            let b = l.high(w, i, x)
+            let c = l.low(w, i, y)
+            let d = l.high(w, i, y)
+            let low = l.f.packed(op, a, b, ir.NONE)
+            let high = l.f.packed(op, c, d, ir.NONE)
+            l.set_vector(i, to, low, high)
+        }
+        "pabsb" | "pabsw" | "pabsd" => {
+            let op: view str = match name { "pabsb" => "abs_i8x8", "pabsw" => "abs_i16x4", _ => "abs_i32x2" }
+            let a = l.low(w, i, from)
+            let b = l.high(w, i, from)
+            let low = l.f.packed(op, a, a, ir.NONE)
+            let high = l.f.packed(op, b, b, ir.NONE)
+            l.set_vector(i, to, low, high)
+        }
+        "pshuflw" | "pshufhw" => {
+            let .Imm { value, .. } = i.operands[2] else { return false }
+            let order = l.f.constant(64, value.to_u64() & 255)
+            let low = l.low(w, i, from)
+            let high = l.high(w, i, from)
+            if name == "pshuflw" { low = l.f.packed("shuffle_u16x4", low, order, ir.NONE) } else { high = l.f.packed("shuffle_u16x4", high, order, ir.NONE) }
+            l.set_vector(i, to, low, high)
+        }
+        "pshufb" => {
+            let a = l.low(w, i, x)
+            let b = l.high(w, i, x)
+            let c = l.low(w, i, y)
+            let d = l.high(w, i, y)
+            let low = l.f.packed("permute_u8x16", a, b, c)
+            let high = l.f.packed("permute_u8x16", a, b, d)
+            l.set_vector(i, to, low, high)
+        }
+        "shufps" | "shufpd" => {
+            let .Imm { value, .. } = i.operands[i.count.to_u64() - 1] else { return false }
+            let order = value.to_u64()
+            let second = if vex { i.operands[2] } else { from }
+            let first = if vex { from } else { to }
+            let a = l.low(w, i, first)
+            let b = l.high(w, i, first)
+            let c = l.low(w, i, second)
+            let d = l.high(w, i, second)
+            if name == "shufpd" { l.set_vector(i, to, if (order & 1) == 0 { a } else { b }, if (order & 2) == 0 { c } else { d }); return true }
+            let p = l.lane(a, b, order & 3)
+            let q = l.lane(a, b, (order >> 2) & 3)
+            let r = l.lane(c, d, (order >> 4) & 3)
+            let s = l.lane(c, d, (order >> 6) & 3)
+            let low = l.join_lanes(p, q)
+            let high = l.join_lanes(r, s)
+            l.set_vector(i, to, low, high)
+        }
+        "movddup" => { let v = l.low(w, i, from); l.set_vector(i, to, v, v) }
+        "pextrb" | "pextrw" | "pextrd" | "pextrq" => {
+            let .Imm { value, .. } = i.operands[2] else { return false }
+            let bits: u8 = match name { "pextrb" => 8, "pextrw" => 16, "pextrd" => 32, _ => 64 }
+            let at = value.to_u64() * bits.to_u64() % 128
+            let half = if at < 64 { l.low(w, i, from) } else { l.high(w, i, from) }
+            let amount = l.f.constant(64, at % 64)
+            let shifted = l.f.bin(.Shr, 64, half, amount)
+            let v = l.f.trunc(bits, shifted)
+            if to is .Reg(r) { let wide = l.f.zext(r.size * 8, v); l.set_reg(r, wide) } else { l.put(i, to, v) }
+        }
+        "pinsrb" | "pinsrw" | "pinsrd" | "pinsrq" => {
+            let .Imm { value, .. } = i.operands[i.count.to_u64() - 1] else { return false }
+            let bits: u8 = match name { "pinsrb" => 8, "pinsrw" => 16, "pinsrd" => 32, _ => 64 }
+            let source = if vex { i.operands[2] } else { from }
+            let whole = l.get(w, i, source)
+            let v = l.f.trunc(bits, whole)
+            let base = if vex { from } else { to }
+            let low = l.low(w, i, base)
+            let high = l.high(w, i, base)
+            let at = value.to_u64() * bits.to_u64() % 128
+            if at < 64 { low = l.f.insert(low, v, at) } else { high = l.f.insert(high, v, at - 64) }
+            l.set_vector(i, to, low, high)
+        }
+        "pmovmskb" => {
+            let a = l.low(w, i, from)
+            let b = l.high(w, i, from)
+            let low = l.f.packed("signs_i8x8", a, ir.NONE, ir.NONE)
+            let high = l.f.packed("signs_i8x8", b, ir.NONE, ir.NONE)
+            let eight = l.f.constant(64, 8)
+            let moved = l.f.bin(.Shl, 64, high, eight)
+            let both = l.f.bin(.Or, 64, low, moved)
+            let .Reg(r) = to else { return false }
+            let v = l.f.trunc(32, both)
+            let wide = l.f.zext(r.size * 8, v)
+            l.set_reg(r, wide)
+        }
+        "movmskps" => {
+            let a = l.low(w, i, from)
+            let b = l.high(w, i, from)
+            let signs = l.f.constant(32, 0)
+            for (part, from, to) in [(a, 31u64, 0u64), (a, 63, 1), (b, 31, 2), (b, 63, 3)] {
+                let amount = l.f.constant(64, from)
+                let moved = l.f.bin(.Shr, 64, part, amount)
+                let one = l.f.trunc(1, moved)
+                let wide = l.f.zext(32, one)
+                let place = l.f.constant(32, to)
+                let there = l.f.bin(.Shl, 32, wide, place)
+                signs = l.f.bin(.Or, 32, signs, there)
+            }
+            let .Reg(r) = to else { return false }
+            let wide = l.f.zext(r.size * 8, signs)
+            l.set_reg(r, wide)
+        }
+        "movmskpd" => {
+            let a = l.low(w, i, from)
+            let b = l.high(w, i, from)
+            let top = l.f.constant(64, 63)
+            let one = l.f.constant(64, 1)
+            let low = l.f.bin(.Shr, 64, a, top)
+            let sign = l.f.bin(.Shr, 64, b, top)
+            let high = l.f.bin(.Shl, 64, sign, one)
+            let both = l.f.bin(.Or, 64, low, high)
+            let .Reg(r) = to else { return false }
+            let v = l.f.trunc(r.size * 8, both)
+            l.set_reg(r, v)
+        }
+        "cvtdq2pd" => {
+            let v = l.low(w, i, from)
+            let (a, b) = l.lanes(v)
+            let low = l.f.un(.IntToFloat, 64, a)
+            let high = l.f.un(.IntToFloat, 64, b)
+            l.set_vector(i, to, low, high)
+        }
+        "cvtdq2ps" | "cvttps2dq" | "sqrtps" => {
+            let op: ir.Op = match name { "cvtdq2ps" => .IntToFloat, "cvttps2dq" => .FloatToInt, _ => .Fsqrt }
+            let halves: [u32; 2] = [0; 2]
+            for half in 0..2u64 {
+                let v = if half == 0 { l.low(w, i, from) } else { l.high(w, i, from) }
+                let (a, b) = l.lanes(v)
+                let first = l.f.un(op, 32, a)
+                let second = l.f.un(op, 32, b)
+                halves[half] = l.join_lanes(first, second)
+            }
+            l.set_vector(i, to, halves[0], halves[1])
+        }
+        "cvttpd2dq" => {
+            let a = l.low(w, i, from)
+            let b = l.high(w, i, from)
+            let first = l.f.un(.FloatToInt, 32, a)
+            let second = l.f.un(.FloatToInt, 32, b)
+            let low = l.join_lanes(first, second)
+            let zero = l.f.constant(64, 0)
+            l.set_vector(i, to, low, zero)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Both 32-bit lanes of a half.
+priv fn Lifter.lanes(mut l: Lifter, half: u32) -> (u32, u32) {
+    let first = l.lane(half, half, 0)
+    let second = l.lane(half, half, 1)
+    (first, second)
+}
+
+/// The 64-bit product of the low lanes of two halves.
+priv fn Lifter.wide_product(mut l: Lifter, a: u32, b: u32, is_signed: bool) -> u32 {
+    let x = l.f.trunc(32, a)
+    let y = l.f.trunc(32, b)
+    let p = if is_signed { l.f.sext(64, x) } else { l.f.zext(64, x) }
+    let q = if is_signed { l.f.sext(64, y) } else { l.f.zext(64, y) }
+    l.f.bin(.Mul, 64, p, q)
+}
+
+priv fn Lifter.shift_lanes(mut l: Lifter, name: str, half: u32, count: u32) -> u32 {
+    let width: u64 = if name.ends_with("w") { 16 } else if name.ends_with("d") { 32 } else { 64 }
+    let is_arithmetic = name.starts_with("psra")
+    if l.f.as_const(count) is .Some(n) {
+        if n >= width && !is_arithmetic { return l.f.constant(64, 0) }
+        if width == 64 { return l.f.bin(if name == "psllq" { .Shl } else { .Shr }, 64, half, count) }
+    }
+    let op: view str = match name {
+        "psllw" => "shl_u16x4"
+        "pslld" => "shl_u32x2"
+        "psllq" => "shl_u64x1"
+        "psrlw" => "shr_u16x4"
+        "psrld" => "shr_u32x2"
+        "psrlq" => "shr_u64x1"
+        "psraw" => "sar_i16x4"
+        _ => "sar_i32x2"
+    }
+    l.f.packed(op, half, count, ir.NONE)
+}
+
+/// Writes a scalar result to the low lane of `to`. The other lanes come from `rest`.
+priv fn Lifter.set_scalar(mut l: Lifter, w: World, i: x86.Insn, to: x86.Operand, rest: x86.Operand, value: u32) {
+    let whole = value
+    if l.f.node(value).bits < 64 {
+        let old = l.low(w, i, rest)
+        whole = l.f.insert(old, value, 0)
+    }
+    let high = l.high(w, i, rest)
+    l.set_vector(i, to, whole, high)
+}

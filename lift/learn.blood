@@ -1,0 +1,794 @@
+/// Works out what the functions in the image take and return, by lifting them.
+namespace lift
+
+/// More stack parameters than this mean that the stack was misread.
+priv const MOST_ON_STACK: u64 = 512
+
+/// How often one function may be analyzed again because a callee turned out different. Parameters
+/// are only ever added, so this is for results that keep changing around a cycle of calls.
+priv const MOST_ROUNDS: u64 = 8
+
+/// A function on the way down to the callees that have to be analyzed first.
+priv struct Visit {
+    addr: u64
+    callees: Vec<u64>
+    next: u64
+}
+
+priv fn World.callees(w: World, g: cfg.Graph) -> Vec<u64> {
+    let targets: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for b in g.blocks {
+        for i in b.insns {
+            if i.operands[0] is .Target(stub) && w.tables.name(i.name) == "call" {
+                let to = w.image.target_of(stub)
+                if seen.insert(to) { targets.push(to) }
+            }
+        }
+        if b.exit is .Tail(stub) {
+            let to = w.image.target_of(stub)
+            if seen.insert(to) { targets.push(to) }
+        }
+    }
+    targets
+}
+
+/// Learns the signature of every function `g` calls directly.
+pub fn World.learn_callees(mut w: World, g: cfg.Graph) {
+    for to in w.callees(g) {
+        w.add_caller(to, g.entry)
+        w.learn(to)
+    }
+}
+
+priv fn World.add_caller(mut w: World, to: u64, from: u64) {
+    let callers = w.callers.get_cloned(to) ?? []
+    if callers.contains(from) { return }
+    // The first caller overrules what the function's own code suggests.
+    if callers.len() == 0 && w.found.get_view(to) is .Some(s) && (s.pair || w.trusting.contains(to)) { w.mark_stale(to) }
+    callers.push(from)
+    w.callers.insert(to, callers)
+}
+
+priv fn World.mark_stale(mut w: World, addr: u64) {
+    if w.found.contains(addr) && w.stale_set.insert(addr) { w.stale.push(addr) }
+}
+
+/// The function at `addr`, if its signature still has to be worked out.
+priv fn World.unstudied(w: World, addr: u64) -> Option<elf.Function> {
+    if w.found.contains(addr) || w.busy.contains(addr) || w.signature(addr) is .Some(_) { return .None }
+    let f = w.image.function_at(addr)?
+    if f.addr != addr { return .None }
+    .Some(f.to_owned())
+}
+
+/// Learns the signature of the function at `start`, and whether it returns.
+///
+/// Callees come first. A callee that is already waiting for this function, because they call each
+/// other, is taken to have no parameters at first. Whoever relied on that is analyzed again.
+pub fn World.learn(mut w: World, start: u64) {
+    let path: Vec<Visit> = []
+    w.descend(mut path, start)
+    while path.len() > 0 {
+        let top = path.len() - 1
+        if path[top].next < path[top].callees.len() {
+            let to = path[top].callees[path[top].next]
+            path[top].next += 1
+            w.descend(mut path, to)
+            continue
+        }
+        let addr = path[top].addr
+        path.truncate(top)
+        w.study(addr)
+        w.busy.remove(addr)
+    }
+    w.settle()
+}
+
+/// Analyzes functions again until all of them agree with what their callees and callers show.
+pub fn World.settle(mut w: World) {
+    if w.busy.len() > 0 || w.is_settling { return }
+    w.is_settling = true
+    let rounds: Map<u64, u64> = Map.new()
+    let next: u64 = 0
+    while next < w.stale.len() {
+        let addr = w.stale[next]
+        next += 1
+        w.stale_set.remove(addr)
+        let count = (rounds.get_cloned(addr) ?? 0) + 1
+        if count > MOST_ROUNDS { continue }
+        rounds.insert(addr, count)
+        w.study(addr)
+    }
+    w.stale.clear()
+    w.is_settling = false
+}
+
+priv fn World.descend(mut w: World, mut path: Vec<Visit>, addr: u64) {
+    let Some(f) = w.unstudied(addr) else { return }
+    w.busy.insert(addr)
+    let callees = w.callees(cfg.build(w.image, w.tables, f, w.hints))
+    for to in callees { w.add_caller(to, addr) }
+    path.push(Visit { addr, callees, next: 0 })
+}
+
+/// Analyzes the function at `addr`, and marks its callers if that changes what they were told.
+priv fn World.study(mut w: World, addr: u64) {
+    let .Some(f) = w.image.function_at(addr) else { return }
+    let lifted = w.lift(f.to_owned())
+    let changed = !returns(lifted.f) && w.hints.stops.insert(addr)
+    if w.can_be_pair(lifted) { w.single.remove(addr) } else { w.single.insert(addr) }
+    let (kind, pair) = w.decide_result(lifted)
+    let s = finish(mut lifted, kind, pair)
+    // It may pass on what it does not look at.
+    if w.doubtful.contains(addr) { s.ignored = 0 }
+    if !(w.found.get_view(addr) is .Some(old) && old == s) { changed = true }
+    if !(w.kept.get_view(addr) is .Some(old) && old == lifted.kept) { changed = true }
+    w.found.insert(addr, s)
+    w.kept.insert(addr, lifted.kept.clone())
+    w.note_results(addr, lifted.f)
+    w.note_arguments(addr, lifted)
+    if !changed { return }
+    // Callers that have not been analyzed yet will see the new signature anyway.
+    for caller in w.callers.get_cloned(addr) ?? [] { w.mark_stale(caller) }
+}
+
+/// Studies the functions that `f` calls through a register, now that it is known which they are.
+/// Returns whether there were any new ones.
+pub fn World.learn_targets(mut w: World, f: ir.Func) -> bool {
+    let found: Vec<u64> = []
+    for c in f.calls { if c.callee is .Direct(to) && w.unstudied(to) is .Some(_) { found.push(to) } }
+    for to in found { w.learn(to) }
+    found.len() > 0
+}
+
+/// Notes which callees return a second word that `f` uses, and which ones return something although
+/// nothing about them shows it.
+///
+/// Passing it on in `rdx` does not count: that is where the third argument goes, and callers may
+/// leave out one that the callee ignores.
+priv fn World.note_results(mut w: World, addr: u64, f: ir.Func) {
+    let users = f.users(f.live())
+    // Returning something on only shows that it is a result if this function surely has one.
+    let returned: Set<u32> = Set.new()
+    if !w.results.contains(addr) { for b in f.blocks { if b.end is .Return { value, .. } && value != ir.NONE { returned.insert(f.resolve(value)) } } }
+    for i in 0..users.len() {
+        let n = f.nodes[i]
+        if n.op != .CallExtra || users[i].len() == 0 || f.forward[i] != i.to_u32() { continue }
+        let .Direct(to) = f.calls[n.call_index()].callee else { continue }
+        if ir.extra_of(n) == .SecondFloat { w.second_floats.insert(to) }
+        if ir.extra_of(n) == .Float {
+            let kind: abi.Kind = match n.bits { 32 => .Float, 80 => .Extended, _ => .Double }
+            w.note_import(to, kind, false)
+            if w.image.function_at(to) is .Some(_) && (n.bits == 80 || is_float_like(f, users, i.to_u32())) && !w.float_results.contains(to) {
+                w.float_results.insert(to, kind)
+                if w.signature(to) is .Some(s) && !s.result.is_float() { w.mark_stale(to) }
+            }
+        }
+        if ir.extra_of(n) != .High { continue }
+        if w.pairs.contains(to) || w.single.contains(to) || !is_second_word(f, users, i.to_u32()) { continue }
+        w.note_import(to, .Long, true)
+        if w.image.function_at(to) is .None { continue }
+        w.pairs.insert(to)
+        w.mark_stale(to)
+    }
+    let stored: Set<u32> = Set.new()
+    for b in f.blocks { for s in b.stmts { if s is .Store { value, .. } { stored.insert(f.resolve(value)) } } }
+    for c in f.calls {
+        let .Direct(to) = c.callee else { continue }
+        if !w.wide_results.contains(to) && is_used_whole(f, users, stored, f.resolve(c.node)) {
+            w.wide_results.insert(to)
+            if w.found.get_view(to) is .Some(s) && s.result == .Int { w.mark_stale(to) }
+        }
+        if !is_used_here(f, users, Set.new(), f.resolve(c.node)) { continue }
+        w.note_import(to, .Long, false)
+        if !is_used_here(f, users, returned, f.resolve(c.node)) { continue }
+        if w.results.contains(to) || w.image.function_at(to) is .None { continue }
+        if !(w.signature(to) is .Some(s) && (s.result == .Void || s.result.is_float())) { continue }
+        w.results.insert(to)
+        w.mark_stale(to)
+    }
+}
+
+/// Whether `f` uses more than the low 32 bits of `id`, which `stored` or passed on values do.
+/// Returning it shows nothing.
+priv fn is_used_whole(f: ir.Func, users: Vec<Vec<u32>>, stored: Set<u32>, id: u32) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        if stored.contains(at) { return true }
+        for u in users[at] {
+            if u == ir.NONE { continue }
+            match f.nodes[u].op { .Phi => work.push(u), .Trunc | .CallExtra => (), _ => return true }
+        }
+    }
+    false
+}
+
+/// Whether something other than a return in `returned` uses `id`.
+priv fn is_used_here(f: ir.Func, users: Vec<Vec<u32>>, returned: Set<u32>, id: u32) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        for u in users[at] {
+            if u == ir.NONE { if !returned.contains(at) { return true }; continue }
+            match f.nodes[u].op {
+                .Phi | .Zext | .Sext | .Trunc | .Insert => work.push(u)
+                // The call's other results do not come from this one.
+                .CallExtra => ()
+                _ => return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether something uses `id`, which a call left in `rdx`, other than as the third argument of
+/// another call.
+priv fn is_second_word(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        for u in users[at] {
+            if u == ir.NONE { return true }
+            match f.nodes[u].op {
+                .Phi | .Zext | .Sext | .Trunc => work.push(u)
+                .Call => {
+                    let call: view ir.Call = f.calls[f.nodes[u].imm]
+                    if call.callee is .Pointer(target) && f.resolve(target) == at { return true }
+                    for k in 0..call.args.len() { if f.resolve(call.args[k]) == at && k != 2 { return true } }
+                }
+                _ => return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether anything that the function leaves in `rdx` could be the second word of its result.
+///
+/// Callers seem to use `rdx` when a loop carries what is left in it to a place that only looks at it
+/// after setting it.
+priv fn World.can_be_pair(w: World, lifted: Lifted) -> bool {
+    let f: view ir.Func = lifted.f
+    let work: Vec<u32> = []
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() { if reachable[b] && f.blocks[b].end is .Return { high, .. } && high != ir.NONE { work.push(high) } }
+    let seen: Set<u32> = Set.new()
+    let is_open = true
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Undef => is_open = false
+            .Input if n.imm == x86.RDX.to_u64() => is_open = false
+            .CallExtra if ir.extra_of(n) == .High => match f.calls[n.call_index()].callee {
+                .Direct(to) => {
+                    if w.pairs.contains(to) || (w.signature(to) is .Some(s) && s.pair) { return true }
+                    if w.single.contains(to) || w.image.extern_at(to) is .Some(_) { is_open = false }
+                }
+                _ => ()
+            }
+            _ => return true
+        }
+    }
+    is_open
+}
+
+/// Whether `id` is whatever a call left in a register, on every path.
+priv fn World.is_left_over(w: World, lifted: Lifted, id: u32) -> bool {
+    let f: view ir.Func = lifted.f
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Undef if lifted.left_over.contains(at) => ()
+            .CallExtra if ir.extra_of(n) == .High => {
+                if !(f.calls[n.call_index()].callee is .Direct(to) && w.signature(to) is .Some(s) && !s.pair) { return false }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Notes how many arguments the function at `addr` seems to give each of its callees.
+priv fn World.note_arguments(mut w: World, addr: u64, lifted: Lifted) {
+    let f: view ir.Func = lifted.f
+    let own = w.given.get_cloned(addr) ?? 0
+    let used = w.used.get_cloned(addr) ?? 0
+    if used > own { own = used }
+    for c in f.calls {
+        let .Direct(to) = c.callee else { continue }
+        if c.words > (w.words.get_cloned(to) ?? 0) {
+            w.words.insert(to, c.words)
+            if w.hands_over.contains(to) { w.mark_stale(to) }
+        }
+        // What it passes on without touching it only counts if it was given that itself.
+        let shown = if c.passed_on < own { c.passed_on } else { own }
+        if c.passed_on > own { w.starved.insert(addr) }
+        if c.written > shown { shown = c.written }
+        let set: u64 = 0
+        while set < c.registers.len() && !w.is_left_over(lifted, c.registers[set]) { set += 1 }
+        if set < c.registers.len() && set < (w.limits.get_cloned(to) ?? 6) {
+            w.limits.insert(to, set)
+            if set < (w.given.get_cloned(to) ?? 0) { w.mark_stale(to) }
+        }
+        if shown <= (w.given.get_cloned(to) ?? 0) { continue }
+        w.given.insert(to, shown)
+        if w.starved.contains(to) { w.mark_stale(to) }
+    }
+}
+
+/// Notes that a caller uses a result of the function at `to`, if nothing else says what it returns.
+///
+/// A caller that uses `rax` is right about that. Registers for floating-point numbers can also be
+/// read just because something is passed on that was never set.
+priv fn World.note_import(mut w: World, to: u64, kind: abi.Kind, pair: bool) {
+    if w.image.extern_at(to) is .None || w.signature(to) is .Some(_) { return }
+    let s = w.imports.get_cloned(to) ?? abi.Signature { result: .Void, params: [], format: 0, scans: false, open: true, beyond: false, ignored: 0, pair: false }
+    if s.result == .Void || !kind.is_float() { s.result = kind }
+    if pair { s.pair = true }
+    w.imports.insert(to, s)
+}
+
+/// `finish`, with the result that callers have been told about.
+pub fn World.finish_as_known(w: World, addr: u64, mut lifted: Lifted) -> abi.Signature {
+    let (kind, pair) = if w.found.get_view(addr) is .Some(s) { (s.result, s.pair) } else { w.decide_result(lifted) }
+    finish(mut lifted, kind, pair)
+}
+
+/// What the function returns, and whether that is two words.
+priv fn World.decide_result(w: World, lifted: Lifted) -> (abi.Kind, bool) {
+    if lifted.extended { return (.Extended, false) }
+    let entry = lifted.f.blocks[0].addr
+    let kind = w.result_kind(lifted, w.callers.contains(entry))
+    if w.results.contains(entry) {
+        if kind == .Void || kind.is_float() { kind = .Long }
+    } else if !kind.is_float() && w.float_results.get_cloned(entry) is .Some(float) { kind = float }
+    // Writing `eax` clears the upper half of `rax`, and some caller relies on that. It may also be
+    // outside of this file.
+    if w.is_exact && kind == .Int && lifted.f.returns_cleared(entry) && w.label(entry) != "main" { kind = .Ulong }
+    if kind == .Int && w.wide_results.contains(entry) { kind = .Uint }
+    let pair = kind != .Void && !kind.is_float() && (w.pairs.contains(entry) || (!w.callers.contains(entry) && w.leaves_pair(lifted)))
+    if pair { kind = .Long }
+    (kind, pair)
+}
+
+/// Whether the function at `entry` always leaves zeros in the upper half of `rax`, apart from what it
+/// returns from calls to itself.
+priv fn ir.Func.returns_cleared(f: ir.Func, entry: u64) -> bool {
+    let work: Vec<u32> = []
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() { if reachable[b] && f.blocks[b].end is .Return { value, .. } { work.push(value) } }
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        if raw == ir.NONE { return false }
+        let id = f.resolve(raw)
+        if !seen.insert(id) { continue }
+        let n = f.nodes[id]
+        match n.op {
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Select => { work.push(n.b); work.push(n.c) }
+            .Call if f.calls[n.imm].callee is .Direct(to) && to == entry => ()
+            _ => if (f.possible_bits(id, 6) >> 32) != 0 { return false }
+        }
+    }
+    true
+}
+
+/// Leaves only what the function returns in its returns, and says what it takes and returns.
+///
+/// Every register reaches a return with something in it, so this has to come before asking which
+/// registers matter.
+priv fn finish(mut lifted: Lifted, kind: abi.Kind, pair: bool) -> abi.Signature {
+    for b in 0..lifted.f.blocks.len() {
+        let .Return { value, float, high } = lifted.f.blocks[b].end else { continue }
+        let v = value
+        let x = float
+        let h = high
+        let int = if kind == .Void || kind.is_float() { ir.NONE } else { lifted.f.trunc(kind.bits(), v) }
+        if pair { int = lifted.f.intern(ir.Node { op: .Pair, bits: 64, a: int, b: lifted.f.resolve(h), c: ir.NONE, imm: 0 }) }
+        let real = if kind.is_float() { lifted.f.trunc(kind.bits(), x) } else { ir.NONE }
+        lifted.f.blocks[b].end = .Return { value: int, float: real, high: ir.NONE }
+    }
+    lifted.f.settle()
+    lifted.f.drop_unused_bits([])
+    let s = describe(lifted, kind)
+    s.pair = pair
+    s
+}
+
+priv fn returns(f: ir.Func) -> bool {
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if reachable[b] {
+            match f.blocks[b].end { .Return { .. } | .Unknown(_) => return true, _ => () }
+        }
+    }
+    false
+}
+
+/// How much of each input a function reads: 0, 32 or 64 bits.
+priv fn input_widths(f: ir.Func) -> Map<u64, u8> {
+    let out: Map<u64, u8> = Map.new()
+    let live = f.live()
+    let whole: Vec<u32> = []
+    for i in 0..f.nodes.len() {
+        if !live[i] || f.resolve(i.to_u32()) != i.to_u32() { continue }
+        let n = f.nodes[i]
+        if n.op == .Input && !out.contains(n.imm) { out.insert(n.imm, 32) }
+        if n.op == .Trunc { continue }
+        match n.op {
+            .Phi => for arg in f.phis[n.imm].args { whole.push(arg) }
+            .Call => for arg in f.calls[n.imm].args { whole.push(arg) }
+            _ => { whole.push(n.a); whole.push(n.b); whole.push(n.c) }
+        }
+        if n.op == .Call {
+            for arg in f.calls[n.imm].floats { whole.push(arg) }
+            if f.calls[n.imm].callee is .Pointer(target) { whole.push(target) }
+        }
+    }
+    for b in f.blocks {
+        for s in b.stmts { if s is .Store { addr, value } { whole.push(addr); whole.push(value) } }
+        match b.end {
+            .Return { value, float, high } => { whole.push(value); whole.push(float); whole.push(high) }
+            .Switch { value, .. } => whole.push(value)
+            .Unknown(target) => whole.push(target)
+            _ => ()
+        }
+    }
+    for id in whole {
+        if id == ir.NONE { continue }
+        let n = f.node(id)
+        if n.op == .Input { out.insert(n.imm, n.bits) }
+    }
+    out
+}
+
+/// A register that can carry a result.
+@derive(Copy, Eq)
+priv enum Carrier { Rax, Xmm0, Rdx }
+
+priv fn Carrier.variable(c: Carrier) -> u64 { match c { .Rax => 0, .Rdx => 2, .Xmm0 => XMM_LOW.to_u64() } }
+
+/// How well a register's value at the returns fits being the result.
+priv struct Candidate {
+    kind: abi.Kind
+    /// Some path leaves nothing meaningful in the register.
+    missing: bool
+    /// Nothing but the return depends on some value, or on any value. Constants are shared, so
+    /// their other uses do not count against them.
+    any_dedicated: bool
+    all_dedicated: bool
+    /// Some value was computed only to be returned. Compilers drop code without a purpose, so
+    /// this says more than a constant or a copy.
+    made: bool
+    /// Floating-point arithmetic made one of the values. Copying memory and clearing it also go
+    /// through `xmm0`.
+    computed: bool
+    /// The values that reach the returns, without their widening.
+    values: Vec<u32>
+}
+
+/// What the function returns, judging by what it leaves in `rax` and `xmm0`.
+priv fn World.result_kind(w: World, lifted: Lifted, has_callers: bool) -> abi.Kind {
+    let int = w.candidate(lifted, .Rax)
+    let float = w.candidate(lifted, .Xmm0)
+    // Claiming a result that callers ignore does no harm, but missing one does. So a path without
+    // a value only counts against the register if nothing was put there on purpose, and a register
+    // that is only filled in part counts unless there are callers who would show what it is.
+    let is_narrow = int.kind == .Byte || int.kind == .Short
+    if int.kind == .Void && lifted.leaves_rax && float.kind == .Void { return .Int }
+    let int_fits = int.kind != .Void && (!int.missing || int.any_dedicated) && (!is_narrow || int.all_dedicated || lifted.leaves_rax || !has_callers)
+    let float_fits = float.kind != .Void && (float.any_dedicated || uses_floats(lifted))
+    if !float_fits { return if int_fits { int.kind } else { .Void } }
+    if int_fits && lifted.leaves_rax { return int.kind }
+    if lifted.leaves_xmm0 { return float.kind }
+    if !int_fits { return float.kind }
+    let int_made = int.made && int.all_dedicated
+    let float_made = float.made && float.computed && float.all_dedicated
+    if int_made != float_made { return if int_made { int.kind } else { float.kind } }
+    // Without optimization, compilers build a floating-point result in `rax` and then move it.
+    let moved = true
+    for v in float.values { if !int.values.contains(v) { moved = false } }
+    if lifted.float_lead > 0 && (float.computed || moved || float.any_dedicated) { float.kind } else { int.kind }
+}
+
+/// Whether the function puts something in `rdx` that only a second result can explain.
+///
+/// This is for functions that nothing here calls. Otherwise the callers know better.
+priv fn World.leaves_pair(w: World, lifted: Lifted) -> bool {
+    let high = w.candidate(lifted, .Rdx)
+    if high.kind == .Void || high.missing { return false }
+    if lifted.leaves_rdx { return true }
+    if !high.made || !high.all_dedicated { return false }
+    for v in high.values { if lifted.flagged.contains(v) { return false } }
+    true
+}
+
+/// Whether the function takes or computes floating-point numbers. With variable arguments, it saves
+/// the registers for them either way.
+priv fn uses_floats(lifted: Lifted) -> bool {
+    let f: view ir.Func = lifted.f
+    let live = f.live()
+    for i in 0..f.nodes.len() {
+        if !live[i] || f.forward[i] != i.to_u32() { continue }
+        let n = f.nodes[i]
+        if n.op.is_float() || (n.op == .Input && lifted.variadic is .None && n.imm > XMM_LOW.to_u64() && n.imm < XMM_HIGH.to_u64()) { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum Evidence { For, Neither, Against }
+
+/// Whether the way a value was made shows that it is a floating-point number.
+priv fn float_evidence(f: ir.Func, id: u32, depth: u64) -> Evidence {
+    let n = f.node(id)
+    if n.op.is_float() || n.op == .CallExtra { return .For }
+    match n.op {
+        .Input => if n.imm >= XMM_LOW.to_u64() && n.imm < XMM_HIGH.to_u64() { .For } else { .Against }
+        .Load | .Const | .Undef | .Phi => .Neither
+        // Signs are changed, cleared and copied with bit operations.
+        .And | .Or | .Xor | .Not | .Zext | .Trunc | .Insert if depth < 6 => {
+            let sum: Evidence = .Neither
+            for a in [n.a, n.b] {
+                if a == ir.NONE { continue }
+                match float_evidence(f, a, depth + 1) {
+                    .Against => return .Against
+                    .For => sum = .For
+                    .Neither => ()
+                }
+            }
+            sum
+        }
+        _ => .Against
+    }
+}
+
+/// Whether an instruction leaves this in `rdx` next to the result it is used for: the upper half
+/// of a product, a remainder, the sign that a division needs, or a check of the stack protector.
+priv fn is_by_product(f: ir.Func, n: ir.Node) -> bool {
+    match n.op {
+        .MulHighU | .MulHighS | .Urem | .Srem | .WideUrem | .WideSrem => true
+        .Sar => f.is_const(n.b, n.bits.to_u64() - 1)
+        .Sub | .Xor => f.node(n.a).op == .Canary || f.node(n.b).op == .Canary
+        _ => false
+    }
+}
+
+/// Whether an operation does more than move bits around.
+priv fn is_calculation(op: ir.Op) -> bool {
+    match op { .Add | .Sub | .Mul | .Udiv | .Sdiv | .Urem | .Srem | .MulHighU | .MulHighS | .Neg => true, _ => false }
+}
+
+priv fn World.candidate(w: World, lifted: Lifted, from: Carrier) -> Candidate {
+    let f: view ir.Func = lifted.f
+    let is_float = from == .Xmm0
+    let reachable = f.reachable()
+    // What another register returns may have been computed from this one, as for a comparison.
+    let elsewhere = f.needed(from != .Rax, from != .Xmm0, false)
+    let work: Vec<u32> = []
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        if f.blocks[b].end is .Return { value, float, high } { work.push(match from { .Rax => value, .Xmm0 => float, .Rdx => high }) }
+    }
+    let c = Candidate { kind: .Void, missing: false, any_dedicated: false, all_dedicated: true, made: false, computed: false, values: [] }
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        if raw == ir.NONE { c.missing = true; continue }
+        let id = f.resolve(raw)
+        if !seen.insert(id) { continue }
+        let n = f.nodes[id]
+        // Look at each value that reaches a return, not at where they meet.
+        let inner = if n.op == .Zext { f.resolve(n.a) } else { id }
+        if f.nodes[inner].op == .Phi {
+            for a in f.phis[f.nodes[inner].imm].args { work.push(a) }
+            continue
+        }
+        if f.nodes[inner].op == .Select {
+            work.push(f.nodes[inner].b)
+            work.push(f.nodes[inner].c)
+            continue
+        }
+        let Some(kind) = w.kind_of_value(f, id, from) else { continue }
+        let at = f.bare(id)
+        // Computing something for a return only makes sense if it is the result, whatever goes in.
+        if kind == .Void && from == .Rax && !elsewhere[at] && is_calculation(f.nodes[at].op) { kind = if f.nodes[at].bits <= 32 { .Int } else { .Long } }
+        if kind == .Void { c.missing = true; continue }
+        if lifted.popped.contains(at) { c.missing = true; continue }
+        let op = f.nodes[at].op
+        if is_float {
+            match float_evidence(f, at, 0) {
+                .For => c.computed = true
+                .Neither => ()
+                // Integer arithmetic on vectors is never a result.
+                .Against => { c.missing = true; continue }
+            }
+        }
+        if kind.bits() > c.kind.bits() { c.kind = kind }
+        c.values.push(at)
+        if !elsewhere[at] || (op == .Const && !is_float) { c.any_dedicated = true } else if op != .Const { c.all_dedicated = false }
+        if !elsewhere[at] && op != .Const && op != .Input && op != .Call && !(from == .Rdx && is_by_product(f, f.nodes[at])) { c.made = true }
+    }
+    c
+}
+
+/// `id` without conversions between widths.
+pub fn ir.Func.bare(f: ir.Func, id: u32) -> u32 {
+    if id == ir.NONE { return id }
+    let at = f.resolve(id)
+    loop {
+        let n = f.nodes[at]
+        if n.op == .Zext || n.op == .Trunc { at = f.resolve(n.a) } else if n.op == .Insert { at = f.resolve(n.b) } else { return at }
+    }
+}
+
+/// The kind of result that `id` would make, or `.None` when only a recursive call could say.
+priv fn World.kind_of_value(w: World, f: ir.Func, id: u32, from: Carrier) -> Option<abi.Kind> {
+    let is_float = from == .Xmm0
+    let n = f.node(id)
+    if n.op == .Call && !is_float {
+        let .Direct(to) = f.calls[n.imm].callee else { return .Some(.Long) }
+        if w.signature(to) is .Some(s) { return .Some(if s.result.is_float() { .Void } else { s.result }) }
+        return if w.busy.contains(to) { .None } else { .Some(.Long) }
+    }
+    if n.op == .CallExtra && is_float {
+        if f.calls[n.call_index()].callee is .Direct(to) {
+            if w.signature(to) is .Some(s) { return .Some(if s.result.is_float() { s.result } else { .Void }) }
+            if w.busy.contains(to) { return .None }
+        }
+        // Every call may write `xmm0`, but few return anything there.
+        return .Some(if f.calls[n.call_index()].floats.len() > 0 { .Double } else { .Void })
+    }
+    if n.op == .CallExtra && from == .Rdx && n.imm < ir.EXTRA_FLOAT {
+        if f.calls[n.call_index()].callee is .Direct(to) && w.signature(to) is .Some(s) && s.pair { return .Some(.Long) }
+    }
+    let known: Map<u32, u64> = Map.new()
+    let bits = meaningful_bits(f, id, from, mut known)
+    if (bits & 0xff) != 0xff { return .Some(.Void) }
+    if is_float {
+        if (bits & 0xffff_ffff) != 0xffff_ffff { return .Some(.Void) }
+        return .Some(if n.op == .Insert || n.bits == 32 || (n.op == .Zext && f.node(n.a).bits == 32) { .Float } else { .Double })
+    }
+    if (bits & 0xffff_ffff) != 0xffff_ffff { return .Some(if (bits & 0xffff) == 0xffff { .Short } else { .Byte }) }
+    let is_small = n.op == .Const && n.imm <= 0xffff_ffff && !f.addresses.contains(n.imm)
+    let narrow = n.bits <= 32 || (n.op == .Zext && f.node(n.a).bits <= 32) || is_small
+    .Some(if narrow || bits != std.u64.MAX { .Int } else { .Long })
+}
+
+/// The set bits of `m` below its lowest clear bit.
+priv fn low_run(m: u64) -> u64 { m & (~m & m.wrapping_add(1)).wrapping_sub(1) }
+
+/// Which bits of `id` do not depend on what the register held on entry or on a register that a call
+/// left undefined. `xmm0` and `rdx` also carry arguments, so there only passing the old value on
+/// counts as meaningless, not computing with it.
+priv fn meaningful_bits(f: ir.Func, raw: u32, from: Carrier, mut known: Map<u32, u64>) -> u64 {
+    let id = f.resolve(raw)
+    if known.get_cloned(id) is .Some(bits) { return bits }
+    // Assume the best of a loop until something in it says otherwise.
+    known.insert(id, std.u64.MAX)
+    let n = f.nodes[id]
+    let all = std.u64.MAX
+    let bits: u64 = match n.op {
+        .Undef => 0
+        .Input => if n.imm == from.variable() { 0 } else { all }
+        .Const | .Frame | .Canary | .Weak | .Load | .Call => all
+        .CallExtra => 0
+        .Phi => { let m = all; for a in f.phis[n.imm].args { m &= meaningful_bits(f, a, from, mut known) }; m }
+        .Zext => meaningful_bits(f, n.a, from, mut known) | ~ir.mask(f.node(n.a).bits)
+        // This also stands for a shift, which makes room for bits that are zero.
+        .Mul if from == .Rax && f.as_const(n.b) is .Some(_) && !f.is_const(n.b, 0) => {
+            let zeros = f.node(n.b).imm.trailing_zeros()
+            (low_run(meaningful_bits(f, n.a, from, mut known)) << zeros) | ((1u64 << zeros) - 1)
+        }
+        // The low bits of these depend only on the operands' low bits.
+        .Add | .Sub | .Mul if from == .Rax => {
+            let m = all
+            // Computing with another result of a call gives it a meaning.
+            for a in f.operands(id) { if f.nodes[a].op != .CallExtra { m &= meaningful_bits(f, a, from, mut known) } }
+            low_run(m)
+        }
+        .Shl | .Neg if from == .Rax => low_run(meaningful_bits(f, n.a, from, mut known))
+        .Not if from == .Rax => meaningful_bits(f, n.a, from, mut known)
+        .Select if from == .Rax => meaningful_bits(f, n.b, from, mut known) & meaningful_bits(f, n.c, from, mut known)
+        .Sar | .Shr if from == .Rax && f.as_const(n.b) is .Some(_) => {
+            let k = f.node(n.b).imm % 64
+            let a = meaningful_bits(f, n.a, from, mut known)
+            if (a & ir.mask(n.bits)) == ir.mask(n.bits) { all } else { a >> k }
+        }
+        .Sext if from == .Rax => {
+            let width = f.node(n.a).bits
+            let a = meaningful_bits(f, n.a, from, mut known) & ir.mask(width)
+            if (a >> (width.to_u64() - 1)) != 0 { a | ~ir.mask(width) } else { a }
+        }
+        .Trunc => meaningful_bits(f, n.a, from, mut known) | ~ir.mask(n.bits)
+        .Insert => {
+            let part = ir.mask(f.node(n.b).bits) << n.imm
+            let base = meaningful_bits(f, n.a, from, mut known)
+            let new = meaningful_bits(f, n.b, from, mut known) << n.imm
+            (base & ~part) | (new & part)
+        }
+        _ if from != .Rax => all
+        .And | .Or | .Xor if f.node(n.a).op == .CallExtra || f.node(n.b).op == .CallExtra => all
+        .And | .Or | .Xor => {
+            let a = meaningful_bits(f, n.a, from, mut known)
+            let b = meaningful_bits(f, n.b, from, mut known)
+            // Masking with zero, or setting to one, hides what was there.
+            let hidden: u64 = match n.op {
+                .And => ~f.possible_bits(n.a, 6) | ~f.possible_bits(n.b, 6)
+                .Or => f.as_const(n.b) ?? 0
+                _ => 0
+            }
+            (a & b) | hidden
+        }
+        _ => {
+            let m = all
+            for a in f.operands(id) { if f.nodes[a].op != .CallExtra && (meaningful_bits(f, a, from, mut known) & ir.mask(f.nodes[a].bits)) != ir.mask(f.nodes[a].bits) { m = 0 } }
+            m
+        }
+    }
+    known.insert(id, bits)
+    bits
+}
+
+/// See `abi.Signature.ignored`.
+priv fn unread_registers(widths: Map<u64, u8>) -> u64 {
+    let out: u64 = 0
+    for k in 0..6u64 { if !widths.contains(abi.INT_ARGS[k].to_u64()) { out |= 1u64 << k } }
+    out
+}
+
+/// The signature a lifted function appears to have.
+priv fn describe(lifted: Lifted, result: abi.Kind) -> abi.Signature {
+    let widths = input_widths(lifted.f)
+    let s = abi.Signature { result, params: [], format: 0, scans: false, open: false, beyond: false, ignored: 0, pair: false }
+    if lifted.variadic is .Some(v) {
+        s.open = true
+        s.beyond = v.area == NOWHERE
+        if s.beyond { s.ignored = unread_registers(widths) }
+        for k in 0..v.ints { s.params.push(if (widths.get_cloned(abi.INT_ARGS[k].to_u64()) ?? 64) <= 32 { .Int } else { .Long }) }
+        for _ in 0..v.on_stack { s.params.push(.Long) }
+        for _ in 0..v.floats { s.params.push(.Double) }
+        return s
+    }
+    let last: u64 = 0
+    for k in 0..6u64 { if widths.contains(abi.INT_ARGS[k].to_u64()) { last = k + 1 } }
+    let on_stack: u64 = 0
+    for k in 0..lifted.slots.len() {
+        let slot = lifted.slots[k]
+        if slot.offset >= 8 && widths.contains(SLOTS.to_u64() + k) {
+            let count = (slot.offset.to_u64() - 8) / 8 + 1
+            if count > on_stack && count <= MOST_ON_STACK { on_stack = count }
+        }
+    }
+    // Some stay in memory, because the function also takes their address.
+    let live = lifted.f.live()
+    for i in 0..lifted.f.nodes.len() {
+        let n = lifted.f.nodes[i]
+        if !live[i] || n.op != .Load || lifted.f.node(n.a).op != .Frame { continue }
+        let at = lifted.f.node(n.a).imm.to_i64()
+        if at < 8 { continue }
+        let count = (at.to_u64() - 8 + n.bits.to_u64() / 8 - 1) / 8 + 1
+        if count > on_stack && count <= MOST_ON_STACK { on_stack = count }
+    }
+    if on_stack > 0 { last = 6 + on_stack; s.ignored = unread_registers(widths) }
+    for k in 0..last {
+        let width = if k < 6 { widths.get_cloned(abi.INT_ARGS[k].to_u64()) ?? 64 } else { 64 }
+        s.params.push(if width <= 32 { .Int } else { .Long })
+    }
+    let floats: u64 = 0
+    for k in 0..8u64 { if widths.contains(XMM_LOW.to_u64() + k) { floats = k + 1 } }
+    for k in 0..floats { s.params.push(if widths.get_cloned(XMM_LOW.to_u64() + k) == .Some(32) { .Float } else { .Double }) }
+    s
+}

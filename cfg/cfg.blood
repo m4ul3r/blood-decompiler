@@ -1,0 +1,260 @@
+/// Splits a function into basic blocks by following control flow from its entry.
+namespace cfg
+
+/// `Exit.Branch.cc` values past the sixteen condition codes: branches on `rcx`.
+pub const CC_RCX_ZERO: u8 = 16
+pub const CC_ECX_ZERO: u8 = 17
+pub const CC_LOOP: u8 = 18
+
+/// How control leaves a block. Addresses name blocks by where they start.
+pub enum Exit {
+    /// Falls through into the next block.
+    Next(u64)
+    Jump(u64)
+    Branch { cc: u8, taken: u64, next: u64 }
+    /// A jump table: the target for each index.
+    Table(Vec<u64>)
+    Return
+    /// A jump to another function.
+    Tail(u64)
+    /// A jump through a register or memory with unknown targets.
+    Indirect
+    /// `hlt`, `ud2`, or a call that does not come back.
+    Stop
+}
+
+pub struct Block { pub start: u64, pub insns: Vec<x86.Insn>, pub exit: Exit }
+
+/// A function's blocks, sorted by address.
+pub struct Graph {
+    pub entry: u64
+    pub blocks: Vec<Block>
+    pub index: Map<u64, u32>
+    /// What the analysis could not follow, for the reader.
+    pub problems: Vec<str>
+}
+
+/// What the caller already knows about the rest of the program.
+pub struct Hints {
+    /// Functions that never return.
+    pub stops: Set<u64>
+    /// Targets of each resolved indirect jump, by the jump's address.
+    pub tables: Map<u64, Vec<u64>>
+    /// Compilers copy the jump at the heart of an interpreter into each of its cases. This leads from
+    /// the copies to the one that stands for all of them.
+    pub copies: Map<u64, u64>
+}
+
+pub fn Hints.new() -> Hints { Hints { stops: Set.new(), tables: Map.new(), copies: Map.new() } }
+
+/// The addresses control can reach from `exit` inside the function.
+pub fn Exit.targets(exit: Exit) -> Vec<u64> {
+    match exit {
+        .Next(to) | .Jump(to) => [to]
+        .Branch { taken, next, .. } => if taken == next { [taken] } else { [taken, next] }
+        .Table(targets) => {
+            let out: Vec<u64> = []
+            for t in targets { if !out.contains(t) { out.push(t) } }
+            out
+        }
+        .Return | .Tail(_) | .Indirect | .Stop => []
+    }
+}
+
+/// The condition code in a mnemonic such as `jne`, `setl` or `cmovae` after its `prefix`.
+pub fn condition_code(name: str, prefix: str) -> Option<u8> {
+    if !name.starts_with(prefix) { return .None }
+    let suffix: view str = name[prefix.len()..]
+    for i in 0..16u64 {
+        if x86.CONDITIONS[i] == suffix { return .Some(i.to_u8()) }
+    }
+    .None
+}
+
+/// Imported functions that never return to their caller.
+priv const NO_RETURN: [str; 24] = [
+    "exit", "_exit", "_Exit", "abort", "quick_exit", "__stack_chk_fail", "__assert_fail", "__assert_perror_fail",
+    "__fortify_fail", "__chk_fail", "err", "errx", "verr", "verrx", "longjmp", "siglongjmp", "__longjmp_chk",
+    "pthread_exit", "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "_Unwind_Resume", "__libc_start_main",
+    "__cxa_throw_bad_array_new_length",
+]
+
+priv fn is_no_return(name: str) -> bool {
+    for known in NO_RETURN { if name == known { return true } }
+    false
+}
+
+priv fn never_returns(im: elf.Image, hints: Hints, target: u64) -> bool {
+    if hints.stops.contains(im.target_of(target)) { return true }
+    let .Some(s) = im.symbol_at(target) else { return false }
+    if is_no_return(s.name) { return true }
+    // The C++ library's throw helpers.
+    s.name.starts_with("_ZSt") && s.name.contains("__throw_")
+}
+
+/// The import a `call [rip + slot]` goes to.
+pub fn import_slot(im: elf.Image, i: x86.Insn) -> Option<view str> {
+    if i.operands[0] is .Mem(m) && i.absolute(m) is .Some(slot) { return im.relocations.bound.get_view(slot) }
+    .None
+}
+
+priv struct Walk {
+    insns: Map<u64, x86.Insn>
+    leaders: Set<u64>
+    pending: Vec<u64>
+    /// Address ranges that belong to this function: its body and any `.cold` part.
+    ranges: Vec<(u64, u64)>
+    bad: Set<u64>
+    /// Calls that do not return because of their first argument, and what sets that.
+    ends: Map<u64, u64>
+}
+
+priv fn Walk.inside(w: Walk, addr: u64) -> bool {
+    for r in w.ranges { if addr >= r.0 && addr < r.1 { return true } }
+    false
+}
+
+/// Takes in a branch target. Returns false when it belongs to another function.
+priv fn follow(mut w: Walk, im: elf.Image, f: elf.Function, target: u64) -> bool {
+    if !w.inside(target) {
+        let .Some(g) = im.function_at(target) else { return false }
+        // A jump into the middle of another function goes to code that the two share, because calls
+        // start at the beginning.
+        if !g.is_part && target == g.addr { return false }
+        w.ranges.push((g.addr, g.addr + g.size))
+    }
+    if w.leaders.insert(target) { w.pending.push(target) }
+    true
+}
+
+/// Builds the graph of `f`.
+pub fn build(im: elf.Image, t: x86.Tables, f: elf.Function, hints: Hints) -> Graph {
+    let w = Walk {
+        insns: Map.new(), leaders: Set.new(), pending: [f.addr], ranges: [(f.addr, f.addr + f.size)], bad: Set.new(), ends: Map.new(),
+    }
+    w.leaders.insert(f.addr)
+    let tails: Set<u64> = Set.new()
+    loop {
+        if w.pending.len() == 0 && !recheck_ends(mut w) { break }
+        let .Some(start) = (try w.pending.pop()).ok() else { break }
+        let at = start
+        // The last instruction that put a number in the first argument register, and the number.
+        let status: (u64, i64) = (0, 0)
+        while w.inside(at) && !w.insns.contains(at) {
+            let .Some(code) = im.bytes_at(at) else { break }
+            let i = try { x86.decode(t, code, 0, at)? } catch { x86.Undecodable { .. } => { w.bad.insert(at); break } }
+            // Bytes that are not code can look like a call, but hardly to a place that exists.
+            if i.operands[0] is .Target(to) && !im.is_code(to) { w.bad.insert(at); break }
+            w.insns.insert(at, i)
+            let name: view str = t.name(i.name)
+            if name == "call" {
+                if status.1 != 0 && ends_for_status(im, i) { w.ends.insert(at, status.0); break }
+                status = (0, 0)
+            } else if i.operands[0] is .Reg(r) && r.class == .Gpr && r.num == abi.INT_ARGS[0].to_u8() && name != "cmp" && name != "test" {
+                status = if name == "mov" && i.operands[1] is .Imm { value, .. } { (at, value) } else { (0, 0) }
+            }
+            if i.operands[0] is .Target(to) {
+                if name == "call" {
+                    if never_returns(im, hints, to) { break }
+                } else {
+                    if !follow(mut w, im, f, to) && name != "jmp" { tails.insert(to) }
+                    if name == "jmp" { break }
+                    follow(mut w, im, f, i.end())
+                    break
+                }
+            } else if name == "jmp" {
+                if hints.tables.get_cloned(at) is .Some(targets) {
+                    for to in targets { let _ = follow(mut w, im, f, to) }
+                }
+                break
+            } else if is_stop(name) || name == "ret" {
+                break
+            } else if name == "call" && import_slot(im, i) is .Some(import) {
+                if is_no_return(import) { break }
+            }
+            at = i.end()
+        }
+    }
+    for at in hints.copies.keys() { if hints.copies.get_cloned(at) is .Some(to) && w.insns.contains(at) && w.insns.contains(to) { w.leaders.insert(to) } }
+    let starts = w.leaders.items()
+    starts.sort()
+    let g = Graph { entry: f.addr, blocks: [], index: Map.new(), problems: [] }
+    for start in starts {
+        if !w.insns.contains(start) && !w.bad.contains(start) { continue }
+        g.index.insert(start, g.blocks.len().to_u32())
+        g.blocks.push(collect(im, t, w, hints, start))
+    }
+    // A conditional jump to another function becomes a branch to a block that only tail-calls it.
+    for to in tails.items_view() {
+        if g.index.contains(to) { continue }
+        g.index.insert(to, g.blocks.len().to_u32())
+        g.blocks.push(Block { start: to, insns: [], exit: .Tail(to) })
+    }
+    for at in w.bad.items_view() { g.problems.push("cannot decode the instruction at 0x${elf.hex(at)}") }
+    g
+}
+
+priv fn is_stop(name: str) -> bool { name == "hlt" || name == "ud2" || name == "int3" || name == "ud0" || name == "ud1" }
+
+/// Whether a call goes to a function that ends the program if its first argument is not zero.
+priv fn ends_for_status(im: elf.Image, i: x86.Insn) -> bool {
+    if i.operands[0] is .Target(to) { return if im.symbol_at(to) is .Some(s) { reports_error(s.name) } else { false } }
+    if import_slot(im, i) is .Some(import) { reports_error(import) } else { false }
+}
+
+priv fn reports_error(name: str) -> bool { name == "error" || name == "error_at_line" }
+
+/// Follows the code after a call in `ends` after all if some path gets there with another argument.
+/// Returns whether there is more to do.
+priv fn recheck_ends(mut w: Walk) -> bool {
+    for (call, from) in [(k, w.ends.get_cloned(k) ?? 0) for k in w.ends.keys()] {
+        let is_joined = false
+        for l in w.leaders.items_view() { if l > from && l <= call { is_joined = true } }
+        if !is_joined { continue }
+        w.ends.remove(call)
+        if w.insns.get_cloned(call) is .Some(i) { w.pending.push(i.end()) }
+    }
+    w.pending.len() > 0
+}
+
+/// Gathers instructions from `start` up to the next leader or the instruction that ends the block.
+priv fn collect(im: elf.Image, t: x86.Tables, w: Walk, hints: Hints, start: u64) -> Block {
+    let insns: Vec<x86.Insn> = []
+    let at = start
+    loop {
+        let .Some(i) = w.insns.get_cloned(at) else { return Block { start, insns, exit: .Stop } }
+        insns.push(i)
+        let end = i.end()
+        let name: view str = t.name(i.name)
+        if w.ends.contains(at) { return Block { start, insns, exit: .Stop } }
+        if i.operands[0] is .Target(to) {
+            if name == "call" {
+                if never_returns(im, hints, to) { return Block { start, insns, exit: .Stop } }
+            } else if name == "jmp" {
+                return Block { start, insns, exit: if w.inside(to) { .Jump(to) } else { .Tail(to) } }
+            } else {
+                let cc = condition_code(name, "j") ?? (match name {
+                    "jrcxz" => CC_RCX_ZERO
+                    "jecxz" => CC_ECX_ZERO
+                    _ => CC_LOOP
+                })
+                return Block { start, insns, exit: .Branch { cc, taken: to, next: end } }
+            }
+        } else if name == "jmp" {
+            if hints.copies.get_cloned(at) is .Some(to) && w.leaders.contains(to) {
+                insns.truncate(insns.len() - 1)
+                return Block { start, insns, exit: .Next(to) }
+            }
+            if hints.tables.get_cloned(at) is .Some(targets) { return Block { start, insns, exit: .Table(targets) } }
+            return Block { start, insns, exit: .Indirect }
+        } else if name == "ret" {
+            return Block { start, insns, exit: .Return }
+        } else if is_stop(name) {
+            return Block { start, insns, exit: .Stop }
+        } else if name == "call" && import_slot(im, i) is .Some(import) {
+            if is_no_return(import) { return Block { start, insns, exit: .Stop } }
+        }
+        if w.leaders.contains(end) { return Block { start, insns, exit: .Next(end) } }
+        at = end
+    }
+}

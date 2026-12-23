@@ -1,0 +1,255 @@
+/// Finds which registers hold stack addresses at the start of each block, before lifting.
+///
+/// SSA construction meets a loop header before the blocks that jump back to it, so without this it
+/// could not tell that `rbp` still holds the frame pointer inside the loop.
+namespace lift
+
+/// A register whose distance from the entry stack pointer is not known.
+pub const UNKNOWN: i64 = -0x7fff_ffff_ffff_ffff
+
+priv fn is_volatile(reg: u64) -> bool { reg <= 2 || (reg >= 6 && reg <= 11) }
+
+priv fn gpr64(o: x86.Operand) -> Option<u64> {
+    if o is .Reg(r) && r.class == .Gpr && r.size == 8 { .Some(r.num.to_u64()) } else { .None }
+}
+
+/// Forgets every register that `i` may write.
+priv fn forget_written(t: x86.Tables, i: x86.Insn, mut s: [i64; 16]) {
+    let name: view str = t.name(i.name)
+    match name {
+        "cmp" | "test" | "nop" | "endbr64" => return
+        "mul" | "div" | "idiv" | "cdq" | "cqo" | "cwd" | "cdqe" | "cwde" | "cbw" | "rdtsc" | "cmpxchg" | "xgetbv" => {
+            s[x86.RAX] = UNKNOWN
+            s[x86.RDX] = UNKNOWN
+        }
+        "imul" if i.count == 1 => { s[x86.RAX] = UNKNOWN; s[x86.RDX] = UNKNOWN }
+        "movs" | "stos" | "lods" | "cmps" | "scas" | "ins" | "outs" => {
+            s[x86.RSI] = UNKNOWN
+            s[x86.RDI] = UNKNOWN
+            s[x86.RCX] = UNKNOWN
+            s[x86.RAX] = UNKNOWN
+        }
+        "cpuid" | "syscall" | "cmpxchg8b" | "cmpxchg16b" | "rdtscp" | "loop" | "loope" | "loopne" => {
+            for r in 0..16u64 { if r != 4 && r != 5 { s[r] = UNKNOWN } }
+        }
+        _ => ()
+    }
+    // The first operand is the destination. Only these write a second one.
+    let written: u64 = if name == "xchg" || name == "xadd" || name == "mulx" { 2 } else { 1 }
+    for n in 0..written { if i.operands[n] is .Reg(r) && (r.class == .Gpr || r.class == .High) { s[r.num] = UNKNOWN } }
+}
+
+/// Applies one instruction to the known offsets.
+priv fn step(t: x86.Tables, i: x86.Insn, mut s: [i64; 16]) {
+    let name: view str = t.name(i.name)
+    let sp = s[x86.RSP]
+    let to = gpr64(i.operands[0])
+    match name {
+        "push" => { if sp != UNKNOWN { s[x86.RSP] = sp - 8 }; return }
+        "pop" => {
+            if sp != UNKNOWN { s[x86.RSP] = sp + 8 }
+            if to is .Some(r) { s[r] = UNKNOWN }
+            return
+        }
+        "pushf" => { if sp != UNKNOWN { s[x86.RSP] = sp - 8 }; return }
+        "popf" => { if sp != UNKNOWN { s[x86.RSP] = sp + 8 }; return }
+        "leave" => {
+            s[x86.RSP] = if s[x86.RBP] != UNKNOWN { s[x86.RBP] + 8 } else { UNKNOWN }
+            s[x86.RBP] = UNKNOWN
+            return
+        }
+        "call" => {
+            for r in 0..16u64 { if is_volatile(r) { s[r] = UNKNOWN } }
+            return
+        }
+        "mov" => if to is .Some(r) && gpr64(i.operands[1]) is .Some(from) { s[r] = s[from]; return }
+        "lea" => if to is .Some(r) && i.operands[1] is .Mem(m) {
+            let known = m.index == x86.NO_REG && m.base < 16 && s[m.base] != UNKNOWN
+            s[r] = if known { s[m.base] + m.disp } else { UNKNOWN }
+            return
+        }
+        "add" | "sub" | "and" => if to is .Some(r) && i.operands[1] is .Imm { value, .. } && s[r] != UNKNOWN {
+            s[r] = match name {
+                "add" => s[r] + value
+                "sub" => s[r] - value
+                // The ABI puts the entry stack pointer 8 bytes below a 16-byte boundary, and any
+                // larger alignment only changes how much padding there is.
+                _ => if value < 0 { ((s[r] + 8) & value) - 8 } else { UNKNOWN }
+            }
+            return
+        }
+        _ => ()
+    }
+    forget_written(t, i, mut s)
+}
+
+/// The variables that hold registers `i` writes: a bit for each.
+priv fn written_registers(t: x86.Tables, i: x86.Insn) -> u64 {
+    let name: view str = t.name(i.name)
+    if name == "cmp" || name == "test" || name == "nop" || name == "endbr64" { return 0 }
+    // Borrow the answer for the general registers.
+    let state: [i64; 16] = [0; 16]
+    forget_written(t, i, mut state)
+    let out: u64 = 0
+    for r in 0..16u64 { if state[r] == UNKNOWN { out |= 1u64 << r } }
+    for n in 0..2u64 {
+        if i.operands[n] is .Reg(r) && r.class == .Vector && r.num < 16 && (n == 0 || name.starts_with("vz")) {
+            out |= (1u64 << (XMM_LOW.to_u64() + r.num.to_u64())) | (1u64 << (XMM_HIGH.to_u64() + r.num.to_u64()))
+        }
+    }
+    // The operands do not name what these write.
+    if name == x86.OPAQUE || name.starts_with("vzero") || name.starts_with("pcmp") && name.contains("stri") || name.starts_with("vpcmp") && name.contains("stri") || name.contains("strm") { return std.u64.MAX }
+    out
+}
+
+/// The registers that nothing writes in the function at `addr` or in any that it can get to, by
+/// variable number. For a function that calls itself, this is known before its analysis is done.
+pub fn World.untouched(w: World, addr: u64) -> Vec<u32> {
+    let written: u64 = 0
+    let seen: Set<u64> = Set.new()
+    let work: Vec<u64> = [addr]
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        if seen.len() > 64 { return [] }
+        let .Some(f) = w.image.function_at(at) else { return [] }
+        if f.addr != at { return [] }
+        let g = cfg.build(w.image, w.tables, f.to_owned(), w.hints)
+        for b in g.blocks {
+            match b.exit { .Indirect => return [], .Tail(to) => work.push(w.image.target_of(to)), _ => () }
+            for i in b.insns {
+                if w.tables.name(i.name) == "call" { if i.operands[0] is .Target(to) { work.push(w.image.target_of(to)) } else { return [] } }
+                written |= written_registers(w.tables, i)
+            }
+        }
+        if written == std.u64.MAX { return [] }
+    }
+    let out: Vec<u32> = []
+    for v in 0..X87 { if v != FLAGS && (written >> v.to_u64()) & 1 == 0 { out.push(v) } }
+    out
+}
+
+/// By how much an instruction moves the stack pointer, if that can be told from it alone.
+priv fn stack_change(t: x86.Tables, i: x86.Insn) -> Option<i64> {
+    let name: view str = t.name(i.name)
+    match name { "push" | "pushf" => return .Some(-8), "pop" | "popf" => return .Some(8), "leave" => return .None, _ => () }
+    if gpr64(i.operands[0]) != .Some(4) || name == "cmp" || name == "test" { return .Some(0) }
+    match name {
+        "sub" => if i.operands[1] is .Imm { value, .. } { .Some(-value) } else { .None }
+        "add" => if i.operands[1] is .Imm { value, .. } { .Some(value) } else { .None }
+        "lea" => if i.operands[1] is .Mem(m) && m.base == x86.RSP && m.index == x86.NO_REG { .Some(m.disp) } else { .None }
+        _ => .None
+    }
+}
+
+/// The instructions of block `n` that lower the stack pointer just for the arguments of a call: the
+/// code raises it again as far, or ends with a call that does not return. All others make arrays.
+pub fn argument_rooms(t: x86.Tables, g: cfg.Graph, n: u32) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for k in 0..g.blocks[n].insns.len() {
+        let change = stack_change(t, g.blocks[n].insns[k]) ?? 0
+        if change < 0 && is_raised_again(t, g, n, k + 1, change) { out.insert(g.blocks[n].insns[k].addr) }
+    }
+    out
+}
+
+/// Whether the stack pointer, `height` away from where it was, gets back there after instruction
+/// `k` of `block`. Paths can meet before a call, but they agree on what is on the stack.
+priv fn is_raised_again(t: x86.Tables, g: cfg.Graph, block: u32, k: u64, height: i64) -> bool {
+    let b = block
+    let from = k
+    let now = height
+    for _ in 0..16 {
+        for m in from..g.blocks[b].insns.len() {
+            now += stack_change(t, g.blocks[b].insns[m]) ?? return false
+            if now >= 0 { return true }
+        }
+        let to = match g.blocks[b].exit { .Next(to) | .Jump(to) => to, .Branch { next, .. } => next, .Stop => return true, _ => return false }
+        let .Some(next) = g.index.get_cloned(to) else { return false }
+        b = next
+        from = 0
+    }
+    false
+}
+
+/// The offsets on entry to each block of `g`, plus an entry for the function itself first.
+pub fn frame_offsets(t: x86.Tables, g: cfg.Graph) -> Vec<[i64; 16]> {
+    let start: [i64; 16] = [UNKNOWN; 16]
+    start[x86.RSP] = 0
+    let out: Vec<[i64; 16]> = Vec.filled(g.blocks.len() + 1, start)
+    let reached: Vec<bool> = Vec.filled(g.blocks.len(), false)
+    let .Some(first) = g.index.get_cloned(g.entry) else { return out }
+    reached[first] = true
+    let work: Vec<u32> = [first]
+    while (try work.pop()).ok() is .Some(b) {
+        let state = out[b.to_u64() + 1]
+        for i in g.blocks[b].insns { step(t, i, mut state) }
+        for to in g.blocks[b].exit.targets() {
+            let .Some(next) = g.index.get_cloned(to) else { continue }
+            let changed = false
+            if !reached[next] {
+                reached[next] = true
+                out[next.to_u64() + 1] = state
+                changed = true
+            } else {
+                for r in 0..16u64 {
+                    let known = out[next.to_u64() + 1][r]
+                    if known != UNKNOWN && known != state[r] {
+                        out[next.to_u64() + 1][r] = UNKNOWN
+                        changed = true
+                    }
+                }
+            }
+            if changed { work.push(next) }
+        }
+    }
+    out
+}
+
+/// Compilers touch each page of a large stack frame as they reserve it, in a loop that ends when
+/// the stack pointer reaches a limit they computed before. Only that limit matters here.
+priv fn skip_probes(t: x86.Tables, mut g: cfg.Graph) {
+    let Some(mov) = t.id_of("mov") else { return }
+    let probes: Vec<(u64, u64)> = []
+    for n in 0..g.blocks.len() {
+        let b = g.blocks[n]
+        let count = b.insns.len()
+        let .Branch { taken, next, .. } = b.exit else { continue }
+        if taken != b.start || count != 4 || t.name(b.insns[0].name) != "sub" || t.name(b.insns[3].name) != "jne" { continue }
+        let limit = b.insns[2]
+        let touch = b.insns[1]
+        let touches = touch.operands[0] is .Mem(m) && m.base == x86.RSP && touch.operands[1] is .Imm { value: 0, .. }
+        if gpr64(b.insns[0].operands[0]) != .Some(4) || !touches || t.name(limit.name) != "cmp" || gpr64(limit.operands[0]) != .Some(4) { continue }
+        if gpr64(limit.operands[1]) is .None { continue }
+        limit.name = mov
+        let after = next
+        probes.push((b.start, after))
+        g.blocks[n].insns = [limit]
+        g.blocks[n].exit = .Next(after)
+    }
+    // The same with the test at the start: `while (rsp != limit) { ... }`.
+    for n in 0..g.blocks.len() {
+        let count = g.blocks[n].insns.len()
+        let .Branch { cc: 4, taken, next } = g.blocks[n].exit else { continue }
+        if count < 2 || t.name(g.blocks[n].insns[count - 2].name) != "cmp" { continue }
+        let limit = g.blocks[n].insns[count - 2]
+        if gpr64(limit.operands[0]) != .Some(4) || gpr64(limit.operands[1]) is .None { continue }
+        let Some(body) = g.index.get_cloned(next) else { continue }
+        let b = g.blocks[body]
+        let is_probe = b.exit is .Jump(back) && back == g.blocks[n].start && b.insns.len() == 3 && t.name(b.insns[0].name) == "sub" && gpr64(b.insns[0].operands[0]) == .Some(4)
+            && b.insns[1].operands[0] is .Mem(m) && m.base == x86.RSP && b.insns[1].operands[1] is .Imm { value: 0, .. }
+        if !is_probe { continue }
+        limit.name = mov
+        g.blocks[n].insns.truncate(count - 2)
+        g.blocks[n].insns.push(limit)
+        g.blocks[n].exit = .Next(taken)
+        g.blocks[body].exit = .Stop
+    }
+    // The loop is skipped if the limit is already reached, which changes nothing.
+    for n in 0..g.blocks.len() {
+        let .Branch { taken, next, .. } = g.blocks[n].exit else { continue }
+        let count = g.blocks[n].insns.len()
+        if !probes.contains((next, taken)) || count < 2 || gpr64(g.blocks[n].insns[count - 2].operands[0]) != .Some(4) { continue }
+        g.blocks[n].insns.truncate(count - 1)
+        g.blocks[n].exit = .Next(next)
+    }
+}

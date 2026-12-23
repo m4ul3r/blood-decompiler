@@ -1,0 +1,934 @@
+/// Writes values as C expressions.
+///
+/// C converts operands on its own: small integers become `int`, and mixed signs become unsigned.
+/// Every expression here carries the type its text really has, so that a cast appears exactly where
+/// those rules would change the value. The output relies on wrapping signed arithmetic, which is
+/// `-fno-strict-overflow` for GCC and Clang.
+namespace emit
+
+/// C text and the type of its value.
+pub struct Expr {
+    pub text: str
+    pub type_: Type
+    /// How tightly it binds: 16 for names and calls, down to 1 for `?:`.
+    pub level: u8
+    /// The text has a narrower C type than `type_`, with the same value.
+    pub loose: bool
+    /// The text may carry bits above `type_` until it is cast or stored.
+    pub over: bool
+    /// The left operand, operator and right operand, for `x += y`.
+    pub parts: Option<(str, str, str)>
+}
+
+/// What printing needs to know about one function.
+pub struct Printer {
+    pub f: ir.Func
+    pub plan: Plan
+    pub types: Vec<Type>
+    pub names: Vec<str>
+    /// Variables that some expression reads.
+    pub used: Vec<bool>
+    /// The output has to behave like the original, where it could otherwise be easier to read.
+    pub is_exact: bool
+    /// The function takes variable arguments, and `rest` stands for them.
+    pub is_variadic: bool
+    /// The variable arguments can also be in registers.
+    pub takes_registers: bool
+    /// The offset on the stack of the first argument that a variadic function does not name.
+    pub rest_from: i64
+    /// The last parameter before the variable ones, for `va_start`.
+    pub last_named: str
+    pub objects: Vec<StackObject>
+    /// See `find_outside`.
+    pub outside: Set<i64>
+    /// Where the memory that `objects` lie in has to begin, if an index can go below them.
+    pub floor: Option<i64>
+    pub globals: Map<u64, Global>
+    /// Functions and globals the output mentions, with their declarations.
+    pub externs: Map<str, str>
+    /// The variables among them.
+    pub data: Map<u64, Global>
+    /// Helper functions the output calls.
+    pub helpers: Set<str>
+    /// The function needs a variable for calls that return two words.
+    pub uses_both: bool
+    /// The function looks at its variable arguments directly.
+    pub uses_rest: bool
+    pub problems: Vec<str>
+}
+
+priv const NAME: u8 = 16
+priv const UNARY: u8 = 15
+priv const TIMES: u8 = 13
+priv const PLUS: u8 = 12
+priv const SHIFT: u8 = 11
+priv const ORDER: u8 = 10
+priv const EQUAL: u8 = 9
+priv const BIT_AND: u8 = 8
+priv const BIT_XOR: u8 = 7
+priv const BIT_OR: u8 = 6
+priv const AND: u8 = 5
+priv const OR: u8 = 4
+priv const CHOICE: u8 = 3
+
+priv fn plain(move text: str, type_: Type, level: u8) -> Expr {
+    Expr { text, type_, level, loose: false, over: false, parts: .None }
+}
+
+/// The text, in parentheses unless it binds at least as tightly as `level`.
+pub fn Expr.at(e: Expr, level: u8) -> str { if e.level >= level { "${e.text}" } else { "(${e.text})" } }
+
+/// With a minus in front. Two of them in a row would mean something else.
+priv fn Expr.negated(e: Expr) -> str { let text = e.at(UNARY); if text.starts_with("-") { "-($text)" } else { "-$text" } }
+
+/// Converts to `t` with a cast, if the text does not already have that type.
+pub fn Expr.cast(e: Expr, t: Type) -> Expr {
+    if e.type_ == t && !e.loose && !e.over { return e.clone() }
+    plain("(${t.name()})${e.at(UNARY)}", t, UNARY)
+}
+
+/// The same value with the C type that `type_` claims.
+pub fn Expr.solid(e: Expr) -> Expr {
+    if !e.loose && !e.over { return e.clone() }
+    if e.is_number() { return plain("${e.text}${if e.type_.bits == 32 { "u" } else if e.type_.sort == .Uint { "ULL" } else { "LL" }}", e.type_, e.level) }
+    e.cast(e.type_)
+}
+
+/// Whether this is a literal without a suffix, which C reads as an `int`.
+priv fn Expr.is_number(e: Expr) -> bool {
+    let bytes: [u8] = e.text
+    e.level == NAME && (e.type_.bits == 64 || e.type_ == uint_type(32)) && bytes.len() > 0 && bytes[0] >= '0' && bytes[0] <= '9'
+}
+
+/// Removes bits above the type, which casts do and storing does too.
+pub fn Expr.trimmed(e: Expr) -> Expr { if e.over { e.cast(e.type_) } else { e.clone() } }
+
+/// Writes a number as decimal when it is small, and as hexadecimal otherwise.
+priv fn number(value: u64, bits: u8, t: Type) -> str {
+    if t.sort == .Uint || t.sort == .Pointer {
+        if value < 0x10000 { return "$value" }
+        return "0x${elf.hex(value)}${if bits == 64 { "ULL" } else { "u" }}"
+    }
+    let v = ir.signed(value, bits)
+    if v > -0x10000 && v < 0x10000 { return "$v" }
+    if v == std.i64.MIN { return "(-0x7fffffffffffffffLL - 1)" }
+    // C reads `-0x80000000` as the opposite of a number that does not fit in an `int`.
+    if bits == 32 && v == -0x8000_0000 { return "(-0x7fffffff - 1)" }
+    let suffix = if v > 0x7fff_ffff || v < -0x7fff_ffff { "LL" } else { "" }
+    if v < 0 { "-0x${elf.hex((0u64).wrapping_sub(v.to_u64()))}$suffix" } else { "0x${elf.hex(value)}$suffix" }
+}
+
+/// A floating-point constant from its bits.
+pub fn Printer.float_literal(mut p: Printer, value: u64, bits: u8) -> Expr {
+    let t = float_type(bits)
+    let finite = if bits == 32 { (value & 0x7f80_0000) != 0x7f80_0000 } else { (value & 0x7ff0_0000_0000_0000) != 0x7ff0_0000_0000_0000 }
+    if !finite {
+        p.helpers.insert("bits_to_float")
+        return plain(if bits == 32 { "bits_to_f32(0x${elf.hex(value)}u)" } else { "bits_to_f64(0x${elf.hex(value)}ULL)" }, t, NAME)
+    }
+    let text = ""
+    if bits == 32 { text.push_f32_shortest(f32.from_bits(value.to_u32())) } else { text.push_f64_shortest(f64.from_bits(value)) }
+    if !text.contains(".") && !text.contains("e") { text.push(".0") }
+    if bits == 32 { text.push("f") }
+    let level = if text.starts_with("-") { UNARY } else { NAME }
+    plain(text, t, level)
+}
+
+/// `text` as a C string literal.
+pub fn quote(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let bytes: [u8] = text
+    for c in bytes {
+        match c {
+            '\n' => out.push_str("\\n")
+            '\t' => out.push_str("\\t")
+            '\r' => out.push_str("\\r")
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            _ => if c < 32 || c == 127 {
+                // Three octal digits cannot run into the next character.
+                out.push_byte('\\')
+                out.push_byte('0' + (c >> 6))
+                out.push_byte('0' + ((c >> 3) & 7))
+                out.push_byte('0' + (c & 7))
+            } else {
+                out.push_byte(c)
+            }
+        }
+    }
+    out.push_byte('"')
+    std.bytes.Bytes.into_str(move out) ?? "\"\""
+}
+
+pub fn Printer.constant(mut p: Printer, w: lift.World, n: ir.Node, hint: Type) -> Expr {
+    if hint.sort == .Float { return p.float_literal(n.imm, n.bits) }
+    if n.bits == 1 { return plain("${n.imm}", int_type(32), NAME) }
+    if n.bits == 64 && n.imm != 0 && is_address(p.f, w, n.imm) { return p.address_of(w, n.imm) }
+    if n.bits == 8 && n.imm >= 32 && n.imm < 127 {
+        let c = n.imm.to_u8()
+        let shown = ""
+        shown.push_byte(c)
+        return plain(if c == 39 || c == '\\' { "'\\$shown'" } else { "'$shown'" }, hint_or(hint, int_type(8)), NAME)
+    }
+    let t = if hint.is_integer() && hint.bits == n.bits { hint } else { int_type(n.bits) }
+    let text = number(n.imm, n.bits, t)
+    let level = if text.starts_with("-") { UNARY } else { NAME }
+    let e = plain(text, t, level)
+    e.loose = (n.bits == 64 && !e.text.ends_with("L") && !e.text.ends_with(")")) || (t == uint_type(32) && !e.text.ends_with("u"))
+    e
+}
+
+priv fn hint_or(hint: Type, other: Type) -> Type { if hint.is_integer() && hint.bits == other.bits { hint } else { other } }
+
+/// Whether some `switch` goes to one of its cases by the address `at`.
+priv fn Printer.jumps_to(p: Printer, at: u64) -> bool {
+    for b in p.f.blocks { if b.end is .Switch { cases, .. } { for c in cases { if c.value == at { return true } } } }
+    false
+}
+
+/// The address of something in the image: a string, a function or a variable.
+pub fn Printer.address_of(mut p: Printer, w: lift.World, at: u64) -> Expr {
+    let outside: Option<u64> = .None
+    if w.image.extern_start(at) is .Some(start) {
+        if start != at { outside = .Some(start) }
+    } else if w.image.segment_at(at) is .None { outside = nearest_data(w, at) }
+    if outside is .Some(start) {
+        let base = p.address_of(w, start)
+        let distance = at.wrapping_sub(start).to_i64()
+        let shown = if distance < 0 { "- ${(0i64).wrapping_sub(distance).to_u64()}" } else { "+ $distance" }
+        return plain("(uint8_t *)${base.at(UNARY)} $shown", pointer_to(.Uint, 8), PLUS)
+    }
+    if w.image.is_code(at) && w.image.function_at(at) is .Some(f) && f.addr != at {
+        // C has no address for this, but any number does to tell such places apart.
+        if !p.jumps_to(at) { p.note("this uses the address of the code at 0x${elf.hex(at)}, which is inside a function") }
+        return plain("0x${elf.hex(at)}LL", int_type(64), NAME)
+    }
+    if w.is_function(at) {
+        let name = w.label(at)
+        p.declare_function(w, at, name, int_type(64))
+        return plain(name, pointer_to(.Void, 0), NAME)
+    }
+    let (start, size) = variable_at(w, at)
+    // Text that this function also reads directly, or that has a name, is a variable. So is what
+    // would be an empty string: a zero is more likely to begin a table.
+    let text = if p.globals.contains(start) || size > 0 { Option<str>.None } else { w.clear_text_at(at) }
+    if !p.is_exact && text is .Some(shown) { return plain(quote(shown), pointer_to(.Int, 8), NAME) }
+    let g = p.globals.get_cloned(start) ?? Global { addr: start, name: w.label(start), sort: .Uint, bits: 8, is_array: true, size }
+    p.declare_global(w, g)
+    let t = pointer_to(if g.sort == .Void { .Int } else { g.sort }, g.bits)
+    let offset = at - start
+    let width = g.bits.to_u64() / 8
+    if !g.is_array {
+        if offset == 0 { return plain("&${g.name}", t, UNARY) }
+        return plain("(uint8_t *)&${g.name} + $offset", pointer_to(.Uint, 8), PLUS)
+    }
+    // The text is only a guess, so a file that has to behave the same keeps the data as it was.
+    if offset == 0 && text is .Some(shown) && !shown.contains("*/") { return plain("${g.name} /* ${quote(shown)} */", t, NAME) }
+    if offset == 0 { return plain(g.name.clone(), t, NAME) }
+    if offset % width == 0 { return plain("&${g.name}[${offset / width}]", t, UNARY) }
+    plain("(uint8_t *)${g.name} + $offset", pointer_to(.Uint, 8), PLUS)
+}
+
+pub fn Printer.declare_global(mut p: Printer, w: lift.World, g: Global) {
+    let type_ = scalar_name(if g.sort == .Void { .Int } else { g.sort }, g.bits)
+    let weak = if w.image.extern_at(g.addr) is .Some(e) && e.is_weak { " __attribute__((weak))" } else { "" }
+    p.externs.insert("${g.name}", "extern $type_ ${g.name}${if g.is_array { "[]" } else { "" }}$weak;")
+    p.data.insert(g.addr, g.clone())
+}
+
+/// Declares a function that the output calls or takes the address of.
+///
+/// `result` is the type to declare when the signature is not known.
+pub fn Printer.declare_function(mut p: Printer, w: lift.World, at: u64, name: str, result: Type) {
+    let params = ""
+    let result = result.declare("")
+    if w.signature(at) is .Some(s) {
+        for k in s.params {
+            if params.len() > 0 { params.push(", ") }
+            params.push(type_of_kind(k).name())
+        }
+        if s.format > 0 || (s.open && s.params.len() > 0) { params.push(", ...") } else if s.params.len() == 0 && !s.open { params.push("void") }
+        result = result_type(s).declare("")
+    }
+    let weak = if w.image.extern_at(at) is .Some(e) && e.is_weak { " __attribute__((weak))" } else { "" }
+    p.externs.insert("$name", "extern $result$name($params)$weak;")
+}
+
+/// The type a value has where nothing else decides: what its uses suggest.
+pub fn Printer.own_type(p: Printer, id: u32) -> Type {
+    let n = p.f.node(id)
+    if p.plan.floating.len() > id.to_u64() && p.plan.floating[id] && n.bits >= 32 { return float_type(n.bits) }
+    int_type(n.bits)
+}
+
+/// The value `id`, as a name if it has one. `hint` picks a type for constants and loads.
+pub fn Printer.value(mut p: Printer, w: lift.World, raw: u32, hint: Type) -> Expr {
+    let id = p.f.resolve(raw)
+    if p.plan.is_named(id) {
+        let v = p.plan.variable[id]
+        p.used[v] = true
+        if p.is_variadic && p.names[v].contains("rest->") { p.uses_rest = true }
+        return plain("${p.names[v]}", p.types[v], NAME)
+    }
+    p.written(w, id, hint)
+}
+
+/// The expression that computes `id`.
+pub fn Printer.written(mut p: Printer, w: lift.World, id: u32, hint: Type) -> Expr {
+    let n = p.f.nodes[id]
+    match n.op {
+        .Const => p.constant(w, n, hint)
+        .Input => plain("in_${n.imm}", int_type(n.bits), NAME)
+        .Undef => plain("UNDEFINED", if n.bits == 80 { float_type(80) } else { int_type(n.bits) }, NAME)
+        .Canary => plain("STACK_COOKIE", int_type(64), NAME)
+        .Weak => p.address_of(w, n.imm)
+        .Phi => plain("phi_${n.imm}", int_type(n.bits), NAME)
+        .Frame => p.stack_address(n.imm.to_i64())
+        .Load => {
+            let t = if hint.bits == n.bits && (hint.sort != .Pointer || hint.of != .Void) { hint } else { p.own_type(id) }
+            p.memory(w, n.a, t)
+        }
+        .Call => {
+            let e = p.call(w, id)
+            if e.type_.sort != .Pair { return e }
+            let low = plain("${e.text}.low", int_type(64), NAME)
+            if n.bits < 64 { low.cast(int_type(n.bits)) } else { low }
+        }
+        .CallExtra => {
+            let e = p.call(w, p.f.resolve(p.f.calls[n.call_index()].node))
+            let extra = ir.extra_of(n)
+            if extra == .High && e.type_.sort == .Pair { return plain("${e.text}.high", int_type(64), NAME) }
+            if extra == .Float && e.type_ == float_type(n.bits) { return e }
+            plain("(${e.text}, UNDEFINED)", if extra == .High { int_type(64) } else { float_type(n.bits) }, NAME)
+        }
+        .Packed => {
+            let name = ir.PACKED[n.imm]
+            p.helpers.insert(if name.starts_with("x87") { "x87" } else { "lanes" })
+            p.helpers.insert("$name")
+            let list: Vec<str> = []
+            for a in [n.a, n.b, n.c] {
+                if a == ir.NONE { continue }
+                let e = if p.f.node(a).bits == 80 { p.floating(w, a, 80) } else { p.integer(w, a, uint_type(64)) }
+                list.push("${e.trimmed().at(CHOICE)}")
+            }
+            plain("$name(${std.text.join(list, ", ")})", if n.bits == 80 { float_type(80) } else { uint_type(64) }, NAME)
+        }
+        .Pair => {
+            let low = p.value(w, n.a, int_type(64))
+            let high = p.value(w, n.b, int_type(64))
+            plain("(struct pair){${low.at(CHOICE)}, ${high.at(CHOICE)}}", PAIR, NAME)
+        }
+        .Add | .Sub | .Mul | .And | .Or | .Xor => p.arithmetic(w, n)
+        .Udiv | .Urem | .Sdiv | .Srem => {
+            let t = if n.op == .Udiv || n.op == .Urem { uint_type(n.bits) } else { int_type(n.bits) }
+            if p.plan.early.contains(p.f.resolve(id)) {
+                p.helpers.insert("early_divide")
+                return p.helper_call(w, "early_${if n.op == .Udiv || n.op == .Sdiv { "div" } else { "rem" }}_${if t.sort == .Uint { "u" } else { "s" }}${n.bits}", [n.a, n.b], t)
+            }
+            let a = p.integer(w, n.a, t)
+            let b = p.integer(w, n.b, t)
+            let sign = if n.op == .Udiv || n.op == .Sdiv { "/" } else { "%" }
+            p.joined(a.solid(), sign, b, TIMES, t)
+        }
+        .Shl | .Shr | .Sar => {
+            let t = if n.op == .Sar { int_type(n.bits) } else if n.op == .Shr { uint_type(n.bits) } else { hint_or(hint, uint_type(n.bits)) }
+            let a = p.integer(w, n.a, t).solid()
+            let b = p.integer(w, n.b, int_type(p.f.node(n.b).bits))
+            let e = p.joined(a, if n.op == .Shl { "<<" } else { ">>" }, b, SHIFT, t)
+            e.over = n.op == .Shl && n.bits < 32
+            e
+        }
+        .Rol | .Ror => {
+            let name = "${if n.op == .Rol { "rol" } else { "ror" }}${n.bits}"
+            p.helpers.insert("rotate")
+            p.helper_call(w, name, [n.a, n.b], uint_type(n.bits))
+        }
+        .MulHighU | .MulHighS => {
+            let is_signed = n.op == .MulHighS
+            p.helpers.insert("mul_high")
+            p.helper_call(w, "mul_high_${if is_signed { "s" } else { "u" }}${n.bits}", [n.a, n.b], if is_signed { int_type(n.bits) } else { uint_type(n.bits) })
+        }
+        .WideUdiv | .WideUrem | .WideSdiv | .WideSrem => {
+            let is_signed = n.op == .WideSdiv || n.op == .WideSrem
+            let name = "${if n.op == .WideUdiv || n.op == .WideSdiv { "div" } else { "rem" }}_wide_${if is_signed { "s" } else { "u" }}${n.bits}"
+            p.helpers.insert("wide_divide")
+            p.helper_call(w, name, [n.a, n.b, n.c], if is_signed { int_type(n.bits) } else { uint_type(n.bits) })
+        }
+        .Neg => {
+            let a = p.integer(w, n.a, if p.is_unsafe_to_negate(n.a) { uint_type(n.bits) } else { hint_or(hint, int_type(n.bits)) }).solid()
+            if p.is_unsafe_to_negate(n.a) { a = a.cast(uint_type(n.bits)) }
+            Expr { text: a.negated(), type_: a.type_, level: UNARY, loose: false, over: n.bits < 32, parts: .None }
+        }
+        .Not => {
+            let a = p.integer(w, n.a, hint_or(hint, int_type(n.bits))).solid()
+            Expr { text: "~${a.at(UNARY)}", type_: a.type_, level: UNARY, loose: false, over: n.bits < 32, parts: .None }
+        }
+        .Bswap => p.helper_call(w, "__builtin_bswap${n.bits}", [n.a], uint_type(n.bits))
+        .LowBit => p.bit_scan(w, "__builtin_ctz", n)
+        .PopCount => p.bit_scan(w, "__builtin_popcount", n)
+        .HighBit => { let e = p.bit_scan(w, "__builtin_clz", n); plain("${n.bits - 1} - ${e.text}", int_type(32), PLUS) }
+        .Zext => p.extended(w, n, false)
+        .Sext => p.extended(w, n, true)
+        .Trunc => {
+            let a = p.value(w, n.a, int_type(p.f.node(n.a).bits))
+            if a.type_.sort == .Float { a = p.reinterpret(a, uint_type(a.type_.bits)) }
+            // C makes a `bool` of the whole value, not of its lowest bit.
+            if n.bits == 1 { a = plain("${a.at(BIT_AND)} & 1", a.type_, BIT_AND) }
+            a.cast(hint_or(hint, int_type(n.bits)))
+        }
+        .Insert => {
+            let old = p.integer(w, n.a, uint_type(n.bits)).solid()
+            let part_bits = p.f.node(n.b).bits
+            let part = p.integer(w, n.b, uint_type(part_bits)).cast(uint_type(n.bits))
+            let kept = ~(ir.mask(part_bits) << n.imm) & ir.mask(n.bits)
+            let base = p.f.node(n.a)
+            let clear = base.op == .Zext && p.f.node(base.a).bits.to_u64() <= n.imm
+            let moved = if n.imm == 0 { part.at(BIT_XOR) } else { "${part.at(UNARY)} << ${n.imm}" }
+            let shown = if n.imm == 0 { moved } else { "($moved)" }
+            let rest = if clear { old.at(UNARY) } else { "(${old.at(PLUS)} & ${number(kept, n.bits, uint_type(n.bits))})" }
+            Expr { text: "$rest | $shown", type_: uint_type(n.bits), level: BIT_OR, loose: false, over: n.bits < 32, parts: .None }
+        }
+        .Eq | .Ne | .Ult | .Ule | .Slt | .Sle => p.comparison(w, n)
+        .Feq | .Flt | .Fle => {
+            let bits = p.f.node(n.a).bits
+            let a = p.floating(w, n.a, bits)
+            let b = p.floating(w, n.b, bits)
+            p.joined(a, match n.op { .Feq => "==", .Flt => "<", _ => "<=" }, b, if n.op == .Feq { EQUAL } else { ORDER }, int_type(32))
+        }
+        .Funordered => {
+            let bits = p.f.node(n.a).bits
+            let a = p.floating(w, n.a, bits)
+            let b = p.floating(w, n.b, bits)
+            plain("__builtin_isunordered(${a.text}, ${b.text})", int_type(32), NAME)
+        }
+        .LogicalNot if p.f.node(n.a).op == .Feq && !p.plan.is_named(p.f.resolve(n.a)) => {
+            let m = p.f.node(n.a)
+            let bits = p.f.node(m.a).bits
+            let a = p.floating(w, m.a, bits)
+            let b = p.floating(w, m.b, bits)
+            p.joined(a, "!=", b, EQUAL, int_type(32))
+        }
+        .LogicalNot => { let a = p.value(w, n.a, uint_type(1)); plain("!${a.at(UNARY)}", int_type(32), UNARY) }
+        .LogicalAnd | .LogicalOr => {
+            let level = if n.op == .LogicalAnd { AND } else { OR }
+            let a = p.value(w, n.a, uint_type(1))
+            let b = p.value(w, n.b, uint_type(1))
+            // Compilers warn about `&&` inside `||` without parentheses, and readers stumble too.
+            let left = if n.op == .LogicalOr && a.level == AND { "(${a.text})" } else { a.at(level) }
+            let right = if n.op == .LogicalOr && b.level == AND { "(${b.text})" } else { b.at(level) }
+            plain("$left ${if n.op == .LogicalAnd { "&&" } else { "||" }} $right", int_type(32), level)
+        }
+        .Parity => { p.helpers.insert("parity"); p.helper_call(w, "parity8", [n.a], int_type(32)) }
+        .Select => {
+            let c = p.value(w, n.a, uint_type(1))
+            let t = if p.own_type(id).sort == .Float { float_type(n.bits) } else { hint_or(hint, int_type(n.bits)) }
+            let (a, b) = if t.sort == .Float { (p.floating(w, n.b, n.bits), p.floating(w, n.c, n.bits)) } else { (p.value(w, n.b, t).trimmed(), p.value(w, n.c, t).trimmed()) }
+            if t.sort != .Float && (a.type_ != b.type_ || a.loose || b.loose) {
+                let to = if a.type_.sort == .Pointer && p.f.node(n.c).op == .Const { a.type_ } else if b.type_.sort == .Pointer && p.f.node(n.b).op == .Const { b.type_ } else { t }
+                a = a.cast(to)
+                b = b.cast(to)
+            }
+            plain("${c.at(OR)} ? ${a.at(CHOICE)} : ${b.at(CHOICE)}", a.type_, CHOICE)
+        }
+        .Fadd | .Fsub | .Fmul | .Fdiv => {
+            let a = p.floating(w, n.a, n.bits)
+            let b = p.floating(w, n.b, n.bits)
+            let sign = match n.op { .Fadd => "+", .Fsub => "-", .Fmul => "*", _ => "/" }
+            p.joined(a, sign, b, if n.op == .Fadd || n.op == .Fsub { PLUS } else { TIMES }, float_type(n.bits))
+        }
+        .Fsqrt | .Fabs => {
+            let a = p.floating(w, n.a, n.bits)
+            let suffix = match n.bits { 32 => "f", 80 => "l", _ => "" }
+            plain("__builtin_${if n.op == .Fsqrt { "sqrt" } else { "fabs" }}$suffix(${a.text})", float_type(n.bits), NAME)
+        }
+        .FloatWords => {
+            p.helpers.insert("long_double_of")
+            let low = p.integer(w, n.a, uint_type(64)).trimmed()
+            let high = p.integer(w, n.b, uint_type(64)).trimmed()
+            plain("long_double_of(${low.at(CHOICE)}, ${high.at(CHOICE)})", float_type(80), NAME)
+        }
+        .Fneg => { let a = p.floating(w, n.a, n.bits); plain(a.negated(), float_type(n.bits), UNARY) }
+        .Fmin | .Fmax => plain("UNDEFINED", float_type(n.bits), NAME)
+        .IntToFloat => { let a = p.integer(w, n.a, int_type(p.f.node(n.a).bits)).solid(); plain("(${float_type(n.bits).name()})${a.at(UNARY)}", float_type(n.bits), UNARY) }
+        .FloatToInt => { let a = p.floating(w, n.a, p.f.node(n.a).bits); plain("(${int_type(n.bits).name()})${a.at(UNARY)}", int_type(n.bits), UNARY) }
+        .FloatCast => { let a = p.floating(w, n.a, p.f.node(n.a).bits); plain("(${float_type(n.bits).name()})${a.at(UNARY)}", float_type(n.bits), UNARY) }
+        .FlagsSub | .FlagsResult | .FlagsFloat | .Condition => {
+            p.problems.push("a condition depends on flags that could not be traced")
+            plain("UNDEFINED", int_type(32), NAME)
+        }
+    }
+}
+
+/// `a sign b`, remembering the pieces for compound assignment.
+pub fn Printer.joined(p: Printer, a: Expr, sign: str, b: Expr, level: u8, t: Type) -> Expr {
+    let left = a.at(level)
+    // Subtraction and its like group to the left, so an equal level on the right needs parentheses.
+    let right = b.at(level + 1)
+    Expr { text: "$left $sign $right", type_: t, level, loose: false, over: false, parts: .Some((left, "$sign", b.at(CHOICE))) }
+}
+
+/// Calls a helper or builtin on integers.
+pub fn Printer.helper_call(mut p: Printer, w: lift.World, name: str, args: Vec<u32>, result: Type) -> Expr {
+    let text = "$name("
+    let first = true
+    for a in args {
+        if !first { text.push(", ") }
+        first = false
+        let bits = p.f.node(a).bits
+        text.push(p.integer(w, a, if result.sort == .Uint { uint_type(bits) } else { int_type(bits) }).text)
+    }
+    text.push(")")
+    plain(text, result, NAME)
+}
+
+pub fn Printer.bit_scan(mut p: Printer, w: lift.World, name: str, n: ir.Node) -> Expr {
+    let a = p.integer(w, n.a, uint_type(n.bits)).solid()
+    let e = plain("$name${if n.bits == 64 { "ll" } else { "" }}(${a.text})", int_type(n.bits), NAME)
+    e.loose = n.bits == 64
+    e
+}
+
+/// `id` as an integer of type `t`. The width already matches.
+pub fn Printer.integer(mut p: Printer, w: lift.World, id: u32, t: Type) -> Expr {
+    let e = p.value(w, id, t)
+    p.as_integer(id, move e, t)
+}
+
+/// The value `id`, already written as `e`, as an integer of type `t`. Writing it a second time would
+/// double the work with every level of an expression.
+priv fn Printer.as_integer(mut p: Printer, id: u32, move e: Expr, t: Type) -> Expr {
+    if e.type_.sort == .Float { return p.reinterpret(e, t) }
+    if e.type_ == t { return e.trimmed() }
+    // A small number means the same with either sign.
+    if p.f.node(id).op == .Const && !e.text.starts_with("-") && e.type_.sort != .Pointer { return Expr { type_: t, ..e } }
+    if p.f.node(id).bits == 1 { return Expr { type_: t, loose: true, ..e } }
+    e.cast(t)
+}
+
+/// `id` as a floating-point number.
+pub fn Printer.floating(mut p: Printer, w: lift.World, id: u32, bits: u8) -> Expr {
+    let t = float_type(bits)
+    if !p.plan.is_named(p.f.resolve(id)) { return p.floating_written(w, id, bits) }
+    let e = p.value(w, id, t)
+    if e.type_ == t { e } else { p.reinterpret(e, t) }
+}
+
+/// The expression that computes a floating-point `id`, even if it has a name.
+pub fn Printer.floating_written(mut p: Printer, w: lift.World, id: u32, bits: u8) -> Expr {
+    let t = float_type(bits)
+    let n = p.f.node(id)
+    // Compilers negate and take magnitudes by changing the sign bit.
+    if p.f.is_sign_change(id) {
+        let a = p.floating(w, n.a, bits)
+        if n.op == .Xor { return plain(a.negated(), t, UNARY) }
+        return plain("__builtin_fabs${if bits == 32 { "f" } else { "" }}(${a.text})", t, NAME)
+    }
+    let e = p.written(w, p.f.resolve(id), t)
+    if e.type_ == t { e } else { p.reinterpret(e, t) }
+}
+
+/// The same bits as another type.
+pub fn Printer.reinterpret(mut p: Printer, e: Expr, t: Type) -> Expr {
+    p.helpers.insert("bits_to_float")
+    if t.sort == .Float { return plain("bits_to_f${t.bits}(${e.text})", t, NAME) }
+    let bits = e.type_.bits
+    let raw = plain("f${bits}_to_bits(${e.text})", uint_type(bits), NAME)
+    if t == raw.type_ { raw } else { raw.cast(t) }
+}
+
+/// A value widened to `n.bits`.
+pub fn Printer.extended(mut p: Printer, w: lift.World, n: ir.Node, is_signed: bool) -> Expr {
+    let from = p.f.node(n.a).bits
+    let want = if is_signed { int_type(from) } else { uint_type(from) }
+    let e = p.value(w, n.a, want)
+    if e.type_.sort == .Float { e = p.reinterpret(e, want) }
+    if from == 1 {
+        let shown = Expr { text: e.text, type_: int_type(n.bits), level: e.level, loose: n.bits != 32, over: false, parts: .None }
+        // Widening a condition by its sign gives 0 or -1.
+        return if is_signed { Expr { text: shown.negated(), level: UNARY, ..shown } } else { shown }
+    }
+    e = if e.type_ == want { e.solid() } else { e.cast(want) }
+    // C widens to `int` without being asked, and to anything wider when the other side is.
+    let t = if from < 32 || is_signed { int_type(n.bits) } else { uint_type(n.bits) }
+    Expr { text: e.text, type_: t, level: e.level, loose: n.bits == 64 || n.bits < 32, over: false, parts: .None }
+}
+
+/// Whether arithmetic with this could trap.
+///
+/// Even with `-fwrapv`, GCC turns `a - b / c` into `a + b / -c`, and does the same when the minus is in
+/// front of a sum or part of a factor. When `c` is 1, that divides the smallest number by -1. It
+/// leaves unsigned numbers alone.
+priv fn Printer.is_unsafe_to_negate(p: Printer, id: u32) -> bool {
+    p.is_exact && p.f.node(id).op == .Sdiv && p.f.may_trap(p.f.resolve(id)) && !p.plan.is_named(p.f.resolve(id))
+}
+
+pub fn Printer.arithmetic(mut p: Printer, w: lift.World, n: ir.Node) -> Expr {
+    let level: u8 = match n.op { .Add | .Sub => PLUS, .Mul => TIMES, .And => BIT_AND, .Xor => BIT_XOR, _ => BIT_OR }
+    let t = int_type(n.bits)
+    let a = p.value(w, n.a, t)
+    let b = p.value(w, n.b, t)
+    if a.type_.sort == .Float { a = p.reinterpret(a, t) }
+    if b.type_.sort == .Float { b = p.reinterpret(b, t) }
+    let k = p.f.as_const(n.b)
+    if n.op == .Add && (a.type_.sort == .Pointer || b.type_.sort == .Pointer) && !(a.type_.sort == .Pointer && b.type_.sort == .Pointer) {
+        return p.pointer_sum(w, n, a, b)
+    }
+    if a.type_.sort == .Pointer { a = a.cast(t) }
+    if b.type_.sort == .Pointer { b = b.cast(t) }
+    a = a.trimmed()
+    b = b.trimmed()
+    if level != BIT_AND && level != BIT_OR && level != BIT_XOR {
+        if p.is_unsafe_to_negate(n.a) { a = a.cast(uint_type(n.bits)) }
+        if p.is_unsafe_to_negate(n.b) { b = b.cast(uint_type(n.bits)) }
+    }
+    if k is .None && a.loose && b.loose { a = a.solid() }
+    if k is .Some(_) && a.loose { a = a.solid() }
+    // Bit operations next to arithmetic are easy to misread, so those always get parentheses.
+    let bitwise = level <= BIT_AND
+    if bitwise {
+        if a.level < TIMES + 2 && a.level != level { a = Expr { text: "(${a.text})", level: NAME, ..a } }
+        if b.level < TIMES + 2 && b.level != level { b = Expr { text: "(${b.text})", level: NAME, ..b } }
+    }
+    // An operand with a narrower C type is converted to the other one's, sign and all.
+    let unsigned = (a.type_.sort == .Uint && !a.loose) || (b.type_.sort == .Uint && !b.loose && k is .None)
+    let result = if unsigned { uint_type(n.bits) } else { t }
+    let sign = match n.op { .Add => "+", .Sub => "-", .Mul => "*", .And => "&", .Or => "|", _ => "^" }
+    if n.op == .Add && k is .Some(c) && ir.signed(c, n.bits) < 0 {
+        // `x + -1` reads as `x - 1`.
+        let opposite = (0u64).wrapping_sub(c) & ir.mask(n.bits)
+        if opposite != c {
+            let e = p.joined(a, "-", plain(number(opposite, n.bits, t), t, NAME), PLUS, result)
+            e.over = n.bits < 32
+            return e
+        }
+    }
+    if bitwise && k is .Some(c) && (c > 9 || result.sort == .Uint) {
+        // Masks read best in hexadecimal.
+        if result.sort == .Int && c > (ir.mask(n.bits) >> 1) { result = uint_type(n.bits) }
+        let suffix = if n.bits < 64 || c <= 0x7fff_ffff { "" } else if result.sort == .Uint { "ULL" } else { "LL" }
+        b = plain("0x${elf.hex(c)}$suffix", result, NAME)
+    }
+    let e = p.joined(a, sign, b, level, result)
+    // Combining bits of two values with the same sign cannot leave their range. A constant is
+    // written as a positive number.
+    let stays = if k is .Some(c) { a.type_.sort == .Uint || c <= (ir.mask(n.bits) >> 1) } else { a.type_.sort == b.type_.sort }
+    e.over = n.bits < 32 && !(bitwise && stays)
+    e
+}
+
+/// An array index: any integer will do, as long as its value is right.
+pub fn Printer.index(mut p: Printer, w: lift.World, id: u32) -> Expr {
+    let e = p.value(w, id, int_type(64))
+    if !e.type_.is_integer() { return p.as_integer(id, move e, int_type(64)) }
+    e.trimmed()
+}
+
+/// Pointer plus integer. C counts in elements, and the machine counts in bytes.
+pub fn Printer.pointer_sum(mut p: Printer, w: lift.World, n: ir.Node, a: Expr, b: Expr) -> Expr {
+    let pointer = a
+    let other = b
+    let other_id = n.b
+    if b.type_.sort == .Pointer { pointer = b; other = a; other_id = n.a }
+    let bytes = if pointer.type_.of == .Void { 0u64 } else { pointer.type_.of_bits.to_u64() / 8 }
+    let m = p.f.node(other_id)
+    let inline = !p.plan.is_named(p.f.resolve(other_id))
+    if bytes > 0 && m.op == .Const {
+        let offset = m.imm.to_i64()
+        if offset % bytes.to_i64() == 0 {
+            let count = offset / bytes.to_i64()
+            let t = int_type(64)
+            return p.joined(pointer, if count < 0 { "-" } else { "+" }, plain(number(count.abs().to_u64(), 64, t), t, NAME), PLUS, pointer.type_)
+        }
+    }
+    if bytes > 1 && inline && m.op == .Mul && p.f.is_const(m.b, bytes) {
+        let index = p.index(w, m.a)
+        return p.joined(pointer, "+", index, PLUS, pointer.type_)
+    }
+    let base = if bytes == 1 { pointer } else { pointer.cast(pointer_to(.Uint, 8)) }
+    if m.op == .Const && m.imm.to_i64() < 0 {
+        let t = int_type(64)
+        return p.joined(base, "-", plain(number((0u64).wrapping_sub(m.imm), 64, t), t, NAME), PLUS, base.type_)
+    }
+    p.joined(base, "+", other.trimmed(), PLUS, base.type_)
+}
+
+pub fn Printer.comparison(mut p: Printer, w: lift.World, n: ir.Node) -> Expr {
+    let bits = p.f.node(n.a).bits
+    let ordered = n.op != .Eq && n.op != .Ne
+    let unsigned = n.op == .Ult || n.op == .Ule
+    let level = if ordered { ORDER } else { EQUAL }
+    let sign = match n.op { .Eq => "==", .Ne => "!=", .Ult | .Slt => "<", _ => "<=" }
+    let want = if unsigned { uint_type(bits) } else { int_type(bits) }
+    let result = int_type(32)
+    // Constants go last: `0 < x` reads as `x > 0`.
+    let flipped = if p.f.node(n.a).op == .Const { p.f.node(n.b).op != .Const } else { (n.op == .Ule || n.op == .Sle) && p.comes_later(n.a, n.b) }
+    let left_id = if flipped { n.b } else { n.a }
+    let right_id = if flipped { n.a } else { n.b }
+    let shown = if !flipped { "$sign" } else { match n.op { .Ult | .Slt => ">", .Ule | .Sle => ">=", _ => "$sign" } }
+    let a = p.value(w, left_id, want)
+    let is_const = p.f.node(right_id).op == .Const
+    if a.type_.sort == .Pointer {
+        // The order of pointers has no sign.
+        let fits = !ordered || unsigned
+        if fits && p.f.is_const(right_id, 0) { return p.joined(a, shown, plain("0", a.type_, NAME), level, result) }
+        if is_const && !fits { return p.joined(a.cast(want), shown, p.constant_as(w, right_id, want), level, result) }
+        let b = p.value(w, right_id, a.type_)
+        if fits && b.type_ == a.type_ { return p.joined(a, shown, b, level, result) }
+        return p.joined(a.cast(want), shown, p.as_integer(right_id, move b, want).cast(want), level, result)
+    }
+    if ordered {
+        let x = p.as_integer(left_id, move a, want)
+        let y = p.integer(w, right_id, want)
+        if x.loose && y.loose { x = x.solid() }
+        return p.joined(x, shown, y, level, result)
+    }
+    if a.type_.sort == .Float { a = p.reinterpret(a, want) }
+    a = a.trimmed()
+    let y = if is_const { p.constant_as(w, right_id, a.type_) } else { p.value(w, right_id, a.type_).trimmed() }
+    if y.type_.sort == .Pointer || y.type_.sort == .Float { y = p.as_integer(right_id, move y, a.type_) }
+    // Below `int`, both sides are widened first, so their signs have to agree.
+    if bits < 32 && bits > 1 && y.type_ != a.type_ { y = y.cast(a.type_) }
+    if a.loose && y.loose { a = a.solid() }
+    p.joined(a, shown, y, level, result)
+}
+
+/// Whether `a` is a variable that was introduced after variable `b`, which then reads better on the
+/// left.
+pub fn Printer.comes_later(p: Printer, a: u32, b: u32) -> bool {
+    let x = p.f.resolve(a)
+    let y = p.f.resolve(b)
+    p.plan.is_named(x) && p.plan.is_named(y) && p.plan.variable[x] > p.plan.variable[y]
+}
+
+pub fn Printer.constant_as(mut p: Printer, w: lift.World, id: u32, t: Type) -> Expr { let n = p.f.node(id); p.constant(w, n, t) }
+
+/// The stack address `offset` bytes from the entry stack pointer.
+pub fn Printer.stack_address(mut p: Printer, offset: i64) -> Expr {
+    if p.outside.contains(offset) && p.frame_start() is .Some(start) {
+        let k = offset - start
+        return plain("frame ${if k < 0 { "-" } else { "+" }} ${if k < 0 { -k } else { k }}", pointer_to(.Int, 8), PLUS)
+    }
+    for k in 0..p.objects.len() {
+        let o = p.objects[k]
+        let bytes = o.bits.to_i64() / 8
+        let inside = offset - o.offset
+        if inside < 0 || inside >= bytes * o.count.to_i64() { continue }
+        let name = p.object_name(k)
+        let t = pointer_to(o.sort, o.bits)
+        if inside == 0 { return plain(name, t, NAME) }
+        if inside % bytes == 0 { return plain("&$name[${inside / bytes}]", t, UNARY) }
+        return plain("(uint8_t *)$name + $inside", pointer_to(.Uint, 8), PLUS)
+    }
+    // The end of the local variables, which loops over the last of them compare with.
+    if offset == 0 && p.frame_start() is .Some(start) { return plain("frame + ${0 - start}", pointer_to(.Int, 8), PLUS) }
+    if offset == 0 && p.objects.len() > 0 {
+        let o = p.objects[0]
+        return plain("&${p.object_name(0)}[${o.count}]", pointer_to(o.sort, o.bits), UNARY)
+    }
+    // Arguments that the caller put on the stack.
+    if p.is_variadic && offset >= p.rest_from { p.uses_rest = true; return plain("(uint8_t *)rest->overflow_arg_area + ${offset - p.rest_from}", pointer_to(.Uint, 8), PLUS) }
+    plain("(uint8_t *)__builtin_frame_address(0) + ${offset + 8}", pointer_to(.Uint, 8), PLUS)
+}
+
+/// Where the array starts that all objects lie in, unless a single one stands on its own.
+///
+/// Where one object ends and the next begins is a guess, and an index may run from one into the
+/// other. C forbids that for separate arrays, so several objects are pointers into one.
+pub fn Printer.frame_start(p: Printer) -> Option<i64> {
+    let first: i64 = 0
+    let count: u64 = 0
+    for o in p.objects { count += 1; if o.offset < first { first = o.offset } }
+    if count < 2 && p.floor is .None { return .None }
+    if p.floor is .Some(at) && at < first { first = at }
+    // The entry stack pointer is 8 bytes past a multiple of 16.
+    .Some(first - ((first - 8) % 16 + 16) % 16)
+}
+
+pub fn Printer.object_name(p: Printer, k: u64) -> str { "s${elf.hex((0i64 - p.objects[k].offset).to_u64())}" }
+
+/// Memory at address `id`, as something of type `t` that can be read or assigned.
+pub fn Printer.memory(mut p: Printer, w: lift.World, id: u32, t: Type) -> Expr {
+    let place = split_address(p.f, p.plan, id)
+    let bytes = t.bits.to_i64() / 8
+    let (start, _) = variable_at(w, place.offset.to_u64())
+    if place.base == ir.NONE && p.globals.get_cloned(start) is .Some(g) {
+        p.declare_global(w, g)
+        let own = Type { sort: if g.sort == .Void { .Int } else { g.sort }, bits: g.bits, of: .Void, of_bits: 0 }
+        let offset = place.offset - start.to_i64()
+        if g.bits == t.bits && same_family(own, t) && offset % bytes == 0 && (place.index == ir.NONE || place.scale == bytes.to_u64()) {
+            if !g.is_array && place.index == ir.NONE && offset == 0 { return plain(g.name.clone(), own, NAME) }
+            let count = offset / bytes
+            if g.is_array && place.index == ir.NONE { return plain("${g.name}[$count]", own, NAME) }
+            if g.is_array { return plain("${g.name}[${shifted_index(move p.index(w, place.index), count)}]", own, NAME) }
+        }
+    }
+    if place.base != ir.NONE && !(p.f.nodes[place.base].op == .Frame && p.outside.contains(p.f.nodes[place.base].imm.to_i64())) {
+        let base = p.value(w, place.base, int_type(64))
+        if base.type_.sort == .Float { base = p.reinterpret(base, int_type(64)) }
+        let of = Type { sort: base.type_.of, bits: base.type_.of_bits, of: .Void, of_bits: 0 }
+        let fits = base.type_.sort == .Pointer && base.type_.of_bits == t.bits && same_family(of, t) && place.offset % bytes == 0
+            && (place.index == ir.NONE || place.scale == bytes.to_u64())
+        if fits {
+            let count = place.offset / bytes
+            // `&s[2]` with an index on top is simply `s[2 + ...]`.
+            if base.level != NAME && p.f.nodes[place.base].op == .Frame && p.object_element(w, place, t) is .Some(e) { return e }
+            if place.index == ir.NONE {
+                if count == 0 && p.f.nodes[place.base].op != .Frame { return plain("*${base.at(UNARY)}", of, UNARY) }
+                return plain("${base.at(NAME)}[$count]", of, NAME)
+            }
+            return plain("${base.at(NAME)}[${shifted_index(move p.index(w, place.index), count)}]", of, NAME)
+        }
+        // Loading the first member of something.
+        if place.index == ir.NONE && place.offset == 0 { return plain("*${base.cast(pointer_to(t.sort, t.bits)).at(UNARY)}", t, UNARY) }
+    }
+    let address = p.value(w, id, pointer_to(.Uint, 8))
+    plain("*(${pointer_to(t.sort, t.bits).name()})${address.at(NAME)}", t, UNARY)
+}
+
+/// `index + count`. The original adds them in 64 bits, where a sum below zero does not wrap.
+priv fn shifted_index(move index: Expr, count: i64) -> str {
+    if count == 0 { return index.text }
+    if count > 0 { return "${index.at(PLUS)} + $count" }
+    let wide = if index.type_.sort == .Uint && index.loose { index.solid() } else { index }
+    "${wide.at(PLUS)} - ${-count}"
+}
+
+/// An element of a stack object, counted from the object's start.
+priv fn Printer.object_element(mut p: Printer, w: lift.World, place: Place, t: Type) -> Option<Expr> {
+    let at = p.f.nodes[place.base].imm.to_i64() + place.offset
+    let bytes = t.bits.to_i64() / 8
+    for k in 0..p.objects.len() {
+        let o = p.objects[k]
+        if o.bits != t.bits || at < o.offset || at >= o.offset + bytes * o.count.to_i64() { continue }
+        let own = Type { sort: o.sort, bits: o.bits, of: .Void, of_bits: 0 }
+        let count = (at - o.offset) / bytes
+        if place.index == ir.NONE { return .Some(plain("${p.object_name(k)}[$count]", own, NAME)) }
+        let index = p.index(w, place.index)
+        return .Some(plain("${p.object_name(k)}[${index.at(PLUS)}${if count == 0 { "" } else { " + $count" }}]", own, NAME))
+    }
+    .None
+}
+
+/// Whether reading one type as the other only changes how the sign is seen.
+priv fn same_family(a: Type, b: Type) -> bool { (a.sort == .Float) == (b.sort == .Float) }
+
+/// Whether something uses what the call left in `rdx`.
+pub fn Printer.uses_high(p: Printer, id: u32) -> bool {
+    for k in p.plan.extras_of(id) { if ir.extra_of(p.f.nodes[k]) == .High { return true } }
+    false
+}
+
+/// Whether the call at node `id` returns two words.
+pub fn Printer.returns_pair(p: Printer, w: lift.World, id: u32) -> bool {
+    if p.f.nodes[id].op != .Call { return false }
+    if p.f.calls[p.f.nodes[id].imm].callee is .Direct(to) { return if w.result_at(to) is .Some((_, pair)) { pair } else { false } }
+    p.uses_high(id)
+}
+
+/// What a call without a known signature returns, going by which register is read afterwards.
+priv fn Printer.guessed_result(p: Printer, w: lift.World, id: u32) -> Type {
+    if p.f.calls[p.f.nodes[id].imm].callee is .Direct(to) {
+        // All callers have to agree on one declaration.
+        let .Some((kind, pair)) = w.result_at(to) else { return VOID }
+        return if pair { PAIR } else if kind == .Void { VOID } else { type_of_kind(kind) }
+    }
+    if p.uses_high(id) { return PAIR }
+    if p.plan.has_uses[id] { return int_type(p.f.nodes[id].bits) }
+    for k in p.plan.extras_of(id) { if ir.extra_of(p.f.nodes[k]) == .Float { return float_type(p.f.nodes[k].bits) } }
+    VOID
+}
+
+/// A call, with its arguments converted to what the callee takes.
+pub fn Printer.call(mut p: Printer, w: lift.World, id: u32) -> Expr {
+    let call = p.f.nodes[id].imm
+    let name = ""
+    let result = p.guessed_result(w, id)
+    if p.f.calls[call].callee is .Helper(at) && p.f.asms[at] == "__builtin_alloca" { result = pointer_to(.Void, 0) }
+    let known = Option<abi.Signature>.None
+    let is_used = p.plan.has_uses[id] || p.plan.extras_of(id).len() > 0
+    let is_pointer = false
+    match p.f.calls[call].callee {
+        .Direct(to) => {
+            name = w.label(to)
+            p.declare_function(w, to, name, if result == VOID { int_type(64) } else { result })
+            known = w.signature(to)
+        }
+        .Pointer(target) => {
+            name = p.value(w, target, pointer_to(.Void, 0)).at(UNARY)
+            is_pointer = true
+        }
+        .Helper(at) => {
+            name = "${p.f.asms[at]}"
+            if name.starts_with("rep_") { p.helpers.insert("strings") } else if name.starts_with("x87_") { p.helpers.insert("$name") }
+            if name == "va_start" {
+                let list = p.value(w, p.f.calls[call].args[0], pointer_to(.Void, 0))
+                return plain("__builtin_va_start(*(__builtin_va_list *)${list.at(UNARY)}, ${p.last_named})", VOID, NAME)
+            }
+        }
+    }
+    let ints: Vec<abi.Kind> = []
+    let all: Vec<abi.Kind> = []
+    if known is .Some(s) {
+        for k in s.params { all.push(k); if !k.is_float() { ints.push(k) } }
+        if s.result == .Void && is_used { p.note("$name does not seem to return anything, but a caller uses its result") }
+    }
+    let written: Vec<str> = []
+    let types: Vec<str> = []
+    let floats: u64 = 0
+    let args = p.f.calls[call].args.clone()
+    let vector = p.f.calls[call].floats.clone()
+    let next: u64 = 0
+    let on_stack = p.f.calls[call].on_stack.clone()
+    let in_registers = args.len() + vector.len() - (if on_stack.len() > args.len() + vector.len() { args.len() + vector.len() } else { on_stack.len() })
+    // Follow the prototype's order, then the variadic arguments. Without either, those on the stack
+    // come last, in the order they have there.
+    for k in 0..args.len() + vector.len() {
+        let is_float = if k < all.len() { all[k].is_float() } else if on_stack.len() > 0 && k >= in_registers { on_stack[k - in_registers] } else {
+            next >= args.len() || (on_stack.len() > 0 && next >= 6) || (floats < vector.len() && p.prefers_float(w, call, k))
+        }
+        if is_float && floats < vector.len() {
+            let bits = p.f.node(vector[floats]).bits
+            written.push("${p.floating(w, vector[floats], bits).at(CHOICE)}")
+            types.push(float_type(bits).name())
+            floats += 1
+            continue
+        }
+        if next >= args.len() { continue }
+        let kind: abi.Kind = if next < ints.len() { ints[next] } else { .Long }
+        let bits = p.f.node(args[next]).bits
+        let t = if next < ints.len() { type_of_kind(kind) } else { int_type(bits) }
+        // The callee may return or keep the address, which a second copy of the text would change.
+        let e = if !p.is_exact && kind == .Text && p.f.as_const(args[next]) is .Some(at) && w.text_at(at) is .Some(text) { plain(quote(text), t, NAME) } else { p.value(w, args[next], t) }
+        // Without a prototype nothing converts the argument, so it needs its full width.
+        if e.type_.sort == .Float { e = p.reinterpret(e, int_type(bits)) }
+        e = if next < ints.len() { e.trimmed() } else { e.solid() }
+        if t.sort == .Pointer && e.type_.is_integer() && p.f.node(args[next]).op != .Const { e = e.cast(pointer_to(.Void, 0)) }
+        // The parameter may be declared as a pointer, which C does not make from a `bool`.
+        let n = p.f.node(args[next])
+        if n.bits == 1 || (n.op == .Zext && p.f.node(n.a).bits == 1) { e = e.cast(if t.sort == .Pointer { int_type(64) } else { t }) }
+        written.push("${e.at(CHOICE)}")
+        types.push(e.type_.name())
+        next += 1
+    }
+    if is_pointer { name = "((${result.declare("")}(*)(${if types.len() == 0 { "void" } else { std.text.join(types.clone(), ", ") }}))$name)" }
+    let text = "$name(${std.text.join(written, ", ")})"
+    if known is .Some(s) && s.result == .Void && is_used { text = "($text, UNDEFINED)"; result = int_type(64) }
+    let e = plain(text, result, NAME)
+    // The caller may look at less than the callee returns, whose other bits can be anything.
+    if p.f.nodes[id].bits < result.bits && result.is_integer() { return e.cast(int_type(p.f.nodes[id].bits)) }
+    if p.f.nodes[id].bits > result.bits && result.is_integer() { e.loose = true; e.type_ = Type { bits: p.f.nodes[id].bits, ..result } }
+    e
+}
+
+/// Whether variadic argument `k` of a `printf`-like call is floating point.
+pub fn Printer.prefers_float(p: Printer, w: lift.World, call: u64, k: u64) -> bool {
+    let .Direct(to) = p.f.calls[call].callee else { return false }
+    let Some(s) = w.signature(to) else { return false }
+    if s.format == 0 || p.f.calls[call].args.len() < s.format.to_u64() { return false }
+    let format = p.f.node(p.f.calls[call].args[s.format.to_u64() - 1])
+    if format.op != .Const { return false }
+    let Some(text) = w.text_at(format.imm) else { return false }
+    let Some(kinds) = abi.format_arguments(text, s.scans) else { return false }
+    k >= s.params.len() && k - s.params.len() < kinds.len() && kinds[k - s.params.len()].is_float()
+}

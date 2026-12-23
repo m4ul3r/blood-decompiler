@@ -1,0 +1,189 @@
+/// Recognizes division by a constant that a compiler turned into a multiplication and shifts.
+///
+/// A match is rewritten only when arithmetic shows that the multiplier gives the exact quotient for
+/// every input, following Granlund and Montgomery (1994) and Hacker's Delight, chapter 10.
+namespace ir
+
+/// The divisor `d` for which `x * m >> (width + shift)` is `x / d` for every `width`-bit `x`.
+///
+/// `m` may need `width + 1` bits, which is what `extra` stands for. That holds when
+/// `2^p <= m * d <= 2^p + 2^slack` with `p = width + shift`.
+priv fn divisor_for(m: u64, extra: bool, width: u8, shift: u64, slack: u64) -> Option<u64> {
+    let w = width.to_u64()
+    if shift >= w || m == 0 { return .None }
+    // d is 2^p / m rounded up. Work with m / 2^shift, which is just above 2^width / d.
+    let candidates: Vec<u64> = []
+    let top = if w == 32 {
+        let full = m + (if extra { 1u64 << 32 } else { 0 })
+        let p = 1u64 << (32 + shift)
+        candidates.push(p / full)
+        candidates.push(p / full + 1)
+        p
+    } else {
+        // 2^(64 + shift) / m does not fit in 64 bits, so estimate it and check the neighbours.
+        let full = if extra { m.to_f64() + 18446744073709551616.0 } else { m.to_f64() }
+        let near = (18446744073709551616.0 / full * (1u64 << shift).to_f64()).to_u64()
+        if near > 1 { candidates.push(near - 1) }
+        candidates.push(near)
+        candidates.push(near + 1)
+        0
+    }
+    for d in candidates {
+        if d < 2 || d >= (1u64 << 62) || d > mask(width) { continue }
+        if w == 32 {
+            let product = (m + (if extra { 1u64 << 32 } else { 0 })).checked_mul(d) ?? { continue }
+            if product >= top && product - top <= (1u64 << slack) { return .Some(d) }
+        } else {
+            let high = m.mul_hi(d)
+            let low = m.wrapping_mul(d)
+            if extra { high = high.wrapping_add(d) }
+            // m * d - 2^(64 + shift) must be between 0 and 2^slack.
+            if high == (1u64 << shift) && low <= (if slack >= 64 { std.u64.MAX } else { 1u64 << slack }) { return .Some(d) }
+        }
+    }
+    .None
+}
+
+/// Matches the upper half of `x * m` shifted right by `shift` more bits, at `width` bits.
+/// Returns `x`, the multiplier and the shift.
+priv fn Func.match_high_product(f: Func, id: u32, is_signed: bool) -> Option<(u32, u64, u64)> {
+    let n = f.node(id)
+    let shift_op: Op = if is_signed { .Sar } else { .Shr }
+    if n.bits == 64 {
+        // `mul` and `imul` leave the upper half in a register of its own.
+        let at = n
+        let shift: u64 = 0
+        if n.op == shift_op && f.as_const(n.b) is .Some(k) { shift = k; at = f.node(n.a) }
+        if at.op != (if is_signed { Op.MulHighS } else { Op.MulHighU }) { return .None }
+        if f.as_const(at.b) is .Some(m) { return .Some((f.resolve(at.a), m, shift)) }
+        if f.as_const(at.a) is .Some(m) { return .Some((f.resolve(at.b), m, shift)) }
+        return .None
+    }
+    if n.bits != 32 { return .None }
+    // At 32 bits the whole product fits in a register, and one or two shifts take its upper half.
+    let extra: u64 = 0
+    let at = n
+    if n.op == shift_op && f.as_const(n.b) is .Some(k) { extra = k; at = f.node(n.a) }
+    if at.op != .Trunc { return .None }
+    let shifted = f.node(at.a)
+    if (shifted.op != .Shr && shifted.op != .Sar) || shifted.bits != 64 { return .None }
+    let .Some(total) = f.as_const(shifted.b) else { return .None }
+    // A logical shift by more than 32 would move zeros into a signed result.
+    if total < 32 || (is_signed && shifted.op == .Shr && total != 32) { return .None }
+    let product = f.node(shifted.a)
+    if product.op != .Mul { return .None }
+    let .Some(m) = f.as_const(product.b) else { return .None }
+    // The product has to fit in 64 bits, and no sign may move into an unsigned result.
+    let fits = if is_signed { signed(m, 32).to_u64() == m } else { m <= mask(32) }
+    if !fits || (!is_signed && shifted.op == .Sar && total != 32 && m > (mask(32) >> 1)) { return .None }
+    let wide = f.node(product.a)
+    if wide.op != (if is_signed { Op.Sext } else { Op.Zext }) || f.node(wide.a).bits != 32 { return .None }
+    .Some((f.resolve(wide.a), m, total - 32 + extra))
+}
+
+/// `x >> (width - 1)`, which is -1 for negative numbers.
+priv fn Func.is_sign_of(f: Func, id: u32, x: u32) -> bool {
+    let n = f.node(id)
+    n.op == .Sar && f.resolve(n.a) == x && f.is_const(n.b, n.bits.to_u64() - 1)
+}
+
+/// `x / d` for a node that computes it the long way.
+priv fn Func.match_division(f: Func, id: u32) -> Option<(Op, u32, u64)> {
+    let n = f.node(id)
+    if n.bits != 32 && n.bits != 64 { return .None }
+    let w = n.bits.to_u64()
+    if f.match_high_product(id, false) is .Some((x, m, shift)) {
+        if divisor_for(m, false, n.bits, shift, shift) is .Some(d) { return .Some((.Udiv, x, d)) }
+    }
+    // A multiplier one bit too wide: ((x - t) / 2 + t) >> s, with t the product's upper half.
+    if n.op == .Shr && f.as_const(n.b) is .Some(s) {
+        let sum = f.node(n.a)
+        if sum.op == .Add {
+            for (half_id, t_id) in [(sum.a, sum.b), (sum.b, sum.a)] {
+                let half = f.node(half_id)
+                if half.op != .Shr || !f.is_const(half.b, 1) { continue }
+                let rest = f.node(half.a)
+                let t = f.resolve(t_id)
+                if rest.op != .Sub || f.resolve(rest.b) != t { continue }
+                if f.match_high_product(t, false) is .Some((x, m, 0)) && f.resolve(rest.a) == x {
+                    if divisor_for(m, true, n.bits, s + 1, s + 1) is .Some(d) { return .Some((.Udiv, x, d)) }
+                }
+            }
+        }
+    }
+    // Signed: the shifted product, plus one for negative x.
+    if n.op == .Sub {
+        if f.match_high_product(n.a, true) is .Some((x, m, shift)) && f.is_sign_of(n.b, x) && m < (1u64 << (w - 1)) {
+            if divisor_for(m, false, n.bits, shift, shift + 1) is .Some(d) { return .Some((.Sdiv, x, d)) }
+        }
+        // A multiplier that is negative as a signed number needs x added back.
+        let shifted = f.node(n.a)
+        let sum = shifted
+        let shift: u64 = 0
+        if shifted.op == .Sar && f.as_const(shifted.b) is .Some(s) { shift = s; sum = f.node(shifted.a) }
+        if sum.op == .Add {
+            for (t, other) in [(sum.a, sum.b), (sum.b, sum.a)] {
+                let x = f.resolve(other)
+                if !f.is_sign_of(n.b, x) { continue }
+                if f.match_high_product(t, true) is .Some((y, m, 0)) && y == x {
+                    let low = m & mask(n.bits)
+                    if low >= (1u64 << (w - 1)) && divisor_for(low, false, n.bits, shift, shift + 1) is .Some(d) { return .Some((.Sdiv, x, d)) }
+                }
+            }
+        }
+    }
+    // Powers of two: a negative x is moved up by d - 1 first, so that the shift rounds to zero.
+    if n.op == .Sar && f.as_const(n.b) is .Some(k) && k > 0 && k < w - 1 {
+        let d = 1u64 << k
+        let moved = f.node(n.a)
+        if moved.op == .Select && f.is_const(f.node(moved.a).b, 0) && f.node(moved.a).op == .Slt {
+            let x = f.resolve(f.node(moved.a).a)
+            let up = f.node(moved.b)
+            if f.resolve(moved.c) == x && up.op == .Add && f.resolve(up.a) == x && f.is_const(up.b, d - 1) { return .Some((.Sdiv, x, d)) }
+        }
+        if moved.op == .Add {
+            for (x_id, bias_id) in [(moved.a, moved.b), (moved.b, moved.a)] {
+                let x = f.resolve(x_id)
+                let bias = f.node(bias_id)
+                // The bias is the top k bits of x's sign.
+                if bias.op != .Shr || !f.is_const(bias.b, w - k) { continue }
+                if f.resolve(bias.a) == x && k == 1 { return .Some((.Sdiv, x, d)) }
+                if f.is_sign_of(bias.a, x) { return .Some((.Sdiv, x, d)) }
+            }
+        }
+    }
+    .None
+}
+
+/// Rewrites every division that was compiled to a multiplication. Returns whether it found any.
+pub fn Func.restore_divisions(mut f: Func) -> bool {
+    let changed = false
+    let live = f.live()
+    for i in 0..live.len() {
+        let id = i.to_u32()
+        if !live[i] || f.resolve(id) != id { continue }
+        if f.match_division(id) is .Some((op, x, d)) {
+            let divisor = f.constant(f.nodes[id].bits, d)
+            let quotient = f.bin(op, f.nodes[id].bits, x, divisor)
+            f.replace(id, quotient)
+            changed = true
+        }
+    }
+    changed
+}
+
+test "divisors are recovered only from exact multipliers" {
+    // x / 10, x / 3 and x / 7 as GCC and Clang compile them.
+    assert divisor_for(0xcccc_cccd, false, 32, 3, 3) == .Some(10)
+    assert divisor_for(0xaaaa_aaab, false, 32, 1, 1) == .Some(3)
+    assert divisor_for(0x2492_4925, true, 32, 3, 3) == .Some(7)
+    assert divisor_for(0x6666_6667, false, 32, 2, 3) == .Some(10)
+    assert divisor_for(0xcccc_cccc_cccc_cccd, false, 64, 3, 3) == .Some(10)
+    assert divisor_for(0x2492_4924_9249_2493, true, 64, 3, 3) == .Some(7)
+    // One off is a different function for some inputs.
+    assert divisor_for(0xcccc_cccc, false, 32, 3, 3) == .None
+    assert divisor_for(0xcccc_ccd0, false, 32, 3, 3) == .None
+    assert divisor_for(0xcccc_cccc_cccc_ccc0, false, 64, 3, 3) == .None
+    // x * 31 >> 63 is 0. The divisor would have more than 32 bits.
+    assert divisor_for(31, false, 32, 31, 31) == .None
+}
