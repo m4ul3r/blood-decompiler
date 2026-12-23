@@ -231,9 +231,8 @@ priv enum Widening { Zero, Sign, Unused }
 ///
 /// Registers are 64 bits wide, so an `int` that crosses a loop arrives as a 64-bit phi of extended
 /// values, or as one whose uses all truncate it.
-priv fn Func.narrow_phis(mut f: Func, how: Widening, width: u8) -> bool {
+priv fn Func.narrow_phis(mut f: Func, live: Vec<bool>, how: Widening, width: u8) -> bool {
     let count = f.phis.len()
-    let live = f.live()
     // Start from every candidate and strike out the ones that break the pattern, so that phis
     // which only refer to each other are found together.
     let ok: Vec<bool> = []
@@ -265,6 +264,126 @@ priv fn Func.narrow_phis(mut f: Func, how: Widening, width: u8) -> bool {
         }
     }
     true
+}
+
+/// More bits than any width that phis are narrowed to.
+priv const WHOLE: u8 = 255
+
+/// The narrowest width that could do for each phi. This may be too low but never too high, so it shows
+/// where `narrow_phis` has nothing to find, for all widths at once.
+priv struct Needs {
+    /// For the values that reach the phi, if the bits above are zeros, or copies of the sign.
+    zero: Vec<u8>
+    sign: Vec<u8>
+    /// For what is done with it.
+    used: Vec<u8>
+    /// The widths that values which reach it were widened from. They are powers of two, so each is a bit.
+    shown: Vec<u8>
+}
+
+/// The narrowest width that `value`, a constant of `bits` bits, fits when it is widened with zeros, or
+/// with its sign.
+priv fn width_of_constant(value: u64, bits: u8, is_signed: bool) -> u8 {
+    for width in [8u8, 16, 32] {
+        if if is_signed { (signed(value, width).to_u64() & mask(bits)) == value } else { value <= mask(width) } { return width }
+    }
+    WHOLE
+}
+
+/// Notes that something uses the lowest `width` bits of `id`.
+priv fn Needs.use(mut n: Needs, f: Func, id: u32, width: u8) {
+    if id == NONE { return }
+    let v = f.node(id)
+    if v.op == .Phi && n.used[v.imm] < width { n.used[v.imm] = width }
+}
+
+/// What the phis in `wide` need.
+priv fn Func.needs(f: Func, live: Vec<bool>, wide: Vec<u64>) -> Needs {
+    let count = f.phis.len()
+    let out = Needs { zero: Vec.filled(count, 0), sign: Vec.filled(count, 0), used: Vec.filled(count, 0), shown: Vec.filled(count, 0) }
+    // Each phi with a phi that flows into it.
+    let links: Vec<(u64, u64)> = []
+    for i in wide {
+        for raw in f.phis[i].args {
+            let v = f.node(raw)
+            let from: u8 = if v.op == .Zext || v.op == .Sext { f.node(v.a).bits } else { 0 }
+            let (zero, sign): (u8, u8) = match v.op {
+                .Const if v.bits == 64 && f.addresses.contains(v.imm) => (WHOLE, WHOLE)
+                .Const => (width_of_constant(v.imm, v.bits, false), width_of_constant(v.imm, v.bits, true))
+                // With a sign, the highest bit has to be a zero.
+                .Zext => (from, from + 1)
+                .Sext => (WHOLE, from)
+                .Phi => { links.push((i, v.imm)); (0, 0) }
+                _ => (WHOLE, WHOLE)
+            }
+            if zero > out.zero[i] { out.zero[i] = zero }
+            if sign > out.sign[i] { out.sign[i] = sign }
+            out.shown[i] |= from
+        }
+    }
+    for i in 0..f.nodes.len() {
+        if !live[i] || f.forward[i] != i.to_u32() { continue }
+        let n = f.nodes[i]
+        if n.op == .Phi || n.op == .Const { continue }
+        if n.op == .Trunc { out.use(f, n.a, n.bits); continue }
+        out.use(f, n.a, WHOLE)
+        out.use(f, n.b, WHOLE)
+        out.use(f, n.c, WHOLE)
+        if n.op == .Call {
+            for arg in f.calls[n.imm].args { out.use(f, arg, WHOLE) }
+            for arg in f.calls[n.imm].floats { out.use(f, arg, WHOLE) }
+            if f.calls[n.imm].callee is .Pointer(p) { out.use(f, p, WHOLE) }
+        }
+    }
+    for b in f.blocks {
+        for s in b.stmts { if s is .Store { addr, value } { out.use(f, addr, WHOLE); out.use(f, value, WHOLE) } }
+        match b.end {
+            .Switch { value, .. } => out.use(f, value, WHOLE)
+            .Return { value, float, high } => { out.use(f, value, WHOLE); out.use(f, float, WHOLE); out.use(f, high, WHOLE) }
+            .Unknown(target) => out.use(f, target, WHOLE)
+            _ => ()
+        }
+    }
+    // Phis take over what their phi arguments need for their values, and pass on what their uses need.
+    loop {
+        let changed = false
+        for (to, from) in links {
+            if out.zero[from] > out.zero[to] { out.zero[to] = out.zero[from]; changed = true }
+            if out.sign[from] > out.sign[to] { out.sign[to] = out.sign[from]; changed = true }
+            if out.used[to] > out.used[from] { out.used[from] = out.used[to]; changed = true }
+            if (out.shown[from] & ~out.shown[to]) != 0 { out.shown[to] |= out.shown[from]; changed = true }
+        }
+        if !changed { return out }
+    }
+}
+
+/// Whether one of the phis in `wide` might be narrowed to `width`.
+priv fn Needs.allow(n: Needs, f: Func, wide: Vec<u64>, how: Widening, width: u8) -> bool {
+    for i in wide {
+        if f.nodes[f.phis[i].node].bits <= width { continue }
+        let fits = match how {
+            .Zero => n.zero[i] <= width && (width == 32 || (n.shown[i] & width) != 0)
+            .Sign => n.sign[i] <= width && (n.shown[i] & width) != 0
+            .Unused => n.used[i] <= width
+        }
+        if fits { return true }
+    }
+    false
+}
+
+/// Narrows phis in the first way that works. Returns whether one did.
+priv fn Func.narrow_some(mut f: Func) -> bool {
+    let wide = [i for i in 0..f.phis.len() if f.phi_is_current(i) && f.nodes[f.phis[i].node].bits > 8]
+    if wide.len() == 0 { return false }
+    let live = f.live()
+    wide.retain { i => live[f.phis[i].node] }
+    let needs = f.needs(live, wide)
+    for width in [8u8, 16, 32] {
+        for how in [Widening.Zero, Widening.Sign, Widening.Unused] {
+            if needs.allow(f, wide, how, width) && f.narrow_phis(live, how, width) { return true }
+        }
+    }
+    false
 }
 
 /// Strikes out phis with an argument that was not widened from `width` bits.
@@ -359,7 +478,6 @@ priv fn Func.strike_wide_uses(f: Func, live: Vec<bool>, width: u8, mut ok: Vec<b
 
 /// Repeats every pass until nothing changes.
 pub fn Func.settle(mut f: Func) {
-    let widths: [u8; 3] = [8, 16, 32]
     // Every pass shrinks something, so this ends on its own. The limit is for the passes' bugs.
     for _ in 0..200 {
         let changed = f.drop_trivial_phis()
@@ -367,10 +485,6 @@ pub fn Func.settle(mut f: Func) {
         if f.rewrite() { changed = true }
         if f.split_conditions() { changed = true }
         if f.drop_dead_branches() { changed = true }
-        if changed { continue }
-        for width in widths {
-            if f.narrow_phis(.Zero, width) || f.narrow_phis(.Sign, width) || f.narrow_phis(.Unused, width) { changed = true; break }
-        }
-        if !changed { return }
+        if !changed && !f.narrow_some() { return }
     }
 }
