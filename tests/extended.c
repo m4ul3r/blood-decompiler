@@ -1,4 +1,5 @@
-/* Functions that compute with `long double`, for tools/roundtrip.py. */
+/* Functions that compute with `long double`, for tools/roundtrip.py. They are about the x87 unit. */
+//@only x86-64
 #include <stdio.h>
 #include <string.h>
 

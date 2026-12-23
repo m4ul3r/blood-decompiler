@@ -7,6 +7,9 @@ arguments. Results and buffers have to match.
 
 A function whose output still contains UNMODELLED or UNDEFINED says itself that it is incomplete,
 so it counts as "partial". A "WRONG" function looks complete and is not: those are the bugs.
+
+With `--arch arm64`, cross compilers build everything, and arm64_runner.c makes the calls under
+qemu-aarch64.
 """
 import argparse
 import collections
@@ -33,13 +36,20 @@ COUNT = 24
 FLAGS = ["-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing"]
 
 
-def read_specs(source):
-    specs = []
+def read_specs(source, arch):
+    """The functions to test, and the names of those that exist on another architecture only. A line
+    `//@only x86-64` says so for all functions after it."""
+    specs, elsewhere, only = [], [], arch
     for line in open(source):
         if line.startswith("//@"):
             result, name, *args = line[3:].split()
-            specs.append((name, result, args))
-    return specs
+            if result == "only":
+                only = name
+            elif only == arch:
+                specs.append((name, result, args))
+            else:
+                elsewhere.append(name)
+    return specs, elsewhere
 
 
 class Generator:
@@ -184,6 +194,16 @@ def call(function, result, kinds, args):
     return value, [b.raw for a, b in zip(args, buffers) if isinstance(a, bytes)]
 
 
+def describe_difference(name, args, want, got, same_memory):
+    shown = [a[:16].hex() + "..." if isinstance(a, bytes) else a for a in args]
+    return f"{name}({', '.join(map(str, shown))}) = {want!r}, decompiled gives {got!r}" + ("" if same_memory else ", and memory differs")
+
+
+def describe_end(name, number):
+    """`number` is the signal that ended the decompiled version."""
+    return f"{name}: {'did not finish' if number in (signal.SIGALRM, signal.SIGPROF) else 'crashed with ' + signal.Signals(number).name}"
+
+
 def compare(original, rebuilt, spec, trials, skip, progress):
     """Runs in a child process, because a wrong function may crash or never end. `progress` tells the
     parent which trial is running, and which of the two versions."""
@@ -199,8 +219,7 @@ def compare(original, rebuilt, spec, trials, skip, progress):
         struct.pack_into("iB", progress, 0, k, 2)
         got = call(ours, result, kinds, args)
         if want != got:
-            shown = [a[:16].hex() + "..." if isinstance(a, bytes) else a for a in args]
-            return f"{name}({', '.join(map(str, shown))}) = {want[0]!r}, decompiled gives {got[0]!r}" + ("" if want[1] == got[1] else ", and memory differs")
+            return describe_difference(name, args, want[0], got[0], want[1] == got[1])
     return ""
 
 
@@ -224,11 +243,133 @@ def isolated(original, rebuilt, spec, trials, skip=()):
             # The compiler broke the original for these arguments. GCC turns `-(x / (y + 1))` into
             # `x / ~y`, for example, which can overflow.
             return isolated(original, rebuilt, spec, trials, (*skip, k))
-        return f"{spec[0]}: {'did not finish' if os.WTERMSIG(status) == signal.SIGALRM else 'crashed with ' + signal.Signals(os.WTERMSIG(status)).name}"
+        return describe_end(spec[0], os.WTERMSIG(status))
     return message
 
 
-RUNTIME = {"_init", "_fini", "_start", "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux", "frame_dummy"}
+class Unusable(Exception):
+    """Says why there is nothing to compare with for a whole build."""
+
+
+class Native:
+    """Builds for this machine, and calls the functions from here."""
+
+    flags = FLAGS
+
+    def compiler(self, name):
+        return [name]
+
+    def prepare(self, pool, work, specs, trials):
+        pass
+
+    def compare(self, source, original_path, rebuilt_path, specs, trials, dropped):
+        """What is wrong with each function, or "", and counts for the summary."""
+        original = ctypes.CDLL(original_path)
+        try:
+            rebuilt = ctypes.CDLL(rebuilt_path)
+        except OSError as problem:
+            raise Unusable(f"the rebuilt library does not load: {problem}")
+        return {spec[0]: isolated(original, rebuilt, spec, trials) for spec in specs if spec[0] not in dropped}, {}
+
+
+def element_layout(kind):
+    """The class and the number of bits of a kind that is not a buffer, as arm64_runner.c wants them."""
+    if kind in ("void", "text"):
+        return kind[0], 64
+    return "f" if kind[0] == "f" else "i", ctypes.sizeof(SCALARS[kind]) * 8
+
+
+def pack_kind(kind):
+    if kind == "str" or kind.endswith("*"):
+        size = 128 if kind == "str" else COUNT * 4 * ctypes.sizeof(SCALARS[kind[:-1]])
+        return struct.pack("<cBH", b"b", 0, size)
+    letter, bits = element_layout(kind)
+    return struct.pack("<cBH", letter.encode(), bits, 0)
+
+
+def pack_argument(kind, value):
+    if isinstance(value, bytes):
+        return value
+    letter, bits = element_layout(kind)
+    if letter == "f":
+        return struct.pack("<f4x" if bits == 32 else "<d", value)
+    return struct.pack("<Q", value & ((1 << bits) - 1))
+
+
+def pack_function(spec, trials):
+    """A function and the arguments of all its calls: a `struct function` for arm64_runner.c."""
+    name, result, kinds = spec
+    rng = random.Random(name)
+    head = b"".join(map(pack_kind, [result, *kinds])) + name.encode() + b"\0"
+    head += b"\0" * (-len(head) % 8)
+    calls = b"".join(pack_argument(kind, value) for _ in range(trials) for kind, value in zip(kinds, make_args(rng, kinds)))
+    return struct.pack("<IHH", 8 + len(head) + len(calls), len(kinds), len(name) + 1) + head + calls
+
+
+def unpack_result(kind, word):
+    """A result as arm64_runner.c prints it, in the form that `call` returns."""
+    if word[0] == '"':
+        return bytes.fromhex(word[1:])
+    if kind in ("void", "text"):
+        return None
+    letter, bits = element_layout(kind)
+    raw = struct.pack("<Q", int(word, 16))
+    if letter == "f":
+        return struct.pack("d", struct.unpack_from("<f" if bits == 32 else "<d", raw)[0])
+    return SCALARS[kind].from_buffer_copy(raw).value
+
+
+class Arm64:
+    """Builds with cross compilers, and lets tools/arm64_runner.c make the calls under qemu-aarch64."""
+
+    # Without the last one GCC would fuse additions and multiplications that the original keeps apart.
+    flags = [*FLAGS, "-ffp-contract=off"]
+    COMPILERS = {"gcc": ["aarch64-linux-gnu-gcc"], "clang": ["clang", "--target=aarch64-linux-gnu"]}
+
+    def compiler(self, name):
+        return self.COMPILERS.get(name, [name])
+
+    def prepare(self, pool, work, specs, trials):
+        """Builds the runner, and writes the calls for each source once, since all builds make the same."""
+        self.runner = os.path.join(work, "arm64_runner")
+        source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "arm64_runner.c")
+        # Decompiled code may use functions of the mathematical library without asking for that.
+        subprocess.run([*self.compiler("gcc"), "-O2", "-o", self.runner, source, "-Wl,--no-as-needed", "-lm"], check=True)
+        self.calls = {}
+        for path, listed in specs.items():
+            self.calls[path] = os.path.join(work, os.path.basename(path)[:-2] + ".calls")
+            with open(self.calls[path], "wb") as out:
+                out.write(struct.pack("<II", len(listed), trials))
+                out.writelines(pool.map(pack_function, listed, [trials] * len(listed), chunksize=4))
+
+    def compare(self, source, original_path, rebuilt_path, specs, trials, dropped):
+        command = ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu", self.runner, self.calls[source], original_path, rebuilt_path]
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+        lines = {name: rest for name, *rest in (line.split() for line in done.stdout.splitlines())}
+        if done.returncode != 0:
+            said = [line for line in done.stderr.splitlines() if not line.startswith("qemu: uncaught target signal")]
+            raise Unusable(said[-1] if said else f"arm64_runner ended with {done.returncode}")
+        counts = {"calls": sum(int(rest[0]) for rest in lines.values()), "skipped": sum(int(rest[1]) for rest in lines.values())}
+        return {spec[0]: self.explain(spec, lines.get(spec[0])) for spec in specs if spec[0] not in dropped}, counts
+
+    def explain(self, spec, line):
+        name, result, kinds = spec
+        if not line:
+            return f"{name}: arm64_runner did not report on it"
+        outcome, *details = line[2:]
+        if outcome == "same":
+            return ""
+        if outcome == "missing":
+            return f"{name}: the {details[0]} library lacks it"
+        if outcome == "ended":
+            return describe_end(name, int(details[0])) if details[0] != "0" else f"{name}: left the process"
+        rng = random.Random(name)
+        for _ in range(int(details[0]) + 1):
+            args = make_args(rng, kinds)
+        return describe_difference(name, args, unpack_result(result, details[1]), unpack_result(result, details[2]), details[3] == "0")
+
+
+RUNTIME = {"_init", "_fini", "_start", "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux", "frame_dummy", "call_weak_fn"}
 
 
 def split_functions(unit):
@@ -248,12 +389,12 @@ def with_notes(lines, first, last):
     return "\n".join(lines[first:last + 1])
 
 
-def compile_unit(text, unit_path, rebuilt_path):
+def compile_unit(compiler, text, unit_path, rebuilt_path):
     """Compiles a unit, dropping functions with errors until the rest compiles. Returns those."""
     dropped = {}
     while True:
         open(unit_path, "w").write(text)
-        done = subprocess.run(["gcc", "-O1", *FLAGS, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic", "-o", rebuilt_path, unit_path], capture_output=True, text=True)
+        done = subprocess.run([*compiler, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic", "-o", rebuilt_path, unit_path], capture_output=True, text=True)
         if done.returncode == 0:
             return dropped
         errors = [(int(m[1]) - 1, m[2]) for m in re.finditer(r"\.c:(\d+):\d+: error: (.*)", done.stderr)]
@@ -270,35 +411,50 @@ def compile_unit(text, unit_path, rebuilt_path):
         text = "\n".join(lines) + "\n"
 
 
-def check_build(tool, source, specs, build, trials, work, show_partial):
+def decompile(tool, original_path):
+    listed = subprocess.run([tool, "funcs", original_path], capture_output=True, text=True, check=True).stdout
+    names = [n for n in (line.split()[2] for line in listed.splitlines()) if n not in RUNTIME and not n.endswith(".cold")]
+    try:
+        made = subprocess.run([tool, "unit", original_path, *names], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise Unusable("bloodcomp did not finish")
+    if made.returncode != 0:
+        raise Unusable(f"bloodcomp failed: {made.stderr.strip()[-300:] or made.returncode}")
+    return made.stdout
+
+
+def replacement(folder, source):
+    """What `--tool-is-source` takes for the decompiled code: the file of the same name in `folder`, or
+    else the source itself."""
+    path = os.path.join(folder, os.path.basename(source))
+    return open(path if os.path.exists(path) else source).read()
+
+
+def check_build(target, tool, source, specs, build, trials, work, show_partial, tool_is_source):
     """Returns how many functions ended up in each class, and what went wrong with the bad ones."""
     tally, failures = collections.Counter(), []
     label = f"[{build}, {os.path.basename(source)}]"
     tag = f"{os.path.basename(source)[:-2]}-{build.replace(' ', '')}"
     original_path, unit_path, rebuilt_path = (os.path.join(work, f"{tag}{end}") for end in (".so", ".c", "_rebuilt.so"))
     compiler, *flags = build.split()
-    subprocess.run([compiler, *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source], check=True)
-    listed = subprocess.run([tool, "funcs", original_path], capture_output=True, text=True, check=True).stdout
-    names = [n for n in (line.split()[2] for line in listed.splitlines()) if n not in RUNTIME and not n.endswith(".cold")]
+    rebuilder = "gcc"
+    if tool_is_source:
+        # Another compiler has to make the second version, and may not round differently.
+        rebuilder = "clang" if compiler == "gcc" else "gcc"
+        flags.append("-ffp-contract=off")
+    subprocess.run([*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source], check=True)
     try:
-        made = subprocess.run([tool, "unit", original_path, *names], capture_output=True, text=True, timeout=60)
-    except subprocess.TimeoutExpired:
+        unit = replacement(tool, source) if tool_is_source else decompile(tool, original_path)
+        texts = {name: with_notes(unit.splitlines(), *span) for name, span in split_functions(unit).items()}
+        dropped = compile_unit([*target.compiler(rebuilder), "-O1", *target.flags], unit, unit_path, rebuilt_path)
+        messages, counts = target.compare(source, original_path, rebuilt_path, specs, trials, dropped)
+    except Unusable as problem:
         tally["WRONG"] = len(specs)
-        return tally, [f"{label} bloodcomp did not finish"]
-    if made.returncode != 0:
-        tally["WRONG"] = len(specs)
-        return tally, [f"{label} bloodcomp failed: {made.stderr.strip()[-300:] or made.returncode}"]
-    texts = {name: with_notes(made.stdout.splitlines(), *span) for name, span in split_functions(made.stdout).items()}
-    dropped = compile_unit(made.stdout, unit_path, rebuilt_path)
-    original = ctypes.CDLL(original_path)
-    try:
-        rebuilt = ctypes.CDLL(rebuilt_path)
-    except OSError as problem:
-        tally["WRONG"] = len(specs)
-        return tally, [f"{label} the rebuilt library does not load: {problem}"]
+        return tally, [f"{label} {problem}"]
+    tally.update(counts)
     for spec in specs:
         text = texts.get(spec[0], "")
-        message = f"{spec[0]} {dropped[spec[0]]}" if spec[0] in dropped else isolated(original, rebuilt, spec, trials)
+        message = f"{spec[0]} {dropped[spec[0]]}" if spec[0] in dropped else messages[spec[0]]
         if not message:
             tally["same"] += 1
         elif "UNMODELLED" in text or "UNDEFINED" in text or "Note:" in text:
@@ -311,10 +467,14 @@ def check_build(tool, source, specs, build, trials, work, show_partial):
     return tally, failures
 
 
+TARGETS = {"x86-64": Native, "arm64": Arm64}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("tool")
     parser.add_argument("sources", nargs="*")
+    parser.add_argument("--arch", choices=TARGETS, default="x86-64")
     parser.add_argument("--random", type=int, default=0, metavar="N", help="also test N randomly generated functions")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--only", help="names of functions to test, separated by commas")
@@ -322,7 +482,10 @@ def main():
     parser.add_argument("--trials", type=int, default=300)
     parser.add_argument("--partial", action="store_true", help="also list the partial functions")
     parser.add_argument("--keep", help="a directory for the compiled and decompiled files")
+    # Tests this program itself: TOOL is a folder with C files to use in place of decompiled ones.
+    parser.add_argument("--tool-is-source", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
+    target = TARGETS[options.arch]()
     builds = options.builds.split(",") if options.builds else BUILDS
     total, all_failures = collections.Counter(), []
     with tempfile.TemporaryDirectory() as temporary, concurrent.futures.ProcessPoolExecutor() as pool:
@@ -336,11 +499,19 @@ def main():
                 for k in range(first, min(first + 50, options.random)):
                     out.write(generator.function(f"random_{k}") + "\n")
             options.sources.append(path)
+        specs = {}
+        for source in options.sources:
+            found, elsewhere = read_specs(source, options.arch)
+            if elsewhere:
+                print(f"{source}: skipped, not for {options.arch}: {', '.join(elsewhere)}")
+            # A source with nothing but such functions does not even compile.
+            if found or not elsewhere:
+                specs[source] = [s for s in found if not options.only or s[0] in options.only.split(",")]
+        target.prepare(pool, work, specs, options.trials)
         jobs = []
         for build in builds:
-            for source in options.sources:
-                specs = [s for s in read_specs(source) if not options.only or s[0] in options.only.split(",")]
-                jobs.append((build, pool.submit(check_build, options.tool, source, specs, build, options.trials, work, options.partial)))
+            for source, listed in specs.items():
+                jobs.append((build, pool.submit(check_build, target, options.tool, source, listed, build, options.trials, work, options.partial, options.tool_is_source)))
         for build in builds:
             tally = collections.Counter()
             for _, job in (j for j in jobs if j[0] == build):
@@ -350,6 +521,8 @@ def main():
             total += tally
             print(f"{build:10}  {tally['same']:4} same  {tally['partial']:4} partial  {tally['WRONG']:4} WRONG")
     print(f"{'total':10}  {total['same']:4} same  {total['partial']:4} partial  {total['WRONG']:4} WRONG")
+    if total["calls"]:
+        print(f"{total['calls']} calls, and {total['skipped']} trials left out because the original crashed or did not finish")
     for failure in all_failures[:60]:
         print(failure)
     sys.exit(1 if total["WRONG"] else 0)

@@ -5,6 +5,7 @@
 //   i32*, u8*, ...               a buffer of random elements, compared afterwards
 //   str                          a random NUL-terminated string in a writable buffer
 //   text                         a result that points to a constant string
+// After a line `//@only x86-64` come functions that other architectures cannot compile.
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -329,6 +330,8 @@ static const char messages[4][12] = { "first", "second", "third", "fourth" };
 //@ text message u8
 const char *message(unsigned char k) { return messages[k & 3] + (k >> 7); }
 
+//@only x86-64
+#ifdef __x86_64__
 #include <immintrin.h>
 //@ u64 carryless u64 u64 u8
 __attribute__((target("pclmul,sse4.1"))) uint64_t carryless(uint64_t a, uint64_t b, uint8_t k) {
@@ -358,3 +361,4 @@ __attribute__((target("bmi,bmi2"))) uint64_t low_bits(uint64_t a, uint8_t k, uin
 }
 //@ i32 features
 __attribute__((noinline)) int features(void) { unsigned a = 1, b, c = 0, d; __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d)); return (a ^ c ^ d) + 1; }
+#endif
