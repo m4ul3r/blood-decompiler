@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares `bloodcomp sweep` with `objdump -M intel`, instruction by instruction.
+"""Compares `bloodcomp sweep` with `objdump`, instruction by instruction, for x86-64 (`-M intel`) and ARM64.
 
 usage: compare_objdump.py [--show N] BLOODCOMP FILE...
 
@@ -10,11 +10,37 @@ import collections
 import re
 import subprocess
 import sys
+import tempfile
 
 LINE = re.compile(r"^\s*([0-9a-f]+):\t(.*)$")
+ARM64 = 183
+
+
+def machine(path):
+    with open(path, "rb") as file:
+        return int.from_bytes(file.read(20)[18:20], "little")
+
+
+def objdump_arm64(path):
+    # Symbols called `$d` make objdump print what follows as data. Without them it tries every word,
+    # which is what a sweep does.
+    with tempfile.NamedTemporaryFile() as bare:
+        subprocess.run(["aarch64-linux-gnu-objcopy", "--strip-all", path, bare.name], check=True)
+        text = subprocess.run(
+            ["aarch64-linux-gnu-objdump", "-d", "--no-show-raw-insn", "-z", bare.name],
+            capture_output=True, text=True, check=True).stdout
+    found = {}
+    for line in text.splitlines():
+        match = LINE.match(line)
+        if match:
+            # An address with a symbol name after it has no 0x. A comment can follow both.
+            found[int(match[1], 16)] = re.sub(r"\b(?:0x)?([0-9a-f]+) <.*>(?=  //|$)", r"0x\1", match[2]).rstrip()
+    return found
 
 
 def objdump(path):
+    if machine(path) == ARM64:
+        return objdump_arm64(path)
     text = subprocess.run(
         ["objdump", "-d", "-M", "intel", "--no-show-raw-insn", "-z", path],
         capture_output=True, text=True, check=True).stdout
@@ -63,9 +89,9 @@ def main():
                 continue
             if mine is None:
                 kind = "misaligned"
-            elif theirs.endswith("(bad)") or theirs.startswith(".byte"):
+            elif theirs.endswith("(bad)") or theirs.startswith((".byte", ".inst")):
                 kind = "only we decode"
-            elif mine == "(bad)":
+            elif mine == "(bad)" or mine.startswith(".inst"):
                 kind = "only objdump decodes"
             else:
                 kind = "different text"
