@@ -178,81 +178,66 @@ priv fn looks_like_start_arm64(im: elf.Image, addr: u64) -> bool {
     if !reads_as_code(im, addr) { return false }
     // `paciasp`, `bti c`, or making room on the stack.
     if i.word == 0xd503_233f || i.word == 0xd503_245f || (i.word & 0xffc0_7fff) == 0xa980_7bfd || (i.word & 0xffc0_03ff) == 0xd100_03ff { return true }
-    if i.class == .Unknown { return false }
+    // Filler, which only stands before a function.
+    if i.class == .Unknown || (i.word == 0xd503_201f && addr % 16 != 0) { return false }
     // Padding, or an instruction that nothing follows.
     let .Some(before) = word_at(im, addr - 4) else { return true }
     before.word == 0xd503_201f || before.word == 0 || (match before.flow() { .Return | .Jump(_) | .JumpRegister | .Stop => true, _ => false })
 }
 
-/// Finds every extra function that known code calls, or whose address known code or data holds.
-pub fn discover_arm64(im: elf.Image) -> Vec<u64> {
-    let starts: Set<u64> = Set.new()
-    let work: Vec<(u64, u64)> = [(f.addr, f.addr + f.size) for f in im.functions]
-    let known = work.len()
-    let hooks: Vec<(u64, u64)> = []
-    for s in im.sections { if s.name == ".init_array" || s.name == ".fini_array" { hooks.push((s.addr, s.addr + s.size)) } }
-    let found: Vec<u64> = []
-    im.relocations.pointers.for_each { slot, to =>
-        let is_hook = false
-        for (from, end) in hooks { if slot >= from && slot < end { is_hook = true } }
-        if !is_hook && im.is_code(to) && looks_like_start_arm64(im, to) { found.push(to) }
-    }
-    let seen: Set<u64> = Set.new()
-    let next: u64 = 0
-    loop {
-        for at in found {
-            if starts.contains(at) || im.function_at(at) is .Some(_) || !in_program(im, at) { continue }
-            starts.insert(at)
-            work.push((at, std.u64.MAX))
-        }
-        found.clear()
-        if next >= work.len() { break }
-        let (start, end) = work[next]
-        let is_known = next < known
-        next += 1
-        // The pages that `adrp` put in registers. The low bits of an address come with a later `add`.
-        let pages: [u64; 32] = [0; 32]
-        let at = start
-        while at < end {
-            // Code that was found runs up to the next function that was known before.
-            if !is_known && (im.function_at(at) is .Some(_) || !seen.insert(at)) { break }
-            let .Some(i) = word_at(im, at) else { break }
-            if i.class == .Unknown { if is_known { at += 4; continue }; break }
-            match i.flow() {
-                .Call(to) => found.push(to)
-                .Jump(to) | .Branch { to, .. } => if is_known && (to < start || to >= end) && !is_patch(im, at, to) { found.push(to) }
-                _ => ()
+priv fn read_code_arm64(im: elf.Image, start: u64, end: Option<u64>, mut c: Clues) {
+    // The addresses that `adrp` and `add` put in registers. It takes at least one of each.
+    let known: [u64; 32] = [0; 32]
+    let at = start
+    let before: Before = .End
+    let is_sure = has_known_parts(im, start)
+    while at < (end ?? std.u64.MAX) {
+        if end is .None && c.has_read(im, start, at) { break }
+        let .Some(i) = word_at(im, at) else { break }
+        if i.class == .Unknown { if end is .Some(_) { at += 4; continue }; break }
+        let goes_on = true
+        match i.flow() {
+            .Call(to) => { c.called.push(to); if im.symbol_at(to) is .Some(s) && is_no_return(s.name) { goes_on = false } }
+            .Jump(to) | .Branch { to, .. } => {
+                goes_on = i.flow() is .Branch
+                let leaves = end is .Some(last) && (to < start || to >= last) && !is_patch(im, at, to)
+                if leaves && (is_sure || (!goes_on && looks_like_start_arm64(im, to))) { c.called.push(to) }
             }
-            let whole: u64 = if i.class == .PcRelative { i.target() ?? 0 } else if i.class == .AddSubImmediate && i.is_wide() && !i.bit(30) && !i.bit(22) && pages[i.rn()] != 0 { pages[i.rn()] + i.bits(10, 12).to_u64() } else { 0 }
-            let written = i.written()
-            for r in 0..32u32 { if (written >> r) & 1 != 0 { pages[r] = 0 } }
-            if whole != 0 {
-                if i.class == .PcRelative && i.bit(31) { pages[i.rd()] = whole } else if im.is_code(whole) && looks_like_start_arm64(im, whole) { found.push(whole) }
-            }
-            at += 4
+            .JumpRegister => { c.jumps.push(at); goes_on = false }
+            .Return | .Stop => goes_on = false
+            _ => ()
         }
+        let whole: u64 = if i.class == .PcRelative { i.target() ?? 0 } else if i.class == .AddSubImmediate && i.is_wide() && !i.bit(30) && known[i.rn()] != 0 { known[i.rn()] + (i.bits(10, 12).to_u64() << (if i.bit(22) { 12 } else { 0 })) } else { 0 }
+        let written = i.written()
+        for r in 0..32u32 { if (written >> r) & 1 != 0 { known[r] = 0 } }
+        if whole != 0 {
+            known[i.rd()] = whole
+            if i.class != .PcRelative || !i.bit(31) { c.mentions.push((whole, (at, true))) }
+        }
+        let is_filler = i.word == 0 || (i.word == 0xd503_201f && (before != .Gap || at % 16 != 0))
+        if end is .None { c.read.insert(at, if is_filler { .Code } else { before }) }
+        before = if is_filler && before != .Code { if i.word == 0 { .Gap } else { before } } else if goes_on { .Code } else { .End }
+        at += 4
     }
-    starts.items()
+    if end is .None && at > start { c.spans.push((start, at)) }
 }
 
-/// Names the function that the program starts with `main`, if nothing else does: the startup code
-/// hands its address to the C library.
-pub fn name_main_arm64(mut im: elf.Image) {
-    if im.function_named("main") is .Some(_) || !im.is_code(im.entry) { return }
+/// Finds the functions of an ARM64 image that it does not name itself.
+pub fn discover_arm64(im: elf.Image) -> Vec<u64> {
+    find_starts(im, find_main_arm64(im), { start, end, c => read_code_arm64(im, start, end, mut c) }, { at => looks_like_start_arm64(im, at) }, { at => reads_as_code(im, at) })
+}
+
+/// Where `main` is: the startup code hands its address to the C library.
+priv fn find_main_arm64(im: elf.Image) -> Option<u64> {
+    if !im.is_code(im.entry) { return .None }
     // What is known about each register, or 0.
     let known: [u64; 32] = [0; 32]
     for k in 0..32u64 {
-        let .Some(i) = word_at(im, im.entry + k * 4) else { return }
+        let i = word_at(im, im.entry + k * 4)?
         match i.flow() {
             .Next => ()
-            .Call(to) => {
-                if im.symbol_at(to) is .Some(s) && !s.name.starts_with("__libc_start_main") { return }
-                if known[0] == 0 || !im.is_code(known[0]) { return }
-                if !(im.function_at(known[0]) is .Some(f) && f.addr == known[0]) { im.add_functions([known[0]]) }
-                for n in 0..im.functions.len() { if im.functions[n].addr == known[0] { im.functions[n].name = "main" } }
-                return
-            }
-            _ => return
+            .Call(to) => return if (im.symbol_at(to) is .Some(s) && !s.name.starts_with("__libc_start_main")) || !im.is_code(known[0]) { .None } else { .Some(known[0]) }
+            _ => return .None
         }
         let value: u64 = match i.class {
             .PcRelative => i.target() ?? 0
@@ -265,4 +250,12 @@ pub fn name_main_arm64(mut im: elf.Image) {
         for r in 0..32u32 { if (written >> r) & 1 != 0 { known[r] = 0 } }
         if written & (1u32 << i.rd().to_u32()) != 0 { known[i.rd()] = value }
     }
+    .None
+}
+
+/// Names the function that the program starts with `main`, if nothing else does.
+pub fn name_main_arm64(mut im: elf.Image) {
+    if im.function_named("main") is .Some(_) { return }
+    let .Some(at) = find_main_arm64(im) else { return }
+    for k in 0..im.functions.len() { if im.functions[k].addr == at { im.functions[k].name = "main" } }
 }
