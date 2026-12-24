@@ -186,8 +186,8 @@ def words_at(text, at):
         if text[k] in "([{": depth += 1
         elif text[k] in ")]}": depth -= 1
         if depth < 0 or (depth == 0 and text[k] == ","):
-            # A number of 64 bits can be a single argument.
-            words += 2 if re.match(r"\s*(\(u?int64_t\)|-?\w+LL$)", text[begin:k]) else 1
+            # A number of 64 bits can be a single argument. It starts at an even word.
+            words += 2 + words % 2 if re.match(r"\s*(\(u?int64_t\)|-?\w+LL$)", text[begin:k]) else 1
             begin = k + 1
         if depth < 0: return words
 
@@ -265,6 +265,8 @@ def run(corpus, base, text, folder):
     for line in check(["arm-none-eabi-nm", "-A", "-u", *[f"{name}.o" for name in compiled]], cwd=folder).splitlines():
         file, name = re.match(r"(\w+)\.o:.* (\S+)$", line).groups()
         uses[file].add(name)
+        # Data without a symbol gets its address as a name.
+        if place := re.fullmatch(r"g_([0-9a-f]+)", name): symbols[name] = int(place[1], 16)
     made, needed = [], {"sink", "shared", "table", "handlers", "hook", "vlog"}
     for name in compiled:
         # The output can say itself that something is not known.

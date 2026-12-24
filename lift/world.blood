@@ -3,6 +3,14 @@ namespace lift
 
 pub struct World {
     pub image: elf.Image
+    pub debug: dwarf.Info
+    /// Source-level prototypes which map directly to this machine's ABI.
+    pub declared: Map<u64, abi.Signature>
+    /// The logical aggregate projection, separate from its physical calling convention.
+    pub aggregates: Map<u64, Aggregate>
+    /// Record identities for pointer arguments and results, fixed before printing any batch.
+    pub record_at: Map<(u64, u64), u64>
+    pub locations: Map<u64, Vec<EntryArgument>>
     pub convention: abi.Convention
     pub tables: x86.Tables
     /// The variable with the value that guards the stack, for a machine where it is one. Else 0.
@@ -33,8 +41,15 @@ pub struct World {
     pub imports: Map<u64, abi.Signature>
     /// Functions with a caller that uses a second result, from `rdx`.
     pub pairs: Set<u64>
-    /// Functions with a caller that uses a second floating-point result, from `xmm1`.
-    pub second_floats: Set<u64>
+    /// Functions with a caller that uses a third or a fourth word of the result. See `abi.Signature.four`.
+    pub fours: Set<u64>
+    /// Functions that look at flags before they set any, and what callers have for them there. `.None` if they do
+    /// not agree, or if that cannot be said.
+    takes_flags: Set<u64>
+    passed_flags: Map<u64, Option<PassedFlags>>
+    /// How many numbers callers use of what each function leaves in the first vector registers, if that is more than
+    /// one.
+    number_uses: Map<u64, u32>
     /// Functions with a caller that uses the upper half of `xmm0`.
     pub whole_vectors: Set<u64>
     /// Functions with a caller that uses what they leave in `rax`, or calculates with what they
@@ -94,11 +109,18 @@ pub fn World.new(move image: elf.Image) -> World {
     let owners: Map<str, u64> = Map.new()
     for s in image.symbols { if s.is_exported && (s.kind == .Function || s.kind == .Object) { let name = identifier(s.name); if ambiguous.contains(name) { owners.insert(name, s.addr) } } }
     let stack_guard = if image.machine == .Arm64 { image.place_of("__stack_chk_guard") } else { 0 }
-    let convention = match image.machine { .X86 => abi.SYSTEM_V, .Arm64 => abi.AAPCS64, .Thumb => abi.AAPCS }
-    // EF_ARM_ABI_FLOAT_HARD: the first sixteen single registers can carry arguments.
-    if image.machine == .Thumb && std.bytes.load_u32_le(image.bytes, 36) & 0x400 != 0 { convention.float_count = 16 }
+    let convention = match image.machine {
+        .X86 => if image.format == .Pe { abi.WIN64 } else { abi.SYSTEM_V }
+        .I386 => abi.CDECL
+        .Mips32 => if image.big_endian { abi.Convention { style: .O32Big, ..abi.O32 } } else { abi.O32 }
+        .Arm64 => abi.AAPCS64
+        .Arm32 => if image.passes_floats { abi.AAPCS32 } else { abi.AAPCS32.soft() }
+    }
+    let tables = if image.machine == .I386 { x86.Tables.i386() } else { x86.Tables.new() }
     World {
-        stack_guard, convention, image, ambiguous, owners, reserved: Set.new(), taken: Set.new(), tables: x86.Tables.new(), stops: Set.new(), jumps: Map.new(), surveys: Map.new(), library: abi.prototypes(), pointees: abi.pointees(), found: Map.new(), kept: Map.new(), imports: Map.new(), pairs: Set.new(), results: Set.new(), wide_results: Set.new(), float_results: Map.new(), whole_vectors: Set.new(), second_floats: Set.new(),
+        debug: dwarf.Info { functions: Map.new(), declarations: Map.new(), records: Map.new() }, declared: Map.new(),
+        aggregates: Map.new(), record_at: Map.new(), locations: Map.new(),
+        stack_guard, convention, image, ambiguous, owners, reserved: Set.new(), taken: Set.new(), tables, stops: Set.new(), jumps: Map.new(), surveys: Map.new(), library: abi.prototypes(convention), pointees: abi.pointees(), found: Map.new(), kept: Map.new(), imports: Map.new(), pairs: Set.new(), fours: Set.new(), takes_flags: Set.new(), passed_flags: Map.new(), results: Set.new(), wide_results: Set.new(), float_results: Map.new(), whole_vectors: Set.new(), number_uses: Map.new(),
         busy: Set.new(), order: Map.new(), callers: Map.new(), given: Map.new(), used: Map.new(), words: Map.new(), hands_over: Set.new(), starved: Set.new(), single: Set.new(), doubtful: Set.new(), limits: Map.new(), trusting: Set.new(), stale: [], stale_set: Set.new(), running: Set.new(), finished: Map.new(), clock: 0, changed: Map.new(), is_exact: false,
     }
 }
@@ -143,8 +165,8 @@ pub fn World.reserve(mut w: World, names: Vec<str>) {
 
 /// Whether the output could call one of its own variables `name`: a letter that says what it is, and a number.
 priv fn is_local_name(name: str) -> bool {
-    if name.starts_with("local_") { let offset: Option<u64> = try std.num.parse_u64_radix(name[6..], 16); return offset.is_some() }
-    if name.starts_with("unknown_") { let id: Option<u64> = try std.num.parse_u64(name[8..]); return id.is_some() }
+    if name.starts_with("local_") { return (try std.num.parse_u64_radix(name[6..], 16)).ok().is_some() }
+    if name.starts_with("unknown_") { return true }
     let first = name.byte(0)
     if name.len() == 1 { return first >= 'i' && first <= 'n' }
     if first != 'v' && first != 'a' && first != 'x' && first != 's' { return false }
@@ -183,6 +205,7 @@ pub fn World.name_of(w: World, addr: u64) -> Option<str> {
 
 /// What the function at `addr` takes and returns, if that is known.
 pub fn World.signature(w: World, addr: u64) -> Option<abi.Signature> {
+    if w.declared.get_cloned(addr) is .Some(source) { return .Some(source) }
     if w.found.get_cloned(addr) is .Some(s) { return .Some(s) }
     if w.image.symbol_at(addr) is .Some(s) && s.kind != .Import { return .None }
     let .Some(name) = w.name_of(addr) else { return .None }
@@ -205,17 +228,20 @@ pub fn World.code_behind(w: World, addr: u64) -> u64 {
     if w.image.extern_at(addr) is .Some(e) && e.like != 0 { e.like } else { addr }
 }
 
-/// What the function at `addr` returns, and whether that is two words. `.None` for a function that
-/// nothing is known about.
-pub fn World.result_at(w: World, addr: u64) -> Option<(abi.Kind, bool)> {
-    if w.signature(addr) is .Some(s) { return .Some((s.result, s.pair)) }
-    if w.imports.get_view(addr) is .Some(s) { return .Some((s.result, s.pair)) }
-    .None
+/// What the function at `addr` returns. `.None` for a function that nothing is known about.
+pub fn World.result_at(w: World, addr: u64) -> Option<Shape> {
+    if w.signature(addr) is .Some(s) { return .Some(s.shape()) }
+    if w.imports.get_view(addr) is .Some(s) { .Some(s.shape()) } else { .None }
 }
 
 /// How many parameters callers show the function at `addr` to have. Without callers, it could use
 /// all argument registers.
 pub fn World.shown_parameters(w: World, addr: u64) -> u64 {
+    if w.declared.get_view(addr) is .Some(s) && !s.open {
+        let count: u64 = 0
+        for k in s.params { if !k.is_float() || w.convention.style == .Windows { count += 1 } }
+        return std.num.min(count, w.convention.int_count)
+    }
     if !w.callers.contains(addr) { return w.convention.int_count }
     let given = w.given.get_cloned(addr) ?? 0
     let limit = w.limits.get_cloned(addr) ?? w.convention.int_count
@@ -227,6 +253,7 @@ pub fn World.shown_parameters(w: World, addr: u64) -> u64 {
 pub fn World.is_among_code(w: World, addr: u64) -> bool {
     // The stubs that call other libraries stand for functions, too.
     if !w.image.is_code(addr) || w.image.extern_at(addr) is .Some(_) || w.image.target_of(addr) != addr { return false }
+    if w.image.machine == .Arm32 && w.image.mode_at(addr) == .Data { return true }
     let .Some(f) = w.image.function_at(addr) else { return true }
     if f.addr == addr { return false }
     let g = w.graph_of(f)
@@ -243,15 +270,23 @@ pub fn World.is_function(w: World, addr: u64) -> bool {
     if w.image.extern_at(addr) is .Some(e) { e.is_function } else { w.image.is_code(addr) }
 }
 
+/// The word at `addr` as the file has it, which can still change before the program reads it.
+pub fn World.word_at(w: World, addr: u64) -> Option<u64> {
+    let size = w.convention.bytes()
+    let bytes = w.image.bytes_at(addr)?
+    if bytes.len() < size { return .None }
+    .Some(if size == 8 { std.bytes.load_u64_le(bytes, 0) } else { w.image.word32(bytes, 0).to_u64() })
+}
+
 /// The value at `addr`, if the program cannot change it.
 pub fn World.read_only(w: World, addr: u64, bits: u8) -> Option<u64> {
     if !w.image.is_fixed(addr) || w.image.relocations.threads.contains(addr) { return .None }
-    if bits == 64 && w.image.relocations.pointers.get_cloned(addr) is .Some(to) { return .Some(w.image.target_of(to)) }
+    if bits == w.convention.word && w.image.relocations.pointers.get_cloned(addr) is .Some(to) { return .Some(w.image.target_of(to)) }
     let .Some(bytes) = w.image.bytes_at(addr) else { return .None }
     let size = bits.to_u64() / 8
     if bytes.len() < size || size > 8 { return .None }
     let value: u64 = 0
-    for i in 0..size { value |= bytes[i].to_u64() << (i * 8) }
+    for i in 0..size { value |= bytes[if w.image.big_endian { size - i - 1 } else { i }].to_u64() << (i * 8) }
     .Some(value)
 }
 
@@ -268,18 +303,21 @@ pub fn World.clear_text_at(w: World, addr: u64) -> Option<str> {
     let after = addr + bytes.len() + 1
     let Some(next) = w.read_only(after, 8) else { return .None }
     if next != 0 && (next < 32 || next >= 127) && next != 10 { return .None }
-    if w.read_only(addr - 1, 8) is .Some(before) && before != 0 { return .None }
+    if addr > 0 && w.read_only(addr - 1, 8) is .Some(before) && before != 0 { return .None }
     .Some(text)
 }
 
 /// The string at `addr`, if the program cannot change it and it reads as text.
 pub fn World.text_at(w: World, addr: u64) -> Option<str> {
     let .Some(segment) = w.image.segment_at(addr) else { return .None }
-    if segment.writable || w.image.is_code(addr) { return .None }
+    if segment.writable { return .None }
+    let in_code = w.image.is_code(addr)
+    if in_code && !(w.image.microcontroller && w.image.mode_at(addr) == .Data) { return .None }
     let .Some(bytes) = w.image.bytes_at(addr) else { return .None }
     let limit: u64 = if bytes.len() < 4096 { bytes.len() } else { 4096 }
     let end = std.bytes.find_byte(bytes, 0, limit, 0)
     if end == limit { return .None }
+    if in_code && (end < 4 || addr + end >= w.image.mode_end(addr)) { return .None }
     for i in 0..end {
         let c = bytes[i]
         if c < 7 || (c > 13 && c < 32 && c != 27) || c == 127 { return .None }

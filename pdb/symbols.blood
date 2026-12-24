@@ -1,0 +1,192 @@
+/// DBI module symbols and the shared symbol record stream. The public and global
+/// *index* streams contain hash tables, not CodeView records.
+namespace pdb
+
+priv struct DbiSymbols {
+    thumb: bool
+    symbols: Vec<Symbol>
+    first: Map<u64, u64>
+}
+
+priv fn dbi_half(bytes: [u8], at: u64) -> u64 { std.bytes.load_u16_le(bytes, at).to_u64() }
+
+priv fn dbi_name(record: [u8], start: u64) -> str fails { Invalid } {
+    let end = std.bytes.find_byte(record, start, record.len(), 0)
+    if end == record.len() { fail Invalid { reason: "unterminated CodeView symbol name" } }
+    std.text.from_utf8_slice(record[start..end]) ?? ""
+}
+
+/// Keep the first procedure at a folded address, preferring typed records to bare
+/// names. A duplicate must not append its own S_LOCALs to the winning procedure.
+priv fn dbi_add(mut found: DbiSymbols, sections: Vec<Section>, segment: u64, offset: u64, size: u64, move name: str, type_index: u32, from_id: bool) -> u64 fails { Invalid } {
+    if name.is_empty() || segment == 0 || segment > sections.len() { return std.u64.MAX }
+    let section = sections[segment - 1]
+    let delta = if found.thumb { offset & ~1u64 } else { offset }
+    if !section.executable || delta >= section.size || size > section.size - delta || delta + size > std.u64.MAX - section.addr {
+        return std.u64.MAX
+    }
+    let addr = section.addr + delta
+    let index = found.symbols.len()
+    if found.first.get_cloned(addr) is .Some(old) {
+        if found.symbols[old].type_index != 0 || (type_index == 0 && (found.symbols[old].size != 0 || size == 0)) { return std.u64.MAX }
+        index = old
+    }
+    let symbol = Symbol { addr, size, name, type_index, from_id, params: [] }
+    if index == found.symbols.len() {
+        if index >= 1_000_000 { fail Invalid { reason: "too many PDB code symbols" } }
+        found.first.insert(addr, index)
+        found.symbols.push(symbol)
+    } else { found.symbols[index] = symbol }
+    index
+}
+
+/// Only integer and SIMD registers used at entry to x86 and x64 functions. Several
+/// subregisters describe the same argument, e.g. EDX and RDX.
+priv fn entry_register(reg: u64) -> dwarf.EntryPlace {
+    match reg {
+        2 | 10 | 18 | 330 => .Register(1)
+        3 | 11 | 19 | 331 => .Register(2)
+        336 | 344 | 352 | 360 => .Register(8)
+        337 | 345 | 353 | 361 => .Register(9)
+        154 | 155 | 156 | 157 => .Vector((reg - 154).to_u32())
+        _ => .Default
+    }
+}
+
+/// Record lengths include padding and kind but exclude the length word itself.
+/// `start` is 4 for a module (the signature counts in scope offsets), 0 for GSI.
+priv fn dbi_records(bytes: [u8], start: u64, sections: Vec<Section>, mut found: DbiSymbols) fails { Invalid } {
+    let at = start
+    let current = std.u64.MAX
+    let scope_end = bytes.len()
+    let depth: u64 = 0
+    let local = false
+    let param = false
+    let entry: u64 = 0
+    let segment: u64 = 0
+    while at < bytes.len() {
+        if bytes.len() - at < 4 { fail Invalid { reason: "truncated CodeView symbol header" } }
+        let next = at + 2 + dbi_half(bytes, at)
+        if next < at + 4 || next > bytes.len() { fail Invalid { reason: "invalid CodeView symbol length" } }
+        let record = bytes[at..next]
+        let kind = std.bytes.load_u16_le(record, 2)
+        if at >= scope_end { current = std.u64.MAX }
+        if kind < 0x113f || kind > 0x1145 { param = false }
+        match kind {
+            0x110f | 0x1110 | 0x1146 | 0x1147 => { // LPROC32, GPROC32 and their IPI variants
+                if record.len() < 40 { fail Invalid { reason: "truncated CodeView procedure" } }
+                let from_id = kind == 0x1146 || kind == 0x1147
+                current = dbi_add(mut found, sections, dbi_half(record, 36), msf_word(record, 32), msf_word(record, 16),
+                    dbi_name(record, 39)?, std.bytes.load_u32_le(record, 28), from_id)?
+                local = kind == 0x110f || kind == 0x1146
+                entry = msf_word(record, 32)
+                segment = dbi_half(record, 36)
+                depth = 0
+                scope_end = msf_word(record, 8)
+                if scope_end == 0 { scope_end = bytes.len() }
+                if scope_end < next || scope_end > bytes.len() { current = std.u64.MAX }
+            }
+            0x110e => { // PUB32: Code or Function, not data merely located in .text
+                if record.len() < 15 { fail Invalid { reason: "truncated CodeView public symbol" } }
+                if msf_word(record, 4) & 3 != 0 {
+                    let _ = dbi_add(mut found, sections, dbi_half(record, 12), msf_word(record, 8), 0, dbi_name(record, 14)?, 0, false)?
+                }
+            }
+            0x113e => { // LOCAL: include optimized-out parameters, not the return slot
+                if record.len() < 11 { fail Invalid { reason: "truncated CodeView local" } }
+                if current != std.u64.MAX && depth == 0 && dbi_half(record, 8) & 0x81 == 1 {
+                    if found.symbols[current].params.len() >= 4096 { fail Invalid { reason: "too many CodeView parameters" } }
+                    found.symbols[current].params.push(dbi_name(record, 10)?)
+                    param = local
+                    found.symbols[current].locations.push(if local && dbi_half(record, 8) & 0x100 != 0 { .Omitted } else { .Default })
+                }
+            }
+            0x1141 if param && current != std.u64.MAX => { // S_DEFRANGE_REGISTER
+                if record.len() < 16 { fail Invalid { reason: "truncated parameter register range" } }
+                if msf_word(record, 8) == entry && dbi_half(record, 12) == segment && dbi_half(record, 14) > 0 {
+                    let last = found.symbols[current].locations.len() - 1
+                    found.symbols[current].locations[last] = entry_register(dbi_half(record, 4))
+                }
+            }
+            0x1102 | 0x1103 | 0x1104 | 0x1132 | 0x114d | 0x115d => {
+                // Thunks, blocks, separated code and inline sites have their own locals.
+                if current != std.u64.MAX { depth += 1 }
+            }
+            0x0006 | 0x114e | 0x114f => {
+                if depth == 0 { current = std.u64.MAX } else { depth -= 1 }
+            }
+            _ => {}
+        }
+        at = next
+    }
+}
+
+/// A module's two names and alignment belong to the DBI substream, not to its
+/// symbol stream. Do not scan into line tables or borrow the next module's bytes.
+priv fn dbi_module_end(modules: [u8], at: u64) -> u64 fails { Invalid } {
+    let end = at + 64
+    if end > modules.len() { fail Invalid { reason: "truncated DBI module header" } }
+    for _ in 0..2u64 {
+        end = std.bytes.find_byte(modules, end, modules.len(), 0)
+        if end == modules.len() { fail Invalid { reason: "unterminated DBI module name" } }
+        end += 1
+    }
+    end = (end + 3) & ~3u64
+    if end > modules.len() { fail Invalid { reason: "truncated DBI module padding" } }
+    end
+}
+
+priv fn dbi_stream(msf: Msf, index: u64, mut seen: Vec<bool>) -> MsfStream fails { Invalid } {
+    if index < 5 || index >= msf.streams.len() || seen[index] {
+        fail Invalid { reason: "invalid or repeated DBI symbol stream" }
+    }
+    seen[index] = true
+    msf.streams[index]
+}
+
+priv fn dbi_symbols(bytes: [u8], msf: Msf, sections: Vec<Section>) -> Vec<Symbol> fails { Invalid } {
+    let stream = msf.streams[3]
+    let joined = std.bytes.Bytes.new()
+    let dbi = msf_prefix(bytes, msf, stream, stream.size, mut joined)
+    if dbi.len() < 64 || msf_word(dbi, 0) != 0xffff_ffff || msf_word(dbi, 4) < 19990903 {
+        fail Invalid { reason: "missing or unsupported PDB DBI header" }
+    }
+    let module_end = 64 + msf_word(dbi, 24)
+    let debug = module_end + msf_word(dbi, 28) + msf_word(dbi, 32) + msf_word(dbi, 36) + msf_word(dbi, 40) + msf_word(dbi, 52)
+    let debug_size = msf_word(dbi, 48)
+    if debug_size % 2 != 0 || debug + debug_size != dbi.len() { fail Invalid { reason: "invalid DBI substream extents" } }
+    // DBI optional debug stream slots 3 and 4 denote OMAP_TO_SRC and OMAP_FROM_SRC.
+    // Those symbols name pre-optimization addresses, not offsets in the final PE.
+    for slot in 3u64..5u64 {
+        if slot * 2 < debug_size && dbi_half(dbi, debug + slot * 2) != 0xffff {
+            fail Invalid { reason: "PDB OMAP address translation is unsupported" }
+        }
+    }
+    let machine = dbi_half(dbi, 58)
+    let found = DbiSymbols { thumb: machine == 0x1c0 || machine == 0x1c2 || machine == 0x1c4, symbols: [], first: Map.new() }
+    let modules = dbi[64..module_end]
+    let seen: Vec<bool> = Vec.filled(msf.streams.len(), false)
+    let scratch = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < modules.len() {
+        let next = dbi_module_end(modules, at)?
+        let index = dbi_half(modules, at + 34)
+        let size = msf_word(modules, at + 36)
+        if index != 0xffff && size != 0 {
+            let part = dbi_stream(msf, index, mut seen)?
+            if size < 4 || size + msf_word(modules, at + 40) + msf_word(modules, at + 44) > part.size {
+                fail Invalid { reason: "invalid DBI module stream extents" }
+            }
+            let records = msf_prefix(bytes, msf, part, size, mut scratch)
+            if msf_word(records, 0) == 4 { dbi_records(records, 4, sections, mut found)? }
+        }
+        at = next
+    }
+    let shared = dbi_half(dbi, 20)
+    if shared != 0xffff {
+        let part = dbi_stream(msf, shared, mut seen)?
+        let records = msf_prefix(bytes, msf, part, part.size, mut scratch)
+        dbi_records(records, 0, sections, mut found)?
+    }
+    found.symbols
+}

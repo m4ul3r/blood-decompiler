@@ -1,0 +1,133 @@
+// Trusted AAPCS32 controls for tools/roundtrip.py. The same inputs are passed
+// to the original and the decompiled C; every byte of each buffer is compared.
+#include <stdint.h>
+#include <stdarg.h>
+
+//@only arm32
+
+// Four register words, then the two stack arguments.
+//@ u32 stacked_stores u32* u32 u32 u32 u32 u32
+uint32_t stacked_stores(uint32_t *out, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t index) {
+    uint32_t slot = index & 15;
+    uint32_t prior = out[slot];
+    out[slot] = (a - b) ^ (c + d);
+    return out[slot] + prior;
+}
+
+// A 64-bit argument skips r1, and a second one skips a stack word.
+//@ u64 aligned_words u32 u64 u32 u64
+uint64_t aligned_words(uint32_t a, uint64_t b, uint32_t c, uint64_t d) {
+    return (b ^ d) + ((uint64_t)c << 32 | a);
+}
+
+// The second float backfills s1; the double belongs in d1.
+//@ f64 backfill_float f32 f64 f32
+double backfill_float(float a, double b, float c) {
+    return b + (double)(a - c);
+}
+
+//@ f32 scale_if_positive f32 f32 i32
+float scale_if_positive(float a, float b, int32_t scale) {
+    return scale > 0 ? a * b : a - b;
+}
+
+//@ i32 extend_narrow i8 u16 i16 u8
+int32_t extend_narrow(int8_t a, uint16_t b, int16_t c, uint8_t d) {
+    return (a * 257 + b) - (c * 7 + d);
+}
+
+//@ u32 indexed_dispatch u32 u32 u32*
+uint32_t indexed_dispatch(uint32_t k, uint32_t x, uint32_t *out) {
+    switch (k & 15) {
+    case 0: out[1] = x + 42; break;
+    case 1: out[2] += x; break;
+    case 2: out[0] = x >> 3; break;
+    case 3: out[0] ^= x; break;
+    case 4: out[1] = x / 13; break;
+    case 5: out[0] = x - out[2]; break;
+    case 6: out[2] = x * 17; break;
+    default: return x;
+    }
+    return out[0] ^ out[1] ^ out[2];
+}
+
+// An actual VLA must remain local, not a context transfer.
+//@ u32 local_array n u32*
+uint32_t local_array(uint32_t n, const uint32_t *src) {
+    volatile uint32_t local[n + 1];
+    for (uint32_t i = 0; i <= n; i++) local[i] = src[i] ^ n;
+    return local[0] + local[n];
+}
+
+static __attribute__((noinline)) uint32_t weighted(uint32_t count, ...) {
+    va_list ap;
+    va_start(ap, count);
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < count; i++) sum = sum * 17 + va_arg(ap, uint32_t);
+    va_end(ap);
+    return sum;
+}
+
+//@ u32 across_varargs u32 u32 u32 u32
+uint32_t across_varargs(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    return weighted(4, a, b, c, d);
+}
+
+// The run-time library divides on processors without an instruction for it. Its signed remainder goes on in the
+// middle of the signed division, with the flags of a comparison.
+//@ i32 signed_remainder i32 i32
+int32_t signed_remainder(int32_t a, int32_t b) { return (a >> 1) % (b | 1); }
+
+//@ i32 signed_quotient i32 i32
+int32_t signed_quotient(int32_t a, int32_t b) { return (a >> 1) / (b | 1); }
+
+//@ u32 small_parts u32 u32
+uint32_t small_parts(uint32_t a, uint32_t b) { b |= 1; return a / b * 31 + a % b; }
+
+// A remainder of 64 bits comes back in r2 and r3.
+//@ i64 wide_remainder i64 i64
+int64_t wide_remainder(int64_t a, int64_t b) { return (a >> 1) % (b | 1); }
+
+//@ u64 wide_parts u64 u64 u64*
+uint64_t wide_parts(uint64_t a, uint64_t b, uint64_t *quotient) { b |= 1; *quotient = a / b; return a % b; }
+
+//@ u64 merged_remainder u64 u64 u32
+uint64_t merged_remainder(uint64_t a, uint64_t b, uint32_t c) { return c & 1 ? a % (b | 1) : a; }
+
+// It is already where the next call wants its second argument.
+static __attribute__((noinline)) uint32_t fold(uint32_t a, uint64_t b) { return (uint32_t)(b >> 32) * 31 + (uint32_t)b + a; }
+
+//@ u32 passed_remainder u64 u32
+uint32_t passed_remainder(uint64_t a, uint32_t b) { return fold(b, a % (b | 1u)); }
+
+// Only the upper half of it matters.
+//@ u32 upper_remainder u64 u64
+uint32_t upper_remainder(uint64_t a, uint64_t b) { return (a % (b | 1)) >> 32; }
+
+// Structures by value that start in registers and go on on the stack, with an index that crosses over.
+struct large { uint32_t v[12], rest; };
+static __attribute__((noinline)) uint32_t by_index(struct large s, uint32_t k) { return s.v[k & 7] + s.rest; }
+
+//@ u32 indexed_struct u32 u32 u32*
+uint32_t indexed_struct(uint32_t k, uint32_t a, const uint32_t *p) {
+    struct large s;
+    for (int i = 0; i < 12; i++) s.v[i] = p[i] - a;
+    s.rest = k;
+    return by_index(s, k);
+}
+
+// This one takes more than a hundred words.
+struct huge { uint8_t v[600]; uint32_t count; };
+static __attribute__((noinline)) uint32_t by_far(struct huge s, uint32_t k) {
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < s.count; i++) sum = sum * 7 + s.v[(i * k) & 511];
+    return sum;
+}
+
+//@ u32 huge_struct u32 u8*
+uint32_t huge_struct(uint32_t k, const uint8_t *p) {
+    struct huge s;
+    for (int i = 0; i < 600; i++) s.v[i] = p[i & 63] + i;
+    s.count = 40;
+    return by_far(s, k);
+}

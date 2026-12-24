@@ -1,0 +1,269 @@
+/// A port is a physical integer argument (including stack arguments), or a return value.
+/// Only an unchanged pointer connects ports. A field address, an indexed element and a
+/// pointer loaded out of an object must not identify that object with the callee's type.
+namespace emit
+
+priv const RETURN_PORT: u64 = std.u64.MAX
+
+priv struct Shape {
+    port: (u64, u64)
+    parent: u64
+    weight: u64
+    source: u64
+    conflict: bool
+    uses: Vec<Access>
+}
+
+priv struct Shapes {
+    indices: Map<(u64, u64), u64>
+    groups: Vec<Shape>
+}
+
+priv fn Shapes.port(mut shapes: Shapes, key: (u64, u64)) -> u64 {
+    let index = shapes.indices.get_cloned(key) ?? shapes.groups.len()
+    if index == shapes.groups.len() {
+        shapes.indices.insert(key, index)
+        shapes.groups.push(Shape { port: key, parent: index, weight: 1, source: 0, conflict: false, uses: [] })
+    }
+    let root = index
+    while shapes.groups[root].parent != root { root = shapes.groups[root].parent }
+    shapes.groups[index].parent = root
+    root
+}
+
+priv fn Shapes.bind(mut shapes: Shapes, left: (u64, u64), right: (u64, u64)) {
+    let a = shapes.port(left)
+    let b = shapes.port(right)
+    if a == b { return }
+    if shapes.groups[a].weight < shapes.groups[b].weight { let _ = std.mem.swap(mut a, mut b) }
+    let other = std.mem.take(mut shapes.groups[b].uses)
+    shapes.groups[b].parent = a
+    shapes.groups[a].weight += shapes.groups[b].weight
+    // Canonical tags do not depend on parallel lifting or the order of CLI selectors.
+    if shapes.groups[b].port < shapes.groups[a].port { shapes.groups[a].port = shapes.groups[b].port }
+    if shapes.groups[b].conflict { shapes.groups[a].conflict = true }
+    let id = shapes.groups[b].source
+    if shapes.groups[a].source == 0 { shapes.groups[a].source = id }
+    if id != 0 && shapes.groups[a].source != id { shapes.groups[a].conflict = true }
+    for access in move other { shapes.groups[a].uses.push(access) }
+}
+
+priv fn input_port(c: abi.Convention, slots: Vec<lift.Slot>, variable: u64) -> Option<u64> {
+    if variable < lift.SLOTS.to_u64() { return c.int_index(variable) }
+    let slot = slots.get_cloned(variable - lift.SLOTS.to_u64())?
+    if slot.saved || slot.size.to_u64() != c.bytes() { return .None }
+    let k = c.stack_index(slot.offset)?
+    if slot.offset != c.stack_start + (k * c.bytes()).to_i64() { return .None }
+    .Some(c.int_count + k)
+}
+
+/// The port that `variable`, a register or a place on the stack, has at the start of the function at `pc`.
+priv fn entry_port(w: lift.World, pc: u64, slots: Vec<lift.Slot>, variable: u64) -> Option<u64> {
+    if w.locations.get_view(pc) is .Some(places) {
+        let arg = places[w.entry_argument(pc, slots, variable)?]
+        return if arg.kind.is_float() { .None } else { .Some(arg.port) }
+    }
+    input_port(w.convention, slots, variable)
+}
+
+priv fn direct_port(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, id: u32) -> Option<(u64, u64)> {
+    if id == ir.NONE { return .None }
+    let n = f.node(id)
+    if n.bits != f.word { return .None }
+    match n.op {
+        .Input => .Some((f.blocks[0].addr, entry_port(w, f.blocks[0].addr, slots, n.imm)?))
+        .Call => {
+            let .Direct(to) = f.calls[n.imm].callee else { return .None }
+            let s = w.found.get_view(to)?
+            if w.aggregates.contains(to) || s.pair || s.place != 0 || s.result.is_float() || w.convention.bits(s.result) != f.word { return .None }
+            // An opaque allocation can hold a different record at every call site.
+            if s.result == .Text || (s.result == .Pointer && !w.declared.contains(to)) { return .None }
+            .Some((to, RETURN_PORT))
+        }
+        _ => .None
+    }
+}
+
+/// Permit a null alternative and a linked-list backedge, but not a choice of unrelated
+/// parameters. Never unify a phi's alternatives just because they share a register.
+priv fn origin(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, raw: u32) -> Option<(u64, u64)> {
+    if raw == ir.NONE { return .None }
+    let id = f.resolve(raw)
+    let n = f.nodes[id]
+    if n.op != .Phi && n.op != .Select { return direct_port(w, f, slots, id) }
+    let key = Option<(u64, u64)>.None
+    for a in f.operands(id) {
+        if n.op == .Select && a == f.resolve(n.a) { continue }
+        if a == id || f.is_const(a, 0) { continue }
+        let arg = f.nodes[a]
+        if n.op == .Phi && arg.op == .Load && arg.bits == f.word {
+            let at = f.node(arg.a)
+            if f.resolve(arg.a) == id || (at.op == .Add && f.resolve(at.a) == id && f.as_const(at.b).is_some()) { continue }
+        }
+        let next = direct_port(w, f, slots, a)?
+        if key is .Some(old) && old != next { return .None }
+        key = .Some(next)
+    }
+    key
+}
+
+priv fn Shapes.access(mut shapes: Shapes, w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, addr: u32, bits: u8, sort: Sort, load: u32) {
+    if device_base(w, f, addr).is_some() { return }
+    let base = f.resolve(addr)
+    let n = f.nodes[base]
+    let offset: i64 = 0
+    if n.op == .Add || n.op == .Sub {
+        let .Some(distance) = f.as_const(n.b) else {
+            // An unscaled sum does not tell us which input is the index.
+            for side in [n.a, n.b] {
+                if origin(w, f, slots, side) is .Some(key) { let root = shapes.port(key); shapes.groups[root].conflict = true }
+            }
+            return
+        }
+        offset = ir.signed(distance, f.word)
+        if n.op == .Sub { offset = 0i64.wrapping_sub(offset) }
+        base = f.resolve(n.a)
+    }
+    let .Some(key) = origin(w, f, slots, base) else { return }
+    let root = shapes.port(key)
+    let recursive = false
+    if load != ir.NONE && bits == f.word && f.nodes[base].op == .Phi {
+        for a in f.phis[f.nodes[base].imm].args { if f.resolve(a) == load { recursive = true } }
+    }
+    shapes.groups[root].uses.push(Access { offset, scale: 0, bits, sort: if recursive { .Pointer } else { sort }, recursive })
+}
+
+priv fn Shapes.seed(mut shapes: Shapes, key: (u64, u64), t: dwarf.Type) {
+    let root = shapes.port(key)
+    if t.kind != .Pointer || t.record == 0 { shapes.groups[root].conflict = true; return }
+    let old = shapes.groups[root].source
+    if old != 0 && old != t.record { shapes.groups[root].conflict = true }
+    shapes.groups[root].source = t.record
+}
+
+priv fn Shapes.observe(mut shapes: Shapes, w: lift.World, pc: u64, done: lift.Finished) {
+    // Aggregate lanes are values, not pointers to their enclosing record. For a projected
+    // function only scalar pointer positions are eligible to join another function's group.
+    let aggregate = w.aggregates.get_view(pc)
+    let f: view ir.Func = done.lifted.f
+    let slots: view Vec<lift.Slot> = done.lifted.slots
+    if aggregate is .Some(agg) {
+        for i in 0..agg.groups.len() {
+            let group = agg.groups[i]
+            if group.vfp { continue }
+            let t = agg.source.params[i].type_
+            if t.kind == .Pointer && t.record != 0 { shapes.seed((pc, group.first), t) }
+            else if t.kind == .Record || !agg.inferred {
+                for k in group.first..group.first + group.count { let root = shapes.port((pc, k)); shapes.groups[root].conflict = true }
+            }
+        }
+        if agg.indirect { let root = shapes.port((pc, 0)); shapes.groups[root].conflict = true }
+        if !agg.inferred { shapes.seed((pc, RETURN_PORT), agg.source.result) }
+    } else if w.locations.get_view(pc) is .Some(places) && w.debug.functions.get_view(pc) is .Some(source) {
+        for arg in places.view_of() { if !arg.kind.is_float() { shapes.seed((pc, arg.port), source.params[arg.source].type_) } }
+        shapes.seed((pc, RETURN_PORT), source.result)
+    } else if w.declared.contains(pc) && w.debug.functions.get_view(pc) is .Some(source) {
+        let ints: u64 = 0
+        for i in 0..source.params.len() {
+            let t = source.params[i].type_
+            if t.kind == .Float { continue }
+            shapes.seed((pc, if w.convention.style == .Windows { i } else { ints }), t)
+            ints += 1
+        }
+        shapes.seed((pc, RETURN_PORT), source.result)
+    }
+    let live = f.live()
+    for call in f.calls {
+        if call.node == ir.NONE || !live[call.node] { continue }
+        let .Direct(to) = call.callee else { continue }
+        let .Some(sig) = w.found.get_view(to) else { continue }
+        let ordinal: u64 = 0
+        for pos in 0..sig.params.len() {
+            let kind = sig.params[pos]
+            if kind.is_float() { continue }
+            if ordinal >= call.args.len() { break }
+            let value = call.args[ordinal]
+            let at = if w.convention.style == .Windows { pos } else { ordinal }
+            ordinal += 1
+            if kind == .Text || w.convention.bits(kind) != f.word || (at < 64 && (sig.ignored >> at) & 1 != 0) { continue }
+            if origin(w, f, slots, value) is .Some(from) { shapes.bind(from, (to, at)) }
+        }
+    }
+    let returned = Option<(u64, u64)>.None
+    let compatible = !done.signature.pair && done.signature.place == 0 && !done.signature.result.is_float() && w.convention.bits(done.signature.result) == f.word
+    for b in f.blocks {
+        for s in b.stmts {
+            if s is .Store { addr, value } { shapes.access(w, f, slots, addr, f.node(value).bits, if f.node(value).makes_number() { .Float } else { .Void }, ir.NONE) }
+        }
+        if compatible && b.end is .Return { value, .. } && value != ir.NONE && !f.is_const(value, 0) {
+            let .Some(key) = origin(w, f, slots, value) else { compatible = false; continue }
+            if returned is .Some(prev) && prev != key { compatible = false }
+            returned = .Some(key)
+        }
+    }
+    if compatible && returned is .Some(key) { shapes.bind((pc, RETURN_PORT), key) }
+    let users = f.users(live)
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if n.op != .Load || !live[i] || f.forward[i] != i.to_u32() { continue }
+        let sort = load_usage(f, users, i.to_u32())
+        shapes.access(w, f, slots, n.a, n.bits, sort, i.to_u32())
+    }
+}
+
+priv fn compatible_fields(r: dwarf.Record, uses: Vec<Access>) -> bool {
+    for a in uses {
+        if a.offset < 0 || a.offset.to_u64() >= r.size || a.bits.to_u64() > (r.size - a.offset.to_u64()) * 8 { return false }
+        for field in r.fields {
+            if field.offset != a.offset.to_u64() { continue }
+            if field.type_.kind != .Record && field.type_.kind != .Other && field.type_.size * 8 != a.bits.to_u64() { return false }
+        }
+    }
+    true
+}
+
+/// Finds the records that functions pass each other, before anything takes the functions out of `finished`. What else
+/// is known about pointers is in `prototypes`, which comes after.
+pub fn share_records(mut w: lift.World) {
+    let shapes = Shapes { indices: Map.new(), groups: [] }
+    w.finished.for_each { pc, done => shapes.observe(w, pc, done) }
+    let next = std.u64.MAX
+    for i in 0..shapes.groups.len() {
+        let group: view Shape = shapes.groups[i]
+        if group.parent != i || group.conflict { continue }
+        if group.source != 0 {
+            if !(w.debug.records.get_view(group.source) is .Some(r) && compatible_fields(r, group.uses)) { shapes.groups[i].conflict = true }
+            continue
+        }
+        if group.weight < 2 { continue }
+        let tag = if group.port.1 == RETURN_PORT { 0 } else { group.port.1 + 1 }
+        let label = "shared_${elf.hex(group.port.0)}_$tag"
+        let .Some(r) = record_from(mut shapes.groups[i].uses, move label) else { continue }
+        while w.debug.records.contains(next) { next -= 1 }
+        shapes.groups[i].source = next
+        w.debug.records.insert(next, r)
+        next -= 1
+    }
+    for key in shapes.indices.keys() {
+        let root = shapes.port(key)
+        if !shapes.groups[root].conflict && shapes.groups[root].source != 0 { w.record_at.insert(key, shapes.groups[root].source) }
+    }
+}
+
+/// A compacted plan may have different node indices than the lifted function. Match ports
+/// again by the ABI location, never by the variable number from another function.
+priv fn shared_variables(w: lift.World, f: ir.Func, plan: Plan, slots: Vec<lift.Slot>, mut layouts: Map<u64, RecordLayout>, types: Vec<Type>) {
+    if w.record_at.len() == 0 { return }
+    for v in 0..plan.variables.len() {
+        if plan.variables[v].bits != f.word || types[v].sort == .Float { continue }
+        let record: u64 = 0
+        for id in plan.variables[v].members {
+            if plan.variable[id] != v.to_u32() { continue }
+            let .Some(key) = direct_port(w, f, slots, id) else { continue }
+            let .Some(known) = w.record_at.get_cloned(key) else { record = 0; break }
+            if record != 0 && record != known { record = 0; break }
+            record = known
+        }
+        if record != 0 { layouts.insert(v, .Source(record)) }
+    }
+}

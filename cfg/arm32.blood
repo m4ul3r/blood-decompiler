@@ -1,0 +1,393 @@
+/// Splits a function of 32-bit ARM into basic blocks. This follows the rules of `build`.
+///
+/// Any instruction can have a condition here. One that only changes registers stays in its block, and the
+/// lifter chooses between the old and the new values. Where memory or other functions are involved, a branch
+/// goes around all instructions in a row that have the same condition.
+namespace cfg
+
+/// The instructions of a function that is being followed, by address.
+pub struct Trace { insns: Map<u64, arm32.Insn>, runs: Map<u64, Run> }
+
+/// Instructions in a row that depend on the same condition, and where they end.
+@derive(Copy)
+priv struct Run { condition: u8, end: u64 }
+
+/// The instruction at `at`, whose set the image knows, in an `it` block with the state `it`.
+priv fn insn_at(im: elf.Image, at: u64, it: u8) -> Option<arm32.Insn> {
+    let mode = im.mode_at(at)
+    if mode != .Arm && mode != .Thumb { return .None }
+    let i = arm32.decode(im.bytes_at(at)?, 0, at, mode == .Thumb, it)?
+    if i.class == .Unknown { .None } else { .Some(i) }
+}
+
+/// Whether the instruction can run and then have its results thrown away: it neither uses memory nor goes
+/// anywhere.
+priv fn is_free(i: arm32.Insn) -> bool {
+    if i.flow() is .Next {} else { return false }
+    match i.class {
+        .DataImmediate | .DataRegister | .DataShifted | .WideAdd | .MoveWide | .Bitfield | .Saturate | .Extend | .Reverse | .CountZeros | .Pack | .Select | .ParallelAdd | .SaturatingAdd
+            | .Checksum | .Multiply | .MultiplyLong | .MultiplyHalf | .MultiplyHalfLong | .MultiplyDual | .MultiplyDualLong | .MultiplyTop | .Hint
+            | .FloatPair | .FloatCore | .FloatImmediate | .FloatThree | .FloatTwo => (i.written() >> arm32.SP.to_u32()) & 1 == 0
+        _ => false
+    }
+}
+
+/// The run of instructions that starts with `first`, if one of them needs a branch around it.
+priv fn run_from(im: elf.Image, first: arm32.Insn, correlated: bool) -> Option<Run> {
+    let i = first
+    let needs_branch = correlated
+    loop {
+        if !is_free(i) { needs_branch = true }
+        let end = i.end()
+        // After this, the condition asks about other flags, or the code goes elsewhere.
+        if i.sets_flags() || !(i.flow() is .Next || i.flow() is .Call { .. } || i.flow() is .CallRegister) { return if needs_branch { .Some(Run { condition: first.condition, end }) } else { .None } }
+        let it = i.next_it()
+        let next = insn_at(im, end, it)
+        if next is .Some(n) && n.condition == first.condition && n.class != .Branch && !(i.flow() is .Call { .. }) && !(i.flow() is .CallRegister) { i = n; continue }
+        if i.it != 0 && i.addr != first.addr { needs_branch = true }
+        return if needs_branch { .Some(Run { condition: first.condition, end }) } else { .None }
+    }
+}
+
+priv fn build_arm32(im: elf.Image, f: elf.Function, stops: Set<u64>, hints: Hints) -> Graph {
+    let w = Walk { insns: Map.new(), leaders: Set.new(), pending: [f.addr], ranges: [(f.addr, f.addr + f.size)], bad: Set.new(), ends: Map.new() }
+    let t = Trace { insns: Map.new(), runs: Map.new() }
+    w.leaders.insert(f.addr)
+    let tails: Set<u64> = Set.new()
+    loop {
+        if w.pending.len() == 0 && !recheck_ends_arm32(mut w, t) { break }
+        let .Some(start) = (try w.pending.pop()).ok() else { break }
+        let at = start
+        let it: u8 = 0
+        let previous: u8 = arm32.ALWAYS
+        let run_end: u64 = 0
+        // The last instruction that put a number in the first argument register, and the number.
+        let status: (u64, u64) = (0, 0)
+        while w.inside(at) && !t.insns.contains(at) {
+            let .Some(i) = insn_at(im, at, it) else { w.bad.insert(at); break }
+            let end = i.end()
+            it = i.next_it()
+            if i.is_conditional() && i.class != .Branch && i.class != .CompareBranch {
+                // A register-only second IT group can consume a value produced
+                // solely on the guarded path through a preceding load.
+                let related = i.it != 0 && at >= run_end && (previous ^ i.condition) <= 1
+                if !t.runs.contains(at) && run_from(im, i, related) is .Some(run) {
+                    previous = i.condition
+                    run_end = run.end
+                    t.runs.insert(at, run)
+                    // What comes after it is reached with and without it.
+                    w.leaders.insert(at)
+                    let _ = follow(mut w, im, f, run.end)
+                }
+            }
+            if i.sets_flags() || !(i.flow() is .Next) { previous = arm32.ALWAYS }
+            t.insns.insert(at, i)
+            if i.written() & 1 != 0 { status = (at, i.moved_constant() ?? 0) }
+            match i.flow() {
+                .Next => ()
+                .Jump(to) => { let _ = follow(mut w, im, f, to); break }
+                .Branch { to, .. } => {
+                    if !follow(mut w, im, f, to) { tails.insert(to) }
+                    let _ = follow(mut w, im, f, end)
+                    break
+                }
+                .Call { to, .. } => {
+                    if never_returns(im, stops, to) { break }
+                    if status.1 != 0 && im.symbol_at(to) is .Some(s) && reports_error(s.name) { w.ends.insert(at, status.0); break }
+                    status = (0, 0)
+                }
+                .CallRegister => status = (0, 0)
+                .JumpRegister | .Return => {
+                    if hints.tables.get_cloned(at) is .Some(targets) { for to in targets { let _ = follow(mut w, im, f, to) } }
+                    break
+                }
+                .Stop => break
+            }
+            at = end
+        }
+    }
+    for at in hints.copies.keys() { if hints.copies.get_cloned(at) is .Some(to) && t.insns.contains(at) && t.insns.contains(to) { w.leaders.insert(to) } }
+    let starts = w.leaders.items()
+    starts.sort()
+    let g = Graph { entry: f.addr, blocks: [], index: Map.new(), problems: [] }
+    // A run gets a block for its condition alone if something comes before it in the same block. Its own
+    // instructions are in a block that starts one byte later, where no instruction is.
+    for start in starts {
+        if !t.insns.contains(start) && !w.bad.contains(start) { continue }
+        g.index.insert(start, g.blocks.len().to_u32())
+        g.blocks.push(collect_arm32(im, w, t, stops, hints, start, false))
+        if t.runs.contains(start) {
+            g.index.insert(start + 1, g.blocks.len().to_u32())
+            g.blocks.push(collect_arm32(im, w, t, stops, hints, start, true))
+        }
+    }
+    // A conditional jump to another function becomes a branch to a block that only tail-calls it.
+    for to in tails.items_view() {
+        if g.index.contains(to) { continue }
+        g.index.insert(to, g.blocks.len().to_u32())
+        g.blocks.push(Block { start: to, insns: [], words: [], narrow: [], exit: .Tail(to) })
+    }
+    for at in w.bad.items_view() { g.problems.push("cannot decode the instruction at 0x${elf.hex(at)}") }
+    if t.runs.len() > 1 { correlate_predicates(mut g, t) }
+    g.drop_unreached()
+    g
+}
+
+/// The body of a conditional run is reached only with its condition true, and the way around it only with that false.
+/// A later test of the same flags therefore has a known outcome.
+priv fn correlate_predicates(mut g: Graph, t: Trace) {
+    let incoming = Vec.filled(g.blocks.len(), 0u32)
+    if g.index.get_cloned(g.entry) is .Some(root) { incoming[root] += 1 }
+    for b in g.blocks {
+        for to in b.exit.targets() { if g.index.get_cloned(to) is .Some(at) { incoming[at] += 1 } }
+    }
+    for k in 0..g.blocks.len() {
+        let start = g.blocks[k].start
+        let .Some(run) = t.runs.get_cloned(start) else { continue }
+        let .Some(arm) = g.index.get_cloned(start + 1) else { continue }
+        if g.blocks[arm].exit is .Next(to) && keeps_predicate(g.blocks[arm].narrow) && g.known_way(t, to, run.condition) is .Some((prefix, dest)) {
+            // Two separate IT groups may have an unconditional prefix between them. Every path runs that once.
+            if prefix is .Some(join) {
+                for i in under(g.blocks[join].narrow, run.condition) { g.blocks[arm].narrow.push(i) }
+                incoming[join] -= 1
+            }
+            g.blocks[arm].exit = .Next(dest)
+        }
+        let .Branch { cc, taken, next } = g.blocks[k].exit else { continue }
+        let .Some((prefix, dest)) = g.known_way(t, taken, run.condition ^ 1) else { continue }
+        let .Some(join) = prefix else { g.blocks[k].exit = .Branch { cc, taken: dest, next }; continue }
+        if incoming[join] != 1 { continue }
+        g.blocks[join].narrow = under(g.blocks[join].narrow, run.condition ^ 1)
+        g.blocks[join].exit = .Next(dest)
+    }
+}
+
+/// Where the code at `to` goes on if `condition` holds there and some run that comes next depends on it, and the block
+/// that is in front of that run.
+priv fn Graph.known_way(g: Graph, t: Trace, to: u64, condition: u8) -> Option<(Option<u32>, u64)> {
+    let guard = to
+    let prefix = Option<u32>.None
+    if !t.runs.contains(to) {
+        let join = g.index.get_cloned(to)?
+        if !keeps_predicate(g.blocks[join].narrow) { return .None }
+        let .Next(behind) = g.blocks[join].exit else { return .None }
+        guard = behind
+        prefix = .Some(join)
+    }
+    let later = t.runs.get_cloned(guard)?
+    if (condition ^ later.condition) > 1 { return .None }
+    let .Branch { taken, next, .. } = g.blocks[g.index.get_cloned(guard)?].exit else { return .None }
+    .Some((prefix, if later.condition == condition { next } else { taken }))
+}
+
+/// What is left of `code` where `condition` holds.
+priv fn under(code: Vec<arm32.Insn>, condition: u8) -> Vec<arm32.Insn> {
+    let out: Vec<arm32.Insn> = []
+    for i in code {
+        let one = i
+        if one.condition == condition ^ 1 { continue }
+        if one.condition == condition { one.condition = arm32.ALWAYS }
+        out.push(one)
+    }
+    out
+}
+
+priv fn keeps_predicate(code: Vec<arm32.Insn>) -> bool {
+    for i in code { if i.sets_flags() || !(i.flow() is .Next) { return false } }
+    true
+}
+
+/// Takes out blocks that nothing leads to. Between two runs with opposite conditions, one of the tests is left
+/// over.
+priv fn Graph.drop_unreached(mut g: Graph) {
+    let reached: Vec<bool> = Vec.filled(g.blocks.len(), false)
+    let work: Vec<u64> = [g.entry]
+    while (try work.pop()).ok() is .Some(at) {
+        let .Some(n) = g.index.get_cloned(at) else { continue }
+        if reached[n] { continue }
+        reached[n] = true
+        for to in g.blocks[n].exit.targets() { work.push(to) }
+    }
+    let kept: Vec<Block> = []
+    g.index = Map.new()
+    let all = std.mem.take(mut g.blocks)
+    let n: u64 = 0
+    for b in move all {
+        if reached[n] { g.index.insert(b.start, kept.len().to_u32()); kept.push(b) }
+        n += 1
+    }
+    g.blocks = kept
+}
+
+/// The same as `recheck_ends`.
+priv fn recheck_ends_arm32(mut w: Walk, t: Trace) -> bool {
+    for (call, from) in [(k, w.ends.get_cloned(k) ?? 0) for k in w.ends.keys()] {
+        let is_joined = false
+        for l in w.leaders.items_view() { if l > from && l <= call { is_joined = true } }
+        if !is_joined { continue }
+        w.ends.remove(call)
+        if t.insns.get_cloned(call) is .Some(i) { w.pending.push(i.end()) }
+    }
+    w.pending.len() > 0
+}
+
+/// Gathers instructions from `start` up to the next leader or the instruction that ends the block. Where a
+/// run starts, the block is empty and only tests the condition, unless this is about the run itself: then
+/// `is_inside`, and its instructions do not depend on anything any more.
+priv fn collect_arm32(im: elf.Image, w: Walk, t: Trace, stops: Set<u64>, hints: Hints, start: u64, is_inside: bool) -> Block {
+    let narrow: Vec<arm32.Insn> = []
+    let at = start
+    let limit = std.u64.MAX
+    if t.runs.get_cloned(start) is .Some(run) {
+        if !is_inside {
+            // The opposite condition leads around it, or right to a run that has that one.
+            let to = run.end
+            if t.insns.get_cloned(to) is .Some(next) && t.runs.get_cloned(to) is .Some(other) && other.condition == run.condition ^ 1 && !changes_flags(w, t, start, to) && next.is_conditional() { to += 1 }
+            return Block { start, insns: [], words: [], narrow, exit: .Branch { cc: CONDITIONS_ARM64[run.condition ^ 1], taken: to, next: start + 1 } }
+        }
+        limit = run.end
+    }
+    let begin = if is_inside { start + 1 } else { start }
+    loop {
+        let .Some(i) = t.insns.get_cloned(at) else { return Block { start: begin, insns: [], words: [], narrow, exit: .Stop } }
+        if is_inside { i.condition = arm32.ALWAYS }
+        narrow.push(i)
+        let end = i.end()
+        if w.ends.contains(at) { return Block { start: begin, insns: [], words: [], narrow, exit: .Stop } }
+        let flow = i.flow()
+        if flow is .Return && i.class == .BranchExchange && makes_link(narrow) { flow = .JumpRegister }
+        let exit: Option<Exit> = match flow {
+            .Next | .CallRegister => .None
+            .Call { to, .. } => if never_returns(im, stops, to) { .Some(.Stop) } else { .None }
+            .Jump(to) => .Some(if w.inside(to) { .Jump(to) } else { .Tail(to) })
+            .Branch { condition, to } => .Some(.Branch { cc: if condition == arm32.BY_REGISTER { CC_REGISTER } else { CONDITIONS_ARM64[condition] }, taken: to, next: end })
+            .JumpRegister => {
+                if hints.copies.get_cloned(at) is .Some(to) && w.leaders.contains(to) {
+                    narrow.truncate(narrow.len() - 1)
+                    .Some(.Next(to))
+                } else if hints.tables.get_cloned(at) is .Some(targets) { .Some(.Table(targets)) } else { .Some(.Indirect) }
+            }
+            .Return => .Some(.Return)
+            .Stop => .Some(.Stop)
+        }
+        if exit is .Some(known) { return Block { start: begin, insns: [], words: [], narrow, exit: known } }
+        if end >= limit {
+            // Of two runs with opposite conditions, only one does anything.
+            let to = end
+            if t.runs.get_cloned(start) is .Some(run) && t.runs.get_cloned(end) is .Some(other) && other.condition == run.condition ^ 1 && !changes_flags(w, t, start, end) { to = other.end }
+            return Block { start: begin, insns: [], words: [], narrow, exit: .Next(to) }
+        }
+        if w.leaders.contains(end) { return Block { start: begin, insns: [], words: [], narrow, exit: .Next(end) } }
+        at = end
+    }
+}
+
+/// Whether `code` calculates the address that it leaves in `lr`. Compilers that run out of registers use this one for the
+/// jump of a `switch`, too. Some code also goes back to a place a few bytes after its call.
+priv fn makes_link(code: Vec<arm32.Insn>) -> bool {
+    let k = code.len()
+    while k > 0 {
+        k -= 1
+        let i = code[k]
+        if (i.written() >> arm32.LR.to_u32()) & 1 == 0 { continue }
+        match i.class {
+            .DataImmediate | .DataRegister | .DataShifted | .WideAdd => {
+                let d = i.data()
+                if d.op != .Add && d.op != .Sub { return false }
+                if d.rn == arm32.LR || (d.operand is .Register { rm, .. } && rm == arm32.LR) { continue }
+                return true
+            }
+            .LoadStoreRegister => return i.access().rn != arm32.SP
+            _ => return false
+        }
+    }
+    false
+}
+
+/// Whether the run at `from` changes the flags, so that the one behind it at `to` asks about others.
+priv fn changes_flags(w: Walk, t: Trace, from: u64, to: u64) -> bool {
+    let at = from
+    while at < to {
+        let .Some(i) = t.insns.get_cloned(at) else { return true }
+        if i.sets_flags() || i.flow() is .Call { .. } || i.flow() is .CallRegister { return true }
+        at = i.end()
+    }
+    false
+}
+
+/// The graph of one T32 function at 0x1000 that is all of `bytes`.
+priv fn thumb_graph(bytes: [u8], hints: Hints) -> Graph fails { elf.Unsupported } {
+    let seg = elf.Segment { addr: 0x1000, size: bytes.len(), file_size: bytes.len(), offset: 0, writable: false, executable: true }
+    let text = elf.Section { name: ".text", addr: 0x1000, size: bytes.len(), offset: 0, executable: true, in_file: true, holds_variables: false }
+    let entry = elf.Symbol { name: "conditional", addr: 0x1001, size: bytes.len(), kind: .Function, is_exported: true }
+    let im = elf.foreign_image(.Elf, .Arm32, bytes.to_vec(), 0x1001, true, [seg], [text], [entry], [])?
+    build_arm32(im, im.functions[0], Set.new(), hints)
+}
+
+priv fn thumb_guards(bytes: [u8]) -> u64 fails { elf.Unsupported } {
+    let g = thumb_graph(bytes, Hints.new())?
+    let count: u64 = 0
+    for b in g.blocks { if b.exit is .Branch { .. } { count += 1 } }
+    count
+}
+
+test "correlated Thumb loads and stores test their predicate once, unless a new comparison intervenes" {
+    // cmp r0,#0; it eq; ldreq r2,[r1]; mov r3,r1; it eq; streq r2,[r3]; bx lr
+    assert thumb_guards(b"\x00\x28\x08\xbf\x0a\x68\x0b\x46\x08\xbf\x1a\x60\x70\x47")? == 1
+    // cmp r3,#0 instead of mov r3,r1.
+    assert thumb_guards(b"\x00\x28\x08\xbf\x0a\x68\x00\x2b\x08\xbf\x1a\x60\x70\x47")? == 2
+    // A register-only use in the second IT block still depends on the first load.
+    assert thumb_guards(b"\x00\x28\x08\xbf\x0a\x68\x0b\x46\x0c\xbf\x10\x46\x18\x46\x70\x47")? == 1
+    // Pure register-only ITT: the second operation reads the first one's
+    // result, never the contents of r2 before entering the group.
+    assert thumb_guards(b"\x00\x28\x04\xbf\x0a\x46\x10\x46\x70\x47")? == 1
+    // An ITETT group with a load in each arm and a use of the first load in the third.
+    assert thumb_guards(b"\x00\x28\x09\xbf\x0a\x68\x48\x68\x88\x68\x80\x18\x70\x47")? == 1
+}
+
+test "T32 conditional branches split code that comes before them" {
+    // movs r0,#0; adds r0,#1; bne 0x1002; cbz r2,0x100a; bx r3; bx lr
+    let g = thumb_graph(b"\x00\x20\x01\x30\xfd\xd1\x02\xb1\x18\x47\x70\x47", Hints.new())?
+    assert g.blocks[g.index.get(0x1000)?].exit is .Next(0x1002)
+    assert g.blocks[g.index.get(0x1002)?].exit is .Branch { taken: 0x1002, next: 0x1006, .. }
+    assert g.blocks[g.index.get(0x1006)?].exit is .Branch { taken: 0x100a, next: 0x1008, .. }
+    assert g.blocks[g.index.get(0x1008)?].exit is .Indirect
+    assert g.blocks[g.index.get(0x100a)?].exit is .Return
+}
+
+test "a T32 branch out of the function is a tail call, and code that stops short is reported" {
+    // cbnz r3,0x1004; bx lr
+    let tail = thumb_graph(b"\x03\xb9\x70\x47", Hints.new())?
+    let is_tail = false
+    for b in tail.blocks { if b.exit is .Tail(0x1004) { is_tail = true } }
+    assert is_tail
+    assert !thumb_graph(b"\x00\xf0", Hints.new())?.problems.is_empty()
+}
+
+test "loading PC from the stack returns in T32, and other ways to set it are computed jumps" {
+    // ldr pc,[sp],#4; ldr pc,[r0]; tbb [pc,r0]
+    assert thumb_graph(b"\x5d\xf8\x04\xfb", Hints.new())?.blocks[0].exit is .Return
+    assert thumb_graph(b"\xd0\xf8\x00\xf0", Hints.new())?.blocks[0].exit is .Indirect
+    let hints = Hints.new()
+    hints.tables.insert(0x1000, [0x1006, 0x1008, 0x1006])
+    let g = thumb_graph(b"\xdf\xe8\x00\xf0\x01\x02\x70\x47\x10\xbd", hints)?
+    assert g.blocks[0].exit is .Table(cases) && cases == [0x1006, 0x1008, 0x1006]
+    assert !g.index.contains(0x1004) && g.index.contains(0x1006) && g.index.contains(0x1008)
+}
+
+test "a `switch` can work out where it goes on in `lr`, and other code goes back to its caller" {
+    // addw lr,pc,#8; ldr.w r1,[lr,r1,lsl #2]; add lr,r1; bx lr
+    assert thumb_graph(b"\x0f\xf2\x08\x0e\x5e\xf8\x21\x10\x8e\x44\x70\x47", Hints.new())?.blocks[0].exit is .Indirect
+    // ldr lr,[sp],#4; bx lr
+    assert thumb_graph(b"\x5d\xf8\x04\xeb\x70\x47", Hints.new())?.blocks[0].exit is .Return
+    // mov lr,r3; bx lr
+    assert thumb_graph(b"\x9e\x46\x70\x47", Hints.new())?.blocks[0].exit is .Return
+    // add.w lr,lr,#4; bx lr
+    assert thumb_graph(b"\x0e\xf1\x04\x0e\x70\x47", Hints.new())?.blocks[0].exit is .Return
+}
+
+test "a T32 jump skips data between instructions" {
+    // b 0x1006; two words of data; bx lr
+    let g = thumb_graph(b"\x01\xe0\xff\xff\xff\xff\x70\x47", Hints.new())?
+    assert g.problems.is_empty() && !g.index.contains(0x1002) && g.blocks[g.index.get(0x1006)?].exit is .Return
+}

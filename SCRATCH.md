@@ -1,30 +1,58 @@
 # bloodcomp: working notes
 
-A disassembler and decompiler for x86-64, ARM64 and Cortex-M ELF files, written in Blood. The question it
-answers: can Blood carry such a tool? Yes. Whole programs, among them Python 3.12, git, Perl, OpenSSL
+A disassembler and decompiler for ELF, PE and Mach-O files, written in Blood. The original
+round-trip targets are x86-64 and ARM64 ELF. Whole programs, among them Python 3.12, git, Perl, OpenSSL
 and Vim, were decompiled to C, compiled again, and then did what the originals do. For ARM64, that
 goes for Bash, Perl, OpenSSL, SQLite and 85 more.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood pkg fetch                            # once, in a new clone
-blood build -o /tmp/bloodcomp
-/tmp/bloodcomp funcs FILE                  # also finds functions in stripped files
-/tmp/bloodcomp disasm FILE [NAME...]       # x86-64 with AVX-512, and ARM64; NAME can be an address
-/tmp/bloodcomp decompile FILE [NAME...]    # for reading
-/tmp/bloodcomp fragments FILE [NAME...]    # individual C definitions with addresses and local externs
-/tmp/bloodcomp unit FILE [NAME...]         # one C file that compiles, with all data
-/tmp/bloodcomp ir FILE NAME...             # the form in between, for debugging
+blood pkg fetch                              # once, in a new clone
+blood build -o target/bloodcomp
+target/bloodcomp funcs FILE                  # also finds functions in stripped files
+target/bloodcomp disasm FILE [NAME...]       # NAME can be an address
+target/bloodcomp modes FILE                  # ARM, Thumb and data ranges
+target/bloodcomp signatures FILE [NAME...]   # DWARF, PDB or inferred prototypes
+target/bloodcomp decompile FILE --pdb PATH [NAME...]  # use a matching local Windows PDB
+target/bloodcomp structs FILE [NAME...]      # record definitions and field offsets
+target/bloodcomp decompile FILE [NAME...]    # for reading, including named fields
+target/bloodcomp fragments FILE [NAME...]    # individual C definitions and entry addresses
+target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug-type guesses
+target/bloodcomp ir FILE NAME...             # the form in between, for debugging
 ```
 
 `funcs` and named `decompile`, `fragments`, `disasm` and `ir` queries reuse a disk cache
 when `/proc/self/exe` is available. It keeps the x86-64 and ARM64 discovery scan per
 image, and answers per command and ordered list of roots: adding a caller can change a
 callee's signature. Changing the input bytes or rebuilding the tool invalidates those
-entries. Whole-file exports and `unit` bypass it. Use `bloodcomp --no-cache COMMAND FILE ...`
+entries. Whole-file exports and `unit` bypass it, and so do PE files that may use a PDB. Use `bloodcomp --no-cache COMMAND FILE ...`
 to skip reads and writes, or set `BLOODCOMP_CACHE_DIR` to an absolute directory (default
 `$XDG_CACHE_HOME` or `~/.cache`). The private `bloodcomp/` subdirectory can contain
 decompiled text. It is safe to remove.
+
+The reader accepts linked ELF on x86-64, i386, ARM64, ARM32 (ARM and Thumb) and MIPS32
+(both byte orders), PE32/PE32+ and Mach-O, including supported slices of universal files.
+Use `signatures` and `structs` with a function name to see what was recovered for that
+function. `structs` without a name also lists unreferenced source records. Fixed accesses
+at compatible offsets can establish an inferred prefix, not a complete size or original
+member names. `gap_` bytes are unknown. Indexed arrays and conflicting accesses are not
+evidence of a record. These are reading aids, not a promise of recompilation on new targets.
+
+On PE files, `funcs`, `disasm`, `signatures`, `structs`, `ir` and `decompile` look for
+the CodeView file name and then `IMAGE.pdb` alongside `IMAGE.exe` or `IMAGE.dll`. The
+build machine's directories are ignored. The GUID and age must match. A bad automatic
+match warns and falls back to normal analysis; an explicit `--pdb PATH` fails instead.
+`--no-pdb` disables the search. No symbol server or Windows installation is needed.
+
+The reader follows unchanged pointers across direct calls and returns. Compatible field
+observations can therefore give a wrapper and its callees one shared record. Passing the
+address of a member, indexing an array or finding overlapping scalar widths is not enough.
+On ARM32, a logical parameter can span core registers and the stack or several VFP lanes;
+large structure results can use a hidden destination. Stripped projections are guesses.
+For Cortex-M code that switches to an external stack and restores the saved
+core registers, `cortex_m_sp`, `cortex_m_lr` and `cortex_m_r` show the guest
+register state. These writes do not change the C program's native stack.
+Stack expressions without sufficient evidence still carry a diagnostic.
 
 ## Layout
 
@@ -32,38 +60,49 @@ decompiled text. It is safe to remove.
 | --- | --- |
 | `x86/` | Opcode maps as text (`tables`, `evex` for AVX-512), decoder, Intel-syntax printer |
 | `arm64/` | ARM64 decoder, printer, and which registers an instruction reads and writes |
-| `elf/` | Sections, symbols with versions, relocations (IFUNC, thread-local slots), function bounds from `.eh_frame` |
-| `thumb/` | Thumb and Thumb-2 decoder and printer for Cortex-M, including scalar VFP |
+| `arm32/`, `mips/` | ARM/Thumb and MIPS32 instruction decoders and printers |
+| `elf/` | ELF, PE and Mach-O loading, sections, symbols, relocations, imports and function bounds |
+| `dwarf/` | Source prototypes and layouts from embedded debug info |
+| `pdb/` | Native MSF 7, procedure and public symbols, CodeView types and field lists |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `memory`, `alias` and `clobber` (which writes each load can see) |
-| `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to (`tools/prototypes.py`) |
-| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `learn` infers signatures over the call graph, `world` keeps them, `schedule` spreads the work over threads |
+| `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM (`tools/prototypes.py`) |
+| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
-| `lift/thumb*` | Cortex-M registers, memory, arithmetic, calls and AAPCS stack frames |
-| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `roles`, `expr`, `data`, whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `loops.c` and `locals.c` are for `--readable`, `system.c` has system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
+| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
+| `tests/` | C functions for the round trip. `loops.c` and `locals.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
 
 ## Checks
 
 ```sh
 blood check && blood test && blood lint
-tools/compare_objdump.py /tmp/bloodcomp FILE...               # disassembly against objdump
-tools/roundtrip.py /tmp/bloodcomp tests/*.c                   # decompile, recompile, compare behavior
-tools/roundtrip.py --readable /tmp/bloodcomp tests/*.c        # the same for `fragments`, also with --arch arm64
-tools/roundtrip.py --random 150 --seed 1 /tmp/bloodcomp       # the same on generated functions
-tools/instructions.py > i.c && tools/roundtrip.py --partial /tmp/bloodcomp i.c   # every vector instruction (--integer: the others)
-tools/libm.py /tmp/bloodcomp                                  # the math library, bit by bit
-tools/rebuild.py /tmp/bloodcomp /usr/bin/xxd -o /tmp/xxd --run 'xxd /etc/hostname'
+tools/compare_objdump.py target/bloodcomp FILE...               # disassembly against objdump
+tools/roundtrip.py target/bloodcomp tests/*.c                   # decompile, recompile, compare behavior
+tools/roundtrip.py --readable target/bloodcomp tests/*.c        # the same for `fragments`, also with --arch arm64
+tools/roundtrip.py --random 150 --seed 1 target/bloodcomp       # the same on generated functions
+tools/roundtrip.py --interfaces 200 --seed 1 target/bloodcomp   # functions that hand each other small structures
+tools/instructions.py > i.c && tools/roundtrip.py --partial target/bloodcomp i.c   # every vector instruction (--integer: the others)
+tools/libm.py target/bloodcomp                                  # the math library, bit by bit
+tools/rebuild.py target/bloodcomp /usr/bin/xxd -o /tmp/xxd --run 'xxd /etc/hostname'
 tools/check_helpers.py                                        # each helper compiles without the others
+```
+
+For ARM32 hard-float tests use `gcc-arm-linux-gnueabihf` and `qemu-arm`.
+The differential runner executes only your trusted source fixtures and their
+rebuilt versions, comparing return bits and buffer contents. Use fixed-width
+types in the `//@` descriptions: `long` is 32 bits on ARM32.
+
+```sh
+tools/roundtrip.py --arch arm32 --builds 'gcc -O2 -mthumb,gcc -O2 -marm' target/bloodcomp tests/arm32.c
 ```
 
 For ARM64, these need `gcc-aarch64-linux-gnu`, Clang and `qemu-aarch64`:
 
 ```sh
-tools/roundtrip.py --arch arm64 /tmp/bloodcomp tests/*.c      # also with --random
-tools/arm64_instructions.py > i.c && tools/roundtrip.py --arch arm64 --builds 'gcc -O1' /tmp/bloodcomp i.c   # --vectors: NEON
-tools/rebuild.py /tmp/bloodcomp ROOT/usr/bin/xxd -o /tmp/xxd --root ROOT --run 'xxd /etc/hostname'   # ROOT has the libraries
+tools/roundtrip.py --arch arm64 target/bloodcomp tests/*.c      # also with --random
+tools/arm64_instructions.py > i.c && tools/roundtrip.py --arch arm64 --builds 'gcc -O1' target/bloodcomp i.c   # --vectors: NEON
+tools/rebuild.py target/bloodcomp ROOT/usr/bin/xxd -o /tmp/xxd --root ROOT --run 'xxd /etc/hostname'   # ROOT has the libraries
 ```
 
 Every pull request gets the first of these (`.github/workflows/checks.yml`), without `lint`, which still has
@@ -78,7 +117,7 @@ Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no
 For the arguments of calls on Cortex-M, with `arm-none-eabi-gcc`, Clang and `qemu-arm`:
 
 ```sh
-tools/thumb_calls.py /tmp/bloodcomp --verbose                 # generated functions: count arguments, run both versions
+tools/thumb_calls.py target/bloodcomp --verbose                 # generated functions: count arguments, run both versions
 tools/thumb_calls.py OLD NEW --seed 2 --callers               # fails if a function got worse. Also with --plain
 ```
 
@@ -89,9 +128,17 @@ The kit includes malware. Never run its binaries. Use a fresh unpacked kit:
 
 ```sh
 kit=decbench-evalkit-sample-set
-tools/evalkit.py /tmp/bloodcomp "$kit"
+tools/evalkit.py target/bloodcomp "$kit"
 python3 "$kit/package.py"
 ```
+
+`fragments` marks each extracted definition with `// Function: NAME @ 0xADDRESS`.
+Use a name or an exact entry address. A Thumb address may include the state bit.
+In stripped Thumb code a supplied start can split an estimated range, but not a
+sized symbol, inline data, a wide instruction or an IT block. Unmatched addresses
+are reported, never replaced with the enclosing function. `local_` offsets are
+hexadecimal distances below the incoming stack pointer. `unknown_` externs and
+`UNMODELLED` comments identify missing information.
 
 Only the stripped binaries and public addresses go to `bloodcomp`. It emits `fragments`:
 each function has an address marker and declares the other functions, unknown inputs and
@@ -109,6 +156,24 @@ and DecBench's text-only type matching. Missing targets do not earn points.
 tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
 ```
 
+## Comparing stripped files
+
+Use a separate directory in `target/` per sample. Keep the original as `full` and use `strip --strip-all
+-o stripped full` there (the target's `strip` for other architectures). With `pyelftools`, the two
+headless Python APIs, `GHIDRA_INSTALL_DIR` and a build of the revision under test:
+
+```sh
+for tool in bloodcomp ghidra binja; do
+    python3 tools/compare/collect.py "$tool" target/bin/*/stripped --binary target/bloodcomp
+done
+python3 tools/compare/score.py target/bin/* > target/results.csv
+```
+
+The CSV compares `.text` entries against sized function symbols and instruction boundaries against
+`objdump`. An unmatched start is not necessarily spurious. Signature and text comparisons use only
+functions all three rendered. Warnings are tool-specific; neither short output nor a clean listing
+proves correct behavior. For timing and peak memory, run one input per process.
+
 ## Decisions
 
 - The output must never be silently wrong. What has no model prints as `UNMODELLED("...")`, which
@@ -125,8 +190,22 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
 - Units include no library headers, because programs define functions with the names those declare.
 - Code without a purpose does not survive a compiler. That argument decides what is an argument, a
   result or an outgoing stack slot, except where an instruction may be there for its flags.
-- Callers decide whether a function returns two words, and how many words it takes on the stack. Its
-  own code only counts if nobody calls it. Guesses never confirm each other.
+- Callers decide what a function returns, and how many words it takes on the stack. Its own code counts if nobody
+  calls it. Guesses never confirm each other.
+- That code shows a result by what it leaves: an instruction that writes a register which nothing reads again on the way
+  to a return is there for the caller (`lift/trails`). A copy counts, too, if the code could have read the register that
+  it came from, and so does a sign extension to 64 bits when only the lower half is read. What was put in a register
+  before a call that leaves it alone may just be an argument, so that only counts if nothing else shows a result.
+  The stack protector's check leaves a zero for nobody.
+- `unit` returns more than callers in the file ask for where the code may have put it there, since other files can ask
+  for it. `decompile` does so only for functions without callers.
+- Records inferred from accesses are `packed` and `may_alias`: other pointers can reach the same bytes as another type.
+- C has no pointer that runs from a register argument into those on the stack, although a structure can be split that
+  way on 32-bit ARM. Such functions copy both into one array `frame`.
+- On 32-bit ARM, `__aeabi_ldivmod` and `__aeabi_uldivmod` return four words. C only leaves those in registers
+  as a vector, so units declare such functions with `pcs("aapcs")` and `vector_size(16)`.
+- What a call leaves in a register that holds no result is unknown. Where ways through the function meet, it
+  only counts if an instruction has moved it: a path that needs it otherwise does not exist.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
   into the same function, and a note says so.
 - The x87 register stack is resolved while lifting, so `st(i)` is an ordinary variable. The control
@@ -146,9 +225,9 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
   512 bits do not show in the name, so `Lifter.insn` turns them away first. AVX-512 is decoded but
   has no model, because neither this CPU nor QEMU can run it to check one.
 - C cannot switch stacks. Where Cortex-M code copies an incoming pointer to `sp` and then reloads all of
-  `r4` to `r11` from another one, `lift/thumb_restore` writes the new registers to `cortex_m_sp`,
+  `r4` to `r11` from another one, `lift/arm32_context` has the new registers written to `cortex_m_sp`,
   `cortex_m_lr` and `cortex_m_r[0..12]`, and leaves the C frame alone. Any other such move of `sp` keeps
-  its note. `cortex_m_entry_stack` stands for the value of `sp` when the function started.
+  its note.
 - On Cortex-M, what a `push` stores from `r0` to `r3` along with the return address is room on the stack, not
   an argument. GCC and Clang name those registers to align the stack or to reserve some of it, and store
   arguments with separate instructions. The value only counts if the function computed it for nothing else,
@@ -192,11 +271,17 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
   analyzed callers agree, and a `bool` if `World.sees_callers` holds and all pass 0 or 1. Calls to itself do not
   count.
 - Objects on the stack only become variables of their own if nothing that gets their address reaches past the end.
-  Whatever a callee, a loop or an unknown function may reach stays in one array.
+  Whatever a callee, a loop or an unknown function may reach stays in one array. So do an array and an address past
+  its end that the code counts down from, and objects whose distance from each other the code uses as a number.
+- Records and other pointer types spread across calls in two steps: `emit/propagate` finds out which parameters and
+  results are the same record, and `emit/prototypes` everything else. In a declaration, a structure of the C library
+  goes before a record, and that before an element type.
 - `roundtrip.py --readable` tests these guesses, one function at a time. Compare the failures with those of the last
   version. Expected ones: `minus_quotient` and `quotient_times`, because GCC turns `-(x / y)` into `x / -y`, which
   overflows for the smallest `x`, and on ARM64 functions that return their first argument, because they look as if
-  they returned nothing (`gives_back`).
+  they returned nothing (`gives_back`). On ARM32, use sources with fixed-width types.
+- On 32-bit machines the caller extends small arguments, so C drops the conversion of a parameter declared as a `char`.
+  `ir/tidy` therefore only makes one smaller than 32 bits if the code converts nothing, or saved it at that width.
 
 ## Known gaps
 
@@ -207,19 +292,28 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
   `cpy`/`set`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
-- Cortex-M: linked little-endian ARM ELF32 with M-profile attributes, integer Thumb/Thumb-2
-  and single-precision VFP including hard-float parameters. Double precision, DSP extensions, ARM state, dynamic linking
-  and `unit` rebuilding for this target are not supported. In stripped code, supply the
-  function entry address if there is no symbol, unwind entry or direct call to it.
 - Cortex-M calls can miss arguments on the stack, without a note, in two cases. With `-Oz`, Clang moves code that
   stores them into functions of its own (`OUTLINED_FUNCTION_1`). And where the code also uses the address of
   that place, as to check how deep the stack is, the first of them can look like a local variable.
-- `decompile` and `fragments` show local structure views for non-overlapping fields of
-  different widths or types at fixed offsets. Offsets are in bytes. Ambiguous accesses,
-  arrays and exact `unit` output keep ordinary pointer arithmetic.
+- No separate dSYM, split DWARF, legacy PDB or OMAP address translation. Public symbols
+  without a type supply names, not prototypes. Unresolved source types and bit-fields can
+  leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
+- i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
+  MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
 - C++ exceptions: landing pads are not connected to the code that throws.
 - Statically linked programs do not rebuild (`busybox`: `main` is not found).
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
 - Large functions keep many `goto`s: where a store or call is shared by exits from nested loops or
   switches, removing the jump would need a copy of it or a flag.
+- A part of a result does not show if it is an argument that the function leaves where it was, or that it also reads
+  itself, unless something in the file uses it. `roundtrip.py --interfaces` finds one such function in about 500 on
+  x86-64 and ARM64 and in about 3,000 on ARM32, all among those that only another library calls.
+- On ARM32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, if nothing in the function shows
+  that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`).
+- Silent errors on 32-bit ARM, found with `tests/calls.c` after its `long` became `long long`: a function with fixed
+  arguments and a structure that starts in `r3` looks variadic, and its callers then pass too little
+  (`structure_by_value`); arguments on the stack below an array of variable size overlap it (`below_array`, also on
+  Cortex-M); and a `double` that a helper of the compiler leaves in `r0` and `r1` can lose its upper half (`width_of`).
+- `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
+  no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
