@@ -337,3 +337,31 @@ KEEP int unaligned_names(int k) { const struct entry *e = &entries[(u32)k % 4]; 
 static const char *const names[] = { "zero", "one", "two", "three", "four" };
 //@ i32 from_the_end i32
 KEEP int from_the_end(int k) { int n = 0; for (const char *const *p = names + 5; p-- != names;) n = n * 7 + (*p)[k & 1]; return n; }
+
+// Several calls that share their last instructions, which pass different things in the same place on the stack.
+static KEEP long gather(const char *kinds, ...) {
+    va_list list;
+    va_start(list, kinds);
+    long sum = 0;
+    for (; *kinds; kinds++) sum = sum * 31 + (*kinds == 'L' ? (long)(va_arg(list, long double) * 16) : *kinds == 'p' ? *va_arg(list, long *) : va_arg(list, long));
+    va_end(list);
+    return sum;
+}
+//@ i64 shared_call i32 i64 f64
+KEEP long shared_call(int k, long a, double d) {
+    long there = a ^ 0x1234567890abcdef;
+    long double x = d;
+    switch (k & 3) {
+    case 0: return gather("iiiiLp", 1L, 2L, 3L, a, x, &there) + there;
+    case 1: return gather("iiiiip", 1L, 2L, 3L, a, a + 1, &there) + there;
+    case 2: return gather("iiiiiip", 1L, 2L, 3L, a, a + 1, a - 1, &there) + there;
+    default: return gather("iiiiiipp", 1L, 2L, 3L, a, a * 7, a, &there, &there) + there;
+    }
+}
+struct two { long a, b; };
+static KEEP long takes_two(int a, int b, int c, int d, int e, struct two s, int f) { return a + b * 2 + c * 3 + d * 5 + e * 7 + f * 11 + (s.a ^ s.b * 13); }
+static KEEP long takes_four(int a, int b, int c, int d, int e, struct two s, struct two t) { return a - b + c - d + e + (s.a ^ s.b * 13) + (t.a ^ t.b * 17); }
+static long (*volatile with_two)(int, int, int, int, int, struct two, int) = takes_two;
+static long (*volatile with_four)(int, int, int, int, int, struct two, struct two) = takes_four;
+//@ i64 pointer_with_struct i32 i64 i64
+KEEP long pointer_with_struct(int k, long a, long b) { struct two s = { a, b }, t = { b * 3, a + k }; return with_two(k, 1, 2, 3, k + 4, s, k + 5) + with_four(1, k, 3, 4, 5, s, t); }

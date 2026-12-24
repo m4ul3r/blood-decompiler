@@ -3,8 +3,14 @@ namespace elf
 
 /// Something another library provides.
 ///
-/// A weak one is null if no library has it.
-pub struct Extern { pub name: str, pub is_function: bool, pub is_weak: bool }
+/// A weak one is null if no library has it. The function at `resolver`, if that is not 0, picks one that is
+/// in this image after all, and `like` is one of those it can pick.
+pub struct Extern { pub name: str, pub is_function: bool, pub is_weak: bool, pub resolver: u64, pub like: u64 }
+
+/// What the loader writes for a thread-local variable: `offset` bytes from the one called `name`, or from
+/// the start of this file's own if that is empty. It is a distance from the thread pointer, unless the slot
+/// `is_pair` with the next one, which `__tls_get_addr` takes.
+pub struct ThreadSlot { pub name: str, pub offset: u64, pub is_pair: bool }
 
 /// Externs have no address in the file, so each gets one that no image uses.
 priv const EXTERNS: u64 = 0x7e00_0000_0000
@@ -24,13 +30,19 @@ priv enum Action {
     Global
     /// The same for a slot that a stub jumps through.
     Jump
+    /// The address that a function in this image returns.
+    Indirect
+    /// How far a thread-local variable is from the thread pointer.
+    ThreadOffset
+    /// Which module a thread-local variable is in. The next slot says where in that.
+    ThreadModule
 }
 
 /// `R_X86_64_*` and `R_AARCH64_*`.
 priv fn action_of(machine: Machine, kind: u64) -> Action {
     match machine {
-        .X86 => match kind { 1 => .Absolute, 5 => .Copy, 6 => .Global, 7 => .Jump, 8 => .Relative, _ => .Nothing }
-        .Arm64 => match kind { 257 => .Absolute, 1024 => .Copy, 1025 => .Global, 1026 => .Jump, 1027 => .Relative, _ => .Nothing }
+        .X86 => match kind { 1 => .Absolute, 5 => .Copy, 6 => .Global, 7 => .Jump, 8 => .Relative, 16 => .ThreadModule, 18 => .ThreadOffset, 37 => .Indirect, _ => .Nothing }
+        .Arm64 => match kind { 257 => .Absolute, 1024 => .Copy, 1025 => .Global, 1026 => .Jump, 1027 => .Relative, 1028 => .ThreadModule, 1030 => .ThreadOffset, 1032 => .Indirect, _ => .Nothing }
     }
 }
 
@@ -42,13 +54,35 @@ pub struct Relocations {
     pub externs: Vec<Extern>
     /// Variables of other libraries that the linker gave a place in this image.
     pub copied: Set<u64>
+    pub threads: Map<u64, ThreadSlot>
+    /// What each function picks that the loader calls for that, and the number of its extern if it has one.
+    priv resolvers: Map<u64, str>
+    priv chosen: Map<u64, u64>
 }
 
-pub fn Relocations.new() -> Relocations { Relocations { pointers: Map.new(), bound: Map.new(), externs: [], copied: Set.new() } }
+pub fn Relocations.new(move resolvers: Map<u64, str>) -> Relocations { Relocations { pointers: Map.new(), bound: Map.new(), externs: [], copied: Set.new(), threads: Map.new(), resolvers, chosen: Map.new() } }
+
+/// The resolvers with a name, and that name.
+pub fn Relocations.resolvers_named(r: Relocations) -> Vec<(u64, str)> {
+    let out = [(at, r.resolvers.get_cloned(at) ?? "") for at in r.resolvers.keys()]
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// The address that stands for whatever the function at `resolver` picks.
+pub fn Relocations.picked_by(mut r: Relocations, resolver: u64) -> u64 {
+    let number = r.chosen.get_cloned(resolver) ?? r.externs.len()
+    if number == r.externs.len() {
+        r.chosen.insert(resolver, number)
+        r.externs.push(Extern { name: r.resolvers.get_cloned(resolver) ?? "picked_${hex(resolver)}", is_function: true, is_weak: false, resolver, like: 0 })
+    }
+    EXTERNS + number * EXTERN_SPACE
+}
 
 /// Reads one table of relocations.
 pub fn Relocations.read(mut r: Relocations, machine: Machine, bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr, mut known: Map<str, u64>) {
-    let symbols = if table.sh_link != 0 && table.sh_link.to_u64() < elf.shdrs.len() { elf.shdrs[table.sh_link] } else { return r.read_relative(machine, bytes, table) }
+    let has_symbols = table.sh_link != 0 && table.sh_link.to_u64() < elf.shdrs.len() && elf.shdrs[table.sh_link].sh_type != 0 && elf.shdrs[table.sh_link].sh_entsize == 24
+    let symbols = if has_symbols { elf.shdrs[table.sh_link] } else { return r.read_relative(machine, bytes, table) }
     let strings = if symbols.sh_link.to_u64() < elf.shdrs.len() { elf.shdrs[symbols.sh_link] } else { return }
     let count = table_rows(bytes, symbols, 24)
     for i in 0..table_rows(bytes, table, 24) {
@@ -59,15 +93,19 @@ pub fn Relocations.read(mut r: Relocations, machine: Machine, bytes: [u8], elf: 
         let action = action_of(machine, info & 0xffff_ffff)
         let index = info >> 32
         if action == .Relative { r.pointers.insert(slot, addend); continue }
+        if action == .Indirect { r.point_to_picked(slot, addend); continue }
         if action == .Copy { r.copied.insert(slot); continue }
-        if action == .Nothing || index == 0 || index >= count { continue }
+        let is_thread = action == .ThreadOffset || action == .ThreadModule
+        if action == .Nothing || (index == 0 && !is_thread) || index >= count { continue }
         let symbol = symbols.sh_offset + index * 24
-        let name = c_string(bytes, strings.sh_offset.wrapping_add(std.bytes.load_u32_le(bytes, symbol).to_u64()), strings.sh_offset.wrapping_add(strings.sh_size))
-        let value = if std.bytes.load_u16_le(bytes, symbol + 6) != 0 { std.bytes.load_u64_le(bytes, symbol + 8) } else {
+        let name = if index == 0 { "" } else { c_string(bytes, strings.sh_offset.wrapping_add(std.bytes.load_u32_le(bytes, symbol).to_u64()), strings.sh_offset.wrapping_add(strings.sh_size)) }
+        if is_thread { r.threads.insert(slot, ThreadSlot { name, offset: addend, is_pair: action == .ThreadModule }); continue }
+        let place = std.bytes.load_u64_le(bytes, symbol + 8)
+        let value = if std.bytes.load_u16_le(bytes, symbol + 6) != 0 { if (bytes[symbol + 4] & 15) == STT_INDIRECT { r.picked_by(place) } else { place } } else {
             let number = known.get_cloned(name) ?? r.externs.len()
             if number == r.externs.len() {
                 known.insert("$name", number)
-                r.externs.push(Extern { name: "$name", is_weak: (bytes[symbol + 4] >> 4) == 2, is_function: action == .Jump || (bytes[symbol + 4] & 15) == 2 })
+                r.externs.push(Extern { name: "$name", is_weak: (bytes[symbol + 4] >> 4) == 2, is_function: action == .Jump || (bytes[symbol + 4] & 15) == 2, resolver: 0, like: 0 })
             }
             EXTERNS + number * EXTERN_SPACE
         }
@@ -80,10 +118,22 @@ pub fn Relocations.read(mut r: Relocations, machine: Machine, bytes: [u8], elf: 
 priv fn Relocations.read_relative(mut r: Relocations, machine: Machine, bytes: [u8], table: binfmt.Shdr) {
     for i in 0..table_rows(bytes, table, 24) {
         let at = table.sh_offset + i * 24
-        if action_of(machine, std.bytes.load_u64_le(bytes, at + 8) & 0xffff_ffff) == .Relative {
-            r.pointers.insert(std.bytes.load_u64_le(bytes, at), std.bytes.load_u64_le(bytes, at + 16))
+        let slot = std.bytes.load_u64_le(bytes, at)
+        let value = std.bytes.load_u64_le(bytes, at + 16)
+        match action_of(machine, std.bytes.load_u64_le(bytes, at + 8) & 0xffff_ffff) {
+            .Relative => { r.pointers.insert(slot, value) }
+            .Indirect => r.point_to_picked(slot, value)
+            .ThreadOffset => { r.threads.insert(slot, ThreadSlot { name: "", offset: value, is_pair: false }) }
+            .ThreadModule => { r.threads.insert(slot, ThreadSlot { name: "", offset: 0, is_pair: true }) }
+            _ => ()
         }
     }
+}
+
+priv fn Relocations.point_to_picked(mut r: Relocations, slot: u64, resolver: u64) {
+    let to = r.picked_by(resolver)
+    r.pointers.insert(slot, to)
+    r.bound.insert(slot, r.resolvers.get_cloned(resolver) ?? "picked_${hex(resolver)}")
 }
 
 /// Notes that a stub jumps to `addr`. Weak symbols of other libraries often do not say that they are

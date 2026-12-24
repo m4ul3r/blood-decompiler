@@ -19,8 +19,12 @@ priv fn is_for_variables(name: str) -> bool {
 @derive(Copy, Eq)
 pub enum SymbolKind { Function, Object, Import, Other }
 
-/// A named address. `size` is 0 when the file does not say. Other files can use what `is_exported`.
+/// A named address. `size` is 0 when the file does not say. Other files can use what `is_exported`, unless
+/// it is an old version that only programs from back then still get.
 pub struct Symbol { pub name: str, pub addr: u64, pub size: u64, pub kind: SymbolKind, pub is_exported: bool }
+
+/// A name for one of several functions. The loader calls the one at `resolver` to find out which.
+pub struct Indirect { pub name: str, pub resolver: u64, pub is_exported: bool }
 
 /// What each thread gets a copy of: `file_size` bytes from `addr`, followed by zeros up to `size`.
 /// `names` has the variables that other files may use, by their distance from the start.
@@ -48,6 +52,7 @@ pub struct Image {
     pub sections: Vec<Section>
     /// Sorted by address.
     pub symbols: Vec<Symbol>
+    pub indirect: Vec<Indirect>
     /// Address to index in `symbols`, preferring functions.
     pub by_addr: Map<u64, u64>
     /// Sorted by address, without overlaps.
@@ -60,6 +65,8 @@ pub struct Image {
     /// Where code and variables are in an image that is linked at a fixed place, as `start..end`.
     /// Images that can be loaded anywhere start near zero, and get an empty range.
     pub fixed: (u64, u64)
+    /// Where code is, as `start..end`.
+    priv code: Vec<(u64, u64)>
     pub thread_data: Option<ThreadData>
     /// It starts on its own, rather than being loaded by another program.
     pub is_program: bool
@@ -75,6 +82,8 @@ priv const SHT_SYMTAB: u32 = 2
 priv const SHT_RELA: u32 = 4
 priv const SHT_NOBITS: u32 = 8
 priv const SHT_DYNSYM: u32 = 11
+priv const SHT_VERSIONS: u32 = 0x6fff_ffff
+pub const STT_INDIRECT: u8 = 10
 priv const PF_X: u32 = 1
 priv const PF_W: u32 = 2
 priv const PT_INTERP: u32 = 3
@@ -117,14 +126,23 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
         sections.push(Section { name, addr: s.sh_addr, size: s.sh_size, offset: s.sh_offset, executable, in_file, holds_variables })
     }
     let symbols: Vec<Symbol> = []
-    let relocations = Relocations.new()
-    let known: Map<str, u64> = Map.new()
-    for s in elf.shdrs {
-        if s.sh_type == SHT_SYMTAB || s.sh_type == SHT_DYNSYM { read_symbols(bytes, elf, s, mut symbols) }
-        if s.sh_type == SHT_RELA { relocations.read(machine, bytes, elf, s, mut known) }
+    let indirect: Vec<Indirect> = []
+    let old: Vec<(bool, u64)> = []
+    for k in 0..elf.shdrs.len() {
+        let s = elf.shdrs[k]
+        if s.sh_type == SHT_SYMTAB || s.sh_type == SHT_DYNSYM { read_symbols(bytes, elf, k, mut symbols, mut indirect, mut old) }
     }
+    // Without a newer version, programs that ask for no version in particular get the old one.
+    let current: Set<str> = Set.new()
+    for s in symbols { if s.is_exported { current.insert("${s.name}") } }
+    for i in indirect { if i.is_exported { current.insert("${i.name}") } }
+    for (is_indirect, k) in old { let name = if is_indirect { indirect[k].name.clone() } else { symbols[k].name.clone() }; if current.insert(name) { if is_indirect { indirect[k].is_exported = true } else { symbols[k].is_exported = true } } }
+    let relocations = Relocations.new(name_resolvers(indirect))
+    for (at, name) in relocations.resolvers_named() { symbols.push(Symbol { name: "resolve_$name", addr: at, size: 0, kind: .Function, is_exported: false }) }
+    let known: Map<str, u64> = Map.new()
+    for s in elf.shdrs { if s.sh_type == SHT_RELA { relocations.read(machine, bytes, elf, s, mut known) } }
     let image = Image {
-        machine, entry: elf.ehdr.e_entry, fixed: fixed_range(segments, sections), thread_data, is_program, segments, sections, symbols: [], by_addr: Map.new(), functions: [], relocations, stubs: Map.new(), relro, bytes,
+        machine, entry: elf.ehdr.e_entry, fixed: fixed_range(segments, sections), code: code_ranges(segments, sections), thread_data, is_program, segments, sections, symbols: [], indirect, by_addr: Map.new(), functions: [], relocations, stubs: Map.new(), relro, bytes,
     }
     match machine { .X86 => image.find_stubs(mut symbols), .Arm64 => image.find_stubs_arm64(mut symbols) }
     symbols.sort_by { a, b => a.addr.cmp(b.addr) }
@@ -141,8 +159,19 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
 /// Which of two symbols at one address names it best: functions first, then the plainest name.
 priv fn rank(s: Symbol) -> u64 {
     let kind: u64 = match s.kind { .Function => 300, .Import => 200, .Object => 100, .Other => 0 }
-    let underscores = if s.name.starts_with("__") { 0u64 } else if s.name.starts_with("_") { 1 } else { 2 }
-    kind + underscores
+    kind + plainness(s.name)
+}
+
+priv fn plainness(name: str) -> u64 { if name.starts_with("__") { 0 } else if name.starts_with("_") { 1 } else { 2 } }
+
+/// The best name for what each resolver picks.
+priv fn name_resolvers(all: Vec<Indirect>) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    for i in all {
+        if out.get_view(i.resolver) is .Some(old) && (plainness(old), i.name.len()) >= (plainness(i.name), old.len()) { continue }
+        out.insert(i.resolver, "${i.name[..i.name.find("@") ?? i.name.len()]}")
+    }
+    out
 }
 
 /// The NUL-terminated string at `at`.
@@ -169,8 +198,11 @@ priv fn read_thread_names(bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr
     }
 }
 
-priv fn read_symbols(bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr, mut out: Vec<Symbol>) {
+priv fn read_symbols(bytes: [u8], elf: binfmt.Elf64File, index: u64, mut out: Vec<Symbol>, mut indirect: Vec<Indirect>, mut old: Vec<(bool, u64)>) {
+    let table = elf.shdrs[index]
     if table.sh_link.to_u64() >= elf.shdrs.len() { return }
+    let versions = Option<binfmt.Shdr>.None
+    for s in elf.shdrs { if s.sh_type == SHT_VERSIONS && s.sh_link.to_u64() == index { versions = .Some(s) } }
     let strings = elf.shdrs[table.sh_link]
     for i in 1..table_rows(bytes, table, 24) {
         let at = table.sh_offset + i * 24
@@ -184,11 +216,12 @@ priv fn read_symbols(bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr, mut
         if size == 0 && !is_code { continue }
         let name = c_string(bytes, strings.sh_offset.wrapping_add(std.bytes.load_u32_le(bytes, at).to_u64()), strings.sh_offset.wrapping_add(strings.sh_size))
         if name.len() == 0 { continue }
-        out.push(Symbol {
-            name, addr: std.bytes.load_u64_le(bytes, at + 8), size,
-            kind: if info == 2 || info == 10 { .Function } else if info == 1 { .Object } else { .Other },
-            is_exported: table.sh_type == SHT_DYNSYM,
-        })
+        let is_old = versions is .Some(v) && i < table_rows(bytes, v, 2) && (std.bytes.load_u16_le(bytes, v.sh_offset + i * 2) & 0x8000) != 0
+        let is_exported = table.sh_type == SHT_DYNSYM && !is_old
+        let addr = std.bytes.load_u64_le(bytes, at + 8)
+        if is_old { old.push(if info == STT_INDIRECT { (true, indirect.len()) } else { (false, out.len()) }) }
+        if info == STT_INDIRECT { indirect.push(Indirect { name, resolver: addr, is_exported }); continue }
+        out.push(Symbol { name, addr, size, kind: if info == 2 { .Function } else if info == 1 { .Object } else { .Other }, is_exported })
     }
 }
 
@@ -288,10 +321,22 @@ pub fn Image.may_point_to(image: Image, value: u64) -> bool {
 /// Whether `addr` holds code. Linkers may put constants next to it, where they are executable, too, so
 /// this goes by sections if there are any.
 pub fn Image.is_code(image: Image, addr: u64) -> bool {
-    let .Some(segment) = image.segment_at(addr) else { return false }
-    if !segment.executable { return false }
-    for s in image.sections { if addr >= s.addr && addr - s.addr < s.size { return s.executable } }
-    true
+    for (start, end) in image.code { if addr >= start && addr < end { return true } }
+    false
+}
+
+/// The parts of the image with code. Linkers also put constants in the segment that can be executed, so
+/// only the sections tell the two apart, if the file has any.
+priv fn code_ranges(segments: Vec<Segment>, sections: Vec<Section>) -> Vec<(u64, u64)> {
+    let out = [(s.addr, s.addr + s.size) for s in sections if s.executable]
+    if out.len() == 0 { return [(s.addr, s.addr + s.size) for s in segments if s.executable] }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    let joined: Vec<(u64, u64)> = []
+    for (start, end) in out {
+        let last = joined.len()
+        if last > 0 && start >= joined[last - 1].1 && start - joined[last - 1].1 < 64 { joined[last - 1].1 = end } else { joined.push((start, end)) }
+    }
+    joined
 }
 
 /// The symbol that names `addr` exactly.

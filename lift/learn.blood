@@ -377,6 +377,8 @@ priv fn is_used_here(f: ir.Func, users: Vec<Vec<u32>>, returned: Set<u32>, id: u
             if u == ir.NONE { if !returned.contains(at) { return true }; continue }
             match f.nodes[u].op {
                 .Phi | .Zext | .Sext | .Trunc | .Insert => work.push(u)
+                // Choosing between it and something else does not look at it either.
+                .Select if f.resolve(f.nodes[u].a) != at => work.push(u)
                 // The call's other results do not come from this one.
                 .CallExtra => ()
                 _ => return true
@@ -755,6 +757,8 @@ priv struct Candidate {
     /// Floating-point arithmetic made one of the values. Copying memory and clearing it also go
     /// through `xmm0`.
     computed: bool
+    /// A call returned one of the values, and this function has no use for it.
+    passed_on: bool
     /// The values that reach the returns, without their widening.
     values: Vec<u32>
 }
@@ -776,12 +780,15 @@ priv fn World.result_kind(w: World, lifted: Lifted, has_callers: bool) -> abi.Ki
     let int_fits = int.kind != .Void && (!int.missing || int.any_dedicated || (is_shared && !int.ends_empty)) && (!is_narrow || int.all_dedicated || lifted.leaves_rax || !has_callers)
     let float_fits = float.kind != .Void && (float.any_dedicated || uses_floats(lifted))
     if !float_fits { return if int_fits { int.kind } else { .Void } }
+    let int_made = int.made && int.all_dedicated
+    let float_made = float.made && float.computed && float.all_dedicated
+    if float_made && !int_made && (!float.missing || int.missing) { return float.kind }
     if int_fits && lifted.leaves_rax { return int.kind }
     if lifted.leaves_xmm0 { return float.kind }
     if !int_fits { return float.kind }
-    let int_made = int.made && int.all_dedicated
-    let float_made = float.made && float.computed && float.all_dedicated
-    if int_made != float_made { return if int_made { int.kind } else { float.kind } }
+    // Other registers get something on the way to such a call, but not on all paths.
+    if float.passed_on && int.missing && !int.made { return float.kind }
+    if int_made && !float_made { return int.kind }
     // Without optimization, compilers build a floating-point result in `rax` and then move it.
     let moved = true
     for v in float.values { if !int.values.contains(v) { moved = false } }
@@ -800,7 +807,7 @@ priv fn World.leaves_pair(w: World, lifted: Lifted) -> bool {
     true
 }
 
-/// Whether the function takes or computes floating-point numbers. With variable arguments, it saves
+/// Whether the function takes, compares or computes floating-point numbers. With variable arguments, it saves
 /// the registers for them either way.
 priv fn uses_floats(lifted: Lifted) -> bool {
     let f: view ir.Func = lifted.f
@@ -808,7 +815,7 @@ priv fn uses_floats(lifted: Lifted) -> bool {
     for i in 0..f.nodes.len() {
         if !live[i] || f.forward[i] != i.to_u32() { continue }
         let n = f.nodes[i]
-        if n.makes_number() || (n.op == .Input && lifted.variadic is .None && n.imm > XMM_LOW.to_u64() && n.imm < XMM_HIGH.to_u64()) { return true }
+        if n.makes_number() || n.op == .Feq || n.op == .Flt || n.op == .Fle || n.op == .Funordered || (n.op == .Input && lifted.variadic is .None && n.imm > XMM_LOW.to_u64() && n.imm < XMM_HIGH.to_u64()) { return true }
     }
     false
 }
@@ -868,9 +875,10 @@ priv fn World.candidate(w: World, lifted: Lifted, from: Carrier) -> Candidate {
         if !reachable[b] { continue }
         if f.blocks[b].end is .Return { value, float, high, .. } { work.push(match from { .Int => value, .Float => float, .High => high }) }
     }
-    let c = Candidate { kind: .Void, missing: false, ends_empty: false, own: .Void, any_dedicated: false, all_dedicated: true, made: false, computed: false, values: [] }
+    let c = Candidate { kind: .Void, missing: false, ends_empty: false, own: .Void, any_dedicated: false, all_dedicated: true, made: false, computed: false, passed_on: false, values: [] }
     let seen: Set<u32> = Set.new()
     let returned = ir.NONE
+    let has_zero = false
     while (try work.pop()).ok() is .Some(raw) {
         if raw == ir.NONE { c.missing = true; continue }
         let id = f.resolve(raw)
@@ -899,6 +907,7 @@ priv fn World.candidate(w: World, lifted: Lifted, from: Carrier) -> Candidate {
         }
         if lifted.popped.contains(at) { c.missing = true; continue }
         let op = f.nodes[at].op
+        if op == .Canary { c.missing = true; continue }
         if is_float {
             match float_evidence(f, at, 0) {
                 .For => c.computed = true
@@ -907,17 +916,22 @@ priv fn World.candidate(w: World, lifted: Lifted, from: Carrier) -> Candidate {
                 .Against => { c.missing = true; continue }
             }
         }
-        if kind.bits() > c.kind.bits() { c.kind = kind }
+        // Zero is the same in every width, so it only counts if there is nothing else.
+        if is_float && f.is_const(at, 0) { has_zero = true } else if kind.bits() > c.kind.bits() { c.kind = kind }
         c.values.push(at)
         let is_fixed = f.nodes[at].is_fixed()
-        if !elsewhere[at] || (is_fixed && !is_float) { c.any_dedicated = true } else if !is_fixed { c.all_dedicated = false }
-        if !elsewhere[at] && !is_fixed && op != .Input && op != .Call && !(from == .High && is_by_product(f, f.nodes[at])) { c.made = true }
+        // Something that only fills a part of the register is there for that part.
+        let is_elsewhere = elsewhere[if op == .Insert { f.resolve(f.nodes[at].b) } else { at }]
+        if is_float && !is_elsewhere && op == .CallExtra { c.passed_on = true }
+        if !is_elsewhere || (is_fixed && !is_float) { c.any_dedicated = true } else if !is_fixed { c.all_dedicated = false }
+        if !is_elsewhere && !is_fixed && op != .Input && op != .Call && !(from == .High && is_by_product(f, f.nodes[at])) { c.made = true }
     }
     // The first argument may be in the same register. If some path returns that, the result is as wide.
     if returned != ir.NONE && from == .Int {
         c.own = if is_cut_everywhere(f, returned) { .Int } else { .Long }
         if c.kind == .Int { c.kind = c.own }
     }
+    if has_zero && c.kind == .Void { c.kind = .Double }
     c
 }
 
@@ -954,9 +968,11 @@ priv fn World.kind_of_value(w: World, f: ir.Func, id: u32, from: Carrier) -> Opt
         if w.signature(to) is .Some(s) { return .Some(if s.result.is_float() { .Void } else { s.result }) }
         return if w.busy.contains(to) { .None } else { .Some(.Long) }
     }
+    // A `float` only fills the low half of the register.
+    if is_float && n.op == .Zext && f.node(n.a).op == .CallExtra { return w.kind_of_value(f, n.a, from) }
     if n.op == .CallExtra && is_float {
         if f.calls[n.call_index()].callee is .Direct(to) {
-            if w.signature(to) is .Some(s) { return .Some(if s.result.is_float() { s.result } else { .Void }) }
+            if w.signature(to) is .Some(s) { return .Some(if s.result == .Float || s.result == .Double { s.result } else { .Void }) }
             if w.busy.contains(to) { return .None }
         }
         // Every call may write `xmm0`, but few return anything there.
@@ -973,10 +989,12 @@ priv fn World.kind_of_value(w: World, f: ir.Func, id: u32, from: Carrier) -> Opt
     let bits = meaningful_bits(f, id, from == .Int && is_spare, own, mut known)
     // Cutting an argument down to its lower part in place is a computation.
     if from == .Int && !is_spare && n.op == .Zext { bits = std.u64.MAX }
+    // Two numbers, of which the first can be what was there before.
+    if is_float && n.op == .Insert && n.imm == 32 && (bits >> 32) == 0xffff_ffff { return .Some(.Double) }
     if (bits & 0xff) != 0xff { return .Some(.Void) }
     if is_float {
         if (bits & 0xffff_ffff) != 0xffff_ffff { return .Some(.Void) }
-        return .Some(if n.op == .Insert || n.bits == 32 || (n.op == .Zext && f.node(n.a).bits == 32) { .Float } else { .Double })
+        return .Some(if n.op == .Insert || n.bits == 32 || (f.possible_bits(id, 6) >> 32) == 0 { .Float } else { .Double })
     }
     if (bits & 0xffff_ffff) != 0xffff_ffff { return .Some(if (bits & 0xffff) == 0xffff { .Short } else { .Byte }) }
     let is_small = n.op == .Const && n.imm <= 0xffff_ffff
