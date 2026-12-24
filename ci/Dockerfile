@@ -1,0 +1,16 @@
+# Everything the checks need. ci/setup-runner.sh turns this into a plain folder, so the machine that runs
+# the checks needs neither Docker nor root.
+FROM ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates curl git python3 ripgrep \
+        gcc g++ clang libc6-dev \
+        gcc-aarch64-linux-gnu g++-aarch64-linux-gnu gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
+        gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-user \
+        libicu74 libssl3t64 zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz \
+    && echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  /tmp/blood.tar.gz" | sha256sum -c \
+    && mkdir /opt/blood && tar -xzf /tmp/blood.tar.gz -C /opt/blood && rm /tmp/blood.tar.gz && ln -s /opt/blood/blood /usr/local/bin/blood
+RUN curl -fsSL -o /tmp/runner.tar.gz https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-x64-2.339.1.tar.gz \
+    && echo "54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f  /tmp/runner.tar.gz" | sha256sum -c \
+    && mkdir /opt/runner && tar -xzf /tmp/runner.tar.gz -C /opt/runner && rm /tmp/runner.tar.gz

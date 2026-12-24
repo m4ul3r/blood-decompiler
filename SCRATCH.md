@@ -7,6 +7,7 @@ goes for Bash, Perl, OpenSSL, SQLite and 85 more.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch                            # once, in a new clone
 blood build -o /tmp/bloodcomp
 /tmp/bloodcomp funcs FILE                  # also finds functions in stripped files
 /tmp/bloodcomp disasm FILE [NAME...]       # x86-64 with AVX-512, and ARM64; NAME can be an address
@@ -63,6 +64,10 @@ tools/roundtrip.py --arch arm64 /tmp/bloodcomp tests/*.c      # also with --rand
 tools/arm64_instructions.py > i.c && tools/roundtrip.py --arch arm64 --builds 'gcc -O1' /tmp/bloodcomp i.c   # --vectors: NEON
 tools/rebuild.py /tmp/bloodcomp ROOT/usr/bin/xxd -o /tmp/xxd --root ROOT --run 'xxd /etc/hostname'   # ROOT has the libraries
 ```
+
+Every pull request gets the first of these (`.github/workflows/checks.yml`), without `lint`, which still has
+advice. They run on a machine of our own, in a sandbox that `ci/setup-runner.sh` installs. Never approve a
+workflow run for a fork without reading its changes: it would run on that machine.
 
 `roundtrip.py` tells "partial" (the output admits a gap) from "WRONG" (it looks complete and is
 not). Only the second kind is a bug to chase. `--builds` takes other compilers and options, for
