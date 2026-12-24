@@ -1,6 +1,6 @@
 # bloodcomp: working notes
 
-A disassembler and decompiler for x86-64 and ARM64 ELF files, written in Blood. The question it
+A disassembler and decompiler for x86-64, ARM64 and Cortex-M ELF files, written in Blood. The question it
 answers: can Blood carry such a tool? Yes. Whole programs, among them Python 3.12, git, Perl, OpenSSL
 and Vim, were decompiled to C, compiled again, and then did what the originals do. For ARM64, that
 goes for Bash, Perl, OpenSSL, SQLite and 85 more.
@@ -15,6 +15,15 @@ blood build -o /tmp/bloodcomp
 /tmp/bloodcomp ir FILE NAME...             # the form in between, for debugging
 ```
 
+`funcs` and named `decompile`, `fragments`, `disasm` and `ir` queries reuse a disk cache
+when `/proc/self/exe` is available. It keeps the x86-64 and ARM64 discovery scan per
+image, and answers per command and ordered list of roots: adding a caller can change a
+callee's signature. Changing the input bytes or rebuilding the tool invalidates those
+entries. Whole-file exports and `unit` bypass it. Use `bloodcomp --no-cache COMMAND FILE ...`
+to skip reads and writes, or set `BLOODCOMP_CACHE_DIR` to an absolute directory (default
+`$XDG_CACHE_HOME` or `~/.cache`). The private `bloodcomp/` subdirectory can contain
+decompiled text. It is safe to remove.
+
 ## Layout
 
 | Path | What it does |
@@ -22,11 +31,13 @@ blood build -o /tmp/bloodcomp
 | `x86/` | Opcode maps as text (`tables`, `evex` for AVX-512), decoder, Intel-syntax printer |
 | `arm64/` | ARM64 decoder, printer, and which registers an instruction reads and writes |
 | `elf/` | Sections, symbols with versions, relocations (IFUNC, thread-local slots), function bounds from `.eh_frame` |
+| `thumb/` | Thumb and Thumb-2 decoder and printer for Cortex-M, including scalar VFP |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,498 prototypes (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `learn` infers signatures over the call graph, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
+| `lift/thumb*` | Cortex-M registers, memory, arithmetic, calls and AAPCS stack frames |
 | `emit/` | IR to C: control flow (`flow`, `tree`), variables (`plan`), `types`, `roles`, `expr`, `data`, whole files (`unit`); `listing` prints the disassembly |
 | `tests/` | C functions for the round trip. `system.c` has system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
@@ -93,6 +104,15 @@ Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no
 - Instructions are recognized by their name, except those with an EVEX prefix: masks, rounding and
   512 bits do not show in the name, so `Lifter.insn` turns them away first. AVX-512 is decoded but
   has no model, because neither this CPU nor QEMU can run it to check one.
+- C cannot switch stacks. Where Cortex-M code copies an incoming pointer to `sp` and then reloads all of
+  `r4` to `r11` from another one, `lift/thumb_restore` writes the new registers to `cortex_m_sp`,
+  `cortex_m_lr` and `cortex_m_r[0..12]`, and leaves the C frame alone. Any other such move of `sp` keeps
+  its note. `cortex_m_entry_stack` stands for the value of `sp` when the function started.
+- On Cortex-M, what a `push` stores from `r0` to `r3` along with the return address is room on the stack, not
+  an argument. GCC and Clang name those registers to align the stack or to reserve some of it, and store
+  arguments with separate instructions. The value only counts if the function computed it for nothing else,
+  or if callers set the register and nothing else explains the room. While calls are guessed, something
+  undefined stands for the rest (`Lifter.reserve`). Loads still find the register.
 
 ## Known gaps
 
@@ -103,7 +123,10 @@ Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
   `cpy`/`set`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
-- 32-bit ARM has no support yet.
+- Cortex-M: linked little-endian ARM ELF32 with M-profile attributes, integer Thumb/Thumb-2
+  and single-precision VFP including hard-float parameters. Double precision, DSP extensions, ARM state, dynamic linking
+  and `unit` rebuilding for this target are not supported. In stripped code, supply the
+  function entry address if there is no symbol, unwind entry or direct call to it.
 - Structures are not recovered: fields appear as `*(int32_t *)(p + 24)`. Names of variables are
   `v1`, `v2`.
 - C++ exceptions: landing pads are not connected to the code that throws.

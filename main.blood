@@ -1,34 +1,47 @@
-/// `bloodcomp`: a disassembler and decompiler for ELF files with code for x86-64 or ARM64.
+/// `bloodcomp`: a disassembler and decompiler for x86-64, ARM64 and Cortex-M ELF files.
 namespace bloodcomp
 
 priv const USAGE: str = """
-usage: bloodcomp COMMAND FILE [FUNCTION...]
+usage: bloodcomp [--no-cache] COMMAND FILE [FUNCTION...]
   funcs FILE                 list the functions in FILE
   disasm FILE [NAME...]      disassemble functions, or every executable section
   sweep FILE                 the same without names and bytes, for comparing tools
   decompile FILE [NAME...]   print functions as C, or every function without a name
+  fragments FILE [NAME...]   print individual C functions with addresses and declarations
   unit FILE [NAME...]        the same, as one C file with the declarations it needs
   ir FILE NAME...            print the intermediate form of functions
 NAME is a function's name or an address such as 0x401136.
+Named queries and function discovery are cached under BLOODCOMP_CACHE_DIR/bloodcomp
+(default: the user's cache directory). --no-cache skips cache reads and writes.
 """
 
-priv fn load(path: str) -> elf.Image needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
-    let bytes = try { std.sys.Fs.read(path)? } catch {
-        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("bloodcomp: cannot read $path: $kind"); fail Exit { code: 1 } }
-    }
+priv fn load(args: Vec<str>, move bytes: Vec<u8>, cache: Option<AnalysisCache>) -> elf.Image needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+    let path: view str = args[1]
     let im = try { elf.Image.parse(move bytes)? } catch {
         elf.Unsupported { reason } => { std.sys.Stdio.eprintln("bloodcomp: $path: $reason"); fail Exit { code: 1 } }
     }
     match im.machine {
         .X86 => {
             let t = x86.Tables.new()
-            cfg.discover(mut im, t)
+            let extra = discovered(cache, { => cfg.discover(im, t) })
+            im.add_functions(extra)
             cfg.find_picked(mut im, t)
             cfg.name_main(mut im, t)
         }
         .Arm64 => {
-            cfg.discover_arm64(mut im)
+            let extra = discovered(cache, { => cfg.discover_arm64(im) })
+            im.add_functions(extra)
             cfg.name_main_arm64(mut im)
+        }
+        .Thumb => {
+            let starts: Vec<u64> = []
+            for name in args.view_of()[2..] {
+                if !name.starts_with("0x") { continue }
+                let addr: Option<u64> = try std.num.parse_u64_radix(name[2..], 16)
+                if addr is .Some(at) { starts.push(at) }
+            }
+            if starts.len() > 0 { im.seed_thumb(starts) }
+            cfg.discover_thumb(mut im)
         }
     }
     im
@@ -53,8 +66,8 @@ priv fn list_functions(im: elf.Image, mut out: std.bytes.Bytes) {
 /// The function a user means by a name or an address.
 priv fn find_function(im: elf.Image, name: str) -> elf.Function needs { std.sys.Stdio } fails { Exit } {
     let found = if name.starts_with("0x") {
-        let addr = std.num.parse_u64_radix(name[2..], 16) ?? 0
-        im.function_at(addr)
+        let addr = std.num.parse_u64_radix(name[2..], 16) ?? std.u64.MAX
+        im.function_at(if im.machine == .Thumb { addr & ~1u64 } else { addr })
     } else {
         im.function_named(name)
     }
@@ -83,6 +96,14 @@ priv fn sweep(im: elf.Image, mut out: std.bytes.Bytes) {
         if !s.executable || !s.in_file { continue }
         let code = im.bytes[s.offset..s.offset + s.size]
         if im.machine == .Arm64 { sweep_words(code, s.addr, mut out); continue }
+        if im.machine == .Thumb {
+            let at: u64 = 0
+            while thumb.decode(code[at..], s.addr + at) is .Some(i) {
+                out.push_str("${elf.hex(i.addr)}\t${thumb.text(i)}\n")
+                at += i.len.to_u64()
+            }
+            continue
+        }
         let at: u64 = 0
         while at < code.len() {
             out.push_hex(s.addr + at, 0, .Lower)
@@ -144,16 +165,38 @@ priv fn print_all(mut w: lift.World, functions: Vec<elf.Function>) -> Vec<emit.O
     out
 }
 
-priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Exit } {
+priv fn run(move args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { Exit } {
+    let bypass = args.len() > 0 && args[0] == "--no-cache"
+    if bypass { let _ = try args.remove(0) }
     if args.len() < 2 {
         std.sys.Stdio.eprintln(USAGE)
         fail Exit { code: 2 }
     }
+    // Whole-program exports can dwarf the binary. Keep the cache for interactive use.
+    let interactive = match args[0] {
+        "funcs" => true
+        "unit" | "sweep" => false
+        "disasm" | "decompile" | "fragments" | "ir" => args.len() > 2
+        _ => { std.sys.Stdio.eprintln(USAGE); fail Exit { code: 2 } }
+    }
+    let path: view str = args[1]
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("bloodcomp: cannot read $path: $kind"); fail Exit { code: 1 } }
+    }
+    let cache: Option<AnalysisCache> = if !bypass && interactive { AnalysisCache.open(bytes) } else { .None }
+    let answer = if cache is .Some(c) { Option.Some(c.query(args)) } else { Option<Entry>.None }
+    if answer is .Some(entry) && entry.read() is .Some(hit) { out = hit; return }
+    let im = load(args, move bytes, cache)?
+    render(args, move im, mut out)?
+    if answer is .Some(entry) { entry.save(out.view_of()) }
+}
+
+priv fn render(args: Vec<str>, move im: elf.Image, mut out: std.bytes.Bytes) needs { std.sys.Stdio, std.tasks.Tasks } fails { Exit } {
     match args[0] {
-        "funcs" => list_functions(load(args[1])?, mut out)
-        "sweep" => sweep(load(args[1])?, mut out)
+        "funcs" => list_functions(im, mut out)
+        "sweep" => sweep(im, mut out)
         "disasm" => {
-            let w = lift.World.new(load(args[1])?)
+            let w = lift.World.new(move im)
             for name in args.view_of()[2..] {
                 let f = find_function(w.image, name)?
                 emit.push_listing(w, f.addr, f.addr + f.size, mut out)
@@ -165,8 +208,17 @@ priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sy
                 emit.push_listing(w, s.addr, s.addr + s.size, mut out)
             }
         }
-        "decompile" | "unit" => {
-            let w = lift.World.new(load(args[1])?)
+        "decompile" | "fragments" | "unit" => {
+            let w = lift.World.new(move im)
+            if args[0] == "unit" && w.image.machine == .Thumb {
+                std.sys.Stdio.eprintln("bloodcomp: whole-program rebuilding is not supported for Cortex-M; use fragments for individual functions")
+                fail Exit { code: 1 }
+            }
+            w.fragments = args[0] == "fragments"
+            if w.fragments {
+                out.push_str("#include <stdint.h>\n#include <stdbool.h>\n")
+                out.push_str("struct pair { int${w.convention.word}_t low, high; };\n\n")
+            }
             w.reserve(emit.reserved_names())
             let targets = pick_functions(w.image, args)?
             w.is_exact = args[0] == "unit"
@@ -197,7 +249,7 @@ priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sy
             }
         }
         "ir" => {
-            let w = lift.World.new(load(args[1])?)
+            let w = lift.World.new(move im)
             for name in args.view_of()[2..] {
                 let f = find_function(w.image, name)?
                 w.learn([f.addr])

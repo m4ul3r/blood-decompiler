@@ -257,7 +257,7 @@ pub fn stack_place(c: abi.Convention, f: ir.Func, arrays: Set<u32>, id: u32) -> 
     let n = f.nodes[at]
     if n.op == .Frame { return .Some(n.imm.to_i64()) }
     if n.op != .Add { return .None }
-    let below = ir.signed(f.as_const(n.b)?, 64)
+    let below = ir.signed(f.as_const(n.b)?, c.word)
     if below >= 0 || below < -4096 { return .None }
     let base = f.resolve(n.a)
     let is_array = arrays.contains(base) || (f.nodes[base].op == .Phi && f.phis[f.nodes[base].imm].variable == c.stack_pointer)
@@ -273,9 +273,12 @@ pub struct Outgoing {
     carried: Set<(u32, i64)>
     /// What it writes where some pointer into the stack could also find it.
     doubtful: Set<(u32, i64)>
+    /// Where the push that saves the return address only makes room, and whether a caller that sets the
+    /// register can still show that this is an argument.
+    padding: Map<i64, bool>
 }
 
-pub fn Outgoing.new() -> Outgoing { Outgoing { words: Map.new(), carried: Set.new(), doubtful: Set.new() } }
+pub fn Outgoing.new() -> Outgoing { Outgoing { words: Map.new(), carried: Set.new(), doubtful: Set.new(), padding: Map.new() } }
 
 /// Whether the `long double` that block `b` finds at `at` can be something else when it gets there from
 /// another path.
@@ -286,12 +289,43 @@ fn Outgoing.is_mixed(o: Outgoing, b: u32, at: i64) -> bool {
     found
 }
 
+/// The places that the push of the return address fills from registers for arguments just to align the stack
+/// or to make room on it. Compilers store arguments there afterwards.
+///
+/// This leaves out a value that nothing else explains. Either the function computed it and has no other use
+/// for it, or it is among the first `given`, for which callers set the register, and the function does not
+/// use the room for anything else.
+priv fn find_padding(c: abi.Convention, f: ir.Func, escapes: Vec<Escape>, reserved: Vec<(u32, i64, u32)>, given: u64) -> Map<i64, bool> {
+    let out: Map<i64, bool> = Map.new()
+    if reserved.is_empty() { return out }
+    let places: Set<i64> = Set.new()
+    for (_, at, _) in reserved { places.insert(at) }
+    let stores: u64 = 0
+    for b in f.blocks {
+        for s in b.stmts { if s is .Store { addr, .. } && frame_offset(f, addr) is .Some(at) && places.contains(at) { stores += 1 } }
+    }
+    let is_used = stores > reserved.len()
+    for e in escapes { if places.contains(e.offset) { is_used = true } }
+    let users = f.users(f.live())
+    for (_, at, value) in reserved {
+        // The push itself is one use.
+        let is_unused = users[f.resolve(value)].len() <= 1
+        // Once something else explains the room, callers have nothing to add.
+        let is_open = is_unused && !is_used
+        let n = f.node(value)
+        let parameter = if n.op == .Input { c.int_index(n.imm) } else { Option<u64>.None }
+        let is_argument = match parameter { .Some(k) => is_open && k < given, .None => is_unused }
+        if !is_argument { out.insert(at, is_open) }
+    }
+    out
+}
+
 /// Stack memory that the function writes without reading it afterwards. Such a write would have no
 /// purpose, unless a call takes its arguments from there.
 ///
 /// After a call, `pop` is a short way to drop what was on the stack, so that does not count as reading
-/// it. This also leaves only the certain arguments in `f`.
-priv fn outgoing_arguments(mut l: Lifter) -> Outgoing {
+/// it. Nor does the padding that `find_padding` finds count. This also leaves only the certain arguments in `f`.
+priv fn outgoing_arguments(mut l: Lifter, given: u64) -> Outgoing {
     let c = l.convention
     let out = Outgoing.new()
     let arrays: Set<u32> = Set.new()
@@ -309,12 +343,17 @@ priv fn outgoing_arguments(mut l: Lifter) -> Outgoing {
         l.f.calls[k].floats.truncate(floats)
     }
     let f: view ir.Func = l.f
+    out.padding = find_padding(c, f, escapes, l.reserved, given)
+    // The pushes that leave such padding, until they come up.
+    let spare: Set<(u32, i64, u32)> = Set.new()
+    for (block, at, value) in l.reserved { if out.padding.contains(at) { spare.insert((block, at, f.resolve(value))) } }
     // What each block does to known places on the stack: offset, size, and whether it reads. A load
     // is always there for a reason, even if what needs it is not known yet.
     let touches: Vec<Vec<(i64, i64, bool)>> = []
     let loads: Vec<(i64, i64)> = []
     for b in f.blocks {
         let list: Vec<(i64, i64, bool)> = []
+        let block = touches.len().to_u32()
         // Storing a value back at once only makes sure that the memory of a new frame is there.
         let probes: Set<u32> = Set.new()
         for k in 1..b.stmts.len() {
@@ -330,7 +369,11 @@ priv fn outgoing_arguments(mut l: Lifter) -> Outgoing {
                     list.push((at, size, true))
                     loads.push((at, size))
                 }
-                .Store { addr, value } if !probes.contains(f.resolve(value)) => if stack_place(c, f, arrays, addr) is .Some(at) { list.push((at, f.node(value).bits.to_i64() / 8, false)) }
+                .Store { addr, value } if !probes.contains(f.resolve(value)) => if stack_place(c, f, arrays, addr) is .Some(at) {
+                    // Only the push itself: the same value may be stored there again for a call.
+                    if spare.remove((block, at, f.resolve(value))) { continue }
+                    list.push((at, f.node(value).bits.to_i64() / 8, false))
+                }
                 _ => ()
             }
         }
@@ -390,7 +433,7 @@ priv fn carry_arguments(c: abi.Convention, f: ir.Func, arrays: Set<u32>, mut out
     for b in 0..entering.len() {
         for at in entering[b].keys() {
             if out.words.contains((b.to_u32(), at)) { continue }
-            out.words.insert((b.to_u32(), at), entering[b].get_cloned(at) ?? 8)
+            out.words.insert((b.to_u32(), at), entering[b].get_cloned(at) ?? c.bytes().to_u8())
             out.carried.insert((b.to_u32(), at))
         }
     }

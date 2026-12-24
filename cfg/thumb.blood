@@ -1,0 +1,281 @@
+/// Thumb has variable-size instructions, literal pools among the code, and up to four
+/// predicated instructions following each IT. Only decode paths the function can reach.
+namespace cfg
+
+/// Only calls reached from known entries establish a new function. Scanning
+/// every halfword for BL also matches data and the second half of wide
+/// instructions, cutting real functions (especially switches) in two.
+pub fn discover_thumb(mut im: elf.Image) {
+    let pending = [f.addr for f in im.functions]
+    let seen: Set<u64> = Set.new()
+    for addr in pending { seen.insert(addr) }
+    let stops: Set<u64> = Set.new()
+    while !pending.is_empty() {
+        let wave = std.mem.take(mut pending)
+        for addr in wave {
+            let .Some(f) = im.function_at(addr) else { continue }
+            let hints = Hints.new()
+            let g = build_thumb(im, f, stops, hints)
+            // Some callees are reachable only through a switch. Discover them
+            // before fixing the function extents used by signature learning.
+            if im.is_fixed(addr) && im.bytes_at(addr) is .Some(bytes) {
+                let code = bytes[..std.num.min(f.size, bytes.len())]
+                while guarded_tables(g, code, mut hints) { g = build_thumb(im, f, stops, hints) }
+            }
+            for b in g.blocks {
+                for i in b.thumb {
+                    if i.op != .Bl { continue }
+                    let to = i.imm.to_u64()
+                    if im.is_code(to) && seen.insert(to) { pending.push(to) }
+                }
+                if b.exit is .Tail(to) && im.is_code(to) && seen.insert(to) { pending.push(to) }
+            }
+        }
+        if !pending.is_empty() { im.seed_thumb(pending) }
+    }
+}
+
+/// Follow only an explicit unsigned bound on the exact index of a PC-relative
+/// TBB/TBH. This is for discovery only; the lifter independently computes case
+/// ranges from SSA, including for other forms of dispatch.
+priv fn guarded_tables(g: Graph, code: [u8], mut hints: Hints) -> bool {
+    let before = hints.tables.len()
+    for b in g.blocks {
+        let .Branch { cc, taken, next } = b.exit else { continue }
+        if (cc != 8 && cc != 2) || taken == next || b.thumb.len() < 2 { continue }
+        let cmp = b.thumb[b.thumb.len() - 2]
+        if cmp.op != .Sub || !cmp.flags || cmp.rd != thumb.NONE || cmp.rm != thumb.NONE || b.thumb[b.thumb.len() - 1].op != .B { continue }
+        let .Some(n) = g.index.get_cloned(next) else { continue }
+        if !(g.blocks[n].exit is .Indirect) || g.blocks[n].thumb.len() != 1 { continue }
+        let jump = g.blocks[n].thumb[0]
+        if (jump.op != .Tbb && jump.op != .Tbh) || jump.rn != thumb.PC || jump.rm != cmp.rn { continue }
+        // BHI excludes values above the immediate; BHS also excludes equality.
+        let count = cmp.imm.to_u64() + (if cc == 8 { 1 } else { 0 })
+        let width = if jump.op == .Tbb { 1u64 } else { 2 }
+        let base = jump.addr + 4
+        let end = base + count * width
+        if count == 0 || end > g.entry + code.len() || (taken >= base && taken < end) { continue }
+        let cases: Vec<u64> = []
+        for k in 0..count {
+            let at = base - g.entry + k * width
+            let delta = if width == 1 { code[at].to_u64() } else { std.bytes.load_u16_le(code, at).to_u64() }
+            let to = base + delta * 2
+            if to < end || to + 2 > g.entry + code.len() { break }
+            cases.push(to)
+        }
+        if cases.len() == count { hints.tables.insert(jump.addr, cases) }
+    }
+    hints.tables.len() > before
+}
+
+priv fn build_thumb(im: elf.Image, f: elf.Function, stops: Set<u64>, hints: Hints) -> Graph {
+    let .Some(bytes) = im.bytes_at(f.addr) else {
+        return Graph { entry: f.addr, blocks: [], index: Map.new(), problems: ["no code at 0x${elf.hex(f.addr)}"] }
+    }
+    let size = std.num.min(bytes.len(), f.size)
+    thumb_graph(f.addr, bytes[..size], hints) { to => never_returns(im, stops, to) }
+}
+
+/// Thumb condition codes are ARM's own, with 16 and 17 for CBZ and CBNZ.
+priv fn thumb_exit(i: thumb.Insn, entry: u64, end: u64) -> Exit {
+    let next = i.addr + i.len.to_u64()
+    let taken = i.imm.to_u64()
+    match i.op {
+        .B if i.cc < 14 => .Branch { cc: i.cc, taken, next }
+        .Cbz | .Cbnz => .Branch { cc: if i.op == .Cbz { 16 } else { 17 }, taken, next }
+        .B | .Bx if i.rm == thumb.NONE => if taken >= entry && taken < end { .Jump(taken) } else { .Tail(taken) }
+        .Bx => if i.rm == thumb.LR { .Return } else { .Indirect }
+        .Mov if i.rd == thumb.PC && i.rm == thumb.LR => .Return
+        .Ldm if i.imm & 0x8000 != 0 => if i.rn == thumb.SP && i.writeback && !i.subtract { .Return } else { .Indirect }
+        .Ldr if i.rd == thumb.PC && i.rn == thumb.SP && i.writeback && i.post && !i.subtract && i.rm == thumb.NONE => .Return
+        .Tbb | .Tbh => .Indirect
+        .Trap => .Stop
+        .Mov | .Add | .Ldr if i.rd == thumb.PC => .Indirect
+        _ => .Next(next)
+    }
+}
+
+/// An IT slot can also be reached directly, outside IT. Keep the predicated versions
+/// separate from ordinary instructions, even when their addresses coincide.
+priv struct Predicated {
+    slots: [thumb.Insn; 4]
+    conditions: [u8; 4]
+    count: u64
+}
+
+priv fn read_it(entry: u64, code: [u8], guard: thumb.Insn) -> Option<Predicated> {
+    let group = Predicated { slots: [guard; 4], conditions: [0; 4], count: 0 }
+    let at = guard.addr + guard.len.to_u64()
+    let state = guard.imm
+    for k in 0..4u64 {
+        let i = thumb.decode(code[at - entry..], at)?
+        if i.op == .It { return .None }
+        // Narrow arithmetic, unlike comparisons, sets flags only outside IT.
+        if i.len == 2 && i.rd != thumb.NONE { i.flags = false }
+        group.slots[k] = i
+        group.conditions[k] = (state >> 4).to_u8()
+        group.count = k + 1
+        if state & 7 == 0 { return .Some(group) }
+        // Control transfers can only occupy the last slot.
+        if i.op == .Bl || i.op == .Blx || !(thumb_exit(i, entry, entry + code.len()) is .Next(_)) { return .None }
+        state = (state & 0xe0) | ((state << 1) & 0x1f)
+        at += i.len.to_u64()
+    }
+    .None
+}
+
+/// Collect an arm for a run in which the flags do not change. Interleaved then/else
+/// slots on the same arm execute in order, without any tests between them.
+priv fn it_arm(mut blocks: Vec<Block>, leaders: Set<u64>, group: Predicated, start: u64, end: u64, cc: u8, after: u64, exit: Exit) -> u64 {
+    let arm: Vec<thumb.Insn> = []
+    for k in start..end { if group.conditions[k] == cc { arm.push(group.slots[k]) } }
+    if arm.is_empty() { return after }
+    let first = arm[0].addr
+    // Odd addresses are not instruction addresses. Use one for a second copy of a block.
+    let at = if leaders.contains(first) { first + 1 } else { first }
+    let last = end == group.count && group.conditions[end - 1] == cc
+    blocks.push(Block { start: at, thumb: arm, exit: if last { exit.clone() } else { .Next(after) } })
+    at
+}
+
+/// Build backwards from the end so that the next test is known when an explicit
+/// flag write splits the group. Synthetic tests live above the 32-bit address space.
+priv fn split_it(mut blocks: Vec<Block>, leaders: Set<u64>, group: Predicated, exit: Exit) -> Exit {
+    let end = group.count
+    let last = group.slots[end - 1]
+    let after = last.addr + last.len.to_u64()
+    loop {
+        let start = end - 1
+        while start > 0 && !group.slots[start - 1].flags && group.slots[start - 1].op != .Unknown && group.slots[start - 1].op != .Vfp(.Status) { start -= 1 }
+        let cc = group.conditions[start]
+        let taken = it_arm(mut blocks, leaders, group, start, end, cc, after, exit)
+        let next = it_arm(mut blocks, leaders, group, start, end, cc ^ 1, after, exit)
+        let branch: Exit = if cc == 14 { .Next(taken) } else { .Branch { cc, taken, next } }
+        if start == 0 { return branch }
+        let at = group.slots[start].addr
+        after = (1u64 << 32) + at
+        let guard = thumb.Insn { op: .It, addr: at, len: 0, cc, imm: (cc.to_u32() << 4) | 8 }
+        blocks.push(Block { start: after, thumb: [guard], exit: branch })
+        end = start
+    }
+}
+
+priv fn thumb_graph(entry: u64, code: [u8], hints: Hints, stops: u64 -> bool) -> Graph {
+    let g = Graph { entry, blocks: [], index: Map.new(), problems: [] }
+    let end = entry + code.len()
+    let leaders: Set<u64> = Set.new()
+    let pending: Vec<u64> = [entry]
+    let insns: Map<u64, thumb.Insn> = Map.new()
+    let exits: Map<u64, Exit> = Map.new()
+    let groups: Map<u64, Predicated> = Map.new()
+    leaders.insert(entry)
+    while (try pending.pop()).ok() is .Some(start) {
+        let at = start
+        while !insns.contains(at) && !exits.contains(at) {
+            let .Some(i) = thumb.decode(code[at - entry..], at) else {
+                g.problems.push("cannot decode the instruction at 0x${elf.hex(at)}")
+                exits.insert(at, .Stop)
+                break
+            }
+            let last = i
+            if i.op == .It {
+                let .Some(group) = read_it(entry, code, i) else {
+                    g.problems.push("invalid or truncated IT block at 0x${elf.hex(at)}")
+                    insns.insert(at, thumb.Insn { op: .Unknown, imm: 0xbf00 | i.imm, ..i })
+                    exits.insert(at, .Stop)
+                    break
+                }
+                last = group.slots[group.count - 1]
+                groups.insert(at, group)
+                if i.cc == 14 { i.op = .Nop }
+            }
+            insns.insert(at, i)
+            let call = last.op == .Bl || last.op == .Blx
+            let exit: Exit = if call && last.rm == thumb.NONE && stops(last.imm.to_u64()) { .Stop } else { thumb_exit(last, entry, end) }
+            if exit is .Indirect && hints.tables.get_cloned(last.addr) is .Some(targets) { exit = .Table(targets) }
+            if exit is .Next(to) && last.addr == at { at = to; continue }
+            // The last IT slot may return or jump. Its opposite arm still falls through.
+            if i.op == .It {
+                let after = last.addr + last.len.to_u64()
+                if leaders.insert(after) { pending.push(after) }
+            }
+            match exit {
+                .Next(to) | .Jump(to) => if leaders.insert(to) { pending.push(to) }
+                .Table(targets) => for to in targets {
+                    if to >= entry && to < end && leaders.insert(to) { pending.push(to) }
+                }
+                .Branch { taken, next, .. } => {
+                    if leaders.insert(taken) {
+                        if taken < entry || taken >= end { exits.insert(taken, .Tail(taken)) } else { pending.push(taken) }
+                    }
+                    if leaders.insert(next) { pending.push(next) }
+                }
+                _ => ()
+            }
+            exits.insert(at, exit)
+            break
+        }
+    }
+    for start in leaders.items_view() {
+        let body: Vec<thumb.Insn> = []
+        let at = start
+        let exit: Exit = loop {
+            if insns.get_cloned(at) is .Some(i) {
+                body.push(i)
+                if !exits.contains(at) {
+                    at += i.len.to_u64()
+                    if leaders.contains(at) { break .Next(at) }
+                    continue
+                }
+            }
+            let out = exits.get_cloned(at) ?? .Stop
+            if groups.get_view(at) is .Some(group) { break split_it(mut g.blocks, leaders, group, out) }
+            break out
+        }
+        g.blocks.push(Block { start, thumb: body, exit })
+    }
+    g.blocks.sort_by { a, b => a.start.cmp(b.start) }
+    for n in 0..g.blocks.len() { g.index.insert(g.blocks[n].start, n.to_u32()) }
+    if groups.len() > 1 { share_predicate(mut g) }
+    g
+}
+
+/// The first IT condition remains valid across instructions that preserve APSR.
+priv fn keeps_flags(code: [thumb.Insn]) -> bool {
+    for i in code {
+        if i.flags || i.op is .Bl | .Blx | .Unknown | .Vfp(.Status) { return false }
+    }
+    true
+}
+
+/// Two IT groups may test the same unchanged flags, with an unconditional
+/// instruction in between. Keep their paths correlated. Otherwise a value
+/// defined and used only on the true path appears to need an incoming value
+/// as well, turning a scratch register into a spurious function parameter.
+priv fn share_predicate(mut g: Graph) {
+    let incoming = Vec.filled(g.blocks.len(), 0u32)
+    if g.index.get_cloned(g.entry) is .Some(entry) { incoming[entry] += 1 }
+    for b in g.blocks {
+        for addr in b.exit.targets() { if g.index.get_cloned(addr) is .Some(n) { incoming[n] += 1 } }
+    }
+    for k in 0..g.blocks.len() {
+        let .Branch { cc, taken, next } = g.blocks[k].exit else { continue }
+        if cc >= 14 || g.blocks[k].thumb[g.blocks[k].count() - 1].op != .It { continue }
+        let .Some(arm) = g.index.get_cloned(taken) else { continue }
+        let .Some(join) = g.index.get_cloned(next) else { continue }
+        if incoming[arm] != 1 || incoming[join] != 2 || !(g.blocks[arm].exit is .Next(at) && at == next) { continue }
+        let .Branch { cc: later, taken: yes, next: no } = g.blocks[join].exit else { continue }
+        let last = g.blocks[join].count() - 1
+        if g.blocks[join].thumb[last].op != .It || (cc ^ later) > 1 { continue }
+        if !keeps_flags(g.blocks[arm].thumb) || !keeps_flags(g.blocks[join].thumb.view_of()[..last]) { continue }
+        // Execute the intervening prefix once on either path. The original
+        // join keeps its final IT instruction, now an unconditional jump.
+        for i in 0..last {
+            let insn = g.blocks[join].thumb[i]
+            g.blocks[arm].thumb.push(insn)
+        }
+        g.blocks[arm].exit = .Next(if cc == later { yes } else { no })
+        g.blocks[join].exit = .Jump(if cc == later { no } else { yes })
+        incoming[join] -= 1
+    }
+}

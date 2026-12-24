@@ -1,0 +1,112 @@
+/// va_start can be recognizable before promotion turns the fields of its
+/// argument list into independent SSA temporaries.
+namespace lift
+
+/// SysV compilers may save just the one word a conditional va_arg reads.
+/// A spill alone is not evidence: require a matching gp_offset, first stack
+/// argument and reg_save_area pointer in one va_list initialization.
+priv fn partial_save(f: ir.Func) -> Option<Variadic> {
+    for b in f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            let area = f.node(value)
+            if area.op != .Frame || area.imm.to_i64() >= 0 || f.node(addr).op != .Frame { continue }
+            let list = f.node(addr).imm.to_i64() - 16
+            let stack = false
+            let gp: u64 = 0
+            for field in b.stmts {
+                let .Store { addr: at, value: raw } = field else { continue }
+                if f.node(at).op != .Frame { continue }
+                let offset = f.node(at).imm.to_i64() - list
+                let n = f.node(raw)
+                if offset == 8 && n.op == .Frame && n.imm == 8 { stack = true }
+                if offset == 0 && n.bits == 32 && n.op == .Const { gp = n.imm }
+            }
+            if !stack || gp == 0 || gp >= 48 || gp % 8 != 0 { continue }
+            let index = gp / 8
+            let saved = area.imm.to_i64() + gp.to_i64()
+            if saved >= 0 { continue }
+            for block in f.blocks {
+                for spill in block.stmts {
+                    let .Store { addr: at, value: raw } = spill else { continue }
+                    if f.node(at).op != .Frame || f.node(at).imm.to_i64() != saved { continue }
+                    let n = f.node(raw)
+                    if n.op == .Input && n.imm == abi.SYSTEM_V.ints[index].to_u64() && n.bits == 64 {
+                        return .Some(Variadic { ints: index, floats: 0, on_stack: 0, area: area.imm.to_i64(), vectors: NOWHERE })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// AAPCS32 places the anonymous register arguments immediately below the
+/// caller's stack arguments. Look for a push ending at r3 AND a local cursor
+/// into that run, not just a push of scratch registers for alignment.
+priv fn thumb_cursor(g: cfg.Graph, f: ir.Func) -> Option<i64> {
+    let entry = g.index.get_cloned(g.entry)?
+    let .Some(first) = g.blocks[entry].thumb.get_view(0) else { return .None }
+    if first.op != .Stm || first.rn != thumb.SP || !first.writeback || !first.subtract { return .None }
+    if !(first.imm == 15 || first.imm == 14 || first.imm == 12 || first.imm == 8) { return .None }
+    let lowest = first.imm.trailing_zeros().to_i64() * 4 - 16
+    for s in f.blocks[entry + 1].stmts {
+        let .Store { addr, value } = s else { continue }
+        if f.node(addr).op != .Frame || f.node(addr).imm.to_i64() >= lowest || f.node(value).op != .Frame { continue }
+        let start = f.node(value).imm.to_i64()
+        if start >= lowest && start > -16 && start < 0 && start % 4 == 0 { return .Some(start) }
+    }
+    .None
+}
+
+/// Only replace the saves if the cursor actually escapes to a callee and
+/// those words of the original inputs are used for nothing else.
+priv fn forwarded_list(mut f: ir.Func, start: i64) -> Option<Variadic> {
+    let ints = ((start + 16) / 4).to_u64()
+    let forwarded = false
+    for c in f.calls {
+        for raw in c.args {
+            if f.node(raw).op == .Frame && f.node(raw).imm.to_i64() == start { forwarded = true }
+        }
+    }
+    if !forwarded { return .None }
+    let users = f.users(f.live())
+    let saved: u64 = 0
+    let entry = f.blocks[0].end.targets()[0]
+    for s in f.blocks[entry].stmts {
+        let .Store { addr, value } = s else { continue }
+        if f.node(addr).op != .Frame { continue }
+        let offset = f.node(addr).imm.to_i64()
+        if offset < start || offset >= 0 { continue }
+        let n = f.node(value)
+        if n.op != .Input || n.bits != 32 || n.imm < ints || n.imm >= 4 || offset != n.imm.to_i64() * 4 - 16 { return .None }
+        if users[f.resolve(value)].len() != 1 { return .None }
+        saved += 1
+    }
+    if saved != 4 - ints { return .None }
+    let kept: Vec<ir.Stmt> = []
+    for s in f.blocks[entry].stmts {
+        if s is .Store { addr, .. } && f.node(addr).op == .Frame && f.node(addr).imm.to_i64() >= start && f.node(addr).imm.to_i64() < 0 { continue }
+        kept.push(s)
+    }
+    f.blocks[entry].stmts = kept
+    .Some(Variadic { ints, floats: 0, on_stack: 0, area: -16, vectors: NOWHERE })
+}
+
+test "partial SysV spills require all three matching argument-list fields" {
+    let f = ir.Func.new()
+    let gp = f.constant(32, 24)
+    let arg = f.input(abi.SYSTEM_V.ints[3], 64)
+    let saved = f.frame(-32)
+    let list = f.frame(-88)
+    let stack_field = f.frame(-80)
+    let save_field = f.frame(-72)
+    let base = f.frame(-56)
+    let stack = f.frame(8)
+    f.blocks.push(ir.Block { addr: 0, stmts: [.Store { addr: saved, value: arg }, .Store { addr: list, value: gp }, .Store { addr: save_field, value: base }], end: .Stop, preds: [] })
+    assert partial_save(f).is_none()
+    f.blocks[0].stmts.push(.Store { addr: stack_field, value: stack })
+    assert partial_save(f) is .Some(v) && v.ints == 3 && v.area == -56
+    f.blocks[0].stmts[0] = .Store { addr: saved, value: f.input(abi.SYSTEM_V.ints[4], 64) }
+    assert partial_save(f).is_none()
+}

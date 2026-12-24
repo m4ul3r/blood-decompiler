@@ -224,9 +224,10 @@ pub fn World.apply(mut w: World, addr: u64, move found: Finding) {
     w.used.insert(addr, lifted.used)
     if is_starved { w.starved.insert(addr) }
     if lifted.hands_over { w.hands_over.insert(addr) }
-    if (lifted.dropped || lifted.trusted) && w.doubtful.insert(addr) { w.touch(addr) }
+    let new_evidence = (lifted.dropped || lifted.trusted) && w.doubtful.insert(addr)
     if lifted.trusted && !w.callers.contains(addr) { w.trusting.insert(addr) }
     let changed = !returns && w.stops.insert(addr)
+    if new_evidence { changed = true }
     if is_single { w.single.insert(addr) } else { w.single.remove(addr) }
     if !(w.found.get_view(addr) is .Some(old) && old == signature) { changed = true }
     if !(w.kept.get_view(addr) is .Some(old) && old == lifted.kept) { changed = true }
@@ -256,6 +257,8 @@ priv fn World.note_results(w: World, addr: u64, lifted: Lifted, mut notes: Vec<N
     // Returning something on only shows that it is a result if this function surely has one.
     let returned: Set<u32> = Set.new()
     if !w.results.contains(addr) { for b in f.blocks { if b.end is .Return { value, .. } && value != ir.NONE { returned.insert(f.resolve(value)) } } }
+    let stored: Set<u32> = Set.new()
+    for b in f.blocks { for s in b.stmts { if s is .Store { value, .. } { stored.insert(f.resolve(value)) } } }
     for i in 0..users.len() {
         let n = f.nodes[i]
         if n.op != .CallExtra || users[i].len() == 0 || f.forward[i] != i.to_u32() { continue }
@@ -263,16 +266,21 @@ priv fn World.note_results(w: World, addr: u64, lifted: Lifted, mut notes: Vec<N
         match ir.extra_of(n) {
             .SecondFloat => if w.has_purpose(f, users, i.to_u32()) { notes.push(.SecondFloat(to)) }
             .FloatHigh => if w.has_purpose(f, users, i.to_u32()) { notes.push(.WholeVector(to)) }
-            .Float => notes.push(.Float { to, kind: match n.bits { 32 => .Float, 80 => .Extended, 128 => .Quad, _ => .Double }, is_number: n.bits >= 80 || is_float_like(f, users, i.to_u32()) })
+            .Float => {
+                // A hard-float caller can store s0 directly, without any
+                // arithmetic. Count the store only when r0 has no competing
+                // use. A soft-float ABI returns the same bits in r0.
+                let saved = w.image.machine == .Thumb && w.convention.float_count > 0 && n.bits == 32 && stored.contains(i.to_u32())
+                    && !is_used_here(f, users, Set.new(), f.resolve(f.calls[n.call_index()].node))
+                notes.push(.Float { to, kind: match n.bits { 32 => .Float, 80 => .Extended, 128 => .Quad, _ => .Double }, is_number: saved || n.bits >= 80 || is_float_like(f, users, i.to_u32()) })
+            }
             .High => if !w.pairs.contains(to) && !w.single.contains(to) && w.is_second_word(lifted, users, i.to_u32()) { notes.push(.Pair(to)) }
         }
     }
-    let stored: Set<u32> = Set.new()
-    for b in f.blocks { for s in b.stmts { if s is .Store { value, .. } { stored.insert(f.resolve(value)) } } }
     for c in f.calls {
         let .Direct(to) = c.callee else { continue }
         let id = f.resolve(c.node)
-        if !w.wide_results.contains(to) && is_used_whole(f, users, stored, id) { notes.push(.Wide(to)) }
+        if w.convention.word > 32 && !w.wide_results.contains(to) && is_used_whole(f, users, stored, id) { notes.push(.Wide(to)) }
         if is_used_here(f, users, Set.new(), id) { notes.push(.Used { to, is_real: is_used_here(f, users, returned, id) }) }
     }
 }
@@ -328,7 +336,7 @@ priv fn World.heed(mut w: World, note: Note) {
         }
         .Wide(to) => if w.wide_results.insert(to) && w.found.get_view(to) is .Some(s) && s.result == .Int { w.mark_stale(to) }
         .Used { to, is_real } => {
-            w.note_import(to, .Long, false)
+            w.note_import(to, if w.convention.word == 32 { .Int } else { .Long }, false)
             if !is_real || w.results.contains(to) || w.image.function_at(to) is .None { return }
             if !(w.signature(to) is .Some(s) && (s.result == .Void || s.result.is_float())) { return }
             w.results.insert(to)
@@ -347,7 +355,9 @@ priv fn World.heed(mut w: World, note: Note) {
         .Limit { to, count } => {
             if count >= (w.limits.get_cloned(to) ?? w.convention.int_count) { return }
             w.limits.insert(to, count)
-            if count < (w.given.get_cloned(to) ?? 0) { w.mark_stale(to) }
+            // Even when nobody showed as many arguments, a wrapper may be
+            // forwarding the absent register into a second uncertain call.
+            if count < (w.given.get_cloned(to) ?? 0) || (!w.is_exact && w.doubtful.contains(to)) { w.mark_stale(to) }
         }
     }
 }
@@ -457,6 +467,10 @@ priv fn World.is_left_over(w: World, lifted: Lifted, id: u32) -> bool {
         let n = f.nodes[at]
         match n.op {
             .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Input if !w.is_exact => {
+                let .Some(k) = w.convention.int_index(n.imm) else { return false }
+                if k < (w.limits.get_cloned(f.blocks[0].addr) ?? w.convention.int_count) { return false }
+            }
             .Undef if lifted.left_over.contains(at) => ()
             .CallExtra if ir.extra_of(n) == .High => {
                 if !(f.calls[n.call_index()].callee is .Direct(to) && w.signature(to) is .Some(s) && !s.pair) { return false }
@@ -556,12 +570,13 @@ priv fn World.decide_result(w: World, lifted: Lifted, place: u64) -> (abi.Kind, 
     if w.results.contains(entry) {
         if kind == .Void || kind.is_float() { kind = .Long }
     } else if !kind.is_float() && w.float_results.get_cloned(entry) is .Some(float) { kind = float }
+    if w.convention.word == 32 && kind == .Long { kind = .Int }
     // Writing `eax` clears the upper half of `rax`, and some caller relies on that. It may also be
     // outside of this file.
-    if w.is_exact && kind == .Int && lifted.f.returns_cleared(entry) && w.label(entry) != "main" { kind = .Ulong }
+    if w.convention.word == 64 && w.is_exact && kind == .Int && lifted.f.returns_cleared(entry) && w.label(entry) != "main" { kind = .Ulong }
     if kind == .Int && w.wide_results.contains(entry) { kind = .Uint }
     let pair = kind != .Void && !kind.is_float() && (w.pairs.contains(entry) || (!w.callers.contains(entry) && w.leaves_pair(lifted)))
-    if pair { kind = .Long }
+    if pair { kind = if w.convention.word == 32 { .Int } else { .Long } }
     if kind == .Void || kind.is_float() { return w.vector_result(lifted, kind) }
     (kind, pair)
 }
@@ -683,11 +698,14 @@ priv fn World.finish(w: World, mut lifted: Lifted, kind: abi.Kind, pair: bool) -
                 real = lifted.f.intern(ir.Node { op: .Pair, bits: 64, a: real, b: other, c: ir.NONE, imm: 0 })
             }
         } else if pair {
-            int = lifted.f.intern(ir.Node { op: .Pair, bits: 64, a: int, b: lifted.f.resolve(h), c: ir.NONE, imm: 0 })
+            int = lifted.f.intern(ir.Node { op: .Pair, bits: w.convention.word, a: int, b: lifted.f.resolve(h), c: ir.NONE, imm: 0 })
         }
         lifted.f.blocks[b].end = .Return { value: int, float: real, high: ir.NONE, rest: ir.NONE }
     }
     lifted.f.settle()
+    // The provisional return read all of s0's backing slot. Only now
+    // do stores and forwarded results constrain it to the visible 32 bits.
+    if w.image.machine == .Thumb && w.convention.float_count > 0 { narrow_float_results(mut lifted.f) }
     lifted.f.drop_unused_bits([])
     let s = w.describe(lifted, kind)
     s.pair = pair
@@ -940,10 +958,10 @@ priv fn World.candidate(w: World, lifted: Lifted, from: Carrier) -> Candidate {
     }
     // The first argument may be in the same register. If some path returns that, the result is as wide.
     if returned != ir.NONE && from == .Int {
-        c.own = if is_cut_everywhere(f, returned) { .Int } else { .Long }
+        c.own = if w.convention.word == 32 || is_cut_everywhere(f, returned) { .Int } else { .Long }
         if c.kind == .Int { c.kind = c.own }
     }
-    if has_zero && c.kind == .Void { c.kind = .Double }
+    if has_zero && c.kind == .Void { c.kind = if w.convention.word == 32 { .Float } else { .Double } }
     c
 }
 
@@ -1124,7 +1142,7 @@ priv fn World.describe(w: World, lifted: Lifted, result: abi.Kind) -> abi.Signat
         s.open = true
         s.beyond = v.area == NOWHERE
         if s.beyond { s.ignored = unread_registers(c, widths) }
-        for k in 0..v.ints { s.params.push(if (widths.get_cloned(c.ints[k].to_u64()) ?? 64) <= 32 { .Int } else { .Long }) }
+        for k in 0..v.ints { s.params.push(if (widths.get_cloned(c.ints[k].to_u64()) ?? c.word) <= 32 { .Int } else { .Long }) }
         for _ in 0..v.on_stack { s.params.push(.Long) }
         for _ in 0..v.floats { s.params.push(.Double) }
         return s
@@ -1149,12 +1167,12 @@ priv fn World.describe(w: World, lifted: Lifted, result: abi.Kind) -> abi.Signat
     }
     if on_stack > 0 { last = c.int_count + on_stack; s.ignored = unread_registers(c, widths) }
     for k in 0..last {
-        let width = if k < c.int_count { widths.get_cloned(c.ints[k].to_u64()) ?? 64 } else { 64 }
+        let width = if k < c.int_count { widths.get_cloned(c.ints[k].to_u64()) ?? c.word } else { c.word }
         s.params.push(if width <= 32 { .Int } else { .Long })
     }
     let floats: u64 = 0
     let whole = w.whole_inputs(lifted.f, widths)
     for k in 0..c.float_count { if widths.contains(XMM_LOW.to_u64() + k) || whole.contains(k) { floats = k + 1 } }
-    for k in 0..floats { s.params.push(if whole.contains(k) { .Quad } else if widths.get_cloned(XMM_LOW.to_u64() + k) == .Some(32) { .Float } else { .Double }) }
+    for k in 0..floats { s.params.push(if c.word == 32 { .Float } else if whole.contains(k) { .Quad } else if widths.get_cloned(XMM_LOW.to_u64() + k) == .Some(32) { .Float } else { .Double }) }
     s
 }

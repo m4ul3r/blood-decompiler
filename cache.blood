@@ -1,0 +1,117 @@
+/// The discovered function starts belong to the image; a decompilation depends
+/// on the whole ordered set of roots (including the caller evidence they add).
+namespace bloodcomp
+
+pub struct AnalysisCache { priv dir: str, priv image: [u8; 32] }
+pub struct Entry { priv path: str, priv key: [u8; 32] }
+
+/// Direct-mapped slots bound the store without locks, a journal or a directory
+/// walk. A collision evicts one entry; only a full key and payload match hits.
+priv const SLOT_BYTES: u64 = 1024 * 1024
+
+priv fn executable_stamp() -> Option<str> needs { std.sys.Fs } {
+    // On Linux use the running inode, even if the executable was replaced.
+    let fd = (try std.sys.Fs.open("/proc/self/exe", .Read)).ok()?
+    let info = try std.sys.Fs.stat_fd(fd)
+    (try std.sys.Fs.close(move fd)).ok()?
+    let st = info.ok()?
+    .Some("${st.dev}:${st.inode}:${st.inode_hi}:${st.len}:${st.modified.ns}:${st.changed.ns}")
+}
+
+pub fn AnalysisCache.open(bytes: [u8]) -> Option<AnalysisCache> needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("BLOODCOMP_CACHE_DIR") ?? std.sys.cache_dir()?
+    if !std.path.is_abs(base) { return .None }
+    let dir = std.path.join(base, "bloodcomp")
+    if !(std.sys.Fs.exists(dir) ?? true) {
+        if (try std.sys.Fs.make_dir_all(base)).is_err() { return .None }
+        // A concurrent creator is fine: check the actual directory below.
+        if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) && !(e.kind is .Exists) { return .None }
+    }
+    let st = (try std.sys.Fs.lstat(dir)).ok()?
+    if st.kind != .Dir || st.mode & 0o077 != 0 { return .None }
+    let stamp = executable_stamp()?
+    .Some(AnalysisCache { dir, image: std.hash.blake3_keyed(std.hash.blake3(stamp), bytes) })
+}
+
+priv fn AnalysisCache.entry(c: AnalysisCache, description: [u8]) -> Entry {
+    let key = std.hash.blake3_keyed(c.image, description)
+    let slot = std.bytes.load_u16_le(key, 0) & 1023
+    Entry { path: std.path.join(c.dir, "$slot.bin"), key }
+}
+
+pub fn AnalysisCache.query(c: AnalysisCache, args: Vec<str>) -> Entry {
+    let desc = std.bytes.Bytes.new()
+    desc.push_str(args[0])
+    // argv cannot contain a NUL. Do not join with a possible symbol character.
+    for name in args.view_of()[2..] { desc.push_byte(0); desc.push_str(name) }
+    c.entry(desc.view_of())
+}
+
+pub fn Entry.read(e: Entry) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let data = (try std.sys.Fs.read_regular_bounded_nofollow(e.path, SLOT_BYTES)).ok()?
+    if data.len() < 32 { return .None }
+    let n = data.len() - 32
+    let tag = std.hash.blake3_keyed(e.key, data.view_of()[..n])
+    if !std.bytes.ends_with(data.view_of(), tag) { return .None }
+    data.truncate(n)
+    .Some(data)
+}
+
+pub fn Entry.save(e: Entry, data: [u8]) needs { std.sys.Fs } {
+    if data.len() > SLOT_BYTES - 32 { return }
+    let .Ok(file) = try std.sys.AtomicFile.create(e.path, 0o600) else { return }
+    let tag = std.hash.blake3_keyed(e.key, data)
+    if (try file.write_all(data)).is_err() || (try file.write_all(tag)).is_err() {
+        file.abort()
+        return
+    }
+    // Lack of cache space must never turn a valid query into an error.
+    file.commit() ?? ()
+}
+
+/// Only store discoveries beyond the ELF's own symbols and unwind ranges.
+/// An empty list is a hit too: the instruction scan found nothing to add.
+priv fn discovered(cache: Option<AnalysisCache>, scan: () -> Vec<u64>) -> Vec<u64> needs { std.sys.Fs } {
+    let .Some(c) = cache else { return scan() }
+    let entry = c.entry("starts")
+    if entry.read() is .Some(data) && data.len() % 8 == 0 {
+        let starts: Vec<u64> = Vec.with_capacity(data.len() / 8)
+        for i in 0..data.len() / 8 { starts.push(std.bytes.load_u64_le(data.view_of(), i * 8)) }
+        return starts
+    }
+    let starts = scan()
+    if starts.len() <= (SLOT_BYTES - 32) / 8 {
+        let data = std.bytes.Bytes.with_capacity(starts.len() * 8)
+        for addr in starts { data.push_u64_le(addr) }
+        entry.save(data.view_of())
+    }
+    starts
+}
+
+test "analysis slots reject mixed roots, corruption and another image" {
+    provide { std.sys.MemFs } {
+        let c = AnalysisCache { dir: "/", image: std.hash.blake3("one") }
+        let e = c.query(["decompile", "file", "a", "b"])
+        e.save("first")
+        assert c.query(["decompile", "copy", "a", "b"]).read() is .Some(hit) && hit.to_str()? == "first"
+        for other in [c.query(["decompile", "file", "b", "a"]), c.query(["decompile", "file", "ab"]), c.query(["fragments", "file", "a", "b"]), AnalysisCache { dir: "/", image: std.hash.blake3("two") }.query(["decompile", "file", "a", "b"])] {
+            // Force a collision, not just a different filename.
+            assert (Entry { path: e.path.clone(), key: other.key }).read().is_none()
+        }
+        std.sys.Fs.write(e.path, std.bytes.of_str("truncated"))?
+        assert e.read().is_none()
+        e.save("replaced")
+        assert e.read() is .Some(replaced) && replaced.to_str()? == "replaced"
+    }
+}
+
+test "function discovery survives a different query including empty discoveries" {
+    provide { std.sys.MemFs } {
+        let cases: Vec<Vec<u64>> = [[0x401000, 0x401020], []]
+        for entries in cases {
+            let c = AnalysisCache { dir: "/", image: std.hash.blake3("${entries.len()}") }
+            assert discovered(.Some(c.clone()), { => entries.clone() }) == entries
+            assert discovered(.Some(c.clone()), { => [1u64] }) == entries
+        }
+    }
+}
