@@ -368,8 +368,8 @@ KEEP long pointer_with_struct(int k, long a, long b) { struct two s = { a, b }, 
 
 // A number that waits in memory on one path, while the other leaves it where the call put it.
 static KEEP double root_of(double x) { return x < 0 ? -x * 0.5 : x * 1.5; }
-static KEEP void take_down(i64 *n) { *n = 17; }
-static KEEP i64 made(double x) { return (i64)(x * 4); }
-static i64 (*volatile make)(double) = made;
-//@ i64 number_waits f64* i64
-i64 number_waits(double *p, i64 n) { double r = root_of(p[0]); if (--n % 3 == 0) take_down(&n); return make(r) * 31 + n; }
+static KEEP void take_down(long *n) { *n = 17; }
+static KEEP long made(double x) { return (long)(x * 4); }
+static long (*volatile make)(double) = made;
+//@ i64 number_waits f64* i32
+KEEP long number_waits(double *p, int k) { double r = root_of(p[0]); long n = k; if (n % 3 == 0) take_down(&n); return make(r) * 31 + n; }
