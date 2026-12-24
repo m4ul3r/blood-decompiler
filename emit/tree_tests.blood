@@ -1,0 +1,419 @@
+namespace emit
+
+priv fn flow_block(move end: ir.End, move stmts: Vec<ir.Stmt>) -> ir.Block {
+    ir.Block { addr: 0, stmts, end, preds: [] }
+}
+
+priv fn flow_return(value: u32) -> ir.End {
+    .Return { value, float: ir.NONE, high: ir.NONE, rest: ir.NONE }
+}
+
+/// Keep the real planner in the test: it decides which reads and edge copies need statements.
+priv fn structured(move f: ir.Func) -> (Builder, Vec<Tree>) {
+    f.keeps_order = true
+    for i in 0..f.blocks.len() {
+        for to in f.blocks[i].end.targets() { f.blocks[to].preds.push(i.to_u32()) }
+    }
+    let flow = Flow.new(f)
+    let plan = Plan.new(f, flow, Map.new())
+    build(move f, move plan, move flow)
+}
+
+test "a load shared by a loop test and the return runs on the final test too" {
+    let f = ir.Func.new()
+    let addr = f.input(1, 64)
+    let value = f.load(addr, 32)
+    let limit = f.input(2, 32)
+    let done = f.bin(.Slt, 1, value, limit)
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Branch { cond: done, yes: 3, no: 2 }, [.Load(value)]),
+        flow_block(.Jump(1), [.Store { addr, value: limit }]),
+        flow_block(flow_return(value), []),
+    ]
+    let (b, tree) = structured(move f)
+    assert tree.len() == 2 && tree[1] is .Return(id) && id == value
+    assert tree[0] is .Loop { check: .Before, guard: .Some((to, read)), cond, body, .. }
+        && read == value && to == b.plan.variable[value] && b.f.node(cond).op == .Sle
+        && body.len() == 1 && body[0] is .Store { .. }
+}
+
+test "a store before the loop test stays before every possible break" {
+    let f = ir.Func.new()
+    let addr = f.input(1, 64)
+    let done = f.input(2, 1)
+    let a = f.constant(32, 1)
+    let c = f.constant(32, 2)
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Branch { cond: done, yes: 3, no: 2 }, [.Store { addr, value: a }]),
+        flow_block(.Jump(1), [.Store { addr, value: c }]),
+        flow_block(flow_return(ir.NONE), []),
+    ]
+    let (_, tree) = structured(move f)
+    assert tree[0] is .Loop { check: .Forever, body, .. } && body.len() == 3
+        && body[0] is .Store { value: x, .. } && x == a
+        && body[1] is .If { yes, .. } && yes[0] is .Break
+        && body[2] is .Store { value: y, .. } && y == c
+}
+
+priv fn split_latch(same: bool) -> Vec<Tree> {
+    let f = ir.Func.new()
+    let addr = f.input(1, 64)
+    let pick = f.input(2, 1)
+    let done = f.input(3, 1)
+    let other = if same { done } else { f.input(4, 1) }
+    let a = f.constant(32, 1)
+    let c = f.constant(32, 2)
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Branch { cond: pick, yes: 2, no: 3 }, []),
+        flow_block(.Branch { cond: done, yes: 4, no: 1 }, [.Store { addr, value: a }]),
+        flow_block(.Branch { cond: other, yes: 4, no: 1 }, [.Store { addr, value: c }]),
+        flow_block(flow_return(ir.NONE), [.Store { addr, value: a }]),
+    ]
+    let (_, tree) = structured(move f)
+    tree
+}
+
+test "only equivalent arm-local break tests become a common latch" {
+    let shared = split_latch(true)
+    assert shared[0] is .Loop { check: .After, body, .. } && body.len() == 1
+        && body[0] is .If { yes, no, .. } && yes.len() == 1 && no.len() == 1
+        && yes[0] is .Store { .. } && no[0] is .Store { .. }
+    let distinct = split_latch(false)
+    assert distinct[0] is .Loop { check: .Forever, body, .. } && body[0] is .If { yes, no, .. }
+        && yes[1] is .If { cond: x, .. } && no[1] is .If { cond: y, .. } && x != y
+}
+
+test "a forward skip keeps the stores on opposite sides of a short-circuit test" {
+    let f = ir.Func.new()
+    let addr = f.input(1, 64)
+    let first = f.input(2, 1)
+    let second = f.input(3, 1)
+    let a = f.constant(32, 1)
+    let c = f.constant(32, 2)
+    let final = f.constant(32, 3)
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Branch { cond: first, yes: 2, no: 3 }, []),
+        flow_block(.Branch { cond: second, yes: 4, no: 3 }, []),
+        flow_block(.Jump(5), [.Store { addr, value: c }]),
+        flow_block(.Jump(5), [.Store { addr, value: a }]),
+        flow_block(flow_return(ir.NONE), [.Store { addr, value: final }]),
+    ]
+    let (b, tree) = structured(move f)
+    assert tree.len() == 3 && tree[1] is .Store { value, .. } && value == final && tree[2] is .Return(_)
+    assert tree[0] is .If { cond, yes, no } && b.f.node(cond).op == .LogicalAnd
+        && b.f.node(cond).a == first && b.f.node(cond).b == second
+        && yes.len() == 1 && yes[0] is .Store { value: x, .. } && x == a
+        && no.len() == 1 && no[0] is .Store { value: y, .. } && y == c
+}
+
+test "distinct copies on two loop exits must not become an unconditional assignment" {
+    let f = ir.Func.new()
+    let addr = f.input(1, 64)
+    let first = f.input(2, 1)
+    let second = f.input(3, 1)
+    let a = f.constant(32, 1)
+    let c = f.constant(32, 2)
+    let result = f.phi(4, 4, 32)
+    f.phis[0].args = [a, c]
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Branch { cond: first, yes: 4, no: 2 }, []),
+        flow_block(.Branch { cond: second, yes: 4, no: 3 }, []),
+        flow_block(.Jump(1), [.Store { addr, value: a }]),
+        flow_block(flow_return(result), [.Store { addr, value: result }]),
+    ]
+    let (_, tree) = structured(move f)
+    assert tree[0] is .Loop { check: .Forever, body, .. }
+        && body[0] is .If { yes: left, .. } && left[0] is .Assign { value: x, .. } && x == a && left[1] is .Break
+        && body[1] is .If { yes: right, .. } && right[0] is .Assign { value: y, .. } && y == c && right[1] is .Break
+}
+
+priv fn fallthrough_switch(copies: bool) -> Vec<Tree> {
+    let f = ir.Func.new()
+    let key = f.input(1, 32)
+    let addr = f.input(2, 64)
+    let a = f.constant(32, 1)
+    let c = f.constant(32, 2)
+    let value = c
+    if copies {
+        value = f.phi(4, 4, 32)
+        f.phis[0].args = [c, a]
+    }
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Switch { value: key, cases: [
+            ir.Case { value: 10, block: 2 }, ir.Case { value: 11, block: 3 }, ir.Case { value: 12, block: 4 },
+        ], default: 5 }, []),
+        flow_block(.Jump(4), [.Store { addr, value: a }]),
+        flow_block(.Jump(5), [.Store { addr, value: key }]),
+        flow_block(.Jump(5), [.Store { addr, value }]),
+        flow_block(flow_return(ir.NONE), [.Store { addr, value: c }]),
+    ]
+    let (_, tree) = structured(move f)
+    tree
+}
+
+test "nonconsecutive cases can fall through unless dispatch assigns different phi values" {
+    let free = fallthrough_switch(false)
+    assert free[0] is .Switch { arms, .. } && arms[0].values[0] == 10 && arms[1].values[0] == 12
+        && arms[0].body.len() == 1 && arms[0].body[0] is .Store { .. } && arms[1].body[1] is .Break
+    let assigned = fallthrough_switch(true)
+    assert assigned[0] is .Switch { arms, .. } && arms[0].body[1] is .Assign { value: x, .. }
+        && arms[0].body[2] is .Goto(to) && arms[2].body[0] is .Assign { value: y, .. } && x != y
+        && arms[2].body[1] is .Label(label) && to == label && arms[2].body[2] is .Store { .. }
+}
+
+test "a repeated expression return still receives each edge's own phi value" {
+    let f = ir.Func.new()
+    let pick = f.input(1, 1)
+    let left = f.constant(32, 7)
+    let right = f.constant(32, 9)
+    let pair = f.phi(4, 2, 32)
+    f.phis[0].args = [left, right]
+    let value = f.un(.Neg, 32, pair)
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Branch { cond: pick, yes: 2, no: 3 }, []),
+        flow_block(.Jump(4), []),
+        flow_block(.Jump(4), []),
+        flow_block(flow_return(value), []),
+    ]
+    let (b, tree) = structured(move f)
+    assert tree[0] is .If { cond, yes, no } && cond == pick && no.is_empty()
+        && yes[0] is .Assign { to, value: x } && to == b.plan.variable[pair] && x == left
+        && yes[1] is .Return(first) && first == value
+    assert tree[1] is .Assign { to, value: y } && to == b.plan.variable[pair] && y == right
+        && tree[2] is .Return(second) && second == value
+}
+
+test "a switch continue must not be redirected through a new bottom test" {
+    let f = ir.Func.new()
+    let key = f.input(1, 32)
+    let addr = f.input(2, 64)
+    let done = f.input(3, 1)
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Switch { value: key, cases: [
+            ir.Case { value: 10, block: 1 }, ir.Case { value: 11, block: 2 },
+        ], default: 3 }, []),
+        flow_block(.Jump(3), [.Store { addr, value: key }]),
+        flow_block(.Branch { cond: done, yes: 4, no: 1 }, []),
+        flow_block(flow_return(ir.NONE), []),
+    ]
+    let (_, tree) = structured(move f)
+    assert tree[0] is .Loop { check: .Forever, body, .. } && body[0] is .Switch { arms, .. }
+        && arms[0].body[0] is .Continue && body[1] is .If { cond, yes, .. } && cond == done && yes[0] is .Break
+}
+
+test "matching latches compare the variables updated on their own paths" {
+    let f = ir.Func.new()
+    let choose = f.input(1, 1)
+    let addr = f.input(3, 64)
+    let pivot = f.load(addr, 32)
+    let low = f.phi(1, 4, 32)
+    let high = f.phi(1, 5, 32)
+    let one = f.constant(32, 1)
+    let start = f.constant(32, 0)
+    let end = f.constant(32, 10)
+    let more = f.bin(.Add, 32, pivot, one)
+    let less = f.bin(.Sub, 32, pivot, one)
+    let left = f.bin(.Slt, 1, high, more)
+    let right = f.bin(.Slt, 1, less, low)
+    f.phis[0].args = [start, more, low]
+    f.phis[1].args = [end, high, less]
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Branch { cond: choose, yes: 2, no: 3 }, [.Load(pivot)]),
+        flow_block(.Branch { cond: left, yes: 4, no: 1 }, []),
+        flow_block(.Branch { cond: right, yes: 4, no: 1 }, []),
+        flow_block(flow_return(ir.NONE), [.Store { addr, value: pivot }]),
+    ]
+    let (b, tree) = structured(move f)
+    assert tree[2] is .Loop { check: .After, cond, body, .. } && b.f.node(cond).op == .Sle
+        && body[1] is .If { yes, no, .. } && yes[0] is .Assign { to: a, value: x } && x == more
+        && no[0] is .Assign { to: c, value: y } && y == less
+        && b.plan.variable[b.f.node(cond).a] == a && b.plan.variable[b.f.node(cond).b] == c
+}
+
+test "a second loop exit skips a store without jumping back into the loop" {
+    let f = ir.Func.new()
+    let p = f.input(1, 64)
+    let done = f.input(2, 1)
+    let early = f.input(3, 1)
+    let step = f.constant(32, 1)
+    let normal = f.constant(32, 2)
+    let both = f.constant(32, 3)
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Branch { cond: done, yes: 4, no: 2 }, []),
+        flow_block(.Branch { cond: early, yes: 5, no: 3 }, []),
+        flow_block(.Jump(1), [.Store { addr: p, value: step }]),
+        flow_block(.Jump(5), [.Store { addr: p, value: normal }]),
+        flow_block(flow_return(ir.NONE), [.Store { addr: p, value: both }]),
+    ]
+    let (_, tree) = structured(move f)
+    assert tree[0] is .Loop { check: .Before, body, .. } && body.len() == 2
+        && body[0] is .If { cond, yes, .. } && cond == early && yes[0] is .Goto(5)
+        && body[1] is .Store { value, .. } && value == step
+    assert tree[1] is .Store { value: x, .. } && x == normal && tree[2] is .Label(5)
+        && tree[3] is .Store { value: y, .. } && y == both
+}
+
+test "a case can reach a shared store inside a switch without running it on other paths" {
+    let f = ir.Func.new()
+    let key = f.input(1, 32)
+    let addr = f.input(2, 64)
+    let some = f.constant(32, 17)
+    let all = f.constant(32, 19)
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Switch { value: key, cases: [
+            ir.Case { value: 0, block: 2 }, ir.Case { value: 1, block: 3 },
+            ir.Case { value: 2, block: 4 }, ir.Case { value: 3, block: 5 },
+        ], default: 6 }, []),
+        flow_block(.Jump(7), []), flow_block(.Jump(7), []),
+        flow_block(.Jump(8), []), flow_block(.Jump(8), []), flow_block(.Jump(8), []),
+        flow_block(.Jump(8), [.Store { addr, value: some }]),
+        flow_block(flow_return(ir.NONE), [.Store { addr, value: all }]),
+    ]
+    let (_, tree) = structured(move f)
+    let .Switch { arms, .. } = tree[0] else { assert false; return }
+    assert arms[0].body[0] is .Goto(7) && arms[1].body[0] is .Goto(7)
+    assert arms[2].body[0] is .Break && arms[3].body[0] is .Break
+    let tail = arms[arms.len() - 1]
+    assert !tail.is_default && tail.values.is_empty() && tail.body[0] is .Label(7)
+        && tail.body[1] is .Store { value, .. } && value == some
+    assert tree[1] is .Store { value, .. } && value == all
+}
+
+test "a jump through an empty return trampoline does not leave a label or duplicate a store" {
+    let f = ir.Func.new()
+    let pick = f.input(0, 1)
+    let left = f.input(1, 1)
+    let right = f.input(2, 1)
+    let addr = f.input(3, 64)
+    let value = f.constant(32, 7)
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Branch { cond: pick, yes: 2, no: 3 }, []),
+        flow_block(.Branch { cond: left, yes: 4, no: 5 }, []),
+        flow_block(.Branch { cond: right, yes: 4, no: 5 }, []),
+        flow_block(.Jump(6), []),
+        flow_block(.Jump(6), [.Store { addr, value }]),
+        flow_block(flow_return(value), []),
+    ]
+    let (_, tree) = structured(move f)
+    assert tree.len() == 3 && tree[0] is .If { cond, yes, no } && cond == pick
+        && yes[0] is .If { cond: x, yes: a, .. } && x == left && a[0] is .Return(v) && v == value
+        && no[0] is .If { cond: y, yes: c, .. } && y == right && c[0] is .Return(w) && w == value
+    assert tree[1] is .Store { value: stored, .. } && stored == value && tree[2] is .Return(result) && result == value
+}
+
+test "a nonreturning call is an early guard rather than an else around normal work" {
+    let f = ir.Func.new()
+    let invalid = f.input(1, 1)
+    let addr = f.input(2, 64)
+    let value = f.constant(32, 11)
+    let id = f.fresh(ir.Node { op: .Call, bits: 64, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: 0 })
+    f.calls.push(ir.Call { node: id, addr: 17, callee: .Direct(42), args: [], floats: [], certain: 0, certain_floats: 0, written: 0, passed_on: 0, registers: [], on_stack: [], words: 0, guard: ir.NONE })
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Branch { cond: invalid, yes: 2, no: 3 }, []),
+        flow_block(.Stop, [.Call(id)]),
+        flow_block(flow_return(value), [.Store { addr, value }]),
+    ]
+    let (_, tree) = structured(move f)
+    assert tree[0] is .If { cond, yes, no } && cond == invalid && no.is_empty()
+        && yes.len() == 1 && yes[0] is .NoReturn(call) && call == id
+    assert tree[1] is .Store { value: x, .. } && x == value && tree[2] is .Return(y) && y == value
+}
+
+test "a join at the end of a loop uses break, not a jump from a nested switch" {
+    let body: Vec<Tree> = [
+        .If { cond: 0, yes: [.Goto(7)], no: [.Goto(8)] },
+        .Switch { value: 1, arms: [Arm { values: [2], is_default: false, body: [.Goto(7)] }] },
+    ]
+    assert bind_breaks(mut body, 7, false) == 1
+    assert body[0] is .If { yes, no, .. } && yes[0] is .Break && no[0] is .Goto(8)
+    assert body[1] is .Switch { arms, .. } && arms[0].body[0] is .Goto(7)
+}
+
+test "switch exits shared by multiple cases leave the latch only on failure" {
+    let f = ir.Func.new()
+    let p = f.input(0, 64)
+    let key = f.input(1, 32)
+    let done = f.input(2, 1)
+    let first = f.input(3, 1)
+    let second = f.input(4, 1)
+    let success = f.constant(32, 5)
+    let failed = f.constant(32, 6)
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Branch { cond: done, yes: 5, no: 2 }, []),
+        flow_block(.Switch { value: key, cases: [ir.Case { value: 1, block: 3 }, ir.Case { value: 2, block: 4 }], default: 6 }, []),
+        flow_block(.Branch { cond: first, yes: 6, no: 1 }, []),
+        flow_block(.Branch { cond: second, yes: 6, no: 1 }, []),
+        flow_block(.Jump(6), [.Store { addr: p, value: success }]),
+        flow_block(flow_return(ir.NONE), [.Store { addr: p, value: failed }]),
+    ]
+    let (_, tree) = structured(move f)
+    let .Loop { body, .. } = tree[0] else { assert false; return }
+    let .Switch { arms, .. } = body[0] else { assert false; return }
+    assert arms[0].body[0] is .If { cond, yes, .. } && cond == first && yes[0] is .Break
+        && arms[0].body[1] is .Continue
+    assert arms[1].body[0] is .If { cond, yes, .. } && cond == second && yes[0] is .Break
+        && arms[1].body[1] is .Continue
+    assert arms[2].is_default && arms[2].body[0] is .Break && body[1] is .Goto(6)
+    assert tree[1] is .Store { value, .. } && value == success && tree[2] is .Label(6)
+}
+
+test "a single selected phi becomes a conditional value without changing either edge" {
+    let f = ir.Func.new()
+    let cond = f.input(0, 1)
+    let addr = f.input(1, 64)
+    let a = f.constant(32, 13)
+    let c = f.constant(32, 23)
+    let phi = f.phi(4, 1, 32)
+    f.phis[0].args = [a, c]
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Branch { cond, yes: 2, no: 3 }, []),
+        flow_block(.Jump(4), []),
+        flow_block(.Jump(4), []),
+        flow_block(flow_return(ir.NONE), [.Store { addr, value: phi }]),
+    ]
+    let (b, tree) = structured(move f)
+    let .Assign { to, value } = tree[0] else { assert false; return }
+    let n = b.f.node(value)
+    assert n.op == .Select && n.a == cond && n.b == a && n.c == c
+    assert tree[1] is .Store { value: written, .. } && b.plan.variable[written] == to
+}
+
+/// `while ((x = call()) < limit) *p = x;`, where an exception may leave the call through `chain`.
+priv fn call_loop(chain: u32) -> Vec<Tree> {
+    let f = ir.Func.new()
+    let addr = f.input(1, 64)
+    let limit = f.input(2, 64)
+    let id = f.fresh(ir.Node { op: .Call, bits: 64, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: 0 })
+    f.calls.push(ir.Call { node: id, addr: 17, callee: .Direct(42), args: [], floats: [], certain: 0, certain_floats: 0, written: 0, passed_on: 0, registers: [], on_stack: [], words: 0, guard: chain })
+    let done = f.bin(.Slt, 1, id, limit)
+    f.blocks = [
+        flow_block(.Jump(1), []),
+        flow_block(.Branch { cond: done, yes: 2, no: 3 }, [.Call(id)]),
+        flow_block(.Jump(1), [.Store { addr, value: id }]),
+        flow_block(flow_return(id), []),
+    ]
+    let (_, tree) = structured(move f)
+    tree
+}
+
+test "a call can feed the loop test unless an exception may leave it" {
+    let plain = call_loop(ir.NONE)
+    assert plain[0] is .Loop { check: .Before, guard: .Some(_), body, .. } && body.len() == 1 && body[0] is .Store { .. }
+    let guarded = call_loop(0)
+    assert guarded[0] is .Loop { check: .Forever, guard: .None, body, .. } && body[0] is .Assign { .. }
+}

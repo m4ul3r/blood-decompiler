@@ -224,6 +224,28 @@ struct pair { long a, b; };
 static KEEP struct pair make_pair(long x, long y) { struct pair p = { x + y, x - y }; return p; }
 //@ i64 use_pair i64 i64
 long use_pair(long x, long y) { struct pair p = make_pair(x, y); return p.a * 3 + p.b; }
+static KEEP int pull(int **p) { int v = **p; *p += 1; return v & 31; }
+//@ i32 pull_until i32*
+int pull_until(int *p) { int buffer[9], *q = buffer, c, sum = 0; for (int i = 0; i < 8; i++) buffer[i] = p[i]; buffer[8] = 0; while ((c = pull(&q)) != 0) sum = sum * 3 + c; return sum; }
+//@ i64 pair_until u8 i64
+long pair_until(unsigned char n, long y) { long x = n, v, sum = 0; while ((v = make_pair(x, -3).a) > 0) { sum += v ^ y; x -= 7; } return sum + v; }
+//@ i32 retry_switch u8* n
+int retry_switch(unsigned char *p, int n) {
+    int r = 0;
+    for (int i = 0; i < n; i++) {
+        switch (p[i] & 7) {
+        case 0: if (r > 90) goto failed; r += 5; break;
+        case 1: if (p[i] > 200) goto failed; r ^= 3; /* fall through */
+        case 2: r += 1; break;
+        case 5: if (i > 6) goto failed; p[i] = r; break;
+        default: r += p[i] & 1; break;
+        }
+    }
+    return r * 2;
+failed:
+    p[0] = 9;
+    return -r;
+}
 struct wide { long a, b, c, d; };
 static KEEP struct wide make_wide(int x) { struct wide w = { x, x * 2L, x * 3L, x * 4L }; return w; }
 //@ i64 use_wide i32
