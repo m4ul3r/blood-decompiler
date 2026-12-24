@@ -133,9 +133,9 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
 - To take something else for a function cuts the one around it in two, which is worse than to miss one. For
   `cfg/discover`, only calls, the startup code and what the file says are certain. Any other address is judged by the
   code from the last start before it up to the next one: if that jumps through a register and mentions the address, or
-  the table that holds it, this is a label. In an image at a fixed place, a number only counts as an address if code
-  ends before it. Where the file does not say where a function ends (`Function.estimated`), that moves when another
-  one is found behind it.
+  the table that holds it, this is a label. So is one at an odd place between two functions at multiples of 16. In an
+  image at a fixed place, a number only counts as an address if code ends before it. Where the file does not say where
+  a function ends (`Function.estimated`), that moves when another one is found behind it.
 - The x87 register stack is resolved while lifting, so `st(i)` is an ordinary variable. The control
   word is followed through loops; where it stays unknown, the instruction has no model.
 - `abi.Convention` says how the machines differ: registers, what calls keep, where arguments go. Code
@@ -222,6 +222,8 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
   most of those, only a tail jump goes to others, and Clang's code often has some next to a jump through a register,
   where they look like labels. Go's table of functions (`.gopclntab`) is not read. Parts that GCC moved away are not
   found, either: a jump there looks like a call of `g_2400()`.
+- Some labels in hand-written assembly count as functions: where the code puts the address of a label in a register and
+  jumps to code that several functions share, which then jumps back through the register. In `libdav1d` 34 do.
 - Cortex-M calls can miss arguments on the stack, without a note, in two cases. With `-Oz`, Clang moves code that
   stores them into functions of its own (`OUTLINED_FUNCTION_1`). And where the code also uses the address of
   that place, as to check how deep the stack is, the first of them can look like a local variable.
