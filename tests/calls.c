@@ -432,3 +432,14 @@ KEEP long method_address(int k, long a) {
 static long (*const by_kind[])(long) = { 0, 0, first_method, third_method, second_method };
 //@ i64 table_with_gaps i32 i64
 KEEP long table_with_gaps(int k, long a) { u32 kind = k & 7; if (kind - 2 >= 3) return -1; return by_kind[kind](a); }
+
+// Two words that an unknown function returns go on in the same registers, with another call in between.
+struct value { long kind; const long *at; };
+static KEEP struct value value_of(const long *p) { return (struct value){ p[0] & 7, p + 1 }; }
+static KEEP struct value next_value(struct value v) { return (struct value){ v.kind + v.at[0], v.at + 1 }; }
+static KEEP long joined_values(struct value a, struct value b) { return a.kind * 5 + a.at[0] + (b.kind ^ b.at[1]) * 3; }
+static struct value (*volatile make_value)(const long *) = value_of;
+static struct value (*volatile step_value)(struct value) = next_value;
+static long (*volatile join_values)(struct value, struct value) = joined_values;
+//@ i64 passes_values i64*
+KEEP long passes_values(const long *p) { struct value a = make_value(p), b = make_value(p + 2); a = step_value(a); return join_values(a, step_value(b)); }

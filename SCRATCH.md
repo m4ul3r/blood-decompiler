@@ -1,8 +1,9 @@
 # bloodcomp: working notes
 
-A disassembler and decompiler for x86-64 ELF files, written in Blood. The question it answers: can
-Blood carry such a tool? Yes. Whole programs, among them Python 3.12, git, Perl, OpenSSL and Vim,
-were decompiled to C, compiled again, and then did what the originals do.
+A disassembler and decompiler for x86-64 and ARM64 ELF files, written in Blood. The question it
+answers: can Blood carry such a tool? Yes. Whole programs, among them Python 3.12, git, Perl, OpenSSL
+and Vim, were decompiled to C, compiled again, and then did what the originals do. For ARM64, that
+goes for Bash, Perl, OpenSSL, SQLite and 85 more.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -25,8 +26,9 @@ blood build -o /tmp/bloodcomp
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,498 prototypes (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `learn` infers signatures over the call graph, `world` keeps them, `schedule` spreads the work over threads |
+| `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `emit/` | IR to C: control flow (`flow`, `tree`), variables (`plan`), `types`, `roles`, `expr`, `data`, whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `system.c` has system calls and threads' variables, `threads.c` atomics and spinning |
+| `tests/` | C functions for the round trip. `system.c` has system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
 
 ## Checks
@@ -39,6 +41,15 @@ tools/roundtrip.py --random 150 --seed 1 /tmp/bloodcomp       # the same on gene
 tools/instructions.py > i.c && tools/roundtrip.py --partial /tmp/bloodcomp i.c   # every vector instruction (--integer: the others)
 tools/libm.py /tmp/bloodcomp                                  # the math library, bit by bit
 tools/rebuild.py /tmp/bloodcomp /usr/bin/xxd -o /tmp/xxd --run 'xxd /etc/hostname'
+tools/check_helpers.py                                        # each helper compiles without the others
+```
+
+For ARM64, these need `gcc-aarch64-linux-gnu`, Clang and `qemu-aarch64`:
+
+```sh
+tools/roundtrip.py --arch arm64 /tmp/bloodcomp tests/*.c      # also with --random
+tools/arm64_instructions.py > i.c && tools/roundtrip.py --arch arm64 --builds 'gcc -O1' /tmp/bloodcomp i.c   # --vectors: NEON
+tools/rebuild.py /tmp/bloodcomp ROOT/usr/bin/xxd -o /tmp/xxd --root ROOT --run 'xxd /etc/hostname'   # ROOT has the libraries
 ```
 
 `roundtrip.py` tells "partial" (the output admits a gap) from "WRONG" (it looks complete and is
@@ -68,6 +79,14 @@ Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no
   into the same function, and a note says so.
 - The x87 register stack is resolved while lifting, so `st(i)` is an ordinary variable. The control
   word is followed through loops; where it stays unknown, the instruction has no model.
+- `abi.Convention` says how the machines differ: registers, what calls keep, where arguments go. Code
+  that asks for the machine itself is rare outside `lift/arm64*`, `arm64/` and `cfg/arm64`.
+- `ldxr` and `stxr` have no counterpart in C. `stxr` is a compare-and-swap with the value that the last
+  `ldxr` loaded, which differs only if another thread changes the value and then puts it back.
+- On ARM64, a vector register is a number, the lower half of one with 128 bits, or eight bytes. It
+  counts as a whole one if a function made both halves or uses both, not if it passes them on:
+  functions that call each other in circles would convince each other.
+- ARM64 units need `-fsigned-char -ffp-contract=off`, which their first lines say, too.
 - Nodes that nothing needs become 0, so nothing may find them by their old content (`Func.forget`).
 - Walks over expressions have to visit each node once. They are graphs, and grow exponentially when
   read as trees.
@@ -81,6 +100,10 @@ Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no
   `fsincos` and BCD.
 - `_Complex long double` results (two x87 values), and structures by value with more than 16 bytes
   that callers copy with AVX (they print a note).
+- ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
+  `cpy`/`set`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
+  middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
+- 32-bit ARM has no support yet.
 - Structures are not recovered: fields appear as `*(int32_t *)(p + 24)`. Names of variables are
   `v1`, `v2`.
 - C++ exceptions: landing pads are not connected to the code that throws.
