@@ -82,7 +82,17 @@ pub fn build(move f: ir.Func, move plan: Plan, move flow: Flow) -> (Builder, Vec
     (b, shaped)
 }
 
+/// Whether a jump to `return id` can as well be that statement: it has no effects and is short.
+priv fn Builder.is_repeatable(b: Builder, id: u32) -> bool {
+    if id == ir.NONE || b.plan.is_named(id) || b.f.node(id).is_fixed() { return true }
+    let sizes: Map<u32, u64> = Map.new()
+    let op = b.f.node(id).op
+    op.is_pure() && b.text_size(id, mut sizes) <= 3 && !touches_memory(b.f, b.plan, id) && !b.f.may_trap(b.f.resolve(id))
+}
+
 priv fn Builder.only_returns(b: Builder, block: u32) -> bool {
+    // The paths to it met before anything was returned.
+    if b.f.late_results.contains(b.f.blocks[block].addr) { return false }
     if b.flow.rank[block] == ir.NONE || b.flow.forward[block] < 2 || b.flow.loop_at[block] != ir.NONE { return false }
     let .Return { value, float, .. } = b.f.blocks[block].end else { return false }
     for s in b.f.blocks[block].stmts { if s is .Load(id) && !b.plan.live[b.f.resolve(id)] { continue }; return false }
@@ -529,7 +539,11 @@ priv fn Builder.push_loop(mut b: Builder, index: u32, move body: Vec<Tree>, mut 
             let stay = b.opposite(cond)
             if first != 0 { let _ = try made.remove(0) }
             let .Some(.If { yes: tail, .. }) = (try made.remove(0)).ok() else { return }
-            if guard.is_some() {
+            if guard is .Some((_, value)) && made.is_empty() && b.f.nodes[value].op != .Load {
+                // Nothing but the assignment happens each time.
+                let .Some((to, value)) = guard else { return }
+                out.push(.Loop { check: .After, cond: stay, index, guard: .None, init: [], step: [], body: [.Assign { to, value }] })
+            } else if guard.is_some() {
                 out.push(.Loop { check: .Before, cond: stay, index, guard, init: [], step: [], body: made })
             } else {
                 b.push_test_first(stay, index, move made, mut out)
@@ -823,7 +837,7 @@ priv fn Builder.return_labels(mut b: Builder, list: Vec<Tree>, next: Option<u32>
     for i in 0..list.len() {
         match list[list.len() - 1 - i] {
             .Return(id) => {
-                terminal = if id == ir.NONE || b.plan.is_named(id) || b.f.node(id).is_fixed() { .Some(id) } else { .None }
+                terminal = if b.is_repeatable(id) { .Some(id) } else { .None }
             }
             .Label(to) => {
                 if terminal is .Some(id) && b.pending.contains(to) {
@@ -886,17 +900,70 @@ priv fn Builder.shape(mut b: Builder, move list: Vec<Tree>) -> Vec<Tree> {
                     made.push(Arm { values, is_default, body: b.shape(move body) })
                 }
                 out.push(.Switch { value, arms: made })
+                share_switch_exit(mut out, .None)
             }
             .Label(to) => if b.pending.contains(to) {
                 b.close_join(to, mut out)
                 if b.pending.contains(to) { out.push(.Label(to)) }
             }
             .Goto(to) => if b.tails.get_cloned(to) is .Some(id) { out.push(.Return(id)) } else { out.push(.Goto(to)) }
-            .Return(id) => if !jumps(out) { out.push(.Return(id)) }
+            .Return(id) => if !jumps(out) { share_switch_exit(mut out, .Some(id)); out.push(.Return(id)) }
             other => out.push(other)
         }
     }
     out
+}
+
+/// If every `return` in the switch at the end of `list` is the same one, it can come after the switch
+/// just once. `next` is the return that follows already. Without one, nothing may reach the end of the
+/// switch as it is.
+priv fn share_switch_exit(mut list: Vec<Tree>, next: Option<u32>) {
+    if list.is_empty() { return }
+    let last = list.len() - 1
+    let common = next
+    let count: u64 = 0
+    let has_default = false
+    if list[last] is .Switch { arms, .. } {
+        for a in arms {
+            if a.is_default { has_default = true }
+            if next is .None && (!jumps(a.body) || breaks(a.body)) { return }
+            if !returns_only(a.body, mut common, mut count) { return }
+        }
+    }
+    if next is .None && !has_default { return }
+    let .Some(id) = common else { return }
+    if count < 2 { return }
+    let .Switch { value, arms } = std.mem.replace(mut list[last], Tree.Break) else { return }
+    for a in mut arms { return_to_break(mut a.body) }
+    list[last] = .Switch { value, arms }
+    if next is .None { list.push(.Return(id)) }
+}
+
+/// Whether all returns in `list` that a `break` could stand for are of `common`, which the first one sets.
+/// `count` is how many there are.
+priv fn returns_only(list: Vec<Tree>, mut common: Option<u32>, mut count: u64) -> bool {
+    for t in list {
+        match t {
+            .Return(id) => {
+                if common is .Some(other) { if other != id { return false } } else { common = .Some(id) }
+                count += 1
+            }
+            .If { yes, no, .. } => if !returns_only(yes, mut common, mut count) || !returns_only(no, mut common, mut count) { return false }
+            _ => ()
+        }
+    }
+    true
+}
+
+priv fn return_to_break(mut list: Vec<Tree>) {
+    for i in 0..list.len() {
+        if list[i] is .Return(_) { list[i] = .Break; continue }
+        if !(list[i] is .If { .. }) { continue }
+        let .If { cond, yes, no } = std.mem.replace(mut list[i], Tree.Break) else { continue }
+        return_to_break(mut yes)
+        return_to_break(mut no)
+        list[i] = .If { cond, yes, no }
+    }
 }
 
 /// A name can denote several different SSA values. Only compare the leaves as names; a
@@ -995,7 +1062,7 @@ priv fn Builder.push_if(mut b: Builder, test_node: u32, move left: Vec<Tree>, mo
     }
     // Guarded exits to the same place evaluate the second test only if the first failed.
     if no.is_empty() && !out.is_empty() && out[out.len() - 1] is .If { cond: first, yes: exits, no: rest }
-        && rest.is_empty() && same_exit(exits, yes) {
+        && rest.is_empty() && same_exit(exits, yes) && !(yes[0] is .Return(_)) {
         b.merge_exit(yes[0])
         cond = b.f.fresh(ir.Node { op: .LogicalOr, bits: 1, a: first, b: cond, c: ir.NONE, imm: 0 })
         out.truncate(out.len() - 1)

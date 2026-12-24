@@ -2,31 +2,62 @@
 /// does not change which words a call passes, or which registers it clobbers.
 namespace emit
 
-/// An integer argument in ABI order, or the integer result of a function.
+/// An integer argument in ABI order, or the integer result of a function. With `inner`, any word that this
+/// points to.
 @derive(Copy, Eq, Hash)
-priv struct Port { addr: u64, index: u64 }
+priv struct Port { addr: u64, index: u64, inner: bool }
 priv const RESULT: u64 = std.u64.MAX
+
+priv fn port_of(addr: u64, index: u64) -> Port { Port { addr, index, inner: false } }
+priv fn Port.inside(p: Port) -> Port { Port { inner: true, ..p } }
 
 /// An opaque pointer can acquire a pointee later. Conflicting observations
 /// cannot: a record accessed at several widths is not an array of any one of them.
 @derive(Copy, Eq)
-priv enum Pointer { Opaque, Field(u8), Element(Type), Mixed }
+priv enum Pointer {
+    Opaque, Field(u8), Element(Type), Mixed
+    /// A structure of the C library.
+    Named(Type)
+    /// Several of those.
+    Unclear
+}
 
 pub struct Prototypes {
     priv known: Map<Port, Pointer>
+    /// The library functions that `known` has.
+    priv asked: Set<u64> = Set.new()
+    priv word: u8 = 64
     priv narrow: Map<u64, Type> = Map.new()
     priv defined: Map<u64, Vec<Type>> = Map.new()
+    /// Parameters that are 32 bits wide, although functions pass on whole registers. See `find_short`.
+    priv short: Set<Port> = Set.new()
+    /// Parameters for which all known callers pass 0 or 1.
+    priv truths: Set<Port> = Set.new()
+    /// How many bytes from the address in a parameter the function looks at. See `find_reach`.
+    priv reach: Map<Port, u64> = Map.new()
 }
 
 priv fn meet(a: Pointer, b: Pointer) -> Pointer {
     if a == b || b == .Opaque { return a }
     if a == .Opaque { return b }
+    if a == .Unclear || b == .Unclear { return .Unclear }
+    // Whoever wrote the header knew better than anyone who looks at single words.
+    if a is .Named(_) { return if b is .Named(_) { .Unclear } else { a } }
+    if b is .Named(_) { return b }
     // A displaced access by itself does not establish an array element.
     // It can, however, rule one out when the observed widths disagree.
     if a is .Field(bits) && b is .Element(t) && t.of_bits == bits { return b }
     if b is .Field(bits) && a is .Element(t) && t.of_bits == bits { return a }
+    if a is .Element(x) && b is .Element(y) && x.of_bits == y.of_bits && x.of != .Float && y.of != .Float {
+        // Bytes that something takes for text are that, whatever else looks at them.
+        let picks_left = if x.of_bits == 8 { x.of == .Int } else { rank(x.of) > rank(y.of) }
+        return .Element(if picks_left { x } else { y })
+    }
     .Mixed
 }
+
+/// Of two types of one width that a pointer may point to, the one with the higher number says more.
+priv fn rank(of: Sort) -> u8 { match of { .Uint => 1, .Pointer => 2, .Text => 3, _ => 0 } }
 
 priv fn Prototypes.observe(mut p: Prototypes, port: Port, fact: Pointer) -> bool {
     let value = fact
@@ -38,12 +69,30 @@ priv fn Prototypes.observe(mut p: Prototypes, port: Port, fact: Pointer) -> bool
     true
 }
 
-/// Never reinterpret a narrow integer, floating-point value or aggregate.
+/// Never reinterpret a narrow integer, floating-point value or aggregate. A pointer only gets a type that says
+/// more than its own.
 fn Prototypes.refine(p: Prototypes, addr: u64, index: u64, word: u8, original: Type) -> Type {
-    if !original.is_integer() || original.bits != word || p.known.len() == 0 { return original }
-    let .Some(fact) = p.known.get_cloned(Port { addr, index }) else { return original }
-    let t = if fact is .Element(element) { element } else { pointer_to(.Void, 0) }
-    Type { bits: word, ..t }
+    if original.bits != word && original.sort != .Pointer { return original }
+    if !(original.is_integer() || original.sort == .Pointer) || original.is_text() || p.known.len() == 0 { return original }
+    let known = if p.pointee(addr, index) is .Some(t) { Option.Some(Type { bits: word, ..t }) } else { Option<Type>.None }
+    if original.is_integer() { return known ?? (if p.known.contains(port_of(addr, index)) { Type { bits: word, ..pointer_to(.Void, 0) } } else { original }) }
+    let .Some(t) = known else { return original }
+    let is_vague = original.of == .Void || (t.of == .Text && (original.of == .Int || original.of == .Uint) && original.of_bits == word)
+    if t.of == .Named || is_vague { t } else { original }
+}
+
+/// What integer parameter or result `index` of the function at `addr` is, as far as it is known to be the
+/// address of something of one type.
+fn Prototypes.pointee(p: Prototypes, addr: u64, index: u64) -> Option<Type> {
+    let t = match p.known.get_cloned(port_of(addr, index))? {
+        .Named(t) => t
+        .Element(t) => {
+            let is_word = t.of_bits == p.word && (t.of == .Int || t.of == .Uint)
+            if is_word && p.known.get_cloned(port_of(addr, index).inside()) is .Some(.Element(to)) && to.of_bits == 8 { pointer_to(.Text, p.word) } else { t }
+        }
+        _ => return .None
+    }
+    .Some(Type { bits: p.word, ..t })
 }
 
 /// An explicitly emitted callee has stronger local evidence than the raw
@@ -59,13 +108,14 @@ pub fn Prototypes.remember(mut p: Prototypes, ready: Prepared) {
 
 pub fn Prototypes.parameter(p: Prototypes, addr: u64, position: u64, integer: u64, word: u8, original: Type) -> Type {
     if p.defined.get_view(addr) is .Some(params) && position < params.len() { return params[position] }
+    if original.is_integer() && p.short.contains(port_of(addr, integer)) { return int_type(32) }
     p.refine(addr, integer, word, original)
 }
 
 /// A pointer use is stronger evidence than a partial register write.
 fn Prototypes.narrow_result(p: Prototypes, addr: u64) -> Option<Type> {
     let t = p.narrow.get_cloned(addr)?
-    if p.known.contains(Port { addr, index: RESULT }) { .None } else { .Some(t) }
+    if p.known.contains(port_of(addr, RESULT)) { .None } else { .Some(t) }
 }
 
 fn Prototypes.result(p: Prototypes, addr: u64, word: u8, original: Type) -> Type {
@@ -73,48 +123,61 @@ fn Prototypes.result(p: Prototypes, addr: u64, word: u8, original: Type) -> Type
     p.refine(addr, RESULT, word, original)
 }
 
-/// A use of a parameter or call result without loss of bits. An index or
+/// A use of a parameter or call result without loss of bits, or of a word that one of these points to. An index or
 /// displacement is not itself a pointer. For sums of two unscaled registers
 /// there is no way to choose, so do not export the local printer's guess.
 priv fn source(w: lift.World, lifted: lift.Lifted, addr: u64, raw: u32) -> Option<Port> {
+    if raw == ir.NONE { return .None }
     let c = w.convention
     let f: view ir.Func = lifted.f
     let n = f.node(raw)
     if n.bits != c.word { return .None }
     if n.op == .Input {
-        if c.int_index(n.imm) is .Some(index) { return .Some(Port { addr, index }) }
+        if c.int_index(n.imm) is .Some(index) { return .Some(port_of(addr, index)) }
         if n.imm >= lift.SLOTS.to_u64() && n.imm - lift.SLOTS.to_u64() < lifted.slots.len() {
             let slot = lifted.slots[n.imm - lift.SLOTS.to_u64()]
-            if c.stack_index(slot.offset) is .Some(k) { return .Some(Port { addr, index: c.int_count + k }) }
+            if c.stack_index(slot.offset) is .Some(k) { return .Some(port_of(addr, c.int_count + k)) }
         }
     }
     if n.op == .Call && f.calls[n.imm].callee is .Direct(to) && w.found.get_view(to) is .Some(s) && !s.pair && !s.result.is_float() && s.result.bits() == c.word {
-        return .Some(Port { addr: to, index: RESULT })
+        return .Some(port_of(to, RESULT))
+    }
+    if n.op == .Load {
+        let base = base_inside_address(f, n.a)
+        if base == ir.NONE || f.nodes[base].op == .Load { return .None }
+        return .Some(source(w, lifted, addr, base)?.inside())
     }
     .None
 }
+
+/// The value that an address in memory is counted from, without telling two plain registers apart.
+priv fn base_inside_address(f: ir.Func, at: u32) -> u32 {
+    let base = f.resolve(at)
+    if f.nodes[base].op == .Add && f.as_const(f.nodes[base].b) is .Some(_) { base = f.resolve(f.nodes[base].a) }
+    let n = f.nodes[base]
+    if n.op != .Add { return base }
+    let left = is_widened(f, n.a)
+    if left == is_widened(f, n.b) { ir.NONE } else if left { f.resolve(n.b) } else { f.resolve(n.a) }
+}
+
+/// Whether this can only be an index.
+priv fn is_widened(f: ir.Func, id: u32) -> bool { match f.node(id).op { .Mul | .Zext | .Sext => true, _ => false } }
 
 priv fn Prototypes.access(mut p: Prototypes, w: lift.World, lifted: lift.Lifted, addr: u64, at: u32, bits: u8, observed: Sort) {
     let valid = observed != .Void && (bits == 8 || bits == 16 || bits == 32 || bits == 64)
     let fact = if valid { Pointer.Element(pointer_to(observed, bits)) } else { Pointer.Mixed }
     let f: view ir.Func = lifted.f
-    let base = at
-    let n = f.node(base)
+    let n = f.node(at)
     if n.op == .Add && f.as_const(n.b) is .Some(k) {
-        base = n.a
-        n = f.node(base)
+        n = f.node(n.a)
         if k != 0 && valid {
             fact = if k % (bits.to_u64() / 8) == 0 { Pointer.Field(bits) } else { Pointer.Mixed }
         }
     }
+    let base = base_inside_address(f, at)
+    if base == ir.NONE { return }
     if n.op == .Add {
-        let a = f.node(n.a)
-        let b = f.node(n.b)
-        let left = a.op == .Mul || a.op == .Zext || a.op == .Sext
-        let right = b.op == .Mul || b.op == .Zext || b.op == .Sext
-        if left == right { return }
-        base = if left { n.b } else { n.a }
-        let index = if left { a } else { b }
+        let index = f.node(if f.resolve(n.a) == base { n.b } else { n.a })
         let scale = if index.op == .Mul { f.as_const(index.b) ?? 0 } else { 1 }
         if scale != bits.to_u64() / 8 { fact = .Mixed }
     }
@@ -157,43 +220,151 @@ priv fn Prototypes.arguments(mut p: Prototypes, w: lift.World, lifted: lift.Lift
     for kind in kinds {
         if kind.is_float() { continue }
         if k >= call.args.len() { break }
-        if (kind == .Pointer || kind == .Text) && source(w, lifted, addr, call.args[k]) is .Some(arg) {
-            p.observe(arg, if kind == .Text { .Element(pointer_to(.Int, 8)) } else { .Opaque })
+        if kind == .Pointer || kind == .Text {
+            for id in alternatives(lifted.f, call.args[k]) {
+                if source(w, lifted, addr, id) is .Some(arg) { let _ = p.observe(arg, if kind == .Text { .Element(pointer_to(.Int, 8)) } else { .Opaque }) }
+            }
         }
         k += 1
     }
     k
 }
 
+/// What facts flow along: from parameters to what callers pass, what callers pass that is a parameter or a result
+/// itself, and what they show without that.
+priv struct Links {
+    up: Map<Port, Vec<Port>>
+    passed: Map<Port, Vec<Port>>
+    facts: Map<Port, Option<Pointer>>
+    /// Parameters for which some caller passes something that could be anything.
+    unsure: Set<Port>
+    /// Whether all analyzed callers pass nothing but 0 or 1.
+    truths: Map<Port, bool>
+}
+
+/// The values that `id` is one of, if the code picks one of several.
+priv fn alternatives(f: ir.Func, id: u32) -> Vec<u32> {
+    let n = f.node(id)
+    if n.op != .Select { return [f.resolve(id)] }
+    [f.resolve(n.b), f.resolve(n.c)]
+}
+
+/// The address that a node stands for. Firmware is always in the same place, so there these are plain numbers.
+pub fn address_in(w: lift.World, n: ir.Node) -> Option<u64> {
+    if n.op == .Address { return .Some(n.imm) }
+    if n.op == .Const && w.image.machine == .Thumb && n.bits == 32 && n.imm >= 0x400 && w.image.segment_at(n.imm).is_some() { .Some(n.imm) } else { .None }
+}
+
+/// Whether the lowest byte of an argument can only be 0 or 1.
+priv fn Prototypes.is_truth(p: Prototypes, f: ir.Func, id: u32) -> bool {
+    if f.possible_bits(id, 6) & 0xff & ~1u64 == 0 { return true }
+    let n = f.nodes[f.bare(id)]
+    n.op == .Call && f.calls[n.imm].callee is .Direct(to) && p.narrow.get_cloned(to) == .Some(uint_type(1))
+}
+
 /// An address passed at a fixed position can identify a parameter that the
 /// callee only forwards or saves. A nonzero integer literal in the same slot
 /// rules out this inference, in either visitation order. Null is neutral.
-priv fn supplied(w: lift.World, f: ir.Func, port: Port, id: u32, mut facts: Map<Port, Option<Pointer>>) {
+priv fn Prototypes.supplied(p: Prototypes, w: lift.World, f: ir.Func, frames: Map<i64, Pointer>, port: Port, id: u32, mut links: Links) {
     let n = f.node(id)
     if n.bits != w.convention.word { return }
-    let fact = match n.op {
-        .Frame => Pointer.Opaque
-        .Address => if w.clear_text_at(n.imm).is_some() { Pointer.Element(pointer_to(.Int, 8)) } else { Pointer.Opaque }
-        .Const if n.imm != 0 => { facts.insert(port, .None); return }
-        .Call => {
-            let .Direct(to) = f.calls[n.imm].callee else { return }
-            if w.found.contains(to) { return }
-            let .Some(sig) = w.signature(to) else { return }
-            match sig.result {
-                .Text => Pointer.Element(pointer_to(.Int, 8))
-                .Pointer => Pointer.Opaque
-                _ => return
-            }
-        }
-        _ => return
+    if n.op == .Const && n.imm != 0 && address_in(w, n) is .None { links.facts.insert(port, .None); return }
+    let fact = if n.op == .Frame { frames.get_cloned(n.imm.to_i64()) ?? .Opaque } else if p.origin(w, f, id) is .Some(from) { from } else {
+        if n.op != .Const { let _ = links.unsure.insert(port) }
+        return
     }
-    let .Some(old) = facts.get_cloned(port) ?? Option.Some(Pointer.Opaque) else { return }
-    facts.insert(port, .Some(meet(old, fact)))
+    let .Some(shown) = links.facts.get_cloned(port) else { links.facts.insert(port, .Some(fact)); return }
+    if shown is .Some(old) { links.facts.insert(port, .Some(agree(old, fact))) }
+}
+
+/// What `id` points to, if where it comes from shows that it is an address.
+priv fn Prototypes.origin(p: Prototypes, w: lift.World, f: ir.Func, id: u32) -> Option<Pointer> {
+    let n = f.node(id)
+    if address_in(w, n) is .Some(at) { return .Some(if w.clear_text_at(at).is_some() { Pointer.Element(pointer_to(.Int, 8)) } else { Pointer.Opaque }) }
+    match n.op {
+        .Frame => .Some(.Opaque)
+        .Load => {
+            let .Address = f.node(n.a).op else { return .None }
+            let at = f.node(n.a).imm
+            let .Some(t) = known_data(w.label(at)) else { return .None }
+            if w.image.extern_start(at) != .Some(at) { return .None }
+            .Some(if t.of == .Named { .Named(t) } else { .Element(t) })
+        }
+        .Call => {
+            let .Direct(to) = f.calls[n.imm].callee else { return .None }
+            if w.found.contains(to) { return .None }
+            let sig = w.signature(to)?
+            if sig.result == .Text { return .Some(.Element(pointer_to(.Int, 8))) }
+            if sig.result != .Pointer { return .None }
+            for (position, pointee) in w.pointees_at(to) { if position == 0 { return .Some(fact_of(type_of_pointee(pointee, p.word))) } }
+            .Some(.Opaque)
+        }
+        _ => .None
+    }
+}
+
+priv fn fact_of(t: Type) -> Pointer { if t.of == .Named { .Named(t) } else { .Element(t) } }
+
+/// Takes in what the headers say about a library function.
+priv fn Prototypes.learn_library(mut p: Prototypes, w: lift.World, to: u64, sig: abi.Signature) {
+    if !p.asked.insert(to) { return }
+    for (position, pointee) in w.pointees_at(to) {
+        let index = RESULT
+        if position > 0 {
+            index = 0
+            for kind in sig.params.view_of()[..position - 1] { if !kind.is_float() { index += 1 } }
+        }
+        let _ = p.observe(port_of(to, index), fact_of(type_of_pointee(pointee, p.word)))
+    }
+}
+
+/// The kinds of the arguments that a format calls for in `call` of a function with `sig`. Functions of the
+/// program count as well, if the last parameter with a name gets such a text.
+fn format_kinds(w: lift.World, f: ir.Func, call: ir.Call, sig: abi.Signature) -> Option<Vec<abi.Kind>> {
+    let position = sig.format.to_u64()
+    if position == 0 {
+        if !sig.open || sig.beyond { return .None }
+        for k in sig.params { if !k.is_float() { position += 1 } }
+    }
+    if position == 0 || position > call.args.len() { return .None }
+    let format = w.text_at(f.as_fixed(call.args[position - 1])?)?
+    let kinds = abi.format_arguments(format, sig.scans)?
+    if kinds.is_empty() { .None } else { .Some(kinds) }
+}
+
+/// What a format makes of integer argument `k` of `call`, if that comes after those with a name.
+fn extra_kind(w: lift.World, f: ir.Func, call: ir.Call, k: u64) -> Option<abi.Kind> {
+    let .Direct(to) = call.callee else { return .None }
+    let sig = w.signature(to)?
+    let next: u64 = 0
+    for kind in sig.params { if !kind.is_float() { next += 1 } }
+    if k < next { return .None }
+    for kind in format_kinds(w, f, call, sig)? {
+        if kind.is_float() { continue }
+        if next == k { return .Some(kind) }
+        next += 1
+    }
+    .None
+}
+
+/// Whether `call` takes its integer argument `k` as the address of text.
+fn Prototypes.takes_text(p: Prototypes, w: lift.World, f: ir.Func, call: ir.Call, k: u64) -> bool {
+    let .Direct(to) = call.callee else { return false }
+    if p.pointee(to, k) is .Some(t) { return t.is_text() }
+    if extra_kind(w, f, call, k) is .Some(kind) { return kind == .Text }
+    let .Some(sig) = w.signature(to) else { return false }
+    let index: u64 = 0
+    for kind in sig.params {
+        if kind.is_float() { continue }
+        if index == k { return kind == .Text }
+        index += 1
+    }
+    false
 }
 
 /// Transfer requirements from formal parameters to actual arguments. Results
 /// flow the other way: returning the very same word forwards its type.
-priv fn Prototypes.collect(mut p: Prototypes, w: lift.World, addr: u64, lifted: lift.Lifted, mut links: Map<Port, Vec<Port>>, mut facts: Map<Port, Option<Pointer>>) {
+priv fn Prototypes.collect(mut p: Prototypes, w: lift.World, addr: u64, lifted: lift.Lifted, mut links: Links) {
     let f: view ir.Func = lifted.f
     let live = f.live()
     let numeric = load_types(f, live)
@@ -205,12 +376,31 @@ priv fn Prototypes.collect(mut p: Prototypes, w: lift.World, addr: u64, lifted: 
                 let n = f.node(value)
                 let number = n.makes_number() || (n.op == .CallExtra && ir.extra_of(n) == .Float)
                 p.access(w, lifted, addr, at, n.bits, if number { .Float } else { .Int })
+                // What it puts there shows what the caller finds.
+                if source(w, lifted, addr, base_inside_address(f, at)) is .Some(place) && !place.inner && p.origin(w, f, value) is .Some(fact) && fact != .Opaque { let _ = p.observe(place.inside(), fact) }
             }
         }
         if b.end is .Return { value, .. } && value != ir.NONE && !f.is_const(value, 0) {
             let id = f.resolve(value)
             if returned is .Some(other) && other != id { agrees = false }
             returned = .Some(id)
+        }
+    }
+    // What library functions put into memory on the stack.
+    let frames: Map<i64, Pointer> = Map.new()
+    for call in f.calls {
+        let .Direct(to) = call.callee else { continue }
+        if call.node == ir.NONE || w.found.contains(to) || !live[f.resolve(call.node)] { continue }
+        let is_there = false
+        for a in call.args { if f.node(a).op == .Frame { is_there = true } }
+        let .Some(sig) = (if is_there { w.signature(to) } else { Option<abi.Signature>.None }) else { continue }
+        p.learn_library(w, to, sig)
+        for k in 0..call.args.len() {
+            let n = f.node(call.args[k])
+            if n.op != .Frame { continue }
+            let .Some(.Named(t)) = p.known.get_cloned(port_of(to, k)) else { continue }
+            let fact = meet(frames.get_cloned(n.imm.to_i64()) ?? .Opaque, .Named(t))
+            frames.insert(n.imm.to_i64(), fact)
         }
     }
     for i in 0..f.nodes.len() {
@@ -225,27 +415,39 @@ priv fn Prototypes.collect(mut p: Prototypes, w: lift.World, addr: u64, lifted: 
             for kind in sig.params {
                 if kind.is_float() { continue }
                 if k >= call.args.len() { break }
+                let formal = port_of(to, k)
+                if kind.bits() <= 32 || w.convention.word == 32 || kind == .Long {
+                    let holds = p.is_truth(f, call.args[k])
+                    // What a function passes to itself only shows what it cannot be.
+                    if !holds { links.truths.insert(formal, false) } else if to != addr && !links.truths.contains(formal) { links.truths.insert(formal, true) }
+                }
                 if kind.bits() == w.convention.word && (k >= w.convention.int_count || (sig.ignored >> k) & 1 == 0) {
-                    let formal = Port { addr: to, index: k }
-                    if source(w, lifted, addr, call.args[k]) is .Some(arg) { links.push_entry(formal, arg) }
-                    else { supplied(w, f, formal, call.args[k], mut facts) }
+                    for id in alternatives(f, call.args[k]) {
+                        if source(w, lifted, addr, id) is .Some(arg) {
+                            pass_on(formal, arg, mut links.up)
+                            pass_on(formal, arg, mut links.passed)
+                        } else { p.supplied(w, f, frames, formal, id, mut links) }
+                    }
                 }
                 k += 1
             }
+            if format_kinds(w, f, call, sig) is .Some(kinds) { let _ = p.arguments(w, lifted, addr, call, k, kinds) }
             continue
         }
         let .Some(sig) = w.signature(to) else { continue }
+        p.learn_library(w, to, sig)
         let k = p.arguments(w, lifted, addr, call, 0, sig.params)
-        if sig.format > 0 && sig.format.to_u64() <= k && f.as_fixed(call.args[sig.format - 1]) is .Some(at) && w.text_at(at) is .Some(format) && abi.format_arguments(format, sig.scans) is .Some(kinds) {
-            let _ = p.arguments(w, lifted, addr, call, k, kinds)
+        for at in 0..k {
+            for id in alternatives(f, call.args[at]) { if source(w, lifted, addr, id) is .Some(arg) { pass_on(port_of(to, at), arg, mut links.up) } }
         }
+        if format_kinds(w, f, call, sig) is .Some(kinds) { let _ = p.arguments(w, lifted, addr, call, k, kinds) }
     }
     if agrees && returned is .Some(id) {
-        let result = Port { addr, index: RESULT }
-        if source(w, lifted, addr, id) is .Some(port) { links.push_entry(port, result) }
+        let result = port_of(addr, RESULT)
+        if source(w, lifted, addr, id) is .Some(port) { pass_on(port, result, mut links.up) }
         else if f.nodes[id].op == .Address { let _ = p.observe(result, .Opaque) }
         else if f.nodes[id].op == .Call && f.calls[f.nodes[id].imm].callee is .Direct(to) && w.signature(to) is .Some(s) {
-            if s.result == .Pointer { let _ = p.observe(result, .Opaque) }
+            if s.result == .Pointer { let _ = p.observe(result, p.known.get_cloned(port_of(to, RESULT)) ?? .Opaque) }
             if s.result == .Text { let _ = p.observe(result, .Element(pointer_to(.Int, 8))) }
         }
     }
@@ -254,15 +456,23 @@ priv fn Prototypes.collect(mut p: Prototypes, w: lift.World, addr: u64, lifted: 
 /// Work on the finished IR while all callees are still available. The facts
 /// are monotone, including around recursion; a cycle is not evidence by itself.
 pub fn prototypes(w: lift.World) -> Prototypes {
-    let p = Prototypes { known: Map.new() }
+    let p = Prototypes { known: Map.new(), word: w.convention.word }
     if w.is_exact { return p }
     p.narrow = narrow_results(w)
-    let links: Map<Port, Vec<Port>> = Map.new()
-    let facts: Map<Port, Option<Pointer>> = Map.new()
-    w.finished.for_each { addr, finished => p.collect(w, addr, finished.lifted, mut links, mut facts) }
-    facts.for_each { port, fact => if fact is .Some(value) { let _ = p.observe(port, value) } }
-    p.spread(links)
+    p.find_facts(w)
+    p.find_short(w)
+    p.find_reach(w)
     p
+}
+
+priv fn Prototypes.find_facts(mut p: Prototypes, w: lift.World) {
+    let links = Links { up: Map.new(), passed: Map.new(), facts: Map.new(), unsure: Set.new(), truths: Map.new() }
+    w.finished.for_each { addr, finished => p.collect(w, addr, finished.lifted, mut links) }
+    // At least it is an address if somebody passes that of a structure.
+    links.facts.for_each { port, fact => if fact is .Some(value) { let _ = p.observe(port, if value is .Named(_) { .Opaque } else { value }) } }
+    p.spread(links.up)
+    p.hand_down(links)
+    links.truths.for_each { port, holds => if holds && !p.known.contains(port) && w.sees_callers(port.addr) { let _ = p.truths.insert(port) } }
 }
 
 priv fn Prototypes.spread(mut p: Prototypes, links: Map<Port, Vec<Port>>) {
@@ -272,6 +482,49 @@ priv fn Prototypes.spread(mut p: Prototypes, links: Map<Port, Vec<Port>>) {
         let .Some(targets) = links.get_view(from) else { continue }
         for to in targets.view_of() { if p.observe(to, fact) { work.push(to) } }
     }
+}
+
+/// Gives parameters the types of what callers pass, where a function does not show enough itself. That only goes
+/// for this function: another caller may well pass it something else, as with those that free memory.
+priv fn Prototypes.hand_down(mut p: Prototypes, links: Links) {
+    let given: Map<Port, Pointer> = Map.new()
+    let ports = links.passed.keys()
+    for port in links.facts.keys_view() { if !links.passed.contains(port) { ports.push(port) } }
+    loop {
+        let is_new = false
+        for port in ports {
+            if given.contains(port) { continue }
+            let all = Option<Pointer>.None
+            if links.facts.get_cloned(port) is .Some(shown) { if shown is .None { continue }; all = shown }
+            let is_complete = !links.unsure.contains(port)
+            if links.passed.get_view(port) is .Some(sources) {
+                for from in sources.view_of() {
+                    let fact = if p.known.get_cloned(from) is .Some(k) { k } else if given.get_cloned(from) is .Some(k) { k } else { is_complete = false; continue }
+                    all = .Some(if all is .Some(other) { agree(other, fact) } else { fact })
+                }
+            }
+            let own = p.known.get_cloned(port) ?? .Opaque
+            let fits = match all ?? .Opaque {
+                .Named(_) => is_complete && !(own is .Named(_)) && own != .Unclear
+                .Element(t) => t.of_bits == 8 && own == .Opaque
+                _ => false
+            }
+            if fits { given.insert(port, all ?? .Opaque); is_new = true }
+        }
+        if !is_new { break }
+    }
+    given.for_each { port, fact => p.known.insert(port, fact) }
+}
+
+/// What two callers show together. A structure only counts if they agree on it.
+priv fn agree(a: Pointer, b: Pointer) -> Pointer {
+    if a != b && (a is .Named(_) || b is .Named(_)) { .Opaque } else { meet(a, b) }
+}
+
+/// Notes that whatever `from` turns out to point to, `to` does as well.
+priv fn pass_on(from: Port, to: Port, mut links: Map<Port, Vec<Port>>) {
+    links.push_entry(from, to)
+    if !from.inner && !to.inner { links.push_entry(from.inside(), to.inside()) }
 }
 
 test "a floating conversion and an integer use of one load do not pick a type by order" {
@@ -302,11 +555,11 @@ test "a mixed-width pointer stays opaque even after seeing a third use" {
 }
 
 test "recursive calls transmit but cannot invent a pointer or widen a narrow argument" {
-    let caller = Port { addr: 10, index: 1 }
-    let callee = Port { addr: 20, index: 0 }
+    let caller = port_of(10, 1)
+    let callee = port_of(20, 0)
     let links: Map<Port, Vec<Port>> = Map.new()
     links.insert(caller, [callee])
-    links.insert(callee, [caller, Port { addr: 10, index: RESULT }])
+    links.insert(callee, [caller, port_of(10, RESULT)])
     let p = Prototypes { known: Map.new() }
     p.spread(links)
     assert p.result(10, 64, int_type(64)) == int_type(64)
@@ -316,4 +569,33 @@ test "recursive calls transmit but cannot invent a pointer or widen a narrow arg
     assert p.refine(10, 1, 64, int_type(32)) == int_type(32)
     assert p.result(10, 32, int_type(32)).bits == 32
     assert p.result(10, 32, int_type(32)).of_bits == 16
+}
+
+test "what one caller passes does not spread to the others, and structures need all of them to agree" {
+    let file = Pointer.Named(pointer_to_structure(abi.FILE))
+    let other = Pointer.Named(pointer_to_structure(abi.FILE + 1))
+    let (close, opened, free, buffer) = (port_of(10, 0), port_of(20, RESULT), port_of(30, 0), port_of(40, 0))
+    for (second, agrees) in [(file, true), (other, false), (Pointer.Opaque, false)] {
+        let p = Prototypes { known: Map.new() }
+        let links = Links { up: Map.new(), passed: Map.new(), facts: Map.new(), unsure: Set.new(), truths: Map.new() }
+        p.observe(opened, file)
+        p.observe(buffer, second)
+        pass_on(close, opened, mut links.passed)
+        pass_on(free, opened, mut links.passed)
+        pass_on(free, buffer, mut links.passed)
+        p.hand_down(links)
+        assert p.refine(10, 0, 64, int_type(64)) == pointer_to_structure(abi.FILE)
+        assert (p.refine(30, 0, 64, int_type(64)).of == .Named) == agrees
+        assert p.known.get(buffer)? == second
+    }
+}
+
+test "an array of texts needs words that lead to bytes" {
+    let p = Prototypes { known: Map.new() }
+    p.observe(port_of(10, 0), .Element(pointer_to(.Int, 64)))
+    assert p.refine(10, 0, 64, int_type(64)) == pointer_to(.Int, 64)
+    p.observe(port_of(10, 0).inside(), .Element(pointer_to(.Uint, 8)))
+    assert p.refine(10, 0, 64, int_type(64)).name().ends_with("char **")
+    p.observe(port_of(10, 0).inside(), .Element(pointer_to(.Int, 32)))
+    assert p.refine(10, 0, 64, int_type(64)) == pointer_to(.Int, 64)
 }
