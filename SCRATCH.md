@@ -166,11 +166,16 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
   loop back to its start and counts what walks along an array, `lift/endings` finds results that are only left
   over, `emit/arguments` finds parameters that are only an `int` or a `bool`, and `emit/objects` splits the stack
   into variables. All of this is off if `World.is_exact`.
-- `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. Such a function only
-  returns nothing if there are callers and none of them looks. Dropping a result is worse than showing one too many.
+- `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. On ARM, so are
+  `return a` and `return` for the first argument. Such a function only returns nothing if there are callers and none
+  of them looks. Dropping a result is worse than showing one too many.
+- Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
+  `lift/mentions` finds every call, jump and address of a function without analyzing the code around it, and
+  `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
+  caller that nobody knows.
 - What one caller passes says nothing about the others. A parameter only becomes a structure of the C library if all
-  callers agree, and a `bool` if all pass 0 or 1 and nobody else can call the function: it is not exported, and
-  neither code nor data has its address. Calls to itself do not count.
+  analyzed callers agree, and a `bool` if `World.sees_callers` holds and all pass 0 or 1. Calls to itself do not
+  count.
 - Objects on the stack only become variables of their own if nothing that gets their address reaches past the end.
   Whatever a callee, a loop or an unknown function may reach stays in one array.
 - `roundtrip.py --readable` tests these guesses, one function at a time. Compare the failures with those of the last
