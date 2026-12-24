@@ -1,0 +1,149 @@
+/// A delay slot belongs to its transfer. If another edge lands on the slot, follow that address
+/// independently as well: in that case the instruction falls through instead of transferring.
+namespace cfg
+
+priv fn mips_at(im: elf.Image, at: u64) -> Option<mips.Insn> {
+    if at & 3 != 0 { return .None }
+    mips.decode(im.bytes_at(at)?, 0, at, im.big_endian)
+}
+
+priv fn mips_block(start: u64, move risc: Vec<mips.Insn>, move exit: Exit) -> Block {
+    Block { start, insns: [], words: [], narrow: [], risc, exit }
+}
+
+priv fn mips_handler(im: elf.Image, i: mips.Insn) -> Option<u64> {
+    if i.target() is .Some(to) && im.symbol_at(to) is .Some(s) && is_stack_check(s.name) { return .None }
+    handler_of(im, i.addr)
+}
+
+fn build_mips(im: elf.Image, f: elf.Function, stops: Set<u64>, hints: Hints) -> Graph {
+    let w = Walk { insns: Map.new(), leaders: Set.new(), pending: [f.addr], ranges: [(f.addr, f.addr + f.size)], bad: Set.new(), ends: Map.new() }
+    let g = Graph { entry: f.addr, blocks: [], index: Map.new(), problems: [] }
+    let seen: Set<u64> = Set.new()
+    let tails: Set<u64> = Set.new()
+    w.leaders.insert(f.addr)
+    while (try w.pending.pop()).ok() is .Some(start) {
+        let at = start
+        while w.inside(at) && !seen.contains(at) {
+            let .Some(i) = mips_at(im, at) else { w.bad.insert(at); break }
+            let end = at + 4
+            if i.delayed() {
+                // A second transfer in the slot is architecturally unpredictable.
+                if !w.inside(end) || !(mips_at(im, end) is .Some(slot) && slot.flow() == .Next) {
+                    g.problems.push("missing or unsupported MIPS delay slot at 0x${elf.hex(end)}")
+                    w.bad.insert(at)
+                    break
+                }
+                end += 4
+            }
+            seen.insert(at)
+            match i.flow() {
+                .Next | .Link => ()
+                .Jump => { let _ = follow(mut w, im, f, i.target() ?? 0); break }
+                .Branch | .Trap => {
+                    if i.link() == 0 && i.target() is .Some(to) && !follow(mut w, im, f, to) { tails.insert(to) }
+                    if !follow(mut w, im, f, end) && im.is_code(end) { tails.insert(end) }
+                    break
+                }
+                .Call => {
+                    let stops_here = i.target() is .Some(to) && never_returns(im, stops, to)
+                    if mips_handler(im, i) is .Some(pad) {
+                        let _ = follow(mut w, im, f, behind(pad))
+                        if !stops_here { let _ = follow(mut w, im, f, end) }
+                        break
+                    }
+                    if stops_here { break }
+                }
+                .Indirect => {
+                    if hints.tables.get_view(at) is .Some(targets) { for to in targets.view_of() { let _ = follow(mut w, im, f, to) } }
+                    break
+                }
+                .Stop | .Return => break
+            }
+            at = end
+        }
+    }
+    let starts = w.leaders.items()
+    starts.sort()
+    for start in starts {
+        if !seen.contains(start) && !w.bad.contains(start) { continue }
+        let extra: Vec<Block> = []
+        let b = collect_mips(im, w, seen, stops, hints, start, mut extra)
+        g.index.insert(start, g.blocks.len().to_u32())
+        g.blocks.push(b)
+        for side in move extra {
+            g.index.insert(side.start, g.blocks.len().to_u32())
+            g.blocks.push(side)
+        }
+    }
+    for to in tails.items_view() {
+        if g.index.contains(to) { continue }
+        g.index.insert(to, g.blocks.len().to_u32())
+        g.blocks.push(mips_block(to, [], .Tail(to)))
+    }
+    for at in w.bad.items_view() { g.problems.push("cannot decode the instruction at 0x${elf.hex(at)}") }
+    add_handlers(mut g)
+    g
+}
+
+/// Branch-likely instructions run the slot only on the taken edge. A conditional call likewise needs
+/// its own taken edge, but an ordinary conditional link executes the slot before either successor.
+/// Unaligned addresses cannot name real instructions, so they identify these extra blocks.
+priv fn collect_mips(im: elf.Image, w: Walk, seen: Set<u64>, stops: Set<u64>, hints: Hints, start: u64, mut extra: Vec<Block>) -> Block {
+    let risc: Vec<mips.Insn> = []
+    let at = start
+    while seen.contains(at) {
+        let .Some(i) = mips_at(im, at) else { break }
+        risc.push(i)
+        let end = at + 4
+        let taken_only: Vec<mips.Insn> = []
+        if i.delayed() {
+            let .Some(slot) = mips_at(im, end) else { break }
+            end += 4
+            if i.flow() == .Branch && i.likely() {
+                taken_only.push(slot)
+            } else {
+                slot.after_call = i.flow() == .Call
+                risc.push(slot)
+            }
+        }
+        match i.flow() {
+            .Next | .Link => ()
+            .Stop => break
+            .Return => return mips_block(start, move risc, .Return)
+            .Indirect => {
+                if hints.tables.get_cloned(at) is .Some(targets) { return mips_block(start, move risc, .Table(targets)) }
+                return mips_block(start, move risc, .Indirect)
+            }
+            .Jump => {
+                let to = i.target() ?? 0
+                return mips_block(start, move risc, if w.inside(to) { .Jump(to) } else { .Tail(to) })
+            }
+            .Branch | .Trap => {
+                let taken = i.target() ?? (at + 1)
+                if i.flow() == .Trap {
+                    extra.push(mips_block(taken, [i], .Stop))
+                } else if i.link() != 0 {
+                    // The branch has already captured the condition and written the link. Only the call remains.
+                    taken_only.push(mips.Insn { after_call: true, ..i })
+                    extra.push(mips_block(at + 1, move taken_only, if never_returns(im, stops, taken) { .Stop } else { .Next(end) }))
+                    taken = at + 1
+                } else if i.likely() {
+                    extra.push(mips_block(at + 1, move taken_only, .Jump(taken)))
+                    taken = at + 1
+                }
+                return mips_block(start, move risc, .Branch { cc: CC_REGISTER, taken, next: end })
+            }
+            .Call => {
+                let stops_here = i.target() is .Some(to) && never_returns(im, stops, to)
+                if mips_handler(im, i) is .Some(pad) {
+                    return mips_block(start, move risc, .Guarded { pad, next: if stops_here { 0 } else { end } })
+                }
+                if stops_here { break }
+            }
+        }
+        if w.leaders.contains(end) { return mips_block(start, move risc, .Next(end)) }
+        at = end
+    }
+    mips_block(start, move risc, .Stop)
+}

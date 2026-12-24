@@ -20,6 +20,7 @@ priv fn Lifter.words_at(mut l: Lifter, sp: u32) -> u64 {
     let count: u64 = 0
     let computed: u64 = 0
     while count < MOST_ON_STACK && start + (count * c.bytes()).to_i64() < end && l.outgoing.words.contains((l.block, start + (count * c.bytes()).to_i64())) {
+        if l.called_here && !l.rewritten.contains(start + (count * c.bytes()).to_i64()) { break }
         let place = l.above(sp, count)
         let value = l.load(place, c.word)
         // Saving a register for the caller looks the same.
@@ -85,6 +86,14 @@ priv fn Lifter.take_pushed(mut l: Lifter, at: u32) -> Option<u32> {
 /// Appends an argument of `kind`, taking the next integer or vector register.
 priv fn Lifter.argument(mut l: Lifter, kind: abi.Kind, sp: u32, mut call: ir.Call) {
     if l.convention.is_narrow() { l.arm32_argument(kind, sp, mut call); return }
+    if l.convention.style == .Windows {
+        let k = call.args.len() + call.floats.len()
+        let bits = kind.bits()
+        let value = if k >= l.convention.int_count { l.stack_argument(sp, bits) }
+            else if kind.is_float() { l.read(XMM_LOW + k.to_u32()) } else { l.read(l.convention.ints[k]) }
+        if kind.is_float() { call.floats.push(l.f.trunc(bits, value)) } else { call.args.push(l.f.trunc(bits, value)) }
+        return
+    }
     if kind.is_float() {
         let registers: u32 = 0
         for id in call.floats { if l.f.node(id).bits != 80 { registers += 1 } }
@@ -284,7 +293,7 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, from: u64, is_beyond: bo
 /// Whether the function can have been called with something in `variable`.
 fn Lifter.is_argument(l: Lifter, variable: u64) -> bool {
     if l.convention.int_index(variable) is .Some(_) { return true }
-    if variable >= SLOTS.to_u64() { return l.slots[variable - SLOTS.to_u64()].offset >= l.convention.stack_start }
+    if variable >= SLOTS.to_u64() { return variable - SLOTS.to_u64() < l.slots.len() && l.slots[variable - SLOTS.to_u64()].offset >= l.convention.stack_start }
     let n = if l.convention.is_narrow() && variable >= XMM_HIGH.to_u64() { variable - XMM_HIGH.to_u64() + XMM_LOW.to_u64() } else { variable }
     n >= XMM_LOW.to_u64() && n < XMM_LOW.to_u64() + l.convention.float_count
 }
@@ -392,6 +401,17 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, is_pair: bool) -> Tri
             if !is_untouched(w.convention, f, id, k) { keep = k + 1 }
         }
         f.calls[c].args.truncate(keep)
+        // A range check may forward the incoming float on one edge and clamp it on
+        // another. Its producer is then neither a fresh write here nor a float op.
+        if !w.is_exact {
+            for k in f.calls[c].certain_floats..f.calls[c].floats.len() {
+                let id = f.resolve(f.calls[c].floats[k])
+                if forwarded_number(f, users, id) is .Some(bits) {
+                    f.calls[c].floats[k] = f.trunc(bits, id)
+                    f.calls[c].certain_floats = k + 1
+                } else { break }
+            }
+        }
         let last = f.calls[c].certain_floats
         // A number with another purpose may only be waiting there. It is no argument if one of the
         // registers before it holds nothing.
@@ -419,6 +439,9 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, is_pair: bool) -> Tri
         for k in f.calls[c].args.len()..full[c].len() {
             let id = f.resolve(full[c][k])
             if !is_untouched(w.convention, f, id, k) || (!live[id] && k >= given) { break }
+            // Unknown imports don't prove that all the caller's registers hold arguments.
+            if !w.is_exact && !live[id] && f.calls[c].certain > 0 && !w.given.contains(f.blocks[0].addr)
+                && f.calls[c].callee is .Direct(to) && w.image.extern_at(to).is_some() && !(w.signature(to) is .Some(s) && !s.open) { break }
             if !live[id] { out.trusted = true }
             f.calls[c].args.push(id)
         }
@@ -498,6 +521,50 @@ priv fn World.is_defined(w: World, f: ir.Func, id: u32, moved: bool) -> bool {
     true
 }
 
+/// Look for consistent evidence of a precision on paths to a conditional argument.
+/// Constants alone prove nothing. Do not chase arbitrary loops or reinterpret packed lanes.
+priv fn forwarded_number(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> Option<u8> {
+    let root = f.nodes[id]
+    if root.op != .Phi && root.op != .Select && root.op != .Trunc { return .None }
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    let bits: u8 = 0
+    let input = false
+    let conditional = false
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        if n.op == .Phi || n.op == .Select { conditional = true }
+        if n.op != .Const && n.op != .Undef {
+            let width: u8 = if is_float_like(f, users, at) { n.bits } else { 0 }
+            for u in users[at] {
+                if u != ir.NONE && f.nodes[u].op == .Trunc && is_float_like(f, users, u) {
+                    if width != 0 && width != f.nodes[u].bits { return .None }
+                    width = f.nodes[u].bits
+                }
+            }
+            if width != 0 {
+                if (width != 32 && width != 64) || (bits != 0 && bits != width) { return .None }
+                bits = width
+            }
+        }
+        match n.op {
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Select => { work.push(n.b); work.push(n.c) }
+            .Zext | .Trunc => work.push(n.a)
+            .Insert if n.imm == 0 => work.push(n.b)
+            .Const => ()
+            .Input => {
+                if n.imm < XMM_LOW.to_u64() || n.imm >= XMM_HIGH.to_u64() { return .None }
+                input = true
+            }
+            _ => return .None
+        }
+    }
+    if !input || !conditional || bits == 0 || bits > root.bits { .None } else { .Some(bits) }
+}
+
 /// Whether floating-point arithmetic makes or uses a value.
 priv fn is_float_like(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
     let at = f.resolve(id)
@@ -522,7 +589,8 @@ pub fn Lifter.call(mut l: Lifter, w: World, i: x86.Insn, tail: bool) -> u32 {
 pub fn Lifter.call_to(mut l: Lifter, w: World, addr: u64, callee: ir.Callee, tail: bool) -> u32 {
     let c = l.convention
     let sp = l.read(c.stack_pointer)
-    if tail { let start = l.f.constant(c.word, c.stack_start.to_u64()); sp = l.f.bin(.Add, c.word, sp, start) }
+    let skip = if tail { c.stack_start.to_u64() } else { c.home() }
+    if skip != 0 { let start = l.f.constant(c.word, skip); sp = l.f.bin(.Add, c.word, sp, start) }
     l.tops.push(sp)
     let call = ir.Call { node: ir.NONE, addr, callee, args: [], floats: [], certain: 0, certain_floats: 0, written: 0, passed_on: 0, registers: [], on_stack: [], words: 0, guard: ir.NONE }
     for k in 0..c.int_count { if l.unread[c.ints[k]] { call.written = k + 1 } }
@@ -545,7 +613,7 @@ pub fn Lifter.call_to(mut l: Lifter, w: World, addr: u64, callee: ir.Callee, tai
     if signature is .Some(s) {
         for kind in s.params {
             let k = call.args.len()
-            let is_ignored = !kind.is_float() && k < c.int_count && ((s.ignored >> k) & 1) != 0
+            let is_ignored = c.style != .Windows && !kind.is_float() && k < c.int_count && ((s.ignored >> k) & 1) != 0
             // Unless this code put something there for the call, it is a leftover.
             if is_ignored && !l.unread[c.ints[k]] { call.args.push(l.f.constant(c.bits(kind), 0)); l.taken.words += 1; continue }
             l.argument(kind, sp, mut call)
@@ -598,6 +666,7 @@ pub fn Lifter.call_to(mut l: Lifter, w: World, addr: u64, callee: ir.Callee, tai
     let kept: Vec<u32> = if callee is .Direct(to) { w.kept.get_cloned(to) ?? (if w.busy.contains(to) { l.untouched_by(w, to) } else { [] }) } else { [] }
     let from_prototype = signature is .Some(_) && callee is .Direct(to) && w.image.extern_at(to) is .Some(_)
     l.after_call(index, node, kept, result, from_prototype)
+    if c.style == .Cdecl && !w.is_exact { l.called_here = true; l.rewritten.clear() }
     // A structure in memory leaves nothing in the register for results.
     if signature is .Some(s) && s.place > 0 { let gone = l.f.undef(c.word); l.write(l.convention.result, gone) }
     if result == .Quad || (result == .Extended && l.convention.extended == 128) {
@@ -673,7 +742,7 @@ pub fn Lifter.unmodelled(mut l: Lifter, w: World, i: x86.Insn) {
         if i.operands[n] is .Reg(r) {
             // Only the first operand is written, apart from exchanges.
             if n > 0 && !name.contains("xchg") && !name.contains("xadd") && name != "mulx" { continue }
-            let gone = l.f.undef(64)
+            let gone = l.f.undef(if r.class == .Vector { 64 } else { l.convention.word })
             if r.class == .Gpr || r.class == .High { l.write(r.num.to_u32(), gone) }
             if r.class == .Vector && r.num < 16 {
                 l.write(XMM_LOW + r.num.to_u32(), gone)
@@ -693,7 +762,7 @@ pub fn Lifter.unmodelled(mut l: Lifter, w: World, i: x86.Insn) {
         "lahf" => [0]
         _ => []
     }
-    for r in implied { let gone = l.f.undef(64); l.write(r, gone) }
+    for r in implied { let gone = l.f.undef(l.convention.word); l.write(r, gone) }
     // An instruction with an unknown name could write any vector register.
     if name == x86.OPAQUE {
         for r in registers_of(l.convention) { if r > FLAGS { let gone = l.f.undef(64); l.write(r, gone) } }

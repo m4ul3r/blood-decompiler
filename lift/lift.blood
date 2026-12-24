@@ -87,18 +87,14 @@ priv fn Lifter.insn(mut l: Lifter, w: World, i: x86.Insn) {
 /// The condition of a conditional jump, as a one-bit value.
 priv fn Lifter.branch_condition(mut l: Lifter, w: World, i: x86.Insn, cc: u8) -> u32 {
     if cc < 16 { let flags = l.read(FLAGS); return l.f.condition(cc, flags) }
-    let counter = l.read(x86.RCX.to_u32())
-    let zero = l.f.constant(64, 0)
-    if cc == cfg.CC_RCX_ZERO { return l.f.bin(.Eq, 1, counter, zero) }
-    if cc == cfg.CC_ECX_ZERO {
-        let low = l.f.trunc(32, counter)
-        let zero = l.f.constant(32, 0)
-        return l.f.bin(.Eq, 1, low, zero)
-    }
-    // `loop` counts down, and its two variants also test the zero flag.
-    let one = l.f.constant(64, 1)
-    let left = l.f.bin(.Sub, 64, counter, one)
-    l.write(x86.RCX.to_u32(), left)
+    let width: u8 = if i.addr16 { 16 } else if cc == cfg.CC_ECX_ZERO { 32 } else { l.convention.word }
+    let whole = l.read(x86.RCX.to_u32())
+    let counter = l.f.trunc(width, whole)
+    let zero = l.f.constant(width, 0)
+    if cc == cfg.CC_RCX_ZERO || cc == cfg.CC_ECX_ZERO { return l.f.bin(.Eq, 1, counter, zero) }
+    let one = l.f.constant(width, 1)
+    let left = l.f.bin(.Sub, width, counter, one)
+    l.set_reg(x86.Reg { class: .Gpr, num: x86.RCX, size: width / 8 }, left)
     let more = l.f.bin(.Ne, 1, left, zero)
     let name: view str = w.tables.name(i.name)
     if name == "loop" { return more }
@@ -178,6 +174,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         l.unread = ALL_READ
         l.has_place = false
         l.pushed.clear()
+        l.called_here = false
         l.rooms = argument_rooms(w.tables, g, n)
         l.enter_x87(n.to_u64())
         l.seal_ready(done, block)
@@ -187,7 +184,13 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         let jumps = match b.exit { .Next(_) | .Stop | .Guarded { .. } => false, .Tail(_) => last > 0, _ => true }
         let body = if jumps && last > 0 { last - 1 } else { last }
         if b.start >= cfg.HANDLERS { l.enter_handler(b.start) }
-        for k in 0..body { match w.image.machine { .X86 => l.insn(w, b.insns[k]), .Arm64 => l.arm64_insn(w, b.words[k]), .Arm32 => l.arm32_insn(w, b.narrow[k]) } }
+        match w.image.machine {
+            .X86 => for k in 0..body { l.insn(w, b.insns[k]) }
+            .I386 => for k in 0..body { l.i386_insn(w, b.insns[k]) }
+            .Arm64 => for k in 0..body { l.arm64_insn(w, b.words[k]) }
+            .Arm32 => for k in 0..body { l.arm32_insn(w, b.narrow[k]) }
+            .Mips32 => l.mips_block(w, b)
+        }
         if body < last && w.image.machine == .Arm32 { l.arm32_jump(w, b.narrow[body]) }
         let end = l.end_of(w, g, n, j)
         l.f.blocks[block].end = end
@@ -215,7 +218,8 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
         }
         .Branch { cc, taken, next } => {
             let cond = match w.image.machine {
-                .X86 => l.branch_condition(w, b.insns[b.insns.len() - 1], cc)
+                .X86 | .I386 => l.branch_condition(w, b.insns[b.insns.len() - 1], cc)
+                .Mips32 => l.target
                 .Arm64 => l.arm64_condition(b.words[b.words.len() - 1])
                 // A block can be there just for the condition of the ones after it.
                 .Arm32 => if cc == cfg.CC_REGISTER { l.arm32_condition(b.narrow[b.narrow.len() - 1]) } else { let flags = l.read(FLAGS); l.f.condition(cc, flags) }
@@ -249,6 +253,14 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
             l.return_end()
         }
         .Indirect => {
+            if w.image.machine == .Mips32 {
+                let callee = l.mips_callee(w, l.target)
+                if j.pointer_tails.contains(b.last_addr()) || !(callee is .Pointer(_)) {
+                    let _ = l.call_to(w, b.last_addr(), callee, true)
+                    return l.return_end()
+                }
+                return .Unknown(l.target)
+            }
             if w.image.machine == .Arm64 {
                 let i = b.words[b.words.len() - 1]
                 if j.pointer_tails.contains(i.addr) || !(l.arm64_callee(w, i) is .Pointer(_)) {
@@ -315,7 +327,7 @@ priv fn Lifter.enter_handler(mut l: Lifter, start: u64) {
 /// Where the indirect jump at the end of `b` goes.
 priv fn Lifter.jump_target(mut l: Lifter, w: World, b: cfg.Block) -> u32 {
     if b.words.len() > 0 { return l.read(b.words[b.words.len() - 1].rn().to_u32()) }
-    if b.narrow.len() > 0 { return l.target }
+    if b.narrow.len() > 0 || b.risc.len() > 0 { return l.target }
     let i = b.insns[b.insns.len() - 1]
     l.get(w, i, i.operands[0])
 }
@@ -375,7 +387,7 @@ pub fn World.graph_of(w: World, f: elf.Function) -> cfg.Graph {
 
 /// The function at `addr`, if it still has to be analyzed and nothing has been done about that.
 pub fn World.unstudied(w: World, addr: u64) -> Option<elf.Function> {
-    if w.found.contains(addr) || w.busy.contains(addr) || w.signature(addr) is .Some(_) { return .None }
+    if w.found.contains(addr) || w.busy.contains(addr) || (!w.declared.contains(addr) && w.signature(addr) is .Some(_)) { return .None }
     let f = w.image.function_at(addr)?
     if f.addr != addr { return .None }
     .Some(f.to_owned())
@@ -451,7 +463,10 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps) -> Attempt {
         for b in g.blocks {
             if b.count() == 0 { continue }
             let at = elf.hex(b.last_addr())
-            let is_call = if b.words.len() > 0 { b.words[b.words.len() - 1].flow() is .Call(_) } else if b.narrow.len() > 0 { b.narrow[b.narrow.len() - 1].flow() is .Call { .. } } else { w.tables.name(b.insns[b.insns.len() - 1].name) == "call" }
+            let is_call = if b.words.len() > 0 { b.words[b.words.len() - 1].flow() is .Call(_) }
+                else if b.narrow.len() > 0 { b.narrow[b.narrow.len() - 1].flow() is .Call { .. } }
+                else if b.risc.len() > 0 { b.risc[b.risc.len() - 1].after_call }
+                else { w.tables.name(b.insns[b.insns.len() - 1].name) == "call" }
             match b.exit {
                 .Table(targets) => {
                     if j.guessed_tables.contains(b.last_addr()) { problems.push("the number of cases of the switch at 0x$at is a guess") }

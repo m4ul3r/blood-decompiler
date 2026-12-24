@@ -1,0 +1,168 @@
+/// Record types recovered from source or from fixed, compatible memory accesses. The latter
+/// describe only the observed prefix. In particular, gaps are not evidence for any field type.
+namespace emit
+
+pub enum RecordLayout { Source(u64), Observed(dwarf.Record), ArrayPointer }
+
+priv fn named_type(spelling: str, name: str) -> str {
+    if (try spelling.find("(*)")).ok() is .Some(at) { return "${spelling[..at]}(*$name)${spelling[at + 3..]}" }
+    if (try spelling.find("[")).ok() is .Some(at) { return "${spelling[..at]} $name${spelling[at..]}" }
+    if spelling.ends_with("*") { "$spelling$name" } else { "$spelling $name" }
+}
+
+pub fn source_header(source: dwarf.Function) -> str {
+    let params = [named_type(arg.type_.name, arg.name) for arg in source.params]
+    if source.variadic { params.push("...") }
+    let list = if params.is_empty() { "void" } else { std.text.join(params, ", ") }
+    "${named_type(source.result.name, source.name)}($list)"
+}
+
+priv fn definition(r: dwarf.Record, observed: bool) -> str {
+    let text = if observed { "// Inferred: at least ${r.size} bytes observed.\n" } else { "// DWARF: ${r.size} bytes.\n" }
+    text.push("struct ${r.name} {\n")
+    let end: u64 = 0
+    for f in r.fields {
+        if f.offset < end { continue }
+        if f.offset > end { text.push("    uint8_t gap_${elf.hex(end)}[${f.offset - end}];\n") }
+        text.push("    ${named_type(f.type_.name, f.name)}; // +0x${elf.hex(f.offset)}\n")
+        end = f.offset + f.type_.size
+    }
+    if end < r.size { text.push("    uint8_t gap_${elf.hex(end)}[${r.size - end}];\n") }
+    text.push("};\n\n")
+    text
+}
+
+priv fn collect_record(info: dwarf.Info, id: u64, mut seen: Set<str>, mut items: Vec<(str, str)>, depth: u64) {
+    if id == 0 || depth > 32 { return }
+    let .Some(r) = info.records.get_view(id) else { return }
+    if !seen.insert(r.name.clone()) { return }
+    for f in r.fields {
+        if f.type_.kind == .Record { collect_record(info, f.type_.record, mut seen, mut items, depth + 1) }
+    }
+    items.push((r.name.clone(), definition(r, false)))
+    for f in r.fields {
+        if f.type_.kind == .Pointer { collect_record(info, f.type_.record, mut seen, mut items, depth + 1) }
+    }
+}
+
+priv fn related(info: dwarf.Info, source: dwarf.Function, mut seen: Set<str>, mut items: Vec<(str, str)>) {
+    collect_record(info, source.result.record, mut seen, mut items, 0)
+    for arg in source.params { collect_record(info, arg.type_.record, mut seen, mut items, 0) }
+}
+
+pub fn source_records(info: dwarf.Info, source: dwarf.Function, mut seen: Set<str>, mut out: std.bytes.Bytes) {
+    let items: Vec<(str, str)> = []
+    related(info, source, mut seen, mut items)
+    for (_, text) in items { out.push_str(text) }
+}
+
+pub fn all_records(info: dwarf.Info, mut seen: Set<str>, mut out: std.bytes.Bytes) {
+    let ids = info.records.keys()
+    ids.sort_by { a, b => a.cmp(b) }
+    let items: Vec<(str, str)> = []
+    for id in ids { collect_record(info, id, mut seen, mut items, 0) }
+    for (_, text) in items { out.push_str(text) }
+}
+
+/// Treat identical repeated accesses as one. Conflicting widths, variable indexing, or an
+/// ordinary run of same-sized elements give insufficient evidence for a record.
+priv fn observed_layout(mut accesses: Vec<Access>, addr: u64, variable: u64) -> Option<dwarf.Record> {
+    if accesses.len() < 2 { return .None }
+    accesses.sort_by { a, b => a.offset.cmp(b.offset) }
+    let fields: Vec<dwarf.Field> = []
+    let end: u64 = 0
+    let distinct = false
+    let k: u64 = 0
+    while k < accesses.len() {
+        let a = accesses[k]
+        if a.offset < 0 || a.offset > 65535 || a.scale != 0 || (a.bits != 8 && a.bits != 16 && a.bits != 32 && a.bits != 64) { return .None }
+        let offset = a.offset.to_u64()
+        let size = a.bits.to_u64() / 8
+        if offset < end || offset % size != 0 { return .None }
+        k += 1
+        while k < accesses.len() && accesses[k].offset == a.offset {
+            let b = accesses[k]
+            if b.scale != 0 || b.bits != a.bits { return .None }
+            if a.sort == .Void { a.sort = b.sort }
+            if b.sort != .Void && a.sort != b.sort { return .None }
+            if b.recursive { a.recursive = true }
+            k += 1
+        }
+        let kind: dwarf.Kind = match a.sort { .Float => .Float, .Pointer => .Pointer, .Uint => .Uint, _ => .Int }
+        let name = match kind {
+            .Pointer if a.recursive => "struct record_${elf.hex(addr)}_$variable *"
+            .Pointer => "void *"
+            .Float => float_type(a.bits).name()
+            .Uint => uint_type(a.bits).name()
+            _ => int_type(a.bits).name()
+        }
+        if !fields.is_empty() {
+            let first = fields[0].type_
+            if first.size != size || offset != end || (first.kind == .Float) != (kind == .Float) || (first.kind == .Pointer) != (kind == .Pointer) { distinct = true }
+        }
+        fields.push(dwarf.Field { offset, name: "field_${elf.hex(offset)}", type_: dwarf.Type { name, kind, size, record: 0 } })
+        end = offset + size
+    }
+    if !distinct { return .None }
+    .Some(dwarf.Record { name: "record_${elf.hex(addr)}_$variable", size: end, fields })
+}
+
+/// An aggregate or an array member is not interchangeable with a scalar load of the same size.
+priv fn member_at(r: dwarf.Record, offset: u64, t: Type, base: str) -> Option<Expr> {
+    for f in r.fields {
+        if f.offset != offset || f.type_.size * 8 != t.bits.to_u64() { continue }
+        let field = match f.type_.kind {
+            .Int => int_type(t.bits)
+            .Uint => uint_type(t.bits)
+            .Float => float_type(t.bits)
+            .Pointer => pointer_to(t.bits, .Void, 0)
+            _ => continue
+        }
+        if (field.sort == .Float) != (t.sort == .Float) { continue }
+        return .Some(plain("$base->${f.name}", field, NAME))
+    }
+    .None
+}
+
+fn Printer.member(p: Printer, w: lift.World, v: u64, offset: u64, t: Type) -> Option<Expr> {
+    match p.layouts.get_view(v)? {
+        .Source(id) => member_at(w.debug.records.get_view(id)?, offset, t, p.names[v])
+        .ArrayPointer => .None
+        .Observed(r) => member_at(r, offset, t, p.names[v])
+    }
+}
+
+fn Printer.declaration(p: Printer, v: u64) -> str {
+    if p.layouts.get_view(v) is .Some(.Observed(r)) { return "struct ${r.name} *${p.names[v]}" }
+    p.types[v].declare(p.names[v])
+}
+
+fn Printer.definitions(p: Printer, w: lift.World) -> Vec<(str, str)> {
+    let items: Vec<(str, str)> = []
+    if p.is_exact { return items }
+    let seen: Set<str> = Set.new()
+    if w.debug.functions.get_view(p.f.blocks[0].addr) is .Some(source) { related(w.debug, source, mut seen, mut items) }
+    for v in 0..p.names.len() {
+        if p.layouts.get_view(v) is .Some(.Observed(r)) { items.push((r.name.clone(), definition(r, true))) }
+    }
+    items
+}
+
+test "record inference keeps byte offsets and gaps, but rejects arrays, indexing and unions" {
+    let id = Access { offset: 0, scale: 0, sort: .Int, bits: 32 }
+    let tag = Access { offset: 4, bits: 16, ..id }
+    let link = Access { offset: 16, bits: 64, sort: .Pointer, ..id }
+    let mixed: Vec<Access> = [link, id, tag, id]
+    let .Some(r) = observed_layout(mut mixed, 0x100, 2) else { assert false; return }
+    assert r.fields.len() == 3 && r.size == 24
+    assert definition(r, true).contains("gap_6[10]")
+    assert definition(r, true).contains("void *field_10;")
+    assert member_at(r, 4, int_type(16), "p") is .Some(e) && e.text == "p->field_4"
+    assert member_at(r, 4, int_type(32), "p").is_none()
+    let array: Vec<Access> = [id, Access { offset: 4, ..id }]
+    let indexed: Vec<Access> = [id, Access { scale: 4, ..tag }]
+    let overlap: Vec<Access> = [id, Access { offset: 2, ..tag }]
+    assert observed_layout(mut array, 0, 0).is_none()
+    assert observed_layout(mut indexed, 0, 0).is_none()
+    assert observed_layout(mut overlap, 0, 0).is_none()
+}

@@ -107,6 +107,12 @@ def bloodcomp(c, binary):
         warning = any(word in text for word in ('UNMODELLED(', 'UNDEFINED', '// Note:'))
         c.rendered(offset, text, argc, match['result'].strip() == 'void', warning)
     c.meta['unassigned_bodies'] = unmatched
+    # An ARM sweep skips inline data. End the preceding instruction at the mode
+    # boundary instead of treating an entire literal pool as its final bytes.
+    boundaries = iter(())
+    if c.machine == 'EM_ARM':
+        boundaries = iter(int(line.split()[0], 16) - c.start for line in run('modes').splitlines())
+    boundary = next(boundaries, c.size)
     previous = None
     for line in run('sweep').splitlines():
         addr, insn = line.split('\t', 1)
@@ -114,10 +120,12 @@ def bloodcomp(c, binary):
         if not 0 <= offset < c.size:
             continue
         if previous is not None:
-            c.widths[previous] = offset - previous
+            c.widths[previous] = min(offset, boundary) - previous
+        while boundary <= offset:
+            boundary = next(boundaries, c.size)
         previous = None if insn.startswith(('(bad)', '.inst', '.word')) else offset
     if previous is not None:
-        c.widths[previous] = c.size - previous
+        c.widths[previous] = min(c.size, boundary) - previous
 
 
 def binja(c):

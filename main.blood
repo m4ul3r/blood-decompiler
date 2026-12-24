@@ -1,5 +1,4 @@
-/// `bloodcomp`: a disassembler and decompiler for ELF files with code for x86-64 or ARM64. It also
-/// disassembles 32-bit ARM.
+/// `bloodcomp`: disassemble and decompile ELF, PE and Mach-O images.
 namespace bloodcomp
 
 priv const USAGE: str = """
@@ -8,7 +7,9 @@ usage: bloodcomp COMMAND FILE [FUNCTION...]
   disasm FILE [NAME...]      disassemble functions, or every executable section
   sweep FILE                 the same without names and bytes, for comparing tools
   modes FILE                 where A32 code, T32 code and data begin in 32-bit ARM files
-  decompile FILE [NAME...]   print functions as C, or every function without a name
+  decompile FILE [NAME...]   print selected functions as C, or every function
+  signatures FILE [NAME...]  print source or inferred function prototypes
+  structs FILE [NAME...]     print source or inferred record layouts
   unit FILE [NAME...]        the same, as one C file with the declarations it needs
   ir FILE NAME...            print the intermediate form of functions
 NAME is a function's name or an address such as 0x401136.
@@ -22,17 +23,18 @@ priv fn load(path: str) -> elf.Image needs { std.sys.Fs, std.sys.Stdio } fails {
         elf.Unsupported { reason } => { std.sys.Stdio.eprintln("bloodcomp: $path: $reason"); fail Exit { code: 1 } }
     }
     match im.machine {
-        .X86 => {
-            let t = x86.Tables.new()
+        .X86 | .I386 => {
+            let t = if im.machine == .I386 { x86.Tables.i386() } else { x86.Tables.new() }
             cfg.discover(mut im, t)
             cfg.find_picked(mut im, t)
-            cfg.name_main(mut im, t)
+            if im.format == .Elf { cfg.name_main(mut im, t) }
         }
         .Arm64 => {
             cfg.discover_arm64(mut im)
-            cfg.name_main_arm64(mut im)
+            if im.format == .Elf { cfg.name_main_arm64(mut im) }
         }
-        .Arm32 => im.name_main_arm32()
+        .Arm32 => if im.format == .Elf { im.name_main_arm32() }
+        .Mips32 => cfg.discover_mips(mut im)
     }
     im
 }
@@ -56,8 +58,11 @@ priv fn list_functions(im: elf.Image, mut out: std.bytes.Bytes) {
 /// The function a user means by a name or an address.
 priv fn find_function(im: elf.Image, name: str) -> elf.Function needs { std.sys.Stdio } fails { Exit } {
     let found = if name.starts_with("0x") {
-        let addr = std.num.parse_u64_radix(name[2..], 16) ?? 0
-        im.function_at(addr)
+        let .Some(addr) = (try std.num.parse_u64_radix(name[2..], 16)).ok() else {
+            std.sys.Stdio.eprintln("bloodcomp: invalid address $name")
+            fail Exit { code: 1 }
+        }
+        im.function_at(im.code_address(addr))
     } else {
         im.function_named(name)
     }
@@ -119,11 +124,12 @@ priv fn sweep(im: elf.Image, mut out: std.bytes.Bytes) {
         push_sections_arm32(im, false, mut out)
         return
     }
-    let t = x86.Tables.new()
+    let t = if im.machine == .I386 { x86.Tables.i386() } else { x86.Tables.new() }
     for s in im.sections {
         if !s.executable || !s.in_file { continue }
         let code = im.bytes[s.offset..s.offset + s.size]
         if im.machine == .Arm64 { sweep_words(code, s.addr, mut out); continue }
+        if im.machine == .Mips32 { mips.push_code(im, code, s.addr, false, mut out); continue }
         let at: u64 = 0
         while at < code.len() {
             out.push_hex(s.addr + at, 0, .Lower)
@@ -220,9 +226,10 @@ priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sy
                 emit.push_listing(w, s.addr, s.addr + s.size, mut out)
             }
         }
-        "decompile" | "unit" => {
+        "decompile" | "signatures" | "structs" | "unit" => {
             let w = lift.World.new(load(args[1])?)
             w.reserve(emit.reserved_names())
+            if args[0] != "unit" { w.use_debug() }
             let targets = pick_functions(w.image, args)?
             w.is_exact = args[0] == "unit"
             // The compiler that builds a unit adds its own code to start `main`, and to call what runs before and
@@ -231,6 +238,21 @@ priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sy
                 let entry = if w.image.function_named("main") is .Some(_) { w.image.entry } else { 0 }
                 targets.retain { f => f.addr != entry }
                 for s in w.image.sections { if s.name == ".init" || s.name == ".fini" { targets.retain { f => f.addr < s.addr || f.addr >= s.addr + s.size } } }
+            }
+            // Source declarations are useful even when some instruction, or the calling
+            // convention of a by-value aggregate, isn't understood by the lifter.
+            let records: Set<str> = Set.new()
+            if args[0] == "signatures" || args[0] == "structs" {
+                let rest: Vec<elf.Function> = []
+                for f in move targets {
+                    if w.debug.functions.get_view(f.addr) is .Some(source) {
+                        if args[0] == "signatures" { out.push_str("${emit.source_header(source)}; // DWARF\n") }
+                        else { emit.source_records(w.debug, source, mut records, mut out) }
+                    } else { rest.push(f) }
+                }
+                targets = rest
+                if args[0] == "structs" && args.len() == 2 { emit.all_records(w.debug, mut records, mut out) }
+                if targets.is_empty() { return }
             }
             w.learn([f.addr for f in targets])
             w.finish_all(targets)
@@ -244,6 +266,11 @@ priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sy
             for part in 0..(targets.len() + PART - 1) / PART {
                 let end = if (part + 1) * PART < targets.len() { (part + 1) * PART } else { targets.len() }
                 for made in print_all(mut w, targets.view_of()[part * PART..end].to_vec()) {
+                    if args[0] == "signatures" { out.push_str("${made.header}; // inferred\n"); continue }
+                    for (tag, definition) in made.layouts {
+                        if records.insert(tag.clone()) { out.push_str(definition) }
+                    }
+                    if args[0] == "structs" { continue }
                     if !is_first { out.push_byte('\n') }
                     is_first = false
                     out.push_str(emit.tables(w, made, mut shown))

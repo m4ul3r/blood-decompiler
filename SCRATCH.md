@@ -1,19 +1,30 @@
 # bloodcomp: working notes
 
-A disassembler and decompiler for x86-64 and ARM64 ELF files, written in Blood. The question it
-answers: can Blood carry such a tool? Yes. Whole programs, among them Python 3.12, git, Perl, OpenSSL
+A disassembler and decompiler for ELF, PE and Mach-O files, written in Blood. The original
+round-trip targets are x86-64 and ARM64 ELF. Whole programs, among them Python 3.12, git, Perl, OpenSSL
 and Vim, were decompiled to C, compiled again, and then did what the originals do. For ARM64, that
 goes for Bash, Perl, OpenSSL, SQLite and 85 more.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood build -o /tmp/bloodcomp
-/tmp/bloodcomp funcs FILE                  # also finds functions in stripped files
-/tmp/bloodcomp disasm FILE [NAME...]       # x86-64 with AVX-512, and ARM64; NAME can be an address
-/tmp/bloodcomp decompile FILE [NAME...]    # for reading
-/tmp/bloodcomp unit FILE [NAME...]         # one C file that compiles, with all data
-/tmp/bloodcomp ir FILE NAME...             # the form in between, for debugging
+blood build -o target/bloodcomp
+target/bloodcomp funcs FILE                  # also finds functions in stripped files
+target/bloodcomp disasm FILE [NAME...]       # NAME can be an address
+target/bloodcomp modes FILE                  # ARM, Thumb and data ranges
+target/bloodcomp signatures FILE [NAME...]   # prototypes with DWARF or inferred provenance
+target/bloodcomp structs FILE [NAME...]      # record definitions and field offsets
+target/bloodcomp decompile FILE [NAME...]    # for reading, including named fields
+target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug-type guesses
+target/bloodcomp ir FILE NAME...             # the form in between, for debugging
 ```
+
+The reader accepts linked ELF on x86-64, i386, ARM64, ARM32 (ARM and Thumb) and MIPS32
+(both byte orders), PE32/PE32+ and Mach-O, including supported slices of universal files.
+Use `signatures` and `structs` with a function name to see what was recovered for that
+function. `structs` without a name also lists unreferenced source records. Fixed accesses
+at compatible offsets can establish an inferred prefix, not a complete size or original
+member names. `gap_` bytes are unknown. Indexed arrays and conflicting accesses are not
+evidence of a record. These are reading aids, not a promise of recompilation on new targets.
 
 ## Layout
 
@@ -21,7 +32,9 @@ blood build -o /tmp/bloodcomp
 | --- | --- |
 | `x86/` | Opcode maps as text (`tables`, `evex` for AVX-512), decoder, Intel-syntax printer |
 | `arm64/` | ARM64 decoder, printer, and which registers an instruction reads and writes |
-| `elf/` | Sections, symbols with versions, relocations (IFUNC, thread-local slots), function bounds from `.eh_frame` |
+| `arm32/`, `mips/` | ARM/Thumb and MIPS32 instruction decoders and printers |
+| `elf/` | ELF, PE and Mach-O loading, sections, symbols, relocations, imports and function bounds |
+| `dwarf/` | Source prototypes and layouts from embedded debug info |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,498 prototypes (`tools/prototypes.py`) |
@@ -121,9 +134,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
   `cpy`/`set`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
-- 32-bit ARM has no support yet.
-- Structures are not recovered: fields appear as `*(int32_t *)(p + 24)`. Names of variables are
-  `v1`, `v2`.
+- No separate PDB, dSYM or split DWARF lookup. By-value aggregates are not projected onto
+  machine arguments. Unresolved source types and bit-fields can leave gaps.
+- i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
+  MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
 - C++ exceptions: landing pads are not connected to the code that throws.
 - Statically linked programs do not rebuild (`busybox`: `main` is not found).
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
