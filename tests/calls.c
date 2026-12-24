@@ -365,3 +365,11 @@ static long (*volatile with_two)(int, int, int, int, int, struct two, int) = tak
 static long (*volatile with_four)(int, int, int, int, int, struct two, struct two) = takes_four;
 //@ i64 pointer_with_struct i32 i64 i64
 KEEP long pointer_with_struct(int k, long a, long b) { struct two s = { a, b }, t = { b * 3, a + k }; return with_two(k, 1, 2, 3, k + 4, s, k + 5) + with_four(1, k, 3, 4, 5, s, t); }
+
+// A number that waits in memory on one path, while the other leaves it where the call put it.
+static KEEP double root_of(double x) { return x < 0 ? -x * 0.5 : x * 1.5; }
+static KEEP void take_down(i64 *n) { *n = 17; }
+static KEEP i64 made(double x) { return (i64)(x * 4); }
+static i64 (*volatile make)(double) = made;
+//@ i64 number_waits f64* i64
+i64 number_waits(double *p, i64 n) { double r = root_of(p[0]); if (--n % 3 == 0) take_down(&n); return make(r) * 31 + n; }
