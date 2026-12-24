@@ -19,7 +19,8 @@ blood build -o /tmp/bloodcomp
 | Path | What it does |
 | --- | --- |
 | `x86/` | Opcode tables, instruction decoder, Intel-syntax printer |
-| `elf/` | Segments, symbols, relocations, thread-local data, function bounds from `.eh_frame` |
+| `arm32/` | A32 and T32: `decode` (classes, `it` blocks), `operands` (fields, the same for both sets), `effects` (`flow`, `written`), `format*` (objdump's syntax) |
+| `elf/` | Segments, symbols, relocations, thread-local data, function bounds from `.eh_frame`; for 32-bit ARM, `modes` tells A32, T32 and data apart |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks) |
 | `abi/` | Calling convention, `printf` formats; `library` has 2,498 prototypes, written by `tools/prototypes.py` |
@@ -33,6 +34,7 @@ blood build -o /tmp/bloodcomp
 ```sh
 blood check && blood test                                     # rewrite rules on random expressions
 tools/compare_objdump.py /tmp/bloodcomp FILE...               # disassembly against objdump
+tools/compare_objdump.py --modes /tmp/bloodcomp FILE...       # finding A32, T32 and data without symbols
 tools/roundtrip.py /tmp/bloodcomp tests/*.c                   # decompile, recompile, compare behavior
 tools/roundtrip.py --random 150 --seed 1 /tmp/bloodcomp       # the same on generated functions
 tools/rebuild.py /tmp/bloodcomp /usr/bin/xxd -o /tmp/xxd --run 'xxd /etc/hostname'

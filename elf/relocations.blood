@@ -10,14 +10,33 @@ pub struct Extern { pub name: str, pub is_function: bool, pub is_weak: bool }
 priv const EXTERNS: u64 = 0x7e00_0000_0000
 priv const EXTERN_SPACE: u64 = 0x10000
 
-priv const R_X86_64_64: u64 = 1
-priv const R_X86_64_COPY: u64 = 5
-priv const R_X86_64_GLOB_DAT: u64 = 6
-priv const R_X86_64_JUMP_SLOT: u64 = 7
-priv const R_X86_64_RELATIVE: u64 = 8
+/// What the loader does for a relocation. Every machine has its own numbers for these.
+@derive(Copy, Eq)
+priv enum Action {
+    Nothing
+    /// Adds where the image is loaded.
+    Relative
+    /// Copies a variable from the library that has it.
+    Copy
+    /// The address of a symbol, plus a distance.
+    Absolute
+    /// The address of a symbol, for a slot that code reads it from.
+    Global
+    /// The same for a slot that a stub jumps through.
+    Jump
+}
+
+/// `R_X86_64_*`, `R_AARCH64_*` and `R_ARM_*`.
+priv fn action_of(machine: Machine, kind: u64) -> Action {
+    match machine {
+        .X86 => match kind { 1 => .Absolute, 5 => .Copy, 6 => .Global, 7 => .Jump, 8 => .Relative, _ => .Nothing }
+        .Arm64 => match kind { 257 => .Absolute, 1024 => .Copy, 1025 => .Global, 1026 => .Jump, 1027 => .Relative, _ => .Nothing }
+        .Arm32 => match kind { 2 => .Absolute, 20 => .Copy, 21 => .Global, 22 => .Jump, 23 => .Relative, _ => .Nothing }
+    }
+}
 
 pub struct Relocations {
-    /// The address each 8-byte slot holds once the program is loaded.
+    /// The address each slot holds once the program is loaded. A slot is as wide as an address.
     pub pointers: Map<u64, u64>
     /// Slots that only the loader writes, and the name each is bound to.
     pub bound: Map<u64, str>
@@ -29,42 +48,44 @@ pub struct Relocations {
 pub fn Relocations.new() -> Relocations { Relocations { pointers: Map.new(), bound: Map.new(), externs: [], copied: Set.new() } }
 
 /// Reads one table of relocations.
-pub fn Relocations.read(mut r: Relocations, bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr, mut known: Map<str, u64>) {
-    let symbols = if table.sh_link != 0 && table.sh_link.to_u64() < elf.shdrs.len() { elf.shdrs[table.sh_link] } else { return r.read_relative(bytes, table) }
+pub fn Relocations.read(mut r: Relocations, machine: Machine, bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr, mut known: Map<str, u64>) {
+    let symbols = if table.sh_link != 0 && table.sh_link.to_u64() < elf.shdrs.len() { elf.shdrs[table.sh_link] } else { return r.read_relative(machine, bytes, elf, table) }
     let strings = if symbols.sh_link.to_u64() < elf.shdrs.len() { elf.shdrs[symbols.sh_link] } else { return }
-    let count = table_rows(bytes, symbols, 24)
-    for i in 0..table_rows(bytes, table, 24) {
-        let at = table.sh_offset + i * 24
-        let slot = std.bytes.load_u64_le(bytes, at)
-        let info = std.bytes.load_u64_le(bytes, at + 8)
-        let addend = std.bytes.load_u64_le(bytes, at + 16)
-        let kind = info & 0xffff_ffff
-        let index = info >> 32
-        if kind == R_X86_64_RELATIVE { r.pointers.insert(slot, addend); continue }
-        if kind == R_X86_64_COPY { r.copied.insert(slot); continue }
-        if (kind != R_X86_64_64 && kind != R_X86_64_GLOB_DAT && kind != R_X86_64_JUMP_SLOT) || index == 0 || index >= count { continue }
-        let symbol = symbols.sh_offset + index * 24
-        let name = c_string(bytes, strings.sh_offset.wrapping_add(std.bytes.load_u32_le(bytes, symbol).to_u64()), strings.sh_offset.wrapping_add(strings.sh_size))
-        let value = if std.bytes.load_u16_le(bytes, symbol + 6) != 0 { std.bytes.load_u64_le(bytes, symbol + 8) } else {
+    let count = table_rows(bytes, symbols, row_size(machine))
+    let width = fixup_size(machine, table)
+    for i in 0..table_rows(bytes, table, width) {
+        let Fixup { slot, kind, index, addend } = read_fixup(machine, bytes, elf, table, table.sh_offset + i * width)
+        let action = action_of(machine, kind)
+        if action == .Relative { r.pointers.insert(slot, addend); continue }
+        if action == .Copy { r.copied.insert(slot); continue }
+        if action == .Nothing || index == 0 || index >= count { continue }
+        let symbol = read_row(machine, bytes, symbols.sh_offset + index * row_size(machine))
+        let name = c_string(bytes, strings.sh_offset.wrapping_add(symbol.name.to_u64()), strings.sh_offset.wrapping_add(strings.sh_size))
+        let value = if symbol.section != 0 { symbol.value } else {
             let number = known.get_cloned(name) ?? r.externs.len()
             if number == r.externs.len() {
                 known.insert("$name", number)
-                r.externs.push(Extern { name: "$name", is_weak: (bytes[symbol + 4] >> 4) == 2, is_function: kind == R_X86_64_JUMP_SLOT || (bytes[symbol + 4] & 15) == 2 })
+                r.externs.push(Extern { name: "$name", is_weak: (symbol.info >> 4) == 2, is_function: action == .Jump || (symbol.info & 15) == 2 })
             }
             EXTERNS + number * EXTERN_SPACE
         }
-        r.pointers.insert(slot, if kind == R_X86_64_64 { value.wrapping_add(addend) } else { value })
-        if kind != R_X86_64_64 { r.bound.insert(slot, name) }
+        r.pointers.insert(slot, if action != .Absolute { value } else if machine == .Arm32 { moved_by(value, addend) } else { value.wrapping_add(addend) })
+        if action != .Absolute { r.bound.insert(slot, name) }
     }
 }
 
+/// An address in a 32-bit file, moved by a distance that can be negative.
+priv fn moved_by(addr: u64, distance: u64) -> u64 {
+    if distance < 0x8000_0000 { return addr + distance }
+    addr.wrapping_sub(0x1_0000_0000 - distance)
+}
+
 /// Reads a table that refers to no symbols.
-priv fn Relocations.read_relative(mut r: Relocations, bytes: [u8], table: binfmt.Shdr) {
-    for i in 0..table_rows(bytes, table, 24) {
-        let at = table.sh_offset + i * 24
-        if (std.bytes.load_u64_le(bytes, at + 8) & 0xffff_ffff) == R_X86_64_RELATIVE {
-            r.pointers.insert(std.bytes.load_u64_le(bytes, at), std.bytes.load_u64_le(bytes, at + 16))
-        }
+priv fn Relocations.read_relative(mut r: Relocations, machine: Machine, bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr) {
+    let width = fixup_size(machine, table)
+    for i in 0..table_rows(bytes, table, width) {
+        let f = read_fixup(machine, bytes, elf, table, table.sh_offset + i * width)
+        if action_of(machine, f.kind) == .Relative { r.pointers.insert(f.slot, f.addend) }
     }
 }
 
