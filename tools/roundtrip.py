@@ -399,12 +399,12 @@ def with_notes(lines, first, last):
     return "\n".join(lines[first:last + 1])
 
 
-def compile_unit(compiler, text, unit_path, rebuilt_path):
+def compile_unit(compiler, text, unit_path, rebuilt_path, libraries):
     """Compiles a unit, dropping functions with errors until the rest compiles. Returns those."""
     dropped = {}
     while True:
         open(unit_path, "w").write(text)
-        done = subprocess.run([*compiler, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic", "-o", rebuilt_path, unit_path], capture_output=True, text=True)
+        done = subprocess.run([*compiler, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic", "-o", rebuilt_path, unit_path, *libraries], capture_output=True, text=True)
         if done.returncode == 0:
             return dropped
         errors = [(int(m[1]) - 1, m[2]) for m in re.finditer(r"\.c:(\d+):\d+: error: (.*)", done.stderr)]
@@ -447,16 +447,17 @@ def check_build(target, tool, source, specs, build, trials, work, show_partial, 
     tag = f"{os.path.basename(source)[:-2]}-{build.replace(' ', '')}"
     original_path, unit_path, rebuilt_path = (os.path.join(work, f"{tag}{end}") for end in (".so", ".c", "_rebuilt.so"))
     compiler, *flags = build.split()
+    libraries = ["-lstdc++"] if source.endswith(".cpp") else []
     rebuilder = "gcc"
     if tool_is_source:
         # Another compiler has to make the second version, and may not round differently.
         rebuilder = "clang" if compiler == "gcc" else "gcc"
         flags.append("-ffp-contract=off")
-    subprocess.run([*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source], check=True)
+    subprocess.run([*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source, *libraries], check=True)
     try:
         unit = replacement(tool, source) if tool_is_source else decompile(tool, original_path)
         texts = {name: with_notes(unit.splitlines(), *span) for name, span in split_functions(unit).items()}
-        dropped = compile_unit([*target.compiler(rebuilder), "-O1", *target.flags], unit, unit_path, rebuilt_path)
+        dropped = compile_unit([*target.compiler(rebuilder), "-O1", *target.flags], unit, unit_path, rebuilt_path, libraries)
         messages, counts = target.compare(source, original_path, rebuilt_path, specs, trials, dropped)
     except Unusable as problem:
         tally["WRONG"] = len(specs)

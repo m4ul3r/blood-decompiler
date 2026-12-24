@@ -21,18 +21,38 @@ pub enum Exit {
     Indirect
     /// `hlt`, `ud2`, or a call that does not come back.
     Stop
+    /// A call that goes to the block `pad` if an exception leaves it. That is one of `HANDLERS`. If the call
+    /// never returns, `next` is 0.
+    Guarded { pad: u64, next: u64 }
 }
 
-/// The instructions are in `insns` for x86 and in `words` for ARM64.
-pub struct Block { pub start: u64, pub insns: Vec<x86.Insn>, pub words: Vec<arm64.Insn>, pub exit: Exit }
+/// The way to a handler has a block of its own, which finds the exception in the registers and drops what
+/// was on the stack for the call. It has no code in the file. Its address is this, plus that of the handler
+/// and `DROPPED` times the number of bytes to drop.
+pub const HANDLERS: u64 = 1 << 62
+pub const DROPPED: u64 = 1 << 48
+
+/// The block that an exception goes to when it leaves the call at `at`.
+priv fn handler_of(im: elf.Image, at: u64) -> Option<u64> {
+    let site = im.call_site_at(at)?
+    if site.pad == 0 { return .None }
+    .Some(HANDLERS + site.pad + im.pushed_at(at) * DROPPED)
+}
+
+/// Where the handler itself starts that a block in `HANDLERS` stands for.
+priv fn behind(pad: u64) -> u64 { pad % DROPPED }
+
+/// The instructions are in `insns` for x86, in `words` for ARM64 and in `narrow` for 32-bit ARM.
+pub struct Block { pub start: u64, pub insns: Vec<x86.Insn>, pub words: Vec<arm64.Insn>, pub narrow: Vec<arm32.Insn>, pub exit: Exit }
 
 /// A function's blocks, sorted by address.
 /// How many instructions the block has.
-pub fn Block.count(b: Block) -> u64 { b.insns.len() + b.words.len() }
+pub fn Block.count(b: Block) -> u64 { b.insns.len() + b.words.len() + b.narrow.len() }
 
 /// The address of the instruction that ends the block, or of the block if it has none.
 pub fn Block.last_addr(b: Block) -> u64 {
     if b.words.len() > 0 { return b.words[b.words.len() - 1].addr }
+    if b.narrow.len() > 0 { return b.narrow[b.narrow.len() - 1].addr }
     if b.insns.len() > 0 { b.insns[b.insns.len() - 1].addr } else { b.start }
 }
 
@@ -65,6 +85,7 @@ pub fn Exit.targets(exit: Exit) -> Vec<u64> {
             for t in targets { if !out.contains(t) { out.push(t) } }
             out
         }
+        .Guarded { pad, next } => if next == 0 { [pad] } else { [pad, next] }
         .Return | .Tail(_) | .Indirect | .Stop => []
     }
 }
@@ -138,6 +159,7 @@ priv fn follow(mut w: Walk, im: elf.Image, f: elf.Function, target: u64) -> bool
 /// Builds the graph of `f`.
 pub fn build(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hints: Hints) -> Graph {
     if im.machine == .Arm64 { return build_arm64(im, f, stops, hints) }
+    if im.machine == .Arm32 { return build_arm32(im, f, stops, hints) }
     let w = Walk {
         insns: Map.new(), leaders: Set.new(), pending: [f.addr], ranges: [(f.addr, f.addr + f.size)], bad: Set.new(), ends: Map.new(),
     }
@@ -158,6 +180,8 @@ pub fn build(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hin
             if i.operands[0] is .Target(to) && !im.is_code(to) { w.bad.insert(at); break }
             w.insns.insert(at, i)
             let name: view str = t.name(i.name)
+            let is_guarded = name == "call" && handler_of(im, at).is_some()
+            if is_guarded && handler_of(im, at) is .Some(pad) { let _ = follow(mut w, im, f, behind(pad)) }
             if name == "call" {
                 if status.1 != 0 && ends_for_status(im, i) { w.ends.insert(at, status.0); break }
                 status = (0, 0)
@@ -191,6 +215,7 @@ pub fn build(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hin
             } else if name == "call" && import_slot(im, i) is .Some(import) {
                 if is_no_return(import) { break }
             }
+            if is_guarded { let _ = follow(mut w, im, f, i.end()); break }
             at = i.end()
         }
     }
@@ -203,14 +228,25 @@ pub fn build(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hin
         g.index.insert(start, g.blocks.len().to_u32())
         g.blocks.push(collect(im, t, w, stops, hints, start))
     }
+    add_handlers(mut g)
     // A conditional jump to another function becomes a branch to a block that only tail-calls it.
     for to in tails.items_view() {
         if g.index.contains(to) { continue }
         g.index.insert(to, g.blocks.len().to_u32())
-        g.blocks.push(Block { start: to, insns: [], words: [], exit: .Tail(to) })
+        g.blocks.push(Block { start: to, insns: [], words: [], narrow: [], exit: .Tail(to) })
     }
     for at in w.bad.items_view() { g.problems.push("cannot decode the instruction at 0x${elf.hex(at)}") }
     g
+}
+
+/// Adds the blocks on the way to the handlers of `g`.
+priv fn add_handlers(mut g: Graph) {
+    let pads: Vec<u64> = []
+    for b in g.blocks { if b.exit is .Guarded { pad, .. } && !pads.contains(pad) { pads.push(pad) } }
+    for pad in pads {
+        g.index.insert(pad, g.blocks.len().to_u32())
+        g.blocks.push(Block { start: pad, insns: [], words: [], narrow: [], exit: if g.index.contains(behind(pad)) { .Next(behind(pad)) } else { .Stop } })
+    }
 }
 
 /// The system calls that end a thread or the whole program.
@@ -245,40 +281,44 @@ priv fn collect(im: elf.Image, t: x86.Tables, w: Walk, stops: Set<u64>, hints: H
     let insns: Vec<x86.Insn> = []
     let at = start
     loop {
-        let .Some(i) = w.insns.get_cloned(at) else { return Block { start, insns, words: [], exit: .Stop } }
+        let .Some(i) = w.insns.get_cloned(at) else { return Block { start, insns, words: [], narrow: [], exit: .Stop } }
         insns.push(i)
         let end = i.end()
         let name: view str = t.name(i.name)
-        if w.ends.contains(at) { return Block { start, insns, words: [], exit: .Stop } }
+        if name == "call" && handler_of(im, at) is .Some(pad) {
+            let comes_back = !w.ends.contains(at) && !(i.operands[0] is .Target(to) && never_returns(im, stops, to)) && !(import_slot(im, i) is .Some(import) && is_no_return(import))
+            return Block { start, insns, words: [], narrow: [], exit: .Guarded { pad, next: if comes_back { end } else { 0 } } }
+        }
+        if w.ends.contains(at) { return Block { start, insns, words: [], narrow: [], exit: .Stop } }
         // Where a transaction goes on after it failed is always the next instruction, as compilers use it.
         if name != "xbegin" && i.operands[0] is .Target(to) {
             if name == "call" {
-                if never_returns(im, stops, to) { return Block { start, insns, words: [], exit: .Stop } }
+                if never_returns(im, stops, to) { return Block { start, insns, words: [], narrow: [], exit: .Stop } }
             } else if name == "jmp" {
-                return Block { start, insns, words: [], exit: if w.inside(to) { .Jump(to) } else { .Tail(to) } }
+                return Block { start, insns, words: [], narrow: [], exit: if w.inside(to) { .Jump(to) } else { .Tail(to) } }
             } else {
                 let cc = condition_code(name, "j") ?? (match name {
                     "jrcxz" => CC_RCX_ZERO
                     "jecxz" => CC_ECX_ZERO
                     _ => CC_LOOP
                 })
-                return Block { start, insns, words: [], exit: .Branch { cc, taken: to, next: end } }
+                return Block { start, insns, words: [], narrow: [], exit: .Branch { cc, taken: to, next: end } }
             }
         } else if name == "jmp" {
             if hints.copies.get_cloned(at) is .Some(to) && w.leaders.contains(to) {
                 insns.truncate(insns.len() - 1)
-                return Block { start, insns, words: [], exit: .Next(to) }
+                return Block { start, insns, words: [], narrow: [], exit: .Next(to) }
             }
-            if hints.tables.get_cloned(at) is .Some(targets) { return Block { start, insns, words: [], exit: .Table(targets) } }
-            return Block { start, insns, words: [], exit: .Indirect }
+            if hints.tables.get_cloned(at) is .Some(targets) { return Block { start, insns, words: [], narrow: [], exit: .Table(targets) } }
+            return Block { start, insns, words: [], narrow: [], exit: .Indirect }
         } else if name == "ret" {
-            return Block { start, insns, words: [], exit: .Return }
+            return Block { start, insns, words: [], narrow: [], exit: .Return }
         } else if is_stop(name) {
-            return Block { start, insns, words: [], exit: .Stop }
+            return Block { start, insns, words: [], narrow: [], exit: .Stop }
         } else if name == "call" && import_slot(im, i) is .Some(import) {
-            if is_no_return(import) { return Block { start, insns, words: [], exit: .Stop } }
+            if is_no_return(import) { return Block { start, insns, words: [], narrow: [], exit: .Stop } }
         }
-        if w.leaders.contains(end) { return Block { start, insns, words: [], exit: .Next(end) } }
+        if w.leaders.contains(end) { return Block { start, insns, words: [], narrow: [], exit: .Next(end) } }
         at = end
     }
 }

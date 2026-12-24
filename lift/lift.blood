@@ -165,6 +165,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
     l.own_words = w.words.get_cloned(g.entry) ?? 0
     for s in slots { if w.convention.stack_index(s.offset) is .Some(k) && k >= l.own_words { l.own_words = k + 1 } }
     l.returns_more = w.image.machine == .Arm64 || w.uses_more(g.entry)
+    if w.image.machine == .Arm32 { l.flag_needs = flag_needs(g); l.halves = split_registers(g) }
     l.fixed = w.image.fixed
     l.f.is_movable = l.fixed.1 == 0
     l.registers = registers
@@ -182,9 +183,11 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         let b = g.blocks[n]
         let last = b.count()
         // The jump at the end is handled with the exit.
-        let jumps = match b.exit { .Next(_) | .Stop => false, .Tail(_) => last > 0, _ => true }
+        let jumps = match b.exit { .Next(_) | .Stop | .Guarded { .. } => false, .Tail(_) => last > 0, _ => true }
         let body = if jumps && last > 0 { last - 1 } else { last }
-        for k in 0..body { if w.image.machine == .Arm64 { l.arm64_insn(w, b.words[k]) } else { l.insn(w, b.insns[k]) } }
+        if b.start >= cfg.HANDLERS { l.enter_handler(b.start) }
+        for k in 0..body { match w.image.machine { .X86 => l.insn(w, b.insns[k]), .Arm64 => l.arm64_insn(w, b.words[k]), .Arm32 => l.arm32_insn(w, b.narrow[k]) } }
+        if body < last && w.image.machine == .Arm32 { l.arm32_jump(w, b.narrow[body]) }
         let end = l.end_of(w, g, n, j)
         l.f.blocks[block].end = end
         done[block] = true
@@ -210,7 +213,12 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
             if next == ir.NONE { .Stop } else { .Jump(next) }
         }
         .Branch { cc, taken, next } => {
-            let cond = if w.image.machine == .Arm64 { l.arm64_condition(b.words[b.words.len() - 1]) } else { l.branch_condition(w, b.insns[b.insns.len() - 1], cc) }
+            let cond = match w.image.machine {
+                .X86 => l.branch_condition(w, b.insns[b.insns.len() - 1], cc)
+                .Arm64 => l.arm64_condition(b.words[b.words.len() - 1])
+                // A block can be there just for the condition of the ones after it.
+                .Arm32 => if cc == cfg.CC_REGISTER { l.arm32_condition(b.narrow[b.narrow.len() - 1]) } else { let flags = l.read(FLAGS); l.f.condition(cc, flags) }
+            }
             let yes = block_at(g, taken)
             let no = block_at(g, next)
             if yes == ir.NONE || no == ir.NONE { return .Stop }
@@ -248,6 +256,14 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
                 }
                 return .Unknown(l.jump_target(w, b))
             }
+            if w.image.machine == .Arm32 {
+                let i = b.narrow[b.narrow.len() - 1]
+                if j.pointer_tails.contains(i.addr) || !(l.arm32_callee(w, i) is .Pointer(_)) {
+                    let _ = l.arm32_call(w, i, true)
+                    return l.return_end()
+                }
+                return .Unknown(l.jump_target(w, b))
+            }
             let i = b.insns[b.insns.len() - 1]
             let import = cfg.import_slot(w.image, i) is .Some(_)
             if import || j.pointer_tails.contains(i.addr) {
@@ -257,12 +273,48 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
             .Unknown(l.jump_target(w, b))
         }
         .Stop => .Stop
+        .Guarded { pad, next } => {
+            let yes = block_at(g, pad)
+            let no = block_at(g, next)
+            l.guard_call(w, b.insns[b.insns.len() - 1].addr)
+            if no == ir.NONE { return .Jump(yes) }
+            let thrown = l.call_helper("was_thrown", [])
+            let zero = l.f.constant(64, 0)
+            .Branch { cond: l.f.bin(.Ne, 1, thrown, zero), yes, no }
+        }
+    }
+}
+
+/// Notes what is to be done about exceptions that leave the call at `addr`.
+pub fn Lifter.guard_call(mut l: Lifter, w: World, addr: u64) {
+    let .Some(site) = w.image.call_site_at(addr) else { return }
+    for k in 0..l.f.calls.len() {
+        if l.f.calls[k].addr == addr && !(l.f.calls[k].callee is .Helper(_)) { l.f.calls[k].guard = site.chain }
+    }
+}
+
+/// A handler starts with the exception and the number of its case in the registers for results. The stack
+/// is as it was before the call, without what was there for the callee.
+priv fn Lifter.enter_handler(mut l: Lifter, start: u64) {
+    let c = l.convention
+    let dropped = (start - cfg.HANDLERS) / cfg.DROPPED
+    if dropped > 0 {
+        let sp = l.read(c.stack_pointer)
+        let size = l.f.constant(c.word, dropped)
+        let above = l.f.bin(.Add, c.word, sp, size)
+        l.write(c.stack_pointer, above)
+    }
+    for (r, name) in [(c.result, "caught_exception"), (c.high, "caught_case")] {
+        let value = l.call_helper(name, [])
+        l.write(r, value)
+        l.unread[r] = false
     }
 }
 
 /// Where the indirect jump at the end of `b` goes.
 priv fn Lifter.jump_target(mut l: Lifter, w: World, b: cfg.Block) -> u32 {
     if b.words.len() > 0 { return l.read(b.words[b.words.len() - 1].rn().to_u32()) }
+    if b.narrow.len() > 0 { return l.target }
     let i = b.insns[b.insns.len() - 1]
     l.get(w, i, i.operands[0])
 }
@@ -389,7 +441,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps) -> Attempt {
         for b in g.blocks {
             if b.count() == 0 { continue }
             let at = elf.hex(b.last_addr())
-            let is_call = if b.words.len() > 0 { b.words[b.words.len() - 1].flow() is .Call(_) } else { w.tables.name(b.insns[b.insns.len() - 1].name) == "call" }
+            let is_call = if b.words.len() > 0 { b.words[b.words.len() - 1].flow() is .Call(_) } else if b.narrow.len() > 0 { b.narrow[b.narrow.len() - 1].flow() is .Call { .. } } else { w.tables.name(b.insns[b.insns.len() - 1].name) == "call" }
             match b.exit {
                 .Table(targets) => {
                     if j.guessed_tables.contains(b.last_addr()) { problems.push("the number of cases of the switch at 0x$at is a guess") }
