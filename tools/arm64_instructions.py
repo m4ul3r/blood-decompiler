@@ -46,12 +46,13 @@ def bitmasks(rng, bits):
         yield sum(part << at for at in range(0, bits, size))
 
 
-def vector(code, bits=8):
+def vector(code, bits=8, others=()):
     """`code` works on v0 to v3, which come from the first two buffers. What it leaves in v0 and v1 goes to
-    the third. The buffers have edge cases for lanes of `bits` bits."""
+    the third. The buffers have edge cases for lanes of `bits` bits. `others` are more registers it writes."""
     name = f"v{next(count)}"
+    more = "".join(f', "{r}"' for r in others)
     out.append(f"//@ void {name} u{bits}* u{bits}* u{bits}*")
-    out.append(f'void {name}(u8 *p, u8 *q, u8 *r) {{ __asm__("ldp q0, q1, [%0]\\n\\tldp q2, q3, [%1]\\n\\t{code}\\n\\tstp q0, q1, [%2]" : : "r"(p), "r"(q), "r"(r) : "cc", "memory", "v0", "v1", "v2", "v3", "x9"); }}')
+    out.append(f'void {name}(u8 *p, u8 *q, u8 *r) {{ __asm__("ldp q0, q1, [%0]\\n\\tldp q2, q3, [%1]\\n\\t{code}\\n\\tstp q0, q1, [%2]" : : "r"(p), "r"(q), "r"(r) : "cc", "memory", "v0", "v1", "v2", "v3", "x9"{more}); }}')
 
 
 def numbers(code, bits, shape=""):
@@ -375,6 +376,41 @@ def write_structures(rng):
                 structure(f"ld{size}r {names(size, t)}, {w}")
 
 
+def write_cryptography(rng):
+    aes, sha3, sm4 = ".arch_extension crypto\\n\\t", ".arch armv8.2-a+sha3\\n\\t", ".arch armv8.2-a+sm4\\n\\t"
+    for op in ("aese", "aesd", "aesmc", "aesimc"):
+        vector(f"{aes}{op} v0.16b, v1.16b")
+    # Compilers put these next to each other, and round after round.
+    vector(f"{aes}aese v0.16b, v1.16b\\n\\taesmc v0.16b, v0.16b\\n\\taese v0.16b, v2.16b\\n\\taesmc v0.16b, v0.16b\\n\\taese v0.16b, v3.16b")
+    for op in ("sha1c", "sha1p", "sha1m"):
+        vector(f"{aes}{op} q0, s1, v2.4s", 32)
+    for op in ("sha256h", "sha256h2"):
+        vector(f"{aes}{op} q0, q1, v2.4s", 32)
+    for op in ("sha1su0", "sha256su1"):
+        vector(f"{aes}{op} v0.4s, v1.4s, v2.4s", 32)
+    for op in ("sha1su1", "sha256su0"):
+        vector(f"{aes}{op} v0.4s, v1.4s", 32)
+    vector(f"{aes}sha1h s0, s1", 32)
+    # Six rounds, which would double in size with each if the output did not name what is used twice.
+    rounds = "\\n\\t".join(f"mov v9.16b, v0.16b\\n\\tsha256h q0, q1, v{k}.4s\\n\\tsha256h2 q1, q9, v{k}.4s" for k in (2, 3, 2, 3, 2, 3))
+    vector(f"{aes}{rounds}", 32, ["v9"])
+    for op in ("sha512h", "sha512h2"):
+        vector(f"{sha3}{op} q0, q1, v2.2d", 64)
+    for op in ("sha512su1", "rax1"):
+        vector(f"{sha3}{op} v0.2d, v1.2d, v2.2d", 64)
+    vector(f"{sha3}sha512su0 v0.2d, v1.2d", 64)
+    for op in ("eor3", "bcax"):
+        vector(f"{sha3}{op} v0.16b, v1.16b, v2.16b, v3.16b")
+    for n in (0, 1, rng.randrange(2, 63), 63):
+        vector(f"{sha3}xar v0.2d, v1.2d, v2.2d, #{n}", 64)
+    for op in ("sm3partw1", "sm3partw2", "sm4ekey"):
+        vector(f"{sm4}{op} v0.4s, v1.4s, v2.4s", 32)
+    vector(f"{sm4}sm4e v0.4s, v1.4s", 32)
+    vector(f"{sm4}sm3ss1 v0.4s, v1.4s, v2.4s, v3.4s", 32)
+    for op, index in itertools.product(("sm3tt1a", "sm3tt1b", "sm3tt2a", "sm3tt2b"), range(4)):
+        vector(f"{sm4}{op} v0.4s, v1.4s, v2.s[{index}]", 32)
+
+
 def write_vectors(rng):
     for bits, listed in SPECIAL.items():
         values = [f"0x{v}{'ull' if bits == 64 else ''}" for v in listed.split()]
@@ -393,6 +429,7 @@ def write_vectors(rng):
     write_moves(rng)
     write_numbers(rng)
     write_structures(rng)
+    write_cryptography(rng)
 
 
 def main():
