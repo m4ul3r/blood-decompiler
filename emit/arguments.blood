@@ -1,0 +1,143 @@
+/// Finds parameters that are only an `int`, although functions pass on the whole registers that they are in.
+/// What is in the upper halves means nothing then.
+namespace emit
+
+priv const LOW_HALF: u64 = 0xffff_ffff
+
+/// The value that `id` has part of, and which bits of it can matter.
+priv fn passed_on(f: ir.Func, id: u32) -> (u32, u64) {
+    let at = f.resolve(id)
+    let bits: u64 = std.u64.MAX
+    loop {
+        let n = f.nodes[at]
+        match n.op {
+            .Trunc => bits = bits & ir.mask(n.bits)
+            .Zext | .Sext => bits = bits & ir.mask(f.node(n.a).bits)
+            _ => return (at, bits)
+        }
+        at = f.resolve(n.a)
+    }
+}
+
+/// Works out which bits of each parameter anything needs, where passing it on only counts for as much as the other
+/// function needs. Leaves alone what is known to be an address.
+fn Prototypes.find_short(mut p: Prototypes, w: lift.World) {
+    if p.word != 64 { return }
+    let needs: Map<Port, u64> = Map.new()
+    let links: Map<Port, Vec<(Port, u64)>> = Map.new()
+    w.finished.for_each { addr, done =>
+        let lifted: view lift.Lifted = done.lifted
+        let f: view ir.Func = lifted.f
+        if !p.has_open_parameter(addr, done.signature) { return }
+        let wanted: Map<u32, Vec<u64>> = Map.new()
+        for call in f.calls {
+            if call.node == ir.NONE { continue }
+            let masks: Vec<u64> = Vec.with_capacity(call.args.len())
+            for k in 0..call.args.len() {
+                let (base, bits) = passed_on(f, call.args[k])
+                let need = p.need_of(w, f, call, k)
+                if need is .None && call.callee is .Direct(to) && f.nodes[base].op == .Input && source(w, lifted, addr, base) is .Some(own) { links.push_entry(port_of(to, k), (own, bits)) }
+                // Registers that this function left alone need not mean anything to one that nobody knows.
+                let is_leftover = need is .Some(_) && f.nodes[base].op == .Input && w.convention.int_index(f.nodes[base].imm) == .Some(k) && bits == std.u64.MAX && call.callee is .Direct(to) && w.signature(to) is .None
+                masks.push(if is_leftover { 0 } else { need ?? (if f.nodes[base].op == .Input { 0u64 } else { std.u64.MAX }) })
+            }
+            wanted.insert(f.resolve(call.node), masks)
+        }
+        let bits = ir.demanded_by(f, [], true, wanted)
+        for i in 0..bits.len() {
+            if bits[i] == 0 || f.nodes[i].op != .Input || f.resolve(i.to_u32()) != i.to_u32() { continue }
+            let Some(own) = source(w, lifted, addr, i.to_u32()) else { continue }
+            let all = (needs.get_cloned(own) ?? 0) | bits[i]
+            needs.insert(own, all)
+        }
+    }
+    let work = [port for port in links.keys_view() if needs.contains(port)]
+    while (try work.pop()).ok() is .Some(from) {
+        let bits = needs.get_cloned(from) ?? 0
+        let Some(targets) = links.get_view(from) else { continue }
+        for (to, mask) in targets.view_of() {
+            let was = needs.get_cloned(to) ?? 0
+            if (was | (bits & mask)) == was { continue }
+            needs.insert(to, was | (bits & mask))
+            if links.contains(to) { work.push(to) }
+        }
+    }
+    let found: Set<Port> = Set.new()
+    needs.for_each { port, bits => if bits != 0 && bits <= LOW_HALF && !p.known.contains(port) { let _ = found.insert(port) } }
+    p.short = found
+}
+
+/// Whether there is a parameter that fills a register and may not be an address.
+priv fn Prototypes.has_open_parameter(p: Prototypes, addr: u64, sig: abi.Signature) -> bool {
+    let k: u64 = 0
+    for kind in sig.params {
+        if kind.is_float() { continue }
+        if kind == .Long && !p.known.contains(port_of(addr, k)) { return true }
+        k += 1
+    }
+    false
+}
+
+/// Which bits of integer argument `k` the function needs that `call` goes to, or nothing if that depends on what
+/// happens to the parameter there.
+priv fn Prototypes.need_of(p: Prototypes, w: lift.World, f: ir.Func, call: ir.Call, k: u64) -> Option<u64> {
+    let .Direct(to) = call.callee else { return .Some(std.u64.MAX) }
+    let Some(sig) = w.signature(to) else { return .Some(std.u64.MAX) }
+    let index: u64 = 0
+    for kind in sig.params {
+        if kind.is_float() { continue }
+        if index == k { return if kind == .Long && w.finished.contains(to) && !p.known.contains(port_of(to, k)) { .None } else { .Some(ir.mask(kind.bits())) } }
+        index += 1
+    }
+    .Some(if extra_kind(w, f, call, k) is .Some(kind) { ir.mask(kind.bits()) } else { std.u64.MAX })
+}
+
+/// Has the function pass and take only as much of each argument as means something.
+fn Prototypes.shorten(p: Prototypes, w: lift.World, addr: u64, mut lifted: lift.Lifted) {
+    if p.word != 64 || w.is_exact { return }
+    let is_changed = false
+    for c in 0..lifted.f.calls.len() {
+        // Compacting leaves calls that went away without arguments.
+        if lifted.f.calls[c].node == ir.NONE { continue }
+        let .Direct(to) = lifted.f.calls[c].callee else { continue }
+        for k in 0..lifted.f.calls[c].args.len() {
+            let arg = lifted.f.calls[c].args[k]
+            if lifted.f.node(arg).bits != 64 { continue }
+            if !p.short.contains(port_of(to, k)) && !(extra_kind(w, lifted.f, lifted.f.calls[c], k) is .Some(kind) && kind.bits() == 32) { continue }
+            let half = lifted.f.trunc(32, arg)
+            lifted.f.calls[c].args[k] = half
+            is_changed = true
+        }
+    }
+    if p.short.len() > 0 {
+        for i in 0..lifted.f.nodes.len() {
+            let id = i.to_u32()
+            let n = lifted.f.nodes[i]
+            if n.op != .Input || n.bits != 64 || lifted.f.resolve(id) != id { continue }
+            let Some(own) = source(w, lifted, addr, id) else { continue }
+            if !p.short.contains(own) { continue }
+            let half = lifted.f.input(n.imm.to_u32(), 32)
+            let whole = lifted.f.zext(64, half)
+            lifted.f.replace(id, whole)
+            is_changed = true
+        }
+    }
+    if is_changed { lifted.f.settle() }
+}
+
+/// Makes parameters of one byte `bool` if all callers pass 0 or 1.
+fn Prototypes.mark_truths(p: Prototypes, w: lift.World, addr: u64, mut lifted: lift.Lifted) {
+    if p.truths.len() == 0 { return }
+    let is_changed = false
+    for i in 0..lifted.f.nodes.len() {
+        let n = lifted.f.nodes[i]
+        if n.op != .Input || n.bits != 8 || lifted.f.resolve(i.to_u32()) != i.to_u32() { continue }
+        let Some(k) = parameter_index(w.convention, lifted.slots, n.imm) else { continue }
+        if k >= 100 || !p.truths.contains(port_of(addr, k)) { continue }
+        let bit = lifted.f.input(n.imm.to_u32(), 1)
+        let byte = lifted.f.zext(8, bit)
+        lifted.f.replace(i.to_u32(), byte)
+        is_changed = true
+    }
+    if is_changed { lifted.f.settle() }
+}

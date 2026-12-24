@@ -22,6 +22,9 @@ unsigned mix_unsigned(unsigned char a, unsigned short b, unsigned c) { return (a
 int max3(int a, int b, int c) { int m = a; if (b > m) m = b; if (c > m) m = c; return m; }
 //@ i32 clamp i32 i32 i32
 int clamp(int x, int lo, int hi) { if (x < lo) return lo; if (x > hi) return hi; return x; }
+// Variables of the C library that are pointers.
+//@ i32 picks_stream i32
+int picks_stream(int a) { FILE *f = a & 1 ? stdout : stdin; return fileno(f) + (f != stderr) * 4; }
 //@ i32 sign i32
 int sign(int x) { return (x > 0) - (x < 0); }
 //@ i32 absolute i32

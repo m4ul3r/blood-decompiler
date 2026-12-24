@@ -1,0 +1,134 @@
+/// Finds out who may call each function by looking for its address in all code and data. That takes no analysis, so
+/// it also shows the callers that nobody has looked at yet.
+namespace lift
+
+/// In place of a call: something else has the address, so whoever gets it from there can call the function.
+priv const OUTSIDE: u64 = std.u64.MAX
+
+/// Notes that `site` has the address `to`, if a function starts there.
+priv fn mention(im: elf.Image, to: u64, site: u64, mut out: Vec<(u64, u64)>) {
+    let at = im.target_of(to)
+    if !im.is_code(at) { return }
+    if im.function_at(at) is .Some(f) && f.addr != at { return }
+    out.push((at, site))
+}
+
+/// Looks at each byte, because it does not have to know where instructions start: a distance or an address that
+/// happens to fit only makes a function look as if it had one more caller.
+priv fn mentions_x86(im: elf.Image, start: u64, code: [u8], range: (u64, u64), has_addresses: bool, mut out: Vec<(u64, u64)>) {
+    for i in 1..code.len() {
+        let here = start + i
+        let before = code[i - 1]
+        if before == 0xEB || before & 0xF0 == 0x70 { mention(im, (here + 1).wrapping_add(code[i].to_i8().to_u64()), here - 1, mut out) }
+        if i + 4 > code.len() { continue }
+        let value = std.bytes.load_u32_le(code, i)
+        let to = (here + 4).wrapping_add(value.to_i32().to_u64())
+        if to >= range.0 && to < range.1 {
+            let is_jump = before == 0xE8 || before == 0xE9 || (i > 1 && code[i - 2] == 0x0F && before & 0xF0 == 0x80)
+            mention(im, to, if is_jump { here - 1 } else { OUTSIDE }, mut out)
+        }
+        if has_addresses && value.to_u64() >= range.0 && value.to_u64() < range.1 { mention(im, value.to_u64(), OUTSIDE, mut out) }
+    }
+}
+
+priv fn mentions_arm64(im: elf.Image, start: u64, code: [u8], mut out: Vec<(u64, u64)>) {
+    // What the last `adrp` put into each register.
+    let pages: [u64; 32] = [0; 32]
+    let at: u64 = 0
+    while at + 4 <= code.len() {
+        let here = start + at
+        let word = std.bytes.load_u32_le(code, at)
+        at += 4
+        let rd = (word & 31).to_u64()
+        if word & 0x7C00_0000 == 0x1400_0000 {
+            mention(im, here.wrapping_add(((word << 6).to_i32() >> 4).to_u64()), here, mut out)
+        } else if word & 0x1F00_0000 == 0x1000_0000 {
+            let distance = ((word >> 5 << 13).to_i32() >> 11).to_i64() | ((word >> 29) & 3).to_i64()
+            if word >> 31 == 0 { mention(im, here.wrapping_add(distance.to_u64()), OUTSIDE, mut out) } else { pages[rd] = (here & ~0xFFFu64).wrapping_add((distance << 12).to_u64()) }
+        } else if word & 0xFFC0_0000 == 0x9100_0000 {
+            mention(im, pages[(word >> 5 & 31).to_u64()].wrapping_add((word >> 10 & 0xFFF).to_u64()), OUTSIDE, mut out)
+        }
+    }
+}
+
+priv fn mentions_thumb(im: elf.Image, start: u64, code: [u8], mut out: Vec<(u64, u64)>) {
+    // What the last `movw` put into each register.
+    let low: [u64; 16] = [0; 16]
+    let at: u64 = 0
+    while at + 2 <= code.len() {
+        let here = start + at
+        let first = std.bytes.load_u16_le(code, at).to_u32()
+        at += 2
+        if first & 0xF800 == 0xE000 { mention(im, (here + 4).wrapping_add(((first << 21).to_i32() >> 20).to_u64()), here, mut out); continue }
+        if first & 0xF800 != 0xF000 || at + 2 > code.len() { continue }
+        // Goes on with the second half, too: this may have been data, or the end of another instruction.
+        let second = std.bytes.load_u16_le(code, at).to_u32()
+        if second & 0x9000 == 0x9000 {
+            let sign = first >> 10 & 1
+            let high = (sign << 24) | ((~(second >> 13 ^ sign) & 1) << 23) | ((~(second >> 11 ^ sign) & 1) << 22) | ((first & 0x3FF) << 12) | ((second & 0x7FF) << 1)
+            mention(im, (here + 4).wrapping_add(((high << 7).to_i32() >> 7).to_u64()), here, mut out)
+        } else if second & 0x8000 == 0 && first & 0xFB70 == 0xF240 {
+            let value = ((first & 15) << 12 | (first >> 10 & 1) << 11 | (second >> 12 & 7) << 8 | (second & 0xFF)).to_u64()
+            let rd = (second >> 8 & 15).to_u64()
+            if first & 0x80 == 0 { low[rd] = value } else if low[rd] & 1 == 1 { mention(im, (value << 16) + low[rd] - 1, OUTSIDE, mut out) }
+        }
+    }
+}
+
+/// Fills `World.mentions`.
+fn World.find_mentions(mut w: World) {
+    let im: view elf.Image = w.image
+    let out: Vec<(u64, u64)> = []
+    let range = (std.u64.MAX, 0u64)
+    for (from, end) in im.code { if from < range.0 { range.0 = from }; if end > range.1 { range.1 = end } }
+    // A program that can be anywhere has relocations for the addresses in its data, and none in its code.
+    let has_addresses = im.machine == .Thumb || (im.segments.len() > 0 && im.segments[0].addr != 0)
+    for (from, end) in im.code {
+        let .Some(there) = im.bytes_at(from) else { continue }
+        let code = there[..std.num.min(end - from, there.len())]
+        match im.machine {
+            .X86 => if code.len() > 0 { mentions_x86(im, from, code, range, has_addresses, mut out) }
+            .Arm64 => mentions_arm64(im, from, code, mut out)
+            .Thumb => mentions_thumb(im, from, code, mut out)
+        }
+    }
+    im.relocations.pointers.for_each { _, to => mention(im, to, OUTSIDE, mut out) }
+    // The symbols of firmware only tell its own files apart.
+    if im.machine != .Thumb { for s in im.symbols { if s.is_exported { mention(im, s.addr, OUTSIDE, mut out) } } }
+    if has_addresses {
+        let size = w.convention.word.to_u64() / 8
+        for s in im.segments {
+            let at: u64 = 0
+            while at + size <= s.file_size {
+                let word = if size == 8 { std.bytes.load_u64_le(im.bytes, s.offset + at) } else { std.bytes.load_u32_le(im.bytes, s.offset + at).to_u64() }
+                at += size
+                if im.machine == .Thumb { if word & 1 == 0 { continue }; word -= 1 }
+                if word >= range.0 && word < range.1 { mention(im, word, OUTSIDE, mut out) }
+            }
+        }
+    }
+    out.sort()
+    w.mentions = out
+}
+
+/// Whether everybody who can call the function at `addr` is part of the analysis.
+pub fn World.sees_callers(w: World, addr: u64) -> bool { w.sees_all(addr, 0) }
+
+priv fn World.sees_all(w: World, addr: u64, depth: u64) -> bool {
+    let low: u64 = 0
+    let high = w.mentions.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if w.mentions[middle].0 < addr { low = middle + 1 } else { high = middle }
+    }
+    while low < w.mentions.len() && w.mentions[low].0 == addr {
+        let site = w.mentions[low].1
+        low += 1
+        if site == OUTSIDE { return false }
+        let .Some(f) = w.image.function_at(site) else { return false }
+        if f.addr == addr || w.surveys.contains(f.addr) { continue }
+        // The rare paths of a function can be elsewhere, and are analyzed along with it.
+        if !f.is_part || depth > 2 || !w.sees_all(f.addr, depth + 1) { return false }
+    }
+    true
+}

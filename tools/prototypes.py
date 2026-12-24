@@ -48,7 +48,32 @@ template <class R, class... A> struct Signature<R(A...)> { static std::string te
 template <class R, class... A> struct Signature<R(A...) noexcept> { static std::string text() { return all<R, A...>(); } };
 template <class R, class... A> struct Signature<R(A..., ...)> { static std::string text() { return all<R, A...>() + " ~"; } };
 template <class R, class... A> struct Signature<R(A..., ...) noexcept> { static std::string text() { return all<R, A...>() + " ~"; } };
-#define show(name) printf("%s\t%s\n", #name, Signature<decltype(name)>::text().c_str())
+template <class T> std::string name_of() {
+    std::string s = __PRETTY_FUNCTION__;
+    auto from = s.find("T = ") + 4;
+    return s.substr(from, s.find_first_of(";]", from) - from);
+}
+template <class T, class = void> struct SizeOf { static constexpr size_t value = 0; };
+template <class T> struct SizeOf<T, std::void_t<decltype(sizeof(T))>> { static constexpr size_t value = sizeof(T); };
+/// What a pointer points to: `scalar|0|code`, `class|size|name`, or `none|0|-`. Takes up as many places as in `letter`.
+template <class T> std::string target() {
+    using U = std::remove_cv_t<T>;
+    using P = std::remove_cv_t<std::remove_pointer_t<U>>;
+    if constexpr (std::is_class_v<U> || std::is_union_v<U>) return SizeOf<U>::value > 8 ? "none|0|- none|0|-" : "none|0|-";
+    else if constexpr (!std::is_pointer_v<U> || std::is_same_v<P, bool>) return "none|0|-";
+    else if constexpr (std::is_integral_v<P>) return (sizeof(P) > 8 ? "none|0|-" : "scalar|0|" + std::string((P)-1 < (P)0 || std::is_same_v<P, char> ? "i" : "u") + std::to_string(sizeof(P) * 8));
+    else if constexpr (std::is_same_v<P, float> || std::is_same_v<P, double>) return sizeof(P) == 4 ? "scalar|0|f32" : "scalar|0|f64";
+    else if constexpr (std::is_pointer_v<P>) return std::is_same_v<std::remove_cv_t<std::remove_pointer_t<P>>, char> ? "scalar|0|text" : "scalar|0|pointer";
+    else if constexpr (std::is_class_v<P> || std::is_union_v<P>) return "class|" + std::to_string(SizeOf<P>::value) + "|" + name_of<P>();
+    else return "none|0|-";
+}
+template <class R, class... A> std::string targets() { std::string s = target<R>(); ((s += " " + target<A>()), ...); return s; }
+template <class F> struct Targets;
+template <class R, class... A> struct Targets<R(A...)> { static std::string text() { return targets<R, A...>(); } };
+template <class R, class... A> struct Targets<R(A...) noexcept> { static std::string text() { return targets<R, A...>(); } };
+template <class R, class... A> struct Targets<R(A..., ...)> { static std::string text() { return targets<R, A...>(); } };
+template <class R, class... A> struct Targets<R(A..., ...) noexcept> { static std::string text() { return targets<R, A...>(); } };
+#define show(name) printf("%s\t%s\t%s\n", #name, Signature<decltype(name)>::text().c_str(), Targets<decltype(name)>::text().c_str())
 """
 
 # C++ declares two versions of these.
@@ -66,6 +91,17 @@ UNDECLARED = {"__memcpy_chk": "p p p z z", "__memmove_chk": "p p p z z", "__memp
               "__cxa_free_exception": "v p", "__cxa_throw": "v p p p", "__cxa_begin_catch": "p p", "__cxa_end_catch": "v", "__cxa_rethrow": "v",
               "__cxa_guard_acquire": "i p", "__cxa_guard_release": "v p", "__cxa_guard_abort": "v p", "__cxa_pure_virtual": "v", "_Unwind_Resume": "v p"}
 
+# What the pointers of those point to, where that is not in the table above.
+POINTEES = {"strchr": "i8 - -", "strrchr": "i8 - -", "strchrnul": "i8 - -", "strstr": "i8 - -", "strcasestr": "i8 - -", "strpbrk": "i8 - -", "index": "i8 - -",
+            "rindex": "i8 - -", "basename": "i8 -", "wcschr": "i32 i32 -", "wcsrchr": "i32 i32 -", "wcschrnul": "i32 i32 -", "wcsstr": "i32 i32 i32",
+            "wcswcs": "i32 i32 i32", "wcspbrk": "i32 i32 i32", "wmemchr": "i32 i32 - -", "__strcpy_chk": "i8 i8 - -", "__stpcpy_chk": "i8 i8 - -",
+            "__strncpy_chk": "i8 i8 - - -", "__stpncpy_chk": "i8 i8 - - -", "__strcat_chk": "i8 i8 - -", "__strncat_chk": "i8 i8 - - -", "__xstat": "- - - stat",
+            "__lxstat": "- - - stat", "__fxstat": "- - - stat", "__xstat64": "- - - stat64", "__lxstat64": "- - - stat64", "__fxstat64": "- - - stat64",
+            "__fxstatat": "- - - - stat -", "__fxstatat64": "- - - - stat64 -"}
+
+# What `target` calls numbers and pointers, and their sizes.
+SCALARS = {**{f"{sign}{bits}": bits // 8 for sign in "iu" for bits in (8, 16, 32, 64)}, "f32": 4, "f64": 8, "text": 8, "pointer": 8}
+
 
 def available(headers):
     good = []
@@ -74,6 +110,52 @@ def available(headers):
         if subprocess.run(["gcc", "-w", "-fsyntax-only", "-xc", "-"], input=source.encode(), capture_output=True).returncode == 0:
             good.append(h)
     return "".join(f"#include <{h}.h>\n" for h in good)
+
+
+def c_names(includes, sizes):
+    """How C writes each structure that a pointer points to. Leaves out those that C++ knows by a name that C
+    does not have."""
+    tries = []
+    for name in sizes:
+        if re.fullmatch(r"\w+", name):
+            public = name.lstrip("_")
+            tries += [(name, f"struct {name}", f"struct {name} v;"), (name, public, f"{public} v; {name} *p = &v;"), (name, name, f"{name} v;")]
+    source = DEFINES + includes + "void check(void) {\n"
+    first = source.count("\n") + 1
+    source += "\n".join(f"{{ {code} }}" for _, _, code in tries) + "\n}\n"
+    done = subprocess.run(["gcc", "-Werror=incompatible-pointer-types", "-fmax-errors=0", "-fsyntax-only", "-xc", "-"], input=source, capture_output=True, text=True)
+    bad = {int(m[1]) - first for m in re.finditer(r"^<stdin>:(\d+):\d+: error", done.stderr, re.M)}
+    out = {"_IO_FILE": "FILE", "__dirstream": "DIR"}
+    for k, (name, text, _) in enumerate(tries):
+        if k not in bad:
+            out.setdefault(name, text)
+    return out
+
+
+def write_pointees(out, pointees, names, sizes):
+    # On 64-bit machines, these are the same as those without the number, which most sources use.
+    size_of = {text: sizes.get(name, 0) for name, text in names.items()}
+    for name, text in names.items():
+        if text.endswith("64") and size_of.get(text[:-2]) == size_of[text]:
+            names[name] = text[:-2]
+    places = collections.defaultdict(list)
+    for function, targets in pointees.items():
+        for k, target in enumerate(targets):
+            if target in SCALARS:
+                places[target].append(f"{function}.{k}")
+            elif target in names:
+                places[names[target]].append(f"{function}.{k}")
+    structures = sorted(t for t in places if t not in SCALARS)
+    out.write("\n/// `type: function.position`: what the pointers of a function point to, where position 0 is the result. `text` is\n"
+              "/// a `char *`, `pointer` some other pointer, and a number stands for a `structure`.\npriv const POINTEES: str = r#\"\n")
+    for target in [*sorted(t for t in places if t in SCALARS), *structures]:
+        head = f"{structures.index(target) if target in structures else target}: "
+        out.write("\n".join(textwrap.wrap(" ".join(sorted(places[target])), 110, initial_indent=head, subsequent_indent=head, break_long_words=False, break_on_hyphens=False)) + "\n")
+    out.write("\"#\n\npub const FILE: u8 = " + f"{structures.index('FILE')}\npub const STRUCTURES: u8 = {len(structures)}\n\n/// What C calls a structure of the library, and its size, or 0 if programs do not know that.\n"
+              "pub fn structure(number: u8) -> (str, u64) {\n    match number {\n")
+    for k, name in enumerate(structures):
+        out.write(f"        {k} => (\"{name}\", {size_of.get(name, 0)})\n")
+    out.write("        _ => (\"void\", 0)\n    }\n}\n")
 
 
 def main():
@@ -88,7 +170,7 @@ def main():
                     names.add(m[1])
         # Names that end like these exist only while compiling.
         names = sorted(n for n in names if n not in OVERLOADED and not re.search(r"^__builtin|_(alias|warn|nulldst|missing_mode|too_many_args|missing_mode_and_attr|wrong_number_of_args)$", n))
-        found = {}
+        found, pointees, sizes = {}, {}, {}
         for fortify in ("", "#define _FORTIFY_SOURCE 3\n"):
             left = list(names)
             while True:
@@ -104,10 +186,17 @@ def main():
             if done.returncode != 0:
                 sys.exit(done.stderr[:2000])
             for line in subprocess.run([f"{d}/b"], capture_output=True, text=True, check=True).stdout.splitlines():
-                name, signature = line.split("\t")
+                name, signature, targets = line.split("\t")
                 found[name] = signature
+                pointees[name] = []
+                for target in targets.split():
+                    kind, size, target = target.split("|")
+                    pointees[name].append(target)
+                    if kind == "class":
+                        sizes[target] = int(size)
     found.update(OVERLOADED)
     found.update(UNDECLARED)
+    pointees.update({name: text.split() for name, text in POINTEES.items()})
     for name, signature in list(found.items()):
         if "?" in signature or signature.count(" ") > 14:
             del found[name]
@@ -122,6 +211,8 @@ def main():
             found.setdefault("__isoc23_" + name, signature)
             if "scanf" in name:
                 found.setdefault("__isoc99_" + name, signature)
+            for prefix in ("__isoc23_", "__isoc99_"):
+                pointees.setdefault(prefix + name, pointees.get(name, []))
     groups = collections.defaultdict(list)
     for name, signature in found.items():
         groups[signature].append(name)
@@ -132,6 +223,7 @@ def main():
     with open(path, "w") as out:
         out.write("/// How to call the functions of the C library, written by tools/prototypes.py.\nnamespace abi\n\n/// `result parameters: names`, in the letters of `kind_of`: `~` after the last named\n/// parameter of a variadic function, and `F` or `S` for a format like that of printf or scanf.\npriv const LIBRARY: str = r#\"\n")
         out.write("\n".join(lines) + "\n\"#\n")
+        write_pointees(out, {n: p for n, p in pointees.items() if n in found}, c_names(includes, sizes), sizes)
     print(f"{len(found)} functions, {len(groups)} signatures")
 
 
