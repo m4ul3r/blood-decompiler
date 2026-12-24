@@ -41,56 +41,92 @@ priv fn partial_save(f: ir.Func) -> Option<Variadic> {
     .None
 }
 
-/// AAPCS32 places the anonymous register arguments immediately below the
-/// caller's stack arguments. Look for a push ending at r3 AND a local cursor
-/// into that run, not just a push of scratch registers for alignment.
-priv fn thumb_cursor(g: cfg.Graph, f: ir.Func) -> Option<i64> {
-    let entry = g.index.get_cloned(g.entry)?
-    let .Some(first) = g.blocks[entry].thumb.get_view(0) else { return .None }
-    if first.op != .Stm || first.rn != thumb.SP || !first.writeback || !first.subtract { return .None }
-    if !(first.imm == 15 || first.imm == 14 || first.imm == 12 || first.imm == 8) { return .None }
-    let lowest = first.imm.trailing_zeros().to_i64() * 4 - 16
-    for s in f.blocks[entry + 1].stmts {
-        let .Store { addr, value } = s else { continue }
-        if f.node(addr).op != .Frame || f.node(addr).imm.to_i64() >= lowest || f.node(value).op != .Frame { continue }
-        let start = f.node(value).imm.to_i64()
-        if start >= lowest && start > -16 && start < 0 && start % 4 == 0 { return .Some(start) }
+/// Lets each pointer that a loop moves along the stack start where the first access through it is.
+///
+/// A loop that adds to its pointer before it reads starts in front of the object, with an address that belongs
+/// to another one. Clang goes through variable arguments like that.
+priv fn start_at_objects(mut f: ir.Func) {
+    let found: Vec<u64> = []
+    for k in 0..f.phis.len() {
+        if f.resolve(f.phis[k].node) != f.phis[k].node { continue }
+        for a in f.phis[k].args { if frame_offset(f, a) is .Some(_) { found.push(k); break } }
     }
-    .None
+    if found.is_empty() { return }
+    let users = f.users(f.live())
+    let moved = false
+    for k in found {
+        let ir.Phi { node, block, variable, args } = f.phis[k].clone()
+        let least = std.i64.MAX
+        for u in users[node] {
+            let by = if u != ir.NONE && f.nodes[u].op == .Add && f.resolve(f.nodes[u].a) == node { f.as_const(f.nodes[u].b) } else { Option<u64>.None }
+            let ahead = if by is .Some(n) { ir.signed(n, f.word) } else { 0 }
+            if ahead < least { least = ahead }
+        }
+        if least <= 0 || least == std.i64.MAX { continue }
+        let ahead = f.constant(f.word, least.to_u64())
+        let later = f.phi(block, variable, f.word)
+        let from: Vec<u32> = []
+        for a in args { from.push(f.bin(.Add, f.word, a, ahead)) }
+        f.phis[f.phis.len() - 1].args = from
+        let back = f.constant(f.word, (-least).to_u64())
+        let same = f.bin(.Add, f.word, later, back)
+        f.replace(node, same)
+        moved = true
+    }
+    if moved { f.settle() }
 }
 
-/// Only replace the saves if the cursor actually escapes to a callee and
-/// those words of the original inputs are used for nothing else.
-priv fn forwarded_list(mut f: ir.Func, start: i64) -> Option<Variadic> {
-    let ints = ((start + 16) / 4).to_u64()
-    let forwarded = false
-    for c in f.calls {
-        for raw in c.args {
-            if f.node(raw).op == .Frame && f.node(raw).imm.to_i64() == start { forwarded = true }
+/// Recognizes a function with variable arguments under AAPCS32, where all arguments without a name form one
+/// array: the function saves those in registers right below the ones on the stack, and finds them by address.
+///
+/// A structure that arrives in several registers and on the stack looks the same, also to the callers.
+priv fn find_rest(c: abi.Convention, slots: Vec<Slot>, mut f: ir.Func) -> Option<Variadic> {
+    let bytes = c.bytes().to_i64()
+    // Where the first register goes.
+    let area = -(c.int_count.to_i64() * bytes)
+    let start = open_end(c, f, area + bytes)?
+    if start % bytes != 0 { return .None }
+    // That can also be the end of a local array that a loop walks down from.
+    for e in stack_uses(c, f).escapes { if e.offset == start && e.both_ways { return .None } }
+    let live = f.needed(true, false, false)
+    let named = ((start - area) / bytes).to_u64()
+    // The last parameter with a name, whose place is where the others start.
+    let has_last = named < c.int_count
+    for i in 0..f.nodes.len() {
+        if !live[i] || f.forward[i] != i.to_u32() { continue }
+        let n = f.nodes[i]
+        if named == c.int_count && n.op == .Input && n.imm == c.ints[named - 1].to_u64() { has_last = true }
+        if named > c.int_count && n.op == .Load && frame_offset(f, n.a) == .Some(start - bytes) { has_last = true }
+        if named > c.int_count && n.op == .Input && n.imm >= SLOTS.to_u64() && n.imm < SLOTS.to_u64() + slots.len() && slots[n.imm - SLOTS.to_u64()].offset == start - bytes { has_last = true }
+    }
+    if !has_last { return .None }
+    if named >= c.int_count { return .Some(Variadic { ints: c.int_count, floats: 0, on_stack: named - c.int_count, area: EMPTY, vectors: NOWHERE }) }
+    let reachable = f.reachable()
+    let saved: u64 = 0
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            let .Store { addr, value } = s else { continue }
+            let .Some(at) = frame_offset(f, addr) else { continue }
+            if at < start || at >= 0 { continue }
+            // Anything else there is a variable of the function.
+            let k = ((at - area) / bytes).to_u64()
+            let n = f.node(value)
+            if at % bytes != 0 || n.op != .Input || n.bits != c.word || n.imm != c.ints[k].to_u64() { return .None }
+            saved |= 1u64 << k
         }
     }
-    if !forwarded { return .None }
-    let users = f.users(f.live())
-    let saved: u64 = 0
-    let entry = f.blocks[0].end.targets()[0]
-    for s in f.blocks[entry].stmts {
-        let .Store { addr, value } = s else { continue }
-        if f.node(addr).op != .Frame { continue }
-        let offset = f.node(addr).imm.to_i64()
-        if offset < start || offset >= 0 { continue }
-        let n = f.node(value)
-        if n.op != .Input || n.bits != 32 || n.imm < ints || n.imm >= 4 || offset != n.imm.to_i64() * 4 - 16 { return .None }
-        if users[f.resolve(value)].len() != 1 { return .None }
-        saved += 1
+    for k in named..c.int_count { if (saved >> k) & 1 == 0 { return .None } }
+    // `va_start` does this.
+    for b in 0..f.blocks.len() {
+        let kept: Vec<ir.Stmt> = []
+        for s in f.blocks[b].stmts {
+            if s is .Store { addr, .. } && frame_offset(f, addr) is .Some(at) && at >= start && at < 0 { continue }
+            kept.push(s)
+        }
+        if kept.len() < f.blocks[b].stmts.len() { f.blocks[b].stmts = kept }
     }
-    if saved != 4 - ints { return .None }
-    let kept: Vec<ir.Stmt> = []
-    for s in f.blocks[entry].stmts {
-        if s is .Store { addr, .. } && f.node(addr).op == .Frame && f.node(addr).imm.to_i64() >= start && f.node(addr).imm.to_i64() < 0 { continue }
-        kept.push(s)
-    }
-    f.blocks[entry].stmts = kept
-    .Some(Variadic { ints, floats: 0, on_stack: 0, area: -16, vectors: NOWHERE })
+    .Some(Variadic { ints: named, floats: 0, on_stack: 0, area, vectors: NOWHERE })
 }
 
 test "partial SysV spills require all three matching argument-list fields" {
