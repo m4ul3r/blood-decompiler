@@ -644,6 +644,17 @@ def check_build(target, tool, source, specs, outside, build, trials, work, show_
     return tally, failures
 
 
+def as_c_calls(header):
+    """A function that calls the one with this `header` as C does, and what to compile with, if that makes a difference:
+    what a caller passes for a `bool` becomes 0 or 1, and compilers rely on it. This script calls with any value."""
+    match = re.match(r"(.*?)(\w+)\((.*)\) \{$", header)
+    if not match or "..." in header or not re.search(r"\bbool a\d+", match[3]):
+        return "", []
+    result, name, params = match.groups()
+    given, passed = re.sub(r"\bbool (a\d+)", r"uint8_t \1", params), ", ".join(re.findall(r"\ba\d+\b", params))
+    return f"\n#undef {name}\n{result}{name}({given}) {{ {'' if result == 'void ' else 'return '}{name}_shown({passed}); }}\n", [f"-D{name}={name}_shown"]
+
+
 def check_readable(target, tool, source, specs, build, trials, work, show_partial):
     """The same for the output of `fragments`, which takes liberties that `unit` does not. It has neither the
     functions that one calls nor data of the program, so it uses those of the original if they have a name."""
@@ -657,10 +668,13 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
         path = os.path.join(work, f"{tag}-{spec[0]}")
         made = subprocess.run([tool, "--no-cache", "fragments", original_path, spec[0]], capture_output=True, text=True, timeout=60)
         text = made.stdout
-        open(path + ".c", "w").write(text)
         # Names that the output needs for itself come with the address behind them.
         shown = re.search(r"^// Function: (\w+) @", text, re.M)
+        header = text[shown.end():].split("\n")[1] if shown else ""
         rename = [f"-D{shown[1]}={spec[0]}"] if shown and shown[1] != spec[0] else []
+        caller, renames = ("", []) if rename else as_c_calls(header)
+        rename += renames
+        open(path + ".c", "w").write(text + caller)
         built = subprocess.run([*target.compiler("gcc"), "-O1", *target.flags, *rename, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c", original_path, "-lm"], capture_output=True, text=True)
         if made.returncode:
             message = f"{spec[0]}: bloodcomp failed: {made.stderr.strip()[-300:]}"
@@ -672,7 +686,7 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
         else:
             # The rest of the register means nothing if the output says that a function returns less.
             narrow = {"bool": "u8", "uint8_t": "u8", "char": "i8", "uint16_t": "u16", "int16_t": "i16"}
-            kind = narrow.get(text[shown.end():].split("\n")[1].split()[0]) if shown and spec[1][0] in "iu" else None
+            kind = narrow.get(header.split()[0]) if header and spec[1][0] in "iu" else None
             message = target.compare_one(original_path, path + ".so", (spec[0], kind or spec[1], spec[2]), trials)
         if not message:
             tally["same"] += 1
