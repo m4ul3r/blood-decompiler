@@ -13,7 +13,7 @@ priv fn uses_parameters(c: abi.Convention, raw: ir.Func) -> bool {
         if !live[i] || raw.resolve(i.to_u32()) != i.to_u32() { continue }
         let n = raw.nodes[i]
         match n.op {
-            .Trunc | .Phi | .CallExtra => ()
+            .Trunc | .Pair | .Phi | .CallExtra => ()
             // Calls may only seem to take what is still in the other registers.
             .Call => for k in 0..raw.calls[n.imm].certain { if k < raw.calls[n.imm].args.len() { used.push(raw.calls[n.imm].args[k]) } }
             _ => { used.push(n.a); used.push(n.b); used.push(n.c) }
@@ -34,6 +34,8 @@ priv fn uses_parameters(c: abi.Convention, raw: ir.Func) -> bool {
 
 /// Whether `raw` loads something that it has just read from or written to the same place, and so still has in a register.
 priv fn reloads(raw: ir.Func) -> bool {
+    // Everything goes through memory on its way to and from the x87 unit.
+    for n in raw.nodes { if n.bits == 80 { return false } }
     let live = raw.live()
     let known: Set<(u32, u8)> = Set.new()
     for b in 0..raw.blocks.len() {
@@ -110,13 +112,19 @@ priv fn loop_starts(f: ir.Func) -> Map<u32, bool> {
 
 /// What the code of a function shows about the source, as far as that depends on the compiler.
 priv struct Habits {
+    /// Nobody optimized it. All else is only known then.
+    is_plain: bool = false
+    /// The slots that parameters go to first.
+    given: Set<i64> = Set.new()
+    /// Where on the stack something is stored, and how many bytes.
+    stores: Set<(i64, u8)> = Set.new()
     /// The slots that are no variables of the source, or only ever hold a parameter as it came, which itself says as much.
     fixed: Set<i64> = Set.new()
     /// The addresses of blocks that do nothing but jump. See `ir.Func.jumps`.
     jumps: Set<u64> = Set.new()
+    /// Which compiler this was, if that is clear.
+    is_gcc: bool = false
     is_clang: bool = false
-    /// Whether it is clear which compiler this was.
-    is_known: bool = false
 }
 
 /// Finds out about `raw`, which has all of the stack as memory.
@@ -124,6 +132,7 @@ priv struct Habits {
 /// GCC marks the jumps of the source with an instruction that does nothing, puts the test of a loop last, and has
 /// variables above the parameters. Clang puts them below, apart from the one for the result.
 priv fn find_habits(w: World, g: cfg.Graph, raw: ir.Func) -> Habits {
+    let out = Habits { is_plain: true, fixed: rounding_homes(raw) }
     let given: Set<i64> = Set.new()
     // The blocks that store to each other slot.
     let stored: Map<i64, Vec<u32>> = Map.new()
@@ -134,6 +143,7 @@ priv fn find_habits(w: World, g: cfg.Graph, raw: ir.Func) -> Habits {
                 .Store { addr, value } => {
                     let .Some(at) = frame_offset(raw, addr) else { continue }
                     let n = raw.node(value)
+                    out.stores.insert((at, n.bits / 8))
                     if n.op == .Trunc { n = raw.node(n.a) }
                     if n.op != .Input || given.contains(at) || stored.contains(at) { stored.push_entry(at, b.to_u32()) } else { given.insert(at) }
                 }
@@ -142,7 +152,6 @@ priv fn find_habits(w: World, g: cfg.Graph, raw: ir.Func) -> Habits {
             }
         }
     }
-    let out = Habits { fixed: rounding_homes(raw) }
     let lowest = std.i64.MAX
     for at in given.items_view() {
         lowest = std.num.min(lowest, at)
@@ -159,9 +168,8 @@ priv fn find_habits(w: World, g: cfg.Graph, raw: ir.Func) -> Habits {
             if at < lowest { if to.len() > 1 || from.len() == 1 && to.len() == 1 && from[0] != to[0] { below += 1 } } else if to.len() > 0 { above += 1 }
         }
     }
-    let is_gcc = above > 1 || has_idle_code(w, g) || tests_last(raw)
-    out.is_clang = !is_gcc && below > 0
-    out.is_known = is_gcc || out.is_clang
+    out.is_gcc = above > 1 || has_idle_code(w, g) || tests_last(raw)
+    out.is_clang = !out.is_gcc && below > 0
     // It keeps values of its own on the stack as well: what it needs again later, and what the paths to some place bring there.
     if out.is_clang {
         for at in stored.keys_view() {
@@ -185,7 +193,19 @@ priv fn find_habits(w: World, g: cfg.Graph, raw: ir.Func) -> Habits {
         }
     }
     out.jumps = jump_blocks(w, g, out.is_clang)
+    out.given = given
     out
+}
+
+/// Leaves the variables of the program among `slots` in memory: those that are not `passed` to a call, and that are only
+/// stored as a whole.
+priv fn keep_variables(mut slots: Vec<Slot>, habits: Habits, passed: Set<i64>) {
+    for s in mut slots {
+        s.given = habits.given.contains(s.offset)
+        s.in_memory = !s.saved && s.offset < 0 && !habits.fixed.contains(s.offset) && !passed.contains(s.offset)
+        if !s.in_memory { continue }
+        for (at, size) in habits.stores.items_view() { if at >= s.offset && at < s.offset + s.size.to_i64() && size < s.size { s.in_memory = false } }
+    }
 }
 
 /// Whether nothing else happens on the way from the end of `block` to `to`.
@@ -280,11 +300,10 @@ fn Lifter.sets_here(l: Lifter, block: u32, id: u32) -> bool {
     if id == ir.NONE || !l.f.node(id).is_fixed() || l.f.blocks[block].preds.len() < 2 { return false }
     let wanted = l.f.node(id)
     for r in 0..l.convention.registers {
-        let has = true
-        for p in l.f.blocks[block].preds {
+        let has = for p in l.f.blocks[block].preds {
             let n = if l.leaves_in(p, r) is .Some(known) { l.f.node(known) } else { ir.Node { op: .Undef, ..wanted } }
-            if n.op != wanted.op || n.imm & ir.mask(wanted.bits) != wanted.imm { has = false; break }
-        }
+            if n.op != wanted.op || n.imm & ir.mask(wanted.bits) != wanted.imm { break false }
+        } else { true }
         if has { return false }
     }
     true
