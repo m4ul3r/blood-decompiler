@@ -75,6 +75,13 @@ not). Only the second kind is a bug to chase. `--builds` takes other compilers a
 example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
 Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no model.
 
+For the arguments of calls on Cortex-M, with `arm-none-eabi-gcc`, Clang and `qemu-arm`:
+
+```sh
+tools/thumb_calls.py /tmp/bloodcomp --verbose                 # generated functions: count arguments, run both versions
+tools/thumb_calls.py OLD NEW --seed 2 --callers               # fails if a function got worse. Also with --plain
+```
+
 ## DecBench
 
 Use the [external sample kit](https://github.com/Noelo-Lab/decbench#compete-externally).
@@ -147,6 +154,14 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
   arguments with separate instructions. The value only counts if the function computed it for nothing else,
   or if callers set the register and nothing else explains the room. While calls are guessed, something
   undefined stands for the rest (`Lifter.reserve`). Loads still find the register.
+- AAPCS32 has all arguments without a name in one array, so `lift/register_save` recognizes a variadic function
+  by where that is and not by its prologue: the function saves the other registers right below the arguments
+  on the stack, and takes the address of the first one. A structure that arrives in registers and on the
+  stack looks the same and works the same. The end of a local array can be there, too, but loops only
+  compare with that or walk down from it.
+- Under AAPCS32, a number of 64 bits starts at an even register or word, and the one before that may never be
+  set. The arguments of a call only go on after it if the code stored more for this very call
+  (`Outgoing.stored`), because what earlier calls got is still on the stack.
 - `emit/tree` only removes a `goto` when every path still runs the same statements. It duplicates a
   tail only if that returns a name or a constant. Conditions and selects made after planning use
   `Func.fresh`, because an interned node may already be a variable that is assigned later.
@@ -196,6 +211,9 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
   and single-precision VFP including hard-float parameters. Double precision, DSP extensions, ARM state, dynamic linking
   and `unit` rebuilding for this target are not supported. In stripped code, supply the
   function entry address if there is no symbol, unwind entry or direct call to it.
+- Cortex-M calls can miss arguments on the stack, without a note, in two cases. With `-Oz`, Clang moves code that
+  stores them into functions of its own (`OUTLINED_FUNCTION_1`). And where the code also uses the address of
+  that place, as to check how deep the stack is, the first of them can look like a local variable.
 - `decompile` and `fragments` show local structure views for non-overlapping fields of
   different widths or types at fixed offsets. Offsets are in bytes. Ambiguous accesses,
   arrays and exact `unit` output keep ordinary pointer arithmetic.
