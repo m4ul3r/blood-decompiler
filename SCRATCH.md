@@ -64,6 +64,10 @@ tools/arm64_instructions.py > i.c && tools/roundtrip.py --arch arm64 --builds 'g
 tools/rebuild.py /tmp/bloodcomp ROOT/usr/bin/xxd -o /tmp/xxd --root ROOT --run 'xxd /etc/hostname'   # ROOT has the libraries
 ```
 
+Every pull request gets the first of these (`.github/workflows/checks.yml`), without `lint`, which still has
+advice. They run on a machine of our own, in a sandbox that `ci/setup-runner.sh` installs. Never approve a
+workflow run for a fork without reading its changes: it would run on that machine.
+
 `roundtrip.py` tells "partial" (the output admits a gap) from "WRONG" (it looks complete and is
 not). Only the second kind is a bug to chase. `--builds` takes other compilers and options, for
 example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
