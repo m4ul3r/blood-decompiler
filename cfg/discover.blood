@@ -1,4 +1,9 @@
-/// Finds functions that neither symbols nor unwind info mention, such as those written in assembly.
+/// Finds functions that neither symbols nor unwind info mention.
+///
+/// A call shows for certain where a function starts. Any other address in code can also be that of a label:
+/// interpreters jump to those through a table, and ARM64 code counts the targets of a `switch` from one. In an
+/// image that is linked at a fixed place, it can be any number. To take one of these for a function would cut the
+/// one around it in two, which is worse than to miss one, so the code around it decides.
 namespace cfg
 
 /// Whether the section that holds `addr` has functions of the program itself. The others are written
@@ -10,13 +15,6 @@ priv fn in_program(im: elf.Image, addr: u64) -> bool {
     false
 }
 
-/// Whether a function could start here, going by how assemblers place them.
-priv fn looks_like_start(im: elf.Image, addr: u64) -> bool {
-    if addr % 16 == 0 { return true }
-    let .Some(code) = im.bytes_at(addr) else { return false }
-    code.len() >= 4 && code[0] == 0xF3 && code[1] == 0x0F && code[2] == 0x1E && code[3] == (if im.machine == .I386 { 0xFB } else { 0xFA })
-}
-
 /// What a scan of the code finds, apart from the image so that it can be cached.
 pub struct Discovery {
     /// Where functions start that were not known.
@@ -25,57 +23,341 @@ pub struct Discovery {
     pub transfers: Vec<(u64, u64)>
 }
 
-/// Finds every extra function that known code calls, or whose address known code or data holds.
-pub fn discover(im: elf.Image, t: x86.Tables) -> Discovery {
-    let starts: Set<u64> = Set.new()
-    let transfers: Vec<(u64, u64)> = []
-    let work: Vec<(u64, u64)> = []
-    for f in im.functions { work.push((f.addr, f.addr + f.size)) }
-    let known = work.len()
+/// Whether the file itself says which function `addr` belongs to. One without a known end only has its start.
+priv fn is_known(im: elf.Image, addr: u64) -> bool { im.function_at(addr) is .Some(f) && (f.addr == addr || !f.estimated) }
+
+/// What comes before an instruction.
+@derive(Copy, Eq)
+enum Before {
+    /// Code that goes on to it. This also stands for filler, where nothing starts.
+    Code
+    /// The end of something, and perhaps filler.
+    End
+    /// The same with a kind of filler that is only ever put between functions.
+    Gap
+}
+
+/// What the code shows about where functions start.
+struct Clues {
+    /// Where calls go that nobody has looked at yet.
+    called: Vec<u64>
+    /// Addresses, each with the instruction that mentions it. In an image that is linked at a fixed place, most of
+    /// them are only numbers that can be an address, which `false` says.
+    mentions: Vec<(u64, (u64, bool))>
+    /// Jumps through a register or a table.
+    jumps: Vec<u64>
+    /// The tables that some jump takes its target from directly.
+    tables: Set<u64>
+    /// The instructions in functions without a known end.
+    read: Map<u64, Before>
+    /// Where those are, as `start..end`.
+    spans: Vec<(u64, u64)>
+    /// Addresses of code that may still turn out to be those of functions.
+    open: Vec<u64>
+    /// See `elf.Image.transfers`.
+    transfers: Vec<(u64, u64)>
+}
+
+/// Notes that the instruction at `from` mentions `to`.
+fn Clues.mention(mut c: Clues, im: elf.Image, to: u64, from: u64, is_certain: bool) {
+    c.mentions.push((to, (from, is_certain)))
+    if im.is_code(to) { c.open.push(to) }
+}
+
+/// Whether the code at `at`, which comes after the start of a function without a known end, is known already.
+fn Clues.has_read(c: Clues, im: elf.Image, start: u64, at: u64) -> bool { c.read.contains(at) || (at != start && is_known(im, at)) }
+
+/// The index of the first entry in the sorted `list` that starts with at least `value`.
+priv fn first_from<T>(list: Vec<(u64, T)>, value: u64) -> u64 {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if list[middle].0 < value { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The addresses of code that data holds: each with its place, and with where the ones begin that are side by
+/// side up to there. The lists of what runs at the start and the end are left out: that is mostly from the
+/// startup files.
+priv fn held_addresses(im: elf.Image) -> Vec<(u64, (u64, u64))> {
+    let places: Vec<(u64, u64)> = []
     let hooks: Vec<(u64, u64)> = []
     for s in im.sections { if s.name == ".init_array" || s.name == ".fini_array" { hooks.push((s.addr, s.addr + s.size)) } }
-    let found: Vec<u64> = []
     im.relocations.pointers.for_each { slot, to =>
         let is_hook = false
         for (from, end) in hooks { if slot >= from && slot < end { is_hook = true } }
-        if !is_hook && im.is_code(to) && looks_like_start(im, to) { found.push(to) }
+        if !is_hook && im.is_code(to) && !is_known(im, to) { places.push((slot, to)) }
     }
-    let seen: Set<u64> = Set.new()
-    let next: u64 = 0
-    loop {
-        for at in found {
-            if starts.contains(at) || !in_program(im, at) { continue }
-            if im.function_at(at) is .Some(f) && (f.addr == at || !f.estimated) { continue }
-            starts.insert(at)
-            work.push((at, std.u64.MAX))
-        }
-        found.clear()
-        if next >= work.len() { break }
-        let (start, end) = work[next]
-        let is_known = next < known
-        next += 1
-        let .Some(code) = im.bytes_at(start) else { continue }
-        let at: u64 = 0
-        while at < code.len() && start + at < end {
-            // Code that was found runs up to the next function that was known before.
-            if !is_known && (!seen.insert(start + at) || (im.function_at(start + at) is .Some(f) && (f.addr == start + at || !f.estimated))) { break }
-            let .Some(i) = (try x86.decode(t, code, at, start + at)).ok() else { break }
-            at += i.len.to_u64()
-            let name: view str = t.name(i.name)
-            if i.operands[0] is .Target(to) {
-                if t.is_i386 && name == "call" && to == i.end() { continue }
-                if name == "call" || name == "jmp" { transfers.push((i.addr, to)) }
-                if name == "call" || (is_known && (to < start || to >= end)) { found.push(to) }
-            } else if t.is_i386 && start == im.entry && name == "push" && i.operands[0] is .Imm { value, .. } {
-                // ELF startup code passes main and the initialization/finalization hooks on the stack.
-                let to = value.to_u32().to_u64()
-                if im.is_code(to) { found.push(to) }
-            } else if name == "lea" && i.operands[1] is .Mem(m) && m.base == x86.RIP && i.absolute(m) is .Some(to) {
-                if im.is_code(to) && looks_like_start(im, to) { found.push(to) }
+    // Nothing marks the addresses in an image that is linked at a fixed place.
+    let size: u64 = if im.machine == .I386 { 4 } else { 8 }
+    if im.fixed.1 != 0 {
+        for s in im.sections {
+            if s.executable || !s.in_file || !s.holds_variables { continue }
+            for k in 0..s.size / size {
+                let at = s.offset + k * size
+                let to = if size == 4 { std.bytes.load_u32_le(im.bytes, at).to_u64() } else { std.bytes.load_u64_le(im.bytes, at) }
+                if im.is_code(to) && !is_known(im, to) { places.push((s.addr + k * size, to)) }
             }
         }
     }
-    Discovery { starts: starts.items(), transfers }
+    places.sort()
+    let out: Vec<(u64, (u64, u64))> = []
+    let run: u64 = 0
+    for k in 0..places.len() {
+        let (place, to) = places[k]
+        if k == 0 || place - places[k - 1].0 != size { run = place }
+        out.push((to, (place, run)))
+    }
+    out.sort()
+    out
+}
+
+/// Whether a table of addresses that begins at `run` holds those of labels up to `place`: a jump takes its target
+/// from there, or the code in `low..high` mentions the table. That can also begin earlier, if the first entries are
+/// never used.
+priv fn Clues.has_labels(c: Clues, run: u64, place: u64, low: u64, high: u64) -> bool {
+    let k = first_from(c.mentions, place + 1)
+    let begin = Option<u64>.None
+    while k > 0 {
+        k -= 1
+        let (address, (from, is_certain)) = c.mentions[k]
+        if begin is .Some(other) && other != address { return false }
+        if (from >= low && from < high) || c.tables.contains(address) { return true }
+        if is_certain || address < run { begin = .Some(address) }
+    }
+    false
+}
+
+/// The code around an address, from the last start before it up to the next one.
+@derive(Copy)
+priv struct Around {
+    low: u64
+    /// The same as `low` if no code in between jumps through a register. Only that gets to a label.
+    high: u64
+    /// How far the code goes that is read and starts before the address.
+    reach: u64
+    /// Compilers put functions at multiples of 16, unless they save space. The two are there, and the address is not.
+    is_odd: bool
+}
+
+/// What an address turns out to be.
+@derive(Copy, Eq)
+priv enum Verdict {
+    Function
+    /// Perhaps a function, if nothing else is left.
+    Guess
+    /// The code that is known so far does not tell.
+    Open
+    /// Something else for certain.
+    Other
+}
+
+/// Whether `at` is the address of a function or of a label, which is what it is if the code around it jumps somewhere
+/// through a register and mentions the address, or the table that holds it.
+priv fn Clues.judge(c: Clues, im: elf.Image, at: u64, around: Around, held: Vec<(u64, (u64, u64))>, begins: u64 -> bool, decodes: u64 -> bool) -> Verdict {
+    let before = c.read.get_cloned(at)
+    // In the middle of an instruction.
+    if before is .None && at < around.reach { return .Other }
+    let looks_right = before == .Some(.Gap) || begins(at)
+    // The code before this goes on, and nothing suggests that it ends with a call that never returns.
+    if before == .Some(.Code) && !looks_right { return .Other }
+    let is_mentioned = false
+    let is_label = false
+    // Not just a number.
+    let is_address = im.fixed.1 == 0
+    for n in first_from(c.mentions, at)..c.mentions.len() {
+        let (to, (from, is_certain)) = c.mentions[n]
+        if to != at { break }
+        is_mentioned = true
+        if is_certain { is_address = true }
+        if from >= around.low && from < around.high { is_label = true }
+    }
+    if before is .None && !looks_right && !is_address { return .Open }
+    if !decodes(at) { return .Other }
+    if before == .Some(.Gap) { return .Function }
+    for n in first_from(held, at)..held.len() {
+        let (to, (place, run)) = held[n]
+        if to != at || is_label { break }
+        is_label = c.has_labels(run, place, around.low, around.high)
+    }
+    if is_label || (around.is_odd && !looks_right) { return .Open }
+    // In code that nobody has read yet, this can be a label all the same, unless other code mentions what looks like
+    // a function.
+    if before is .None && !(looks_right && is_mentioned) { .Guess } else { .Function }
+}
+
+/// The functions among the addresses of code that something mentions or that data holds, apart from the ones in
+/// `found`. If none is certain, this guesses that the first one between two starts is one.
+priv fn Clues.pick(mut c: Clues, im: elf.Image, found: Set<u64>, held: Vec<(u64, (u64, u64))>, begins: u64 -> bool, decodes: u64 -> bool) -> Vec<u64> {
+    c.mentions.sort_by { a, b => a.0.cmp(b.0) }
+    c.jumps.sort()
+    c.spans.sort()
+    let limits = found.items()
+    for f in im.functions { limits.push(f.addr); if !f.estimated { limits.push(f.addr + f.size) } }
+    limits.sort()
+    let wanted = std.mem.take(mut c.open)
+    wanted.sort()
+    let out: Vec<u64> = []
+    let guesses: Vec<u64> = []
+    let guessed = Option<u64>.None
+    let next: u64 = 0
+    let jump: u64 = 0
+    let span: u64 = 0
+    let last: u64 = 0
+    let reach: u64 = 0
+    for k in 0..wanted.len() {
+        let at = wanted[k]
+        if (k > 0 && wanted[k - 1] == at) || found.contains(at) || is_known(im, at) || !in_program(im, at) { continue }
+        while next < limits.len() && limits[next] <= at { next += 1 }
+        let low = std.num.max(if next > 0 { limits[next - 1] } else { 0 }, last)
+        let high = if next < limits.len() { limits[next] } else { std.u64.MAX }
+        while jump < c.jumps.len() && c.jumps[jump] < low { jump += 1 }
+        while span < c.spans.len() && c.spans[span].0 <= at { reach = std.num.max(reach, c.spans[span].1); span += 1 }
+        let has_jump = jump < c.jumps.len() && c.jumps[jump] < high
+        let around = Around { low, high: if has_jump { high } else { low }, reach, is_odd: at % 16 != 0 && low % 16 == 0 && high % 16 == 0 }
+        let verdict = c.judge(im, at, around, held, begins, decodes)
+        if verdict == .Function { out.push(at); last = at }
+        if verdict == .Guess && guessed != .Some(next) { guesses.push(at); guessed = .Some(next) }
+        if verdict == .Guess || verdict == .Open { c.open.push(at) }
+    }
+    if out.is_empty() { guesses } else { out }
+}
+
+/// Finds every extra function that known code calls, or whose address known code or data holds.
+///
+/// `read` goes through the code of a function up to its end, or if that is not known, up to code that is. `begins`
+/// says whether the code at an address looks like the start of a function, and `decodes` whether it is code at all.
+priv fn find_starts(im: elf.Image, main: Option<u64>, read: (u64, Option<u64>, mut Clues) -> (), begins: u64 -> bool, decodes: u64 -> bool) -> Discovery {
+    let c = Clues { called: [], mentions: [], jumps: [], tables: Set.new(), read: Map.new(), spans: [], open: [], transfers: [] }
+    for f in im.functions { read(f.addr, if f.estimated { .None } else { .Some(f.addr + f.size) }, mut c) }
+    // Everything else follows from there.
+    if main is .Some(at) { c.called.push(at) }
+    let held = held_addresses(im)
+    for (to, _) in held { c.open.push(to) }
+    let found: Set<u64> = Set.new()
+    loop {
+        while (try c.called.pop()).ok() is .Some(to) {
+            if is_known(im, to) || !in_program(im, to) || !found.insert(to) { continue }
+            read(to, .None, mut c)
+        }
+        let more = c.pick(im, found, held, begins, decodes)
+        if more.is_empty() { return Discovery { starts: found.items(), transfers: std.mem.take(mut c.transfers) } }
+        for at in more { found.insert(at); read(at, .None, mut c) }
+    }
+}
+
+/// AMD once had a set of vector instructions that begin like this. They are code, but not known here.
+priv fn is_xop(code: [u8], at: u64) -> bool { at + 1 < code.len() && code[at] == 0x8F && code[at + 1] & 31 >= 8 }
+
+/// Whether the bytes at `addr` are instructions up to the first one that never goes on to the next.
+priv fn decodes(im: elf.Image, t: x86.Tables, addr: u64) -> bool {
+    let .Some(code) = im.bytes_at(addr) else { return false }
+    let at: u64 = 0
+    for _ in 0..64u64 {
+        let .Some(i) = (try x86.decode(t, code, at, addr + at)).ok() else { return is_xop(code, at) }
+        if i.operands[0] is .Target(to) && !im.is_code(to) { return false }
+        let name: view str = t.name(i.name)
+        // Filler is no start, except that a function can begin with room for a patch.
+        if at == 0 && (name == "int3" || (is_filler(t, i) && addr % 16 != 0)) { return false }
+        if is_end(name) { return true }
+        at += i.len.to_u64()
+    }
+    true
+}
+
+/// Whether a function could start here, going by how assemblers place them.
+priv fn looks_like_start(im: elf.Image, t: x86.Tables, addr: u64) -> bool {
+    let .Some(code) = im.bytes_at(addr) else { return false }
+    if code.len() >= 4 && code[0] == 0xF3 && code[1] == 0x0F && code[2] == 0x1E && code[3] == (if t.is_i386 { 0xFB } else { 0xFA }) { return true }
+    // At a fixed place, this can still be any number.
+    addr % 16 == 0 && (im.fixed.1 == 0 || follows_end(im, t, addr))
+}
+
+/// Whether the last instruction before `addr` that is no filler never goes on to the next.
+priv fn follows_end(im: elf.Image, t: x86.Tables, addr: u64) -> bool {
+    let at = addr
+    loop {
+        let filler: u64 = 0
+        for len in 1..16u64 {
+            let .Some(code) = im.bytes_at(at - len) else { if len == 1 { return true }; break }
+            let .Some(i) = (try x86.decode(t, code, 0, at - len)).ok() else { continue }
+            if i.len.to_u64() != len { continue }
+            if is_end(t.name(i.name)) { return true }
+            if is_filler(t, i) { filler = len }
+        }
+        if filler == 0 { return false }
+        at -= filler
+    }
+}
+
+/// Whether an instruction never goes on to the next.
+priv fn is_end(name: str) -> bool { name == "ret" || name == "jmp" || is_stop(name) }
+
+/// Whether `i` does nothing.
+priv fn is_filler(t: x86.Tables, i: x86.Insn) -> bool {
+    let name: view str = t.name(i.name)
+    name == "nop" || name == "int3" || (name == "xchg" && i.operands[0] == i.operands[1])
+}
+
+/// Whether a jump from the function at `start` to code that nothing describes goes to another function for sure. It
+/// can also go to a part of the same one that GCC moved away, and that starts anywhere.
+priv fn has_known_parts(im: elf.Image, start: u64) -> bool { im.function_at(start) is .Some(f) && f.has_unwind }
+
+/// `value`, which an instruction has, as an address.
+priv fn address_in(t: x86.Tables, value: i64) -> u64 { if t.is_i386 { value.to_u64() & 0xffff_ffff } else { value.to_u64() } }
+
+priv fn read_code(im: elf.Image, t: x86.Tables, start: u64, end: Option<u64>, mut c: Clues) {
+    let .Some(code) = im.bytes_at(start) else { return }
+    let at = start
+    let before: Before = .End
+    let is_sure = has_known_parts(im, start)
+    while at - start < code.len() && at < (end ?? std.u64.MAX) {
+        if end is .None && c.has_read(im, start, at) { break }
+        let .Some(i) = (try x86.decode(t, code, at - start, at)).ok() else { break }
+        let name: view str = t.name(i.name)
+        let goes_on = !is_end(name)
+        if i.operands[0] is .Target(to) {
+            let leaves = end is .Some(last) && (to < start || to >= last) && (is_sure || (name == "jmp" && looks_like_start(im, t, to)))
+            // Code for i386 calls the next instruction to find out where it is.
+            let is_call = name == "call" && !(t.is_i386 && to == i.end())
+            if is_call || leaves { c.called.push(to) }
+            if is_call || name == "jmp" { c.transfers.push((at, to)) }
+            if name == "call" && im.symbol_at(to) is .Some(s) && is_no_return(s.name) { goes_on = false }
+        } else if name == "call" {
+            if import_slot(im, i) is .Some(import) && is_no_return(import) { goes_on = false }
+        } else if name == "jmp" {
+            // A variable has the address of a function.
+            if !(i.operands[0] is .Mem(m) && i.absolute(m).is_some()) { c.jumps.push(at) }
+            if i.operands[0] is .Mem(m) && im.fixed.1 != 0 { c.tables.insert(address_in(t, m.disp)) }
+        } else if name == "lea" && i.operands[1] is .Mem(m) && m.base == x86.RIP && i.absolute(m) is .Some(to) {
+            c.mention(im, to, at, true)
+        }
+        if im.fixed.1 != 0 {
+            for o in i.operands {
+                let to: i64 = match o {
+                    .Imm { value, .. } => if name == "mov" || (t.is_i386 && name == "push") { value } else { 0 }
+                    // A table, with the place in it in a register.
+                    .Mem(m) => if m.base != x86.RIP && i.absolute(m) is .None { m.disp } else { 0 }
+                    _ => 0
+                }
+                let to = address_in(t, to)
+                if to >= im.fixed.0 && to < im.fixed.1 { c.mention(im, to, at, false) }
+            }
+        }
+        // A `nop` where a function could be, after the other kind of filler, is its first instruction.
+        let fills = name == "int3" || (is_filler(t, i) && (before != .Gap || at % 16 != 0))
+        if end is .None { c.read.insert(at, if fills { .Code } else { before }) }
+        before = if fills && before != .Code { if name == "int3" { .Gap } else { before } } else if goes_on { .Code } else { .End }
+        at = i.end()
+    }
+    if end is .None && at > start { c.spans.push((start, at)) }
+}
+
+/// Finds the functions of an x86-64 or i386 image that it does not name itself.
+pub fn discover(im: elf.Image, t: x86.Tables) -> Discovery {
+    find_starts(im, find_main(im, t), { start, end, c => read_code(im, t, start, end, mut c) }, { at => looks_like_start(im, t, at) }, { at => decodes(im, t, at) })
 }
 
 /// Looks up which functions the resolvers can pick: the ones whose address they mention.
@@ -98,15 +380,14 @@ pub fn find_picked(mut im: elf.Image, t: x86.Tables) {
     }
 }
 
-/// Names the function that the program starts with `main`, if nothing else does: the startup code
-/// hands its address to the C library.
-pub fn name_main(mut im: elf.Image, t: x86.Tables) {
-    if im.function_named("main") is .Some(_) || !im.is_code(im.entry) { return }
-    let .Some(code) = im.bytes_at(im.entry) else { return }
+/// Where `main` is: the startup code hands its address to the C library.
+priv fn find_main(im: elf.Image, t: x86.Tables) -> Option<u64> {
+    if !im.is_code(im.entry) { return .None }
+    let code = im.bytes_at(im.entry)?
     let at: u64 = 0
     let first: u64 = 0
     for _ in 0..32 {
-        let .Some(i) = (try x86.decode(t, code, at, im.entry + at)).ok() else { return }
+        let i = (try x86.decode(t, code, at, im.entry + at)).ok()?
         at += i.len.to_u64()
         let name: view str = t.name(i.name)
         if t.is_i386 && name == "push" {
@@ -115,9 +396,16 @@ pub fn name_main(mut im: elf.Image, t: x86.Tables) {
             first = if name == "lea" && i.operands[1] is .Mem(m) && i.absolute(m) is .Some(to) { to } else if name == "mov" && i.operands[1] is .Imm { value, .. } { value.to_u64() } else { 0 }
         }
         if name != "call" { continue }
-        if import_slot(im, i) is .Some(callee) && !callee.starts_with("__libc_start_main") { return }
-        if t.is_i386 && i.operands[0] is .Target(to) && !(im.extern_at(im.target_of(to)) is .Some(entry) && entry.name.starts_with("__libc_start_main")) { return }
-        for k in 0..im.functions.len() { if im.functions[k].addr == first && first != 0 { im.functions[k].name = "main" } }
-        return
+        if import_slot(im, i) is .Some(callee) && !callee.starts_with("__libc_start_main") { return .None }
+        if t.is_i386 && i.operands[0] is .Target(to) && !(im.extern_at(im.target_of(to)) is .Some(entry) && entry.name.starts_with("__libc_start_main")) { return .None }
+        return if im.is_code(first) { .Some(first) } else { .None }
     }
+    .None
+}
+
+/// Names the function that the program starts with `main`, if nothing else does.
+pub fn name_main(mut im: elf.Image, t: x86.Tables) {
+    if im.function_named("main") is .Some(_) { return }
+    let .Some(at) = find_main(im, t) else { return }
+    for k in 0..im.functions.len() { if im.functions[k].addr == at { im.functions[k].name = "main" } }
 }
