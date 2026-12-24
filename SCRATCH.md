@@ -74,6 +74,13 @@ not). Only the second kind is a bug to chase. `--builds` takes other compilers a
 example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
 Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no model.
 
+For the arguments of calls on Cortex-M, with `arm-none-eabi-gcc`, Clang and `qemu-arm`:
+
+```sh
+tools/thumb_calls.py /tmp/bloodcomp --verbose                 # generated functions: count arguments, run both versions
+tools/thumb_calls.py OLD NEW --seed 2 --callers               # fails if a function got worse. Also with --plain
+```
+
 ## DecBench
 
 Use the [external sample kit](https://github.com/Noelo-Lab/decbench#compete-externally).
