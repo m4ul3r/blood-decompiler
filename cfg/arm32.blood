@@ -33,9 +33,9 @@ priv fn is_free(i: arm32.Insn) -> bool {
 }
 
 /// The run of instructions that starts with `first`, if one of them needs a branch around it.
-priv fn run_from(im: elf.Image, first: arm32.Insn) -> Option<Run> {
+priv fn run_from(im: elf.Image, first: arm32.Insn, correlated: bool) -> Option<Run> {
     let i = first
-    let needs_branch = false
+    let needs_branch = correlated
     loop {
         if !is_free(i) { needs_branch = true }
         let end = i.end()
@@ -44,6 +44,7 @@ priv fn run_from(im: elf.Image, first: arm32.Insn) -> Option<Run> {
         let it = i.next_it()
         let next = insn_at(im, end, it)
         if next is .Some(n) && n.condition == first.condition && n.class != .Branch && !(i.flow() is .Call { .. }) && !(i.flow() is .CallRegister) { i = n; continue }
+        if i.it != 0 && i.addr != first.addr { needs_branch = true }
         return if needs_branch { .Some(Run { condition: first.condition, end }) } else { .None }
     }
 }
@@ -58,6 +59,8 @@ priv fn build_arm32(im: elf.Image, f: elf.Function, stops: Set<u64>, hints: Hint
         let .Some(start) = (try w.pending.pop()).ok() else { break }
         let at = start
         let it: u8 = 0
+        let previous: u8 = arm32.ALWAYS
+        let run_end: u64 = 0
         // The last instruction that put a number in the first argument register, and the number.
         let status: (u64, u64) = (0, 0)
         while w.inside(at) && !t.insns.contains(at) {
@@ -65,13 +68,19 @@ priv fn build_arm32(im: elf.Image, f: elf.Function, stops: Set<u64>, hints: Hint
             let end = i.end()
             it = i.next_it()
             if i.is_conditional() && i.class != .Branch && i.class != .CompareBranch {
-                if !t.runs.contains(at) && run_from(im, i) is .Some(run) {
+                // A register-only second IT group can consume a value produced
+                // solely on the guarded path through a preceding load.
+                let related = i.it != 0 && at >= run_end && (previous ^ i.condition) <= 1
+                if !t.runs.contains(at) && run_from(im, i, related) is .Some(run) {
+                    previous = i.condition
+                    run_end = run.end
                     t.runs.insert(at, run)
                     // What comes after it is reached with and without it.
                     w.leaders.insert(at)
                     let _ = follow(mut w, im, f, run.end)
                 }
             }
+            if i.sets_flags() || !(i.flow() is .Next) { previous = arm32.ALWAYS }
             t.insns.insert(at, i)
             if i.written() & 1 != 0 { status = (at, i.moved_constant() ?? 0) }
             match i.flow() {
@@ -119,8 +128,53 @@ priv fn build_arm32(im: elf.Image, f: elf.Function, stops: Set<u64>, hints: Hint
         g.blocks.push(Block { start: to, insns: [], words: [], narrow: [], exit: .Tail(to) })
     }
     for at in w.bad.items_view() { g.problems.push("cannot decode the instruction at 0x${elf.hex(at)}") }
+    if t.runs.len() > 1 { correlate_predicates(mut g, t) }
     g.drop_unreached()
     g
+}
+
+/// The body of a conditional run is reached only with its condition true.
+/// A later test of the same flags therefore has a known outcome, including
+/// when a skipped opposite arm separates two parts of one Thumb IT block.
+priv fn correlate_predicates(mut g: Graph, t: Trace) {
+    let incoming = Vec.filled(g.blocks.len(), 0u32)
+    if g.index.get_cloned(g.entry) is .Some(root) { incoming[root] += 1 }
+    for b in g.blocks {
+        for to in b.exit.targets() { if g.index.get_cloned(to) is .Some(at) { incoming[at] += 1 } }
+    }
+    for k in 0..g.blocks.len() {
+        let start = g.blocks[k].start
+        let .Some(run) = t.runs.get_cloned(start) else { continue }
+        let .Some(arm) = g.index.get_cloned(start + 1) else { continue }
+        let .Next(to) = g.blocks[arm].exit else { continue }
+        if !keeps_predicate(g.blocks[arm].narrow) { continue }
+        let .Some(join) = g.index.get_cloned(to) else { continue }
+        if t.runs.get_cloned(to) is .Some(later) && later.condition == run.condition {
+            g.blocks[arm].exit = .Next(to + 1)
+            continue
+        }
+        // Two separate IT groups may have an unconditional prefix between
+        // them. Execute that prefix once per path, never across a flag write.
+        if incoming[arm] != 1 || incoming[join] != 2 || !(g.blocks[k].exit is .Branch { taken, .. } && taken == to) { continue }
+        let .Next(guard) = g.blocks[join].exit else { continue }
+        let .Some(later) = t.runs.get_cloned(guard) else { continue }
+        if (run.condition ^ later.condition) > 1 || !keeps_predicate(g.blocks[join].narrow) { continue }
+        let .Some(check) = g.index.get_cloned(guard) else { continue }
+        let .Branch { taken, next, .. } = g.blocks[check].exit else { continue }
+        for n in 0..g.blocks[join].narrow.len() {
+            let instruction = g.blocks[join].narrow[n]
+            g.blocks[arm].narrow.push(instruction)
+        }
+        let same = run.condition == later.condition
+        g.blocks[arm].exit = .Next(if same { next } else { taken })
+        g.blocks[join].exit = .Next(if same { taken } else { next })
+        incoming[join] -= 1
+    }
+}
+
+priv fn keeps_predicate(code: Vec<arm32.Insn>) -> bool {
+    for i in code { if i.sets_flags() || !(i.flow() is .Next) { return false } }
+    true
 }
 
 /// Takes out blocks that nothing leads to. Between two runs with opposite conditions, one of the tests is left
@@ -215,4 +269,29 @@ priv fn changes_flags(w: Walk, t: Trace, from: u64, to: u64) -> bool {
         at = i.end()
     }
     false
+}
+
+priv fn thumb_guards(bytes: [u8]) -> u64 fails { elf.Unsupported } {
+    let seg = elf.Segment { addr: 0x1000, size: bytes.len(), file_size: bytes.len(), offset: 0, writable: false, executable: true }
+    let text = elf.Section { name: ".text", addr: 0x1000, size: bytes.len(), offset: 0, executable: true, in_file: true, holds_variables: false }
+    let entry = elf.Symbol { name: "conditional", addr: 0x1001, size: bytes.len(), kind: .Function, is_exported: true }
+    let im = elf.foreign_image(.Elf, .Arm32, bytes.to_vec(), 0x1001, true, [seg], [text], [entry], [])?
+    let g = build_arm32(im, im.functions[0], Set.new(), Hints.new())
+    let count: u64 = 0
+    for b in g.blocks { if b.exit is .Branch { .. } { count += 1 } }
+    count
+}
+
+test "correlated Thumb loads and stores test their predicate once, unless a new comparison intervenes" {
+    // cmp r0,#0; it eq; ldreq r2,[r1]; mov r3,r1; it eq; streq r2,[r3]; bx lr
+    assert thumb_guards(b"\x00\x28\x08\xbf\x0a\x68\x0b\x46\x08\xbf\x1a\x60\x70\x47")? == 1
+    // cmp r3,#0 instead of mov r3,r1.
+    assert thumb_guards(b"\x00\x28\x08\xbf\x0a\x68\x00\x2b\x08\xbf\x1a\x60\x70\x47")? == 2
+    // A register-only use in the second IT block still depends on the first load.
+    assert thumb_guards(b"\x00\x28\x08\xbf\x0a\x68\x0b\x46\x0c\xbf\x10\x46\x18\x46\x70\x47")? == 1
+    // Pure register-only ITT: the second operation reads the first one's
+    // result, never the contents of r2 before entering the group.
+    assert thumb_guards(b"\x00\x28\x04\xbf\x0a\x46\x10\x46\x70\x47")? == 1
+    // An ITETT group with a load in each arm and a use of the first load in the third.
+    assert thumb_guards(b"\x00\x28\x09\xbf\x0a\x68\x48\x68\x88\x68\x80\x18\x70\x47")? == 1
 }

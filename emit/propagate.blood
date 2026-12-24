@@ -14,7 +14,12 @@ priv struct Shape {
     uses: Vec<Access>
 }
 
-priv struct Shapes { indices: Map<(u64, u64), u64>, groups: Vec<Shape> }
+priv struct Shapes {
+    indices: Map<(u64, u64), u64>
+    groups: Vec<Shape>
+    prototypes: Prototypes
+    links: Map<(u64, u64), Vec<(u64, u64)>>
+}
 
 priv fn Shapes.port(mut shapes: Shapes, key: (u64, u64)) -> u64 {
     let index = shapes.indices.get_cloned(key) ?? shapes.groups.len()
@@ -29,6 +34,8 @@ priv fn Shapes.port(mut shapes: Shapes, key: (u64, u64)) -> u64 {
 }
 
 priv fn Shapes.bind(mut shapes: Shapes, left: (u64, u64), right: (u64, u64)) {
+    // Record identities are bidirectional. Pointer requirements are not.
+    if left != right { shapes.links.push_entry(right, left) }
     let a = shapes.port(left)
     let b = shapes.port(right)
     if a == b { return }
@@ -123,6 +130,16 @@ priv fn Shapes.access(mut shapes: Shapes, w: lift.World, f: ir.Func, slots: Vec<
     let offset: i64 = 0
     if n.op == .Add || n.op == .Sub {
         let .Some(distance) = f.as_const(n.b) else {
+            // An unscaled sum does not tell us which input is the index.
+            let a = f.node(n.a)
+            let b = f.node(n.b)
+            let left = a.op == .Mul || a.op == .Zext || a.op == .Sext
+            let right = b.op == .Mul || b.op == .Zext || b.op == .Sext
+            if n.op == .Add && left != right && direct_port(w, f, slots, if left { n.b } else { n.a }) is .Some(key) {
+                let index = if left { a } else { b }
+                let scale = if index.op == .Mul { f.as_const(index.b) ?? 0 } else { 1 }
+                shapes.prototypes.require_pointer(key, if bits >= 8 && bits <= 64 && scale == bits.to_u64() / 8 && sort != .Void { .Element(sort, bits) } else { .Opaque })
+            }
             for side in [n.a, n.b] {
                 if origin(w, f, slots, side) is .Some(key) { let root = shapes.port(key); shapes.groups[root].conflict = true }
             }
@@ -133,6 +150,9 @@ priv fn Shapes.access(mut shapes: Shapes, w: lift.World, f: ir.Func, slots: Vec<
         base = f.resolve(n.a)
     }
     let .Some(key) = origin(w, f, slots, base) else { return }
+    // A displaced access proves a pointer but not an array element type.
+    let fact: Pointee = if offset != 0 || bits > 64 || bits < 8 { .Opaque } else { .Element(if sort == .Void { Sort.Int } else { sort }, bits) }
+    shapes.prototypes.require_pointer(key, fact)
     let root = shapes.port(key)
     let recursive = false
     if load != ir.NONE && bits == f.word && f.nodes[base].op == .Phi {
@@ -184,7 +204,10 @@ priv fn Shapes.observe(mut shapes: Shapes, w: lift.World, pc: u64, done: lift.Fi
     for call in f.calls {
         if call.node == ir.NONE || !live[call.node] { continue }
         let .Direct(to) = call.callee else { continue }
-        let .Some(sig) = w.found.get_view(to) else { continue }
+        let .Some(sig) = w.found.get_view(to) else {
+            if w.signature(to) is .Some(external) { shapes.external_arguments(w, f, slots, external, call.args) }
+            continue
+        }
         let ordinal: u64 = 0
         for pos in 0..sig.params.len() {
             let kind = sig.params[pos]
@@ -198,18 +221,34 @@ priv fn Shapes.observe(mut shapes: Shapes, w: lift.World, pc: u64, done: lift.Fi
         }
     }
     let returned = Option<(u64, u64)>.None
+    let fixed = ir.NONE
     let compatible = !done.signature.pair && done.signature.place == 0 && !done.signature.result.is_float() && w.convention.bits(done.signature.result) == f.word
     for b in f.blocks {
         for s in b.stmts {
             if s is .Store { addr, value } { shapes.access(w, f, slots, addr, f.node(value).bits, if f.node(value).makes_number() { .Float } else { .Void }, ir.NONE) }
         }
         if compatible && b.end is .Return { value, .. } && value != ir.NONE && !f.is_const(value, 0) {
-            let .Some(key) = origin(w, f, slots, value) else { compatible = false; continue }
+            let .Some(key) = origin(w, f, slots, value) else {
+                let id = f.resolve(value)
+                if returned.is_some() || (fixed != ir.NONE && id != fixed) { compatible = false }
+                fixed = id
+                continue
+            }
+            if fixed != ir.NONE { compatible = false }
             if returned is .Some(prev) && prev != key { compatible = false }
             returned = .Some(key)
         }
     }
     if compatible && returned is .Some(key) { shapes.bind((pc, RETURN_PORT), key) }
+    if compatible && fixed != ir.NONE {
+        let n = f.nodes[fixed]
+        let port = (pc, RETURN_PORT)
+        if n.op == .Address { shapes.prototypes.require_pointer(port, .Opaque) }
+        if n.op == .Call && f.calls[n.imm].callee is .Direct(to) && w.signature(to) is .Some(s) {
+            if s.result == .Pointer { shapes.prototypes.require_pointer(port, .Opaque) }
+            if s.result == .Text { shapes.prototypes.require_pointer(port, .Element(.Int, 8)) }
+        }
+    }
     let users = f.users(live)
     for i in 0..f.nodes.len() {
         let n = f.nodes[i]
@@ -230,10 +269,10 @@ priv fn compatible_fields(r: dwarf.Record, uses: Vec<Access>) -> bool {
     true
 }
 
-/// Run after call learning, before draining `finished`. Only identities survive across print
-/// batches. Local layout inference still handles unconnected variables and rejected components.
-pub fn share_records(mut w: lift.World) {
-    let shapes = Shapes { indices: Map.new(), groups: [] }
+/// Run before draining `finished`. Share the IR walk and the ABI placement
+/// rules, but keep inferred pointer types independent of record identities.
+pub fn share_records(mut w: lift.World) -> Prototypes {
+    let shapes = Shapes { indices: Map.new(), groups: [], prototypes: Prototypes.new(), links: Map.new() }
     w.finished.for_each { pc, done => shapes.observe(w, pc, done) }
     let next = std.u64.MAX
     for i in 0..shapes.groups.len() {
@@ -256,6 +295,8 @@ pub fn share_records(mut w: lift.World) {
         let root = shapes.port(key)
         if !shapes.groups[root].conflict && shapes.groups[root].source != 0 { w.record_at.insert(key, shapes.groups[root].source) }
     }
+    shapes.prototypes.spread(shapes.links)
+    shapes.prototypes
 }
 
 /// A compacted plan may have different node indices than the lifted function. Match ports
@@ -276,5 +317,29 @@ priv fn shared_variables(w: lift.World, f: ir.Func, plan: Plan, slots: Vec<lift.
             types[v] = pointer_to(f.word, .Uint, 8)
             layouts.insert(v, .Source(record))
         }
+    }
+}
+
+priv fn Shapes.external_arguments(mut shapes: Shapes, w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, sig: abi.Signature, args: Vec<u32>) {
+    let k: u64 = 0
+    for kind in sig.params {
+        if kind.is_float() { continue }
+        if k == args.len() { return }
+        if (kind == .Pointer || kind == .Text) && direct_port(w, f, slots, args[k]) is .Some(key) {
+            shapes.prototypes.require_pointer(key, if kind == .Text { .Element(.Int, 8) } else { .Opaque })
+        }
+        k += 1
+    }
+    // AAPCS32 and other narrow ABIs may split a format argument across
+    // multiple words, including an alignment hole.
+    if sig.format == 0 || sig.format.to_u64() > k || w.convention.is_narrow() { return }
+    let .Some(at) = f.as_fixed(args[sig.format - 1]) else { return }
+    let .Some(format) = w.text_at(at) else { return }
+    let .Some(kinds) = abi.format_arguments(format, sig.scans, w.convention.word) else { return }
+    for kind in kinds {
+        if kind.is_float() { continue }
+        if k >= args.len() { break }
+        if kind == .Text && direct_port(w, f, slots, args[k]) is .Some(key) { shapes.prototypes.require_pointer(key, .Element(.Int, 8)) }
+        k += 1
     }
 }
