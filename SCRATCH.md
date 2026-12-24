@@ -205,5 +205,3 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
 - Large functions get notes about left-over registers that mean nothing.
 - Large functions keep many `goto`s: where a store or call is shared by exits from nested loops or
   switches, removing the jump would need a copy of it or a flag.
-- `fragments` on ARM64 does not define the structures for results in several vector registers
-  (`struct floats`, `struct bytes32`), so those functions do not compile by themselves.
