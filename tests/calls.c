@@ -365,3 +365,63 @@ static long (*volatile with_two)(int, int, int, int, int, struct two, int) = tak
 static long (*volatile with_four)(int, int, int, int, int, struct two, struct two) = takes_four;
 //@ i64 pointer_with_struct i32 i64 i64
 KEEP long pointer_with_struct(int k, long a, long b) { struct two s = { a, b }, t = { b * 3, a + k }; return with_two(k, 1, 2, 3, k + 4, s, k + 5) + with_four(1, k, 3, 4, 5, s, t); }
+
+// A large structure that is copied to the stack for each call, and whose address the callee passes on.
+struct settings { int words[50]; };
+static KEEP long all_settings(const struct settings *s) { long h = 0; for (int i = 0; i < 50; i++) h = h * 31 + s->words[i]; return h; }
+static KEEP long with_settings(int a, const char *b, int c, struct settings s) { long h = all_settings(&s); return s.words[42] ? h * a + *b : h + c; }
+//@ i64 structure_by_value i32* i32
+KEEP long structure_by_value(const int *p, int k) {
+    struct settings s;
+    for (int i = 0; i < 50; i++) s.words[i] = p[i & 15] + i;
+    long h = with_settings(k, "x", 3, s);
+    s.words[k & 31]++;
+    return h * 7 + with_settings(k + 1, "y", 4, s);
+}
+
+// A number of either kind. Its bits are returned in `rax` in both cases.
+struct number { union { long l; double d; } u; int kind; };
+static KEEP double twice(double d) { return d * 2; }
+static KEEP long flipped(long a) { return a ^ 5; }
+static double (*volatile number_of)(double) = twice;
+static long (*volatile integer_of)(long) = flipped;
+static KEEP struct number read_number(int k, long a, double d) {
+    struct number n;
+    if (k & 1) { n.u.d = number_of(d); n.kind = 2; } else { n.u.l = integer_of(a); n.kind = 1; }
+    return n;
+}
+//@ i64 either_number i32 i64 f64
+KEEP long either_number(int k, long a, double d) {
+    struct number n = read_number(k, a, d);
+    if (n.kind == 1) return n.u.l;
+    return n.u.d > 1e15 || n.u.d < -1e15 || n.u.d != n.u.d ? 3 : (long)(n.u.d * 16);
+}
+
+// What one unknown function returns in `xmm0` goes to another one, with calls in between.
+static KEEP double width_of(const long *p) { return p[0] & 255; }
+static KEEP const char *name_of(int k) { return names[(u32)k % 5]; }
+static KEEP long add_column(long table, const char *name, double width, int flags) { return table * 3 + *name + (long)(width * 4) + flags; }
+static double (*volatile get_width)(const long *) = width_of;
+static const char *(*volatile get_name)(int) = name_of;
+static long (*volatile new_column)(long, const char *, double, int) = add_column;
+//@ i64 passes_width i64* i32
+KEEP long passes_width(const long *p, int k) { double w = get_width(p); const char *name = get_name(k); return new_column(k, name, w, 7); }
+
+// C++ keeps a mark in the lowest bit of a method's address. No function of the original has it set.
+struct method { long at, offset; };
+#define METHOD static __attribute__((noinline, aligned(16))) long
+METHOD first_method(long a) { return a + 1; }
+METHOD second_method(long a) { return a * 3; }
+METHOD third_method(long a) { return a ^ (a >> 7); }
+static long (*const methods[])(long) = { first_method, second_method, third_method };
+static KEEP long call_method(struct method m, long a) { return m.at & 1 ? -1 : ((long (*)(long))m.at)(a + m.offset); }
+//@ i64 method_address i32 i64
+KEEP long method_address(int k, long a) {
+    struct method m = { (long)methods[(u32)k % 3], k & 15 }, n = { (long)third_method, 3 };
+    return call_method(m, a) * 5 + call_method(n, a);
+}
+
+// A table of functions that has none for the first numbers.
+static long (*const by_kind[])(long) = { 0, 0, first_method, third_method, second_method };
+//@ i64 table_with_gaps i32 i64
+KEEP long table_with_gaps(int k, long a) { u32 kind = k & 7; if (kind - 2 >= 3) return -1; return by_kind[kind](a); }

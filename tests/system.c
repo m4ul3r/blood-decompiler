@@ -35,6 +35,15 @@ KEEP u64 swap(u64 *p, u64 v) { return __atomic_exchange_n(p, v, 5) + __atomic_ex
 KEEP int compare_swap(int *p, int old, int v) { int seen = old; int done = __atomic_compare_exchange_n(p, &seen, v, 0, 5, 5); return done * 1000 + seen; }
 //@ u32 largest u32* u32
 KEEP u32 largest(u32 *p, u32 v) { u32 now = *p; while (now < v && !__atomic_compare_exchange_n(p, &now, v, 0, 5, 5)) { } return *p; }
+// Whether the old value was negative, for every size.
+//@ i32 old_signs i32* i32
+KEEP int old_signs(int *p, int v) {
+    int r = __atomic_exchange_n(&p[0], v, 5) < 0 ? 1 : 0;
+    if (__atomic_fetch_add((long *)&p[2], v, 5) < 0) r += 2;
+    if (__atomic_exchange_n((short *)&p[4], v, 5) < 0) r += 4;
+    if (__atomic_fetch_sub((signed char *)&p[5], v, 5) < v) r += 8;
+    return __atomic_exchange_n((long *)&p[6], v, 5) < v ? r + 16 : r;
+}
 //@ i32 swap_pair u64* u64 u64
 KEEP int swap_pair(u64 *raw, u64 a, u64 b) { u64 *p = (u64 *)(((u64)raw + 15) & ~15ul), low = p[0], high = b & 1 ? p[1] : b; u8 done; __asm__ volatile("lock cmpxchg16b %1\n\tsetz %0" : "=q"(done), "+m"(*(unsigned __int128 *)p), "+a"(low), "+d"(high) : "b"(a), "c"(b) : "cc", "memory"); return done + (int)(low ^ high); }
 //@ i64 ordered i64* i64

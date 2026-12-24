@@ -175,3 +175,25 @@ long shapes(int a, int b, u8 k) { struct shape s; s.kind = k & 3; if (s.kind == 
 int string_builder(char *out, int n, int v) { int k = 0; for (int i = 0; i < n && k < 70; i++) k += sprintf(out + k, i & 1 ? "%d," : "%x;", v + i); return k; }
 //@ i32 allocate n u8
 int allocate(int n, u8 v) { int **rows = malloc((n + 1) * sizeof *rows); if (!rows) return -1; for (int i = 0; i <= n; i++) { rows[i] = calloc(i + 1, sizeof **rows); for (int j = 0; j <= i; j++) rows[i][j] = j == 0 || j == i ? v : rows[i - 1][j - 1] + rows[i - 1][j]; } int s = 0; for (int j = 0; j <= n; j++) s = s * 3 + rows[n][j]; for (int i = 0; i <= n; i++) free(rows[i]); free(rows); return s; }
+
+// A name with the place that handles it, found by binary search.
+//@ i32 labels_by_name i32
+int labels_by_name(int k) {
+    static const struct { const char *name; const void *at; } table[] = {
+        { "add", &&add }, { "and", &&and }, { "or", &&or }, { "sub", &&sub }, { "xor", &&xor },
+    };
+    static const char *const words[] = { "sub", "add", "none", "xor", "or", "and", "zero" };
+    const char *word = words[(u32)k % 7];
+    int low = 0, high = 5, a = k & 1023, b = k >> 10;
+    while (low < high) {
+        int middle = (low + high) / 2, order = strcmp(word, table[middle].name);
+        if (order == 0) goto *table[middle].at;
+        if (order < 0) high = middle; else low = middle + 1;
+    }
+    return -1;
+add: return a + b;
+and: return a & b;
+or: return a | b;
+sub: return a - b;
+xor: return a ^ b;
+}
