@@ -1,0 +1,176 @@
+/// Instructions of ARM64 that involve the kernel or other threads: system calls, and accesses to memory that
+/// no other thread can get in the way of. Each becomes a call to a helper.
+namespace lift
+
+/// What the last `ldxr` of a block loaded: from where, how many bits, and the value, or two of them.
+@derive(Copy)
+pub struct Exclusive { place: u32, bits: u8, value: u32, second: u32 }
+
+/// `svc`: the number is in `x8`, and the result in `x0`. The kernel keeps all other registers.
+fn Lifter.arm64_system_call(mut l: Lifter, i: arm64.Insn) -> bool {
+    if (i.word & 0xffe0_001f) != 0xd400_0001 { return false }
+    let number = l.read(8)
+    let known = if l.f.as_const(number) is .Some(n) { abi.syscall(n & 0xffff_ffff, true) } else { Option<(str, u64)>.None }
+    let count: u64 = if known is .Some((_, takes)) { takes } else { 6 }
+    let args: Vec<u32> = [number]
+    for k in 0..count {
+        let v = l.read(k.to_u32())
+        // What nothing was put into is no argument, unless the call is known to take one.
+        let n = l.f.node(v)
+        if known is .None && (n.op == .Undef || n.op == .CallExtra) { break }
+        args.push(v)
+    }
+    let result = l.call_helper("raw_syscall${args.len() - 1}", args)
+    l.set_x(0, result)
+    if known is .Some((name, _)) && (name == "clone" || name == "clone3" || name == "rt_sigreturn") {
+        l.notes.push("the system call $name goes on with another stack, which C has no way to say")
+    }
+    true
+}
+
+/// `value` with zeros in front, as helpers take their arguments.
+priv fn Lifter.as_word(mut l: Lifter, value: u32) -> u32 { l.f.zext(64, value) }
+
+/// Swaps `new` in at `at` if `expected` is there, and returns what was there.
+priv fn Lifter.compare_swap(mut l: Lifter, at: u32, bits: u8, expected: u32, new: u32) -> u32 {
+    let from = l.as_word(expected)
+    let to = l.as_word(new)
+    let old = l.call_helper("atomic_compare_swap$bits", [at, from, to])
+    l.f.trunc(bits, old)
+}
+
+/// The same for two values of `bits` bits. Also returns whether both were there.
+priv fn Lifter.compare_swap_two(mut l: Lifter, at: u32, bits: u8, expected: (u32, u32), new: (u32, u32)) -> (u32, u32, u32) {
+    if bits == 32 {
+        let from = l.joined_words(expected.0, expected.1)
+        let to = l.joined_words(new.0, new.1)
+        let old = l.compare_swap(at, 64, from, to)
+        let half = l.f.constant(64, 32)
+        let above = l.f.bin(.Shr, 64, old, half)
+        let low = l.f.trunc(32, old)
+        let high = l.f.trunc(32, above)
+        let same = l.f.bin(.Eq, 1, old, from)
+        return (low, high, same)
+    }
+    let low = l.call_helper("atomic_compare_swap128", [at, expected.0, expected.1, new.0, new.1])
+    let high = l.second_of(low)
+    let first = l.f.bin(.Eq, 1, low, expected.0)
+    let second = l.f.bin(.Eq, 1, high, expected.1)
+    let same = l.f.bin(.LogicalAnd, 1, first, second)
+    (low, high, same)
+}
+
+/// The 64 bits with `low` first.
+priv fn Lifter.joined_words(mut l: Lifter, low: u32, high: u32) -> u32 {
+    let whole = l.f.zext(64, low)
+    l.f.insert(whole, high, 32)
+}
+
+/// The last `ldxr` on every way to this place, as long as those do not meet in between.
+priv fn Lifter.last_exclusive(l: Lifter) -> Option<Exclusive> {
+    let at = l.block
+    for _ in 0..16 {
+        if l.exclusives.get_cloned(at) is .Some(e) { return .Some(e) }
+        if l.f.blocks[at].preds.len() != 1 { return .None }
+        at = l.f.blocks[at].preds[0]
+    }
+    .None
+}
+
+/// `ldxr`, `stxr` and their relatives, `ldar` and `stlr`.
+///
+/// `stxr` only stores if no other thread did since the `ldxr`. A swap that depends on the value being the same
+/// answers the same question for all code but that which counts on another thread putting the same back.
+fn Lifter.arm64_exclusive(mut l: Lifter, w: World, i: arm64.Insn) -> bool {
+    let at = l.x_or_sp(i.rn(), 64)
+    let scale = i.bits(30, 2)
+    let bits = access_bits(scale)
+    let is_pair = i.bit(21)
+    if is_pair && i.bit(23) { return false }
+    if i.bit(23) {
+        if i.bit(22) {
+            let v = l.call_helper("atomic_load$bits", [at])
+            let part = l.f.trunc(bits, v)
+            l.set_x(i.rd(), part)
+        } else {
+            let given = l.x(i.rd(), bits)
+            let v = l.as_word(given)
+            let _ = l.call_helper("atomic_store$bits", [at, v])
+        }
+        return true
+    }
+    let next = l.f.constant(64, 1u64 << scale.to_u64())
+    let above = l.f.bin(.Add, 64, at, next)
+    if i.bit(22) {
+        let value = l.read_memory(w, at, bits)
+        let second = if is_pair { l.read_memory(w, above, bits) } else { ir.NONE }
+        l.exclusives.insert(l.block, Exclusive { place: l.f.resolve(at), bits, value, second })
+        l.set_x(i.rd(), value)
+        if is_pair { l.set_x(i.ra(), second) }
+        return true
+    }
+    let value = l.x(i.rd(), bits)
+    let second = if is_pair { l.x(i.ra(), bits) } else { ir.NONE }
+    let failed = ir.NONE
+    if l.last_exclusive() is .Some(e) && e.place == l.f.resolve(at) && e.bits == bits && (e.second != ir.NONE) == is_pair {
+        if is_pair {
+            let (_, _, same) = l.compare_swap_two(at, bits, (e.value, e.second), (value, second))
+            failed = l.f.un(.LogicalNot, 1, same)
+        } else {
+            let old = l.compare_swap(at, bits, e.value, value)
+            failed = l.f.bin(.Ne, 1, old, e.value)
+        }
+    } else {
+        l.notes.push("the store at 0x${elf.hex(i.addr)} depends on a load that was not found")
+        l.store(at, value)
+        if is_pair { l.store(above, second) }
+        failed = l.f.constant(1, 0)
+    }
+    let status = l.f.zext(32, failed)
+    l.set_x(i.rm(), status)
+    true
+}
+
+/// `ldadd`, `swp` and their relatives.
+fn Lifter.arm64_atomic(mut l: Lifter, w: World, i: arm64.Insn) -> bool {
+    if i.bit(26) { return false }
+    let at = l.x_or_sp(i.rn(), 64)
+    let bits = access_bits(i.bits(30, 2))
+    let kind = i.bits(12, 4)
+    if kind == 12 {
+        let v = l.call_helper("atomic_load$bits", [at])
+        let part = l.f.trunc(bits, v)
+        l.set_x(i.rd(), part)
+        return true
+    }
+    let given = l.x(i.rm(), bits)
+    // It clears the bits that are set.
+    if kind == 1 { given = l.f.un(.Not, bits, given) }
+    let what: view str = match kind { 0 => "add", 1 => "and", 2 => "xor", 3 => "or", 4 => "smax", 5 => "smin", 6 => "umax", 7 => "umin", 8 => "swap", _ => return false }
+    let v = l.as_word(given)
+    let whole = l.call_helper("atomic_$what$bits", [at, v])
+    let old = l.f.trunc(bits, whole)
+    l.set_x(i.rd(), old)
+    true
+}
+
+/// `cas` and `casp`.
+fn Lifter.arm64_compare_and_swap(mut l: Lifter, w: World, i: arm64.Insn) -> bool {
+    let at = l.x_or_sp(i.rn(), 64)
+    if !i.bit(23) {
+        let bits: u8 = if i.bit(30) { 64 } else { 32 }
+        if i.rm() % 2 != 0 || i.rd() % 2 != 0 { return false }
+        let expected = (l.x(i.rm(), bits), l.x(i.rm() + 1, bits))
+        let new = (l.x(i.rd(), bits), l.x(i.rd() + 1, bits))
+        let (low, high, _) = l.compare_swap_two(at, bits, expected, new)
+        l.set_x(i.rm(), low)
+        l.set_x(i.rm() + 1, high)
+        return true
+    }
+    let bits = access_bits(i.bits(30, 2))
+    let expected = l.x(i.rm(), bits)
+    let new = l.x(i.rd(), bits)
+    let old = l.compare_swap(at, bits, expected, new)
+    l.set_x(i.rm(), old)
+    true
+}
