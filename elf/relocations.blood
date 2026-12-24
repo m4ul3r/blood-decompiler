@@ -38,16 +38,17 @@ priv enum Action {
     ThreadModule
 }
 
-/// `R_X86_64_*` and `R_AARCH64_*`.
+/// `R_X86_64_*`, `R_AARCH64_*` and `R_ARM_*`.
 priv fn action_of(machine: Machine, kind: u64) -> Action {
     match machine {
         .X86 => match kind { 1 => .Absolute, 5 => .Copy, 6 => .Global, 7 => .Jump, 8 => .Relative, 16 => .ThreadModule, 18 => .ThreadOffset, 37 => .Indirect, _ => .Nothing }
         .Arm64 => match kind { 257 => .Absolute, 1024 => .Copy, 1025 => .Global, 1026 => .Jump, 1027 => .Relative, 1028 => .ThreadModule, 1030 => .ThreadOffset, 1032 => .Indirect, _ => .Nothing }
+        .Arm32 => match kind { 2 => .Absolute, 17 => .ThreadModule, 19 => .ThreadOffset, 20 => .Copy, 21 => .Global, 22 => .Jump, 23 => .Relative, 160 => .Indirect, _ => .Nothing }
     }
 }
 
 pub struct Relocations {
-    /// The address each 8-byte slot holds once the program is loaded.
+    /// The address each slot holds once the program is loaded. A slot is as wide as an address.
     pub pointers: Map<u64, u64>
     /// Slots that only the loader writes, and the name each is bound to.
     pub bound: Map<u64, str>
@@ -82,38 +83,34 @@ pub fn Relocations.picked_by(mut r: Relocations, resolver: u64) -> u64 {
 
 /// Reads one table of relocations.
 pub fn Relocations.read(mut r: Relocations, machine: Machine, bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr, mut known: Map<str, u64>) {
-    let has_symbols = table.sh_link != 0 && table.sh_link.to_u64() < elf.shdrs.len() && elf.shdrs[table.sh_link].sh_type != 0 && elf.shdrs[table.sh_link].sh_entsize == 24
-    let symbols = if has_symbols { elf.shdrs[table.sh_link] } else { return r.read_relative(machine, bytes, table) }
+    let has_symbols = table.sh_link != 0 && table.sh_link.to_u64() < elf.shdrs.len() && elf.shdrs[table.sh_link].sh_type != 0 && elf.shdrs[table.sh_link].sh_entsize == row_size(machine)
+    let symbols = if has_symbols { elf.shdrs[table.sh_link] } else { return r.read_relative(machine, bytes, elf, table) }
     let strings = if symbols.sh_link.to_u64() < elf.shdrs.len() { elf.shdrs[symbols.sh_link] } else { return }
-    let count = table_rows(bytes, symbols, 24)
-    for i in 0..table_rows(bytes, table, 24) {
-        let at = table.sh_offset + i * 24
-        let slot = std.bytes.load_u64_le(bytes, at)
-        let info = std.bytes.load_u64_le(bytes, at + 8)
-        let addend = std.bytes.load_u64_le(bytes, at + 16)
-        let action = action_of(machine, info & 0xffff_ffff)
-        let index = info >> 32
+    let count = table_rows(bytes, symbols, row_size(machine))
+    let width = fixup_size(machine, table)
+    for i in 0..table_rows(bytes, table, width) {
+        let Fixup { slot, kind, index, addend } = read_fixup(machine, bytes, elf, table, table.sh_offset + i * width)
+        let action = action_of(machine, kind)
         if action == .Relative { r.pointers.insert(slot, addend); continue }
         if action == .Indirect { r.point_to_picked(slot, addend); continue }
         if action == .Copy {
-            r.copied.push((slot, if index < count { std.bytes.load_u64_le(bytes, symbols.sh_offset + index * 24 + 16) } else { 0 }))
+            r.copied.push((slot, if index < count { read_row(machine, bytes, symbols.sh_offset + index * row_size(machine)).size } else { 0 }))
             continue
         }
         let is_thread = action == .ThreadOffset || action == .ThreadModule
         if action == .Nothing || (index == 0 && !is_thread) || index >= count { continue }
-        let symbol = symbols.sh_offset + index * 24
-        let name = if index == 0 { "" } else { c_string(bytes, strings.sh_offset.wrapping_add(std.bytes.load_u32_le(bytes, symbol).to_u64()), strings.sh_offset.wrapping_add(strings.sh_size)) }
+        let symbol = read_row(machine, bytes, symbols.sh_offset + index * row_size(machine))
+        let name = if index == 0 { "" } else { c_string(bytes, strings.sh_offset.wrapping_add(symbol.name.to_u64()), strings.sh_offset.wrapping_add(strings.sh_size)) }
         if is_thread { r.threads.insert(slot, ThreadSlot { name, offset: addend, is_pair: action == .ThreadModule }); continue }
-        let place = std.bytes.load_u64_le(bytes, symbol + 8)
-        let value = if std.bytes.load_u16_le(bytes, symbol + 6) != 0 { if (bytes[symbol + 4] & 15) == STT_INDIRECT { r.picked_by(place) } else { place } } else {
+        let value = if symbol.section != 0 { if (symbol.info & 15) == STT_INDIRECT { r.picked_by(symbol.value) } else { symbol.value } } else {
             let number = known.get_cloned(name) ?? r.externs.len()
             if number == r.externs.len() {
                 known.insert("$name", number)
-                r.externs.push(Extern { name: "$name", is_weak: (bytes[symbol + 4] >> 4) == 2, is_function: action == .Jump || (bytes[symbol + 4] & 15) == 2, resolver: 0, like: 0 })
+                r.externs.push(Extern { name: "$name", is_weak: (symbol.info >> 4) == 2, is_function: action == .Jump || (symbol.info & 15) == 2, resolver: 0, like: 0 })
             }
             EXTERNS + number * EXTERN_SPACE
         }
-        r.pointers.insert(slot, if action == .Absolute { value.wrapping_add(addend) } else { value })
+        r.pointers.insert(slot, if action != .Absolute { value } else if machine == .Arm32 { moved_by(value, addend) } else { value.wrapping_add(addend) })
         if action != .Absolute { r.bound.insert(slot, name) }
     }
 }
@@ -133,17 +130,22 @@ pub fn Relocations.copied_at(r: Relocations, addr: u64) -> Option<u64> {
     if addr == start || addr - start < size { .Some(start) } else { .None }
 }
 
+/// An address in a 32-bit file, moved by a distance that can be negative.
+priv fn moved_by(addr: u64, distance: u64) -> u64 {
+    if distance < 0x8000_0000 { return addr + distance }
+    addr.wrapping_sub(0x1_0000_0000 - distance)
+}
+
 /// Reads a table that refers to no symbols.
-priv fn Relocations.read_relative(mut r: Relocations, machine: Machine, bytes: [u8], table: binfmt.Shdr) {
-    for i in 0..table_rows(bytes, table, 24) {
-        let at = table.sh_offset + i * 24
-        let slot = std.bytes.load_u64_le(bytes, at)
-        let value = std.bytes.load_u64_le(bytes, at + 16)
-        match action_of(machine, std.bytes.load_u64_le(bytes, at + 8) & 0xffff_ffff) {
-            .Relative => { r.pointers.insert(slot, value) }
-            .Indirect => r.point_to_picked(slot, value)
-            .ThreadOffset => { r.threads.insert(slot, ThreadSlot { name: "", offset: value, is_pair: false }) }
-            .ThreadModule => { r.threads.insert(slot, ThreadSlot { name: "", offset: 0, is_pair: true }) }
+priv fn Relocations.read_relative(mut r: Relocations, machine: Machine, bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr) {
+    let width = fixup_size(machine, table)
+    for i in 0..table_rows(bytes, table, width) {
+        let f = read_fixup(machine, bytes, elf, table, table.sh_offset + i * width)
+        match action_of(machine, f.kind) {
+            .Relative => { r.pointers.insert(f.slot, f.addend) }
+            .Indirect => r.point_to_picked(f.slot, f.addend)
+            .ThreadOffset => { r.threads.insert(f.slot, ThreadSlot { name: "", offset: f.addend, is_pair: false }) }
+            .ThreadModule => { r.threads.insert(f.slot, ThreadSlot { name: "", offset: 0, is_pair: true }) }
             _ => ()
         }
     }
@@ -151,27 +153,31 @@ priv fn Relocations.read_relative(mut r: Relocations, machine: Machine, bytes: [
 
 /// Reads a compressed table (`RELR`). It lists slots that need nothing but the address where the image is
 /// loaded, and what they hold in the file is the rest. An even entry is the address of a slot, and an odd
-/// one has a bit for each of the 63 slots after the last one.
-pub fn Relocations.read_packed(mut r: Relocations, bytes: [u8], segments: Vec<Segment>, table: binfmt.Shdr) {
+/// one has a bit for each of the 63 slots after the last one, or 31 in a 32-bit file.
+pub fn Relocations.read_packed(mut r: Relocations, machine: Machine, bytes: [u8], segments: Vec<Segment>, table: binfmt.Shdr) {
+    let size: u64 = if machine == .Arm32 { 4 } else { 8 }
     let next: u64 = 0
-    for i in 0..table_rows(bytes, table, 8) {
-        let entry = std.bytes.load_u64_le(bytes, table.sh_offset + i * 8)
+    for i in 0..table_rows(bytes, table, size) {
+        let entry = load_word(bytes, table.sh_offset + i * size, size)
         if entry & 1 == 0 {
-            r.point_to_content(bytes, segments, entry)
-            next = entry.wrapping_add(8)
+            r.point_to_content(bytes, segments, entry, size)
+            next = entry.wrapping_add(size)
             continue
         }
-        for k in 0..63u64 {
-            if (entry >> (k + 1)) & 1 != 0 { r.point_to_content(bytes, segments, next.wrapping_add(k * 8)) }
+        for k in 0..size * 8 - 1 {
+            if (entry >> (k + 1)) & 1 != 0 { r.point_to_content(bytes, segments, next.wrapping_add(k * size), size) }
         }
-        next = next.wrapping_add(63 * 8)
+        next = next.wrapping_add((size * 8 - 1) * size)
     }
 }
 
-priv fn Relocations.point_to_content(mut r: Relocations, bytes: [u8], segments: Vec<Segment>, slot: u64) {
+/// The number at `at`, which has 4 or 8 bytes.
+priv fn load_word(bytes: [u8], at: u64, size: u64) -> u64 { if size == 4 { std.bytes.load_u32_le(bytes, at).to_u64() } else { std.bytes.load_u64_le(bytes, at) } }
+
+priv fn Relocations.point_to_content(mut r: Relocations, bytes: [u8], segments: Vec<Segment>, slot: u64, size: u64) {
     for s in segments {
-        if slot < s.addr || s.file_size < 8 || slot - s.addr > s.file_size - 8 { continue }
-        r.pointers.insert(slot, std.bytes.load_u64_le(bytes, s.offset + (slot - s.addr)))
+        if slot < s.addr || s.file_size < size || slot - s.addr > s.file_size - size { continue }
+        r.pointers.insert(slot, load_word(bytes, s.offset + (slot - s.addr), size))
         return
     }
 }

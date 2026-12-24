@@ -1,0 +1,604 @@
+/// What each instruction of 32-bit ARM does to general registers and flags, as IR. The two instruction sets
+/// only differ in their encodings, so this holds for both.
+///
+/// The flags hold the opposite of ARM's carry, as for ARM64.
+namespace lift
+
+pub const SP_ARM32: u32 = 13
+pub const LINK_ARM32: u32 = 14
+
+/// What an instruction after this one looks at: the sign and whether the result is zero, the carry, and the
+/// overflow.
+pub const NEEDS_RESULT: u8 = 1
+pub const NEEDS_CARRY: u8 = 2
+pub const NEEDS_OVERFLOW: u8 = 4
+
+/// General register `n` as a value. Instructions that read `pc` get a constant.
+pub fn Lifter.r(mut l: Lifter, i: arm32.Insn, n: u8) -> u32 { if n == arm32.PC { l.f.address(32, i.pc()) } else { l.read(n.to_u32()) } }
+
+/// The lower or upper half of general register `n`.
+priv fn Lifter.r_half(mut l: Lifter, i: arm32.Insn, n: u8, is_upper: bool) -> u32 {
+    let whole = l.r(i, n)
+    let part = if is_upper { l.shifted(32, whole, 1, 16) } else { whole }
+    l.f.trunc(16, part)
+}
+
+pub fn Lifter.set_r(mut l: Lifter, n: u8, value: u32) { if n != arm32.PC { l.write(n.to_u32(), value) } }
+
+/// The 64 bits with `low` first.
+pub fn Lifter.wide(mut l: Lifter, low: u32, high: u32) -> u32 {
+    let whole = l.f.zext(64, low)
+    l.f.insert(whole, high, 32)
+}
+
+/// Writes 64 bits to two registers.
+pub fn Lifter.set_wide(mut l: Lifter, low: u8, high: u8, value: u32) {
+    let first = l.f.trunc(32, value)
+    let upper = l.shifted(64, value, 1, 32)
+    let second = l.f.trunc(32, upper)
+    l.set_r(low, first)
+    l.set_r(high, second)
+}
+
+/// A constant of the program. In one that is linked at a fixed place, it can be an address.
+pub fn Lifter.arm32_number(mut l: Lifter, value: u64) -> u32 { if value >= l.fixed.0 && value < l.fixed.1 { l.f.address(32, value) } else { l.f.constant(32, value) } }
+
+/// Which flags the instruction at `addr` has to set, because something looks at them.
+priv fn Lifter.noted(l: Lifter, i: arm32.Insn) -> u8 { l.flag_needs.get_cloned(i.addr) ?? 0 }
+
+/// ARM's carry flag, which is the opposite of the one here.
+priv fn Lifter.arm32_carry(mut l: Lifter) -> u32 {
+    let old = l.read(FLAGS)
+    let borrow = l.f.condition(2, old)
+    l.f.negate(borrow)
+}
+
+/// The last operand of an instruction, and the carry that comes out of shifting it: `NONE` for the old one.
+priv fn Lifter.arm32_operand(mut l: Lifter, i: arm32.Insn, o: arm32.Operand, needs_carry: bool) -> (u32, u32) {
+    match o {
+        .Immediate { value, sets_carry } => {
+            let v = l.f.constant(32, value.to_u64())
+            let carry = if sets_carry { l.f.constant(1, (value >> 31).to_u64()) } else { ir.NONE }
+            (v, carry)
+        }
+        .Register { rm, shift, amount } => {
+            let v = l.r(i, rm)
+            if amount == 0 { return (v, ir.NONE) }
+            let n = amount.to_u32()
+            match shift {
+                .Lsl => (l.shifted(32, v, 0, n), if needs_carry { l.bit_of(v, 32 - n) } else { ir.NONE })
+                .Lsr => (if n == 32 { l.f.constant(32, 0) } else { l.shifted(32, v, 1, n) }, if needs_carry { l.bit_of(v, n - 1) } else { ir.NONE })
+                .Asr => (l.shifted(32, v, 2, if n == 32 { 31 } else { n }), if needs_carry { l.bit_of(v, n - 1) } else { ir.NONE })
+                .Ror => (l.shifted(32, v, 3, n), if needs_carry { l.bit_of(v, n - 1) } else { ir.NONE })
+                .Rrx => {
+                    let c = l.f.zext(32, l.arm32_carry())
+                    let top = l.shifted(32, c, 0, 31)
+                    let rest = l.shifted(32, v, 1, 1)
+                    (l.f.bin(.Or, 32, top, rest), if needs_carry { l.bit_of(v, 0) } else { ir.NONE })
+                }
+            }
+        }
+        .Shifted { rm, shift, rs } => {
+            let v = l.r(i, rm)
+            let low = l.f.trunc(8, l.r(i, rs))
+            let count = l.f.zext(32, low)
+            (l.arm32_shift(v, shift, count), if needs_carry { l.arm32_shift_carry(v, shift, count) } else { ir.NONE })
+        }
+    }
+}
+
+/// Bit `at` of `v`, as a one-bit value.
+priv fn Lifter.bit_of(mut l: Lifter, v: u32, at: u32) -> u32 {
+    let bits = l.f.node(v).bits
+    let zero = l.f.constant(bits, 0)
+    if at + 1 == bits.to_u32() { return l.f.bin(.Slt, 1, v, zero) }
+    let mask = l.f.constant(bits, 1u64 << at.to_u64())
+    let kept = l.f.bin(.And, bits, v, mask)
+    l.f.bin(.Ne, 1, kept, zero)
+}
+
+/// `v` shifted by up to 255 places. Nothing is left of it after 32, while C and most processors only look at
+/// the lowest five bits of the count.
+priv fn Lifter.arm32_shift(mut l: Lifter, v: u32, how: arm32.Shift, count: u32) -> u32 {
+    let last = l.f.constant(32, 31)
+    let low = l.f.bin(.And, 32, count, last)
+    if how == .Ror { return l.f.bin(.Ror, 32, v, low) }
+    let op: ir.Op = match how { .Lsl => .Shl, .Lsr => .Shr, _ => .Sar }
+    if l.f.possible_bits(count, 4) < 32 { return l.f.bin(op, 32, v, count) }
+    let is_far = l.f.bin(.Ult, 1, last, count)
+    if how == .Asr {
+        let most = l.f.select(is_far, last, low)
+        return l.f.bin(.Sar, 32, v, most)
+    }
+    let moved = l.f.bin(op, 32, v, low)
+    let zero = l.f.constant(32, 0)
+    l.f.select(is_far, zero, moved)
+}
+
+/// The carry after a shift by `count`, which is the last bit that was shifted out.
+priv fn Lifter.arm32_shift_carry(mut l: Lifter, v: u32, how: arm32.Shift, count: u32) -> u32 {
+    // In 64 bits there is room for the bit that falls out.
+    let wide = if how == .Asr { l.f.sext(64, v) } else { l.f.zext(64, v) }
+    let old = l.arm32_carry()
+    let zero = l.f.constant(32, 0)
+    let is_none = l.f.bin(.Eq, 1, count, zero)
+    let out = if how == .Ror {
+        let turned = l.arm32_shift(v, how, count)
+        l.bit_of(turned, 31)
+    } else {
+        // Counts above 40 leave nothing, or only the sign.
+        let limit = l.f.constant(32, 40)
+        let is_far = l.f.bin(.Ult, 1, limit, count)
+        let near = l.f.select(is_far, limit, count)
+        let amount = l.f.zext(64, near)
+        if how == .Lsl {
+            let moved = l.f.bin(.Shl, 64, wide, amount)
+            l.bit_of(moved, 32)
+        } else {
+            let up = l.shifted(64, wide, 0, 1)
+            let moved = l.f.bin(if how == .Lsr { .Shr } else { .Sar }, 64, up, amount)
+            l.bit_of(moved, 0)
+        }
+    }
+    l.f.select(is_none, old, out)
+}
+
+/// Sets the flags after an operation without a sum, for what `needs` them. The carry comes out of the
+/// shifter, and the overflow stays as it was.
+priv fn Lifter.arm32_note(mut l: Lifter, r: u32, carry: u32, needs: u8) {
+    if needs == 0 { return }
+    if needs == NEEDS_RESULT { let flags = l.f.flags_result(r, ir.NONE, ir.NONE); l.write(FLAGS, flags); return }
+    let old = l.read(FLAGS)
+    let borrow = if needs & NEEDS_CARRY == 0 { ir.NONE } else if carry == ir.NONE { l.f.condition(2, old) } else { l.f.negate(carry) }
+    let overflow = if needs & NEEDS_OVERFLOW == 0 { ir.NONE } else { l.f.condition(0, old) }
+    let flags = l.f.flags_result(r, borrow, overflow)
+    l.write(FLAGS, flags)
+}
+
+/// Lifts what `Insn.data` describes.
+priv fn Lifter.arm32_data(mut l: Lifter, w: World, i: arm32.Insn) {
+    let d = i.data()
+    let needs = if d.sets_flags || d.op.is_test() { l.noted(i) } else { 0 }
+    if d.op.is_test() && needs == 0 { return }
+    let is_sum = match d.op { .Sub | .Rsb | .Add | .Adc | .Sbc | .Rsc | .Cmp | .Cmn => true, _ => false }
+    let (b, carry) = l.arm32_operand(i, d.operand, needs & NEEDS_CARRY != 0 && !is_sum)
+    if !is_sum {
+        let a = if d.op.is_move() { ir.NONE } else { l.r(i, d.rn) }
+        let r = match d.op {
+            .Mov => b
+            .Mvn => l.f.un(.Not, 32, b)
+            .And | .Tst => l.arm32_and(a, b)
+            .Eor | .Teq => l.f.bin(.Xor, 32, a, b)
+            .Orr => l.f.bin(.Or, 32, a, b)
+            .Orn => { let other = l.f.un(.Not, 32, b); l.f.bin(.Or, 32, a, other) }
+            _ => { let other = l.f.un(.Not, 32, b); l.arm32_and(a, other) }
+        }
+        l.arm32_note(r, carry, needs)
+        if !d.op.is_test() { l.set_r(d.rd, r) }
+        return
+    }
+    let a = l.r(i, d.rn)
+    let is_noted = needs != 0
+    let r = match d.op {
+        .Add | .Cmn => l.arm64_sum(32, a, b, false, is_noted)
+        .Sub | .Cmp => l.arm64_sum(32, a, b, true, is_noted)
+        .Rsb => l.arm64_sum(32, b, a, true, is_noted)
+        .Adc => l.arm64_with_carry(32, a, b, false, is_noted)
+        .Sbc => l.arm64_with_carry(32, a, b, true, is_noted)
+        _ => l.arm64_with_carry(32, b, a, true, is_noted)
+    }
+    if !d.op.is_test() { l.set_r(d.rd, l.arm32_code_address(w, r)) }
+}
+
+/// Rounding down a place on the stack gives another one.
+priv fn Lifter.arm32_and(mut l: Lifter, a: u32, b: u32) -> u32 {
+    let at = l.f.node(a)
+    if at.op == .Frame && l.f.as_const(b) is .Some(mask) && ~(mask | 0xffff_ffff_0000_0000) < 8 { return l.f.frame((at.imm & (mask | 0xffff_ffff_0000_0000)).to_i64()) }
+    l.f.bin(.And, 32, a, b)
+}
+
+/// The address of a function without the bit that says which instruction set it has. C adds that by itself.
+pub fn Lifter.arm32_code_address(mut l: Lifter, w: World, id: u32) -> u32 {
+    let n = l.f.node(id)
+    if n.op != .Address || n.imm & 1 == 0 || !w.image.is_code(n.imm - 1) { return id }
+    if w.image.function_at(n.imm - 1) is .Some(f) && f.addr == n.imm - 1 { l.f.address(32, n.imm - 1) } else { id }
+}
+
+/// `movw` and `movt`.
+priv fn Lifter.arm32_move_wide(mut l: Lifter, w: World, i: arm32.Insn) {
+    if !i.is_upper() { let v = l.f.constant(32, i.wide_value().to_u64()); l.set_r(i.rd(), v); return }
+    let old = l.r(i, i.rd())
+    let part = l.f.constant(16, i.wide_value().to_u64())
+    let whole = l.f.insert(old, part, 16)
+    // Now it is complete.
+    let r = if l.f.as_const(whole) is .Some(k) { let v = l.arm32_number(k); l.arm32_code_address(w, v) } else { whole }
+    l.set_r(i.rd(), r)
+}
+
+/// `bfi`, `bfc`, `sbfx` and `ubfx`.
+priv fn Lifter.arm32_bitfield(mut l: Lifter, i: arm32.Insn) {
+    let (low, count) = i.field()
+    let ones = ir.mask(count.to_u8())
+    let is_empty = (if i.is_thumb { i.rn() } else { i.rm() }) == arm32.PC
+    if i.inserts() {
+        let old = l.r(i, i.rd())
+        let field = if is_empty { l.f.constant(32, 0) } else { l.r(i, if i.is_thumb { i.rn() } else { i.rm() }) }
+        let r = if count == 32 { field } else if count == 8 || count == 16 {
+            let part = l.f.trunc(count.to_u8(), field)
+            l.f.insert(old, part, low.to_u64())
+        } else {
+            let hole = l.f.constant(32, ~(ones << low.to_u64()) & 0xffff_ffff)
+            let rest = l.f.bin(.And, 32, old, hole)
+            let k = l.f.constant(32, ones)
+            let clean = l.f.bin(.And, 32, field, k)
+            let placed = l.shifted(32, clean, 0, low)
+            l.f.bin(.Or, 32, rest, placed)
+        }
+        l.set_r(i.rd(), r)
+        return
+    }
+    let source = l.r(i, if i.is_thumb { i.rn() } else { i.rm() })
+    let is_unsigned = if i.is_thumb { i.bit(23) } else { i.bit(22) }
+    let field = l.shifted(32, source, 1, low)
+    let r = if is_unsigned {
+        if low + count == 32 { field } else { let k = l.f.constant(32, ones); l.f.bin(.And, 32, field, k) }
+    } else if low + count == 32 { l.shifted(32, source, 2, low) } else if count == 8 || count == 16 {
+        let part = l.f.trunc(count.to_u8(), field)
+        l.f.sext(32, part)
+    } else {
+        let up = l.shifted(32, field, 0, 32 - count)
+        l.shifted(32, up, 2, 32 - count)
+    }
+    l.set_r(i.rd(), r)
+}
+
+/// `sxtb` and its relatives: a byte, half, or two bytes, widened and maybe added to another register.
+priv fn Lifter.arm32_extend(mut l: Lifter, i: arm32.Insn) {
+    let is_short = i.is_thumb && i.size == 2
+    // 0 for two bytes, 2 for a byte, and 3 for a half.
+    let kind = if is_short { if i.bit(6) { 2u32 } else { 3 } } else if i.is_thumb { match i.bits(21, 2) { 0 => 3, 1 => 0, _ => 2 } } else { i.bits(20, 2) }
+    let is_unsigned = if is_short { i.bit(7) } else if i.is_thumb { i.bit(20) } else { i.bit(22) }
+    let turn = if is_short { 0 } else if i.is_thumb { i.bits(4, 2) * 8 } else { i.bits(10, 2) * 8 }
+    let source = l.r(i, i.rm())
+    let turned = l.shifted(32, source, 3, turn)
+    let r = if kind == 0 {
+        let k = l.f.constant(32, 0x00ff_00ff)
+        let plain = l.f.bin(.And, 32, turned, k)
+        if is_unsigned { plain } else {
+            // Adding and taking away the sign's weight fills the upper bits of each half.
+            let sign = l.f.constant(32, 0x0080_0080)
+            let moved = l.f.bin(.Xor, 32, plain, sign)
+            l.arm32_parallel(moved, sign, 16, true)
+        }
+    } else {
+        // A half in the upper part needs no turn, and neither does a byte that fits.
+        let bits: u8 = if kind == 2 { 8 } else { 16 }
+        let part = if turn + bits.to_u32() <= 32 { l.shifted(32, source, 1, turn) } else { turned }
+        let narrow = l.f.trunc(bits, part)
+        if is_unsigned { l.f.zext(32, narrow) } else { l.f.sext(32, narrow) }
+    }
+    if !is_short && i.rn() != arm32.PC {
+        let base = l.r(i, i.rn())
+        r = if kind == 0 { l.arm32_parallel(base, r, 16, false) } else { l.f.bin(.Add, 32, base, r) }
+    }
+    l.set_r(i.rd(), r)
+}
+
+/// Sums or differences of two halves or four bytes at once, which wrap around on their own.
+priv fn Lifter.arm32_parallel(mut l: Lifter, a: u32, b: u32, size: u32, subtract: bool) -> u32 {
+    let out = ir.NONE
+    for k in 0..32 / size {
+        let x = l.f.trunc(size.to_u8(), l.shifted(32, a, 1, k * size))
+        let y = l.f.trunc(size.to_u8(), l.shifted(32, b, 1, k * size))
+        let r = l.f.bin(if subtract { .Sub } else { .Add }, size.to_u8(), x, y)
+        out = if k == 0 { l.f.zext(32, r) } else { l.f.insert(out, r, (k * size).to_u64()) }
+    }
+    out
+}
+
+/// `rev`, `rev16`, `revsh` and `rbit`.
+priv fn Lifter.arm32_reverse(mut l: Lifter, i: arm32.Insn) {
+    let a = l.r(i, i.rm())
+    let kind = if !i.is_thumb { (if i.bit(22) { 2u32 } else { 0 }) | (if i.bit(7) { 1 } else { 0 }) } else if i.size == 2 { match i.bits(6, 2) { 0 => 0u32, 1 => 1, _ => 3 } } else { match i.bits(4, 2) { 0 => 0u32, 1 => 1, 2 => 2, _ => 3 } }
+    let r = match kind {
+        0 => l.f.un(.Bswap, 32, a)
+        1 => l.swap_groups(32, a, 8, 0x00ff_00ff)
+        2 => {
+            let wide = l.f.zext(64, a)
+            let turned = l.f.packed("mirror_bits", wide, ir.NONE, ir.NONE)
+            let half = l.shifted(64, turned, 1, 32)
+            l.f.trunc(32, half)
+        }
+        _ => {
+            let part = l.f.trunc(16, a)
+            let turned = l.f.un(.Bswap, 16, part)
+            l.f.sext(32, turned)
+        }
+    }
+    l.set_r(i.rd(), r)
+}
+
+/// Sets the flags after a product, if anything looks at them. The carry and overflow stay.
+priv fn Lifter.arm32_note_product(mut l: Lifter, i: arm32.Insn, r: u32) { if i.sets_flags() { let needs = l.noted(i); l.arm32_note(r, ir.NONE, needs) } }
+
+/// Products with 32 bits: `mul`, `mla` and `mls`.
+priv fn Lifter.arm32_multiply(mut l: Lifter, i: arm32.Insn) {
+    let x = i.factors()
+    let a = l.r(i, x.n)
+    let b = l.r(i, x.m)
+    let product = l.f.bin(.Mul, 32, a, b)
+    let is_less = if i.is_thumb { i.size == 4 && i.bit(4) } else { i.bits(21, 3) == 3 }
+    let has_sum = if i.is_thumb { i.size == 4 && x.a != arm32.PC } else { i.bits(21, 3) != 0 }
+    let r = if !has_sum { product } else { let sum = l.r(i, x.a); l.f.bin(if is_less { .Sub } else { .Add }, 32, if is_less { sum } else { product }, if is_less { product } else { sum }) }
+    l.arm32_note_product(i, r)
+    l.set_r(x.d, r)
+}
+
+/// Products with 64 bits: `umull`, `smull`, the ones that add to what was there, and `umaal`, which adds two
+/// registers.
+priv fn Lifter.arm32_multiply_long(mut l: Lifter, i: arm32.Insn) {
+    let x = i.factors()
+    let op = if i.is_thumb { match (i.bits(20, 3), i.bits(4, 4)) { (0, _) => 6u32, (2, _) => 4, (4, _) => 7, (6, 0) => 5, _ => 2 } } else { i.bits(21, 3) }
+    let is_signed = op >= 6
+    let a = l.r(i, x.n)
+    let b = l.r(i, x.m)
+    let first = if is_signed { l.f.sext(64, a) } else { l.f.zext(64, a) }
+    let second = if is_signed { l.f.sext(64, b) } else { l.f.zext(64, b) }
+    let r = l.f.bin(.Mul, 64, first, second)
+    if op == 2 {
+        for n in [x.a, x.d] { let more = l.f.zext(64, l.r(i, n)); r = l.f.bin(.Add, 64, r, more) }
+    } else if op & 1 != 0 {
+        let low = l.r(i, x.a)
+        let high = l.r(i, x.d)
+        let sum = l.wide(low, high)
+        r = l.f.bin(.Add, 64, r, sum)
+    }
+    if i.sets_flags() && l.noted(i) != 0 { l.arm32_note(r, ir.NONE, l.noted(i)) }
+    l.set_wide(x.a, x.d, r)
+}
+
+/// Half of a factor, widened with its sign.
+priv fn Lifter.arm32_factor(mut l: Lifter, i: arm32.Insn, n: u8, is_upper: bool) -> u32 {
+    let part = l.r_half(i, n, is_upper)
+    l.f.sext(32, part)
+}
+
+/// `smulbb`, `smlabb`, `smulwb`, `smlawb` and `smlalbb`. The sums of the ones with 32 bits say in the status
+/// register whether they were too large, which has no model.
+priv fn Lifter.arm32_multiply_half(mut l: Lifter, i: arm32.Insn) {
+    let x = i.factors()
+    let is_long = i.class == .MultiplyHalfLong
+    let is_word = !is_long && (if i.is_thumb { i.bits(20, 3) == 3 } else { i.bits(21, 2) == 1 })
+    let is_upper_m = if i.is_thumb { i.bit(4) } else { i.bit(6) }
+    let is_upper_n = if i.is_thumb { i.bit(5) } else { i.bit(5) }
+    let b = l.arm32_factor(i, x.m, is_upper_m)
+    if is_word {
+        let a = l.f.sext(64, l.r(i, x.n))
+        let product = l.f.bin(.Mul, 64, a, l.f.sext(64, b))
+        let upper = l.shifted(64, product, 2, 16)
+        let r = l.f.trunc(32, upper)
+        // In A32, the bit that says which half of `n` to take tells whether something is added.
+        let has_sum = if i.is_thumb { x.a != arm32.PC } else { !i.bit(5) }
+        if has_sum { let sum = l.r(i, x.a); r = l.f.bin(.Add, 32, r, sum) }
+        l.set_r(x.d, r)
+        return
+    }
+    let a = l.arm32_factor(i, x.n, is_upper_n)
+    let product = l.f.bin(.Mul, 32, a, b)
+    if is_long {
+        let low = l.r(i, x.a)
+        let high = l.r(i, x.d)
+        let sum = l.wide(low, high)
+        let wide = l.f.sext(64, product)
+        let r = l.f.bin(.Add, 64, sum, wide)
+        l.set_wide(x.a, x.d, r)
+        return
+    }
+    let has_sum = if i.is_thumb { x.a != arm32.PC } else { i.bits(21, 2) == 0 }
+    let r = if has_sum { let sum = l.r(i, x.a); l.f.bin(.Add, 32, product, sum) } else { product }
+    l.set_r(x.d, r)
+}
+
+/// Two products of halves, added or subtracted: `smuad`, `smusd`, `smlad`, `smlsd`, `smlald` and `smlsld`.
+priv fn Lifter.arm32_multiply_dual(mut l: Lifter, i: arm32.Insn) {
+    let x = i.factors()
+    let is_long = i.class == .MultiplyDualLong
+    let is_less = if i.is_thumb { if is_long { i.bit(20) } else { i.bits(20, 3) == 4 } } else { i.bit(6) }
+    let is_crossed = i.has_variant()
+    let first = l.f.bin(.Mul, 32, l.arm32_factor(i, x.n, false), l.arm32_factor(i, x.m, is_crossed))
+    let second = l.f.bin(.Mul, 32, l.arm32_factor(i, x.n, true), l.arm32_factor(i, x.m, !is_crossed))
+    if is_long {
+        let sum = l.wide(l.r(i, x.a), l.r(i, x.d))
+        let one = l.f.sext(64, first)
+        let other = l.f.sext(64, second)
+        let both = l.f.bin(if is_less { .Sub } else { .Add }, 64, one, other)
+        l.set_wide(x.a, x.d, l.f.bin(.Add, 64, sum, both))
+        return
+    }
+    let r = l.f.bin(if is_less { .Sub } else { .Add }, 32, first, second)
+    if x.a != arm32.PC { let sum = l.r(i, x.a); r = l.f.bin(.Add, 32, r, sum) }
+    l.set_r(x.d, r)
+}
+
+/// The upper half of a product: `smmul`, `smmla` and `smmls`, maybe rounded.
+priv fn Lifter.arm32_multiply_top(mut l: Lifter, i: arm32.Insn) {
+    let x = i.factors()
+    let is_less = if i.is_thumb { i.bits(20, 3) == 6 } else { i.bit(6) }
+    let a = l.f.sext(64, l.r(i, x.n))
+    let b = l.f.sext(64, l.r(i, x.m))
+    let r = l.f.bin(.Mul, 64, a, b)
+    if x.a != arm32.PC {
+        let zero = l.f.constant(32, 0)
+        let sum = l.wide(zero, l.r(i, x.a))
+        r = if is_less { l.f.bin(.Sub, 64, sum, r) } else { l.f.bin(.Add, 64, sum, r) }
+    }
+    if i.has_variant() { let half = l.f.constant(64, 0x8000_0000); r = l.f.bin(.Add, 64, r, half) }
+    let upper = l.shifted(64, r, 1, 32)
+    l.set_r(x.d, l.f.trunc(32, upper))
+}
+
+/// Cuts a signed number off at the ends of what fits in `bits` bits, with or without a sign.
+priv fn Lifter.arm32_saturated(mut l: Lifter, value: u32, bits: u32, is_unsigned: bool) -> u32 {
+    let size = l.f.node(value).bits
+    let least = l.f.constant(size, if is_unsigned { 0 } else { (0u64).wrapping_sub(1u64 << (bits.to_u64() - 1)) & ir.mask(size) })
+    let most = l.f.constant(size, if is_unsigned { (1u64 << bits.to_u64()) - 1 } else { (1u64 << (bits.to_u64() - 1)) - 1 })
+    let is_low = l.f.bin(.Slt, 1, value, least)
+    let is_high = l.f.bin(.Slt, 1, most, value)
+    let top = l.f.select(is_high, most, value)
+    l.f.select(is_low, least, top)
+}
+
+/// `ssat`, `usat`, `ssat16` and `usat16`.
+priv fn Lifter.arm32_saturate(mut l: Lifter, i: arm32.Insn) {
+    let is_unsigned = if i.is_thumb { i.bit(23) } else { i.bit(22) }
+    let source = l.r(i, if i.is_thumb { i.rn() } else { i.rm() })
+    let bits = (if i.is_thumb { i.bits(0, 5) } else { i.bits(16, 5) }) + (if is_unsigned { 0u32 } else { 1 })
+    let is_right = if i.is_thumb { i.bit(21) } else { i.bit(6) }
+    let by = if i.is_thumb { i.bits(12, 3) * 4 + i.bits(6, 2) } else { i.bits(7, 5) }
+    let is_half = if i.is_thumb { is_right && by == 0 } else { i.bits(4, 2) == 3 }
+    if is_half {
+        // The count has only four bits.
+        let count = (if i.is_thumb { i.bits(0, 4) } else { i.bits(16, 4) }) + (if is_unsigned { 0u32 } else { 1 })
+        let out = ir.NONE
+        for k in 0..2u32 {
+            let part = l.f.sext(32, l.f.trunc(16, l.shifted(32, source, 1, k * 16)))
+            let r = l.f.trunc(16, l.arm32_saturated(part, count, is_unsigned))
+            out = if k == 0 { l.f.zext(32, r) } else { l.f.insert(out, r, 16) }
+        }
+        l.set_r(i.rd(), out)
+        return
+    }
+    let moved = if is_right { l.shifted(32, source, 2, if by == 0 { 31 } else { by }) } else { l.shifted(32, source, 0, by) }
+    let wide = if bits == 32 { l.f.sext(64, moved) } else { moved }
+    let r = l.arm32_saturated(wide, bits, is_unsigned)
+    l.set_r(i.rd(), l.f.trunc(32, r))
+}
+
+/// `qadd`, `qsub`, `qdadd` and `qdsub`.
+priv fn Lifter.arm32_saturating_add(mut l: Lifter, i: arm32.Insn) {
+    let op = if i.is_thumb { i.bits(4, 2) } else { i.bits(21, 2) }
+    // Bit 1 doubles the second operand, and bit 0 subtracts it. T32 has these the other way round.
+    let is_doubled = if i.is_thumb { op & 1 != 0 } else { op & 2 != 0 }
+    let is_less = if i.is_thumb { op & 2 != 0 } else { op & 1 != 0 }
+    let a = l.f.sext(64, l.r(i, i.rm()))
+    let b = l.f.sext(64, l.r(i, i.rn()))
+    if is_doubled { let twice = l.shifted(64, b, 0, 1); b = l.f.sext(64, l.f.trunc(32, l.arm32_saturated(twice, 32, false))) }
+    let sum = l.f.bin(if is_less { .Sub } else { .Add }, 64, a, b)
+    l.set_r(i.rd(), l.f.trunc(32, l.arm32_saturated(sum, 32, false)))
+}
+
+/// `pkhbt` and `pkhtb`: one half of each register.
+priv fn Lifter.arm32_pack(mut l: Lifter, i: arm32.Insn) {
+    let is_top = if i.is_thumb { i.bit(5) } else { i.bit(6) }
+    let by = if i.is_thumb { i.bits(12, 3) * 4 + i.bits(6, 2) } else { i.bits(7, 5) }
+    let a = l.r(i, i.rn())
+    let raw = l.r(i, i.rm())
+    let b = if is_top { l.shifted(32, raw, 2, if by == 0 { 31 } else { by }) } else { l.shifted(32, raw, 0, by) }
+    let (low, high) = if is_top { (b, a) } else { (a, b) }
+    let first = l.f.zext(32, l.f.trunc(16, low))
+    let second = l.f.trunc(16, l.shifted(32, high, 1, 16))
+    l.set_r(i.rd(), l.f.insert(first, second, 16))
+}
+
+/// Sums and differences of two halves or four bytes at once: cut off at the ends or halved, or plain, which
+/// also says for `sel` which ones are not negative.
+priv fn Lifter.arm32_parallel_add(mut l: Lifter, i: arm32.Insn) -> bool {
+    let a = l.r(i, i.rn())
+    let b = l.r(i, i.rm())
+    // 0 plain, 1 saturating, 2 halving.
+    let how = if i.is_thumb { i.bits(4, 2) } else { match i.bits(20, 2) { 1 => 0u32, 2 => 1, _ => 2 } }
+    let is_unsigned = if i.is_thumb { i.bit(6) } else { i.bit(22) }
+    // Which lanes: 16 bits added, crossed, crossed the other way, subtracted; then 8 bits.
+    let op = if i.is_thumb { match i.bits(20, 3) { 1 => 0u32, 2 => 1, 6 => 2, 5 => 3, 0 => 4, _ => 7 } } else { i.bits(5, 3) }
+    let size: u32 = if op >= 4 { 8 } else { 16 }
+    let out = ir.NONE
+    let ge = ir.NONE
+    for k in 0..32 / size {
+        let from = if op == 1 || op == 2 { 1 - k } else { k }
+        let is_less = match op { 0 | 4 => false, 1 => k == 0, 2 => k == 1, _ => true }
+        let x = l.f.trunc(size.to_u8(), l.shifted(32, a, 1, k * size))
+        let y = l.f.trunc(size.to_u8(), l.shifted(32, b, 1, from * size))
+        let one = if is_unsigned { l.f.zext(32, x) } else { l.f.sext(32, x) }
+        let other = if is_unsigned { l.f.zext(32, y) } else { l.f.sext(32, y) }
+        let sum = l.f.bin(if is_less { .Sub } else { .Add }, 32, one, other)
+        let r = match how { 1 => l.arm32_saturated(sum, size, is_unsigned), 2 => l.shifted(32, sum, 2, 1), _ => sum }
+        let part = l.f.trunc(size.to_u8(), r)
+        out = if k == 0 { l.f.zext(32, part) } else { l.f.insert(out, part, (k * size).to_u64()) }
+        if how == 0 {
+            // For unsigned sums, this is the carry.
+            let limit = l.f.constant(32, if is_unsigned && !is_less { 1u64 << size.to_u64() } else { 0 })
+            let holds = l.f.negate(l.f.bin(.Slt, 1, sum, limit))
+            let ones = l.f.trunc(size.to_u8(), l.f.un(.Neg, 32, l.f.zext(32, holds)))
+            ge = if k == 0 { l.f.zext(32, ones) } else { l.f.insert(ge, ones, (k * size).to_u64()) }
+        }
+    }
+    l.set_r(i.rd(), out)
+    if how == 0 { l.write(GE_FLAGS, ge) }
+    true
+}
+
+/// `usad8` and `usada8`: the distances of four pairs of bytes, added up.
+priv fn Lifter.arm32_differences(mut l: Lifter, i: arm32.Insn) {
+    let x = i.factors()
+    let a = l.r(i, x.n)
+    let b = l.r(i, x.m)
+    let sum = if x.a == arm32.PC { l.f.constant(32, 0) } else { l.r(i, x.a) }
+    for k in 0..4u32 {
+        let one = l.f.zext(32, l.f.trunc(8, l.shifted(32, a, 1, k * 8)))
+        let other = l.f.zext(32, l.f.trunc(8, l.shifted(32, b, 1, k * 8)))
+        let is_less = l.f.bin(.Ult, 1, one, other)
+        let up = l.f.bin(.Sub, 32, other, one)
+        let down = l.f.bin(.Sub, 32, one, other)
+        sum = l.f.bin(.Add, 32, sum, l.f.select(is_less, up, down))
+    }
+    l.set_r(x.d, sum)
+}
+
+/// `sel`: bytes from one register or the other, by what the last parallel sum said.
+priv fn Lifter.arm32_select(mut l: Lifter, i: arm32.Insn) {
+    let mask = l.read(GE_FLAGS)
+    let a = l.f.bin(.And, 32, l.r(i, i.rn()), mask)
+    let b = l.f.bin(.And, 32, l.r(i, i.rm()), l.f.un(.Not, 32, mask))
+    l.set_r(i.rd(), l.f.bin(.Or, 32, a, b))
+}
+
+/// Lifts an instruction on general registers. Returns false if it has no model here.
+pub fn Lifter.arm32_integer(mut l: Lifter, w: World, i: arm32.Insn) -> bool {
+    match i.class {
+        .DataImmediate | .DataRegister | .DataShifted | .WideAdd => l.arm32_data(w, i)
+        .MoveWide => l.arm32_move_wide(w, i)
+        .Bitfield => l.arm32_bitfield(i)
+        .Extend => l.arm32_extend(i)
+        .Reverse => l.arm32_reverse(i)
+        .CountZeros => { let a = l.r(i, i.rm()); let r = l.leading_zeros(32, a); l.set_r(i.rd(), r) }
+        .Multiply => l.arm32_multiply(i)
+        .MultiplyLong => l.arm32_multiply_long(i)
+        .MultiplyHalf | .MultiplyHalfLong => l.arm32_multiply_half(i)
+        .MultiplyDual | .MultiplyDualLong => l.arm32_multiply_dual(i)
+        .MultiplyTop => l.arm32_multiply_top(i)
+        .Divide => {
+            let x = i.factors()
+            let a = l.r(i, x.n)
+            let b = l.r(i, x.m)
+            let r = l.arm64_divide(w, 32, a, b, if i.is_thumb { !i.bit(21) } else { !i.bit(21) })
+            l.set_r(x.d, r)
+        }
+        .Saturate => l.arm32_saturate(i)
+        .SaturatingAdd => l.arm32_saturating_add(i)
+        .Pack => l.arm32_pack(i)
+        .ParallelAdd => return l.arm32_parallel_add(i)
+        .SumDifferences => l.arm32_differences(i)
+        .Select => l.arm32_select(i)
+        .IfThen | .Hint | .Preload => ()
+        .Barrier => { let _ = l.call_helper("__sync_synchronize", []) }
+        _ => return false
+    }
+    true
+}
+
+/// What decides the conditional branch `i`, as a one-bit value. `cbz` and `cbnz` look at a register.
+pub fn Lifter.arm32_condition(mut l: Lifter, i: arm32.Insn) -> u32 {
+    let v = l.r(i, i.bits(0, 3).to_u8())
+    let zero = l.f.constant(32, 0)
+    l.f.bin(if i.bit(11) { .Ne } else { .Eq }, 1, v, zero)
+}
