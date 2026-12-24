@@ -30,7 +30,7 @@ priv const MAX_LEN: u64 = 15
 
 /// Which register file a register belongs to. `High` is `ah`, `ch`, `dh` and `bh`.
 @derive(Copy, Eq)
-pub enum Class { Gpr, High, Vector, Mmx, Segment, Control, Debug, X87 }
+pub enum Class { Gpr, High, Vector, Mmx, Segment, Control, Debug, X87, Mask }
 
 /// A register, with the number of bytes the instruction uses.
 @derive(Copy, Eq)
@@ -52,6 +52,9 @@ pub struct Mem {
     pub addr32: bool
     /// The size of the vector register that `index` stands for, or 0 if that is a general one.
     pub vector_index: u8
+    /// The value in memory stands for all places of a vector: how many those are, or 1 if the registers
+    /// tell. 0 for an ordinary operand.
+    pub copies: u8
 }
 
 /// One operand. An immediate is sign-extended to 64 bits, and `size` is the width it is used at.
@@ -63,6 +66,22 @@ pub enum Operand {
     Imm { value: i64, size: u8 }
     Target(u64)
 }
+
+/// What an EVEX prefix adds to an instruction.
+@derive(Copy, Eq)
+pub struct Evex {
+    /// The number of the mask register, or 0 if all places count.
+    pub mask: u8
+    /// Places the mask leaves out become 0 instead of staying as they are.
+    pub zeroes: bool
+    pub rounding: Rounding
+    /// AVX could do the same with a VEX prefix.
+    pub is_needless: bool
+}
+
+/// How a single instruction rounds, which also silences exceptions.
+@derive(Copy, Eq)
+pub enum Rounding { None, Nearest, Down, Up, Zero, Silent }
 
 /// A decoded instruction. Operands are in Intel order, destination first.
 @derive(Copy)
@@ -84,6 +103,7 @@ pub struct Insn {
     pub stray_66: u8
     /// REX.W does nothing.
     pub stray_rexw: bool
+    pub evex: Option<Evex>
 }
 
 /// The address just after the instruction.
@@ -113,8 +133,13 @@ priv struct Decoder {
     r: u8
     x: u8
     b: u8
+    /// VEX or EVEX.
     vex: bool
-    wide: bool
+    evex: bool
+    /// The size of the vectors: 16, 32 or 64.
+    length: u8
+    /// What a one-byte displacement counts with EVEX, or 0 for whole operands.
+    step: u8
     vvvv: u8
     modrm: u8
     mem: Mem
@@ -172,11 +197,14 @@ priv fn Decoder.width(mut d: Decoder, letter: u8, register: bool) -> u8 {
         'i' => if register { 4 } else { 2 }
         'a' => if register { 4 } else { 1 }
         'p' => { let size = d.operand_size(); size + 2 }
-        'x' => if d.wide { 32 } else { 16 }
-        'j' => if d.wide { 32 } else { 8 }
-        'h' => if d.wide { 16 } else { 8 }
-        'f' => if d.wide { 8 } else { 4 }
-        'e' => if d.wide { 4 } else { 2 }
+        'x' => d.length
+        'j' => if d.length == 16 { 8 } else { d.length }
+        'u' => if d.w { d.length } else { d.length / 2 }
+        'h' => d.length / 2
+        'f' => d.length / 4
+        'e' => d.length / 8
+        '1' => if d.w { 8 } else { 2 }
+        '2' => if d.w { 4 } else { 1 }
         _ => 0
     }
 }
@@ -189,8 +217,15 @@ priv fn Decoder.gpr(d: Decoder, num: u8, size: u8) -> Operand {
 }
 
 priv fn Decoder.vector(d: Decoder, num: u8, letter: u8) -> Operand {
-    let wide = letter == 'm' || ((letter == 'x' || letter == 'j' || (letter == 'u' && d.w)) && d.wide)
-    .Reg(Reg { class: .Vector, num, size: if wide { 32 } else { 16 } })
+    let size = match letter {
+        'x' | 'j' => d.length
+        'u' => if d.w { d.length } else { d.length / 2 }
+        'h' => d.length / 2
+        'm' => 32
+        'z' => 64
+        _ => 16
+    }
+    .Reg(Reg { class: .Vector, num, size: if size < 16 { 16 } else { size } })
 }
 
 /// Reads ModRM's SIB byte and displacement into `d.mem`.
@@ -198,7 +233,8 @@ priv fn Decoder.read_address(mut d: Decoder, code: [u8]) fails { Undecodable } {
     let mode = d.modrm >> 6
     let rm = d.modrm & 7
     let m = Mem {
-        base: NO_REG, index: NO_REG, scale: 1, seg: SEG_NONE, size: 0, disp: 0, has_disp: false, addr32: d.addr32, vector_index: 0,
+        base: NO_REG, index: NO_REG, scale: 1, seg: SEG_NONE, size: 0, disp: 0, has_disp: false, addr32: d.addr32,
+        vector_index: 0, copies: 0,
     }
     let disp_size: u8 = if mode == 1 { 1 } else if mode == 2 { 4 } else { 0 }
     if rm == 4 {
@@ -227,19 +263,20 @@ priv fn Decoder.memory(mut d: Decoder, size: u8) -> Operand {
     let m = d.mem
     m.size = size
     if d.seg == SEG_FS || d.seg == SEG_GS { m.seg = d.seg; d.used_seg = true }
+    if d.evex && d.modrm >> 6 == 1 { m.disp *= (if d.step > 0 { d.step } else { size }).to_i64() }
     .Mem(m)
 }
 
 priv fn string_operand(mut d: Decoder, base: u8, seg: u8, size: u8) -> Operand {
     let shown = seg
     if base == RSI && d.seg != SEG_NONE { shown = d.seg; d.used_seg = true }
-    .Mem(Mem { base, index: NO_REG, scale: 1, seg: shown, size, disp: 0, has_disp: false, addr32: d.addr32, vector_index: 0 })
+    .Mem(Mem { base, index: NO_REG, scale: 1, seg: shown, size, disp: 0, has_disp: false, addr32: d.addr32, vector_index: 0, copies: 0 })
 }
 
 /// Whether decoding `p` reads the ModRM byte.
 priv fn needs_modrm(p: Pattern) -> bool {
     match p.kind {
-        'E' | 'G' | 'M' | 'R' | 'S' | 'C' | 'D' | 'V' | 'W' | 'U' | 'P' | 'Q' | 'N' | 'A' | 'K' | 'i' => true
+        'E' | 'G' | 'M' | 'R' | 'S' | 'C' | 'D' | 'V' | 'W' | 'U' | 'P' | 'Q' | 'N' | 'A' | 'K' | 'F' | 'T' | 'i' => true
         _ => false
     }
 }
@@ -256,16 +293,25 @@ priv fn Decoder.operand(mut d: Decoder, code: [u8], p: Pattern) -> Operand fails
         'Z' => { let size = d.width(p.size, true); d.gpr((code[d.at - 1] & 7) | d.b, size) }
         'B' => { let size = d.width(p.size, true); d.gpr(d.vvvv, size) }
         'V' => d.vector(reg, p.size)
+        'F' => { if reg > 7 { fail Undecodable { at: d.start } }; .Reg(Reg { class: .Mask, num: reg, size: 8 }) }
+        'f' => { if d.vvvv > 7 { fail Undecodable { at: d.start } }; .Reg(Reg { class: .Mask, num: d.vvvv, size: 8 }) }
+        'T' => if is_reg {
+            .Reg(Reg { class: .Mask, num: rm & 7, size: 8 })
+        } else {
+            if p.size == 'g' { fail Undecodable { at: d.start } }
+            let size = d.width(p.size, false)
+            d.memory(size)
+        }
         'H' | '?' => d.vector(d.vvvv, p.size)
-        'U' => { if !is_reg { fail Undecodable { at: d.start } }; d.vector(rm, p.size) }
-        'W' => if is_reg { d.vector(rm, p.size) } else { let size = d.width(p.size, false); d.memory(size) }
+        'U' => { if !is_reg { fail Undecodable { at: d.start } }; d.vector(d.vector_rm(), p.size) }
+        'W' => if is_reg { d.vector(d.vector_rm(), p.size) } else { let size = d.width(p.size, false); d.memory(size) }
         'L' => { let imm = d.next(code)?; d.vector(imm >> 4, p.size) }
         'A' | 'K' => {
             if is_reg || (d.modrm & 7) != 4 { fail Undecodable { at: d.start } }
             let size = d.width(p.size, false)
-            d.mem.index = ((d.sib >> 3) & 7) | d.x
+            d.mem.index = ((d.sib >> 3) & 7) | d.x | (d.vvvv & 16)
             d.mem.scale = 1u8 << (d.sib >> 6)
-            d.mem.vector_index = if d.wide && !(p.kind == 'A' && d.w) { 32 } else { 16 }
+            d.mem.vector_index = if p.kind == 'A' && d.w && d.length > 16 { d.length / 2 } else { d.length }
             d.memory(size)
         }
         'P' => .Reg(Reg { class: .Mmx, num: reg & 7, size: 8 })
@@ -279,7 +325,8 @@ priv fn Decoder.operand(mut d: Decoder, code: [u8], p: Pattern) -> Operand fails
         'O' => {
             let size = d.width(p.size, false)
             d.mem = Mem {
-                base: NO_REG, index: NO_REG, scale: 1, seg: SEG_NONE, size, disp: 0, has_disp: true, addr32: d.addr32, vector_index: 0,
+                base: NO_REG, index: NO_REG, scale: 1, seg: SEG_NONE, size, disp: 0, has_disp: true, addr32: d.addr32,
+                vector_index: 0, copies: 0,
             }
             d.mem.disp = d.signed(code, if d.addr32 { 4 } else { 8 })?
             d.memory(size)
@@ -301,6 +348,9 @@ priv fn Decoder.operand(mut d: Decoder, code: [u8], p: Pattern) -> Operand fails
         _ => fail Undecodable { at: d.start }
     }
 }
+
+/// The vector register in ModRM.rm. EVEX has a fifth bit for it.
+priv fn Decoder.vector_rm(d: Decoder) -> u8 { (d.modrm & 7) | d.b | (if d.evex { d.x << 1 } else { 0 }) }
 
 priv fn Decoder.immediate(mut d: Decoder, code: [u8], letter: u8) -> Operand fails { Undecodable } {
     match letter {
@@ -359,7 +409,7 @@ priv fn Decoder.read_vex(mut d: Decoder, code: [u8], lead: u8) -> (u64, u64) fai
         d.w = (last & 0x80) != 0
     }
     d.vvvv = (~last >> 3) & 15
-    d.wide = (last & 4) != 0
+    d.length = if (last & 4) != 0 { 32 } else { 16 }
     if map == 0 || map > 3 { fail Undecodable { at: d.start } }
     (map, (last & 3).to_u64())
 }
@@ -373,23 +423,20 @@ priv fn Decoder.prefix_column(d: Decoder) -> u64 {
 pub fn decode(t: Tables, code: [u8], at: u64, addr: u64) -> Insn fails { Undecodable } {
     let d = Decoder {
         at, start: at, count66: 0, addr32: false, rep: 0, lock: false, seg: SEG_NONE, rex: 0, w: false, r: 0, x: 0,
-        b: 0, vex: false, wide: false, vvvv: 0, modrm: 0, used66: false, used_w: false, used_seg: false,
-        mem: Mem { base: NO_REG, index: NO_REG, scale: 1, seg: 0, size: 0, disp: 0, has_disp: false, addr32: false, vector_index: 0 }, sib: 0,
+        b: 0, vex: false, evex: false, length: 16, step: 0, vvvv: 0, modrm: 0, used66: false, used_w: false, used_seg: false,
+        mem: Mem { base: NO_REG, index: NO_REG, scale: 1, seg: 0, size: 0, disp: 0, has_disp: false, addr32: false, vector_index: 0, copies: 0 }, sib: 0,
     }
     d.read_prefixes(code)?
     let map: u64 = 0
     let column: u64 = 0
     let opcode = d.next(code)?
-    if opcode == 0x62 {
-        let map = d.read_evex(code)?
-        let opcode = d.next(code)?
-        return d.opaque(t, code, addr, map, opcode)?
-    }
+    if opcode == 0x62 { return d.evex_insn(t, code, addr)? }
     if opcode == 0xC4 || opcode == 0xC5 {
         let (vex_map, vex_column) = d.read_vex(code, opcode)?
         map = vex_map
         column = vex_column
         opcode = d.next(code)?
+        if map == 1 && t.slot(MASK_MAP, opcode, column).reg.form != .Invalid { map = MASK_MAP }
     } else if opcode == 0x0F {
         opcode = d.next(code)?
         map = 1
@@ -436,7 +483,7 @@ pub fn decode(t: Tables, code: [u8], at: u64, addr: u64) -> Insn fails { Undecod
 
     let out = Insn {
         addr, len: 0, name: 0, count: 0, operands: [.None; 4], size: 4, lock: d.lock, rep: 0, stray_seg: 0,
-        stray_66: 0, stray_rexw: false,
+        stray_66: 0, stray_rexw: false, evex: .None,
     }
     // `Z` operands read their register from the opcode byte, before any immediate is consumed.
     if !has_modrm { d.at = opcode_at }
@@ -463,21 +510,92 @@ pub fn decode(t: Tables, code: [u8], at: u64, addr: u64) -> Insn fails { Undecod
         t.fix_name(mut out, mut d, opcode)
         if opcode == 0x9B { return t.join_wait(code, at, out) }
     } else if d.vex && map == 1 && opcode == 0x77 {
-        out.name = t.known(if d.wide { "vzeroall" } else { "vzeroupper" })
+        out.name = t.known(if d.length == 32 { "vzeroall" } else { "vzeroupper" })
     }
     out
 }
 
 priv fn Tables.known(t: Tables, name: str) -> u16 { t.name_ids.get_cloned(name) ?? 0 }
 
-/// Reads an EVEX prefix after its first byte and returns the opcode map.
-priv fn Decoder.read_evex(mut d: Decoder, code: [u8]) -> u64 fails { Undecodable } {
+/// Decodes the rest of an instruction whose first byte is the EVEX prefix.
+priv fn Decoder.evex_insn(mut d: Decoder, t: Tables, code: [u8], addr: u64) -> Insn fails { Undecodable } {
     let first = d.next(code)?
     let second = d.next(code)?
-    let _ = d.next(code)?
+    let third = d.next(code)?
     let map = (first & 7).to_u64()
     if (first & 8) != 0 || (second & 4) == 0 || map == 0 || map == 4 || map == 7 { fail Undecodable { at: d.start } }
-    map
+    d.vex = true
+    d.evex = true
+    d.r = ((~first >> 4) & 8) | (~first & 16)
+    d.x = (~first >> 3) & 8
+    d.b = (~first >> 2) & 8
+    d.w = (second & 0x80) != 0
+    d.vvvv = ((~second >> 3) & 15) | ((~third & 8) << 1)
+    let opcode = d.next(code)?
+    let modrm = d.next(code)?
+    d.at -= 1
+    let .Some(form) = t.evex_form(map, opcode, (second & 3).to_u64(), d.w, modrm) else { return d.opaque(t, code, addr, map, opcode)? }
+    d.modrm = d.next(code)?
+    let is_reg = modrm >> 6 == 3
+    if !is_reg { d.read_address(code)? }
+
+    let extra = Evex { mask: third & 7, zeroes: (third & 0x80) != 0, rounding: .None, is_needless: false }
+    let length = (third >> 5) & 3
+    let is_special = (third & 0x10) != 0
+    if is_special && is_reg {
+        // The bits for the length are the rounding mode, and the vectors have 512 bits.
+        extra.rounding = match form.rounding {
+            'e' => match length { 0 => .Nearest, 1 => .Down, 2 => .Up, _ => .Zero }
+            's' => .Silent
+            _ => fail Undecodable { at: d.start }
+        }
+        length = 2
+    }
+    if is_special && !is_reg && form.element == 0 { fail Undecodable { at: d.start } }
+    if length == 3 || (form.lengths >> length) & 1 == 0 { fail Undecodable { at: d.start } }
+    d.length = 16u8 << length
+    d.step = form.step
+
+    let out = Insn {
+        addr, len: 0, name: form.name, count: 0, operands: [.None; 4], size: if d.w { 8 } else { 4 }, lock: false, rep: 0,
+        stray_seg: 0, stray_66: 0, stray_rexw: false, evex: .None,
+    }
+    let is_needless = form.has_vex && length < 2 && extra.mask == 0 && !is_special
+    // Bits of a register that no operand uses have to say 0.
+    let unused = d.vvvv
+    for i in 0..form.count.to_u64() {
+        let p = form.patterns[i]
+        if p.kind == '?' && !is_reg { continue }
+        if p.kind == '?' || p.kind == 'H' { unused = 0 }
+        if p.kind == 'A' || p.kind == 'K' { unused &= 15 }
+        let operand = if is_special && !is_reg && p.kind == 'W' { d.repeated(form, p.size) } else { d.operand(code, p)? }
+        if operand is .Reg(r) && r.num >= 16 {
+            if r.class != .Vector { fail Undecodable { at: d.start } }
+            is_needless = false
+        }
+        out.operands[out.count.to_u64()] = operand
+        out.count += 1
+    }
+    if unused != 0 { fail Undecodable { at: d.start } }
+    extra.is_needless = is_needless
+    out.evex = .Some(extra)
+    out.len = (d.at - d.start).to_u8()
+    out.stray_seg = if d.used_seg { SEG_NONE } else { d.seg }
+    out
+}
+
+/// A memory operand that has one element for all places. The other operands tell how many those are if
+/// one has the full length, or half of 512 bits.
+priv fn Decoder.repeated(mut d: Decoder, form: EvexForm, letter: u8) -> Operand {
+    let copies = d.width(letter, false) / form.element
+    d.step = form.element
+    let operand = d.memory(form.element)
+    for i in 0..form.count.to_u64() {
+        let p = form.patterns[i]
+        if (p.kind == 'V' || p.kind == 'H') && (p.size == 'x' || (p.size == 'h' && d.length == 64)) { copies = 1 }
+    }
+    if operand is .Mem(m) { m.copies = copies; return .Mem(m) }
+    operand
 }
 
 /// Steps over a vector instruction the maps do not describe. Its length follows from its map: they
@@ -489,7 +607,7 @@ priv fn Decoder.opaque(mut d: Decoder, t: Tables, code: [u8], addr: u64, map: u6
     if has_imm { let _ = d.next(code)? }
     Insn {
         addr, len: (d.at - d.start).to_u8(), name: t.known(OPAQUE), count: 0, operands: [.None; 4], size: 4, lock: false,
-        rep: 0, stray_seg: SEG_NONE, stray_66: 0, stray_rexw: false,
+        rep: 0, stray_seg: SEG_NONE, stray_66: 0, stray_rexw: false, evex: .None,
     }
 }
 

@@ -1,14 +1,14 @@
 # bloodcomp: working notes
 
 A disassembler and decompiler for x86-64 ELF files, written in Blood. The question it answers: can
-Blood carry such a tool? Yes. Whole programs, among them Python 3.12, git, Perl and Vim, were
-decompiled to C, compiled again, and then did what the originals do.
+Blood carry such a tool? Yes. Whole programs, among them Python 3.12, git, Perl, OpenSSL and Vim,
+were decompiled to C, compiled again, and then did what the originals do.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood build -o /tmp/bloodcomp
 /tmp/bloodcomp funcs FILE                  # also finds functions in stripped files
-/tmp/bloodcomp disasm FILE [NAME...]       # NAME can be an address such as 0x4770
+/tmp/bloodcomp disasm FILE [NAME...]       # x86-64 with AVX-512, and ARM64; NAME can be an address
 /tmp/bloodcomp decompile FILE [NAME...]    # for reading
 /tmp/bloodcomp unit FILE [NAME...]         # one C file that compiles, with all data
 /tmp/bloodcomp ir FILE NAME...             # the form in between, for debugging
@@ -18,30 +18,33 @@ blood build -o /tmp/bloodcomp
 
 | Path | What it does |
 | --- | --- |
-| `x86/` | Opcode tables, instruction decoder, Intel-syntax printer |
-| `elf/` | Segments, symbols, relocations, thread-local data, function bounds from `.eh_frame` |
+| `x86/` | Opcode maps as text (`tables`, `evex` for AVX-512), decoder, Intel-syntax printer |
+| `arm64/` | ARM64 decoder, printer, and which registers an instruction reads and writes |
+| `elf/` | Sections, symbols with versions, relocations (IFUNC, thread-local slots), function bounds from `.eh_frame` |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks) |
-| `abi/` | Calling convention, `printf` formats; `library` has 2,498 prototypes, written by `tools/prototypes.py` |
-| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `vector`, `x87`; `learn` infers signatures over the call graph, `world` keeps them |
-| `emit/` | IR to C: control flow (`flow`, `tree`), variables (`plan`), `types`, `expr`, `data`, whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip: `roundtrip.c`, `programs.c`, `calls.c`, `extended.c` (x87) |
+| `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,498 prototypes (`tools/prototypes.py`) |
+| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `learn` infers signatures over the call graph, `world` keeps them, `schedule` spreads the work over threads |
+| `emit/` | IR to C: control flow (`flow`, `tree`), variables (`plan`), `types`, `roles`, `expr`, `data`, whole files (`unit`); `listing` prints the disassembly |
+| `tests/` | C functions for the round trip. `system.c` has system calls and threads' variables, `threads.c` atomics and spinning |
 | `tools/` | The checks below |
 
 ## Checks
 
 ```sh
-blood check && blood test                                     # rewrite rules on random expressions
+blood check && blood test && blood lint
 tools/compare_objdump.py /tmp/bloodcomp FILE...               # disassembly against objdump
 tools/roundtrip.py /tmp/bloodcomp tests/*.c                   # decompile, recompile, compare behavior
 tools/roundtrip.py --random 150 --seed 1 /tmp/bloodcomp       # the same on generated functions
+tools/instructions.py > i.c && tools/roundtrip.py --partial /tmp/bloodcomp i.c   # every vector instruction (--integer: the others)
+tools/libm.py /tmp/bloodcomp                                  # the math library, bit by bit
 tools/rebuild.py /tmp/bloodcomp /usr/bin/xxd -o /tmp/xxd --run 'xxd /etc/hostname'
 ```
 
 `roundtrip.py` tells "partial" (the output admits a gap) from "WRONG" (it looks complete and is
-not). Only the second kind is a bug to chase. `rebuild.py` does this for a whole program or library:
-it runs commands with the original and with the rebuilt file. New random seeds still find about one
-bug in ten series of 1,500 checks, so that is the place to look for the next one.
+not). Only the second kind is a bug to chase. `--builds` takes other compilers and options, for
+example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
+Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no model.
 
 ## Decisions
 
@@ -50,6 +53,9 @@ bug in ten series of 1,500 checks, so that is the place to look for the next one
   too many are harmless, missing ones are not.
 - `decompile` is for reading and may guess that data is text. `unit` is exact: it keeps data byte for
   byte, in assembly, with labels, and leaves in `rax` what the original does.
+- `unit` declares everything it reads through pointers `volatile` and keeps loads in their order
+  (`Func.keeps_order`). Another thread or a signal handler may change memory between two reads, and
+  then the C compiler must not merge them. This costs 0 to 30 % of the speed.
 - The first lines of a unit say how to compile it: `-fno-strict-overflow
   -fno-delete-null-pointer-checks -fno-strict-aliasing`, and for programs with a fixed address the
   link options. Nothing marks the addresses in the data of those, so the data has to stay in place.
@@ -60,20 +66,24 @@ bug in ten series of 1,500 checks, so that is the place to look for the next one
   own code only counts if nobody calls it. Guesses never confirm each other.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
   into the same function, and a note says so.
-- The x87 register stack is resolved while lifting, so `st(i)` is an ordinary variable. If a loop
-  turns out to change the control word, the function is lifted again without that.
+- The x87 register stack is resolved while lifting, so `st(i)` is an ordinary variable. The control
+  word is followed through loops; where it stays unknown, the instruction has no model.
 - Nodes that nothing needs become 0, so nothing may find them by their old content (`Func.forget`).
 - Walks over expressions have to visit each node once. They are graphs, and grow exponentially when
   read as trees.
+- Instructions are recognized by their name, except those with an EVEX prefix: masks, rounding and
+  512 bits do not show in the name, so `Lifter.insn` turns them away first. AVX-512 is decoded but
+  has no model, because neither this CPU nor QEMU can run it to check one.
 
 ## Known gaps
 
-- x86-64 ELF only. No model for `ymm`, AVX-512, SHA or shadow-stack instructions, `fptan`, `fsincos`
-  and BCD. `wc -l` with AVX2 stops there, for example.
+- No model for AVX-512, SHA-512, most of MMX, shadow stacks, `lahf`, `rcl`/`rcr` by `cl`, `fptan`,
+  `fsincos` and BCD.
+- `_Complex long double` results (two x87 values), and structures by value with more than 16 bytes
+  that callers copy with AVX (they print a note).
 - Structures are not recovered: fields appear as `*(int32_t *)(p + 24)`. Names of variables are
   `v1`, `v2`.
 - C++ exceptions: landing pads are not connected to the code that throws.
 - Statically linked programs do not rebuild (`busybox`: `main` is not found).
-- A second result in `xmm1` (`struct { double x, y; }`) is only noted, and so are thread-local
-  variables of shared libraries.
+- Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
