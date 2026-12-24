@@ -21,18 +21,22 @@ priv struct Basis {
     shown: u64
     is_pair: bool
     is_extended: bool
+    /// See `World.uses_more`.
+    is_more: bool
 }
 
 /// What callers have shown about a function, as far as its result depends on that.
 @derive(Copy, Eq)
-priv struct Demand { has_callers: bool, is_used: bool, is_wide: bool, is_pair: bool, float: Option<abi.Kind> }
+priv struct Demand { has_callers: bool, is_used: bool, is_wide: bool, is_pair: bool, is_whole: bool, has_second: bool, float: Option<abi.Kind> }
 
 /// Something that one function shows about another.
 @derive(Copy)
 priv enum Note {
     /// It uses what the other leaves in the first vector register, and as a number if `is_number`.
     Float { to: u64, kind: abi.Kind, is_number: bool }
+    /// It uses what the other leaves in the second vector register, or in the upper half of the first.
     SecondFloat(u64)
+    WholeVector(u64)
     /// It uses the second word of the result.
     Pair(u64)
     /// It uses more than the low 32 bits of the result.
@@ -76,12 +80,16 @@ priv struct Report {
 }
 
 priv fn World.basis(w: World, addr: u64, is_doubtful: bool) -> Basis {
-    Basis { words: w.words.get_cloned(addr) ?? 0, shown: if is_doubtful { w.shown_parameters(addr) } else { 0 }, is_pair: w.pairs.contains(addr), is_extended: w.float_results.get_cloned(addr) == .Some(.Extended) }
+    Basis { words: w.words.get_cloned(addr) ?? 0, shown: if is_doubtful { w.shown_parameters(addr) } else { 0 }, is_pair: w.pairs.contains(addr), is_extended: w.float_results.get_cloned(addr) == .Some(.Extended), is_more: w.uses_more(addr) }
 }
 
 priv fn World.demand(w: World, addr: u64) -> Demand {
-    Demand { has_callers: w.callers.contains(addr), is_used: w.results.contains(addr), is_wide: w.wide_results.contains(addr), is_pair: w.pairs.contains(addr), float: w.float_results.get_cloned(addr) }
+    Demand { has_callers: w.callers.contains(addr), is_used: w.results.contains(addr), is_wide: w.wide_results.contains(addr), is_pair: w.pairs.contains(addr), is_whole: w.whole_vectors.contains(addr), has_second: w.second_floats.contains(addr), float: w.float_results.get_cloned(addr) }
 }
+
+/// Whether some caller of the function at `addr` uses more of the vector registers than the lower half of
+/// the first one.
+pub fn World.uses_more(w: World, addr: u64) -> bool { w.whole_vectors.contains(addr) || w.second_floats.contains(addr) }
 
 /// Notes that callers of the function at `addr` are told something else about it from now on.
 priv fn World.touch(mut w: World, addr: u64) {
@@ -252,8 +260,9 @@ priv fn World.note_results(w: World, addr: u64, f: ir.Func, mut notes: Vec<Note>
         if n.op != .CallExtra || users[i].len() == 0 || f.forward[i] != i.to_u32() { continue }
         let .Direct(to) = f.calls[n.call_index()].callee else { continue }
         match ir.extra_of(n) {
-            .SecondFloat => notes.push(.SecondFloat(to))
-            .Float => notes.push(.Float { to, kind: match n.bits { 32 => .Float, 80 | 128 => .Extended, _ => .Double }, is_number: n.bits >= 80 || is_float_like(f, users, i.to_u32()) })
+            .SecondFloat => if has_purpose(f, users, i.to_u32()) { notes.push(.SecondFloat(to)) }
+            .FloatHigh => if has_purpose(f, users, i.to_u32()) { notes.push(.WholeVector(to)) }
+            .Float => notes.push(.Float { to, kind: match n.bits { 32 => .Float, 80 => .Extended, 128 => .Quad, _ => .Double }, is_number: n.bits >= 80 || is_float_like(f, users, i.to_u32()) })
             .High => if !w.pairs.contains(to) && !w.single.contains(to) && is_second_word(f, users, i.to_u32()) { notes.push(.Pair(to)) }
         }
     }
@@ -267,11 +276,30 @@ priv fn World.note_results(w: World, addr: u64, f: ir.Func, mut notes: Vec<Note>
     }
 }
 
+/// Whether something needs `id`, apart from calls that may only find it in a register, and returns.
+priv fn has_purpose(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        for u in users[at] {
+            if u == ir.NONE { return true }
+            match f.nodes[u].op {
+                .Phi | .Zext | .Trunc | .Insert => work.push(u)
+                .Call | .Pair => ()
+                _ => return true
+            }
+        }
+    }
+    false
+}
+
 /// Takes note of what one function shows about another, and has the other one analyzed again if that
 /// changes something for it.
 priv fn World.heed(mut w: World, note: Note) {
     match note {
-        .SecondFloat(to) => { let _ = w.second_floats.insert(to) }
+        .SecondFloat(to) => if w.second_floats.insert(to) && w.found.get_view(to) is .Some(s) && !(s.pair && s.result.is_float()) { w.mark_stale(to) }
+        .WholeVector(to) => if w.whole_vectors.insert(to) && w.found.get_view(to) is .Some(s) && s.result != .Quad { w.mark_stale(to) }
         .Float { to, kind, is_number } => {
             w.note_import(to, kind, false)
             if !is_number || w.image.function_at(to) is .None || w.float_results.contains(to) { return }
@@ -513,7 +541,74 @@ priv fn World.decide_result(w: World, lifted: Lifted, place: u64) -> (abi.Kind, 
     if kind == .Int && w.wide_results.contains(entry) { kind = .Uint }
     let pair = kind != .Void && !kind.is_float() && (w.pairs.contains(entry) || (!w.callers.contains(entry) && w.leaves_pair(lifted)))
     if pair { kind = .Long }
+    if kind == .Void || kind.is_float() { return w.vector_result(lifted, kind) }
     (kind, pair)
+}
+
+/// What the function leaves in one part of the vector registers on all paths to a return.
+priv struct Carried {
+    /// Some path puts a value there, and nothing but the return has a use for it.
+    has_own: bool
+    /// Some path puts any value there.
+    has_any: bool
+    /// Some path clears it.
+    is_cleared: bool
+    /// Some path leaves what was there, or what a call left.
+    is_missing: bool
+}
+
+/// Looks at `values`, what is in the register at each return. The function needs those in `elsewhere` for
+/// something else, too, and uses those in `effects` for more than the lower half of the first register.
+priv fn carried(f: ir.Func, elsewhere: Vec<bool>, effects: Vec<bool>, move values: Vec<u32>) -> Carried {
+    let out = Carried { has_own: false, has_any: false, is_cleared: false, is_missing: false }
+    let seen: Set<u32> = Set.new()
+    while (try values.pop()).ok() is .Some(raw) {
+        if raw == ir.NONE { out.is_missing = true; continue }
+        let id = f.resolve(raw)
+        if !seen.insert(id) { continue }
+        let n = f.nodes[id]
+        match n.op {
+            .Phi => for a in f.phis[n.imm].args { values.push(a) }
+            .Undef | .Input | .Call => out.is_missing = true
+            // A tail call returns whatever the other function does.
+            .CallExtra if n.bits < 128 => out.has_any = true
+            .Const if n.imm == 0 => out.is_cleared = true
+            .Const => out.has_any = true
+            _ => { if !elsewhere[id] || effects[id] { out.has_any = true }; if !elsewhere[id] { out.has_own = true } }
+        }
+    }
+    out
+}
+
+/// What the function returns in vector registers, when the lower half of the first one has a result of
+/// `kind`: the whole register, or numbers in two of them, or only that.
+priv fn World.vector_result(w: World, lifted: Lifted, kind: abi.Kind) -> (abi.Kind, bool) {
+    let f: view ir.Func = lifted.f
+    let entry = f.blocks[0].addr
+    let reachable = f.reachable()
+    let lows: Vec<u32> = []
+    let uppers: Vec<u32> = []
+    let seconds: Vec<u32> = []
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        let .Return { float, rest, .. } = f.blocks[b].end else { continue }
+        lows.push(float)
+        uppers.push(if rest == ir.NONE { ir.NONE } else { f.node(rest).a })
+        seconds.push(if rest == ir.NONE { ir.NONE } else { f.node(rest).b })
+    }
+    // What only the lower half is calculated from is no result.
+    let elsewhere = f.needed(true, true, false)
+    let effects = f.needed(true, false, false)
+    let upper = carried(f, elsewhere, effects, uppers)
+    let second = carried(f, elsewhere, effects, seconds)
+    if !upper.has_any && !second.has_any { return (kind, false) }
+    let low = carried(f, effects, effects, lows)
+    // On ARM64, calculating with single numbers clears the rest of the register.
+    let is_whole = w.image.machine == .Arm64 && low.has_own && upper.has_own && !upper.is_missing && (!upper.is_cleared || low.is_cleared)
+    if is_whole || (upper.has_any && w.whole_vectors.contains(entry)) { return (.Quad, false) }
+    let is_second = !w.callers.contains(entry) && low.has_own && second.has_own && !second.is_missing
+    if is_second || (second.has_any && w.second_floats.contains(entry)) { return (if kind == .Float && w.image.machine == .Arm64 { .Float } else { .Double }, true) }
+    (kind, false)
 }
 
 /// Whether the function at `entry` always leaves zeros in the upper half of `rax`, apart from what it
@@ -544,14 +639,27 @@ priv fn ir.Func.returns_cleared(f: ir.Func, entry: u64) -> bool {
 /// registers matter.
 priv fn finish(c: abi.Convention, mut lifted: Lifted, kind: abi.Kind, pair: bool) -> abi.Signature {
     for b in 0..lifted.f.blocks.len() {
-        let .Return { value, float, high } = lifted.f.blocks[b].end else { continue }
+        let .Return { value, float, high, rest } = lifted.f.blocks[b].end else { continue }
         let v = value
         let x = float
         let h = high
+        let (upper, second) = if rest == ir.NONE { (ir.NONE, ir.NONE) } else { (lifted.f.node(rest).a, lifted.f.node(rest).b) }
         let int = if kind == .Void || kind.is_float() { ir.NONE } else { lifted.f.trunc(kind.bits(), v) }
-        if pair { int = lifted.f.intern(ir.Node { op: .Pair, bits: 64, a: int, b: lifted.f.resolve(h), c: ir.NONE, imm: 0 }) }
-        let real = if kind.is_float() { lifted.f.trunc(kind.bits(), x) } else { ir.NONE }
-        lifted.f.blocks[b].end = .Return { value: int, float: real, high: ir.NONE }
+        let real = ir.NONE
+        if kind == .Quad {
+            if upper == ir.NONE { upper = lifted.f.undef(64) }
+            real = lifted.f.float_words(128, x, upper)
+        } else if kind.is_float() {
+            real = lifted.f.trunc(kind.bits(), x)
+            if pair {
+                if second == ir.NONE { second = lifted.f.undef(64) }
+                let other = lifted.f.trunc(kind.bits(), second)
+                real = lifted.f.intern(ir.Node { op: .Pair, bits: 64, a: real, b: other, c: ir.NONE, imm: 0 })
+            }
+        } else if pair {
+            int = lifted.f.intern(ir.Node { op: .Pair, bits: 64, a: int, b: lifted.f.resolve(h), c: ir.NONE, imm: 0 })
+        }
+        lifted.f.blocks[b].end = .Return { value: int, float: real, high: ir.NONE, rest: ir.NONE }
     }
     lifted.f.settle()
     lifted.f.drop_unused_bits([])
@@ -593,7 +701,7 @@ priv fn input_widths(f: ir.Func) -> Map<u64, u8> {
     for b in f.blocks {
         for s in b.stmts { if s is .Store { addr, value } { whole.push(addr); whole.push(value) } }
         match b.end {
-            .Return { value, float, high } => { whole.push(value); whole.push(float); whole.push(high) }
+            .Return { value, float, high, rest } => { whole.push(value); whole.push(float); whole.push(high); whole.push(rest) }
             .Switch { value, .. } => whole.push(value)
             .Unknown(target) => whole.push(target)
             _ => ()
@@ -699,6 +807,7 @@ priv fn float_evidence(f: ir.Func, id: u32, depth: u64) -> Evidence {
     if n.makes_number() || n.op == .CallExtra { return .For }
     match n.op {
         .Input => if n.imm >= XMM_LOW.to_u64() && n.imm < XMM_HIGH.to_u64() { .For } else { .Against }
+        .FloatWord => .For
         .Load | .Const | .Address | .Undef | .Phi => .Neither
         // Signs are changed, cleared and copied with bit operations.
         .And | .Or | .Xor | .Not | .Zext | .Trunc | .Insert if depth < 6 => {
@@ -742,7 +851,7 @@ priv fn World.candidate(w: World, lifted: Lifted, from: Carrier) -> Candidate {
     let work: Vec<u32> = []
     for b in 0..f.blocks.len() {
         if !reachable[b] { continue }
-        if f.blocks[b].end is .Return { value, float, high } { work.push(match from { .Int => value, .Float => float, .High => high }) }
+        if f.blocks[b].end is .Return { value, float, high, .. } { work.push(match from { .Int => value, .Float => float, .High => high }) }
     }
     let c = Candidate { kind: .Void, missing: false, ends_empty: false, own: .Void, any_dedicated: false, all_dedicated: true, made: false, computed: false, values: [] }
     let seen: Set<u32> = Set.new()
@@ -841,6 +950,8 @@ priv fn World.kind_of_value(w: World, f: ir.Func, id: u32, from: Carrier) -> Opt
     if n.op == .CallExtra && from == .High && n.imm < ir.EXTRA_FLOAT {
         if f.calls[n.call_index()].callee is .Direct(to) && w.signature(to) is .Some(s) && s.pair { return .Some(.Long) }
     }
+    // Checking the stack at the end leaves the address of its guard in a register on ARM64.
+    if n.op == .Address && w.name_of(n.imm) is .Some(name) && name == "__stack_chk_guard" { return .Some(.Void) }
     let known: Map<u32, u64> = Map.new()
     let own = from.variable(w.convention)
     let is_spare = w.convention.int_index(own) is .None
@@ -979,7 +1090,7 @@ priv fn describe(c: abi.Convention, lifted: Lifted, result: abi.Kind) -> abi.Sig
         s.params.push(if width <= 32 { .Int } else { .Long })
     }
     let floats: u64 = 0
-    for k in 0..c.float_count { if widths.contains(XMM_LOW.to_u64() + k) { floats = k + 1 } }
-    for k in 0..floats { s.params.push(if widths.get_cloned(XMM_LOW.to_u64() + k) == .Some(32) { .Float } else { .Double }) }
+    for k in 0..c.float_count { if widths.contains(XMM_LOW.to_u64() + k) || widths.contains(XMM_HIGH.to_u64() + k) { floats = k + 1 } }
+    for k in 0..floats { s.params.push(if widths.contains(XMM_HIGH.to_u64() + k) { .Quad } else if widths.get_cloned(XMM_LOW.to_u64() + k) == .Some(32) { .Float } else { .Double }) }
     s
 }
