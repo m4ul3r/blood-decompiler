@@ -1,0 +1,195 @@
+/// Translate a source value to the physical inputs named in the SSA plan. A lane
+/// shared with later definitions gets a local, never a non-assignable expression.
+namespace emit
+
+priv fn arm_object(w: lift.World, agg: lift.Aggregate, t: dwarf.Type) -> Option<view dwarf.Record> {
+    if t.kind != .Record { return .None }
+    if t.record != 0 { return w.debug.records.get_view(t.record) }
+    for k in 0..agg.records.len() {
+        if "struct ${agg.records[k].name}" == t.name { return .Some(agg.records[k]) }
+    }
+    .None
+}
+
+priv fn arm_scalar(t: dwarf.Type) -> Type {
+    let bits = (8 * t.size).to_u8()
+    match t.kind {
+        .Int => int_type(bits)
+        .Uint => uint_type(bits)
+        .Pointer => pointer_to(32, .Void, 0)
+        .Float => float_type(bits)
+        _ => VOID
+    }
+}
+
+/// Only name a member for a complete, exactly matching access. For packed words,
+/// nested records and padding use the object representation in both directions.
+priv fn arm_member(r: dwarf.Record, g: lift.LaneGroup, k: u64) -> bool {
+    if r.fields.len() != g.count { return false }
+    let f: view dwarf.Field = r.fields[k]
+    let bytes = g.bits.to_u64() / 8
+    f.offset == bytes * k && f.type_.size == bytes && f.type_.kind != .Record && f.type_.kind != .Other
+}
+
+priv fn arm_union(t: dwarf.Type, g: lift.LaneGroup) -> str {
+    let lane = if g.vfp { float_type(g.bits) } else { uint_type(32) }
+    "union { ${t.name} value; ${lane.name()} lanes[${g.count}]; }"
+}
+
+priv fn arm_joined(low: Expr, high: Expr) -> Expr {
+    plain("(uint64_t)${high.cast(uint_type(32)).at(UNARY)} << 32 | ${low.cast(uint_type(32)).at(SHIFT)}", uint_type(64), BIT_OR)
+}
+
+fn Printer.arm_bits(mut p: Printer, e: Expr) -> Expr {
+    if e.type_.sort == .Float { p.reinterpret(e, uint_type(e.type_.bits)) } else { e.clone() }
+}
+
+priv fn Printer.arm_part(mut p: Printer, e: Expr, high: bool) -> Expr {
+    let bits = p.arm_bits(e).cast(uint_type(64))
+    if high { plain("(uint32_t)(${bits.at(SHIFT)} >> 32)", uint_type(32), UNARY) } else { bits.cast(uint_type(32)) }
+}
+
+priv fn Printer.arm_lane(mut p: Printer, w: lift.World, agg: lift.Aggregate, arg: u64, label: str, k: u64) -> Expr {
+    let t: view dwarf.Type = agg.source.params[arg].type_
+    let g = agg.groups[arg]
+    if arm_object(w, agg, t) is .Some(r) {
+        if arm_member(r, g, k) {
+            let field: view dwarf.Field = r.fields[k]
+            return plain("$label.${field.name}", arm_scalar(field.type_), NAME)
+        }
+        let lane = if g.vfp { float_type(g.bits) } else { uint_type(32) }
+        return plain("((${arm_union(t, g)}){ .value = $label }).lanes[$k]", lane, NAME)
+    }
+    let e = plain(label.clone(), arm_scalar(t), NAME)
+    if g.count == 2 { return p.arm_part(e, k == 1) }
+    e
+}
+
+/// Keep byte arithmetic on record pointers but let memory() name their members.
+priv fn Printer.arm_pointer(mut p: Printer, w: lift.World, agg: lift.Aggregate, v: u64, t: dwarf.Type) {
+    if t.record != 0 && w.debug.records.contains(t.record) {
+        p.layouts.insert(v, .Source(t.record))
+        p.types[v] = p.pointer(.Uint, 8)
+    } else if arm_object(w, agg, t) is .Some(r) {
+        p.layouts.insert(v, .Observed(r.to_owned()))
+        p.types[v] = p.pointer(.Uint, 8)
+    } else if t.name.contains("(*)") {
+        p.layouts.insert(v, .ArrayPointer)
+        p.types[v] = p.pointer(.Uint, 8)
+    }
+}
+
+/// VFP can expose two S inputs as one D variable, or vice versa. Match physical
+/// register numbers, not adjacent parameter ordinals: singles can backfill holes.
+priv fn Printer.arm_vfp_input(mut p: Printer, w: lift.World, agg: lift.Aggregate, labels: Vec<str>, arg: u64, k: u64, variable: u64, bits: u8, lane: Expr) -> Expr {
+    let g = agg.groups[arg]
+    if bits == g.bits { return lane.clone() }
+    if bits == 32 { return p.arm_part(lane, variable >= lift.XMM_HIGH.to_u64()) }
+    let other = p.places[g.first + k] - lift.XMM_LOW + lift.XMM_HIGH
+    let low = p.arm_bits(lane)
+    for j in 0..agg.groups.len() {
+        let group = agg.groups[j]
+        if !group.vfp || group.bits != 32 { continue }
+        for h in 0..group.count {
+            if p.places[group.first + h] != other { continue }
+            let high = p.arm_lane(w, agg, j, labels[j], h)
+            return arm_joined(low, p.arm_bits(high))
+        }
+    }
+    arm_joined(low, plain("UNDEFINED", uint_type(32), NAME))
+}
+
+priv fn Printer.bind_arm_input(mut p: Printer, w: lift.World, agg: lift.Aggregate, labels: Vec<str>, slots: Vec<lift.Slot>, v: u64, id: u32, mut is_param: Vec<bool>) {
+    let n = p.f.nodes[id]
+    let variable = n.imm
+    let index = parameter_index(p.convention, p.places, slots, variable)
+    let split = false
+    if index.is_none() && variable >= lift.XMM_HIGH.to_u64() && variable < lift.X87.to_u64() {
+        index = parameter_index(p.convention, p.places, slots, variable - lift.XMM_HIGH.to_u64() + lift.XMM_LOW.to_u64())
+        split = true
+    }
+    let .Some(at) = index else { return }
+    if agg.indirect && at == 0 {
+        is_param[v] = true
+        p.names[v] = "result_ptr"
+        p.arm_pointer(w, agg, v, agg.source.result)
+        return
+    }
+    let position = if at >= 100 { at - 100 } else { at }
+    for j in 0..agg.groups.len() {
+        let g = agg.groups[j]
+        if g.vfp != (at >= 100) || position < g.first || position >= g.first + g.count || (split && g.bits != 64) { continue }
+        let k = position - g.first
+        let t: view dwarf.Type = agg.source.params[j].type_
+        let e = p.arm_lane(w, agg, j, labels[j], k)
+        if g.vfp && n.bits != g.bits { e = p.arm_vfp_input(w, agg, labels, j, k, variable, n.bits, e) }
+        if !g.vfp && at >= 4 {
+            let offset = slots[variable - lift.SLOTS.to_u64()].offset % 4
+            if n.bits == 64 && k + 1 < g.count {
+                let next = p.arm_lane(w, agg, j, labels[j], k + 1)
+                e = arm_joined(p.arm_bits(e), p.arm_bits(next))
+            } else if offset != 0 {
+                let raw = p.arm_bits(e).cast(uint_type(32))
+                e = plain("${raw.at(SHIFT)} >> ${8 * offset}", uint_type(32), SHIFT)
+            }
+        }
+        let alone = true
+        for other in p.plan.variables[v].members { if p.f.nodes[other].op != .Input { alone = false } }
+        // A recovered pointer layout is stronger evidence than a generic inferred word.
+        if agg.inferred && t.kind != .Record && g.count == 1 && p.types[v].sort == .Pointer {
+            p.names[v] = labels[j].clone()
+            is_param[v] = true
+            return
+        }
+        let _ = p.layouts.remove(v)
+        if alone && e.level == NAME && (e.type_.bits == n.bits || t.kind == .Int || t.kind == .Uint) {
+            is_param[v] = true
+            p.names[v] = e.text
+            p.types[v] = e.type_
+            if t.kind == .Pointer { p.arm_pointer(w, agg, v, t) }
+            return
+        }
+        let target = p.types[v]
+        if (target.sort == .Float) != (e.type_.sort == .Float) { e = p.reinterpret(e, target) }
+        if target.sort == .Pointer || e.type_.sort == .Pointer { e = e.cast(target) }
+        p.starts.push((v, e.text))
+        return
+    }
+}
+
+pub fn Printer.aggregate_parameters(mut p: Printer, w: lift.World, agg: lift.Aggregate, slots: Vec<lift.Slot>, mut is_param: Vec<bool>) -> Vec<str> {
+    let labels: Vec<str> = []
+    let params: Vec<str> = []
+    for i in 0..agg.groups.len() {
+        let arg: view dwarf.Param = agg.source.params[i]
+        let label = if arg.name.is_empty() { "arg${i + 1}" } else { arg.name.clone() }
+        if label == "result" || label == "result_ptr" || label == "both" || label == "floats" || label == "doubles" { label.push("_arg") }
+        while p.names.contains(label) || labels.contains(label) { label.push("_") }
+        let g = agg.groups[i]
+        if !g.vfp {
+            for k in 0..g.count {
+                if g.first + k < 4 { continue }
+                p.argument_addresses.insert(g.first + k - 4, if k == 0 { "&$label" } else { "((uint8_t *)&$label + ${4 * k})" })
+            }
+        }
+        params.push(named_type(arg.type_.name, label))
+        labels.push(label)
+    }
+    for v in 0..p.names.len() {
+        for i in 0..p.plan.variables[v].members.len() {
+            let id = p.plan.variables[v].members[i]
+            if p.f.nodes[id].op != .Input || p.plan.variable[id] != v.to_u32() { continue }
+            p.bind_arm_input(w, agg, labels, slots, v, id, mut is_param)
+            if agg.inferred && is_param[v] && p.types[v].sort == .Pointer {
+                for k in 0..labels.len() { if labels[k] == p.names[v] { params[k] = p.declaration(v) } }
+            }
+        }
+    }
+    params
+}
+
+pub fn Printer.aggregate_local(mut p: Printer, w: lift.World, agg: lift.Aggregate) -> str {
+    if !agg.indirect { return "" }
+    let name: view str = agg.source.result.name
+    if p.names.contains("result_ptr") { "$name result, *result_ptr = &result;" } else { "$name result;" }
+}

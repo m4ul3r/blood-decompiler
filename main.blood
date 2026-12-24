@@ -2,7 +2,7 @@
 namespace bloodcomp
 
 priv const USAGE: str = """
-usage: bloodcomp COMMAND FILE [FUNCTION...]
+usage: bloodcomp COMMAND FILE [--pdb PATH | --no-pdb] [FUNCTION...]
   funcs FILE                 list the functions in FILE
   disasm FILE [NAME...]      disassemble functions, or every executable section
   sweep FILE                 the same without names and bytes, for comparing tools
@@ -13,15 +13,17 @@ usage: bloodcomp COMMAND FILE [FUNCTION...]
   unit FILE [NAME...]        the same, as one C file with the declarations it needs
   ir FILE NAME...            print the intermediate form of functions
 NAME is a function's name or an address such as 0x401136.
+PE files use a matching local PDB beside the image by default.
 """
 
-priv fn load(path: str) -> elf.Image needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+priv fn load(path: str, requested: Option<str>, automatic: bool) -> (elf.Image, Option<dwarf.Info>) needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
     let bytes = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("bloodcomp: cannot read $path: $kind"); fail Exit { code: 1 } }
     }
     let im = try { elf.Image.parse(move bytes)? } catch {
         elf.Unsupported { reason } => { std.sys.Stdio.eprintln("bloodcomp: $path: $reason"); fail Exit { code: 1 } }
     }
+    let external = load_symbols(mut im, path, requested, automatic)?
     match im.machine {
         .X86 | .I386 => {
             let t = if im.machine == .I386 { x86.Tables.i386() } else { x86.Tables.new() }
@@ -36,7 +38,7 @@ priv fn load(path: str) -> elf.Image needs { std.sys.Fs, std.sys.Stdio } fails {
         .Arm32 => if im.format == .Elf { im.name_main_arm32() }
         .Mips32 => cfg.discover_mips(mut im)
     }
-    im
+    (im, external)
 }
 
 /// Ends the program after the message has been printed.
@@ -191,20 +193,58 @@ priv fn print_all(mut w: lift.World, functions: Vec<elf.Function>) -> Vec<emit.O
     out
 }
 
-priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Exit } {
+/// A selected leaf may see just one field or a row of independent registers. Include direct
+/// callers and follow forwarding thunks, but print only the requested functions. The graph of
+/// lifted calls, not these preliminary instruction references, determines the actual types.
+priv fn context(w: lift.World, targets: Vec<elf.Function>) -> Vec<u64> {
+    let wanted: Set<u64> = Set.new()
+    let roots: Set<u64> = Set.new()
+    for f in targets {
+        roots.insert(f.addr)
+        if !w.declared.contains(f.addr) { wanted.insert(f.addr) }
+    }
+    if wanted.len() == 0 { return roots.items() }
+    let edges: Map<u64, Vec<u64>> = Map.new()
+    for (site, dest) in w.image.transfers {
+        let to = w.code_behind(w.image.target_of(dest))
+        if !(w.image.function_at(to) is .Some(f) && f.addr == to) { continue }
+        let callers = edges.remove(to) ?? []
+        callers.push(site)
+        edges.insert(to, callers)
+    }
+    let work = wanted.items()
+    while (try work.pop()).ok() is .Some(to) {
+        let .Some(sites) = edges.get_view(to) else { continue }
+        for site in sites.view_of() {
+            let .Some(f) = w.image.function_at(site) else { continue }
+            if f.is_part || !roots.insert(f.addr) { continue }
+            // A forwarding jump may be preceded by an ENDBR or BTI landing pad.
+            if site - f.addr <= 4 { work.push(f.addr) }
+        }
+    }
+    roots.items()
+}
+
+priv fn run(move raw: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Exit } {
+    let Options { args, path, automatic } = options(move raw)?
     if args.len() < 2 {
         std.sys.Stdio.eprintln(USAGE)
         fail Exit { code: 2 }
     }
     match args[0] {
-        "funcs" => list_functions(load(args[1])?, mut out)
-        "modes" => for (addr, mode) in load(args[1])?.modes {
+        "funcs" | "modes" | "sweep" | "disasm" | "decompile" | "signatures" | "structs" | "unit" | "ir" => ()
+        _ => { std.sys.Stdio.eprintln(USAGE); fail Exit { code: 2 } }
+    }
+    let auto = automatic && args[0] != "unit" && args[0] != "modes" && args[0] != "sweep"
+    let (im, external) = load(args[1], path, auto)?
+    match args[0] {
+        "funcs" => list_functions(im, mut out)
+        "modes" => for (addr, mode) in im.modes {
             out.push_hex(addr, 0, .Lower)
             out.push_str(match mode { .Unknown => "\tnone\n", .Arm => "\tarm\n", .Thumb => "\tthumb\n", .Data => "\tdata\n" })
         }
-        "sweep" => sweep(load(args[1])?, mut out)
+        "sweep" => sweep(im, mut out)
         "disasm" => {
-            let im = load(args[1])?
             if im.machine == .Arm32 {
                 for name in args.view_of()[2..] {
                     let f = find_function(im, name)?
@@ -227,9 +267,9 @@ priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sy
             }
         }
         "decompile" | "signatures" | "structs" | "unit" => {
-            let w = lift.World.new(load(args[1])?)
+            let w = lift.World.new(move im)
             w.reserve(emit.reserved_names())
-            if args[0] != "unit" { w.use_debug() }
+            if args[0] != "unit" { w.use_debug(move external) }
             let targets = pick_functions(w.image, args)?
             w.is_exact = args[0] == "unit"
             // The compiler that builds a unit adds its own code to start `main`, and to call what runs before and
@@ -246,7 +286,7 @@ priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sy
                 let rest: Vec<elf.Function> = []
                 for f in move targets {
                     if w.debug.functions.get_view(f.addr) is .Some(source) {
-                        if args[0] == "signatures" { out.push_str("${emit.source_header(source)}; // DWARF\n") }
+                        if args[0] == "signatures" { out.push_str("${emit.source_header(source)}; // ${w.debug.provenance()}\n") }
                         else { emit.source_records(w.debug, source, mut records, mut out) }
                     } else { rest.push(f) }
                 }
@@ -254,12 +294,16 @@ priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sy
                 if args[0] == "structs" && args.len() == 2 { emit.all_records(w.debug, mut records, mut out) }
                 if targets.is_empty() { return }
             }
-            w.learn([f.addr for f in targets])
+            let roots = if !w.is_exact && args.len() > 2 { context(w, targets) } else { [f.addr for f in targets] }
+            w.image.transfers = []
+            w.learn(roots)
             w.finish_all(targets)
             if w.is_exact {
                 out.push_str(emit.unit(w, print_all(mut w, targets), args.len() == 2))
                 return
             }
+            if w.convention.style == .Aapcs32 { w.infer_aggregates() }
+            emit.share_records(mut w)
             let shown: Set<u64> = Set.new()
             let is_first = true
             // The reader of the first functions does not have to wait for the last ones.
@@ -279,7 +323,8 @@ priv fn run(args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sy
             }
         }
         "ir" => {
-            let w = lift.World.new(load(args[1])?)
+            let w = lift.World.new(move im)
+            if external.is_some() { w.use_debug(move external) }
             for name in args.view_of()[2..] {
                 let f = find_function(w.image, name)?
                 w.learn([f.addr])

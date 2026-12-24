@@ -11,7 +11,8 @@ blood build -o target/bloodcomp
 target/bloodcomp funcs FILE                  # also finds functions in stripped files
 target/bloodcomp disasm FILE [NAME...]       # NAME can be an address
 target/bloodcomp modes FILE                  # ARM, Thumb and data ranges
-target/bloodcomp signatures FILE [NAME...]   # prototypes with DWARF or inferred provenance
+target/bloodcomp signatures FILE [NAME...]   # DWARF, PDB or inferred prototypes
+target/bloodcomp decompile FILE --pdb PATH [NAME...]  # use a matching local Windows PDB
 target/bloodcomp structs FILE [NAME...]      # record definitions and field offsets
 target/bloodcomp decompile FILE [NAME...]    # for reading, including named fields
 target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug-type guesses
@@ -26,6 +27,18 @@ at compatible offsets can establish an inferred prefix, not a complete size or o
 member names. `gap_` bytes are unknown. Indexed arrays and conflicting accesses are not
 evidence of a record. These are reading aids, not a promise of recompilation on new targets.
 
+On PE files, `funcs`, `disasm`, `signatures`, `structs`, `ir` and `decompile` look for
+the CodeView file name and then `IMAGE.pdb` alongside `IMAGE.exe` or `IMAGE.dll`. The
+build machine's directories are ignored. The GUID and age must match. A bad automatic
+match warns and falls back to normal analysis; an explicit `--pdb PATH` fails instead.
+`--no-pdb` disables the search. No symbol server or Windows installation is needed.
+
+The reader follows unchanged pointers across direct calls and returns. Compatible field
+observations can therefore give a wrapper and its callees one shared record. Passing the
+address of a member, indexing an array or finding overlapping scalar widths is not enough.
+On ARM32, a logical parameter can span core registers and the stack or several VFP lanes;
+large structure results can use a hidden destination. Stripped projections are guesses.
+
 ## Layout
 
 | Path | What it does |
@@ -35,6 +48,7 @@ evidence of a record. These are reading aids, not a promise of recompilation on 
 | `arm32/`, `mips/` | ARM/Thumb and MIPS32 instruction decoders and printers |
 | `elf/` | ELF, PE and Mach-O loading, sections, symbols, relocations, imports and function bounds |
 | `dwarf/` | Source prototypes and layouts from embedded debug info |
+| `pdb/` | Native MSF 7, procedure and public symbols, CodeView types and field lists |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,498 prototypes (`tools/prototypes.py`) |
@@ -134,8 +148,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
   `cpy`/`set`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
-- No separate PDB, dSYM or split DWARF lookup. By-value aggregates are not projected onto
-  machine arguments. Unresolved source types and bit-fields can leave gaps.
+- No separate dSYM, split DWARF, legacy PDB or OMAP address translation. Public symbols
+  without a type supply names, not prototypes. Unresolved source types and bit-fields can
+  leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
 - i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
 - C++ exceptions: landing pads are not connected to the code that throws.

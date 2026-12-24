@@ -1,0 +1,421 @@
+/// Evidence for logical arguments in code without a declaration. Never feed these
+/// hypotheses back into lifting: that would let a guess become its own evidence.
+namespace lift
+
+@derive(Copy, Eq)
+priv struct ArmSpan { first: u64, count: u64, wide: bool }
+
+/// A fixed displacement from one actual pointer. In particular, unrelated locals
+/// next to one another on the stack and elements at variable indices do not count.
+priv fn arm_base(f: ir.Func, id: u32) -> Option<(u32, u64)> {
+    let n = f.node(id)
+    let base = f.resolve(id)
+    let offset: u64 = 0
+    if n.op == .Add {
+        base = f.resolve(n.a)
+        offset = f.as_const(n.b)?
+        if offset > 65535 || offset % 4 != 0 { return .None }
+    }
+    match f.nodes[base].op { .Input | .Load | .Phi => .Some((base, offset)), _ => .None }
+}
+
+priv fn arm_load(f: ir.Func, id: u32) -> Option<(u32, u64)> {
+    if id == ir.NONE { return .None }
+    let n = f.node(id)
+    if n.op != .Load || n.bits != 32 { return .None }
+    arm_base(f, n.a)
+}
+
+/// Two adjacent loads count as one observation only as part of their maximal run.
+/// This prevents a three-word argument from voting for two overlapping pairs.
+priv fn arm_run(f: ir.Func, args: Vec<u32>, at: u64) -> u64 {
+    let .Some((base, start)) = arm_load(f, args[at]) else { return 0 }
+    if at > 0 && start >= 4 && arm_load(f, args[at - 1]) == .Some((base, start - 4)) { return 0 }
+    let end = at + 1
+    while end < args.len() && arm_load(f, args[end]) == .Some((base, start + (end - at) * 4)) { end += 1 }
+    end - at
+}
+
+/// A sign extension, or the low and high halves of one computed integer. An
+/// ordinary 64-bit memory read can just as easily be an optimized struct copy.
+priv fn arm_widened(f: ir.Func, low: u32, high: u32) -> bool {
+    if low == ir.NONE || high == ir.NONE { return false }
+    let lo = f.node(low)
+    let hi = f.node(high)
+    if lo.bits != 32 || hi.bits != 32 { return false }
+    if hi.op == .Sar && f.resolve(hi.a) == f.resolve(low) && f.is_const(hi.b, 31) { return true }
+    if hi.op != .Trunc { return false }
+    let shift = f.node(hi.a)
+    if shift.op != .Shr || !f.is_const(shift.b, 32) { return false }
+    let whole = f.node(shift.a)
+    // Narrowing a 64-bit product leaves a 32-bit multiplication, not a Trunc node.
+    if whole.op == .Mul && whole.bits == 64 && lo.op == .Mul {
+        let a = f.node(whole.a)
+        let b = f.node(whole.b)
+        if (a.op != .Sext && a.op != .Zext) || a.op != b.op { return false }
+        return (f.resolve(a.a) == f.resolve(lo.a) && f.resolve(b.a) == f.resolve(lo.b))
+            || (f.resolve(a.a) == f.resolve(lo.b) && f.resolve(b.a) == f.resolve(lo.a))
+    }
+    if lo.op != .Trunc || f.resolve(shift.a) != f.resolve(lo.a) { return false }
+    if whole.bits != 64 { return false }
+    match whole.op {
+        .Add | .Sub | .Mul | .Sdiv | .Udiv | .Srem | .Urem | .Shl | .Shr | .Sar | .Sext => true
+        _ => false
+    }
+}
+
+priv fn arm_input(f: ir.Func, slots: Vec<Slot>, id: u32) -> Option<u64> {
+    if id == ir.NONE { return .None }
+    let n = f.node(id)
+    if n.op != .Input || n.bits != 32 { return .None }
+    if n.imm < 4 { return .Some(n.imm) }
+    if n.imm < SLOTS.to_u64() || n.imm - SLOTS.to_u64() >= slots.len() { return .None }
+    let offset = slots[n.imm - SLOTS.to_u64()].offset
+    if offset < 0 || offset % 4 != 0 { return .None }
+    .Some(4 + offset.to_u64() / 4)
+}
+
+/// Require a 64-bit use, not just a join used for a register move or store.
+priv fn arm_join(f: ir.Func, slots: Vec<Slot>, id: u32, mut out: Set<u64>) {
+    let n = f.node(id)
+    if n.op != .Insert || n.imm != 32 || n.bits != 64 { return }
+    let low = f.node(n.a)
+    if low.op != .Zext { return }
+    // In a loop the low and high halves have separate phis. Follow only matching
+    // predecessor edges, never a Cartesian product of the possible low/high words.
+    let work: Vec<(u32, u32)> = [(low.a, n.b)]
+    let seen: Set<(u32, u32)> = Set.new()
+    while (try work.pop()).ok() is .Some((a, b)) {
+        if !seen.insert((a, b)) { continue }
+        if arm_input(f, slots, a) is .Some(k) && k % 2 == 0 && arm_input(f, slots, b) == .Some(k + 1) {
+            out.insert(k)
+            continue
+        }
+        let left = f.node(a)
+        let right = f.node(b)
+        if left.op != .Phi || right.op != .Phi { continue }
+        let x = f.phis[left.imm]
+        let y = f.phis[right.imm]
+        if x.block != y.block || x.args.len() != y.args.len() { continue }
+        for k in 0..x.args.len() { work.push((x.args[k], y.args[k])) }
+    }
+}
+
+/// Recognize the carry chain of ADD(S)/ADC and SUB(S)/SBC. The low input
+/// contributes to the carry and the matching high input consumes it.
+priv fn arm_carry(f: ir.Func, slots: Vec<Slot>, op: ir.Op, upper: u32, carry: u32, mut out: Set<u64>) {
+    let extended = f.node(carry)
+    if extended.op != .Zext { return }
+    let less = f.node(extended.a)
+    // Negating a pair borrows one from the negated high word iff the low word was nonzero.
+    if op == .Sub && less.op == .Ne && f.is_const(less.b, 0) && f.node(upper).op == .Neg
+        && arm_input(f, slots, less.a) is .Some(k) && k % 2 == 0 && arm_input(f, slots, f.node(upper).a) == .Some(k + 1) {
+        out.insert(k)
+        return
+    }
+    if less.op != .Ult { return }
+    let first = f.node(upper)
+    if op == .Sub {
+        if first.op != .Sub { return }
+        for (low, high) in [(less.a, first.a), (less.b, first.b)] {
+            if arm_input(f, slots, low) is .Some(k) && k % 2 == 0 && arm_input(f, slots, high) == .Some(k + 1) { out.insert(k) }
+        }
+        return
+    }
+    let sum = f.node(less.a)
+    if sum.op != .Add || (f.resolve(sum.a) != f.resolve(less.b) && f.resolve(sum.b) != f.resolve(less.b)) { return }
+    for low in [sum.a, sum.b] {
+        let .Some(k) = arm_input(f, slots, low) else { continue }
+        if k % 2 != 0 { continue }
+        if arm_input(f, slots, upper) == .Some(k + 1) || (first.op == .Add && (arm_input(f, slots, first.a) == .Some(k + 1) || arm_input(f, slots, first.b) == .Some(k + 1))) { out.insert(k) }
+    }
+}
+
+/// The high word of a long product is high(x.low * y.low) plus two cross terms.
+/// Seeing the same low words in both parts distinguishes this from unrelated products.
+priv fn arm_product(f: ir.Func, slots: Vec<Slot>, top: u32, terms: u32, mut out: Set<u64>) {
+    let upper = f.node(top)
+    if upper.op != .Trunc || f.node(terms).op != .Add { return }
+    let shift = f.node(upper.a)
+    if shift.op != .Shr || !f.is_const(shift.b, 32) { return }
+    let product = f.node(shift.a)
+    if product.op != .Mul || product.bits != 64 { return }
+    let x = f.node(product.a)
+    let y = f.node(product.b)
+    if x.op != .Zext || y.op != .Zext { return }
+    let sum = f.node(terms)
+    let a = f.node(sum.a)
+    let b = f.node(sum.b)
+    if a.op != .Mul || b.op != .Mul { return }
+    for (low, other) in [(x.a, y.a), (y.a, x.a)] {
+        let .Some(k) = arm_input(f, slots, low) else { continue }
+        if k % 2 != 0 { continue }
+        for (first, second) in [(a, b), (b, a)] {
+            if f.resolve(first.a) != f.resolve(low) && f.resolve(first.b) != f.resolve(low) { continue }
+            if (f.resolve(second.a) == f.resolve(other) && arm_input(f, slots, second.b) == .Some(k + 1))
+                || (f.resolve(second.b) == f.resolve(other) && arm_input(f, slots, second.a) == .Some(k + 1)) { out.insert(k) }
+        }
+    }
+}
+
+priv fn arm_wide_inputs(f: ir.Func, slots: Vec<Slot>) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for n in f.nodes {
+        match n.op {
+            .Add | .Sub if n.bits == 32 => {
+                arm_carry(f, slots, n.op, n.a, n.b, mut out)
+                if n.op == .Add {
+                    arm_carry(f, slots, n.op, n.b, n.a, mut out)
+                    arm_product(f, slots, n.a, n.b, mut out)
+                    arm_product(f, slots, n.b, n.a, mut out)
+                }
+            }
+            .Add | .Sub | .Mul | .Sdiv | .Udiv | .Srem | .Urem | .Shl | .Shr | .Sar | .Ult | .Slt | .Ule | .Sle => {
+                for id in [n.a, n.b] { arm_join(f, slots, id, mut out) }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// A candidate return buffer is write-only, never forwarded to an unknown call,
+/// and all its words are set on every returning path. Restrict to a straight-line
+/// write sequence in each exit block rather than guessing at partial initialization.
+priv fn arm_written_result(f: ir.Func) -> u64 {
+    let root = ir.NONE
+    for i in 0..f.nodes.len() { if f.nodes[i].op == .Input && f.nodes[i].imm == 0 { root = i.to_u32(); break } }
+    if root == ir.NONE { return 0 }
+    let destination = Vec.filled(f.nodes.len(), false)
+    destination[root] = true
+    for i in 0..f.nodes.len() {
+        if f.nodes[i].op == .Add && arm_base(f, i.to_u32()) is .Some((base, _)) && base == root { destination[i] = true }
+    }
+    for i in 0..f.nodes.len() { if !destination[i] && f.reads_any(i.to_u32(), destination) { return 0 } }
+    let count: u64 = 0
+    for b in f.blocks {
+        match b.end {
+            .Branch { cond, .. } if destination[f.resolve(cond)] => return 0
+            .Switch { value, .. } if destination[f.resolve(value)] => return 0
+            .Unknown(_) => return 0
+            _ => ()
+        }
+        let mask: u64 = 0
+        for stmt in b.stmts {
+            let .Store { addr, value } = stmt else { continue }
+            if destination[f.resolve(value)] { return 0 }
+            let .Some((base, at)) = arm_base(f, addr) else { continue }
+            if base != root { continue }
+            if !(b.end is .Return { .. }) || at >= 64 || f.node(value).bits != 32 { return 0 }
+            mask |= 1u64 << (at / 4)
+        }
+        if !(b.end is .Return { .. }) { continue }
+        if mask < 3 || mask & (mask + 1) != 0 { return 0 }
+        let n: u64 = 0
+        while mask != 0 { n += 1; mask >>= 1 }
+        if count != 0 && count != n { return 0 }
+        count = n
+    }
+    count
+}
+
+/// A caller passes a local address and consumes the whole freshly written value
+/// before another store or call. A pointer to an arbitrary object is not enough.
+priv fn arm_destination(f: ir.Func, call: ir.Call, count: u64) -> bool {
+    if call.args[0] == ir.NONE { return false }
+    let dest = f.node(call.args[0])
+    if dest.op != .Frame || dest.imm.to_i64() >= 0 { return false }
+    for b in f.blocks {
+        let after = false
+        let mask: u64 = 0
+        for stmt in b.stmts {
+            if !after {
+                if stmt is .Call(id) && f.resolve(id) == f.resolve(call.node) { after = true }
+                continue
+            }
+            let .Load(id) = stmt else { break }
+            let load = f.node(id)
+            if load.op != .Load || load.bits != 32 { continue }
+            let addr = f.node(load.a)
+            let offset = addr.imm.wrapping_sub(dest.imm)
+            if addr.op != .Frame || offset >= count * 4 || offset % 4 != 0 { continue }
+            mask |= 1u64 << (offset / 4)
+            if mask == (1u64 << count) - 1 { return true }
+        }
+    }
+    false
+}
+
+/// Require agreement among independent callers for an object copy or widening.
+/// Unrelated scalar arguments, a lone copy and overlapping runs remain flat.
+priv fn caller_span(w: World, calls: Vec<(u64, u64)>, at: u64, limit: u64, width: u64) -> Option<ArmSpan> {
+    let first = Option<u64>.None
+    let span = Option<ArmSpan>.None
+    let independent = false
+    for (pc, index) in calls {
+        let caller = w.finished.get_view(pc)?
+        let f: view ir.Func = caller.lifted.f
+        let call: view ir.Call = f.calls[index]
+        if call.args.len() < limit { return .None }
+        let wide = width == 0 && at % 2 == 0 && arm_widened(f, call.args[at], call.args[at + 1])
+        let count = if width != 0 {
+            if !arm_destination(f, call, width) { return .None }
+            width
+        } else if wide { 2 } else { arm_run(f, call.args, at) }
+        if count < 2 || (width == 0 && at + count > limit) { return .None }
+        let current = ArmSpan { first: at, count, wide }
+        if first.is_none() { first = .Some(pc); span = .Some(current) }
+        if span != .Some(current) { return .None }
+        if first != .Some(pc) { independent = true }
+    }
+    if independent { span } else { .None }
+}
+
+priv fn inferred_arm_type(kind: abi.Kind) -> dwarf.Type {
+    let (tag, name) = match kind {
+        .Void => (dwarf.Kind.Void, "void")
+        .Byte => (dwarf.Kind.Uint, "uint8_t")
+        .Short => (dwarf.Kind.Int, "int16_t")
+        .Int => (dwarf.Kind.Int, "int32_t")
+        .Uint => (dwarf.Kind.Uint, "uint32_t")
+        .Long => (dwarf.Kind.Int, "int64_t")
+        .Ulong => (dwarf.Kind.Uint, "uint64_t")
+        .Pointer => (dwarf.Kind.Pointer, "void *")
+        .Text => (dwarf.Kind.Pointer, "char *")
+        .Float => (dwarf.Kind.Float, "float")
+        .Double | .Extended | .Quad => (dwarf.Kind.Float, "double")
+    }
+    dwarf.Type { kind: tag, name, size: abi.AAPCS32.bits(kind).to_u64() / 8, record: 0 }
+}
+
+priv fn arm_record_type(mut records: Vec<dwarf.Record>, pc: u64, count: u64, suffix: str) -> dwarf.Type {
+    let name = "value_${elf.hex(pc)}_$suffix"
+    let fields: Vec<dwarf.Field> = []
+    for i in 0..count { fields.push(dwarf.Field { name: "field_${elf.hex(4 * i)}", offset: 4 * i, type_: inferred_arm_type(.Int) }) }
+    records.push(dwarf.Record { name: name.clone(), size: 4 * count, fields })
+    dwarf.Type { name: "struct $name", size: 4 * count, kind: .Record, record: 0 }
+}
+
+priv fn inferred_arm(w: World, pc: u64, done: Finished, calls: Vec<(u64, u64)>, evidence: Set<(u64, u64)>) -> Option<Aggregate> {
+    let s: view abi.Signature = done.signature
+    if s.open || s.beyond || s.place != 0 || s.format != 0 || (s.pair && s.result.is_float()) || s.result == .Quad || s.result == .Extended { return .None }
+    let words: u64 = 0
+    for k in s.params {
+        if k.is_float() { if k != .Float && k != .Double { return .None }; continue }
+        if k != .Int && k != .Uint && k != .Pointer && k != .Text { return .None }
+        words += 1
+    }
+    if words == 0 || words > 100 || (words == 1 && (s.result != .Void || calls.len() < 2)) { return .None }
+    if s.params.len() > words && arm32_number_places(s.params).len() != s.params.len() - words { return .None }
+    let f: view ir.Func = done.lifted.f
+    let used: Set<u64> = Set.new()
+    for i in 0..f.nodes.len() { if arm_input(f, done.lifted.slots, i.to_u32()) is .Some(k) { used.insert(k) } }
+    let returns = if s.result == .Void && calls.len() >= 2 && used.contains(0) { arm_written_result(f) } else { 0 }
+    let indirect = returns > 0 && caller_span(w, calls, 0, words, returns).is_some()
+    let spans: Vec<ArmSpan> = []
+    let i: u64 = if indirect { 1 } else { 0 }
+    while i + 1 < words {
+        if !used.contains(i) || !used.contains(i + 1) { i += 1; continue }
+        let span = if evidence.contains((pc, i)) { ArmSpan { first: i, count: 2, wide: true } } else {
+            let .Some(candidate) = caller_span(w, calls, i, words, 0) else { i += 1; continue }
+            let complete = true
+            for k in i..i + candidate.count { if !used.contains(k) || evidence.contains((pc, k)) { complete = false } }
+            if !complete { i += 1; continue }
+            candidate
+        }
+        spans.push(span)
+        i += span.count
+    }
+    if !indirect && spans.is_empty() { return .None }
+    let groups: Vec<LaneGroup> = []
+    let params: Vec<dwarf.Param> = []
+    let records: Vec<dwarf.Record> = []
+    let result = if indirect { arm_record_type(mut records, pc, returns, "result") } else { inferred_arm_type(if s.pair { .Ulong } else { s.result }) }
+    let next: u64 = 0
+    let word: u64 = 0
+    let floats: u64 = 0
+    let skip: u64 = if indirect { 1 } else { 0 }
+    for kind in s.params {
+        let g = LaneGroup { first: word, count: 1, vfp: false, bits: 32 }
+        let t = inferred_arm_type(kind)
+        if kind.is_float() {
+            g = LaneGroup { first: floats, count: 1, vfp: true, bits: kind.bits() }
+            floats += 1
+        } else {
+            word += 1
+            if g.first < skip { continue }
+            if next < spans.len() && spans[next].wide && word == spans[next].first && !used.contains(g.first) { continue }
+            if next < spans.len() && g.first == spans[next].first {
+                g.count = spans[next].count
+                t = if spans[next].wide { inferred_arm_type(.Ulong) } else { arm_record_type(mut records, pc, g.count, "arg$word") }
+                skip = g.first + g.count
+                next += 1
+            }
+        }
+        params.push(dwarf.Param { name: "arg${groups.len() + 1}", type_: t })
+        groups.push(g)
+    }
+    let source = dwarf.Function { name: w.label(pc), result, params, variadic: false }
+    .Some(Aggregate { signature: s.to_owned(), source, inferred: true, groups, records, indirect })
+}
+
+/// Flow known widths back along unchanged argument pairs, not through arbitrary moves
+/// into neighboring argument registers. Each fact enters the worklist at most once.
+priv fn wide_ports(w: World, callers: Map<u64, Vec<(u64, u64)>>) -> Set<(u64, u64)> {
+    let ports: Set<(u64, u64)> = Set.new()
+    for pc in w.finished.keys_view() {
+        let .Some(done) = w.finished.get_view(pc) else { continue }
+        if w.aggregates.get_view(pc) is .Some(agg) {
+            for i in 0..agg.groups.len() {
+                let g = agg.groups[i]
+                if !g.vfp && g.count == 2 && agg.source.params[i].type_.kind != .Record { ports.insert((pc, g.first)) }
+            }
+        } else if !w.declared.contains(pc) {
+            for k in arm_wide_inputs(done.lifted.f, done.lifted.slots).items_view() { ports.insert((pc, k)) }
+            if callers.get_view(pc) is .Some(calls) && calls.len() >= 2 {
+                let count: u64 = 0
+                for a in done.signature.params { if !a.is_float() { count += 1 } }
+                for i in 0..count / 2 {
+                    if caller_span(w, calls, i * 2, count, 0) is .Some(span) && span.wide { ports.insert((pc, i * 2)) }
+                }
+            }
+        }
+    }
+    let work = ports.items()
+    while (try work.pop()).ok() is .Some((pc, k)) {
+        let .Some(calls) = callers.get_view(pc) else { continue }
+        for (from, index) in calls.view_of() {
+            if w.declared.contains(from) { continue }
+            let .Some(caller) = w.finished.get_view(from) else { continue }
+            let f: view ir.Func = caller.lifted.f
+            let slots: view Vec<Slot> = caller.lifted.slots
+            let args: view Vec<u32> = f.calls[index].args
+            if k + 1 >= args.len() { continue }
+            if arm_input(f, slots, args[k]) is .Some(i) && i % 2 == 0 && arm_input(f, slots, args[k + 1]) == .Some(i + 1)
+                && ports.insert((from, i)) { work.push((from, i)) }
+        }
+    }
+    ports
+}
+
+pub fn World.infer_aggregates(mut w: World) {
+    if w.is_exact || w.convention.style != .Aapcs32 { return }
+    let callers: Map<u64, Vec<(u64, u64)>> = Map.new()
+    for pc in w.finished.keys_view() {
+        let .Some(done) = w.finished.get_view(pc) else { continue }
+        for i in 0..done.lifted.f.calls.len() {
+            let .Direct(to) = done.lifted.f.calls[i].callee else { continue }
+            if to == pc || done.lifted.f.calls[i].node == ir.NONE || !w.finished.contains(to) { continue }
+            let list = callers.remove(to) ?? []
+            list.push((pc, i))
+            callers.insert(to, list)
+        }
+    }
+    let evidence = wide_ports(w, callers)
+    for pc in w.finished.keys_view() {
+        if w.declared.contains(pc) || w.debug.functions.contains(pc) || w.aggregates.contains(pc) { continue }
+        let .Some(done) = w.finished.get_view(pc) else { continue }
+        let calls = callers.remove(pc) ?? []
+        if inferred_arm(w, pc, done, calls, evidence) is .Some(agg) { w.aggregates.insert(pc, agg) }
+    }
+}
