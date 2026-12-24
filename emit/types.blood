@@ -103,7 +103,7 @@ pub fn split_address(f: ir.Func, plan: Plan, id: u32) -> Place {
     let n = f.nodes[at]
     if n.is_fixed() { place.offset = n.imm.to_i64(); place.is_global = n.op == .Address; return place }
     if n.op == .Add && f.as_fixed(n.b) is .Some(k) {
-        place.offset = k.to_i64()
+        place.offset = if f.node(n.b).op == .Address { k.to_i64() } else { ir.signed(k, n.bits) }
         place.is_global = f.node(n.b).op == .Address
         at = f.resolve(n.a)
         n = f.nodes[at]
@@ -136,7 +136,7 @@ priv fn index_score(f: ir.Func, plan: Plan, id: u32) -> u64 {
 
 /// One access through a pointer.
 @derive(Copy)
-priv struct Access { bits: u8, sort: Sort, offset: i64, scale: u64 }
+priv struct Access { bits: u8, sort: Sort, value: u32, offset: i64, scale: u64 }
 
 priv struct Evidence { signed: u64, unsigned: u64, floating: bool, pointer: bool, text: bool, accesses: Vec<Access> }
 
@@ -167,11 +167,11 @@ priv fn Inference.vote(mut inf: Inference, plan: Plan, id: u32, is_signed: bool)
     if inf.at(plan, id) is .Some(v) { if is_signed { inf.evidence[v].signed += 1 } else { inf.evidence[v].unsigned += 1 } }
 }
 
-priv fn Inference.access(mut inf: Inference, f: ir.Func, plan: Plan, addr: u32, bits: u8, sort: Sort) {
+priv fn Inference.access(mut inf: Inference, f: ir.Func, plan: Plan, addr: u32, value: u32, sort: Sort) {
     let place = split_address(f, plan, addr)
     if place.base == ir.NONE || plan.roles[place.base] == .Index { return }
     if inf.at(plan, place.base) is .Some(v) {
-        inf.evidence[v].accesses.push(Access { bits, sort, offset: place.offset, scale: if place.index == ir.NONE { 0 } else { place.scale } })
+        inf.evidence[v].accesses.push(Access { bits: f.nodes[value].bits, sort, value, offset: place.offset, scale: if place.index == ir.NONE { 0 } else { place.scale } })
     }
 }
 
@@ -204,8 +204,8 @@ priv fn element_of(accesses: Vec<Access>) -> (Sort, u8) {
     (if sort == .Void { .Int } else { sort }, bits)
 }
 
-/// The type of each variable in `plan`.
-pub fn infer_types(f: ir.Func, plan: Plan, w: lift.World) -> Vec<Type> {
+/// The type of each variable in `plan`, and the local views of record pointers.
+priv fn infer_types(f: ir.Func, plan: Plan, w: lift.World, hints: Prototypes, addr: u64, slots: Vec<lift.Slot>) -> (Vec<Type>, Records) {
     let inf = Inference { evidence: [] }
     for _ in plan.variables { inf.evidence.push(Evidence { signed: 0, unsigned: 0, floating: false, pointer: false, text: false, accesses: [] }) }
     let users = f.users(plan.live)
@@ -222,7 +222,7 @@ pub fn infer_types(f: ir.Func, plan: Plan, w: lift.World) -> Vec<Type> {
             .IntToFloat if n.imm == 1 => inf.vote(plan, a, false)
             .Sar | .Sext | .IntToFloat => inf.vote(plan, a, true)
             .Shr | .Zext => inf.vote(plan, a, false)
-            .Load => inf.access(f, plan, a, n.bits, sort_of_value(f, plan, users, id))
+            .Load => inf.access(f, plan, a, id, sort_of_value(f, plan, users, id))
             .Call => {
                 if f.calls[n.imm].callee is .Direct(to) && w.signature(to) is .Some(s) {
                     let ints: u64 = 0
@@ -241,22 +241,22 @@ pub fn infer_types(f: ir.Func, plan: Plan, w: lift.World) -> Vec<Type> {
         for s in b.stmts {
             if s is .Store { addr, value } {
                 let v = f.resolve(value)
-                inf.access(f, plan, addr, f.nodes[v].bits, if plan.floating[v] { .Float } else { .Void })
+                inf.access(f, plan, addr, v, if plan.floating[v] { .Float } else { .Void })
             }
         }
     }
     let out: Vec<Type> = []
     for v in 0..plan.variables.len() {
-        let e = inf.evidence[v]
+        let e: view Evidence = inf.evidence[v]
         let bits = plan.variables[v].bits
         out.push(if e.floating && bits >= 32 {
             float_type(bits)
-        } else if bits == 64 && e.accesses.len() > 0 {
+        } else if bits == f.word && e.accesses.len() > 0 {
             let (of, size) = element_of(e.accesses)
             if e.text && size == 8 { pointer_to(.Int, 8) } else { pointer_to(of, size) }
-        } else if bits == 64 && e.text {
+        } else if bits == f.word && e.text {
             pointer_to(.Int, 8)
-        } else if bits == 64 && e.pointer {
+        } else if bits == f.word && e.pointer {
             pointer_to(.Void, 0)
         } else if bits == 1 || e.unsigned > e.signed {
             uint_type(bits)
@@ -264,8 +264,26 @@ pub fn infer_types(f: ir.Func, plan: Plan, w: lift.World) -> Vec<Type> {
             int_type(bits)
         })
     }
+    if !w.is_exact {
+        for v in 0..plan.variables.len() {
+            if !out[v].is_integer() || out[v].bits != f.word { continue }
+            for id in plan.variables[v].members {
+                let n = f.nodes[id]
+                if n.op == .Input && parameter_index(w.convention, slots, n.imm) is .Some(k) && k < 100 {
+                    out[v] = hints.refine(addr, k, f.word, out[v])
+                } else if n.op == .Call && f.calls[n.imm].callee is .Direct(to) {
+                    out[v] = hints.result(to, f.word, out[v])
+                }
+            }
+        }
+    }
     spread_pointers(f, plan, mut out)
-    out
+    if w.is_exact { return (out, Records.new()) }
+    let records = inf.records(f, plan, users, out)
+    // The view is local to this definition. Callers just see a pointer, and
+    // additions still go through pointer_sum's byte-addressed path.
+    for v in records.layouts.keys_view() { out[v] = Type { bits: f.word, ..pointer_to(.Void, 0) } }
+    (out, records)
 }
 
 /// Gives a pointer's type to the variables it is copied to, compared with or computed from.
@@ -277,6 +295,7 @@ priv fn spread_pointers(f: ir.Func, plan: Plan, mut types: Vec<Type>) {
         let n = f.nodes[i]
         let (left, right): (u32, Vec<u32>) = match n.op {
             .Phi => (id, f.operands(id))
+            .Select if plan.is_named(id) => (id, [f.resolve(n.b), f.resolve(n.c)])
             .Add if plan.is_named(id) => (id, [base_inside(f, plan, id)])
             .Eq | .Ne | .Ult | .Ule => (f.resolve(n.a), [f.resolve(n.b)])
             _ => continue
@@ -296,7 +315,7 @@ priv fn spread_pointers(f: ir.Func, plan: Plan, mut types: Vec<Type>) {
             for (from, to) in [(x, y), (y, x)] {
                 if is_index[to] { continue }
                 if types[from].sort != .Pointer || types[from].of == .Void { continue }
-                let open = types[to].bits == 64 && (types[to].is_integer() || (types[to].sort == .Pointer && types[to].of == .Void))
+                let open = types[to].bits == f.word && (types[to].is_integer() || (types[to].sort == .Pointer && types[to].of == .Void))
                 if open { types[to] = types[from]; changed = true }
             }
         }
@@ -306,7 +325,7 @@ priv fn spread_pointers(f: ir.Func, plan: Plan, mut types: Vec<Type>) {
 
 /// The named value that an address is counted from, or `NONE`.
 priv fn base_of(f: ir.Func, plan: Plan, id: u32) -> u32 {
-    if f.nodes[id].bits != 64 { return ir.NONE }
+    if f.nodes[id].bits != f.word { return ir.NONE }
     if plan.is_named(id) { id } else { base_inside(f, plan, id) }
 }
 

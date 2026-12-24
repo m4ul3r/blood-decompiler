@@ -11,6 +11,7 @@ blood build -o /tmp/bloodcomp
 /tmp/bloodcomp funcs FILE                  # also finds functions in stripped files
 /tmp/bloodcomp disasm FILE [NAME...]       # x86-64 with AVX-512, and ARM64; NAME can be an address
 /tmp/bloodcomp decompile FILE [NAME...]    # for reading
+/tmp/bloodcomp fragments FILE [NAME...]    # individual C definitions with addresses and local externs
 /tmp/bloodcomp unit FILE [NAME...]         # one C file that compiles, with all data
 /tmp/bloodcomp ir FILE NAME...             # the form in between, for debugging
 ```
@@ -67,6 +68,33 @@ tools/rebuild.py /tmp/bloodcomp ROOT/usr/bin/xxd -o /tmp/xxd --root ROOT --run '
 not). Only the second kind is a bug to chase. `--builds` takes other compilers and options, for
 example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
 Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no model.
+
+## DecBench
+
+Use the [external sample kit](https://github.com/Noelo-Lab/decbench#compete-externally).
+The kit includes malware. Never run its binaries. Use a fresh unpacked kit:
+
+```sh
+kit=decbench-evalkit-sample-set
+tools/evalkit.py /tmp/bloodcomp "$kit"
+python3 "$kit/package.py"
+```
+
+Only the stripped binaries and public addresses go to `bloodcomp`. It emits `fragments`:
+each function has an address marker and declares the other functions, unknown inputs and
+data it refers to. These are for analysis and recompilation in isolation, not linking.
+`local_` names give the distance below the entry stack pointer in hex. Check the notes
+and `UNMODELLED` markers: coverage and successful compilation do not imply correctness.
+
+For a local comparison install DecBench and its Rust Joern parser, GCC and
+`arm-none-eabi-gcc`. Use a matching [dataset](https://huggingface.co/datasets/noelo-lab/decbench-dataset)
+download with `configs/sample-set/manifest.json`, `binaries/` and `pipeline_data/source_cfgs/`.
+Scoring is a separate step; it uses the published graphs (not rebuilt translation units)
+and DecBench's text-only type matching. Missing targets do not earn points.
+
+```sh
+tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
+```
 
 ## Decisions
 
@@ -127,9 +155,12 @@ Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no
   and single-precision VFP including hard-float parameters. Double precision, DSP extensions, ARM state, dynamic linking
   and `unit` rebuilding for this target are not supported. In stripped code, supply the
   function entry address if there is no symbol, unwind entry or direct call to it.
-- Structures are not recovered: fields appear as `*(int32_t *)(p + 24)`. Names of variables are
-  `v1`, `v2`.
+- `decompile` and `fragments` show local structure views for non-overlapping fields of
+  different widths or types at fixed offsets. Offsets are in bytes. Ambiguous accesses,
+  arrays and exact `unit` output keep ordinary pointer arithmetic.
 - C++ exceptions: landing pads are not connected to the code that throws.
 - Statically linked programs do not rebuild (`busybox`: `main` is not found).
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
+- Large functions keep many `goto`s: where a store or call is shared by exits from nested loops or
+  switches, removing the jump would need a copy of it or a flag.

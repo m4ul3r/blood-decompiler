@@ -1,0 +1,319 @@
+/// Recover pointer types across direct calls after the ABI has settled. This
+/// does not change which words a call passes, or which registers it clobbers.
+namespace emit
+
+/// An integer argument in ABI order, or the integer result of a function.
+@derive(Copy, Eq, Hash)
+priv struct Port { addr: u64, index: u64 }
+priv const RESULT: u64 = std.u64.MAX
+
+/// An opaque pointer can acquire a pointee later. Conflicting observations
+/// cannot: a record accessed at several widths is not an array of any one of them.
+@derive(Copy, Eq)
+priv enum Pointer { Opaque, Field(u8), Element(Type), Mixed }
+
+pub struct Prototypes {
+    priv known: Map<Port, Pointer>
+    priv narrow: Map<u64, Type> = Map.new()
+    priv defined: Map<u64, Vec<Type>> = Map.new()
+}
+
+priv fn meet(a: Pointer, b: Pointer) -> Pointer {
+    if a == b || b == .Opaque { return a }
+    if a == .Opaque { return b }
+    // A displaced access by itself does not establish an array element.
+    // It can, however, rule one out when the observed widths disagree.
+    if a is .Field(bits) && b is .Element(t) && t.of_bits == bits { return b }
+    if b is .Field(bits) && a is .Element(t) && t.of_bits == bits { return a }
+    .Mixed
+}
+
+priv fn Prototypes.observe(mut p: Prototypes, port: Port, fact: Pointer) -> bool {
+    let value = fact
+    if p.known.get_cloned(port) is .Some(old) {
+        value = meet(old, fact)
+        if value == old { return false }
+    }
+    p.known.insert(port, value)
+    true
+}
+
+/// Never reinterpret a narrow integer, floating-point value or aggregate.
+fn Prototypes.refine(p: Prototypes, addr: u64, index: u64, word: u8, original: Type) -> Type {
+    if !original.is_integer() || original.bits != word || p.known.len() == 0 { return original }
+    let .Some(fact) = p.known.get_cloned(Port { addr, index }) else { return original }
+    let t = if fact is .Element(element) { element } else { pointer_to(.Void, 0) }
+    Type { bits: word, ..t }
+}
+
+/// An explicitly emitted callee has stronger local evidence than the raw
+/// signature used by its callers while lifting.
+pub fn Prototypes.remember(mut p: Prototypes, ready: Prepared) {
+    let params: Vec<Type> = Vec.with_capacity(ready.params.len())
+    for i in 0..ready.params.len() {
+        let v = ready.params[i]
+        params.push(if v == ir.NONE.to_u64() { type_of_kind(ready.signature.params[i]) } else { ready.types[v] })
+    }
+    p.defined.insert(ready.fun.addr, move params)
+}
+
+pub fn Prototypes.parameter(p: Prototypes, addr: u64, position: u64, integer: u64, word: u8, original: Type) -> Type {
+    if p.defined.get_view(addr) is .Some(params) && position < params.len() { return params[position] }
+    p.refine(addr, integer, word, original)
+}
+
+/// A pointer use is stronger evidence than a partial register write.
+fn Prototypes.narrow_result(p: Prototypes, addr: u64) -> Option<Type> {
+    let t = p.narrow.get_cloned(addr)?
+    if p.known.contains(Port { addr, index: RESULT }) { .None } else { .Some(t) }
+}
+
+fn Prototypes.result(p: Prototypes, addr: u64, word: u8, original: Type) -> Type {
+    if original.is_integer() && p.narrow_result(addr) is .Some(t) { return t }
+    p.refine(addr, RESULT, word, original)
+}
+
+/// A use of a parameter or call result without loss of bits. An index or
+/// displacement is not itself a pointer. For sums of two unscaled registers
+/// there is no way to choose, so do not export the local printer's guess.
+priv fn source(w: lift.World, lifted: lift.Lifted, addr: u64, raw: u32) -> Option<Port> {
+    let c = w.convention
+    let f: view ir.Func = lifted.f
+    let n = f.node(raw)
+    if n.bits != c.word { return .None }
+    if n.op == .Input {
+        if c.int_index(n.imm) is .Some(index) { return .Some(Port { addr, index }) }
+        if n.imm >= lift.SLOTS.to_u64() && n.imm - lift.SLOTS.to_u64() < lifted.slots.len() {
+            let slot = lifted.slots[n.imm - lift.SLOTS.to_u64()]
+            if c.stack_index(slot.offset) is .Some(k) { return .Some(Port { addr, index: c.int_count + k }) }
+        }
+    }
+    if n.op == .Call && f.calls[n.imm].callee is .Direct(to) && w.found.get_view(to) is .Some(s) && !s.pair && !s.result.is_float() && s.result.bits() == c.word {
+        return .Some(Port { addr: to, index: RESULT })
+    }
+    .None
+}
+
+priv fn Prototypes.access(mut p: Prototypes, w: lift.World, lifted: lift.Lifted, addr: u64, at: u32, bits: u8, observed: Sort) {
+    let valid = observed != .Void && (bits == 8 || bits == 16 || bits == 32 || bits == 64)
+    let fact = if valid { Pointer.Element(pointer_to(observed, bits)) } else { Pointer.Mixed }
+    let f: view ir.Func = lifted.f
+    let base = at
+    let n = f.node(base)
+    if n.op == .Add && f.as_const(n.b) is .Some(k) {
+        base = n.a
+        n = f.node(base)
+        if k != 0 && valid {
+            fact = if k % (bits.to_u64() / 8) == 0 { Pointer.Field(bits) } else { Pointer.Mixed }
+        }
+    }
+    if n.op == .Add {
+        let a = f.node(n.a)
+        let b = f.node(n.b)
+        let left = a.op == .Mul || a.op == .Zext || a.op == .Sext
+        let right = b.op == .Mul || b.op == .Zext || b.op == .Sext
+        if left == right { return }
+        base = if left { n.b } else { n.a }
+        let index = if left { a } else { b }
+        let scale = if index.op == .Mul { f.as_const(index.b) ?? 0 } else { 1 }
+        if scale != bits.to_u64() / 8 { fact = .Mixed }
+    }
+    let .Some(port) = source(w, lifted, addr, base) else { return }
+    let _ = p.observe(port, fact)
+}
+
+/// Classify loads by their live uses. Conflicting uses of the same bit
+/// pattern are evidence against a specific pointee, independent of order.
+priv fn load_types(f: ir.Func, live: Vec<bool>) -> Map<u32, Sort> {
+    let numeric: Map<u32, Sort> = Map.new()
+    for i in 0..f.nodes.len() {
+        if !live[i] { continue }
+        let n = f.nodes[i]
+        let sort: Sort = match n.op {
+            .Fadd | .Fsub | .Fmul | .Fdiv | .Fmin | .Fmax | .Fsqrt | .Fma | .Fround | .Fneg | .Fabs
+                | .FloatCast | .FloatToInt | .Feq | .Flt | .Fle | .Funordered => .Float
+            .Zext | .Shr | .Udiv | .Urem | .Ult | .Ule => .Uint
+            .Sext | .Sar | .Sdiv | .Srem | .Slt | .Sle => .Int
+            .IntToFloat => if n.imm == 1 { .Uint } else { .Int }
+            _ => continue
+        }
+        // The sign of the shifted word says nothing about the shift count.
+        let b = if n.op == .Shr || n.op == .Sar { ir.NONE } else { n.b }
+        for raw in [n.a, b, n.c] {
+            if raw == ir.NONE { continue }
+            let id = f.resolve(raw)
+            if f.nodes[id].op != .Load { continue }
+            let old = numeric.get_cloned(id) ?? sort
+            numeric.insert(id, if old == sort { sort } else { .Void })
+        }
+    }
+    numeric
+}
+
+/// Fixed and format-directed parameters use the same integer argument stream.
+/// In particular, scanf destinations and %p/%n are pointers, not strings.
+priv fn Prototypes.arguments(mut p: Prototypes, w: lift.World, lifted: lift.Lifted, addr: u64, call: ir.Call, first: u64, kinds: [abi.Kind]) -> u64 {
+    let k = first
+    for kind in kinds {
+        if kind.is_float() { continue }
+        if k >= call.args.len() { break }
+        if (kind == .Pointer || kind == .Text) && source(w, lifted, addr, call.args[k]) is .Some(arg) {
+            p.observe(arg, if kind == .Text { .Element(pointer_to(.Int, 8)) } else { .Opaque })
+        }
+        k += 1
+    }
+    k
+}
+
+/// An address passed at a fixed position can identify a parameter that the
+/// callee only forwards or saves. A nonzero integer literal in the same slot
+/// rules out this inference, in either visitation order. Null is neutral.
+priv fn supplied(w: lift.World, f: ir.Func, port: Port, id: u32, mut facts: Map<Port, Option<Pointer>>) {
+    let n = f.node(id)
+    if n.bits != w.convention.word { return }
+    let fact = match n.op {
+        .Frame => Pointer.Opaque
+        .Address => if w.clear_text_at(n.imm).is_some() { Pointer.Element(pointer_to(.Int, 8)) } else { Pointer.Opaque }
+        .Const if n.imm != 0 => { facts.insert(port, .None); return }
+        .Call => {
+            let .Direct(to) = f.calls[n.imm].callee else { return }
+            if w.found.contains(to) { return }
+            let .Some(sig) = w.signature(to) else { return }
+            match sig.result {
+                .Text => Pointer.Element(pointer_to(.Int, 8))
+                .Pointer => Pointer.Opaque
+                _ => return
+            }
+        }
+        _ => return
+    }
+    let .Some(old) = facts.get_cloned(port) ?? Option.Some(Pointer.Opaque) else { return }
+    facts.insert(port, .Some(meet(old, fact)))
+}
+
+/// Transfer requirements from formal parameters to actual arguments. Results
+/// flow the other way: returning the very same word forwards its type.
+priv fn Prototypes.collect(mut p: Prototypes, w: lift.World, addr: u64, lifted: lift.Lifted, mut links: Map<Port, Vec<Port>>, mut facts: Map<Port, Option<Pointer>>) {
+    let f: view ir.Func = lifted.f
+    let live = f.live()
+    let numeric = load_types(f, live)
+    let returned = Option<u32>.None
+    let agrees = true
+    for b in f.blocks {
+        for s in b.stmts {
+            if s is .Store { addr: at, value } {
+                let n = f.node(value)
+                let number = n.makes_number() || (n.op == .CallExtra && ir.extra_of(n) == .Float)
+                p.access(w, lifted, addr, at, n.bits, if number { .Float } else { .Int })
+            }
+        }
+        if b.end is .Return { value, .. } && value != ir.NONE && !f.is_const(value, 0) {
+            let id = f.resolve(value)
+            if returned is .Some(other) && other != id { agrees = false }
+            returned = .Some(id)
+        }
+    }
+    for i in 0..f.nodes.len() {
+        if !live[i] { continue }
+        let n = f.nodes[i]
+        if n.op == .Load { p.access(w, lifted, addr, n.a, n.bits, numeric.get_cloned(i.to_u32()) ?? .Int) }
+        if n.op != .Call { continue }
+        let call: view ir.Call = f.calls[n.imm]
+        let .Direct(to) = call.callee else { continue }
+        if w.found.get_view(to) is .Some(sig) {
+            let k: u64 = 0
+            for kind in sig.params {
+                if kind.is_float() { continue }
+                if k >= call.args.len() { break }
+                if kind.bits() == w.convention.word && (k >= w.convention.int_count || (sig.ignored >> k) & 1 == 0) {
+                    let formal = Port { addr: to, index: k }
+                    if source(w, lifted, addr, call.args[k]) is .Some(arg) { links.push_entry(formal, arg) }
+                    else { supplied(w, f, formal, call.args[k], mut facts) }
+                }
+                k += 1
+            }
+            continue
+        }
+        let .Some(sig) = w.signature(to) else { continue }
+        let k = p.arguments(w, lifted, addr, call, 0, sig.params)
+        if sig.format > 0 && sig.format.to_u64() <= k && f.as_fixed(call.args[sig.format - 1]) is .Some(at) && w.text_at(at) is .Some(format) && abi.format_arguments(format, sig.scans) is .Some(kinds) {
+            let _ = p.arguments(w, lifted, addr, call, k, kinds)
+        }
+    }
+    if agrees && returned is .Some(id) {
+        let result = Port { addr, index: RESULT }
+        if source(w, lifted, addr, id) is .Some(port) { links.push_entry(port, result) }
+        else if f.nodes[id].op == .Address { let _ = p.observe(result, .Opaque) }
+        else if f.nodes[id].op == .Call && f.calls[f.nodes[id].imm].callee is .Direct(to) && w.signature(to) is .Some(s) {
+            if s.result == .Pointer { let _ = p.observe(result, .Opaque) }
+            if s.result == .Text { let _ = p.observe(result, .Element(pointer_to(.Int, 8))) }
+        }
+    }
+}
+
+/// Work on the finished IR while all callees are still available. The facts
+/// are monotone, including around recursion; a cycle is not evidence by itself.
+pub fn prototypes(w: lift.World) -> Prototypes {
+    let p = Prototypes { known: Map.new() }
+    if w.is_exact { return p }
+    p.narrow = narrow_results(w)
+    let links: Map<Port, Vec<Port>> = Map.new()
+    let facts: Map<Port, Option<Pointer>> = Map.new()
+    w.finished.for_each { addr, finished => p.collect(w, addr, finished.lifted, mut links, mut facts) }
+    facts.for_each { port, fact => if fact is .Some(value) { let _ = p.observe(port, value) } }
+    p.spread(links)
+    p
+}
+
+priv fn Prototypes.spread(mut p: Prototypes, links: Map<Port, Vec<Port>>) {
+    let work = [port for port in links.keys_view() if p.known.contains(port)]
+    while (try work.pop()).ok() is .Some(from) {
+        let .Some(fact) = p.known.get_cloned(from) else { continue }
+        let .Some(targets) = links.get_view(from) else { continue }
+        for to in targets.view_of() { if p.observe(to, fact) { work.push(to) } }
+    }
+}
+
+test "a floating conversion and an integer use of one load do not pick a type by order" {
+    for first in [false, true] {
+        let f = ir.Func.new()
+        let base = f.input(1, 64)
+        let value = f.load(base, 32)
+        if first { let _ = f.zext(64, value) }
+        let _ = f.convert(.FloatCast, 64, value, false)
+        if !first { let _ = f.zext(64, value) }
+        let more = f.load(base, 32)
+        let _ = f.convert(.FloatCast, 64, more, false)
+        let numeric = load_types(f, Vec.filled(f.nodes.len(), true))
+        assert numeric.get(value)? == .Void && numeric.get(more)? == .Float
+    }
+}
+
+test "a mixed-width pointer stays opaque even after seeing a third use" {
+    let a = Pointer.Element(pointer_to(.Int, 32))
+    let b = Pointer.Element(pointer_to(.Int, 8))
+    assert meet(.Opaque, a) == a
+    assert meet(a, .Opaque) == a
+    assert meet(meet(a, b), a) == .Mixed
+    assert meet(b, meet(a, a)) == .Mixed
+    assert meet(.Field(32), a) == a
+    assert meet(b, .Field(32)) == .Mixed
+    assert meet(.Field(32), .Field(16)) == .Mixed
+}
+
+test "recursive calls transmit but cannot invent a pointer or widen a narrow argument" {
+    let caller = Port { addr: 10, index: 1 }
+    let callee = Port { addr: 20, index: 0 }
+    let links: Map<Port, Vec<Port>> = Map.new()
+    links.insert(caller, [callee])
+    links.insert(callee, [caller, Port { addr: 10, index: RESULT }])
+    let p = Prototypes { known: Map.new() }
+    p.spread(links)
+    assert p.result(10, 64, int_type(64)) == int_type(64)
+    p.observe(callee, .Element(pointer_to(.Int, 16)))
+    p.spread(links)
+    assert p.refine(10, 1, 64, int_type(64)) == pointer_to(.Int, 16)
+    assert p.refine(10, 1, 64, int_type(32)) == int_type(32)
+    assert p.result(10, 32, int_type(32)).bits == 32
+    assert p.result(10, 32, int_type(32)).of_bits == 16
+}

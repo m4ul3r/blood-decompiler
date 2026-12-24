@@ -1,0 +1,144 @@
+/// Recover the C result after the ABI has settled. A caller can depend on more
+/// of a register than the source language promises, so never change the lift.
+namespace emit
+
+@derive(Copy)
+pub struct NarrowResult {
+    bits: u8
+    /// A masked integer or an ambiguous partial write needs a matching reader.
+    needs_reader: bool
+}
+
+/// A predicate occupies a byte at the call boundary, not just one bit.
+pub fn NarrowResult.observed(r: NarrowResult, used: u64) -> Option<Type> {
+    if r.needs_reader && used == 0 { return .None }
+    let width = if r.bits == 1 { 8 } else { r.bits }
+    if used & ~ir.mask(width) != 0 { return .None }
+    .Some(uint_type(r.bits))
+}
+
+/// Check every alternative, including values that meet before the return.
+/// Constants can agree with a width, but cannot establish one by themselves.
+priv fn narrow_candidate(f: ir.Func, is_x86: bool) -> Option<NarrowResult> {
+    let work: Vec<u32> = []
+    for b in f.blocks {
+        if b.end is .Return { value, .. } {
+            if value == ir.NONE { return .None }
+            work.push(value)
+        }
+    }
+    let seen: Set<u32> = Set.new()
+    let effects: Vec<bool> = []
+    let width: u8 = 0
+    let has_condition = false
+    let is_boolean = true
+    let needs_reader = false
+    let largest: u64 = 0
+    while (try work.pop()).ok() is .Some(raw) {
+        let id = f.resolve(raw)
+        if !seen.insert(id) { continue }
+        let n = f.nodes[id]
+        match n.op {
+            .Undef => return .None
+            .Phi => for arg in f.phis[n.imm].args { work.push(arg) }
+            .Select => { work.push(n.b); work.push(n.c) }
+            .Zext => work.push(n.a)
+            .Const => if n.imm > largest { largest = n.imm }
+            .Insert => {
+                let bits = f.node(n.b).bits
+                if !is_x86 || n.imm != 0 || (bits != 8 && bits != 16) || (width != 0 && width != bits) { return .None }
+                width = bits
+                // A reserved low field, another partial write, or a fixed tag
+                // is evidence of packing, not a stale register.
+                let base = f.node(n.a)
+                if base.is_fixed() || base.op == .Insert || (f.possible_bits(n.a, 4) & ir.mask(bits)) == 0 { return .None }
+                // Without a reader, only discard a temporary that already had
+                // another purpose, e.g. computing an earlier branch condition.
+                if effects.len() == 0 { effects = f.needed(false, false, false) }
+                if !effects[f.resolve(n.a)] || f.nodes[f.bare(n.a)].op == .Input { needs_reader = true }
+                work.push(n.b)
+            }
+            _ if n.bits == 1 => has_condition = true
+            _ if n.bits == 8 || n.bits == 16 => {
+                if width != 0 && width != n.bits { return .None }
+                width = n.bits
+                is_boolean = false
+            }
+            _ => return .None
+        }
+    }
+    if has_condition && is_boolean && largest <= 1 && width <= 8 { return .Some(NarrowResult { bits: 1, needs_reader }) }
+    if width == 0 || largest > ir.mask(width) { return .None }
+    .Some(NarrowResult { bits: width, needs_reader: true })
+}
+
+/// `return other()` alone doesn't mean the caller read every bit. Transfer
+/// demand across such edges, keeping full width at unknown entry points.
+priv fn forwarders(w: lift.World) -> Map<u64, Vec<u64>> {
+    let edges: Map<u64, Vec<u64>> = Map.new()
+    w.finished.for_each { addr, done =>
+        if !w.callers.contains(addr) || done.signature.pair || done.signature.place != 0 || !type_of_kind(done.signature.result).is_integer() { return }
+        let f: view ir.Func = done.lifted.f
+        if f.calls.is_empty() { return }
+        for block in f.blocks {
+            let .Return { value, .. } = block.end else { continue }
+            if f.forwarded_call(value) is .Some(to) { edges.push_entry(addr, to) }
+        }
+    }
+    edges
+}
+
+/// Local uses include stores and passed-on arguments. A cycle of wrappers
+/// cannot invent a reader; propagate only bits actually observed somewhere.
+fn narrow_results(w: lift.World) -> Map<u64, Type> {
+    let choices: Map<u64, NarrowResult> = Map.new()
+    w.finished.for_each { addr, done =>
+        let s: view abi.Signature = done.signature
+        if !s.pair && s.place == 0 && type_of_kind(s.result).is_integer() && narrow_candidate(done.lifted.f, w.image.machine == .X86) is .Some(r) && r.bits < s.result.bits() && w.label(addr) != "main" {
+            choices.insert(addr, r)
+        }
+    }
+    let out: Map<u64, Type> = Map.new()
+    if choices.len() == 0 { return out }
+    let edges = forwarders(w)
+    let uses: Map<u64, u64> = Map.new()
+    w.finished.for_each { addr, done =>
+        let f: view ir.Func = done.lifted.f
+        let wanted: Vec<u64> = []
+        for call in f.calls {
+            let .Direct(to) = call.callee else { continue }
+            if call.node == ir.NONE || (!choices.contains(to) && !edges.contains(to)) { continue }
+            if wanted.len() == 0 { wanted = ir.demanded(f, [], !edges.contains(addr)) }
+            let used = wanted[f.resolve(call.node)]
+            if used == 0 { continue }
+            let all = (uses.get_cloned(to) ?? 0) | used
+            uses.insert(to, all)
+        }
+    }
+    let work = [addr for addr in edges.keys_view() if uses.contains(addr)]
+    while (try work.pop()).ok() is .Some(addr) {
+        let bits = uses.get_cloned(addr) ?? 0
+        let .Some(targets) = edges.get_view(addr) else { continue }
+        for to in targets.view_of() {
+            let was = uses.get_cloned(to) ?? 0
+            if (was | bits) == was { continue }
+            uses.insert(to, was | bits)
+            if edges.contains(to) { work.push(to) }
+        }
+    }
+    choices.for_each { addr, r =>
+        if r.observed(uses.get_cloned(addr) ?? 0) is .Some(t) { out.insert(addr, t) }
+    }
+    out
+}
+
+/// Drop the unused part before planning expressions. In particular, converting
+/// the *whole* register to C bool would turn stale upper bits into true.
+fn narrow_returns(mut f: ir.Func, bits: u8) {
+    for b in 0..f.blocks.len() {
+        let .Return { value, float, high, rest } = f.blocks[b].end else { continue }
+        let low = f.trunc(if bits == 1 { 8 } else { bits }, value)
+        let result = if bits == 1 { f.trunc(1, low) } else { low }
+        f.blocks[b].end = .Return { value: result, float, high, rest }
+    }
+}
