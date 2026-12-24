@@ -11,7 +11,7 @@ pub struct Section { pub name: str, pub addr: u64, pub size: u64, pub offset: u6
 /// Whether variables can be in the section called `name`. The others are for the loader, or for
 /// unwinding the stack.
 priv fn is_for_variables(name: str) -> bool {
-    for start in [".tdata", ".eh_frame", ".gcc_except_table", ".dynamic", ".dynsym", ".dynstr", ".got", ".init_array", ".fini_array", ".preinit_array", ".interp", ".note", ".gnu", ".rel", ".hash"] { if name.starts_with(start) { return false } }
+    for start in [".tdata", ".eh_frame", ".gcc_except_table", ".dynamic", ".dynsym", ".dynstr", ".got", ".init_array", ".fini_array", ".preinit_array", ".interp", ".note", ".gnu", ".rel", ".hash", ".ARM"] { if name.starts_with(start) { return false } }
     true
 }
 
@@ -41,7 +41,7 @@ pub struct Function {
 
 /// The processors whose code this program knows.
 @derive(Copy, Eq)
-pub enum Machine { X86, Arm64 }
+pub enum Machine { X86, Arm64, Arm32 }
 
 /// A parsed executable.
 pub struct Image {
@@ -68,6 +68,11 @@ pub struct Image {
     /// Where code is, as `start..end`.
     priv code: Vec<(u64, u64)>
     pub thread_data: Option<ThreadData>
+    /// Where the instruction set changes in 32-bit ARM code, or where data begins and ends. Each entry
+    /// holds up to the next one. `Image.mode_at` looks things up here.
+    pub modes: Vec<(u64, Mode)>
+    /// Functions of 32-bit ARM take numbers in registers of the floating-point unit, and not in general ones.
+    pub passes_floats: bool
     /// It starts on its own, rather than being loaded by another program.
     pub is_program: bool
     /// Where exceptions go. See `Image.call_site_at` and `Image.pushed_at`, for which these are sorted.
@@ -87,6 +92,8 @@ priv const SHT_RELA: u32 = 4
 /// Slots that only need the load address, in a compressed form.
 priv const SHT_RELR: u32 = 19
 priv const SHT_NOBITS: u32 = 8
+priv const SHT_REL: u32 = 9
+priv const EF_ARM_HARD_FLOAT: u32 = 0x400
 priv const SHT_DYNSYM: u32 = 11
 priv const SHT_VERSIONS: u32 = 0x6fff_ffff
 pub const STT_INDIRECT: u8 = 10
@@ -98,16 +105,19 @@ priv const PT_GNU_RELRO: u32 = 0x6474e552
 priv const ET_EXEC: u16 = 2
 priv const STT_TLS: u8 = 6
 
-/// Reads an ELF executable or shared library for x86-64 or ARM64.
+/// Reads an ELF executable or shared library for x86-64, ARM64 or 32-bit ARM.
 pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
-    let .Some(elf) = binfmt.parse_elf64(bytes) else { fail Unsupported { reason: "not a 64-bit little-endian ELF file" } }
-    let machine: Machine = if elf.ehdr.e_machine == binfmt.EM_X86_64 { .X86 } else if elf.ehdr.e_machine == binfmt.EM_AARCH64 { .Arm64 } else { fail Unsupported { reason: "only x86-64 and ARM64 are supported" } }
+    if is_big_endian(bytes) { fail Unsupported { reason: "big-endian files are not supported" } }
+    let is_narrow = is_narrow(bytes)
+    let .Some(elf) = if is_narrow { parse_elf32(bytes) } else { binfmt.parse_elf64(bytes) } else { fail Unsupported { reason: "not an ELF file, or a damaged one" } }
+    let kind = elf.ehdr.e_machine
+    let machine: Machine = if !is_narrow && kind == binfmt.EM_X86_64 { .X86 } else if !is_narrow && kind == binfmt.EM_AARCH64 { .Arm64 } else if is_narrow && kind == EM_ARM { .Arm32 } else { fail Unsupported { reason: "only x86-64, ARM64 and 32-bit ARM are supported" } }
     if elf.ehdr.e_type == binfmt.ET_REL { fail Unsupported { reason: "relocatable object files are not supported, link it first" } }
     let segments: Vec<Segment> = []
     let relro: (u64, u64) = (0, 0)
     let thread_data = Option<ThreadData>.None
     let thread_names: Vec<(u64, str)> = []
-    for s in elf.shdrs { if s.sh_type == SHT_DYNSYM { read_thread_names(bytes, elf, s, mut thread_names) } }
+    for s in elf.shdrs { if s.sh_type == SHT_DYNSYM { read_thread_names(machine, bytes, elf, s, mut thread_names) } }
     let is_program = elf.ehdr.e_type == ET_EXEC
     for p in elf.phdrs {
         if p.p_type == PT_GNU_RELRO { relro = (p.p_vaddr, p.p_vaddr.wrapping_add(p.p_memsz)) }
@@ -134,27 +144,40 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     let symbols: Vec<Symbol> = []
     let indirect: Vec<Indirect> = []
     let old: Vec<(bool, u64)> = []
+    let marks = Marks { modes: [], starts: [] }
     for k in 0..elf.shdrs.len() {
         let s = elf.shdrs[k]
-        if s.sh_type == SHT_SYMTAB || s.sh_type == SHT_DYNSYM { read_symbols(bytes, elf, k, mut symbols, mut indirect, mut old) }
+        if s.sh_type == SHT_SYMTAB || s.sh_type == SHT_DYNSYM { read_symbols(machine, bytes, elf, k, mut symbols, mut indirect, mut old, mut marks) }
     }
     // Without a newer version, programs that ask for no version in particular get the old one.
     let current: Set<str> = Set.new()
     for s in symbols { if s.is_exported { current.insert("${s.name}") } }
     for i in indirect { if i.is_exported { current.insert("${i.name}") } }
     for (is_indirect, k) in old { let name = if is_indirect { indirect[k].name.clone() } else { symbols[k].name.clone() }; if current.insert(name) { if is_indirect { indirect[k].is_exported = true } else { symbols[k].is_exported = true } } }
-    let relocations = Relocations.new(name_resolvers(indirect))
+    let relocations = Relocations.new(machine, name_resolvers(indirect))
     for (at, name) in relocations.resolvers_named() { symbols.push(Symbol { name: "resolve_$name", addr: at, size: 0, kind: .Function, is_exported: false }) }
     let known: Map<str, u64> = Map.new()
     for s in elf.shdrs {
-        if s.sh_type == SHT_RELA { relocations.read(machine, bytes, elf, s, mut known) }
-        if s.sh_type == SHT_RELR { relocations.read_packed(bytes, segments, s) }
+        // Tables that the loader does not see are left over from linking, and were applied then.
+        if s.sh_type == SHT_RELA || (machine == .Arm32 && s.sh_type == SHT_REL && (s.sh_flags & SHF_ALLOC) != 0) { relocations.read(machine, bytes, elf, s, mut known) }
+        if s.sh_type == SHT_RELR { relocations.read_packed(machine, bytes, segments, s) }
     }
     relocations.sort_copied()
-    let image = Image {
-        machine, entry: elf.ehdr.e_entry, fixed: fixed_range(segments, sections), code: code_ranges(segments, sections), thread_data, is_program, segments, sections, symbols: [], indirect, by_addr: Map.new(), functions: [], relocations, sites: [], chains: [], pushes: [], stubs: Map.new(), relro, bytes,
+    let entry = elf.ehdr.e_entry
+    // As in every address of ARM code, the lowest bit stands for Thumb.
+    if machine == .Arm32 {
+        // Linkers also fill it in for libraries, where it means nothing.
+        if is_program || entry & 1 != 0 { marks.starts.push((entry & ~1u64, if entry & 1 != 0 { .Thumb } else { .Arm })) }
+        entry &= ~1u64
+        note_hooks(mut marks, bytes, elf)
     }
-    match machine { .X86 => image.find_stubs(mut symbols), .Arm64 => image.find_stubs_arm64(mut symbols) }
+    let attributes = attributes_of(bytes, elf)
+    // Firmware for a fixed place can start at zero.
+    let is_fixed = machine != .Arm32 || elf.ehdr.e_type == ET_EXEC
+    let image = Image {
+        machine, entry, fixed: if is_fixed { fixed_range(segments, sections, machine == .Arm32) } else { (0, 0) }, modes: [], passes_floats: attributes.passes_floats || (machine == .Arm32 && elf.ehdr.e_flags & EF_ARM_HARD_FLOAT != 0), code: code_ranges(segments, sections), thread_data, is_program, segments, sections, symbols: [], indirect, by_addr: Map.new(), functions: [], relocations, sites: [], chains: [], pushes: [], stubs: Map.new(), relro, bytes,
+    }
+    match machine { .X86 => image.find_stubs(mut symbols), .Arm64 => image.find_stubs_arm64(mut symbols), .Arm32 => find_stubs_arm32(mut image, mut symbols, mut marks) }
     symbols.sort_by { a, b => a.addr.cmp(b.addr) }
     for i in 0..symbols.len() {
         let known = image.by_addr.get_cloned(symbols[i].addr)
@@ -163,6 +186,7 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     }
     image.symbols = symbols
     image.find_functions()
+    if machine == .Arm32 { find_modes(mut image, move marks, attributes) }
     image
 }
 
@@ -198,37 +222,44 @@ priv fn table_rows(bytes: [u8], s: binfmt.Shdr, width: u64) -> u64 {
 }
 
 /// The thread-local variables that this file defines for others.
-priv fn read_thread_names(bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr, mut out: Vec<(u64, str)>) {
+priv fn read_thread_names(machine: Machine, bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr, mut out: Vec<(u64, str)>) {
     if table.sh_link.to_u64() >= elf.shdrs.len() { return }
     let strings = elf.shdrs[table.sh_link]
-    for i in 1..table_rows(bytes, table, 24) {
-        let at = table.sh_offset + i * 24
-        if (bytes[at + 4] & 15) != STT_TLS || std.bytes.load_u16_le(bytes, at + 6) == 0 { continue }
-        out.push((std.bytes.load_u64_le(bytes, at + 8), c_string(bytes, strings.sh_offset.wrapping_add(std.bytes.load_u32_le(bytes, at).to_u64()), strings.sh_offset.wrapping_add(strings.sh_size))))
+    for i in 1..table_rows(bytes, table, row_size(machine)) {
+        let row = read_row(machine, bytes, table.sh_offset + i * row_size(machine))
+        if (row.info & 15) != STT_TLS || row.section == 0 { continue }
+        out.push((row.value, c_string(bytes, strings.sh_offset.wrapping_add(row.name.to_u64()), strings.sh_offset.wrapping_add(strings.sh_size))))
     }
 }
 
-priv fn read_symbols(bytes: [u8], elf: binfmt.Elf64File, index: u64, mut out: Vec<Symbol>, mut indirect: Vec<Indirect>, mut old: Vec<(bool, u64)>) {
+priv fn read_symbols(machine: Machine, bytes: [u8], elf: binfmt.Elf64File, index: u64, mut out: Vec<Symbol>, mut indirect: Vec<Indirect>, mut old: Vec<(bool, u64)>, mut marks: Marks) {
     let table = elf.shdrs[index]
     if table.sh_link.to_u64() >= elf.shdrs.len() { return }
     let versions = Option<binfmt.Shdr>.None
     for s in elf.shdrs { if s.sh_type == SHT_VERSIONS && s.sh_link.to_u64() == index { versions = .Some(s) } }
     let strings = elf.shdrs[table.sh_link]
-    for i in 1..table_rows(bytes, table, 24) {
-        let at = table.sh_offset + i * 24
-        let info = bytes[at + 4] & 15
-        let section = std.bytes.load_u16_le(bytes, at + 6)
+    for i in 1..table_rows(bytes, table, row_size(machine)) {
+        let row = read_row(machine, bytes, table.sh_offset + i * row_size(machine))
+        let info = row.info & 15
+        let section = row.section
         // 1 = object, 2 = function, 10 = indirect function; sections and files are not names.
         if section == 0 || info == 3 || info == 4 || info == STT_TLS { continue }
-        let size = std.bytes.load_u64_le(bytes, at + 16)
+        let size = row.size
         // Data without a size is a mark that the linker left, such as `_edata`, and no variable.
         let is_code = section.to_u64() < elf.shdrs.len() && (elf.shdrs[section.to_u64()].sh_flags & SHF_EXECINSTR) != 0
         if size == 0 && !is_code { continue }
-        let name = c_string(bytes, strings.sh_offset.wrapping_add(std.bytes.load_u32_le(bytes, at).to_u64()), strings.sh_offset.wrapping_add(strings.sh_size))
+        let name = c_string(bytes, strings.sh_offset.wrapping_add(row.name.to_u64()), strings.sh_offset.wrapping_add(strings.sh_size))
         if name.len() == 0 { continue }
         let is_old = versions is .Some(v) && i < table_rows(bytes, v, 2) && (std.bytes.load_u16_le(bytes, v.sh_offset + i * 2) & 0x8000) != 0
         let is_exported = table.sh_type == SHT_DYNSYM && !is_old
-        let addr = std.bytes.load_u64_le(bytes, at + 8)
+        let addr = row.value
+        if machine == .Arm32 {
+            if take_mark(mut marks, name, addr) { continue }
+            if info == 2 || info == STT_INDIRECT {
+                marks.starts.push((addr & ~1u64, if addr & 1 != 0 { .Thumb } else { .Arm }))
+                addr &= ~1u64
+            }
+        }
         if is_old { old.push(if info == STT_INDIRECT { (true, indirect.len()) } else { (false, out.len()) }) }
         if info == STT_INDIRECT { indirect.push(Indirect { name, resolver: addr, is_exported }); continue }
         out.push(Symbol { name, addr, size, kind: if info == 2 { .Function } else if info == 1 { .Object } else { .Other }, is_exported })
@@ -307,12 +338,12 @@ pub fn Image.segment_at(image: Image, addr: u64) -> Option<Segment> {
     .None
 }
 
-/// See `Image.fixed`.
-priv fn fixed_range(segments: Vec<Segment>, sections: Vec<Section>) -> (u64, u64) {
+/// See `Image.fixed`. If `is_known`, the image is linked at a fixed place even if that is near zero.
+priv fn fixed_range(segments: Vec<Segment>, sections: Vec<Section>, is_known: bool) -> (u64, u64) {
     let low = std.u64.MAX
     let high: u64 = 0
     for s in segments { if s.addr < low { low = s.addr }; if s.addr + s.size > high { high = s.addr + s.size } }
-    if low < 0x10000 || low >= high { return (0, 0) }
+    if (low < 0x10000 && !is_known) || low >= high { return (0, 0) }
     // The tables for the loader come first, at addresses that programs also use as numbers.
     let first = high
     for s in sections { if (s.executable || s.holds_variables) && s.addr < first { first = s.addr } }
@@ -411,10 +442,12 @@ priv fn Image.find_functions(mut image: Image) {
         if !image.is_code(f.addr) || image.in_plt(f.addr) || !seen.insert(f.addr) { continue }
         found.push(Function { name: "sub_${hex(f.addr)}", ..f })
     }
-    if image.is_code(image.entry) && seen.insert(image.entry) {
+    if image.is_code(image.entry) && (image.machine != .Arm32 || image.is_program) && seen.insert(image.entry) {
         found.push(Function { name: "_start", addr: image.entry, size: 0, is_part: false })
     }
     found.sort_by { a, b => a.addr.cmp(b.addr) }
+    // The rest of the functions in ARM code are only known once the code is told apart from the data.
+    if image.machine == .Arm32 { image.functions = found; return }
     for i in 0..found.len() {
         // A function without a size runs to the next one, or to the end of its section.
         if found[i].size != 0 { continue }
@@ -429,7 +462,7 @@ priv fn Image.find_functions(mut image: Image) {
 /// Adds functions that start at `starts` and run up to the next function, without the padding
 /// between the two.
 pub fn Image.add_functions(mut image: Image, starts: Vec<u64>) {
-    if starts.len() == 0 { return }
+    if starts.len() == 0 && image.machine != .Arm32 { return }
     let all = std.mem.take(mut image.functions)
     for addr in starts { all.push(Function { name: "sub_${hex(addr)}", addr, size: 0, is_part: false }) }
     all.sort_by { a, b => a.addr.cmp(b.addr) }
@@ -439,6 +472,8 @@ pub fn Image.add_functions(mut image: Image, starts: Vec<u64>) {
         if i + 1 < all.len() && all[i + 1].addr < end { end = all[i + 1].addr }
         if image.machine == .Arm64 {
             while end > all[i].addr + 4 && image.bytes_at(end - 4) is .Some(code) && code.len() >= 4 && (std.bytes.load_u32_le(code, 0) == 0 || std.bytes.load_u32_le(code, 0) == 0xd503_201f) { end -= 4 }
+        } else if image.machine == .Arm32 {
+            end = without_padding(image, all[i].addr, end)
         } else if image.bytes_at(all[i].addr) is .Some(code) {
             while end > all[i].addr + 1 && (code[end - all[i].addr - 1] == 0x90 || code[end - all[i].addr - 1] == 0xCC || code[end - all[i].addr - 1] == 0) { end -= 1 }
         }
@@ -447,14 +482,14 @@ pub fn Image.add_functions(mut image: Image, starts: Vec<u64>) {
     image.functions = all
 }
 
-priv fn Image.section_end(image: Image, addr: u64) -> u64 {
+pub fn Image.section_end(image: Image, addr: u64) -> u64 {
     for s in image.sections {
         if addr >= s.addr && addr - s.addr < s.size { return s.addr + s.size }
     }
     if image.segment_at(addr) is .Some(s) { s.addr + s.file_size } else { addr }
 }
 
-priv fn Image.in_plt(image: Image, addr: u64) -> bool {
+pub fn Image.in_plt(image: Image, addr: u64) -> bool {
     for s in image.sections {
         if s.name.starts_with(".plt") && addr >= s.addr && addr - s.addr < s.size { return true }
     }

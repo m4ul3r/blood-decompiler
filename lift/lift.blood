@@ -165,6 +165,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
     l.own_words = w.words.get_cloned(g.entry) ?? 0
     for s in slots { if w.convention.stack_index(s.offset) is .Some(k) && k >= l.own_words { l.own_words = k + 1 } }
     l.returns_more = w.image.machine == .Arm64 || w.uses_more(g.entry)
+    if w.image.machine == .Arm32 { l.flag_needs = flag_needs(g); l.halves = split_registers(w, g, survey) }
     l.fixed = w.image.fixed
     l.f.is_movable = l.fixed.1 == 0
     l.registers = registers
@@ -186,7 +187,8 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         let jumps = match b.exit { .Next(_) | .Stop | .Guarded { .. } => false, .Tail(_) => last > 0, _ => true }
         let body = if jumps && last > 0 { last - 1 } else { last }
         if b.start >= cfg.HANDLERS { l.enter_handler(b.start) }
-        for k in 0..body { if w.image.machine == .Arm64 { l.arm64_insn(w, b.words[k]) } else { l.insn(w, b.insns[k]) } }
+        for k in 0..body { match w.image.machine { .X86 => l.insn(w, b.insns[k]), .Arm64 => l.arm64_insn(w, b.words[k]), .Arm32 => l.arm32_insn(w, b.narrow[k]) } }
+        if body < last && w.image.machine == .Arm32 { l.arm32_jump(w, b.narrow[body]) }
         let end = l.end_of(w, g, n, j)
         l.f.blocks[block].end = end
         done[block] = true
@@ -212,7 +214,12 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
             if next == ir.NONE { .Stop } else { .Jump(next) }
         }
         .Branch { cc, taken, next } => {
-            let cond = if w.image.machine == .Arm64 { l.arm64_condition(b.words[b.words.len() - 1]) } else { l.branch_condition(w, b.insns[b.insns.len() - 1], cc) }
+            let cond = match w.image.machine {
+                .X86 => l.branch_condition(w, b.insns[b.insns.len() - 1], cc)
+                .Arm64 => l.arm64_condition(b.words[b.words.len() - 1])
+                // A block can be there just for the condition of the ones after it.
+                .Arm32 => if cc == cfg.CC_REGISTER { l.arm32_condition(b.narrow[b.narrow.len() - 1]) } else { let flags = l.read(FLAGS); l.f.condition(cc, flags) }
+            }
             let yes = block_at(g, taken)
             let no = block_at(g, next)
             if yes == ir.NONE || no == ir.NONE { return .Stop }
@@ -246,6 +253,14 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
                 let i = b.words[b.words.len() - 1]
                 if j.pointer_tails.contains(i.addr) || !(l.arm64_callee(w, i) is .Pointer(_)) {
                     let _ = l.arm64_call(w, i, true)
+                    return l.return_end()
+                }
+                return .Unknown(l.jump_target(w, b))
+            }
+            if w.image.machine == .Arm32 {
+                let i = b.narrow[b.narrow.len() - 1]
+                if j.pointer_tails.contains(i.addr) || !(l.arm32_callee(w, i) is .Pointer(_)) {
+                    let _ = l.arm32_call(w, i, true)
                     return l.return_end()
                 }
                 return .Unknown(l.jump_target(w, b))
@@ -300,6 +315,7 @@ priv fn Lifter.enter_handler(mut l: Lifter, start: u64) {
 /// Where the indirect jump at the end of `b` goes.
 priv fn Lifter.jump_target(mut l: Lifter, w: World, b: cfg.Block) -> u32 {
     if b.words.len() > 0 { return l.read(b.words[b.words.len() - 1].rn().to_u32()) }
+    if b.narrow.len() > 0 { return l.target }
     let i = b.insns[b.insns.len() - 1]
     l.get(w, i, i.operands[0])
 }
@@ -318,7 +334,15 @@ priv fn Lifter.return_end(mut l: Lifter) -> ir.End {
     let float = if l.registers.returns { l.extended_result() } else { l.read(XMM_LOW) }
     let high = l.read(l.convention.high)
     let rest = ir.NONE
-    if l.returns_more {
+    if l.convention.is_narrow() {
+        if l.convention.float_count == 0 { float = ir.NONE }
+        if l.returns_more && float != ir.NONE {
+            // The second of two small numbers is in the other half of the same register.
+            let r = if l.is_split(0) { XMM_HIGH } else { XMM_LOW + 1 }
+            let second = l.read(r)
+            if !l.is_leftover(second, r) { rest = l.f.intern(ir.Node { op: .Pair, bits: 64, a: l.f.undef(64), b: l.f.resolve(second), c: ir.NONE, imm: 0 }) }
+        }
+    } else if l.returns_more {
         let upper = l.read(XMM_HIGH)
         let second = l.read(XMM_LOW + 1)
         // Most functions leave them alone.
@@ -427,7 +451,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps) -> Attempt {
         for b in g.blocks {
             if b.count() == 0 { continue }
             let at = elf.hex(b.last_addr())
-            let is_call = if b.words.len() > 0 { b.words[b.words.len() - 1].flow() is .Call(_) } else { w.tables.name(b.insns[b.insns.len() - 1].name) == "call" }
+            let is_call = if b.words.len() > 0 { b.words[b.words.len() - 1].flow() is .Call(_) } else if b.narrow.len() > 0 { b.narrow[b.narrow.len() - 1].flow() is .Call { .. } } else { w.tables.name(b.insns[b.insns.len() - 1].name) == "call" }
             match b.exit {
                 .Table(targets) => {
                     if j.guessed_tables.contains(b.last_addr()) { problems.push("the number of cases of the switch at 0x$at is a guess") }
