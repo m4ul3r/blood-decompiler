@@ -7,6 +7,7 @@ goes for Bash, Perl, OpenSSL, SQLite and 85 more.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch                            # once, in a new clone
 blood build -o /tmp/bloodcomp
 /tmp/bloodcomp funcs FILE                  # also finds functions in stripped files
 /tmp/bloodcomp disasm FILE [NAME...]       # x86-64 with AVX-512, and ARM64; NAME can be an address
