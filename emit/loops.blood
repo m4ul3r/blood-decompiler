@@ -1,0 +1,734 @@
+/// Puts loops back the way the source has them.
+///
+/// Compilers turn `while (c) S` into `if (c) do S while (c)`, and `a[i]` into a pointer that walks along
+/// `a`. Each step here only applies where the program provably does the same afterwards. Output that has to
+/// behave exactly like the original goes without them.
+namespace emit
+
+/// What a loop with one entry, and one jump back that a test decides about, looks like.
+@derive(Copy)
+priv struct Rotated {
+    index: u64
+    header: u32
+    latch: u32
+    /// The block in front of the loop.
+    entry: u32
+    /// Where control goes when the test fails.
+    exit: u32
+    /// Going on, as a condition at the end of `latch`.
+    stay: u32
+}
+
+pub fn straighten_loops(mut f: ir.Func) {
+    let done: Set<u32> = Set.new()
+    let changed = false
+    loop {
+        let flow = Flow.new(f)
+        let moved = false
+        for k in 0..flow.loops.len() {
+            let .Some(r) = rotated(mut f, flow, k) else { continue }
+            if !done.insert(r.latch) { continue }
+            if index_elements(mut f, flow, mut r) { changed = true }
+            if test_first(mut f, flow, r) { moved = true; changed = true; break }
+        }
+        if !moved { break }
+    }
+    if changed { f.settle(); f.tidy() }
+}
+
+priv fn rotated(mut f: ir.Func, flow: Flow, index: u64) -> Option<Rotated> {
+    if flow.loops[index].latches.len() != 1 { return .None }
+    let header = flow.loops[index].header
+    let latch = flow.loops[index].latches[0]
+    if f.blocks[header].preds.len() != 2 || f.blocks[header].preds[0] == f.blocks[header].preds[1] { return .None }
+    let entry = if f.blocks[header].preds[0] == latch { f.blocks[header].preds[1] } else { f.blocks[header].preds[0] }
+    if flow.rank[entry] == ir.NONE { return .None }
+    let .Branch { cond, yes, no } = f.blocks[latch].end else { return .None }
+    let test_node = cond
+    let on_yes = yes == header
+    let exit = if on_yes { no } else { yes }
+    if exit == header || flow.loops[index].body[exit] { return .None }
+    let stay = if on_yes { f.resolve(test_node) } else { f.negate(test_node) }
+    .Some(Rotated { index, header, latch, entry, exit, stay })
+}
+
+/// The value that `phi` gets from `pred`.
+priv fn value_from(f: ir.Func, phi: u32, pred: u32) -> u32 {
+    let index = f.nodes[phi].imm
+    let block = f.phis[index].block
+    for k in 0..f.blocks[block].preds.len() { if f.blocks[block].preds[k] == pred { return f.resolve(f.phis[index].args[k]) } }
+    ir.NONE
+}
+
+/// Something that is known on an edge, because the test at the end of `block` showed it.
+@derive(Copy)
+priv struct Fact { cond: u32, block: u32 }
+
+/// What the tests on the way to the edge `from -> into` showed, the nearest first.
+priv fn facts_at(mut f: ir.Func, flow: Flow, from: u32, into: u32) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    let block = from
+    let to = into
+    loop {
+        if f.blocks[block].end is .Branch { cond, yes, no } && yes != no {
+            let test_node = cond
+            // Before the edge itself, a side counts only if nothing else leads into it.
+            let on_yes = (block == from && yes == to) || (flow.forward[yes] == 1 && flow.dominates(yes, to))
+            let on_no = (block == from && no == to) || (flow.forward[no] == 1 && flow.dominates(no, to))
+            if on_yes != on_no { out.push(Fact { cond: if on_yes { f.resolve(test_node) } else { f.negate(test_node) }, block }) }
+        }
+        if block == 0 || flow.idom[block] == block { return out }
+        to = block
+        block = flow.idom[block]
+    }
+}
+
+/// Whether two expressions compute the same. With `quiet`, so do loads from the same address, because
+/// nothing writes to memory in between.
+priv fn same(f: ir.Func, x: u32, y: u32, quiet: bool, depth: u64) -> bool {
+    let a = f.resolve(x)
+    let b = f.resolve(y)
+    if a == b { return true }
+    if a == ir.NONE || b == ir.NONE || depth > 12 { return false }
+    let m = f.nodes[a]
+    let n = f.nodes[b]
+    if m.op != n.op || m.bits != n.bits { return false }
+    if m.op == .Load { return quiet && same(f, m.a, n.a, quiet, depth + 1) }
+    if !m.op.is_pure() || m.imm != n.imm || m.a == ir.NONE { return false }
+    same(f, m.a, n.a, quiet, depth + 1) && same(f, m.b, n.b, quiet, depth + 1) && same(f, m.c, n.c, quiet, depth + 1)
+}
+
+/// The numbers for which a comparison of `value` with a constant holds: those from `low` to `high`, but not
+/// `hole`. Signed numbers are shifted so that the lowest one is 0.
+@derive(Copy)
+priv struct Bounds { value: u32, is_signed: bool, low: u64, high: u64, hole: Option<u64> }
+
+priv fn bounds_of(f: ir.Func, cond: u32) -> Option<Bounds> {
+    let n = f.node(cond)
+    if !n.op.is_comparison() || n.a == ir.NONE || n.b == ir.NONE { return .None }
+    let bits = f.node(n.a).bits
+    if bits < 8 || bits > 64 { return .None }
+    let most = ir.mask(bits)
+    let is_signed = n.op == .Slt || n.op == .Sle
+    let shift = if is_signed { (most >> 1) + 1 } else { 0 }
+    if f.as_const(n.b) is .Some(raw) {
+        let k = raw ^ shift
+        let value = f.resolve(n.a)
+        let all = Bounds { value, is_signed, low: 0, high: most, hole: .None }
+        return match n.op {
+            .Slt | .Ult => if k == 0 { .None } else { .Some(Bounds { high: k - 1, ..all }) }
+            .Sle | .Ule => .Some(Bounds { high: k, ..all })
+            .Eq => .Some(Bounds { low: k, high: k, ..all })
+            .Ne => .Some(if k == 0 { Bounds { low: 1, ..all } } else if k == most { Bounds { high: most - 1, ..all } } else { Bounds { hole: .Some(k), ..all } })
+            _ => .None
+        }
+    }
+    if f.as_const(n.a) is .Some(raw) {
+        let k = raw ^ shift
+        let all = Bounds { value: f.resolve(n.b), is_signed, low: 0, high: most, hole: .None }
+        return match n.op {
+            .Slt | .Ult => if k == most { .None } else { .Some(Bounds { low: k + 1, ..all }) }
+            .Sle | .Ule => .Some(Bounds { low: k, ..all })
+            _ => .None
+        }
+    }
+    .None
+}
+
+/// Whether `cond` holds whenever `fact` does. See `same` for `quiet`.
+priv fn implies(f: ir.Func, fact: u32, cond: u32, quiet: bool) -> bool {
+    if f.is_const(cond, 1) && f.node(cond).bits == 1 { return true }
+    if same(f, fact, cond, quiet, 0) { return true }
+    let x = f.node(fact)
+    let y = f.node(cond)
+    if y.op == .LogicalAnd { return implies(f, fact, y.a, quiet) && implies(f, fact, y.b, quiet) }
+    if x.op == .LogicalAnd { return implies(f, x.a, cond, quiet) || implies(f, x.b, cond, quiet) }
+    let .Some(p) = bounds_of(f, fact) else { return false }
+    let .Some(q) = bounds_of(f, cond) else { return false }
+    if !same(f, p.value, q.value, quiet, 0) || p.hole.is_some() { return false }
+    let low = p.low
+    let high = p.high
+    if p.is_signed != q.is_signed {
+        // The two orders agree on numbers of one sign.
+        let half = (ir.mask(f.node(p.value).bits) >> 1) + 1
+        if (low < half) != (high < half) { return false }
+        low ^= half
+        high ^= half
+    }
+    if q.hole is .Some(k) { return k < low || k > high }
+    q.low <= low && high <= q.high
+}
+
+/// Whether the loads in the test at the end of `block` still read the same when control leaves it.
+priv fn is_quiet_end(f: ir.Func, block: u32) -> bool {
+    let loads: Set<u32> = Set.new()
+    let count = f.blocks[block].stmts.len()
+    for k in 0..count {
+        match f.blocks[block].stmts[count - 1 - k] { .Load(id) => { loads.insert(f.resolve(id)) }, _ => break }
+    }
+    let .Branch { cond, .. } = f.blocks[block].end else { return false }
+    let work: Vec<u32> = [f.resolve(cond)]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        let op = f.nodes[at].op
+        if op == .Load && !loads.contains(at) { return false }
+        if op == .Load || op.is_pure() { work.append_move(f.operands(at)) }
+    }
+    true
+}
+
+priv fn is_known(f: ir.Func, facts: Vec<Fact>, cond: u32) -> bool {
+    if f.is_const(cond, 1) { return true }
+    for fact in facts { if implies(f, fact.cond, cond, false) { return true } }
+    false
+}
+
+/// Moves the values at the end of a loop's last block to a new block in front of its first one, where the
+/// phis of the loop will be.
+priv struct Carrier {
+    /// The loop before anything changed.
+    body: Vec<bool>
+    header: u32
+    latch: u32
+    /// Loads and calls that the loop makes, and those loads after which its last block writes nothing.
+    made: Set<u32>
+    last: Set<u32>
+    /// What each value becomes.
+    known: Map<u32, u32>
+    /// Loads that the new block needs.
+    loads: Vec<u32>
+    takes_loads: bool
+}
+
+priv fn Carrier.new(f: ir.Func, flow: Flow, r: Rotated) -> Carrier {
+    let c = Carrier { body: flow.loops[r.index].body.clone(), header: r.header, latch: r.latch, made: Set.new(), last: Set.new(), known: Map.new(), loads: [], takes_loads: false }
+    for b in 0..f.blocks.len() {
+        if !c.body[b] { continue }
+        for s in f.blocks[b].stmts {
+            match s { .Load(id) | .Call(id) => { c.made.insert(f.resolve(id)) }, _ => () }
+        }
+    }
+    let count = f.blocks[r.latch].stmts.len()
+    for k in 0..count {
+        match f.blocks[r.latch].stmts[count - 1 - k] { .Load(id) => { c.last.insert(f.resolve(id)) }, _ => break }
+    }
+    for (phi, next) in f.incoming(r.latch, r.header) {
+        // Anything from before the loop stays what it is.
+        if c.is_inside(f, next) && !c.known.contains(next) { c.known.insert(next, f.phis[phi].node) }
+    }
+    c
+}
+
+/// Whether the loop computes `id`.
+priv fn Carrier.is_inside(c: Carrier, f: ir.Func, id: u32) -> bool {
+    for at in f.parts_of(id) {
+        let n = f.nodes[at]
+        match n.op {
+            .Phi => if c.body[f.phis[n.imm].block] { return true }
+            .CallExtra => if c.made.contains(f.resolve(f.calls[n.call_index()].node)) { return true }
+            _ => if c.made.contains(at) { return true }
+        }
+    }
+    false
+}
+
+/// `id` as it is in the new block after a round of the loop.
+priv fn Carrier.carry(mut c: Carrier, mut f: ir.Func, id: u32) -> Option<u32> {
+    if id == ir.NONE { return .Some(id) }
+    let at = f.resolve(id)
+    if c.known.get_cloned(at) is .Some(to) { return .Some(to) }
+    let n = f.nodes[at]
+    let out = match n.op {
+        .Phi => {
+            let block = f.phis[n.imm].block
+            if !c.body[block] { return .Some(at) }
+            if block != c.header { return .None }
+            // What the last round started with is one step back.
+            let next = f.node(value_from(f, at, c.latch))
+            if next.op != .Add || f.resolve(next.a) != at || f.as_const(next.b) is .None { return .None }
+            f.bin(.Sub, n.bits, at, next.b)
+        }
+        .Load => {
+            if !c.made.contains(at) { return .Some(at) }
+            if !c.takes_loads || !c.last.contains(at) { return .None }
+            let addr = c.carry(mut f, n.a)?
+            let new = f.load(addr, n.bits)
+            c.loads.push(new)
+            new
+        }
+        .Call => if c.made.contains(at) { return .None } else { at }
+        .CallExtra => if c.is_inside(f, at) { return .None } else { at }
+        _ if n.a == ir.NONE => at
+        _ => {
+            if !c.is_inside(f, at) { return .Some(at) }
+            if f.may_trap(at) { return .None }
+            let a = c.carry(mut f, n.a)?
+            let b = c.carry(mut f, n.b)?
+            let d = c.carry(mut f, n.c)?
+            f.rebuild(ir.Node { a, b, c: d, ..n })
+        }
+    }
+    c.known.insert(at, out)
+    .Some(out)
+}
+
+/// `id` in the new block when control first gets there. The phis are still those of `header`.
+priv fn at_entry(mut f: ir.Func, header: u32, entry: u32, id: u32, mut known: Map<u32, u32>) -> u32 {
+    if id == ir.NONE { return id }
+    let at = f.resolve(id)
+    if known.get_cloned(at) is .Some(to) { return to }
+    let n = f.nodes[at]
+    let out = at
+    if n.op == .Phi {
+        if f.phis[n.imm].block == header { out = value_from(f, at, entry) }
+    } else if n.op == .Load {
+        let addr = at_entry(mut f, header, entry, n.a, mut known)
+        if addr != f.resolve(n.a) { out = f.load(addr, n.bits) }
+    } else if n.op.is_pure() && n.a != ir.NONE {
+        let a = at_entry(mut f, header, entry, n.a, mut known)
+        let b = at_entry(mut f, header, entry, n.b, mut known)
+        let c = at_entry(mut f, header, entry, n.c, mut known)
+        out = f.rebuild(ir.Node { a, b, c, ..n })
+    }
+    known.insert(at, out)
+    out
+}
+
+/// The most operations in a test that moves to the top of its loop.
+priv const LONGEST_MOVED_TEST: u64 = 16
+
+/// Makes `do S while (c)` a `while (c) S`, if `c` holds the first time.
+priv fn test_first(mut f: ir.Func, flow: Flow, r: Rotated) -> bool {
+    let c = Carrier.new(f, flow, r)
+    if weight_of(f, r.stay, 0) > LONGEST_MOVED_TEST { return false }
+    c.takes_loads = true
+    let .Some(stay) = c.carry(mut f, r.stay) else { return false }
+    c.takes_loads = false
+    if f.nodes[stay].op == .Const { return false }
+    let first: Map<u32, u32> = Map.new()
+    let begins = at_entry(mut f, r.header, r.entry, stay, mut first)
+    let facts = facts_at(mut f, flow, r.entry, r.header)
+    let guard = guard_of(f, r)
+    if !is_known(f, facts, begins) {
+        let .Some((block, _)) = guard else { return false }
+        if facts.is_empty() || facts[0].block != block || !is_quiet_end(f, block) || !implies(f, facts[0].cond, begins, true) { return false }
+    }
+    // Values of the loop that are used after it.
+    let after = blocks_after(f, flow, r)
+    let is_alone = f.blocks[r.exit].preds.len() == 1
+    for b in after {
+        if is_alone && flow.dominates(r.exit, b) {
+            if !c.rewrite(mut f, b, false) { return false }
+        } else if c.uses_loop(f, b) { return false }
+    }
+    let handed: Vec<(u64, u32)> = []
+    for (phi, arg) in f.incoming(r.latch, r.exit) {
+        let .Some(new) = c.carry(mut f, arg) else { return false }
+        handed.push((phi, new))
+    }
+    let spare = if guard is .Some((block, on_yes)) { spare_guard(mut f, r, mut c, block, on_yes, begins, handed, mut first) } else { Option<Spare>.None }
+    // With the old test still there, memory would be read once more than before.
+    if !c.loads.is_empty() && spare is .None { return false }
+    if is_alone { for b in after { if flow.dominates(r.exit, b) { let _ = c.rewrite(mut f, b, true) } } }
+    // The new block takes over the phis.
+    let top = f.blocks.len().to_u32()
+    let addr = f.blocks[r.header].addr
+    let stmts = [ir.Stmt.Load(id) for id in c.loads]
+    f.blocks.push(ir.Block { addr, stmts, end: .Branch { cond: stay, yes: r.header, no: r.exit }, preds: f.blocks[r.header].preds.clone() })
+    f.move_phis(r.header, top)
+    f.blocks[r.header].preds = [top]
+    retarget(mut f, r.entry, r.header, top)
+    f.blocks[r.latch].end = .Jump(top)
+    for k in 0..f.blocks[r.exit].preds.len() {
+        if f.blocks[r.exit].preds[k] != r.latch { continue }
+        f.blocks[r.exit].preds[k] = top
+        for (phi, new) in handed { f.phis[phi].args[k] = new }
+    }
+    if spare is .Some(s) {
+        f.blocks[s.guard].end = .Jump(if s.into == r.header { top } else { s.into })
+        f.remove_edge(s.guard, s.around)
+        if s.last != s.guard {
+            f.blocks[s.last].end = .Stop
+            f.remove_edge(s.last, r.exit)
+        }
+    }
+    true
+}
+
+/// Sends the jump from `block` to `old` to `new` instead.
+priv fn retarget(mut f: ir.Func, block: u32, old: u32, new: u32) {
+    let end = std.mem.replace(mut f.blocks[block].end, ir.End.Stop)
+    f.blocks[block].end = match move end {
+        .Jump(to) => .Jump(if to == old { new } else { to })
+        .Branch { cond, yes, no } => .Branch { cond, yes: if yes == old { new } else { yes }, no: if no == old { new } else { no } }
+        .Switch { value, cases, default } => {
+            let made = [ir.Case { value: c.value, block: if c.block == old { new } else { c.block } } for c in cases]
+            .Switch { value, cases: made, default: if default == old { new } else { default } }
+        }
+        other => other
+    }
+}
+
+/// The blocks after the loop's own exit that only the loop leads to.
+priv fn blocks_after(f: ir.Func, flow: Flow, r: Rotated) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let work: Vec<u32> = [r.exit]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(b) {
+        if flow.loops[r.index].body[b] || !flow.dominates(r.header, b) || !seen.insert(b) { continue }
+        out.push(b)
+        for to in f.blocks[b].end.targets() { work.push(to) }
+    }
+    out
+}
+
+/// Whether block `b`, or an edge out of it, uses a value of the loop.
+priv fn Carrier.uses_loop(c: Carrier, f: ir.Func, b: u32) -> bool {
+    for id in roots_of(f, b) { if c.is_inside(f, id) { return true } }
+    false
+}
+
+/// All values that block `b` needs itself, and those that it hands to the phis after it.
+priv fn roots_of(f: ir.Func, b: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for s in f.blocks[b].stmts {
+        match s {
+            .Load(id) => out.push(f.node(id).a)
+            .Call(id) => if f.node(id).op == .Call { for a in f.operands(id) { out.push(a) } }
+            .Store { addr, value } => { out.push(addr); out.push(value) }
+            .Asm(_) => ()
+        }
+    }
+    match f.blocks[b].end {
+        .Branch { cond, .. } => out.push(cond)
+        .Switch { value, .. } => out.push(value)
+        .Return { value, float, high, rest } => for a in [value, float, high, rest] { if a != ir.NONE { out.push(a) } }
+        .Unknown(target) => out.push(target)
+        _ => ()
+    }
+    for to in f.blocks[b].end.targets() { for (_, arg) in f.incoming(b, to) { out.push(arg) } }
+    [f.resolve(id) for id in out if id != ir.NONE]
+}
+
+/// Has block `b` after the loop use the values as they are in the new block. Without `apply`, this only
+/// finds out whether that is possible.
+priv fn Carrier.rewrite(mut c: Carrier, mut f: ir.Func, b: u32, apply: bool) -> bool {
+    if !apply {
+        for id in roots_of(f, b) { if c.is_inside(f, id) && c.carry(mut f, id) is .None { return false } }
+        return true
+    }
+    for i in 0..f.blocks[b].stmts.len() {
+        match f.blocks[b].stmts[i] {
+            .Load(raw) => {
+                let id = f.resolve(raw)
+                if f.nodes[id].op == .Load { let a = c.moved(mut f, f.nodes[id].a); f.nodes[id].a = a }
+            }
+            .Call(raw) => {
+                let id = f.resolve(raw)
+                if f.nodes[id].op != .Call { continue }
+                let a = c.moved(mut f, f.nodes[id].a)
+                f.nodes[id].a = a
+                let call = f.nodes[id].imm
+                for k in 0..f.calls[call].args.len() { let a = c.moved(mut f, f.calls[call].args[k]); f.calls[call].args[k] = a }
+                for k in 0..f.calls[call].floats.len() { let a = c.moved(mut f, f.calls[call].floats[k]); f.calls[call].floats[k] = a }
+                if f.calls[call].callee is .Pointer(p) { let target = c.moved(mut f, p); f.calls[call].callee = .Pointer(target) }
+            }
+            .Store { addr, value } => { let a = c.moved(mut f, addr); let v = c.moved(mut f, value); f.blocks[b].stmts[i] = .Store { addr: a, value: v } }
+            .Asm(_) => ()
+        }
+    }
+    let end = std.mem.replace(mut f.blocks[b].end, ir.End.Stop)
+    f.blocks[b].end = match move end {
+        .Branch { cond, yes, no } => .Branch { cond: c.moved(mut f, cond), yes, no }
+        .Switch { value, cases, default } => .Switch { value: c.moved(mut f, value), cases, default }
+        .Return { value, float, high, rest } => .Return { value: c.moved(mut f, value), float: c.moved(mut f, float), high: c.moved(mut f, high), rest: c.moved(mut f, rest) }
+        .Unknown(target) => .Unknown(c.moved(mut f, target))
+        other => other
+    }
+    for to in f.blocks[b].end.targets() {
+        for k in 0..f.blocks[to].preds.len() {
+            if f.blocks[to].preds[k] != b { continue }
+            for p in f.phis_of(to) { if k < f.phis[p].args.len() { let a = c.moved(mut f, f.phis[p].args[k]); f.phis[p].args[k] = a } }
+        }
+    }
+    true
+}
+
+priv fn Carrier.moved(mut c: Carrier, mut f: ir.Func, id: u32) -> u32 {
+    if id == ir.NONE || !c.is_inside(f, id) { return id }
+    c.carry(mut f, id) ?? id
+}
+
+/// The block whose test decides whether the loop runs at all, and whether it does if that test holds.
+/// Nothing may happen between that test and the loop.
+priv fn guard_of(f: ir.Func, r: Rotated) -> Option<(u32, bool)> {
+    let into = r.header
+    let block = r.entry
+    if f.blocks[block].end is .Jump(_) {
+        if block == 0 || f.blocks[block].preds.len() != 1 || !is_empty(f, block) { return .None }
+        into = block
+        block = f.blocks[block].preds[0]
+    }
+    let .Branch { yes, no, .. } = f.blocks[block].end else { return .None }
+    if yes == no { return .None }
+    .Some((block, yes == into))
+}
+
+/// Whether `block` does nothing. Loads that nothing needs do not count.
+priv fn is_empty(f: ir.Func, block: u32) -> bool {
+    if f.blocks[block].stmts.is_empty() { return true }
+    let live = f.live()
+    for s in f.blocks[block].stmts { if !(s is .Load(id) && !live[f.resolve(id)]) { return false } }
+    true
+}
+
+/// A test in front of a loop that the loop's own test makes superfluous. It leads to the loop by way of `into`,
+/// and past it to `around`. The last block on that way before the loop's exit, if it goes there, is `last`.
+@derive(Copy)
+priv struct Spare { guard: u32, into: u32, around: u32, last: u32 }
+
+/// Whether the loop's test, once it runs before anything else, does the same as the test of `guard`. That one
+/// has to skip the loop only when the other would, and go to a place where the same happens. `handed` has
+/// what the phis of the loop's exit get.
+priv fn spare_guard(mut f: ir.Func, r: Rotated, mut c: Carrier, guard: u32, on_yes: bool, begins: u32, handed: Vec<(u64, u32)>, mut first: Map<u32, u32>) -> Option<Spare> {
+    let .Branch { cond, yes, no } = f.blocks[guard].end else { return .None }
+    let test_node = cond
+    let into = if on_yes { yes } else { no }
+    let around = if on_yes { no } else { yes }
+    let skips = if on_yes { f.negate(test_node) } else { f.resolve(test_node) }
+    let never = f.negate(begins)
+    if !implies(f, skips, never, is_quiet_end(f, guard)) { return .None }
+    // Where the way around leads, by way of an empty block or not.
+    let last = guard
+    let to = around
+    if to != r.exit && f.blocks[to].end is .Jump(next) && next == r.exit && f.blocks[to].preds.len() == 1 && is_empty(f, to) { last = to; to = r.exit }
+    if to == r.exit {
+        let live = f.live()
+        let direct = f.incoming(last, to)
+        if direct.len() != handed.len() { return .None }
+        for k in 0..direct.len() {
+            if live[f.phis[direct[k].0].node] && !same(f, direct[k].1, at_entry(mut f, r.header, r.entry, handed[k].1, mut first), false, 0) { return .None }
+        }
+        return .Some(Spare { guard, into, around, last })
+    }
+    let .Return { value: v, float: x, .. } = f.blocks[to].end else { return .None }
+    let .Return { value: w, float: y, .. } = f.blocks[r.exit].end else { return .None }
+    if !is_empty(f, to) || !is_empty(f, r.exit) { return .None }
+    for (skipped, run) in [(v, w), (x, y)] {
+        let a = skipped
+        let b = run
+        if a == ir.NONE && b == ir.NONE { continue }
+        if a == ir.NONE || b == ir.NONE { return .None }
+        a = f.resolve(a)
+        b = f.resolve(b)
+        if f.nodes[a].op == .Phi && f.phis[f.nodes[a].imm].block == to { a = value_from(f, a, guard) }
+        let is_handed = false
+        for (phi, new) in handed { if f.phis[phi].node == b { b = new; is_handed = true; break } }
+        if !is_handed { b = c.moved(mut f, b) }
+        if !same(f, a, at_entry(mut f, r.header, r.entry, b, mut first), false, 0) { return .None }
+    }
+    .Some(Spare { guard, into, around, last })
+}
+
+/// A value that grows by `step` in each round of a loop.
+@derive(Copy)
+priv struct Walk { phi: u32, start: u32, step: u64 }
+
+/// Has the loop count from 0 to the number of its rounds, instead of moving a pointer or an offset through an
+/// array until it meets the end.
+priv fn index_elements(mut f: ir.Func, flow: Flow, mut r: Rotated) -> bool {
+    let stay = f.nodes[r.stay]
+    if stay.op != .Ne { return false }
+    let walks: Vec<Walk> = []
+    let tested = Option<Walk>.None
+    let end = ir.NONE
+    for (index, next) in f.incoming(r.latch, r.header) {
+        let phi = f.phis[index].node
+        let n = f.nodes[next]
+        if n.op != .Add || f.resolve(n.a) != phi { continue }
+        let .Some(step) = f.as_const(n.b) else { continue }
+        if step == ir.mask(n.bits) && (f.is_const(stay.b, 0) && f.resolve(stay.a) == next || f.is_const(stay.b, 1) && f.resolve(stay.a) == phi) {
+            // Counting down to 0 from something above it.
+            let zero = f.constant(n.bits, 0)
+            let start = value_from(f, phi, r.entry)
+            let above = f.bin(.Slt, 1, zero, start)
+            let facts = facts_at(mut f, flow, r.entry, r.header)
+            if !is_known(f, facts, above) { return false }
+            r.stay = f.bin(.Slt, 1, zero, next)
+            set_test(mut f, r)
+            return true
+        }
+        if step == 0 || step > 8 { continue }
+        let walk = Walk { phi, start: value_from(f, phi, r.entry), step }
+        walks.push(walk)
+        let a = f.resolve(stay.a)
+        let b = f.resolve(stay.b)
+        if a == next { tested = .Some(walk); end = b } else if b == next { tested = .Some(walk); end = a }
+        else if a == phi && f.as_const(b) is .Some(k) { tested = .Some(walk); end = f.constant(n.bits, k.wrapping_add(step)) }
+    }
+    let .Some(main) = tested else { return false }
+    let body: view Vec<bool> = flow.loops[r.index].body
+    let facts = facts_at(mut f, flow, r.entry, r.header)
+    let bits = f.nodes[main.phi].bits
+    if main.step == 1 && f.is_const(main.start, 0) {
+        // It counts already. Only the kind of test may have been a plain `<`.
+        let next = value_from(f, main.phi, r.latch)
+        let .Some(op) = order_of(mut f, facts, end) else { return false }
+        r.stay = f.bin(op, 1, next, end)
+        set_test(mut f, r)
+        return true
+    }
+    if bits != f.word { return false }
+    let .Some(count) = rounds_in(mut f, facts, main.start, end, main.step) else { return false }
+    let live = f.live()
+    let users = f.users(live)
+    for w in walks { if w.phi == main.phi && !is_along_array(f, users, w, body, r.stay) { return false } }
+    let width = f.nodes[count].bits
+    let index = f.phi(r.header, f.phis[f.nodes[main.phi].imm].variable, width)
+    let zero = f.constant(width, 0)
+    let one = f.constant(width, 1)
+    let next = f.bin(.Add, width, index, one)
+    let args: Vec<u32> = []
+    for p in f.blocks[r.header].preds { args.push(if p == r.latch { next } else { zero }) }
+    let phi_index = f.nodes[index].imm
+    f.phis[phi_index].args = args
+    let wide = if width < bits { f.sext(bits, index) } else { index }
+    for w in walks {
+        if f.nodes[w.phi].bits != bits || (w.phi != main.phi && !is_along_array(f, users, w, body, r.stay)) { continue }
+        let step = f.constant(bits, w.step)
+        // `a + x * step` goes on as `a + (x + i) * step`.
+        let base = w.start
+        let rounds = wide
+        let from = f.node(w.start)
+        if from.op == .Add {
+            let part = f.node(from.b)
+            if part.op == .Mul && f.is_const(part.b, w.step) { base = from.a; rounds = f.bin(.Add, bits, part.a, wide) }
+        }
+        let offset = f.bin(.Mul, bits, rounds, step)
+        let at = f.bin(.Add, bits, base, offset)
+        f.replace(w.phi, at)
+    }
+    let op = if f.nodes[count].op == .Const { ir.Op.Slt } else { order_of(mut f, facts, count) ?? .Ne }
+    r.stay = f.bin(op, 1, next, count)
+    set_test(mut f, r)
+    true
+}
+
+/// Makes `r.stay` the test at the end of the loop.
+priv fn set_test(mut f: ir.Func, r: Rotated) { f.blocks[r.latch].end = .Branch { cond: r.stay, yes: r.header, no: r.exit } }
+
+/// The comparison that counting up from 0 to `count` passes until it gets there, if `count` is known not to be
+/// below that.
+priv fn order_of(mut f: ir.Func, facts: Vec<Fact>, count: u32) -> Option<ir.Op> {
+    let zero = f.constant(f.node(count).bits, 0)
+    let above = f.bin(.Slt, 1, zero, count)
+    if is_known(f, facts, above) { return .Some(.Slt) }
+    let some = f.bin(.Ne, 1, count, zero)
+    if is_known(f, facts, some) { .Some(.Ult) } else { .None }
+}
+
+/// `id` as a sum of values times numbers, which goes into `terms`, and a number, which it returns. `factor` is what
+/// all of it is multiplied by.
+priv fn collect_terms(f: ir.Func, id: u32, factor: u64, mut terms: Vec<(u32, u64)>, depth: u64) -> u64 {
+    let at = f.resolve(id)
+    let n = f.nodes[at]
+    let most = ir.mask(n.bits)
+    if n.op == .Const { return n.imm.wrapping_mul(factor) & most }
+    if depth < 8 && (n.op == .Add || n.op == .Sub) {
+        let left = collect_terms(f, n.a, factor, mut terms, depth + 1)
+        let right = collect_terms(f, n.b, if n.op == .Add { factor } else { (0u64).wrapping_sub(factor) & most }, mut terms, depth + 1)
+        return left.wrapping_add(right) & most
+    }
+    if depth < 8 && n.op == .Mul && f.as_const(n.b) is .Some(k) { return collect_terms(f, n.a, factor.wrapping_mul(k) & most, mut terms, depth + 1) }
+    for k in 0..terms.len() {
+        if terms[k].0 == at { terms[k] = (at, terms[k].1.wrapping_add(factor) & most); return 0 }
+    }
+    terms.push((at, factor))
+    0
+}
+
+/// How often `step` fits between `start` and `end`, as a value of the width that the program counts with. It has
+/// to be known that this is not 0. An array is never so long that its size in bytes would not fit.
+priv fn rounds_in(mut f: ir.Func, facts: Vec<Fact>, start: u32, end: u32, step: u64) -> Option<u32> {
+    let terms: Vec<(u32, u64)> = []
+    let most = ir.mask(f.node(end).bits)
+    let rest = collect_terms(f, end, 1, mut terms, 0)
+    rest = rest.wrapping_add(collect_terms(f, start, most, mut terms, 0)) & most
+    terms.retain { t => t.1 != 0 }
+    if terms.is_empty() {
+        if rest == 0 || rest % step != 0 || rest / step > 0x7fff_ffff { return .None }
+        return .Some(f.constant(32, rest / step))
+    }
+    if terms.len() != 1 || terms[0].1 != step { return .None }
+    let count = terms[0].0
+    if rest == step && f.nodes[count].op == .Zext && f.node(f.nodes[count].a).bits == 32 {
+        // `(n - 1) + 1`, with a difference in 32 bits.
+        let less = f.nodes[count].a
+        let one = f.constant(32, 1)
+        let whole = f.bin(.Add, 32, less, one)
+        let zero = f.constant(32, 0)
+        let some = f.bin(.Ne, 1, whole, zero)
+        return if is_known(f, facts, some) { .Some(whole) } else { .None }
+    }
+    if rest != 0 { return .None }
+    let m = f.nodes[count]
+    if (m.op == .Sext || m.op == .Zext) && f.node(m.a).bits == 32 { count = f.resolve(m.a) } else if m.op != .Input && m.op != .Load && m.op != .Phi && m.op != .Call { return .None }
+    let zero = f.constant(f.nodes[count].bits, 0)
+    // A signed count below 0 would not get to its end in this way.
+    let some = if m.op == .Zext || m.bits == f.word && m.op != .Sext { f.bin(.Ne, 1, count, zero) } else { f.bin(.Slt, 1, zero, count) }
+    if is_known(f, facts, some) { .Some(count) } else { .None }
+}
+
+/// Whether the loop uses `w` only to get at one element of an array after the other.
+priv fn is_along_array(f: ir.Func, users: Vec<Vec<u32>>, w: Walk, body: Vec<bool>, stay: u32) -> bool {
+    let at: Set<u32> = Set.new()
+    at.insert(w.phi)
+    let work: Vec<u32> = [w.phi]
+    let is_offset = f.nodes[f.resolve(w.start)].op == .Const
+    let found = false
+    while (try work.pop()).ok() is .Some(id) {
+        for u in users[id] {
+            // A statement: the ones that store there are checked below.
+            if u == ir.NONE { continue }
+            if u == w.phi || u == stay || f.resolve(u) == f.resolve(stay) { continue }
+            let n = f.nodes[u]
+            if n.op.is_comparison() && (f.resolve(n.a) == id || f.resolve(n.b) == id) && f.negates(u, stay) { continue }
+            if n.op == .Load {
+                if n.bits.to_u64() / 8 != w.step { return false }
+                found = true
+                continue
+            }
+            if n.op != .Add { return false }
+            let other = if f.resolve(n.a) == id { f.resolve(n.b) } else { f.resolve(n.a) }
+            if f.as_const(other) is .Some(k) {
+                if k % w.step != 0 { return false }
+            } else if !is_offset || id != w.phi { return false }
+            if at.insert(u) { work.push(u) }
+        }
+    }
+    // Only stores to such an address may use one directly.
+    for b in 0..f.blocks.len() {
+        for s in f.blocks[b].stmts {
+            if s is .Store { addr, value } {
+                if at.contains(f.resolve(value)) { return false }
+                if !at.contains(f.resolve(addr)) { continue }
+                if !body[b] || f.node(value).bits.to_u64() / 8 != w.step { return false }
+                found = true
+            }
+        }
+        if body[b] {
+            if f.blocks[b].end is .Switch { value, .. } && at.contains(f.resolve(value)) { return false }
+            continue
+        }
+        for id in roots_of(f, b.to_u32()) { if at.contains(id) { return false } }
+    }
+    found
+}
+
+/// Whether `id` is the opposite of `stay`, which the loop's old test may be.
+priv fn ir.Func.negates(f: ir.Func, id: u32, stay: u32) -> bool {
+    let x = f.node(id)
+    let y = f.node(stay)
+    x.op == .Eq && y.op == .Ne && f.resolve(x.a) == f.resolve(y.a) && f.resolve(x.b) == f.resolve(y.b)
+}
