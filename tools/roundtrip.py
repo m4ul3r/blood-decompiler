@@ -537,7 +537,8 @@ def compile_unit(compiler, text, unit_path, rebuilt_path, libraries):
     dropped = {}
     while True:
         open(unit_path, "w").write(text)
-        done = subprocess.run([*compiler, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic", "-o", rebuilt_path, unit_path, *libraries], capture_output=True, text=True)
+        # The unit has what the original took from the compiler's own library, which can come with other parts of that again.
+        done = subprocess.run([*compiler, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,muldefs", "-o", rebuilt_path, unit_path, *libraries], capture_output=True, text=True)
         if done.returncode == 0:
             return dropped
         errors = [(int(m[1]) - 1, m[2]) for m in re.finditer(r"\.c:(\d+):\d+: error: (.*)", done.stderr)]

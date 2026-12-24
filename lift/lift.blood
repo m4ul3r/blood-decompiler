@@ -10,10 +10,15 @@ pub struct Lifted {
     pub kept: Vec<u32>
     /// See `Lifter.float_lead`.
     pub float_lead: i64
-    /// See `Lifter.leaves`.
-    pub leaves_rax: bool
-    pub leaves_rdx: bool
-    pub leaves_xmm0: bool
+    /// Which of the registers for results it leaves something in that nothing else explains, and in which that may only
+    /// have come along with something else. See `FIRST_WORD` and `Purpose`.
+    pub leaves: [bool; 6]
+    pub may_leave: [bool; 6]
+    /// See `Lifter.returns_singles` and `Lifter.halves`.
+    returns_singles: bool
+    halves: u32
+    /// See `Lifter.wide_numbers`.
+    wide_numbers: Set<u32>
     /// See `Lifter.popped`.
     pub popped: Set<u32>
     /// See `Lifter.pass_flags`.
@@ -56,6 +61,9 @@ priv fn kept_registers(l: Lifter) -> Vec<u32> {
     for k in 0..registers.len() {
         let same = true
         for values in l.exits { let n = l.f.node(values[k]); if n.op != .Input || n.imm != registers[k].to_u64() { same = false } }
+        // On 32-bit ARM, one variable can stand for both halves of a register.
+        let d = registers[k] - if registers[k] >= XMM_HIGH { XMM_HIGH } else { 0 }
+        if registers[k] >= XMM_HIGH && registers[k] < X87 && l.convention.is_narrow() && l.convention.style != .Cdecl && !l.is_split(d) { same = out.contains(XMM_LOW + d) }
         if same { out.push(registers[k]) }
     }
     if l.survey.is_wide { return out }
@@ -69,10 +77,15 @@ priv fn kept_registers(l: Lifter) -> Vec<u32> {
 /// Lifts one instruction that is not a jump.
 priv fn Lifter.insn(mut l: Lifter, w: World, i: x86.Insn) {
     let name: view str = w.tables.name(i.name)
-    l.sets_flags = false
+    l.begin_x86(i, name)
+    if name == "call" { let _ = l.call(w, i, false); return }
+    l.plain_insn(w, i, name)
+    l.end_x86(i, name, w.is_exact)
+}
+
+priv fn Lifter.plain_insn(mut l: Lifter, w: World, i: x86.Insn, name: str) {
     // Masks, rounding modes and 512 bits have no model, and the name does not show them.
     if i.evex.is_some() { l.unmodelled(w, i); return }
-    if name == "call" { let _ = l.call(w, i, false); return }
     let moves_stack = gpr64(i.operands[0]) is .Some(4) && i.count == 2 && name != "cmp" && name != "test"
     let before = if moves_stack { l.read(x86.RSP.to_u32()) } else { ir.NONE }
     if moves_stack && name == "and" && l.align_stack(i, before) { return }
@@ -162,16 +175,12 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
     l.survey = survey.clone()
     l.own_words = w.words.get_cloned(g.entry) ?? 0
     for s in slots { if w.convention.stack_index(s.offset) is .Some(k) && k >= l.own_words { l.own_words = k + 1 } }
-    l.returns_more = w.image.machine == .Arm64 || w.uses_more(g.entry)
     l.returns_four = w.wants_four(g.entry)
     if w.flags_for(g.entry) is .Some(passed) { l.start_with_flags(passed) }
     if w.image.machine == .Arm32 {
         l.flag_needs = flag_needs(g)
         l.halves = split_registers(w, g, survey)
-        if w.declared.get_view(g.entry) is .Some(s) && s.pair && s.result.is_float() {
-            l.returns_more = true
-            l.returned_numbers = s.result
-        }
+        l.returns_singles = if w.declared.get_view(g.entry) is .Some(s) { s.result == .Float } else { l.halves & 1 != 0 }
     }
     l.fixed = w.image.fixed
     l.f.is_movable = l.fixed.1 == 0
@@ -183,12 +192,14 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         let block = n + 1
         l.block = block
         l.unread = ALL_READ
+        l.comes_with_flags = [false; 6]
         l.has_place = false
         l.pushed.clear()
         l.called_here = false
         l.rooms = argument_rooms(w.tables, g, n)
         l.enter_x87(n.to_u64())
         l.seal_ready(done, block)
+        l.origin = l.origin_before(block)
         let b = g.blocks[n]
         let last = b.count()
         // The jump at the end is handled with the exit.
@@ -205,6 +216,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         if body < last && w.image.machine == .Arm32 { l.arm32_jump(w, b.narrow[body]) }
         let end = l.end_of(w, g, n, j)
         l.f.blocks[block].end = end
+        l.origins[block] = l.origin
         done[block] = true
         for to in b.exit.targets() {
             if g.index.get_cloned(to) is .Some(t) { l.seal_ready(done, t + 1) }
@@ -221,6 +233,8 @@ priv fn Lifter.seal_ready(mut l: Lifter, done: Vec<bool>, block: u32) {
 
 priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -> ir.End {
     let b = g.blocks[n]
+    // Only a branch on ARM64 names what it looks at.
+    l.names_operands = [w.image.machine == .Arm64 && b.exit is .Branch { .. }; 2]
     match b.exit {
         .Next(to) | .Jump(to) => {
             let next = block_at(g, to)
@@ -266,6 +280,7 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
         .Indirect => {
             if w.image.machine == .Mips32 {
                 let callee = l.mips_callee(w, l.target)
+                if l.goes_back(callee, mips.RA) { return l.return_end() }
                 if j.pointer_tails.contains(b.last_addr()) || !(callee is .Pointer(_)) {
                     let _ = l.call_to(w, b.last_addr(), callee, true)
                     return l.return_end()
@@ -275,6 +290,7 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
             if w.image.machine == .Arm64 {
                 let i = b.words[b.words.len() - 1]
                 let callee = l.arm64_callee(w, i)
+                if l.goes_back(callee, LINK_ARM64) { return l.return_end() }
                 if j.pointer_tails.contains(i.addr) || !(callee is .Pointer(_) || w.goes_on(g.entry, callee)) {
                     let _ = l.arm64_call(w, i, true)
                     return l.return_end()
@@ -284,6 +300,7 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
             if w.image.machine == .Arm32 {
                 let i = b.narrow[b.narrow.len() - 1]
                 let callee = l.arm32_callee(w, i)
+                if l.goes_back(callee, LINK_ARM32) { return l.return_end() }
                 if j.pointer_tails.contains(i.addr) || !(callee is .Pointer(_) || w.goes_on(g.entry, callee)) {
                     let _ = l.arm32_call(w, i, true)
                     return l.return_end()
@@ -310,6 +327,10 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
         }
     }
 }
+
+/// Whether a jump to `callee` goes back to the caller. The address for that comes in the register `link`, but old Thumb
+/// code cannot load it from the stack into `pc` if anything has to happen after that.
+priv fn Lifter.goes_back(l: Lifter, callee: ir.Callee, link: u32) -> bool { callee is .Pointer(to) && l.f.node(to).op == .Input && l.f.node(to).imm == link.to_u64() }
 
 /// Whether a jump to `callee` stays in the function at `entry`. Without optimization, a `switch` can go through a
 /// table although the index is known, and then so is the address.
@@ -352,48 +373,40 @@ priv fn Lifter.jump_target(mut l: Lifter, w: World, b: cfg.Block) -> u32 {
     l.get(w, i, i.operands[0])
 }
 
-/// Whether `id` is nothing that this function has put in register `r`.
-priv fn Lifter.is_leftover(l: Lifter, id: u32, r: u32) -> bool {
-    match l.f.node(id).op { .Input => l.f.node(id).imm == r.to_u64(), .Undef => true, _ => false }
+/// What `register` holds now, or `NONE` if that is still what it did at the start.
+priv fn Lifter.changed(mut l: Lifter, register: u32) -> u32 {
+    let id = l.read(register)
+    let n = l.f.node(id)
+    if n.op == .Input && n.imm == register.to_u64() { ir.NONE } else { l.f.resolve(id) }
+}
+
+/// Number `k` of those that a result can have, or `NONE` if the function has not changed any part of it.
+priv fn Lifter.number_left(mut l: Lifter, k: u32) -> u32 {
+    let whole = l.changed(number_register(k, l.returns_singles, l.halves))
+    if !l.convention.is_narrow() || (whole == ir.NONE && (l.returns_singles || !l.is_split(k) || l.changed(XMM_HIGH + k) == ir.NONE)) { return whole }
+    if l.returns_singles { l.s(k) } else { l.d(k) }
 }
 
 priv fn Lifter.return_end(mut l: Lifter) -> ir.End {
-    let rax = l.rax[l.block]
-    let rdx = l.rdx[l.block]
-    let xmm0 = l.xmm0[l.block]
+    let trails = l.trails[l.block]
+    l.ignore_wiped(mut trails)
     l.record_exit()
     let value = l.read(l.convention.result)
-    let float = if l.registers.returns { l.extended_result() } else { l.read(XMM_LOW) }
+    let has_numbers = !l.convention.is_narrow() || l.convention.float_count > 0
+    let float = if l.registers.returns { l.extended_result() } else if has_numbers { if l.returns_singles { l.s(0) } else { l.d(0) } } else { ir.NONE }
     let high = l.read(l.convention.high)
-    let rest = ir.NONE
-    if l.convention.is_narrow() {
-        if l.convention.float_count == 0 && !l.registers.returns { float = ir.NONE }
-        if l.returned_numbers == .Float || l.returned_numbers == .Double {
-            let single = l.returned_numbers == .Float
-            float = if single { l.s(0) } else { l.d(0) }
-            let second = if single { l.s(1) } else { l.d(1) }
-            rest = l.f.intern(ir.Node { op: .Pair, bits: 64, a: l.f.undef(64), b: l.f.resolve(second), c: ir.NONE, imm: 0 })
-        } else if l.returns_more && float != ir.NONE && l.convention.style == .Aapcs32 {
-            // The second of two small numbers is in the other half of the same register.
-            let r = if l.is_split(0) { XMM_HIGH } else { XMM_LOW + 1 }
-            let second = l.read(r)
-            if !l.is_leftover(second, r) { rest = l.f.intern(ir.Node { op: .Pair, bits: 64, a: l.f.undef(64), b: l.f.resolve(second), c: ir.NONE, imm: 0 }) }
-        }
-    } else if l.returns_more {
-        let upper = l.read(XMM_HIGH)
-        let second = l.read(XMM_LOW + 1)
-        // Most functions leave them alone.
-        if !l.is_leftover(upper, XMM_HIGH) || !l.is_leftover(second, XMM_LOW + 1) { rest = l.f.intern(ir.Node { op: .Pair, bits: 64, a: l.f.resolve(upper), b: l.f.resolve(second), c: ir.NONE, imm: 0 }) }
-    }
+    let rest = ir.NO_REST
     if l.returns_four {
-        let third = l.read(2)
-        let fourth = l.read(3)
-        rest = l.f.intern(ir.Node { op: .Pair, bits: 64, a: l.f.resolve(third), b: l.f.resolve(fourth), c: ir.NONE, imm: 0 })
+        rest.third = l.read(2)
+        rest.fourth = l.read(3)
+    } else if has_numbers && !l.registers.returns {
+        if !l.convention.is_narrow() { rest.upper = l.changed(XMM_HIGH) }
+        let most = l.convention.most_numbers()
+        if most > 1 { rest.second = l.number_left(1) }
+        if most > 2 { rest.third = l.number_left(2); rest.fourth = l.number_left(3) }
     }
-    l.rax[l.block] = rax
-    l.rdx[l.block] = rdx
-    l.xmm0[l.block] = xmm0
-    .Return { value, float, high, rest }
+    l.trails[l.block] = trails
+    .Return { value, float, high, rest: l.f.pack_rest(rest) }
 }
 
 priv fn block_at(g: cfg.Graph, addr: u64) -> u32 {
@@ -523,9 +536,6 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps) -> Attempt {
         for b in l.f.blocks { if b.end is .Unknown(_) { problems.push("the jump at the end of block 0x${elf.hex(b.addr)} has unknown targets") } }
         let kept = kept_registers(l)
         let float_lead = l.float_lead()
-        let leaves_rax = l.leaves(l.rax)
-        let leaves_rdx = l.leaves(l.rdx)
-        let leaves_xmm0 = l.leaves(l.xmm0)
         let popped: Set<u32> = Set.new()
         for id in l.popped.items_view() { popped.insert(l.f.resolve(id)) }
         let flagged: Set<u32> = Set.new()
@@ -534,8 +544,20 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps) -> Attempt {
         for id in l.moved.items_view() { moved.insert(l.f.resolve(id)) }
         let callees = survey.callees.clone()
         for to in w.called_by(l.f) { if !callees.contains(to) { callees.push(to) } }
+        let (direct, passed) = l.leaves(.Yes, true)
+        let leaves = w.evidence(l.f, direct, passed, l.leaves(.Yes, false).0)
+        // Where ways through the function meet, each of the values that can be there is as wide.
+        let wide_numbers: Set<u32> = Set.new()
+        let work: Vec<u32> = []
+        for id in l.wide_numbers.items_view() { work.push(id) }
+        while (try work.pop()).ok() is .Some(id) {
+            if !wide_numbers.insert(l.f.resolve(id)) { continue }
+            let n = l.f.node(id)
+            if n.op == .Phi { for a in l.f.phis[n.imm].args { work.push(a) } }
+            if n.op == .Select { work.push(n.b); work.push(n.c) }
+        }
         return .Done(Lifted {
-            f: l.f, slots, kept, float_lead, leaves_rax, leaves_rdx, leaves_xmm0, popped, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, flagged, moved, variadic, problems,
+            f: l.f, slots, kept, float_lead, leaves, may_leave: l.leaves(.Maybe, true).0, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, popped, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, flagged, moved, variadic, problems,
             survey, callees, used: trimmed.used, dropped: trimmed.dropped, trusted: trimmed.trusted, hands_over: l.hands_over,
         })
     }

@@ -57,10 +57,10 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,498 prototypes (`tools/prototypes.py`) |
-| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `learn` infers signatures over the call graph, `world` keeps them, `schedule` spreads the work over threads |
+| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `emit/` | IR to C: control flow (`flow`, `tree`), variables (`plan`), `types`, `roles`, `expr`, `data`, whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `system.c` has system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
+| `tests/` | C functions for the round trip. `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
 
 ## Checks
@@ -153,8 +153,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Units include no library headers, because programs define functions with the names those declare.
 - Code without a purpose does not survive a compiler. That argument decides what is an argument, a
   result or an outgoing stack slot, except where an instruction may be there for its flags.
-- Callers decide whether a function returns two words, and how many words it takes on the stack. Its
-  own code only counts if nobody calls it. Guesses never confirm each other.
+- Callers decide what a function returns, and how many words it takes on the stack. Its own code counts if nobody
+  calls it. Guesses never confirm each other.
+- That code shows a result by what it leaves: an instruction that writes a register which nothing reads again on the way
+  to a return is there for the caller (`lift/trails`). A copy counts, too, if the code could have read the register that
+  it came from, and so does a sign extension to 64 bits when only the lower half is read. What was put in a register
+  before a call that leaves it alone may just be an argument, so that only counts if nothing else shows a result.
+  The stack protector's check leaves a zero for nobody.
+- `unit` returns more than callers in the file ask for where the code may have put it there, since other files can ask
+  for it. `decompile` does so only for functions without callers.
+- Records inferred from accesses are `packed` and `may_alias`: other pointers can reach the same bytes as another type.
+- C has no pointer that runs from a register argument into those on the stack, although a structure can be split that
+  way on 32-bit ARM. Such functions copy both into one array `frame`.
 - On 32-bit ARM, `__aeabi_ldivmod` and `__aeabi_uldivmod` return four words. C only leaves those in registers
   as a vector, so units declare such functions with `pcs("aapcs")` and `vector_size(16)`.
 - What a call leaves in a register that holds no result is unknown. Where ways through the function meet, it
@@ -196,3 +206,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Statically linked programs do not rebuild (`busybox`: `main` is not found).
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
+- A part of a result does not show if it is an argument that the function leaves where it was, or that it also reads
+  itself, unless something in the file uses it. `roundtrip.py --interfaces` finds one such function in about 500 on
+  x86-64 and ARM64 and in about 3,000 on ARM32, all among those that only another library calls.
+- `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
+  no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 105.
