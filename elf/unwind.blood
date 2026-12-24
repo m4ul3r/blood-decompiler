@@ -22,9 +22,24 @@ priv fn read_encoded(bytes: [u8], at: u64, encoding: u8, addr: u64) -> Option<(u
     }
 }
 
-/// The pointer encoding in the CIE at `at`, whose contents start after its length field, and whether
-/// its FDEs hold extra data after the pointers.
-priv fn cie_encoding(bytes: [u8], at: u64, end: u64) -> Option<(u8, bool)> {
+/// What a CIE says about the FDEs that belong to it.
+priv struct Shared {
+    /// How they encode addresses of code, and that of the table with handlers. 0xff means there is none.
+    pointers: u8
+    tables: u8
+    /// The function that reads those tables, or 0.
+    personality: u64
+    /// Extra data follows the pointers.
+    has_more: bool
+    /// How many bytes of code a step in the rules stands for.
+    unit: u64
+    /// The code already has a stack frame where it starts.
+    is_inside: bool
+}
+
+/// What the CIE at `at` says, whose contents start after its length field. `base` is the address of `bytes`.
+priv fn read_shared(image: Image, bytes: [u8], base: u64, at: u64, end: u64) -> Option<Shared> {
+    let out = Shared { pointers: 0, tables: 0xff, personality: 0, has_more: false, unit: 1, is_inside: false }
     // CIE id, version, then the augmentation string.
     let p = at + 5
     let augmentation = p
@@ -32,26 +47,106 @@ priv fn cie_encoding(bytes: [u8], at: u64, end: u64) -> Option<(u8, bool)> {
     if p >= end { return .None }
     let letters = bytes[augmentation..p]
     p += 1
-    if letters.len() == 0 { return .Some((0, false)) }
+    if letters.len() == 0 { return .Some(out) }
     if letters[0] != 'z' { return .None }
+    out.has_more = true
     // Code alignment, data alignment and return register, then the augmentation length.
+    if p < end { out.unit = (bytes[p] & 0x7f).to_u64() }
     for _ in 0..4 {
         while p < end && (bytes[p] & 0x80) != 0 { p += 1 }
         p += 1
     }
+    // The first rule says where the frame is at the start of a function.
+    let rules = p + bytes[p - 1].to_u64()
+    if rules < end && bytes[rules] == 0x0C {
+        out.is_inside = starts_inside(bytes, after_number(bytes, after_number(bytes, rules + 1)), end)
+    }
     for i in 1..letters.len() {
         if p >= end { return .None }
         match letters[i] {
-            'R' => return .Some((bytes[p], true))
-            'L' => p += 1
+            'R' => { out.pointers = bytes[p]; p += 1 }
+            'L' => { out.tables = bytes[p]; p += 1 }
             'P' => {
-                let encoding = bytes[p] & 15
-                p += 1 + (if encoding == 0 || encoding == 4 || encoding == 12 { 8u64 } else if encoding == 2 || encoding == 10 { 2 } else { 4 })
+                let encoding = bytes[p]
+                let r = Reader { bytes, at: base + p + 1, base }
+                if r.pointer(image, encoding) is .Some(to) { out.personality = to }
+                let width = encoding & 15
+                p += 1 + (if width == 0 || width == 4 || width == 12 { 8u64 } else if width == 2 || width == 10 { 2 } else { 4 })
             }
             _ => ()
         }
     }
-    .Some((0, true))
+    .Some(out)
+}
+
+/// A function with a table of handlers.
+priv struct Guarded {
+    start: u64
+    end: u64
+    table: u64
+    personality: u64
+    /// Where the rules for unwinding it are in the file, and what a step in them is worth.
+    rules: (u64, u64)
+    unit: u64
+}
+
+/// Notes in `out` from where on how many bytes on the stack belong to the next call.
+priv fn read_pushes(image: Image, g: Guarded, mut out: Vec<(u64, u64)>) {
+    let bytes = image.bytes[g.rules.0..g.rules.1]
+    let r = Reader { bytes, at: 0, base: 0 }
+    let at = g.start
+    let found = false
+    while r.byte() is .Some(op) {
+        match op & 0xC0 {
+            0x40 => { at += (op & 63).to_u64() * g.unit; continue }
+            0x80 => { let _ = r.number(false); continue }
+            0xC0 => continue
+            _ => ()
+        }
+        match op {
+            0x00 | 0x0A | 0x0B | 0x2D => ()
+            0x02 => at += (r.byte() ?? 0).to_u64() * g.unit
+            0x03 => { let low = r.byte() ?? 0; at += ((r.byte() ?? 0).to_u64() << 8 | low.to_u64()) * g.unit }
+            0x04 => { let step: u64 = 0; for k in 0..4u64 { step |= (r.byte() ?? 0).to_u64() << (k * 8) }; at += step * g.unit }
+            0x06 | 0x07 | 0x08 | 0x0D | 0x0E | 0x13 => { let _ = r.number(false) }
+            0x05 | 0x09 | 0x0C | 0x11 | 0x12 | 0x14 | 0x15 | 0x2F => { let _ = r.number(false); let _ = r.number(false) }
+            0x0F | 0x10 | 0x16 => {
+                if op != 0x0F { let _ = r.number(false) }
+                let size = r.number(false) ?? 0
+                r.at += size
+            }
+            0x2E => { let size = r.number(false) ?? 0; out.push((at, size)); found = true }
+            _ => break
+        }
+    }
+    if found { out.push((g.end, 0)) }
+}
+
+/// Fills in what the image knows about exceptions.
+fn Image.read_handlers(mut image: Image, guarded: Vec<Guarded>) {
+    let sites: Vec<CallSite> = []
+    let chains: Vec<Chain> = []
+    let pushes: Vec<(u64, u64)> = []
+    for g in guarded {
+        let _ = image.read_call_sites(g.table, g.start, g.end, g.personality, mut sites, mut chains)
+        read_pushes(image, g, mut pushes)
+    }
+    sites.sort_by { a, b => a.first.cmp(b.first) }
+    pushes.sort_by { a, b => a.0.cmp(b.0) }
+    // Many functions do the same, so equal chains get one number.
+    let numbers: Map<str, u32> = Map.new()
+    let kept: Vec<Chain> = []
+    let renumbered: Vec<u32> = []
+    for c in chains {
+        let key = c.key()
+        let number = numbers.get_cloned(key) ?? kept.len().to_u32()
+        if number.to_u64() == kept.len() { numbers.insert(key, number); kept.push(Chain { personality: c.personality, filters: c.filters.clone() }) }
+        renumbered.push(number)
+    }
+    for k in 0..sites.len() { sites[k].chain = renumbered[sites[k].chain] }
+    image.sites = sites
+    image.chains = kept
+    image.pushes = pushes
 }
 
 /// Where the number of variable length at `at` ends.
@@ -87,8 +182,8 @@ priv fn starts_inside(bytes: [u8], at: u64, end: u64) -> bool {
     false
 }
 
-/// Every function that `.eh_frame` describes, without a name.
-priv fn unwind_ranges(image: Image) -> Vec<Function> {
+/// Every function that `.eh_frame` describes, without a name. Adds the ones with handlers to `guarded`.
+priv fn unwind_ranges(image: Image, mut guarded: Vec<Guarded>) -> Vec<Function> {
     let out: Vec<Function> = []
     for s in image.sections {
         if s.name != ".eh_frame" || !s.in_file { continue }
@@ -104,16 +199,25 @@ priv fn unwind_ranges(image: Image) -> Vec<Function> {
             if cie != 0 && cie <= body && body - cie + 8 <= bytes.len() {
                 let cie_at = body - cie
                 let cie_end = cie_at + 4 + std.bytes.load_u32_le(bytes, cie_at).to_u64()
-                if cie_end <= bytes.len() && cie_encoding(bytes, cie_at + 4, cie_end) is .Some((encoding, has_more)) {
+                if cie_end <= bytes.len() && read_shared(image, bytes, s.addr, cie_at + 4, cie_end) is .Some(shared) {
+                    let encoding = shared.pointers
                     if read_encoded(bytes, body + 4, encoding, s.addr + body + 4) is .Some(start) {
                         // The size uses the same width but is never relative.
                         if read_encoded(bytes, body + 4 + start.1, encoding & 15, 0) is .Some(size) && size.0 > 0 {
                             let rest = body + 4 + start.1 + size.1
-                            if has_more && rest < end {
+                            if shared.has_more && rest < end {
                                 let more = after_number(bytes, rest)
+                                let r = Reader { bytes, at: s.addr + more, base: s.addr }
+                                let table = if more == rest + 1 && bytes[rest] != 0 { r.pointer(image, shared.tables) ?? 0 } else { 0 }
                                 rest = if more == rest + 1 { more + bytes[rest].to_u64() } else { end }
+                                if table != 0 && rest <= end {
+                                    guarded.push(Guarded {
+                                        start: start.0, end: start.0 + size.0, table, personality: shared.personality,
+                                        rules: (s.offset + rest, s.offset + end), unit: shared.unit,
+                                    })
+                                }
                             }
-                            out.push(Function { name: "", addr: start.0, size: size.0, is_part: starts_inside(bytes, rest, end) })
+                            out.push(Function { name: "", addr: start.0, size: size.0, is_part: shared.is_inside || starts_inside(bytes, rest, end) })
                         }
                     }
                 }

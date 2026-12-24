@@ -1,0 +1,1294 @@
+/// What each ARM64 instruction on vectors does, as IR, and the scalar instructions on numbers that need the
+/// same helpers.
+///
+/// Every register is two halves of 64 bits, and most instructions do the same to both. So the functions
+/// here mostly take halves, and say which lanes are in them by a size: lanes have `8 << size` bits. What
+/// C has no operator for becomes a helper from `ir.PACKED`.
+///
+/// Some things are not in here. That a number was saturated or rounded only shows in `fpsr`, and reading that
+/// has no model. The estimates take the usual rounding mode for granted, while everything else follows what
+/// the program has set. If two operands are NaNs, the instruction has a rule for which one the
+/// result is, while a compiler may swap them, so only the helpers for 16 bits, where C would lose the
+/// difference anyway, are exact about that. On other machines, a new NaN can have another sign.
+namespace lift
+
+/// The ends of the names in `ir.PACKED`, by the size of the lanes.
+priv const SIGNED_LANES: [str; 4] = ["i8x8", "i16x4", "i32x2", "i64x1"]
+priv const UNSIGNED_LANES: [str; 4] = ["u8x8", "u16x4", "u32x2", "u64x1"]
+priv const NUMBER_LANES: [str; 4] = ["", "f16x4", "f32x2", "f64x1"]
+
+/// What to multiply a small number with to have it in every lane.
+priv const IN_EVERY_LANE: [u64; 4] = [0x0101_0101_0101_0101, 0x0001_0001_0001_0001, 0x0000_0001_0000_0001, 1]
+/// The signs of all lanes.
+priv const SIGN_BITS: [u64; 4] = [0x8080_8080_8080_8080, 0x8000_8000_8000_8000, 0x8000_0000_8000_0000, 0x8000_0000_0000_0000]
+/// Every second lane, from the first one.
+priv const EVEN_LANES: [u64; 3] = [0x00ff_00ff_00ff_00ff, 0x0000_ffff_0000_ffff, 0x0000_0000_ffff_ffff]
+
+/// The ways to round to a whole number: to the nearest one, where even numbers win or those further from
+/// zero, down, up, towards zero, and as the program has set.
+priv const TO_EVEN: str = "roundeven"
+priv const AWAY: str = "round"
+priv const DOWN: str = "floor"
+priv const UP: str = "ceil"
+priv const TO_ZERO: str = "trunc"
+priv const AS_SET: str = "rint"
+
+/// Whether the instruction works on just one lane. Its encoding has a bit for that.
+priv fn is_single_lane(i: arm64.Insn) -> bool { i.bit(28) }
+
+/// Whether there is something to do for the upper half.
+priv fn has_upper(i: arm64.Insn) -> bool { i.bit(30) && !is_single_lane(i) }
+
+priv fn lane_bits(size: u32) -> u8 { 8u8 << size.to_u8() }
+
+// Registers.
+
+/// The lower or upper half of vector register `n`.
+pub fn Lifter.half(mut l: Lifter, n: u8, is_upper: bool) -> u32 { l.read((if is_upper { XMM_HIGH } else { XMM_LOW }) + n.to_u32()) }
+
+pub fn Lifter.halves(mut l: Lifter, n: u8) -> [u32; 2] {
+    let low = l.half(n, false)
+    let high = l.half(n, true)
+    [low, high]
+}
+
+pub fn Lifter.set_halves(mut l: Lifter, n: u8, low: u32, high: u32) {
+    l.write(XMM_LOW + n.to_u32(), low)
+    l.write(XMM_HIGH + n.to_u32(), high)
+}
+
+/// Writes the result of `i`, and clears what it does not have: the upper half, or all but the first lane.
+priv fn Lifter.set_lanes(mut l: Lifter, i: arm64.Insn, size: u32, value: [u32; 2]) {
+    let zero = l.f.constant(64, 0)
+    if !is_single_lane(i) { l.set_halves(i.rd(), value[0], if i.bit(30) { value[1] } else { zero }); return }
+    let first = l.f.trunc(lane_bits(size), value[0])
+    let whole = l.f.zext(64, first)
+    l.set_halves(i.rd(), whole, zero)
+}
+
+/// Writes a result with lanes half as wide as the operands. The second form of these instructions fills
+/// the upper half and leaves the lower one alone.
+priv fn Lifter.set_narrow(mut l: Lifter, i: arm64.Insn, size: u32, value: u32) {
+    if has_upper(i) { l.write(XMM_HIGH + i.rd().to_u32(), value); return }
+    let zero = l.f.constant(64, 0)
+    l.set_lanes(i, size, [value, zero])
+}
+
+/// Notes that all that the instruction did was to put something in a register. See `Purpose`.
+priv fn Lifter.note_first_vector(mut l: Lifter, i: arm64.Insn) { if i.rd() == 0 { l.xmm0[l.block].last = .Later } }
+
+// Single lanes.
+
+/// Lane `index` of register `n`, on its own.
+pub fn Lifter.one_lane(mut l: Lifter, n: u8, size: u32, index: u32) -> u32 {
+    let at = index << (3 + size)
+    let half = l.half(n, at >= 64)
+    let moved = l.shifted(64, half, 1, at & 63)
+    l.f.trunc(lane_bits(size), moved)
+}
+
+/// Writes one lane of register `n` and keeps the others.
+priv fn Lifter.set_one_lane(mut l: Lifter, n: u8, size: u32, index: u32, value: u32) {
+    let at = index << (3 + size)
+    let old = l.half(n, at >= 64)
+    let new = l.f.insert(old, value, (at & 63).to_u64())
+    l.write((if at >= 64 { XMM_HIGH } else { XMM_LOW }) + n.to_u32(), new)
+}
+
+/// A half with `value` in every lane.
+priv fn Lifter.in_every_lane(mut l: Lifter, size: u32, value: u32) -> u32 {
+    if size == 2 { return l.join_lanes(value, value) }
+    let whole = l.f.zext(64, value)
+    l.with(.Mul, whole, IN_EVERY_LANE[size])
+}
+
+/// The lane that the last operand of an instruction names, in every lane of a half. Small lanes need the
+/// top bit of the register number for their index.
+priv fn Lifter.named_lane(mut l: Lifter, i: arm64.Insn, size: u32) -> u32 {
+    let high = i.bits(11, 1)
+    let low = i.bits(21, 1)
+    let value = match size {
+        1 => l.one_lane(i.rm() & 15, 1, high << 2 | low << 1 | i.bits(20, 1))
+        2 => l.one_lane(i.rm(), 2, high << 1 | low)
+        _ => l.one_lane(i.rm(), 3, high)
+    }
+    l.in_every_lane(size, value)
+}
+
+// Operations on halves.
+
+/// `a op k` on 64 bits.
+priv fn Lifter.with(mut l: Lifter, op: ir.Op, a: u32, k: u64) -> u32 {
+    let b = l.f.constant(64, k)
+    l.f.bin(op, 64, a, b)
+}
+
+/// All ones if the comparison holds, and zero if not.
+priv fn Lifter.all_or_nothing(mut l: Lifter, op: ir.Op, a: u32, b: u32) -> u32 {
+    let holds = l.f.bin(op, 1, a, b)
+    l.f.sext(64, holds)
+}
+
+/// `name` on each pair of lanes, which are integers.
+priv fn Lifter.each(mut l: Lifter, name: str, size: u32, is_unsigned: bool, a: u32, b: u32) -> u32 {
+    if size == 3 {
+        match name {
+            "add" => return l.f.bin(.Add, 64, a, b)
+            "sub" => return l.f.bin(.Sub, 64, a, b)
+            "eq" => return l.all_or_nothing(.Eq, a, b)
+            "gt" => return l.all_or_nothing(if is_unsigned { .Ult } else { .Slt }, b, a)
+            "ge" => return l.all_or_nothing(if is_unsigned { .Ule } else { .Sle }, b, a)
+            _ => ()
+        }
+    }
+    // Comparing a register with itself is a usual way to get all ones.
+    if name == "eq" && a == b { return l.f.constant(64, std.u64.MAX) }
+    l.f.packed("${name}_${if is_unsigned { UNSIGNED_LANES[size] } else { SIGNED_LANES[size] }}", a, b, ir.NONE)
+}
+
+/// `name` on each pair of lanes, which are floating-point numbers.
+priv fn Lifter.each_number(mut l: Lifter, name: str, size: u32, a: u32, b: u32) -> u32 {
+    if size == 3 {
+        match name {
+            "add" => return l.f.bin(.Fadd, 64, a, b)
+            "sub" => return l.f.bin(.Fsub, 64, a, b)
+            "mul" => return l.f.bin(.Fmul, 64, a, b)
+            "div" => return l.f.bin(.Fdiv, 64, a, b)
+            "eq" => return l.all_or_nothing(.Feq, a, b)
+            "gt" => return l.all_or_nothing(.Flt, b, a)
+            "ge" => return l.all_or_nothing(.Fle, b, a)
+            _ => ()
+        }
+    }
+    l.f.packed("${name}_${NUMBER_LANES[size]}", a, b, ir.NONE)
+}
+
+/// `name` on each floating-point number.
+priv fn Lifter.each_alone(mut l: Lifter, name: str, size: u32, a: u32) -> u32 {
+    if size == 3 && name == "sqrt" { return l.f.un(.Fsqrt, 64, a) }
+    l.f.packed("${name}_${NUMBER_LANES[size]}", a, ir.NONE, ir.NONE)
+}
+
+priv fn Lifter.opposite(mut l: Lifter, size: u32, a: u32) -> u32 { if size == 3 { l.f.un(.Fneg, 64, a) } else { l.with(.Xor, a, SIGN_BITS[size]) } }
+
+priv fn Lifter.without_sign(mut l: Lifter, size: u32, a: u32) -> u32 { if size == 3 { l.f.un(.Fabs, 64, a) } else { l.with(.And, a, ~SIGN_BITS[size]) } }
+
+/// `a * b + c`, or `c - a * b`, rounded only once.
+priv fn Lifter.fused(mut l: Lifter, size: u32, a: u32, b: u32, c: u32, subtract: bool) -> u32 {
+    let factor = if subtract { l.opposite(size, a) } else { a }
+    l.f.packed("fma_${NUMBER_LANES[size]}", factor, b, c)
+}
+
+/// Each number as an integer of the same width. It has to be a whole number already, or gets cut off.
+priv fn Lifter.to_integers(mut l: Lifter, size: u32, is_unsigned: bool, a: u32) -> u32 {
+    if size == 3 { return l.f.convert(.FloatToInt, 64, a, is_unsigned) }
+    if size == 2 { return l.f.packed(if is_unsigned { "to_u32_f32x2" } else { "to_i32_f32x2" }, a, ir.NONE, ir.NONE) }
+    let after = l.f.constant(64, 0)
+    l.f.packed(if is_unsigned { "f16_to_fixed_u16" } else { "f16_to_fixed_i16" }, a, after, ir.NONE)
+}
+
+/// Each integer as a number of the same width.
+priv fn Lifter.to_numbers(mut l: Lifter, size: u32, is_unsigned: bool, a: u32) -> u32 {
+    if size == 3 { return l.f.convert(.IntToFloat, 64, a, is_unsigned) }
+    if size == 2 { return l.f.packed(if is_unsigned { "to_f32_u32x2" } else { "to_f32_i32x2" }, a, ir.NONE, ir.NONE) }
+    let after = l.f.constant(64, 0)
+    l.f.packed(if is_unsigned { "fixed_u16_to_f16" } else { "fixed_i16_to_f16" }, a, after, ir.NONE)
+}
+
+/// Shifts each lane by a constant: left, right, or right with the sign, as `Lifter.shifted` has it.
+priv fn Lifter.shifted_lanes(mut l: Lifter, size: u32, how: u32, a: u32, by: u32) -> u32 {
+    if by == 0 { return a }
+    if size == 3 {
+        if by == 64 && how != 2 { return l.f.constant(64, 0) }
+        return l.shifted(64, a, how, if by == 64 { 63 } else { by })
+    }
+    let count = l.f.constant(64, by.to_u64())
+    l.f.packed("${match how { 0 => "shl", 1 => "shr", _ => "sar" }}_${if how == 2 { SIGNED_LANES[size] } else { UNSIGNED_LANES[size] }}", a, count, ir.NONE)
+}
+
+/// Shifts each lane right by a constant, and rounds to the nearest number.
+priv fn Lifter.shifted_and_rounded(mut l: Lifter, size: u32, is_unsigned: bool, a: u32, by: u32) -> u32 {
+    if size < 3 { let count = l.f.constant(64, by.to_u64()); return l.each("shr_round", size, is_unsigned, a, count) }
+    // The last bit that goes is what decides.
+    let how: u32 = if is_unsigned { 1 } else { 2 }
+    let nearly = l.shifted(64, a, how, by - 1)
+    let cut = l.shifted(64, nearly, how, 1)
+    let last = l.with(.And, nearly, 1)
+    l.f.bin(.Add, 64, cut, last)
+}
+
+/// How a number that is too large for a narrower lane gets into it.
+@derive(Copy, Eq)
+priv enum Fit { Cut, Signed, Unsigned, SignedToUnsigned }
+
+/// Both halves of a register as one half with lanes of `8 << size` bits, where they had twice as many.
+priv fn Lifter.narrowed(mut l: Lifter, size: u32, fit: Fit, a: [u32; 2]) -> u32 {
+    if fit == .Cut {
+        if size < 2 { return l.f.packed(if size == 0 { "even_u8x8" } else { "even_u16x4" }, a[0], a[1], ir.NONE) }
+        let first = l.f.trunc(32, a[0])
+        let second = l.f.trunc(32, a[1])
+        return l.join_lanes(first, second)
+    }
+    let name: view str = match (fit, size) {
+        (.Signed, 0) => "pack_i16_i8"
+        (.Signed, 1) => "pack_i32_i16"
+        (.Signed, _) => "pack_i64_i32"
+        (.Unsigned, 0) => "pack_u16_u8"
+        (.Unsigned, 1) => "pack_u32_u16"
+        (.Unsigned, _) => "pack_u64_u32"
+        (_, 0) => "pack_i16_u8"
+        (_, 1) => "pack_i32_u16"
+        _ => "pack_i64_u32"
+    }
+    l.f.packed(name, a[0], a[1], ir.NONE)
+}
+
+/// The lower or upper lanes of `a`, twice as wide.
+priv fn Lifter.widened_half(mut l: Lifter, size: u32, is_unsigned: bool, a: u32, is_upper: bool) -> u32 {
+    let part = if is_upper { l.shifted(64, a, 1, 32) } else { a }
+    if size == 2 { let lane = l.f.trunc(32, part); return if is_unsigned { l.f.zext(64, lane) } else { l.f.sext(64, lane) } }
+    let name: view str = match (size, is_unsigned) { (0, false) => "widen_i8x4", (0, true) => "widen_u8x4", (_, false) => "widen_i16x2", _ => "widen_u16x2" }
+    l.f.packed(name, part, ir.NONE, ir.NONE)
+}
+
+/// The even or odd lanes of two halves in a row.
+priv fn Lifter.every_second(mut l: Lifter, size: u32, is_odd: bool, a: u32, b: u32) -> u32 {
+    if size == 3 { return if is_odd { b } else { a } }
+    if size == 2 { let first = l.lane(a, a, if is_odd { 1 } else { 0 }); let second = l.lane(b, b, if is_odd { 1 } else { 0 }); return l.join_lanes(first, second) }
+    l.f.packed("${if is_odd { "odd" } else { "even" }}_${if size == 0 { "u8x8" } else { "u16x4" }}", a, b, ir.NONE)
+}
+
+/// The lower or upper lanes of two halves in turn.
+priv fn Lifter.zipped(mut l: Lifter, size: u32, is_upper: bool, a: u32, b: u32) -> u32 {
+    if size == 3 { return if is_upper { b } else { a } }
+    if size == 2 { let first = l.lane(a, a, if is_upper { 1 } else { 0 }); let second = l.lane(b, b, if is_upper { 1 } else { 0 }); return l.join_lanes(first, second) }
+    l.f.packed("zip_${if is_upper { "high" } else { "low" }}_${SIGNED_LANES[size]}", a, b, ir.NONE)
+}
+
+/// The operands of an instruction that takes neighbours together: for each half of the result, the first
+/// of each two lanes, and the second.
+priv fn Lifter.neighbours(mut l: Lifter, i: arm64.Insn, size: u32) -> [(u32, u32); 2] {
+    let a = l.halves(i.rn())
+    let b = l.halves(i.rm())
+    let is_full = i.bit(30)
+    let (c, d) = if is_full { (a[0], a[1]) } else { (a[0], b[0]) }
+    let first = l.every_second(size, false, c, d)
+    let second = l.every_second(size, true, c, d)
+    if !is_full { return [(first, second), (first, second)] }
+    let third = l.every_second(size, false, b[0], b[1])
+    let fourth = l.every_second(size, true, b[0], b[1])
+    [(first, second), (third, fourth)]
+}
+
+// Integers.
+
+/// What an instruction on three registers does to a half, by its opcode. `old` is what the result
+/// register had. Opcodes that take neighbours together get those as `a` and `b`.
+priv fn Lifter.same_integers(mut l: Lifter, op: u32, is_unsigned: bool, size: u32, a: u32, b: u32, old: u32) -> u32 {
+    match op {
+        0 => l.each("addh", size, is_unsigned, a, b)
+        1 => l.each("adds", size, is_unsigned, a, b)
+        2 => l.each("avg", size, is_unsigned, a, b)
+        4 => l.each("subh", size, is_unsigned, a, b)
+        5 => l.each("subs", size, is_unsigned, a, b)
+        6 => l.each("gt", size, is_unsigned, a, b)
+        7 => l.each("ge", size, is_unsigned, a, b)
+        8 => l.each("shift", size, is_unsigned, a, b)
+        9 => l.each("shifts", size, is_unsigned, a, b)
+        10 => l.each("shift_round", size, is_unsigned, a, b)
+        11 => l.each("shifts_round", size, is_unsigned, a, b)
+        12 | 20 => l.each("max", size, is_unsigned, a, b)
+        13 | 21 => l.each("min", size, is_unsigned, a, b)
+        14 => l.each("absd", size, is_unsigned, a, b)
+        15 => { let distance = l.each("absd", size, is_unsigned, a, b); l.each("add", size, false, old, distance) }
+        16 => l.each(if is_unsigned { "sub" } else { "add" }, size, false, a, b)
+        17 => {
+            if is_unsigned { return l.each("eq", size, false, a, b) }
+            // `cmtst` asks whether any bit is set in both.
+            let common = l.f.bin(.And, 64, a, b)
+            let zero = l.f.constant(64, 0)
+            let none = l.each("eq", size, false, common, zero)
+            l.f.un(.Not, 64, none)
+        }
+        18 => { let product = l.each("mul", size, false, a, b); l.each(if is_unsigned { "sub" } else { "add" }, size, false, old, product) }
+        19 => if is_unsigned { l.f.packed("pmul_u8x8", a, b, ir.NONE) } else { l.each("mul", size, false, a, b) }
+        22 => l.each(if is_unsigned { "dmulh_round" } else { "dmulh" }, size, false, a, b)
+        _ => l.each("add", size, false, a, b)
+    }
+}
+
+/// `and`, `bic`, `orr`, `orn`, `eor`, `bsl`, `bit` and `bif`.
+priv fn Lifter.arm64_logic(mut l: Lifter, i: arm64.Insn) {
+    let kind = i.bits(29, 1) << 2 | i.bits(22, 2)
+    let a = l.halves(i.rn())
+    let b = l.halves(i.rm())
+    let d = if kind > 4 { l.halves(i.rd()) } else { a }
+    let out = a
+    for k in 0..2u64 {
+        out[k] = match kind {
+            0 => l.f.bin(.And, 64, a[k], b[k])
+            1 => { let rest = l.f.un(.Not, 64, b[k]); l.f.bin(.And, 64, a[k], rest) }
+            2 => l.f.bin(.Or, 64, a[k], b[k])
+            3 => { let rest = l.f.un(.Not, 64, b[k]); l.f.bin(.Or, 64, a[k], rest) }
+            4 => l.f.bin(.Xor, 64, a[k], b[k])
+            // These take each bit from one of two registers, as a third one says.
+            5 => l.blend(b[k], a[k], d[k])
+            6 => l.blend(d[k], a[k], b[k])
+            _ => l.blend(a[k], d[k], b[k])
+        }
+    }
+    l.set_lanes(i, 3, out)
+    if kind == 2 && i.rn() == i.rm() { l.note_first_vector(i) }
+}
+
+priv fn Lifter.arm64_three_same(mut l: Lifter, i: arm64.Insn) -> bool {
+    let op = i.bits(11, 5)
+    if op >= 24 { return l.arm64_three_numbers(i, i.bits(11, 3), 2 + i.bits(22, 1)) }
+    if op == 3 { l.arm64_logic(i); return true }
+    let size = i.bits(22, 2)
+    let is_unsigned = i.bit(29)
+    let old = if op == 15 || op == 18 { l.halves(i.rd()) } else { [ir.NONE, ir.NONE] }
+    let out = [ir.NONE, ir.NONE]
+    if op == 20 || op == 21 || op == 23 {
+        let pairs = l.neighbours(i, size)
+        for k in 0..2u64 { let (a, b) = pairs[k]; out[k] = l.same_integers(op, is_unsigned, size, a, b, ir.NONE) }
+    } else {
+        let a = l.halves(i.rn())
+        let b = l.halves(i.rm())
+        for k in 0..2u64 { out[k] = if k == 0 || has_upper(i) { l.same_integers(op, is_unsigned, size, a[k], b[k], old[k]) } else { out[0] } }
+    }
+    l.set_lanes(i, size, out)
+    true
+}
+
+/// `sqrdmlah` and `sqrdmlsh`: the rounded upper half of twice the product, added to or taken from a third
+/// number before anything gets cut off.
+priv fn Lifter.arm64_double_and_add(mut l: Lifter, i: arm64.Insn, size: u32, b: [u32; 2], subtract: bool) {
+    let a = l.halves(i.rn())
+    let d = l.halves(i.rd())
+    let out = a
+    for k in 0..2u64 { out[k] = l.f.packed("${if subtract { "dmlsh" } else { "dmlah" }}_round_${SIGNED_LANES[size]}", a[k], b[k], d[k]) }
+    l.set_lanes(i, size, out)
+}
+
+/// `sdot` and `udot`: adds the products of four bytes to each lane.
+priv fn Lifter.arm64_dot(mut l: Lifter, i: arm64.Insn, b: [u32; 2]) {
+    let a = l.halves(i.rn())
+    let d = l.halves(i.rd())
+    let out = a
+    for k in 0..2u64 { out[k] = l.f.packed(if i.bit(29) { "dot_u8" } else { "dot_i8" }, a[k], b[k], d[k]) }
+    l.set_lanes(i, 2, out)
+}
+
+/// The instructions that came later than ARMv8.0. Those that came after ARMv8.2 have no model.
+priv fn Lifter.arm64_three_extra(mut l: Lifter, i: arm64.Insn) -> bool {
+    let op = i.bits(11, 4)
+    if op > 2 { return false }
+    let b = l.halves(i.rm())
+    if op == 2 { l.arm64_dot(i, b) } else { l.arm64_double_and_add(i, i.bits(22, 2), b, op == 1) }
+    true
+}
+
+/// What an instruction does to a half of its wide result, by its opcode. `a` and `b` have wide lanes, too.
+priv fn Lifter.wide_integers(mut l: Lifter, op: u32, size: u32, a: u32, b: u32, old: u32) -> u32 {
+    let is_double = op & 1 != 0
+    match op {
+        0 | 1 => l.each("add", size, false, a, b)
+        2 | 3 => l.each("sub", size, false, a, b)
+        5 | 7 => {
+            // The numbers were narrower, so with the sign that they have now, nothing is lost.
+            let distance = if size == 3 { let c = l.f.bin(.Slt, 1, b, a); let p = l.f.bin(.Sub, 64, a, b); let q = l.f.bin(.Sub, 64, b, a); l.f.select(c, p, q) } else { l.each("absd", size, false, a, b) }
+            if op == 5 { l.each("add", size, false, old, distance) } else { distance }
+        }
+        14 => l.f.packed("pmull_u16x4", a, b, ir.NONE)
+        _ => {
+            let product = if is_double { l.each("dmul", size, false, a, b) } else if size == 3 { l.f.bin(.Mul, 64, a, b) } else { l.each("mul", size, false, a, b) }
+            match op {
+                8 => l.each("add", size, false, old, product)
+                9 => l.each("adds", size, false, old, product)
+                10 => l.each("sub", size, false, old, product)
+                11 => l.each("subs", size, false, old, product)
+                _ => product
+            }
+        }
+    }
+}
+
+/// The instructions whose result has lanes twice as wide as `b`, and mostly also as the first operand.
+/// `size` is that of the narrow ones.
+priv fn Lifter.arm64_widening(mut l: Lifter, i: arm64.Insn, op: u32, size: u32, b: u32) {
+    let is_unsigned = i.bit(29)
+    let takes_wide = op == 1 || op == 3
+    let a = if takes_wide { ir.NONE } else { l.half(i.rn(), has_upper(i)) }
+    let whole = if takes_wide { l.halves(i.rn()) } else { [a, a] }
+    let old = if op == 5 || (op >= 8 && op < 12) { l.halves(i.rd()) } else { [ir.NONE, ir.NONE] }
+    let out = [ir.NONE, ir.NONE]
+    for k in 0..2u64 {
+        let x = if takes_wide { whole[k] } else { l.widened_half(size, is_unsigned, a, k == 1) }
+        let y = l.widened_half(size, is_unsigned, b, k == 1)
+        out[k] = l.wide_integers(op, size + 1, x, y, old[k])
+    }
+    if is_single_lane(i) { l.set_lanes(i, size + 1, out) } else { l.set_halves(i.rd(), out[0], out[1]) }
+}
+
+/// `addhn`, `subhn` and the forms of them that round: the upper halves of the lanes of a sum.
+priv fn Lifter.arm64_upper_halves(mut l: Lifter, i: arm64.Insn, size: u32) {
+    let a = l.halves(i.rn())
+    let b = l.halves(i.rm())
+    let out = a
+    for k in 0..2u64 {
+        out[k] = l.each(if i.bits(12, 4) == 4 { "add" } else { "sub" }, size + 1, false, a[k], b[k])
+        if i.bit(29) {
+            let half = l.f.constant(64, if size == 2 { 1u64 << 31 } else { IN_EVERY_LANE[size + 1] << (lane_bits(size).to_u64() - 1) })
+            out[k] = l.each("add", size + 1, false, out[k], half)
+        }
+    }
+    let narrow = l.every_second(size, true, out[0], out[1])
+    l.set_narrow(i, size, narrow)
+}
+
+priv fn Lifter.arm64_three_different(mut l: Lifter, i: arm64.Insn) -> bool {
+    let op = i.bits(12, 4)
+    let size = i.bits(22, 2)
+    if op == 4 || op == 6 { l.arm64_upper_halves(i, size); return true }
+    let b = l.half(i.rm(), has_upper(i))
+    if op == 14 && size == 3 {
+        let a = l.half(i.rn(), has_upper(i))
+        let low = l.f.packed("clmul_low", a, b, ir.NONE)
+        let high = l.f.packed("clmul_high", a, b, ir.NONE)
+        l.set_halves(i.rd(), low, high)
+        return true
+    }
+    if op != 14 { l.arm64_widening(i, op, size, b); return true }
+    // Without the sign, whatever the bit says that has it elsewhere.
+    let a = l.half(i.rn(), has_upper(i))
+    let out = [ir.NONE, ir.NONE]
+    for k in 0..2u64 {
+        let x = l.widened_half(0, true, a, k == 1)
+        let y = l.widened_half(0, true, b, k == 1)
+        out[k] = l.wide_integers(op, 1, x, y, ir.NONE)
+    }
+    l.set_halves(i.rd(), out[0], out[1])
+    true
+}
+
+/// The instructions that take one lane of their last operand for all lanes of the others.
+priv fn Lifter.arm64_by_element(mut l: Lifter, i: arm64.Insn) -> bool {
+    let op = i.bits(12, 4)
+    let size = i.bits(22, 2)
+    let is_unsigned = i.bit(29)
+    match i.bits(29, 1) << 4 | op {
+        // `fmla`, `fmls`, `fmul` and `fmulx`.
+        0x01 | 0x05 | 0x09 | 0x19 => {
+            let width = if size == 0 { 1 } else { size }
+            let b = l.named_lane(i, width)
+            let kind = match op { 1 => 1u32, 5 => 9, _ => if is_unsigned { 3 } else { 19 } }
+            return l.arm64_numbers_with(i, kind, width, [b, b])
+        }
+        0x00 | 0x04 | 0x18 | 0x1c => {
+            let b = l.named_lane(i, 1)
+            l.arm64_half_products(i, b, is_unsigned, op & 4 != 0)
+        }
+        0x0e | 0x1e => { let b = l.named_lane(i, 2); l.arm64_dot(i, [b, b]) }
+        0x1d | 0x1f => { let b = l.named_lane(i, size); l.arm64_double_and_add(i, size, [b, b], op == 15) }
+        0x02 | 0x03 | 0x06 | 0x07 | 0x0a | 0x0b | 0x12 | 0x16 | 0x1a => {
+            let b = l.named_lane(i, size)
+            l.arm64_widening(i, match op { 2 => 8, 3 => 9, 6 => 10, 7 => 11, 10 => 12, _ => 13 }, size, b)
+        }
+        0x08 | 0x0c | 0x0d | 0x10 | 0x14 => {
+            let b = l.named_lane(i, size)
+            let a = l.halves(i.rn())
+            let old = if is_unsigned { l.halves(i.rd()) } else { a }
+            let (kind, rounds): (u32, bool) = match op { 0 => (18, false), 4 => (18, true), 8 => (19, false), 12 => (22, false), _ => (22, true) }
+            let out = a
+            for k in 0..2u64 { out[k] = l.same_integers(kind, rounds, size, a[k], b, old[k]) }
+            l.set_lanes(i, size, out)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Swaps the lanes of `8 << size` bits within each group of `8 << group`.
+priv fn Lifter.reversed(mut l: Lifter, size: u32, group: u32, a: u32) -> u32 {
+    if size == 2 { return l.shifted(64, a, 3, 32) }
+    if size == 1 { let order = l.f.constant(64, if group == 3 { 0x1b } else { 0xb1 }); return l.f.packed("shuffle_u16x4", a, order, ir.NONE) }
+    let turned = l.f.un(.Bswap, 64, a)
+    match group {
+        3 => turned
+        2 => l.shifted(64, turned, 3, 32)
+        _ => l.reversed(1, 3, turned)
+    }
+}
+
+/// What an instruction on one register does to a half, by its opcode, if that is so simple. `old` is what
+/// the result register had.
+priv fn Lifter.one_integer(mut l: Lifter, op: u32, is_unsigned: bool, size: u32, a: u32, old: u32) -> Option<u32> {
+    let zero = l.f.constant(64, 0)
+    .Some(match op {
+        0 => l.reversed(size, if is_unsigned { 2 } else { 3 }, a)
+        1 => l.reversed(0, 1, a)
+        2 | 6 => {
+            let sums = if size == 2 {
+                let first = l.widened_half(2, is_unsigned, a, false)
+                let second = l.widened_half(2, is_unsigned, a, true)
+                l.f.bin(.Add, 64, first, second)
+            } else {
+                l.f.packed(match (size, is_unsigned) { (0, false) => "add_pairs_i8", (0, true) => "add_pairs_u8", (_, false) => "add_pairs_i16", _ => "add_pairs_u16" }, a, ir.NONE, ir.NONE)
+            }
+            if op == 6 { l.each("add", size + 1, false, old, sums) } else { sums }
+        }
+        3 => l.each("adds_mixed", size, is_unsigned, old, a)
+        4 => l.f.packed("${if is_unsigned { "clz" } else { "cls" }}_${if is_unsigned { UNSIGNED_LANES[size] } else { SIGNED_LANES[size] }}", a, ir.NONE, ir.NONE)
+        5 => {
+            if !is_unsigned { return .Some(l.f.packed("cnt_u8x8", a, ir.NONE, ir.NONE)) }
+            if size == 0 { return .Some(l.f.un(.Not, 64, a)) }
+            // Turns all 64 bits around, and then the bytes back.
+            let turned = l.f.packed("mirror_bits", a, ir.NONE, ir.NONE)
+            l.f.un(.Bswap, 64, turned)
+        }
+        7 => {
+            let other = l.each("subs", size, false, zero, a)
+            if is_unsigned { return .Some(other) }
+            // One of the two is not negative, and that is the larger one.
+            if size < 3 { return .Some(l.each("max", size, false, a, other)) }
+            let is_negative = l.f.bin(.Slt, 1, a, zero)
+            l.f.select(is_negative, other, a)
+        }
+        8 => l.each(if is_unsigned { "ge" } else { "gt" }, size, false, a, zero)
+        9 => if is_unsigned { l.each("ge", size, false, zero, a) } else { l.each("eq", size, false, a, zero) }
+        10 => l.each("gt", size, false, zero, a)
+        11 => {
+            if is_unsigned { return .Some(l.each("sub", size, false, zero, a)) }
+            if size < 3 { return .Some(l.each("abs", size, false, a, a)) }
+            let is_negative = l.f.bin(.Slt, 1, a, zero)
+            let other = l.f.un(.Neg, 64, a)
+            l.f.select(is_negative, other, a)
+        }
+        _ => return .None
+    })
+}
+
+priv fn Lifter.arm64_two_misc(mut l: Lifter, i: arm64.Insn) -> bool {
+    let op = i.bits(12, 5)
+    let is_unsigned = i.bit(29)
+    let size = i.bits(22, 2)
+    match op {
+        18 | 20 => {
+            let a = l.halves(i.rn())
+            let r = l.narrowed(size, if op == 18 { if is_unsigned { .SignedToUnsigned } else { .Cut } } else if is_unsigned { .Unsigned } else { .Signed }, a)
+            l.set_narrow(i, size, r)
+            return true
+        }
+        19 => {
+            let a = l.half(i.rn(), has_upper(i))
+            let low = l.widened_half(size, true, a, false)
+            let high = l.widened_half(size, true, a, true)
+            let first = l.shifted_lanes(size + 1, 0, low, 8 << size)
+            let second = l.shifted_lanes(size + 1, 0, high, 8 << size)
+            l.set_halves(i.rd(), first, second)
+            return true
+        }
+        22 | 23 => return l.arm64_number_width(i)
+        _ => if op >= 12 { return l.arm64_one_number(i, op, 2 + i.bits(22, 1)) }
+    }
+    let a = l.halves(i.rn())
+    let old = if op == 3 || op == 6 { l.halves(i.rd()) } else { a }
+    let out = a
+    for k in 0..2u64 { out[k] = l.one_integer(op, is_unsigned, size, a[k], old[k]) ?? { return false } }
+    l.set_lanes(i, size, out)
+    true
+}
+
+/// Shifts by a constant, and conversions between numbers and integers with a fixed point.
+priv fn Lifter.arm64_shift(mut l: Lifter, i: arm64.Insn) -> bool {
+    let size = 31 - i.bits(19, 4).leading_zeros()
+    let left = i.bits(16, 7) - (8 << size)
+    let right = (16 << size) - i.bits(16, 7)
+    let is_unsigned = i.bit(29)
+    let op = i.bits(11, 5)
+    // `shrn` and its relatives, and the ones that saturate.
+    if op >= 16 && op < 20 {
+        let rounds = op & 1 != 0
+        let fit: Fit = match (op < 18, is_unsigned) { (true, false) => .Cut, (true, true) => .SignedToUnsigned, (_, false) => .Signed, _ => .Unsigned }
+        // What gets cut off anyway needs no sign.
+        let is_plain = fit == .Cut || fit == .Unsigned
+        let a = l.halves(i.rn())
+        for k in 0..2u64 { a[k] = if rounds { l.shifted_and_rounded(size + 1, is_plain, a[k], right) } else { l.shifted_lanes(size + 1, if is_plain { 1 } else { 2 }, a[k], right) } }
+        let r = l.narrowed(size, fit, a)
+        l.set_narrow(i, size, r)
+        return true
+    }
+    if op == 20 {
+        let a = l.half(i.rn(), has_upper(i))
+        let low = l.widened_half(size, is_unsigned, a, false)
+        let high = l.widened_half(size, is_unsigned, a, true)
+        let first = l.shifted_lanes(size + 1, 0, low, left)
+        let second = l.shifted_lanes(size + 1, 0, high, left)
+        l.set_halves(i.rd(), first, second)
+        return true
+    }
+    let a = l.halves(i.rn())
+    let old = if op == 2 || op == 6 || op == 8 || (op == 10 && is_unsigned) { l.halves(i.rd()) } else { a }
+    let out = a
+    for k in 0..2u64 {
+        out[k] = match op {
+            0 | 2 => { let r = l.shifted_lanes(size, if is_unsigned { 1 } else { 2 }, a[k], right); if op == 2 { l.each("add", size, false, old[k], r) } else { r } }
+            4 | 6 => { let r = l.shifted_and_rounded(size, is_unsigned, a[k], right); if op == 6 { l.each("add", size, false, old[k], r) } else { r } }
+            // `sri` and `sli` keep the bits that nothing was shifted into.
+            8 => {
+                let r = l.shifted_lanes(size, 1, a[k], right)
+                let whole = ir.mask(lane_bits(size))
+                let kept = whole & ~ir.mask(lane_bits(size) - right.to_u8())
+                let rest = l.with(.And, old[k], kept.wrapping_mul(IN_EVERY_LANE[size]))
+                l.f.bin(.Or, 64, rest, r)
+            }
+            10 => {
+                let r = l.shifted_lanes(size, 0, a[k], left)
+                if is_unsigned { let rest = l.with(.And, old[k], ir.mask(left.to_u8()).wrapping_mul(IN_EVERY_LANE[size])); l.f.bin(.Or, 64, rest, r) } else { r }
+            }
+            12 | 14 => {
+                // `sqshlu` takes numbers with a sign, and makes zero of the negative ones.
+                let from = a[k]
+                if op == 12 {
+                    let zero = l.f.constant(64, 0)
+                    from = if size < 3 { l.each("max", size, false, from, zero) } else { let is_negative = l.f.bin(.Slt, 1, from, zero); l.f.select(is_negative, zero, from) }
+                }
+                let count = l.f.constant(64, left.to_u64() * IN_EVERY_LANE[size])
+                l.each("shifts", size, is_unsigned, from, count)
+            }
+            28 => l.scaled_numbers(size, is_unsigned, a[k], right)
+            31 => l.scaled_integers(size, is_unsigned, a[k], right)
+            _ => return false
+        }
+    }
+    l.set_lanes(i, size, out)
+    true
+}
+
+/// Integers with `after` bits after the point as numbers.
+priv fn Lifter.scaled_numbers(mut l: Lifter, size: u32, is_unsigned: bool, a: u32, after: u32) -> u32 {
+    if size == 1 { let count = l.f.constant(64, after.to_u64()); return l.f.packed(if is_unsigned { "fixed_u16_to_f16" } else { "fixed_i16_to_f16" }, a, count, ir.NONE) }
+    let r = l.to_numbers(size, is_unsigned, a)
+    let one = l.arm64_power(lane_bits(size), -after.to_i64())
+    let scale = l.in_every_lane(size, one)
+    l.each_number("mul", size, r, scale)
+}
+
+/// Numbers as integers with `after` bits after the point.
+priv fn Lifter.scaled_integers(mut l: Lifter, size: u32, is_unsigned: bool, a: u32, after: u32) -> u32 {
+    if size == 1 { let count = l.f.constant(64, after.to_u64()); return l.f.packed(if is_unsigned { "f16_to_fixed_u16" } else { "f16_to_fixed_i16" }, a, count, ir.NONE) }
+    let one = l.arm64_power(lane_bits(size), after.to_i64())
+    let scale = l.in_every_lane(size, one)
+    let r = l.each_number("mul", size, a, scale)
+    l.to_integers(size, is_unsigned, r)
+}
+
+// Moving lanes around.
+
+priv fn Lifter.arm64_copy(mut l: Lifter, i: arm64.Insn) -> bool {
+    let place = i.bits(16, 5)
+    let size = place.trailing_zeros()
+    let index = place >> (size + 1)
+    // Between lanes of vectors.
+    if i.bit(29) { let v = l.one_lane(i.rn(), size, i.bits(11, 4) >> size); l.set_one_lane(i.rd(), size, index, v); return true }
+    match i.bits(11, 4) {
+        0 | 1 => {
+            let v = if i.bit(11) { l.x(i.rn(), lane_bits(size)) } else { l.one_lane(i.rn(), size, index) }
+            let all = if is_single_lane(i) { l.f.zext(64, v) } else { l.in_every_lane(size, v) }
+            l.set_lanes(i, size, [all, all])
+        }
+        3 => { let v = l.x(i.rn(), lane_bits(size)); l.set_one_lane(i.rd(), size, index, v) }
+        5 => { let v = l.one_lane(i.rn(), size, index); let r = l.f.sext(if i.bit(30) { 64 } else { 32 }, v); l.set_x(i.rd(), r) }
+        7 => { let v = l.one_lane(i.rn(), size, index); l.set_x(i.rd(), v) }
+        _ => return false
+    }
+    true
+}
+
+/// `ext`: bytes from the middle of two registers in a row.
+priv fn Lifter.arm64_extract(mut l: Lifter, i: arm64.Insn) {
+    let a = l.halves(i.rn())
+    let b = l.halves(i.rm())
+    let words = if i.bit(30) { [a[0], a[1], b[0], b[1]] } else { [a[0], b[0], b[0], b[0]] }
+    let first = (i.bits(11, 4) >> 3).to_u64()
+    let bits = (i.bits(11, 4) & 7) * 8
+    let out = a
+    for k in 0..2u64 {
+        let near = words[first + k]
+        if bits == 0 { out[k] = near; continue }
+        let kept = l.shifted(64, near, 1, bits)
+        let brought = l.shifted(64, words[first + k + 1], 0, 64 - bits)
+        out[k] = l.f.bin(.Or, 64, kept, brought)
+    }
+    l.set_lanes(i, 3, out)
+}
+
+/// `uzp`, `trn` and `zip`, each of which comes in two parts.
+priv fn Lifter.arm64_permute(mut l: Lifter, i: arm64.Insn) {
+    let size = i.bits(22, 2)
+    let is_second = i.bit(14)
+    let is_full = i.bit(30)
+    let a = l.halves(i.rn())
+    let b = l.halves(i.rm())
+    let out = a
+    for k in 0..2u64 {
+        if k == 1 && !is_full { break }
+        out[k] = match i.bits(12, 2) {
+            1 => { let (x, y) = if !is_full { (a[0], b[0]) } else if k == 0 { (a[0], a[1]) } else { (b[0], b[1]) }; l.every_second(size, is_second, x, y) }
+            2 => {
+                if size == 3 { let from = if is_second { 1u64 } else { 0 }; if k == 0 { a[from] } else { b[from] } } else {
+                    // Every second lane of the first, with those of the second in between.
+                    let width = lane_bits(size).to_u32()
+                    let x = if is_second { l.shifted(64, a[k], 1, width) } else { a[k] }
+                    let y = if is_second { b[k] } else { l.shifted(64, b[k], 0, width) }
+                    let even = l.with(.And, x, EVEN_LANES[size])
+                    let odd = l.with(.And, y, ~EVEN_LANES[size])
+                    l.f.bin(.Or, 64, even, odd)
+                }
+            }
+            _ => { let from = if is_full && is_second { 1u64 } else { 0 }; l.zipped(size, if is_full { k == 1 } else { is_second }, a[from], b[from]) }
+        }
+    }
+    l.set_lanes(i, size, out)
+}
+
+/// `tbl` and `tbx`: looks up each byte in a table of one to four registers. What is outside becomes zero,
+/// or stays as it was.
+priv fn Lifter.arm64_table(mut l: Lifter, i: arm64.Insn) {
+    let count = i.bits(13, 2) + 1
+    let keeps = i.bit(12)
+    let order = l.halves(i.rm())
+    let old = if keeps { l.halves(i.rd()) } else { order }
+    let out = order
+    for k in 0..2u64 {
+        if k == 1 && !has_upper(i) { break }
+        let found = l.f.constant(64, 0)
+        for t in 0..count {
+            let table = l.halves(((i.rn().to_u32() + t) & 31).to_u8())
+            // Each register has what the next 16 numbers stand for.
+            let start = l.f.constant(64, IN_EVERY_LANE[0] * 16 * t.to_u64())
+            let place = if t == 0 { order[k] } else { l.each("sub", 0, false, order[k], start) }
+            let part = l.f.packed("table_u8x16", table[0], table[1], place)
+            found = l.f.bin(.Or, 64, found, part)
+        }
+        if keeps {
+            let end = l.f.constant(64, IN_EVERY_LANE[0] * 16 * count.to_u64())
+            let is_outside = l.each("ge", 0, true, order[k], end)
+            let kept = l.f.bin(.And, 64, old[k], is_outside)
+            found = l.f.bin(.Or, 64, found, kept)
+        }
+        out[k] = found
+    }
+    l.set_lanes(i, 0, out)
+}
+
+/// The number that an instruction has in it, for all lanes of a half.
+priv fn immediate_of(i: arm64.Insn) -> u64 {
+    let mode = i.bits(12, 4)
+    let value = (i.bits(16, 3) << 5 | i.bits(5, 5)).to_u64()
+    let place = ((mode >> 1) & 3).to_u64() * 8
+    match mode {
+        8 | 9 | 10 | 11 => (value << (place & 8)) * IN_EVERY_LANE[1]
+        // These shift ones in from below.
+        12 => (value << 8 | 0xff) * IN_EVERY_LANE[2]
+        13 => (value << 16 | 0xffff) * IN_EVERY_LANE[2]
+        14 => {
+            if !i.bit(29) { return value * IN_EVERY_LANE[0] }
+            let out: u64 = 0
+            for k in 0..8u64 { if (value >> k) & 1 != 0 { out |= 0xffu64 << (k * 8) } }
+            out
+        }
+        15 => {
+            if i.bit(11) { return ((value >> 7) << 15 | (if (value >> 6) & 1 != 0 { 0x3000u64 } else { 0x4000 }) | (value & 0x3f) << 6) * IN_EVERY_LANE[1] }
+            if i.bit(29) { arm64_small_number(value, 64) } else { arm64_small_number(value, 32) * IN_EVERY_LANE[2] }
+        }
+        _ => (value << place) * IN_EVERY_LANE[2]
+    }
+}
+
+/// `movi`, `mvni`, `fmov`, and `orr` and `bic` with an immediate.
+priv fn Lifter.arm64_immediate(mut l: Lifter, i: arm64.Insn) {
+    let mode = i.bits(12, 4)
+    let value = immediate_of(i)
+    if mode < 12 && mode & 1 != 0 {
+        let out = l.halves(i.rd())
+        for k in 0..2u64 { out[k] = if i.bit(29) { l.with(.And, out[k], ~value) } else { l.with(.Or, out[k], value) } }
+        l.set_lanes(i, 3, out)
+        return
+    }
+    let all = l.f.constant(64, if i.bit(29) && mode < 14 { ~value } else { value })
+    l.set_lanes(i, 3, [all, all])
+    l.note_first_vector(i)
+}
+
+/// One number from all lanes of a register.
+priv fn Lifter.arm64_across(mut l: Lifter, i: arm64.Insn) -> bool {
+    let op = i.bits(12, 5)
+    let is_unsigned = i.bit(29)
+    let size = i.bits(22, 2)
+    let a = l.halves(i.rn())
+    let is_full = i.bit(30)
+    let zero = l.f.constant(64, 0)
+    if op == 12 || op == 15 {
+        // Neighbours first, until one is left.
+        let width = if is_unsigned { 2u32 } else { 1 }
+        let name = "${if i.bit(23) { "fmin" } else { "fmax" }}${if op == 12 { "nm" } else { "" }}"
+        let r = a[0]
+        let rounds: u64 = if width == 1 && is_full { 3 } else { 2 }
+        for k in 0..rounds {
+            let other = if k == 0 && is_full { a[1] } else { r }
+            let first = l.every_second(width, false, r, other)
+            let second = l.every_second(width, true, r, other)
+            r = l.each_number(name, width, first, second)
+        }
+        let one = l.f.trunc(lane_bits(width), r)
+        let whole = l.f.zext(64, one)
+        l.set_halves(i.rd(), whole, zero)
+        return true
+    }
+    // A sum does not get larger by zeros, and a maximum not by the same numbers once more.
+    let (name, other, is_signed, bits) = match op {
+        3 => ("sum", zero, !is_unsigned, lane_bits(size + 1))
+        27 => ("sum", zero, false, lane_bits(size))
+        10 => ("max", a[0], !is_unsigned, lane_bits(size))
+        26 => ("min", a[0], !is_unsigned, lane_bits(size))
+        _ => return false
+    }
+    let letter = if is_signed { "i" } else { "u" }
+    let r = l.f.packed("across_${name}_$letter${lane_bits(size)}", a[0], if is_full { a[1] } else { other }, ir.NONE)
+    let one = l.f.trunc(bits, r)
+    let whole = l.f.zext(64, one)
+    l.set_halves(i.rd(), whole, zero)
+    true
+}
+
+/// `addp`, `faddp` and the like, which make one number of two lanes.
+priv fn Lifter.arm64_scalar_pair(mut l: Lifter, i: arm64.Insn) -> bool {
+    let op = i.bits(12, 5)
+    let size = if op == 27 { 3 } else if i.bit(29) { 2 + i.bits(22, 1) } else { 1 }
+    let a = l.halves(i.rn())
+    let first = if size == 3 { a[0] } else { l.every_second(size, false, a[0], a[0]) }
+    let second = if size == 3 { a[1] } else { l.every_second(size, true, a[0], a[0]) }
+    let r = match op {
+        27 => l.f.bin(.Add, 64, first, second)
+        13 => l.each_number("add", size, first, second)
+        _ => l.each_number("${if i.bit(23) { "fmin" } else { "fmax" }}${if op == 12 { "nm" } else { "" }}", size, first, second)
+    }
+    l.set_lanes(i, size, [r, r])
+    true
+}
+
+// Numbers.
+
+/// What an instruction on three registers of numbers does to a half, by bits 29 and 23 and the rest of
+/// the opcode. Those that take neighbours together get them as `a` and `b`.
+priv fn Lifter.same_numbers(mut l: Lifter, kind: u32, size: u32, a: u32, b: u32, old: u32) -> Option<u32> {
+    .Some(match kind {
+        0 | 16 => l.each_number("fmaxnm", size, a, b)
+        1 | 9 => l.fused(size, a, b, old, kind == 9)
+        2 | 18 => l.each_number("add", size, a, b)
+        3 => l.each_number("mulx", size, a, b)
+        4 => l.each_number("eq", size, a, b)
+        6 | 22 => l.each_number("fmax", size, a, b)
+        7 => l.each_number("recps", size, a, b)
+        8 | 24 => l.each_number("fminnm", size, a, b)
+        10 => l.each_number("sub", size, a, b)
+        14 | 30 => l.each_number("fmin", size, a, b)
+        15 => l.each_number("rsqrts", size, a, b)
+        19 => l.each_number("mul", size, a, b)
+        20 => l.each_number("ge", size, a, b)
+        21 | 29 => {
+            let x = l.without_sign(size, a)
+            let y = l.without_sign(size, b)
+            l.each_number(if kind == 21 { "ge" } else { "gt" }, size, x, y)
+        }
+        23 => l.each_number("div", size, a, b)
+        26 => { let difference = l.each_number("sub", size, a, b); l.without_sign(size, difference) }
+        28 => l.each_number("gt", size, a, b)
+        _ => return .None
+    })
+}
+
+/// An instruction on three registers of numbers where the last operand is `b`.
+priv fn Lifter.arm64_numbers_with(mut l: Lifter, i: arm64.Insn, kind: u32, size: u32, b: [u32; 2]) -> bool {
+    let a = l.halves(i.rn())
+    let old = if kind == 1 || kind == 9 { l.halves(i.rd()) } else { a }
+    let out = a
+    for k in 0..2u64 { if k == 0 || has_upper(i) { out[k] = l.same_numbers(kind, size, a[k], b[k], old[k]) ?? { return false } } }
+    l.set_lanes(i, size, out)
+    true
+}
+
+priv fn Lifter.arm64_three_numbers(mut l: Lifter, i: arm64.Insn, op: u32, size: u32) -> bool {
+    let kind = i.bits(29, 1) << 4 | i.bits(23, 1) << 3 | op
+    match kind {
+        // With bit 22 set, which the disassembler ignores as objdump does, the processor refuses them.
+        5 | 13 | 17 | 25 => { if i.bit(22) { return false }; l.arm64_half_products(i, ir.NONE, kind >= 16, kind & 8 != 0); true }
+        16 | 18 | 22 | 24 | 30 => {
+            let pairs = l.neighbours(i, size)
+            let out = [ir.NONE, ir.NONE]
+            for k in 0..2u64 { let (a, b) = pairs[k]; out[k] = l.same_numbers(kind, size, a, b, ir.NONE) ?? { return false } }
+            l.set_lanes(i, size, out)
+            true
+        }
+        _ => { let b = l.halves(i.rm()); l.arm64_numbers_with(i, kind, size, b) }
+    }
+}
+
+/// `fmlal`, `fmlsl` and their second forms: products of numbers with 16 bits, added to some with 32. `b` is
+/// the last operand if that is one lane for all.
+priv fn Lifter.arm64_half_products(mut l: Lifter, i: arm64.Insn, b: u32, is_second: bool, subtract: bool) {
+    // Without the upper half of the result, there are just two products, from the first or second two lanes.
+    let is_full = i.bit(30)
+    let from = l.half(i.rn(), is_full && is_second)
+    let with = if i.class == .VectorElement { b } else { l.half(i.rm(), is_full && is_second) }
+    let old = l.halves(i.rd())
+    let out = old
+    for k in 0..2u64 {
+        let is_upper = if is_full { k == 1 } else { is_second }
+        let x = if is_upper { l.shifted(64, from, 1, 32) } else { from }
+        let y = if is_upper { l.shifted(64, with, 1, 32) } else { with }
+        if subtract { x = l.opposite(1, x) }
+        out[k] = l.f.packed("fma_f16_f32", x, y, old[k])
+    }
+    l.set_lanes(i, 2, out)
+}
+
+/// The lower or upper two of the numbers with 16 bits in `a`, with 32.
+priv fn Lifter.halves_as_singles(mut l: Lifter, a: u32, is_upper: bool) -> u32 {
+    let part = if is_upper { l.shifted(64, a, 1, 32) } else { a }
+    l.f.packed("f16_to_f32", part, ir.NONE, ir.NONE)
+}
+
+/// `fcvtl`, `fcvtn` and `fcvtxn`: numbers with twice or half as many bits.
+priv fn Lifter.arm64_number_width(mut l: Lifter, i: arm64.Insn) -> bool {
+    let is_double = i.bit(22)
+    // `bfcvtn` is newer.
+    if i.bit(23) { return false }
+    if i.bits(12, 5) == 23 {
+        let a = l.half(i.rn(), i.bit(30))
+        let out = [a, a]
+        for k in 0..2u64 { out[k] = if is_double { let lane = l.lane(a, a, k); l.f.un(.FloatCast, 64, lane) } else { l.halves_as_singles(a, k == 1) } }
+        l.set_halves(i.rd(), out[0], out[1])
+        return true
+    }
+    let a = l.halves(i.rn())
+    let parts = a
+    for k in 0..2u64 {
+        parts[k] = if i.bit(29) { let r = l.f.packed("f64_to_f32_odd", a[k], ir.NONE, ir.NONE); l.f.trunc(32, r) } else if is_double { l.f.un(.FloatCast, 32, a[k]) } else { let r = l.f.packed("f32_to_f16", a[k], ir.NONE, ir.NONE); l.f.trunc(32, r) }
+    }
+    let r = l.join_lanes(parts[0], parts[1])
+    l.set_narrow(i, if is_double { 2 } else { 1 }, r)
+    true
+}
+
+/// Instructions on one register of numbers, by their opcode.
+priv fn Lifter.arm64_one_number(mut l: Lifter, i: arm64.Insn, op: u32, size: u32) -> bool {
+    let has_bit = i.bit(29)
+    let is_later = i.bit(23)
+    let a = l.halves(i.rn())
+    let out = a
+    let zero = l.f.constant(64, 0)
+    for k in 0..2u64 {
+        if k == 1 && !has_upper(i) { break }
+        let v = a[k]
+        out[k] = match op {
+            12 => l.each_number(if has_bit { "ge" } else { "gt" }, size, v, zero)
+            13 => if has_bit { l.each_number("ge", size, zero, v) } else { l.each_number("eq", size, v, zero) }
+            14 => l.each_number("gt", size, zero, v)
+            15 => if has_bit { l.opposite(size, v) } else { l.without_sign(size, v) }
+            24 => l.each_alone(if is_later { UP } else if has_bit { AWAY } else { TO_EVEN }, size, v)
+            25 => l.each_alone(if has_bit { AS_SET } else if is_later { TO_ZERO } else { DOWN }, size, v)
+            26 | 27 => {
+                if op == 27 && is_later { l.to_integers(size, has_bit, v) } else {
+                    let whole = l.each_alone(if op == 27 { DOWN } else if is_later { UP } else { TO_EVEN }, size, v)
+                    l.to_integers(size, has_bit, whole)
+                }
+            }
+            28 => {
+                if is_later { l.f.packed(if has_bit { "rsqrte_u32x2" } else { "recpe_u32x2" }, v, ir.NONE, ir.NONE) } else { let whole = l.each_alone(AWAY, size, v); l.to_integers(size, has_bit, whole) }
+            }
+            29 => if is_later { l.each_alone(if has_bit { "rsqrte" } else { "recpe" }, size, v) } else { l.to_numbers(size, has_bit, v) }
+            31 if is_later => l.each_alone(if has_bit { "sqrt" } else { "recpx" }, size, v)
+            _ => return false
+        }
+    }
+    l.set_lanes(i, size, out)
+    true
+}
+
+// Single numbers.
+
+/// The size of the numbers that a scalar instruction works on.
+priv fn number_size(i: arm64.Insn) -> u32 { match i.bits(22, 2) { 0 => 2, 1 => 3, _ => 1 } }
+
+/// The number in register `n`, with zeros above it.
+priv fn Lifter.lone_number(mut l: Lifter, n: u8, size: u32) -> u32 {
+    let v = l.arm64_number(n, lane_bits(size))
+    l.f.zext(64, v)
+}
+
+priv fn Lifter.set_lone_number(mut l: Lifter, n: u8, size: u32, value: u32) {
+    let v = l.f.trunc(lane_bits(size), value)
+    l.arm64_set_number(n, v)
+}
+
+/// A number of `8 << from` bits as one of `8 << to`.
+priv fn Lifter.converted(mut l: Lifter, value: u32, from: u32, to: u32) -> u32 {
+    if to == 1 { return l.f.packed(if from == 2 { "f32_to_f16" } else { "f64_to_f16" }, value, ir.NONE, ir.NONE) }
+    let single = if from == 1 { let r = l.f.packed("f16_to_f32", value, ir.NONE, ir.NONE); l.f.trunc(32, r) } else { l.f.trunc(32, value) }
+    if to == 2 { l.f.zext(64, single) } else { l.f.un(.FloatCast, 64, single) }
+}
+
+/// What `arm64_float` has no operation for: other ways to round, products that are added before they are
+/// rounded, and numbers with 16 bits.
+priv fn Lifter.arm64_lone_number(mut l: Lifter, i: arm64.Insn) -> bool {
+    let size = number_size(i)
+    match i.class {
+        .FloatThreeSource => {
+            let a = l.lone_number(i.rn(), size)
+            let b = l.lone_number(i.rm(), size)
+            let c = l.lone_number(i.ra(), size)
+            // The product is negative, the sum is, or both.
+            if i.bit(21) { c = l.opposite(size, c) }
+            let r = l.fused(size, a, b, c, i.bit(21) != i.bit(15))
+            l.set_lone_number(i.rd(), size, r)
+        }
+        .FloatTwoSource => {
+            let a = l.lone_number(i.rn(), size)
+            let b = l.lone_number(i.rm(), size)
+            let op = i.bits(12, 4)
+            let name: view str = match op { 0 | 8 => "mul", 1 => "div", 2 => "add", 3 => "sub", 4 => "fmax", 5 => "fmin", 6 => "fmaxnm", 7 => "fminnm", _ => return false }
+            let r = l.each_number(name, size, a, b)
+            if op == 8 { r = l.opposite(size, r) }
+            l.set_lone_number(i.rd(), size, r)
+        }
+        .FloatOneSource => {
+            let a = l.lone_number(i.rn(), size)
+            let op = i.bits(15, 6)
+            if op >= 4 && op < 8 {
+                // `bfcvt` is newer.
+                if op == 6 { return false }
+                let to = match op { 4 => 2u32, 5 => 3, _ => 1 }
+                let r = l.converted(a, size, to)
+                l.set_lone_number(i.rd(), to, r)
+                return true
+            }
+            let r = match op {
+                0 => a
+                1 => l.without_sign(size, a)
+                2 => l.opposite(size, a)
+                3 => l.each_alone("sqrt", size, a)
+                _ => l.each_alone(match op { 8 => TO_EVEN, 9 => UP, 10 => DOWN, 11 => TO_ZERO, 12 => AWAY, 14 | 15 => AS_SET, _ => return false }, size, a)
+            }
+            l.set_lone_number(i.rd(), size, r)
+        }
+        .FloatImmediate => {
+            let k = i.bits(13, 8).to_u64()
+            let value = l.f.constant(64, (k >> 7) << 15 | (if (k >> 6) & 1 != 0 { 0x3000u64 } else { 0x4000 }) | (k & 0x3f) << 6)
+            l.set_lone_number(i.rd(), 1, value)
+        }
+        .FloatCompare | .FloatConditionalCompare => {
+            // They compare the same as with more bits.
+            let x = l.lone_number(i.rn(), 1)
+            let y = if i.class == .FloatCompare && i.bit(3) { l.f.constant(64, 0) } else { l.lone_number(i.rm(), 1) }
+            let a = l.converted(x, 1, 2)
+            let b = l.converted(y, 1, 2)
+            let first = l.f.trunc(32, a)
+            let second = l.f.trunc(32, b)
+            if i.class == .FloatCompare { let flags = l.f.flags_float_arm(first, second); l.write(FLAGS, flags); return true }
+            let c = l.arm64_asks(i.bits(12, 4))
+            let compared = l.f.flags_float_arm(first, second)
+            let given = l.f.constant(8, (i.bits(0, 4) ^ 2).to_u64())
+            let flags = l.f.select(c, compared, given)
+            l.write(FLAGS, flags)
+        }
+        .FloatConditionalSelect => {
+            let c = l.arm64_asks(i.bits(12, 4))
+            let a = l.lone_number(i.rn(), 1)
+            let b = l.lone_number(i.rm(), 1)
+            let r = l.f.select(c, a, b)
+            l.set_lone_number(i.rd(), 1, r)
+        }
+        .FloatInteger | .FloatFixed => return l.arm64_lone_integer(i, size)
+        _ => return false
+    }
+    true
+}
+
+/// Conversions between a number and a general register.
+priv fn Lifter.arm64_lone_integer(mut l: Lifter, i: arm64.Insn, size: u32) -> bool {
+    let mode = i.bits(19, 2)
+    let op = i.bits(16, 3)
+    let wide: u8 = if i.bit(31) { 64 } else { 32 }
+    let is_unsigned = op & 1 != 0
+    let is_fixed = i.class == .FloatFixed
+    if op >= 6 {
+        // Only `fmov` with 16 bits is left. `fjcvtzs` is newer.
+        if size != 1 || mode != 0 { return false }
+        if op == 6 { let v = l.arm64_number(i.rn(), 16); l.set_x(i.rd(), v) } else { let v = l.x(i.rn(), 16); l.arm64_set_number(i.rd(), v) }
+        return true
+    }
+    let after = if is_fixed { 64 - i.bits(10, 6) } else { 0 }
+    if op == 2 || op == 3 {
+        if size != 1 { return false }
+        let v = l.x(i.rn(), wide)
+        let whole = if is_unsigned { l.f.zext(64, v) } else { l.f.sext(64, v) }
+        let count = l.f.constant(64, after.to_u64())
+        let half = l.f.packed(if is_unsigned { "fixed_u64_to_f16" } else { "fixed_i64_to_f16" }, whole, count, ir.NONE)
+        l.set_lone_number(i.rd(), 1, half)
+        return true
+    }
+    let v = l.lone_number(i.rn(), size)
+    // To the nearest number with halves away from zero is an operation of its own, not a mode.
+    let whole = if op >= 4 { l.each_alone(AWAY, size, v) } else if mode == 3 { v } else { l.each_alone(match mode { 0 => TO_EVEN, 1 => UP, _ => DOWN }, size, v) }
+    let from = size
+    if size == 1 { whole = l.converted(whole, 1, 3); from = 3 }
+    let number = l.f.trunc(lane_bits(from), whole)
+    if after != 0 { let scale = l.arm64_power(64, after.to_i64()); number = l.f.bin(.Fmul, 64, number, scale) }
+    let r = l.f.convert(.FloatToInt, wide, number, is_unsigned)
+    l.set_x(i.rd(), r)
+    true
+}
+
+// Memory.
+
+/// Where the address register of a load or store of several registers ends up.
+priv fn Lifter.arm64_move_base(mut l: Lifter, i: arm64.Insn, start: u32, bytes: u32) {
+    if !i.bit(23) { return }
+    let distance = if i.rm() == 31 { l.f.constant(64, bytes.to_u64()) } else { l.x(i.rm(), 64) }
+    let moved = l.f.bin(.Add, 64, start, distance)
+    l.write(i.rn().to_u32(), moved)
+}
+
+/// The address `bytes` after `start`.
+priv fn Lifter.after(mut l: Lifter, start: u32, bytes: u64) -> u32 { l.with(.Add, start, bytes) }
+
+/// `ld1` to `ld4` and `st1` to `st4` with whole registers.
+priv fn Lifter.arm64_many(mut l: Lifter, w: World, i: arm64.Insn) {
+    let (registers, elements) = i.structure()
+    let size = i.bits(10, 2)
+    let start = l.x_or_sp(i.rn(), 64)
+    let halves = if i.bit(30) { 2u64 } else { 1 }
+    let count = registers.to_u64()
+    if i.bit(22) {
+        let words: Vec<u32> = []
+        for k in 0..count * halves { let at = l.after(start, k * 8); words.push(l.read_memory(w, at, 64)) }
+        for r in 0..count {
+            let out = [ir.NONE, ir.NONE]
+            for h in 0..2u64 {
+                out[h] = if h >= halves { l.f.constant(64, 0) } else if elements == 1 { words[r * halves + h] } else { l.apart(size, words.slice(h * count, h * count + count), r) }
+            }
+            l.set_halves(((i.rd().to_u64() + r) & 31).to_u8(), out[0], out[1])
+        }
+    } else {
+        let parts: Vec<[u32; 2]> = []
+        for r in 0..count { parts.push(l.halves(((i.rd().to_u64() + r) & 31).to_u8())) }
+        for k in 0..count * halves {
+            let value = if elements == 1 { parts[k / halves][k % halves] } else { let h = k / count; let same = [p[h] for p in parts]; l.together(size, same, k % count) }
+            let at = l.after(start, k * 8)
+            l.store(at, value)
+        }
+    }
+    l.arm64_move_base(i, start, registers * (if i.bit(30) { 16 } else { 8 }))
+}
+
+/// The half of register `r` that belongs to `words`, which have the lanes of all registers in turn.
+priv fn Lifter.apart(mut l: Lifter, size: u32, words: Vec<u32>, r: u64) -> u32 {
+    if size == 3 { return words[r] }
+    match words.len() {
+        2 => l.every_second(size, r == 1, words[0], words[1])
+        3 => {
+            if size < 2 { return l.f.packed("third${r}_${if size == 0 { "u8" } else { "u16" }}", words[0], words[1], words[2]) }
+            let first = l.lane(words[r / 2], words[r / 2], r % 2)
+            let second = l.lane(words[(r + 3) / 2], words[(r + 3) / 2], (r + 3) % 2)
+            l.join_lanes(first, second)
+        }
+        _ => {
+            // Every fourth lane is every second one of every second one.
+            let a = l.every_second(size, r % 2 == 1, words[0], words[1])
+            let b = l.every_second(size, r % 2 == 1, words[2], words[3])
+            l.every_second(size, r >= 2, a, b)
+        }
+    }
+}
+
+/// Word `k` of what `apart` takes apart: the lanes of `parts` in turn.
+priv fn Lifter.together(mut l: Lifter, size: u32, parts: Vec<u32>, k: u64) -> u32 {
+    if size == 3 { return parts[k] }
+    match parts.len() {
+        2 => l.zipped(size, k == 1, parts[0], parts[1])
+        3 => {
+            if size < 2 { return l.f.packed("weave${k}_${if size == 0 { "u8" } else { "u16" }}", parts[0], parts[1], parts[2]) }
+            let from = parts[k * 2 % 3]
+            let next = parts[(k * 2 + 1) % 3]
+            let first = l.lane(from, from, k * 2 / 3)
+            let second = l.lane(next, next, (k * 2 + 1) / 3)
+            l.join_lanes(first, second)
+        }
+        _ => {
+            let a = l.zipped(size, k >= 2, parts[0], parts[2])
+            let b = l.zipped(size, k >= 2, parts[1], parts[3])
+            l.zipped(size, k % 2 == 1, a, b)
+        }
+    }
+}
+
+/// The loads and stores of one lane of up to four registers, and the loads that fill all lanes.
+priv fn Lifter.arm64_few(mut l: Lifter, w: World, i: arm64.Insn) {
+    let (registers, _) = i.structure()
+    let start = l.x_or_sp(i.rn(), 64)
+    let scale = i.bits(14, 2)
+    let fills = scale == 3
+    // Double words use the size of single ones and one more bit.
+    let size = if fills { i.bits(10, 2) } else if scale == 2 && i.bit(10) { 3 } else { scale }
+    let index = (i.bits(30, 1) << 3 | i.bits(10, 3)) >> size
+    let values: Vec<u32> = []
+    for r in 0..registers {
+        let at = l.after(start, (r << size).to_u64())
+        let n = ((i.rd().to_u32() + r) & 31).to_u8()
+        if !i.bit(22) { let v = l.one_lane(n, size, index); l.store(at, v); continue }
+        values.push(l.read_memory(w, at, lane_bits(size)))
+    }
+    for r in 0..values.len() {
+        let n = ((i.rd().to_u64() + r) & 31).to_u8()
+        if !fills { l.set_one_lane(n, size, index, values[r]); continue }
+        let all = l.in_every_lane(size, values[r])
+        let zero = l.f.constant(64, 0)
+        l.set_halves(n, all, if i.bit(30) { all } else { zero })
+    }
+    l.arm64_move_base(i, start, registers << size)
+}
+
+/// Lifts an instruction on vectors. Returns false if it has no model here.
+pub fn Lifter.arm64_vector(mut l: Lifter, w: World, i: arm64.Insn) -> bool {
+    match i.class {
+        .VectorThreeSame | .ScalarThreeSame => return l.arm64_three_same(i)
+        .VectorThreeSameHalf | .ScalarThreeSameHalf => return l.arm64_three_numbers(i, i.bits(11, 3), 1)
+        .VectorThreeExtra | .ScalarThreeExtra => return l.arm64_three_extra(i)
+        .VectorTwoMisc | .ScalarTwoMisc => return l.arm64_two_misc(i)
+        .VectorTwoMiscHalf | .ScalarTwoMiscHalf => return l.arm64_one_number(i, i.bits(12, 5), 1)
+        .VectorThreeDifferent | .ScalarThreeDifferent => return l.arm64_three_different(i)
+        .VectorElement | .ScalarElement => return l.arm64_by_element(i)
+        .VectorShift | .ScalarShift => return l.arm64_shift(i)
+        .VectorAcross => return l.arm64_across(i)
+        .ScalarPairwise => return l.arm64_scalar_pair(i)
+        .VectorCopy | .ScalarCopy => return l.arm64_copy(i)
+        .VectorExtract => l.arm64_extract(i)
+        .VectorPermute => l.arm64_permute(i)
+        .VectorTable => l.arm64_table(i)
+        .VectorImmediate => l.arm64_immediate(i)
+        .VectorMultiple => l.arm64_many(w, i)
+        .VectorSingle => l.arm64_few(w, i)
+        _ => return l.arm64_crypto(i) || l.arm64_lone_number(i)
+    }
+    true
+}
+
+test "numbers for all lanes" {
+    assert immediate_of(arm64.decode(0x4f00_e41f, 0)) == 0 // movi v31.16b, #0
+    assert immediate_of(arm64.decode(0x0f02_a420, 0)) == 0x4100_4100_4100_4100 // movi v0.4h, #0x41, lsl #8
+    assert immediate_of(arm64.decode(0x6f00_e420, 0)) == 0xff // movi v0.2d, #0xff
+    assert immediate_of(arm64.decode(0x4f03_f600, 0)) == 0x3f80_0000_3f80_0000 // fmov v0.4s, #1.0
+}

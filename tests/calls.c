@@ -366,6 +366,13 @@ static long (*volatile with_four)(int, int, int, int, int, struct two, struct tw
 //@ i64 pointer_with_struct i32 i64 i64
 KEEP long pointer_with_struct(int k, long a, long b) { struct two s = { a, b }, t = { b * 3, a + k }; return with_two(k, 1, 2, 3, k + 4, s, k + 5) + with_four(1, k, 3, 4, 5, s, t); }
 
+// A number that waits in memory on one path, while the other leaves it where the call put it.
+static KEEP double root_of(double x) { return x < 0 ? -x * 0.5 : x * 1.5; }
+static KEEP void take_down(long *n) { *n = 17; }
+static KEEP long made(double x) { return (long)(x * 4); }
+static long (*volatile make)(double) = made;
+//@ i64 number_waits f64* i32
+KEEP long number_waits(double *p, int k) { double r = root_of(p[0]); long n = k; if (n % 3 == 0) take_down(&n); return make(r) * 31 + n; }
 // A large structure that is copied to the stack for each call, and whose address the callee passes on.
 struct settings { int words[50]; };
 static KEEP long all_settings(const struct settings *s) { long h = 0; for (int i = 0; i < 50; i++) h = h * 31 + s->words[i]; return h; }
@@ -425,3 +432,14 @@ KEEP long method_address(int k, long a) {
 static long (*const by_kind[])(long) = { 0, 0, first_method, third_method, second_method };
 //@ i64 table_with_gaps i32 i64
 KEEP long table_with_gaps(int k, long a) { u32 kind = k & 7; if (kind - 2 >= 3) return -1; return by_kind[kind](a); }
+
+// Two words that an unknown function returns go on in the same registers, with another call in between.
+struct value { long kind; const long *at; };
+static KEEP struct value value_of(const long *p) { return (struct value){ p[0] & 7, p + 1 }; }
+static KEEP struct value next_value(struct value v) { return (struct value){ v.kind + v.at[0], v.at + 1 }; }
+static KEEP long joined_values(struct value a, struct value b) { return a.kind * 5 + a.at[0] + (b.kind ^ b.at[1]) * 3; }
+static struct value (*volatile make_value)(const long *) = value_of;
+static struct value (*volatile step_value)(struct value) = next_value;
+static long (*volatile join_values)(struct value, struct value) = joined_values;
+//@ i64 passes_values i64*
+KEEP long passes_values(const long *p) { struct value a = make_value(p), b = make_value(p + 2); a = step_value(a); return join_values(a, step_value(b)); }

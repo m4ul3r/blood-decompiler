@@ -196,6 +196,8 @@ priv fn writes_between(f: ir.Func, live: Vec<bool>, from: Point, to: Point) -> b
 priv fn call_can_move(f: ir.Func, p: Planner, live: Vec<bool>, id: u32, to: Point) -> bool {
     let from = p.stands[id]
     if to.block != from.block || p.sites[id].len() != 1 || writes_between(f, live, from, to) { return false }
+    // Between getting ready for a guarded call and making it, there must be no other.
+    if to.index.to_u64() < f.blocks[to.block].stmts.len() && f.blocks[to.block].stmts[to.index] is .Call(user) && f.calls[f.node(user).imm].guard != ir.NONE { return false }
     for i in (from.index + 1)..to.index {
         if i.to_u64() >= f.blocks[from.block].stmts.len() { break }
         if f.blocks[from.block].stmts[i] is .Load(other) && live[f.resolve(other)] { return false }
@@ -296,8 +298,9 @@ priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, 
     }
     let at = before_all(f, flow, points)
     match n.op {
-        // Two words fit no variable, so they are put together where they are returned.
-        .Const | .Address | .Frame | .Canary | .Weak | .Undef | .Pair => p.evaluated[id] = at
+        .Const | .Address | .Frame | .Canary | .Weak | .Undef => p.evaluated[id] = at
+        // Two words fit no variable, so they are put together wherever they are used.
+        .Pair => { p.evaluated[id] = at; p.repeated[id] = repeated }
         .Load => {
             let from = p.stands[id]
             // A load that a folded `&&` guards has no place of its own and stays in the condition.
@@ -362,14 +365,20 @@ priv fn find_counted(f: ir.Func, live: Vec<bool>) -> Vec<bool> {
 priv fn find_floating(f: ir.Func, live: Vec<bool>) -> Vec<bool> {
     let counted = find_counted(f, live)
     let out: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    let half = (lift.XMM_HIGH - lift.XMM_LOW).to_u64()
+    let wide: Set<u64> = Set.new()
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if live[i] && n.op == .Input && n.imm >= lift.XMM_HIGH.to_u64() && n.imm < lift.X87.to_u64() { wide.insert(n.imm); wide.insert(n.imm - half) }
+    }
     for i in 0..f.nodes.len() {
         let id = i.to_u32()
         if !live[i] || f.resolve(id) != id { continue }
         let n = f.nodes[i]
         if n.op.is_float() { out[i] = true }
-        // Only floating-point parameters arrive in vector registers.
-        if n.op == .Input && n.imm >= lift.XMM_LOW.to_u64() && n.imm < lift.X87.to_u64() { out[i] = true }
-        if n.bits == 80 { out[i] = true }
+        // Only floating-point parameters arrive in vector registers. Those that fill one are taken apart.
+        if n.op == .Input && n.imm >= lift.XMM_LOW.to_u64() && n.imm < lift.X87.to_u64() && !wide.contains(n.imm) { out[i] = true }
+        if n.bits >= 80 { out[i] = true }
         if n.op == .CallExtra && n.imm >= ir.EXTRA_FLOAT { out[i] = true }
         let reads_float = match n.op {
             .Fadd | .Fsub | .Fmul | .Fdiv | .Fmin | .Fmax | .Fsqrt | .Fma | .Fround | .Fneg | .Fabs | .FloatCast | .FloatToInt | .Feq | .Flt | .Fle | .Funordered => true
@@ -378,7 +387,13 @@ priv fn find_floating(f: ir.Func, live: Vec<bool>) -> Vec<bool> {
         if reads_float { for a in f.operands(id) { out[a] = true } }
         if n.op == .Call { for a in f.calls[n.imm].floats { out[f.resolve(a)] = true } }
     }
-    for b in f.blocks { if b.end is .Return { float, .. } && float != ir.NONE { out[f.resolve(float)] = true } }
+    for b in f.blocks {
+        let .Return { float, .. } = b.end else { continue }
+        if float == ir.NONE { continue }
+        out[f.resolve(float)] = true
+        let n = f.node(float)
+        if n.op == .Pair { out[f.resolve(n.a)] = true; out[f.resolve(n.b)] = true }
+    }
     // What arrives in an integer register is no number of that kind, even if it moves on to another.
     for i in 0..f.nodes.len() { if f.nodes[i].op == .Input && f.nodes[i].imm < lift.XMM_LOW.to_u64() { out[i] = false } }
     // Phis and choices pass the property along in both directions.
@@ -406,11 +421,11 @@ priv fn find_floating(f: ir.Func, live: Vec<bool>) -> Vec<bool> {
     }
 }
 
-/// Decides how every value of `f` is written.
-pub fn Plan.new(f: ir.Func, flow: Flow) -> Plan {
+/// Decides how every value of `f` is written. See `library_roles` for `known`.
+pub fn Plan.new(f: ir.Func, flow: Flow, known: Map<u32, Role>) -> Plan {
     let inline_only: Set<u32> = Set.new()
     loop {
-        let plan = Plan.attempt(f, flow, inline_only)
+        let plan = Plan.attempt(f, flow, inline_only, known)
         // `next = i + 1` earns a variable only if it can be the same variable as `i`.
         let before = inline_only.len()
         let shares: Vec<bool> = Vec.filled(f.nodes.len(), false)
@@ -426,7 +441,7 @@ pub fn Plan.new(f: ir.Func, flow: Flow) -> Plan {
     }
 }
 
-priv fn Plan.attempt(f: ir.Func, flow: Flow, inline_only: Set<u32>) -> Plan {
+priv fn Plan.attempt(f: ir.Func, flow: Flow, inline_only: Set<u32>, known: Map<u32, Role>) -> Plan {
     let live = f.live()
     let extras: Map<u32, Vec<u32>> = Map.new()
     for i in 0..f.nodes.len() {
@@ -448,7 +463,7 @@ priv fn Plan.attempt(f: ir.Func, flow: Flow, inline_only: Set<u32>) -> Plan {
     for (at, id) in p.computed { before.push_entry(at, id); place.insert(id, at.block) }
     let floating = find_floating(f, live)
     let has_uses = [sites.len() > 0 for sites in p.sites]
-    let roles = find_roles(f, live)
+    let roles = find_roles(f, live, known)
     let plan = Plan { live, roles, named: p.named, has_uses, extras, before, place, early: p.early, variable: Vec.filled(f.nodes.len(), ir.NONE), variables: [], floating }
     plan.share_variables(f, flow)
     plan
