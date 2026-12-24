@@ -49,6 +49,7 @@ decompiled text. It is safe to remove.
 ```sh
 blood check && blood test && blood lint
 tools/compare_objdump.py /tmp/bloodcomp FILE...               # disassembly against objdump
+tools/functions.py /tmp/bloodcomp PROGRAM...                  # strips programs with symbols, counts functions found, missed and made up
 tools/roundtrip.py /tmp/bloodcomp tests/*.c                   # decompile, recompile, compare behavior
 tools/roundtrip.py --readable /tmp/bloodcomp tests/*.c        # the same for `fragments`, also with --arch arm64
 tools/roundtrip.py --random 150 --seed 1 /tmp/bloodcomp       # the same on generated functions
@@ -129,6 +130,12 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
   own code only counts if nobody calls it. Guesses never confirm each other.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
   into the same function, and a note says so.
+- To take something else for a function cuts the one around it in two, which is worse than to miss one. For
+  `cfg/discover`, only calls, the startup code and what the file says are certain. Any other address is judged by the
+  code from the last start before it up to the next one: if that jumps through a register and mentions the address, or
+  the table that holds it, this is a label. So is one at an odd place between two functions at multiples of 16. In an
+  image at a fixed place, a number only counts as an address if code ends before it. Where the file does not say where
+  a function ends (`Function.estimated`), that moves when another one is found behind it.
 - The x87 register stack is resolved while lifting, so `st(i)` is an ordinary variable. The control
   word is followed through loops; where it stays unknown, the instruction has no model.
 - `abi.Convention` says how the machines differ: registers, what calls keep, where arguments go. Code
@@ -211,6 +218,12 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
   and single-precision VFP including hard-float parameters. Double precision, DSP extensions, ARM state, dynamic linking
   and `unit` rebuilding for this target are not supported. In stripped code, supply the
   function entry address if there is no symbol, unwind entry or direct call to it.
+- Stripped x86-64 and ARM64 files without `.eh_frame`: about one in seven functions is not found. Nothing refers to
+  most of those, only a tail jump goes to others, and Clang's code often has some next to a jump through a register,
+  where they look like labels. Go's table of functions (`.gopclntab`) is not read. Parts that GCC moved away are not
+  found, either: a jump there looks like a call of `g_2400()`.
+- Some labels in hand-written assembly count as functions: where the code puts the address of a label in a register and
+  jumps to code that several functions share, which then jumps back through the register. In `libdav1d` 34 do.
 - Cortex-M calls can miss arguments on the stack, without a note, in two cases. With `-Oz`, Clang moves code that
   stores them into functions of its own (`OUTLINED_FUNCTION_1`). And where the code also uses the address of
   that place, as to check how deep the stack is, the first of them can look like a local variable.
@@ -218,7 +231,8 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
   different widths or types at fixed offsets. Offsets are in bytes. Ambiguous accesses,
   arrays and exact `unit` output keep ordinary pointer arithmetic.
 - C++ exceptions: landing pads are not connected to the code that throws.
-- Statically linked programs do not rebuild (`busybox`: `main` is not found).
+- Statically linked programs do not rebuild: calls of the functions that their startup code picks (`memcpy` and others
+  with several versions) go through `.plt` entries that the unit does not define.
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
 - Large functions keep many `goto`s: where a store or call is shared by exits from nested loops or
