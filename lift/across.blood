@@ -1,0 +1,273 @@
+/// Vector instructions that do not treat both halves of a `ymm` register alike: they move numbers from
+/// one half to the other, change how wide the numbers are, or sum up the whole register.
+namespace lift
+
+/// Writes 16 or 32 bytes, as quarters of 32. A shorter AVX result clears the rest of the register.
+priv fn Lifter.set_quarters(mut l: Lifter, i: x86.Insn, o: x86.Operand, values: Vec<u32>, vex: bool) {
+    for k in 0..values.len() { l.set_quarter(i, o, k, values[k]) }
+    if vex && values.len() == 2 { l.clear_upper(o) }
+}
+
+/// The 64 bits of `source`, a list of such words, that start at bit `at`. The bits have to be in one of them.
+priv fn Lifter.bits_from(mut l: Lifter, source: Vec<u32>, at: u64) -> u32 {
+    let amount = l.f.constant(64, at % 64)
+    l.f.bin(.Shr, 64, source[at / 64], amount)
+}
+
+/// All of a vector operand that is up to 16 bytes long, without reading more memory than it has.
+priv fn Lifter.source(mut l: Lifter, w: World, i: x86.Insn, o: x86.Operand) -> Vec<u32> {
+    if o is .Mem(m) && m.size < 8 { let v = l.scalar(w, i, o, m.size * 8); return [l.f.zext(64, v)] }
+    if o is .Mem(m) && m.size == 8 { return [l.quarter(w, i, o, 0)] }
+    [l.quarter(w, i, o, 0), l.quarter(w, i, o, 1)]
+}
+
+/// A number of `bits` bits in every place of 64 bits.
+priv fn Lifter.fill(mut l: Lifter, value: u32, bits: u8) -> u32 {
+    if bits == 64 { return value }
+    if bits == 32 { return l.join_lanes(value, value) }
+    let one = l.f.zext(64, value)
+    let every = l.f.constant(64, if bits == 8 { 0x0101_0101_0101_0101 } else { 0x0001_0001_0001_0001 })
+    l.f.bin(.Mul, 64, one, every)
+}
+
+/// Lifts the instruction if it is one of these. `wide` says that it has an operand of 32 bytes.
+pub fn Lifter.across(mut l: Lifter, w: World, i: x86.Insn, name: str, wide: bool) -> bool {
+    let to = i.operands[0]
+    let from = i.operands[1]
+    let vex = w.tables.name(i.name).starts_with("v")
+    let count: u64 = if wide { 4 } else { 2 }
+    let last = i.operands[i.count.to_u64() - 1]
+    let order: u64 = if last is .Imm { value, .. } { value.to_u64() } else { 0 }
+    if name.starts_with("pmovsx") || name.starts_with("pmovzx") {
+        let letters: [u8] = name
+        let small = width_of_letter(letters[6])
+        let large = width_of_letter(letters[7])
+        let source = l.source(w, i, from)
+        let each = 64 / large.to_u64()
+        let out: Vec<u32> = []
+        for k in 0..count {
+            let part = l.bits_from(source, k * each * small.to_u64())
+            out.push(l.widened(part, small, large, name.starts_with("pmovsx")))
+        }
+        l.set_quarters(i, to, out, vex)
+        return true
+    }
+    match name {
+        "pmovmskb" | "movmskps" | "movmskpd" if wide => {
+            let signs = l.f.constant(64, 0)
+            let each: u64 = match name { "pmovmskb" => 8, "movmskps" => 2, _ => 1 }
+            for k in 0..4u64 {
+                let v = l.quarter(w, i, from, k)
+                let own = v
+                if name == "pmovmskb" {
+                    own = l.f.packed("signs_i8x8", v, ir.NONE, ir.NONE)
+                } else {
+                    let top = l.f.constant(64, 63)
+                    own = l.f.bin(.Shr, 64, v, top)
+                    if name == "movmskps" {
+                        let one = l.f.constant(64, 1)
+                        let two = l.f.constant(64, 2)
+                        let middle = l.f.constant(64, 31)
+                        let lower = l.f.bin(.Shr, 64, v, middle)
+                        let first = l.f.bin(.And, 64, lower, one)
+                        let upper = l.f.bin(.Mul, 64, own, two)
+                        own = l.f.bin(.Or, 64, first, upper)
+                    }
+                }
+                let place = l.f.constant(64, k * each)
+                let there = l.f.bin(.Shl, 64, own, place)
+                signs = l.f.bin(.Or, 64, signs, there)
+            }
+            let .Reg(r) = to else { return false }
+            let v = l.f.trunc(32, signs)
+            let whole = l.f.zext(r.size * 8, v)
+            l.set_reg(r, whole)
+        }
+        "ptest" | "testps" | "testpd" => {
+            let both = l.f.constant(64, 0)
+            let missing = both
+            for k in 0..count {
+                let a = l.quarter(w, i, to, k)
+                let b = l.quarter(w, i, from, k)
+                if name != "ptest" { let signs = l.f.constant(64, if name == "testps" { 0x8000_0000_8000_0000 } else { 0x8000_0000_0000_0000 }); b = l.f.bin(.And, 64, b, signs) }
+                let common = l.f.bin(.And, 64, a, b)
+                let opposite = l.f.un(.Not, 64, a)
+                let rest = l.f.bin(.And, 64, opposite, b)
+                both = l.f.bin(.Or, 64, both, common)
+                missing = l.f.bin(.Or, 64, missing, rest)
+            }
+            // The zero flag says that they have no bit in common, and the carry that `a` has all of `b`.
+            let zero = l.f.constant(64, 0)
+            let any = l.f.bin(.Ne, 1, both, zero)
+            let carry = l.f.bin(.Eq, 1, missing, zero)
+            let flags = l.f.flags_test(any, carry)
+            l.write(FLAGS, flags)
+        }
+        "insertf128" | "inserti128" => {
+            let out: Vec<u32> = [l.quarter(w, i, from, 0), l.quarter(w, i, from, 1), l.quarter(w, i, from, 2), l.quarter(w, i, from, 3)]
+            let first = (order & 1) * 2
+            let low = l.quarter(w, i, i.operands[2], 0)
+            let high = l.quarter(w, i, i.operands[2], 1)
+            out[first] = low
+            out[first + 1] = high
+            l.set_quarters(i, to, out, vex)
+        }
+        "extractf128" | "extracti128" => {
+            let first = (order & 1) * 2
+            let out: Vec<u32> = [l.quarter(w, i, from, first), l.quarter(w, i, from, first + 1)]
+            l.set_quarters(i, to, out, vex)
+        }
+        "perm2f128" | "perm2i128" => {
+            let out: Vec<u32> = []
+            for k in 0..4u64 {
+                let choice = order >> (k / 2 * 4) & 15
+                let source = if (choice & 2) == 0 { from } else { i.operands[2] }
+                out.push(if (choice & 8) != 0 { l.f.constant(64, 0) } else { l.quarter(w, i, source, (choice & 1) * 2 + k % 2) })
+            }
+            l.set_quarters(i, to, out, vex)
+        }
+        "permq" | "permpd" => {
+            let out: Vec<u32> = []
+            for k in 0..4u64 { out.push(l.quarter(w, i, from, order >> (k * 2) & 3)) }
+            l.set_quarters(i, to, out, vex)
+        }
+        "permd" | "permps" => {
+            let places = [l.quarter(w, i, from, 0), l.quarter(w, i, from, 1), l.quarter(w, i, from, 2), l.quarter(w, i, from, 3)]
+            let source: Vec<u32> = [l.quarter(w, i, i.operands[2], 0), l.quarter(w, i, i.operands[2], 1), l.quarter(w, i, i.operands[2], 2), l.quarter(w, i, i.operands[2], 3)]
+            let out: Vec<u32> = []
+            for k in 0..4u64 { out.push(l.pick_lanes(source, places[k])) }
+            l.set_quarters(i, to, out, vex)
+        }
+        "broadcastss" | "broadcastsd" | "pbroadcastb" | "pbroadcastw" | "pbroadcastd" | "pbroadcastq" => {
+            let bits: u8 = match name { "pbroadcastb" => 8, "pbroadcastw" => 16, "broadcastss" | "pbroadcastd" => 32, _ => 64 }
+            let one = l.scalar(w, i, from, bits)
+            let all = l.fill(one, bits)
+            l.set_quarters(i, to, Vec.filled(count, all), vex)
+        }
+        "broadcastf128" | "broadcasti128" => {
+            let low = l.quarter(w, i, from, 0)
+            let high = l.quarter(w, i, from, 1)
+            l.set_quarters(i, to, [low, high, low, high], vex)
+        }
+        "cvtdq2pd" | "cvtps2pd" => {
+            let op: ir.Op = if name == "cvtdq2pd" { .IntToFloat } else { .FloatCast }
+            let source = l.source(w, i, from)
+            let out: Vec<u32> = []
+            for k in 0..count {
+                let part = l.bits_from(source, k * 32)
+                let one = l.f.trunc(32, part)
+                out.push(l.f.un(op, 64, one))
+            }
+            l.set_quarters(i, to, out, vex)
+        }
+        "cvtpd2ps" | "cvttpd2dq" | "cvtpd2dq" => {
+            let made: Vec<u32> = []
+            for k in 0..count {
+                let v = l.quarter(w, i, from, k)
+                if name == "cvtpd2dq" { v = l.f.round(v, 4) }
+                made.push(l.f.un(if name == "cvtpd2ps" { .FloatCast } else { .FloatToInt }, 32, v))
+            }
+            let low = l.join_lanes(made[0], made[1])
+            let high = if wide { l.join_lanes(made[2], made[3]) } else { l.f.constant(64, 0) }
+            l.set_quarters(i, to, [low, high], vex)
+        }
+        "cvtph2ps" => {
+            let source = l.source(w, i, from)
+            let out: Vec<u32> = []
+            for k in 0..count { let part = l.bits_from(source, k * 32); out.push(l.f.packed("half_to_f32x2", part, ir.NONE, ir.NONE)) }
+            l.set_quarters(i, to, out, vex)
+        }
+        "cvtps2ph" => {
+            let mode = l.f.constant(64, if (order & 4) != 0 { 4 } else { order & 3 })
+            let out: Vec<u32> = []
+            for k in 0..count / 2 {
+                let a = l.quarter(w, i, from, k * 2)
+                let b = l.quarter(w, i, from, k * 2 + 1)
+                let first = l.f.packed("half_from_f32x2", a, mode, ir.NONE)
+                let second = l.f.packed("half_from_f32x2", b, mode, ir.NONE)
+                let low = l.f.trunc(32, first)
+                let high = l.f.trunc(32, second)
+                out.push(l.join_lanes(low, high))
+            }
+            if !wide && vector_reg(to) is .Some(_) { out.push(l.f.constant(64, 0)) }
+            l.set_quarters(i, to, out, vex)
+        }
+        "pgatherdd" | "pgatherdq" | "pgatherqd" | "pgatherqq" | "gatherdps" | "gatherdpd" | "gatherqps" | "gatherqpd" => return l.gather(w, i, name, vex)
+        _ => return false
+    }
+    true
+}
+
+/// Loads each number of the result from an address of its own, if the highest bit in its place of the last
+/// operand is set. The others stay what they were.
+priv fn Lifter.gather(mut l: Lifter, w: World, i: x86.Insn, name: str, vex: bool) -> bool {
+    let to = i.operands[0]
+    let mask = i.operands[2]
+    let .Mem(m) = i.operands[1] else { return false }
+    let bits: u8 = m.size * 8
+    // The last two letters say how wide the indexes and the numbers are.
+    let index_bits: u8 = if name.contains("rd") { 32 } else { 64 }
+    let index = x86.Operand.Reg(x86.Reg { class: .Vector, num: m.index, size: m.vector_index })
+    let start = l.address(i, x86.Mem { index: x86.NO_REG, vector_index: 0, ..m })
+    let room = (if is_wide(to) { 256u64 } else { 128 }) / bits.to_u64()
+    let given = m.vector_index.to_u64() * 8 / index_bits.to_u64()
+    let count = if given < room { given } else { room }
+    let made: Vec<u32> = []
+    for k in 0..count {
+        let place = l.number(w, i, index, index_bits, k)
+        let away = l.f.sext(64, place)
+        let scale = l.f.constant(64, m.scale.to_u64())
+        let offset = l.f.bin(.Mul, 64, away, scale)
+        let at = l.f.bin(.Add, 64, start, offset)
+        let choice = l.number(w, i, mask, bits, k)
+        let old = l.number(w, i, to, bits, k)
+        let zero = l.f.constant(bits, 0)
+        let chosen = l.f.bin(.Slt, 1, choice, zero)
+        made.push(if l.f.is_const(chosen, 1) { l.read_memory(w, at, bits) } else {
+            let wide = l.f.zext(64, chosen)
+            let other = l.f.zext(64, old)
+            let v = l.call_helper("load${bits}_if", [wide, at, other])
+            l.f.trunc(bits, v)
+        })
+    }
+    let zero = l.f.constant(64, 0)
+    let out: Vec<u32> = []
+    for k in 0..(if is_wide(to) { 4u64 } else { 2 }) {
+        let each = 64 / bits.to_u64()
+        if (k + 1) * each > count { out.push(zero); continue }
+        out.push(if bits == 64 { made[k] } else { l.join_lanes(made[k * 2], made[k * 2 + 1]) })
+    }
+    l.set_quarters(i, to, out, vex)
+    // The mask says what is still to do, which is nothing now.
+    l.set_quarters(i, mask, Vec.filled(out.len(), zero), vex)
+    true
+}
+
+/// Number `k`, `bits` wide, of a vector operand.
+priv fn Lifter.number(mut l: Lifter, w: World, i: x86.Insn, o: x86.Operand, bits: u8, k: u64) -> u32 {
+    let part = l.quarter(w, i, o, k * bits.to_u64() / 64)
+    if bits == 64 { part } else { l.lane(part, part, k % 2) }
+}
+
+/// 64 bits of numbers that are `large` bits wide, made from the lowest `small` bits wide ones in `part`.
+priv fn Lifter.widened(mut l: Lifter, part: u32, small: u8, large: u8, is_signed: bool) -> u32 {
+    if large == 16 { return l.f.packed(if is_signed { "widen_i8x4" } else { "widen_u8x4" }, part, ir.NONE, ir.NONE) }
+    let first = l.f.trunc(small, part)
+    let low = if is_signed { l.f.sext(large, first) } else { l.f.zext(large, first) }
+    if large == 64 { return low }
+    let next = l.f.constant(64, small.to_u64())
+    let rest = l.f.bin(.Shr, 64, part, next)
+    let second = l.f.trunc(small, rest)
+    let high = if is_signed { l.f.sext(large, second) } else { l.f.zext(large, second) }
+    l.join_lanes(low, high)
+}
+
+/// The two 32-bit numbers in `source`, 32 bytes, at the places that `places` names.
+fn Lifter.pick_lanes(mut l: Lifter, source: Vec<u32>, places: u32) -> u32 {
+    let Some(known) = l.f.as_const(places) else { return l.call_helper("permute_u32x8", [source[0], source[1], source[2], source[3], places]) }
+    let first = l.bits_from(source, (known & 7) * 32)
+    let second = l.bits_from(source, (known >> 32 & 7) * 32)
+    let low = l.f.trunc(32, first)
+    let high = l.f.trunc(32, second)
+    l.join_lanes(low, high)
+}

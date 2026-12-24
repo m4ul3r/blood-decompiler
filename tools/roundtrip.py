@@ -12,6 +12,7 @@ import argparse
 import collections
 import concurrent.futures
 import ctypes
+import math
 import mmap
 import os
 import random
@@ -29,6 +30,7 @@ SCALARS = {
     "f32": ctypes.c_float, "f64": ctypes.c_double, "n": ctypes.c_int32, "void": None, "text": ctypes.c_char_p,
 }
 COUNT = 24
+PR_SET_DUMPABLE = 4
 # The original arithmetic wraps, addresses are just numbers, and memory has no types.
 FLAGS = ["-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing"]
 
@@ -140,6 +142,10 @@ class Generator:
 def number(rng, kind):
     if kind == "n":
         return rng.choice([0, 1, 2, 3, COUNT, rng.randrange(COUNT + 1)])
+    if kind[0] == "e":
+        # One bit pattern for "not a number", since the order of two of them is up to the compiler.
+        special = [0.0, -0.0, 0.5, -0.5, 1.5, 2.5, -2.5, 1e-310, 3e9, -1e19, math.inf, -math.inf, math.nan]
+        return rng.choice([*special, rng.uniform(-100, 100), rng.uniform(-1e6, 1e6)])
     if kind[0] == "f":
         return rng.choice([0.0, 1.0, -1.5, 2.25, rng.uniform(-100, 100), rng.uniform(0, 1e6)])
     bits = int(kind[1:])
@@ -162,11 +168,11 @@ def make_args(rng, kinds):
         elif kind.endswith("*"):
             element = kind[:-1]
             values = [number(rng, element) for _ in range(COUNT * 4)]
-            if rng.random() < 0.5 and element[0] != "f":
+            if rng.random() < 0.5 and element[0] not in "ef":
                 values = [rng.randrange(0, 100) for _ in values]
             if rng.random() < 0.3:
                 values.sort()
-            code = {"i8": "b", "u8": "B", "i16": "h", "u16": "H", "i32": "i", "u32": "I", "i64": "q", "u64": "Q", "f32": "f", "f64": "d"}[element]
+            code = {"i8": "b", "u8": "B", "i16": "h", "u16": "H", "i32": "i", "u32": "I", "i64": "q", "u64": "Q", "f32": "f", "f64": "d", "e32": "f", "e64": "d"}[element]
             out.append(struct.pack(f"{len(values)}{code}", *values))
         else:
             out.append(number(rng, kind))
@@ -210,6 +216,8 @@ def isolated(original, rebuilt, spec, trials, skip=()):
     child = os.fork()
     if child == 0:
         os.close(read)
+        # Incomplete functions crash on purpose, so the system need not write that down.
+        ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0)
         signal.alarm(10)
         message = compare(original, rebuilt, spec, trials, skip, progress)
         os.write(write, message.encode()[:2000])
@@ -321,6 +329,7 @@ def main():
     parser.add_argument("--builds", help="for example 'gcc -O2,clang -O0'")
     parser.add_argument("--trials", type=int, default=300)
     parser.add_argument("--partial", action="store_true", help="also list the partial functions")
+    parser.add_argument("--show", type=int, default=60, metavar="N", help="list at most N functions")
     parser.add_argument("--keep", help="a directory for the compiled and decompiled files")
     options = parser.parse_args()
     builds = options.builds.split(",") if options.builds else BUILDS
@@ -350,7 +359,7 @@ def main():
             total += tally
             print(f"{build:10}  {tally['same']:4} same  {tally['partial']:4} partial  {tally['WRONG']:4} WRONG")
     print(f"{'total':10}  {total['same']:4} same  {total['partial']:4} partial  {total['WRONG']:4} WRONG")
-    for failure in all_failures[:60]:
+    for failure in all_failures[:options.show]:
         print(failure)
     sys.exit(1 if total["WRONG"] else 0)
 

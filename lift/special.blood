@@ -1,0 +1,239 @@
+/// Instructions that no operator of C stands for: system calls, atomic operations, and the ones that ask
+/// the processor for something or tell it to wait. Each becomes a call to a helper.
+namespace lift
+
+/// The registers for the arguments of a system call. The third argument register of functions gets the
+/// address to return to instead.
+priv const SYSCALL_ARGS: [u8; 6] = [x86.RDI, x86.RSI, x86.RDX, 10, x86.R8, x86.R9]
+
+/// A result in `rdx:rax`, 32 bits each, from 64 bits.
+priv fn Lifter.set_pair(mut l: Lifter, value: u32) {
+    let half = l.f.constant(64, 32)
+    let first = l.f.trunc(32, value)
+    let low = l.f.zext(64, first)
+    let high = l.f.bin(.Shr, 64, value, half)
+    l.write(x86.RAX.to_u32(), low)
+    l.write(x86.RDX.to_u32(), high)
+}
+
+/// The second word that the helper called at `node` returns.
+priv fn Lifter.second_of(mut l: Lifter, node: u32) -> u32 {
+    let call = l.f.node(node).imm
+    l.f.intern(ir.Node { op: .CallExtra, bits: 64, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: call | ir.EXTRA_HIGH })
+}
+
+/// Lifts the instruction if it is one of these.
+pub fn Lifter.special(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
+    let to = i.operands[0]
+    match name {
+        "syscall" => l.system_call()
+        "mfence" | "lfence" | "sfence" => l.call_helper("__builtin_ia32_$name", [])
+        "clflush" | "clflushopt" | "clwb" => {
+            let .Mem(m) = to else { return false }
+            let at = l.place(i, m)
+            l.call_helper("do_$name", [at])
+        }
+        "hlt" | "int3" | "xend" => l.call_helper("do_$name", [])
+        "rdtsc" => { let v = l.call_helper("__builtin_ia32_rdtsc", []); l.set_pair(v) }
+        "rdtscp" => {
+            let v = l.call_helper("read_tscp", [])
+            let core = l.second_of(v)
+            l.set_pair(v)
+            l.write(x86.RCX.to_u32(), core)
+        }
+        "stmxcsr" | "vstmxcsr" => {
+            let v = l.call_helper("__builtin_ia32_stmxcsr", [])
+            let word = l.f.trunc(32, v)
+            l.put(i, to, word)
+        }
+        "ldmxcsr" | "vldmxcsr" => {
+            let word = l.get(w, i, to)
+            let wide = l.f.zext(64, word)
+            l.call_helper("__builtin_ia32_ldmxcsr", [wide])
+            l.sets_rounding = true
+        }
+        // Either it goes on with `eax` as it is, or it comes back here with the reason why it failed.
+        "xbegin" => {
+            if to is .Target(at) && at != i.end() { return false }
+            let old = l.reg(x86.Reg { class: .Gpr, num: x86.RAX, size: 4 })
+            let wide = l.f.zext(64, old)
+            let v = l.call_helper("begin_transaction", [wide])
+            let short = l.f.trunc(32, v)
+            l.set_reg(x86.Reg { class: .Gpr, num: x86.RAX, size: 4 }, short)
+        }
+        "xabort" => { let v = l.get(w, i, to); let wide = l.f.zext(64, v); l.call_helper("do_xabort", [wide]) }
+        "xtest" => {
+            let v = l.call_helper("in_transaction", [])
+            let zero = l.f.constant(64, 0)
+            let any = l.f.bin(.Ne, 1, v, zero)
+            let never = l.f.constant(1, 0)
+            let flags = l.f.flags_test(any, never)
+            l.write(FLAGS, flags)
+        }
+        "rdrand" | "rdseed" => {
+            let .Reg(r) = to else { return false }
+            let v = l.call_helper("read_${name[2..]}${r.size * 8}", [])
+            let has_one = l.second_of(v)
+            let zero = l.f.constant(64, 0)
+            let carry = l.f.bin(.Ne, 1, has_one, zero)
+            let result = l.f.trunc(r.size * 8, v)
+            l.set_reg(r, result)
+            // All other flags are cleared.
+            let whole = l.f.zext(64, carry)
+            let flags = l.f.intern(ir.Node { op: .FlagsBits, bits: 8, a: whole, b: ir.NONE, c: ir.NONE, imm: 0 })
+            l.write(FLAGS, flags)
+        }
+        "rdpid" | "rdfsbase" | "rdgsbase" => { let v = l.call_helper("read_${name[2..]}", []); let short = l.f.trunc(width_of(to), v); l.put(i, to, short) }
+        "wrfsbase" | "wrgsbase" | "incsspq" | "incsspd" => { let v = l.get(w, i, to); let wide = l.f.zext(64, v); l.call_helper("do_$name", [wide]) }
+        "sahf" => {
+            let high = l.reg(x86.Reg { class: .High, num: x86.RAX, size: 1 })
+            let old = l.read(FLAGS)
+            let overflow = l.f.condition(0, old)
+            let wide = l.f.zext(64, overflow)
+            let place = l.f.constant(64, 11)
+            let there = l.f.bin(.Shl, 64, wide, place)
+            let low = l.f.zext(64, high)
+            let whole = l.f.bin(.Or, 64, low, there)
+            let flags = l.f.intern(ir.Node { op: .FlagsBits, bits: 8, a: whole, b: ir.NONE, c: ir.NONE, imm: 0 })
+            l.write(FLAGS, flags)
+        }
+        "cmpxchg16b" => return l.compare_and_swap_pair(w, i)
+        _ => return false
+    }
+    true
+}
+
+/// `syscall`: the number is in `rax`, and so is the result. The kernel keeps all other registers but the
+/// two that the instruction itself uses.
+priv fn Lifter.system_call(mut l: Lifter) {
+    let number = l.read(x86.RAX.to_u32())
+    let known = if l.f.as_const(number) is .Some(n) { abi.syscall(n & 0xffff_ffff, false) } else { Option<(str, u64)>.None }
+    let count: u64 = if known is .Some((_, takes)) { takes } else { 6 }
+    let args: Vec<u32> = [number]
+    for k in 0..count {
+        let v = l.read(SYSCALL_ARGS[k].to_u32())
+        // What nothing was put into is no argument, unless the call is known to take one. Functions do not get
+        // anything in `r10`, so if it is untouched, the call takes three at most.
+        let n = l.f.node(v)
+        if known is .None && (n.op == .Undef || (n.op == .Input && n.imm == 10)) { break }
+        args.push(v)
+    }
+    let result = l.call_helper("raw_syscall${args.len() - 1}", args)
+    l.write(x86.RAX.to_u32(), result)
+    for r in [x86.RCX.to_u32(), 11u32] { let gone = l.f.undef(64); l.left_over.insert(gone); l.write(r, gone) }
+    if known is .Some((name, _)) && (name == "clone" || name == "clone3" || name == "vfork" || name == "rt_sigreturn") {
+        l.notes.push("the system call $name goes on with another stack, which C has no way to say")
+    }
+}
+
+/// Lifts an instruction that no other thread can get in the way of: one with `lock`, or an exchange with
+/// memory, which never needs that. Returns false if there is no helper for it.
+pub fn Lifter.atomic(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
+    let .Mem(m) = i.operands[0] else { return false }
+    let bits = m.size * 8
+    if name == "cmpxchg16b" { return l.compare_and_swap_pair(w, i) }
+    let place = l.place(i, m)
+    if name == "bts" || name == "btr" || name == "btc" { return l.atomic_bit(w, i, name, place, bits) }
+    let one = l.f.constant(bits, 1)
+    let value = match name {
+        "inc" | "dec" => one
+        "not" => l.f.constant(bits, ir.mask(bits))
+        "add" | "sub" | "and" | "or" | "xor" | "xadd" | "xchg" | "cmpxchg" => l.get(w, i, i.operands[1])
+        _ => return false
+    }
+    // This only makes the processor finish what it was writing.
+    if name == "or" && l.f.is_const(value, 0) { l.call_helper("__sync_synchronize", []); l.flags_after(name, bits, value, value); return true }
+    let what: view str = match name { "add" | "inc" | "xadd" => "add", "sub" | "dec" => "sub", "and" => "and", "or" => "or", "xor" | "not" => "xor", "xchg" => "swap", _ => "compare_swap" }
+    let wide = l.f.zext(64, value)
+    if name == "cmpxchg" {
+        let accumulator = x86.Reg { class: .Gpr, num: x86.RAX, size: bits / 8 }
+        let expected = l.reg(accumulator)
+        let before = l.f.zext(64, expected)
+        let whole = l.call_helper("atomic_compare_swap$bits", [place, before, wide])
+        let old = l.f.trunc(bits, whole)
+        let flags = l.f.flags_sub(expected, old, ir.NONE)
+        l.write(FLAGS, flags)
+        if bits != 32 { l.set_reg(accumulator, old); return true }
+        l.set_unless_same(old, expected)
+        return true
+    }
+    let whole = l.call_helper("atomic_$what$bits", [place, wide])
+    let old = l.f.trunc(bits, whole)
+    if name == "xadd" || name == "xchg" { l.put(i, i.operands[1], old) }
+    l.flags_after(name, bits, old, value)
+    true
+}
+
+/// What a comparison of `eax` with `expected` in it leaves in `rax`: the 32 bits that were found, which are the
+/// same if it succeeded. The upper half is only cleared if not.
+fn Lifter.set_unless_same(mut l: Lifter, found: u32, expected: u32) {
+    let same = l.f.bin(.Eq, 1, expected, found)
+    let old = l.read(x86.RAX.to_u32())
+    let zero = l.f.constant(64, 0)
+    let upper = l.f.select(same, old, zero)
+    let whole = l.f.insert(upper, found, 0)
+    l.write(x86.RAX.to_u32(), whole)
+}
+
+/// Sets the flags as an arithmetic instruction on `a` and `b` does.
+priv fn Lifter.flags_after(mut l: Lifter, name: str, bits: u8, a: u32, b: u32) {
+    match name {
+        "add" | "xadd" => { let _ = l.lift_add(bits, a, b) }
+        "sub" => { let flags = l.f.flags_sub(a, b, ir.NONE); l.write(FLAGS, flags) }
+        "inc" | "dec" => {
+            // These leave the carry alone.
+            let old = l.read(FLAGS)
+            let carry = l.f.condition(2, old)
+            let change = l.f.constant(bits, if name == "inc" { std.u64.MAX } else { 1 })
+            let flags = l.f.flags_sub(a, change, carry)
+            l.write(FLAGS, flags)
+        }
+        "and" | "or" | "xor" => { let r = l.f.bin(match name { "and" => .And, "or" => .Or, _ => .Xor }, bits, a, b); let flags = l.f.flags_logic(r); l.write(FLAGS, flags) }
+        // `not` and `xchg` have no flags.
+        _ => ()
+    }
+}
+
+/// `lock bts` and its relatives. The index can reach far outside of the operand.
+priv fn Lifter.atomic_bit(mut l: Lifter, w: World, i: x86.Insn, name: str, start: u32, bits: u8) -> bool {
+    let raw = l.get(w, i, i.operands[1])
+    let place = start
+    if i.operands[1] is .Reg(_) { place = l.bit_place(start, raw, bits) }
+    let sized = if l.f.node(raw).bits < bits { l.f.zext(bits, raw) } else { l.f.trunc(bits, raw) }
+    let limit = l.f.constant(bits, bits.to_u64() - 1)
+    let index = l.f.bin(.And, bits, sized, limit)
+    let one = l.f.constant(bits, 1)
+    let bit = l.f.bin(.Shl, bits, one, index)
+    let value = if name == "btr" { l.f.un(.Not, bits, bit) } else { bit }
+    let wide = l.f.zext(64, value)
+    let whole = l.call_helper("atomic_${match name { "bts" => "or", "btr" => "and", _ => "xor" }}$bits", [place, wide])
+    let old = l.f.trunc(bits, whole)
+    let kept = l.f.bin(.And, bits, old, bit)
+    let zero = l.f.constant(bits, 0)
+    let carry = l.f.bin(.Ne, 1, kept, zero)
+    l.mix_flags(carry, ir.NONE)
+    true
+}
+
+/// `cmpxchg16b`: writes `rcx:rbx` if memory has what is in `rdx:rax`, which get what was there.
+priv fn Lifter.compare_and_swap_pair(mut l: Lifter, w: World, i: x86.Insn) -> bool {
+    let .Mem(m) = i.operands[0] else { return false }
+    let place = l.place(i, m)
+    let low = l.read(x86.RAX.to_u32())
+    let high = l.read(x86.RDX.to_u32())
+    let first = l.read(x86.RBX.to_u32())
+    let second = l.read(x86.RCX.to_u32())
+    let old = l.call_helper("atomic_compare_swap128", [place, low, high, first, second])
+    let rest = l.second_of(old)
+    let same_low = l.f.bin(.Eq, 1, old, low)
+    let same_high = l.f.bin(.Eq, 1, rest, high)
+    let same = l.f.bin(.LogicalAnd, 1, same_low, same_high)
+    l.write(x86.RAX.to_u32(), old)
+    l.write(x86.RDX.to_u32(), rest)
+    // Only the zero flag changes.
+    let old_flags = l.read(FLAGS)
+    let any = l.f.negate(same)
+    let flags = l.f.flags_with_zero(any, old_flags)
+    l.write(FLAGS, flags)
+    true
+}
