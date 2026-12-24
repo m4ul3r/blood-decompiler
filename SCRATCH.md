@@ -15,6 +15,7 @@ target/bloodcomp signatures FILE [NAME...]   # DWARF, PDB or inferred prototypes
 target/bloodcomp decompile FILE --pdb PATH [NAME...]  # use a matching local Windows PDB
 target/bloodcomp structs FILE [NAME...]      # record definitions and field offsets
 target/bloodcomp decompile FILE [NAME...]    # for reading, including named fields
+target/bloodcomp fragments FILE [NAME...]    # individual C definitions and entry addresses
 target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug-type guesses
 target/bloodcomp ir FILE NAME...             # the form in between, for debugging
 ```
@@ -83,6 +84,26 @@ tools/rebuild.py /tmp/bloodcomp ROOT/usr/bin/xxd -o /tmp/xxd --root ROOT --run '
 not). Only the second kind is a bug to chase. `--builds` takes other compilers and options, for
 example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
 Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no model.
+
+### Isolated functions and DecBench
+
+`fragments` marks each extracted definition with `// Function: NAME @ 0xADDRESS`.
+Use a name or an exact entry address. A Thumb address may include the state bit.
+In stripped Thumb code a supplied start can split an estimated range, but not a
+sized symbol, inline data, a wide instruction or an IT block. Unmatched addresses
+are reported, never replaced with the enclosing function. `local_` offsets are
+hexadecimal distances below the incoming stack pointer. `unknown_` externs and
+`UNMODELLED` comments identify missing information.
+
+Use a separate unpacked [DecBench sample kit](https://github.com/Noelo-Lab/decbench#compete-externally).
+The runner reads only `functions.json`'s public addresses and stripped binaries.
+Never execute kit binaries. Use the kit's packager separately. A local score with
+the matching dataset, DecBench and its Rust Joern parser is not a leaderboard submission.
+
+```sh
+tools/evalkit.py target/bloodcomp KIT
+tools/scorekit.py DATASET KIT/results.zip -o target/scores.json
+```
 
 ### Comparing stripped files
 

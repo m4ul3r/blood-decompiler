@@ -8,12 +8,14 @@ usage: bloodcomp COMMAND FILE [--pdb PATH | --no-pdb] [FUNCTION...]
   sweep FILE                 the same without names and bytes, for comparing tools
   modes FILE                 where A32 code, T32 code and data begin in 32-bit ARM files
   decompile FILE [NAME...]   print selected functions as C, or every function
+  fragments FILE [NAME...]   print isolated C definitions with exact entry addresses
   signatures FILE [NAME...]  print source or inferred function prototypes
   structs FILE [NAME...]     print source or inferred record layouts
   unit FILE [NAME...]        the same, as one C file with the declarations it needs
   ir FILE NAME...            print the intermediate form of functions
 NAME is a function's name or an address such as 0x401136.
 PE files use a matching local PDB beside the image by default.
+Fragments use machine inputs, not debug types; numeric selectors must be function starts.
 """
 
 priv fn load(path: str, requested: Option<str>, automatic: bool) -> (elf.Image, Option<dwarf.Info>) needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
@@ -79,7 +81,23 @@ priv fn find_function(im: elf.Image, name: str) -> elf.Function needs { std.sys.
 /// The functions named on the command line, or all of them.
 priv fn pick_functions(im: elf.Image, args: Vec<str>) -> Vec<elf.Function> needs { std.sys.Stdio } fails { Exit } {
     let out: Vec<elf.Function> = []
-    for name in args.view_of()[2..] { out.push(find_function(im, name)?) }
+    let selected: Set<u64> = Set.new()
+    for name in args.view_of()[2..] {
+        if args[0] == "fragments" && name.starts_with("0x") {
+            let .Some(raw) = (try std.num.parse_u64_radix(name[2..], 16)).ok() else {
+                std.sys.Stdio.eprintln("bloodcomp: invalid address $name")
+                fail Exit { code: 1 }
+            }
+            let at = im.code_address(raw)
+            if !(im.function_at(at) is .Some(f) && f.addr == at) {
+                std.sys.Stdio.eprintln("bloodcomp: no entry at $name")
+                continue
+            }
+        }
+        let f = find_function(im, name)?
+        if args[0] != "fragments" || selected.insert(f.addr) { out.push(f) }
+    }
+    if args.len() > 2 && out.is_empty() { fail Exit { code: 1 } }
     if args.len() > 2 { return out }
     for f in im.functions {
         if !f.is_part { out.push(f.clone()) }
@@ -181,11 +199,19 @@ priv fn print_all(mut w: lift.World, functions: Vec<elf.Function>) -> Vec<emit.O
     })
     // Functions of a unit that share a variable have to agree on its type.
     let known: Map<u64, emit.Global> = Map.new()
-    if w.is_exact { for j in jobs { if j.ready is .Some(ready) { emit.absorb_globals(mut known, ready.globals) } } }
+    let prototypes = emit.Prototypes.new()
+    if w.is_exact || w.fragments {
+        for j in jobs {
+            if j.ready is .Some(ready) {
+                emit.absorb_globals(mut known, ready.globals)
+                if w.fragments { prototypes.observe(w, ready) }
+            }
+        }
+    }
     std.tasks.par_for_chunks_mut(mut jobs, 1, { _, mut job =>
         if job[0].ready.take() is .Some(ready) {
-            let own = ready.globals.clone()
-            job[0].made = .Some(emit.print(w, move ready, if w.is_exact { known } else { own }, w.is_exact))
+            let own = std.mem.take(mut ready.globals)
+            job[0].made = .Some(emit.print(w, move ready, if w.is_exact || w.fragments { known } else { own }, prototypes))
         }
     })
     let out: Vec<emit.Output> = []
@@ -232,10 +258,15 @@ priv fn run(move raw: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, st
         fail Exit { code: 2 }
     }
     match args[0] {
-        "funcs" | "modes" | "sweep" | "disasm" | "decompile" | "signatures" | "structs" | "unit" | "ir" => ()
+        "funcs" | "modes" | "sweep" | "disasm" | "decompile" | "fragments" | "signatures" | "structs" | "unit" | "ir" => ()
         _ => { std.sys.Stdio.eprintln(USAGE); fail Exit { code: 2 } }
     }
-    let auto = automatic && args[0] != "unit" && args[0] != "modes" && args[0] != "sweep"
+    let fragments = args[0] == "fragments"
+    if fragments && path.is_some() {
+        std.sys.Stdio.eprintln("bloodcomp: fragments does not use debug symbols; use decompile with --pdb")
+        fail Exit { code: 2 }
+    }
+    let auto = automatic && !fragments && args[0] != "unit" && args[0] != "modes" && args[0] != "sweep"
     let (im, external) = load(args[1], path, auto)?
     match args[0] {
         "funcs" => list_functions(im, mut out)
@@ -266,10 +297,18 @@ priv fn run(move raw: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, st
                 emit.push_listing(w, s.addr, s.addr + s.size, mut out)
             }
         }
-        "decompile" | "signatures" | "structs" | "unit" => {
+        "decompile" | "fragments" | "signatures" | "structs" | "unit" => {
+            if fragments && im.machine == .Arm32 {
+                let entries: Vec<u64> = []
+                for name in args.view_of()[2..] {
+                    if name.starts_with("0x") && (try std.num.parse_u64_radix(name[2..], 16)).ok() is .Some(at) { entries.push(at) }
+                }
+                im.seed_thumb(move entries)
+            }
             let w = lift.World.new(move im)
             w.reserve(emit.reserved_names())
-            if args[0] != "unit" { w.use_debug(move external) }
+            w.fragments = fragments
+            if !fragments && args[0] != "unit" { w.use_debug(move external) }
             let targets = pick_functions(w.image, args)?
             w.is_exact = args[0] == "unit"
             // The compiler that builds a unit adds its own code to start `main`, and to call what runs before and
@@ -304,12 +343,24 @@ priv fn run(move raw: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, st
             }
             if w.convention.style == .Aapcs32 { w.infer_aggregates() }
             emit.share_records(mut w)
+            if fragments {
+                out.push_str("#include <stdint.h>\n#include <stdbool.h>\n")
+                out.push_str("struct pair { int${w.convention.word}_t low, high; };\nstruct floats { float first, second; };\nstruct doubles { double first, second; };\n\n")
+            }
             let shown: Set<u64> = Set.new()
             let is_first = true
             // The reader of the first functions does not have to wait for the last ones.
-            for part in 0..(targets.len() + PART - 1) / PART {
-                let end = if (part + 1) * PART < targets.len() { (part + 1) * PART } else { targets.len() }
-                for made in print_all(mut w, targets.view_of()[part * PART..end].to_vec()) {
+            // A fragment can refer to any other requested definition. Resolve
+            // their prototypes together so the input order cannot change them.
+            let batch = if fragments && targets.len() > PART { targets.len() } else { PART }
+            for part in 0..(targets.len() + batch - 1) / batch {
+                let end = if (part + 1) * batch < targets.len() { (part + 1) * batch } else { targets.len() }
+                for made in print_all(mut w, targets.view_of()[part * batch..end].to_vec()) {
+                    if fragments {
+                        for h in made.helpers.items() {
+                            if h.starts_with("bytes") && records.insert(h.clone()) { out.push_str("struct $h { uint8_t at[${h[5..]}]; };\n") }
+                        }
+                    }
                     if args[0] == "signatures" { out.push_str("${made.header}; // inferred\n"); continue }
                     for (tag, definition) in made.layouts {
                         if records.insert(tag.clone()) { out.push_str(definition) }
@@ -317,7 +368,8 @@ priv fn run(move raw: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, st
                     if args[0] == "structs" { continue }
                     if !is_first { out.push_byte('\n') }
                     is_first = false
-                    out.push_str(emit.tables(w, made, mut shown))
+                    if fragments { out.push_str("// Function: ${made.name} @ 0x${elf.hex(made.addr)}\n") }
+                    else { out.push_str(emit.tables(w, made, mut shown)) }
                     out.push_str(made.text)
                 }
             }
