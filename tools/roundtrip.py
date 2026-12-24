@@ -9,7 +9,8 @@ A function whose output still contains UNMODELLED or UNDEFINED says itself that 
 so it counts as "partial". A "WRONG" function looks complete and is not: those are the bugs.
 
 With `--arch arm64`, cross compilers build everything, and arm64_runner.c makes the calls under
-qemu-aarch64.
+qemu-aarch64. `--readable` checks the output for reading instead of the one for compiling, as far as
+functions work on their own.
 """
 import argparse
 import collections
@@ -280,6 +281,9 @@ class Native:
             raise Unusable(f"the rebuilt library does not load: {problem}")
         return {spec[0]: isolated(original, rebuilt, spec, trials) for spec in specs if spec[0] not in dropped}, {}
 
+    def compare_one(self, original_path, rebuilt_path, spec, trials):
+        return isolated(ctypes.CDLL(original_path), ctypes.CDLL(rebuilt_path), spec, trials)
+
 
 def element_layout(kind):
     """The class and the number of bits of a kind that is not a buffer, as arm64_runner.c wants them."""
@@ -353,14 +357,26 @@ class Arm64:
                 out.writelines(pool.map(pack_function, listed, [trials] * len(listed), chunksize=4))
 
     def compare(self, source, original_path, rebuilt_path, specs, trials, dropped):
-        command = ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu", self.runner, self.calls[source], original_path, rebuilt_path]
+        lines = self.run(self.calls[source], original_path, rebuilt_path)
+        counts = {"calls": sum(int(rest[0]) for rest in lines.values()), "skipped": sum(int(rest[1]) for rest in lines.values())}
+        return {spec[0]: self.explain(spec, lines.get(spec[0])) for spec in specs if spec[0] not in dropped}, counts
+
+    def compare_one(self, original_path, rebuilt_path, spec, trials):
+        with open(rebuilt_path + ".calls", "wb") as out:
+            out.write(struct.pack("<II", 1, trials) + pack_function(spec, trials))
+        try:
+            return self.explain(spec, self.run(out.name, original_path, rebuilt_path).get(spec[0]))
+        except Unusable as problem:
+            return f"{spec[0]}: {problem}"
+
+    def run(self, calls, original_path, rebuilt_path):
+        """What the runner says about each function, by name."""
+        command = ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu", self.runner, calls, original_path, rebuilt_path]
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
-        lines = {name: rest for name, *rest in (line.split() for line in done.stdout.splitlines())}
         if done.returncode != 0:
             said = [line for line in done.stderr.splitlines() if not line.startswith("qemu: uncaught target signal")]
             raise Unusable(said[-1] if said else f"arm64_runner ended with {done.returncode}")
-        counts = {"calls": sum(int(rest[0]) for rest in lines.values()), "skipped": sum(int(rest[1]) for rest in lines.values())}
-        return {spec[0]: self.explain(spec, lines.get(spec[0])) for spec in specs if spec[0] not in dropped}, counts
+        return {name: rest for name, *rest in (line.split() for line in done.stdout.splitlines())}
 
     def explain(self, spec, line):
         name, result, kinds = spec
@@ -478,6 +494,48 @@ def check_build(target, tool, source, specs, build, trials, work, show_partial, 
     return tally, failures
 
 
+def check_readable(target, tool, source, specs, build, trials, work, show_partial):
+    """The same for the output of `fragments`, which takes liberties that `unit` does not. It has neither the
+    functions that one calls nor data of the program, so it uses those of the original if they have a name."""
+    tally, failures = collections.Counter(), []
+    label = f"[{build}, {os.path.basename(source)}]"
+    tag = f"{os.path.basename(source)[:-2]}-{build.replace(' ', '')}"
+    original_path = os.path.join(work, f"{tag}.so")
+    compiler, *flags = build.split()
+    subprocess.run([*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source], check=True)
+    for spec in specs:
+        path = os.path.join(work, f"{tag}-{spec[0]}")
+        made = subprocess.run([tool, "--no-cache", "fragments", original_path, spec[0]], capture_output=True, text=True, timeout=60)
+        text = made.stdout
+        open(path + ".c", "w").write(text)
+        # Names that the output needs for itself come with the address behind them.
+        shown = re.search(r"^// Function: (\w+) @", text, re.M)
+        rename = [f"-D{shown[1]}={spec[0]}"] if shown and shown[1] != spec[0] else []
+        built = subprocess.run([*target.compiler("gcc"), "-O1", *target.flags, *rename, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c", original_path, "-lm"], capture_output=True, text=True)
+        if made.returncode:
+            message = f"{spec[0]}: bloodcomp failed: {made.stderr.strip()[-300:]}"
+        elif built.returncode and "undefined reference" in built.stderr:
+            tally["apart"] += 1
+            continue
+        elif built.returncode:
+            message = f"{spec[0]} does not compile: {built.stderr[:300]}"
+        else:
+            # The rest of the register means nothing if the output says that a function returns less.
+            narrow = {"bool": "u8", "uint8_t": "u8", "char": "i8", "uint16_t": "u16", "int16_t": "i16"}
+            kind = narrow.get(text[shown.end():].split("\n")[1].split()[0]) if shown and spec[1][0] in "iu" else None
+            message = target.compare_one(original_path, path + ".so", (spec[0], kind or spec[1], spec[2]), trials)
+        if not message:
+            tally["same"] += 1
+        elif "UNMODELLED" in text or "Note:" in text or "unknown_" in text:
+            tally["partial"] += 1
+            if show_partial:
+                failures.append(f"{label} partial: {message}")
+        else:
+            tally["WRONG"] += 1
+            failures.append(f"{label} {message}")
+    return tally, failures
+
+
 TARGETS = {"x86-64": Native, "arm64": Arm64}
 
 
@@ -494,6 +552,7 @@ def main():
     parser.add_argument("--partial", action="store_true", help="also list the partial functions")
     parser.add_argument("--show", type=int, default=60, metavar="N", help="list at most N functions")
     parser.add_argument("--keep", help="a directory for the compiled and decompiled files")
+    parser.add_argument("--readable", action="store_true", help="check the output for reading, one function at a time")
     # Tests this program itself: TOOL is a folder with C files to use in place of decompiled ones.
     parser.add_argument("--tool-is-source", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
@@ -523,7 +582,9 @@ def main():
         jobs = []
         for build in builds:
             for source, listed in specs.items():
-                jobs.append((build, pool.submit(check_build, target, options.tool, source, listed, build, options.trials, work, options.partial, options.tool_is_source)))
+                check = (check_readable, target, options.tool, source, listed, build, options.trials, work, options.partial) if options.readable else (
+                    check_build, target, options.tool, source, listed, build, options.trials, work, options.partial, options.tool_is_source)
+                jobs.append((build, pool.submit(*check)))
         for build in builds:
             tally = collections.Counter()
             for _, job in (j for j in jobs if j[0] == build):
@@ -533,6 +594,8 @@ def main():
             total += tally
             print(f"{build:10}  {tally['same']:4} same  {tally['partial']:4} partial  {tally['WRONG']:4} WRONG")
     print(f"{'total':10}  {total['same']:4} same  {total['partial']:4} partial  {total['WRONG']:4} WRONG")
+    if total["apart"]:
+        print(f"{total['apart']} functions need others, or data of the program, and were left out")
     if total["calls"]:
         print(f"{total['calls']} calls, and {total['skipped']} trials left out because the original crashed or did not finish")
     for failure in all_failures[:options.show]:

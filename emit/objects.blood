@@ -1,0 +1,278 @@
+/// Decides which objects on the stack are variables of their own.
+///
+/// Where one object ends and the next begins is a guess. It is safe to declare an object by itself if nothing that
+/// gets its address goes past its end. Otherwise it shares an array with the next one.
+namespace emit
+
+/// Says that nobody knows how far something goes.
+priv const ANYWHERE: u64 = std.u64.MAX
+priv const MOST: u64 = 0x1_0000
+
+/// What a function does with the memory at the address that a parameter has: how far it looks, and where it passes
+/// the address on, with the distance from there.
+priv struct Reach { most: u64, passes: Vec<(Port, u64)> }
+
+/// These take arrays, which their types do not show.
+priv fn takes_array(name: str) -> bool {
+    match name {
+        "poll" | "ppoll" | "readv" | "writev" | "preadv" | "pwritev" | "preadv64" | "pwritev64" | "semop" | "semtimedop" | "pipe" | "pipe2" | "socketpair"
+            | "getgroups" | "setgroups" | "regexec" | "epoll_wait" | "epoll_pwait" | "getloadavg" | "utimes" | "futimes" | "lutimes" | "utimensat" | "futimens"
+            | "getopt" | "getopt_long" | "getopt_long_only" | "aio_suspend" | "aio_suspend64" | "lio_listio" | "lio_listio64" | "recvmmsg" | "sendmmsg" => true
+        _ => name.starts_with("exec") || name.starts_with("posix_spawn")
+    }
+}
+
+/// How many bytes library function `to` looks at from the address in integer argument `k`.
+priv fn library_reach(w: lift.World, f: ir.Func, call: ir.Call, to: u64, k: u64) -> u64 {
+    let .Some(sig) = w.signature(to) else { return ANYWHERE }
+    let name = w.label(to)
+    if takes_array(name) { return ANYWHERE }
+    let ints = [kind for kind in sig.params if !kind.is_float()]
+    if k >= ints.len() { return ANYWHERE }
+    let position: u64 = 0
+    let left = k + 1
+    while left > 0 { if !sig.params[position].is_float() { left -= 1 }; position += 1 }
+    for (at, pointee) in w.pointees_at(to) {
+        if at != position { continue }
+        match pointee {
+            .Structure(number) => {
+                let (structure, size) = abi.structure(number)
+                // This stands for several others.
+                return if size == 0 || structure == "struct sockaddr" { ANYWHERE } else { size }
+            }
+            .Text | .Pointer => return 8
+            .Signed(8) | .Unsigned(8) => ()
+            .Signed(bits) | .Unsigned(bits) | .Floating(bits) => return bits.to_u64() / 8
+        }
+    }
+    // The size of memory comes after its address.
+    for next in k + 1..ints.len() {
+        if ints[next] != .Ulong || next >= call.args.len() { continue }
+        let .Some(size) = f.as_const(call.args[next]) else { return ANYWHERE }
+        // Some take the size of one thing and the number of them.
+        if next + 1 < ints.len() && ints[next + 1] == .Ulong && !name.ends_with("_chk") {
+            let .Some(count) = f.as_const(call.args[next + 1]) else { return ANYWHERE }
+            return if size < MOST && count < MOST { size * count } else { ANYWHERE }
+        }
+        return size
+    }
+    ANYWHERE
+}
+
+/// How many bytes from the address in integer argument `k` of `call` the callee looks at.
+priv fn Prototypes.argument_reach(p: Prototypes, w: lift.World, f: ir.Func, call: ir.Call, k: u64) -> u64 {
+    let .Direct(to) = call.callee else { return ANYWHERE }
+    if w.found.contains(to) { p.reach.get_cloned(port_of(to, k)) ?? ANYWHERE } else { library_reach(w, f, call, to, k) }
+}
+
+/// Finds out how far functions look from the addresses on the stack that they are given.
+fn Prototypes.find_reach(mut p: Prototypes, w: lift.World) {
+    let work: Vec<Port> = []
+    w.finished.for_each { _, done =>
+        let f: view ir.Func = done.lifted.f
+        for call in f.calls {
+            let .Direct(to) = call.callee else { continue }
+            if call.node == ir.NONE || !w.found.contains(to) { continue }
+            for k in 0..call.args.len() { if f.node(call.args[k]).op == .Frame { work.push(port_of(to, k)) } }
+        }
+    }
+    let known: Map<Port, Reach> = Map.new()
+    while (try work.pop()).ok() is .Some(port) {
+        if known.contains(port) { continue }
+        let found = if w.finished.get_view(port.addr) is .Some(done) { reach_of(w, done.lifted, port) } else { Reach { most: ANYWHERE, passes: [] } }
+        for (to, _) in found.passes { work.push(to) }
+        known.insert(port, found)
+    }
+    let ends: Map<Port, u64> = Map.new()
+    loop {
+        let is_new = false
+        known.for_each { port, r =>
+            let most = r.most
+            for (to, distance) in r.passes {
+                let further = ends.get_cloned(to) ?? 0
+                if further > 0 { further = if further > MOST || distance > MOST { ANYWHERE } else { further + distance } }
+                if further > most { most = further }
+            }
+            if most > (ends.get_cloned(port) ?? 0) { ends.insert(port, most); is_new = true }
+        }
+        if !is_new { break }
+    }
+    // One that is not in here looks at nothing.
+    known.for_each { port, _ => p.reach.insert(port, ends.get_cloned(port) ?? 0) }
+}
+
+/// What the function itself does with the address in parameter `port`.
+priv fn reach_of(w: lift.World, lifted: lift.Lifted, port: Port) -> Reach {
+    let f: view ir.Func = lifted.f
+    let live = f.live()
+    let users = f.users(live)
+    let out = Reach { most: 0, passes: [] }
+    let work: Vec<(u32, u64)> = []
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        if live[i] && f.nodes[i].op == .Input && f.resolve(id) == id && source(w, lifted, port.addr, id) == .Some(port) { work.push((id, 0)) }
+    }
+    let stored: Map<u32, u8> = Map.new()
+    let is_kept: Set<u32> = Set.new()
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            if s is .Store { addr, value } {
+                let bits = f.node(value).bits
+                let at = f.resolve(addr)
+                if bits > (stored.get_cloned(at) ?? 0) { stored.insert(at, bits) }
+                let _ = is_kept.insert(f.resolve(value))
+            }
+        }
+        if f.blocks[b].end is .Return { value, high, rest, .. } { for id in [value, high, rest] { if id != ir.NONE { let _ = is_kept.insert(f.resolve(id)) } } }
+        if f.blocks[b].end is .Unknown(id) { let _ = is_kept.insert(f.resolve(id)) }
+    }
+    while (try work.pop()).ok() is .Some((id, distance)) {
+        if is_kept.contains(id) || distance > MOST { out.most = ANYWHERE; return out }
+        if stored.get_cloned(id) is .Some(bits) && distance + bits.to_u64() / 8 > out.most { out.most = distance + bits.to_u64() / 8 }
+        for u in users[id] {
+            if u == ir.NONE { continue }
+            let n = f.nodes[u]
+            if n.op == .Load { let end = distance + n.bits.to_u64() / 8; if end > out.most { out.most = end }; continue }
+            if n.op.is_comparison() { continue }
+            if n.op == .Add && f.resolve(n.a) == id && f.as_const(n.b) is .Some(more) && more < MOST { work.push((u, distance + more)); continue }
+            if n.op != .Call || (n.a != ir.NONE && f.resolve(n.a) == id) { out.most = ANYWHERE; return out }
+            let call: view ir.Call = f.calls[n.imm]
+            if call.callee is .Pointer(target) && f.resolve(target) == id { out.most = ANYWHERE; return out }
+            for k in 0..call.args.len() {
+                if f.resolve(call.args[k]) != id { continue }
+                if call.callee is .Direct(to) && w.found.contains(to) { out.passes.push((port_of(to, k), distance)); continue }
+                let end = if call.callee is .Direct(to) { library_reach(w, f, call, to, k) } else { ANYWHERE }
+                if end > MOST { out.most = ANYWHERE; return out }
+                if distance + end > out.most { out.most = distance + end }
+            }
+        }
+    }
+    out
+}
+
+/// What some use of an object's address shows: how far it goes, and the type that a callee has for it.
+priv struct Use { at: i64, reach: u64, declared: Option<Type> }
+
+/// All uses of addresses on the stack.
+priv fn uses_of_stack(w: lift.World, f: ir.Func, plan: Plan, hints: Prototypes) -> Vec<Use> {
+    let out: Vec<Use> = []
+    let note = Vec<(u32, u64)>.new()
+    for i in 0..plan.live.len() {
+        let id = i.to_u32()
+        if !plan.live[i] || f.resolve(id) != id { continue }
+        let n = f.nodes[i]
+        if n.op == .Load { note.push((n.a, n.bits.to_u64() / 8)); continue }
+        if n.op.is_comparison() { continue }
+        if n.op != .Call { for a in f.operands(id) { note.push((a, ANYWHERE)) }; continue }
+        let call: view ir.Call = f.calls[n.imm]
+        for k in 0..call.args.len() {
+            let a = f.node(call.args[k])
+            if a.op != .Frame { continue }
+            let declared = if call.callee is .Direct(to) { hints.pointee(to, k) } else { Option<Type>.None }
+            out.push(Use { at: a.imm.to_i64(), reach: hints.argument_reach(w, f, call, k), declared })
+        }
+        if n.a != ir.NONE { note.push((n.a, ANYWHERE)) }
+        if call.callee is .Pointer(target) { note.push((target, ANYWHERE)) }
+    }
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts { if s is .Store { addr, value } { note.push((addr, f.node(value).bits.to_u64() / 8)); note.push((value, ANYWHERE)) } }
+        match f.blocks[b].end {
+            .Return { value, high, rest, .. } => for id in [value, high, rest] { note.push((id, ANYWHERE)) }
+            .Unknown(id) => note.push((id, ANYWHERE))
+            _ => ()
+        }
+    }
+    for (id, reach) in note {
+        if id == ir.NONE { continue }
+        let n = f.node(id)
+        if n.op == .Frame { out.push(Use { at: n.imm.to_i64(), reach, declared: .None }) }
+    }
+    out
+}
+
+/// The addresses on the stack that pointers are compared with, each with where such a pointer may come from.
+priv fn walks(f: ir.Func, plan: Plan) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for i in 0..plan.live.len() {
+        let n = f.nodes[i]
+        if !plan.live[i] || !n.op.is_comparison() || f.resolve(i.to_u32()) != i.to_u32() { continue }
+        for (stop, pointer) in [(n.a, n.b), (n.b, n.a)] {
+            if f.node(stop).op != .Frame { continue }
+            let work: Vec<u32> = [f.resolve(pointer)]
+            let seen: Set<u32> = Set.new()
+            while (try work.pop()).ok() is .Some(id) {
+                if !seen.insert(id) { continue }
+                let m = f.nodes[id]
+                match m.op {
+                    .Frame => out.push((m.imm.to_i64(), f.node(stop).imm.to_i64()))
+                    .Phi | .Select | .Add | .Sub => for a in f.operands(id) { work.push(f.resolve(a)) }
+                    _ => ()
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Has each object stand by itself, as far as that is safe, and gives those that are single values their types.
+pub fn arrange_objects(w: lift.World, f: ir.Func, plan: Plan, hints: Prototypes, mut objects: Vec<StackObject>) {
+    let count = objects.len()
+    if count == 0 { return }
+    let ends: Vec<u64> = Vec.filled(count, 0)
+    let types: Vec<Option<Type>> = []
+    let is_mixed: Vec<bool> = Vec.filled(count, false)
+    for _ in 0..count { types.push(.None) }
+    for u in uses_of_stack(w, f, plan, hints) {
+        for k in 0..count {
+            let inside = u.at - objects[k].offset
+            if inside < 0 || inside >= objects[k].size.to_i64() { continue }
+            let end = if u.reach > MOST { ANYWHERE } else { inside.to_u64() + u.reach }
+            if end > ends[k] { ends[k] = end }
+            if u.declared is .Some(t) && inside == 0 {
+                if types[k] is .Some(other) && other != t { is_mixed[k] = true }
+                types[k] = .Some(t)
+            } else if inside != 0 { is_mixed[k] = true }
+        }
+    }
+    // Up to where a loop over each object goes. Compilers may compare with an address well past its end.
+    let stops: Vec<i64> = Vec.filled(count, std.i64.MIN)
+    for (from, to) in walks(f, plan) {
+        for k in 0..count { if from >= objects[k].offset && from < objects[k].offset + objects[k].size.to_i64() && to > stops[k] { stops[k] = to } }
+    }
+    // An object that something goes past the end of shares an array with those up to there.
+    let start: u64 = 0
+    while start < count {
+        let last = start
+        let k = start
+        while k <= last {
+            let end = objects[k].offset
+            loop {
+                end = objects[last].offset + objects[last].size.to_i64()
+                if last + 1 == count { break }
+                // A saved register or a stack guard ends whatever is below it, unless the code says otherwise.
+                let goes_on = (ends[k] == ANYWHERE && last == k && objects[last + 1].offset == end) || (ends[k] != ANYWHERE && objects[k].offset + ends[k].to_i64() > end) || stops[k] >= end
+                if !goes_on { break }
+                last += 1
+            }
+            k += 1
+        }
+        if last > start { for k in start..last + 1 { objects[k].frame = objects[start].offset } }
+        else { objects[start].settle_type(ends[start], if is_mixed[start] { .None } else { types[start] }) }
+        start = last + 1
+    }
+}
+
+/// Makes the object a single variable if nothing looks past the first element. `declared` is what callees take its
+/// address as.
+fn StackObject.settle_type(mut o: StackObject, end: u64, declared: Option<Type>) {
+    let t = o.value ?? VOID
+    if declared is .Some(d) && d.stride() > 0 && (o.is_untouched || (d.stride() == t.bits && (d.of == .Float) == (t.sort == .Float))) { t = d.element() }
+    if t.bits == 0 || end != t.bits.to_u64() / 8 { return }
+    o.type_ = t
+    o.count = 1
+    o.is_single = true
+}

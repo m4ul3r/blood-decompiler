@@ -36,12 +36,12 @@ decompiled text. It is safe to remove.
 | `thumb/` | Thumb and Thumb-2 decoder and printer for Cortex-M, including scalar VFP |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `memory`, `alias` and `clobber` (which writes each load can see) |
-| `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,498 prototypes (`tools/prototypes.py`) |
-| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `learn` infers signatures over the call graph, `world` keeps them, `schedule` spreads the work over threads |
+| `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to (`tools/prototypes.py`) |
+| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `learn` infers signatures over the call graph, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `lift/thumb*` | Cortex-M registers, memory, arithmetic, calls and AAPCS stack frames |
-| `emit/` | IR to C: control flow (`flow`, `tree`), variables (`plan`), `types`, `roles`, `expr`, `data`, whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `system.c` has system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
+| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `roles`, `expr`, `data`, whole files (`unit`); `listing` prints the disassembly |
+| `tests/` | C functions for the round trip. `loops.c` and `locals.c` are for `--readable`, `system.c` has system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
 
 ## Checks
@@ -50,6 +50,7 @@ decompiled text. It is safe to remove.
 blood check && blood test && blood lint
 tools/compare_objdump.py /tmp/bloodcomp FILE...               # disassembly against objdump
 tools/roundtrip.py /tmp/bloodcomp tests/*.c                   # decompile, recompile, compare behavior
+tools/roundtrip.py --readable /tmp/bloodcomp tests/*.c        # the same for `fragments`, also with --arch arm64
 tools/roundtrip.py --random 150 --seed 1 /tmp/bloodcomp       # the same on generated functions
 tools/instructions.py > i.c && tools/roundtrip.py --partial /tmp/bloodcomp i.c   # every vector instruction (--integer: the others)
 tools/libm.py /tmp/bloodcomp                                  # the math library, bit by bit
@@ -161,8 +162,21 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
   and past calls that write nothing (`lift/effects`). It never merges loads, because reading shared
   memory twice can be a bug that has to show. `emit/forward` replaces loads from the own stack by a
   number or a parameter that was stored there. None of this applies to `unit` (`Func.keeps_order`).
-- `tools/roundtrip.py` only sees `unit`. To run changes to these, build a copy without the three checks
-  for exact output (`Func.can_trade`, `forward_stores`, `find_quiet` in `main`) and test that.
+- Readable output (`decompile`, `fragments`) may guess where `unit` may not: `emit/loops` moves the test of a turned
+  loop back to its start and counts what walks along an array, `lift/endings` finds results that are only left
+  over, `emit/arguments` finds parameters that are only an `int` or a `bool`, and `emit/objects` splits the stack
+  into variables. All of this is off if `World.is_exact`.
+- `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. Such a function only
+  returns nothing if there are callers and none of them looks. Dropping a result is worse than showing one too many.
+- What one caller passes says nothing about the others. A parameter only becomes a structure of the C library if all
+  callers agree, and a `bool` if all pass 0 or 1 and nobody else can call the function: it is not exported, and
+  neither code nor data has its address. Calls to itself do not count.
+- Objects on the stack only become variables of their own if nothing that gets their address reaches past the end.
+  Whatever a callee, a loop or an unknown function may reach stays in one array.
+- `roundtrip.py --readable` tests these guesses, one function at a time. Compare the failures with those of the last
+  version. Expected ones: `minus_quotient` and `quotient_times`, because GCC turns `-(x / y)` into `x / -y`, which
+  overflows for the smallest `x`, and on ARM64 functions that return their first argument, because they look as if
+  they returned nothing (`gives_back`).
 
 ## Known gaps
 
@@ -186,3 +200,5 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
 - Large functions get notes about left-over registers that mean nothing.
 - Large functions keep many `goto`s: where a store or call is shared by exits from nested loops or
   switches, removing the jump would need a copy of it or a flag.
+- `fragments` on ARM64 does not define the structures for results in several vector registers
+  (`struct floats`, `struct bytes32`), so those functions do not compile by themselves.
