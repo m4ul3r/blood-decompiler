@@ -322,6 +322,15 @@ unsigned long int128(unsigned long x) { unsigned __int128 v = wide_square(x); re
 // Results that point to data of the program.
 //@ text version
 const char *version(void) { return "1.2.3-test"; }
+// More numbers than there are registers for them, so that some come on the stack.
+//@ f64 many_numbers f64 f64 f64 f64 f64 f64 f64 f64 f64 f32 i32 f64
+double many_numbers(double a, double b, double c, double d, double e, double f, double g, double h, double i, float j, int n, double k) {
+    for (int q = 0; q < (n & 7); q++) { i = i * 1.5 + a; j += 2; }
+    return i + j * b + c + d + e + f + g + h + k;
+}
+//@ f32 late_number f64 f64 f64 f64 f64 f64 f64 f64 f32 i32* i32 i32 i32 i32 i32 i32 f32 i16
+float late_number(double a, double b, double c, double d, double e, double f, double g, double h, float i, int *p, int n1, int n2, int n3, int n4, int n5, int n6, float j, short n7) { *p = i > 0; return n6 > 3 ? i : j + n7; }
+
 //@ text describe_code i32
 const char *describe_code(int code) { switch (code & 7) { case 0: return "ok"; case 1: return "end of stream"; case 2: return "need dictionary"; case 5: return "buffer error"; default: return names[code >> 3 & 3]; } }
 //@ text either_name i32

@@ -215,3 +215,38 @@ TEST int lazy(int k) { for (int i = 0; i < 4; i++) { try { static thread_local i
 static KEEP long whole_function(int k, long v) try { Trace t(30); return raise(k, v); } catch (long x) { return x * 5; } catch (Error &e) { return e.what(); }
 //@ u64 function_body i32 i64
 TEST uint64_t function_body(int k, long v) { story = 9; try { note(whole_function(k, v)); } catch (Error *e) { delete e; } catch (...) { note(15); } return story; }
+
+// Objects that a function puts where its caller says, because copying them is not enough: with a pointer to
+// themselves, and also those of less than two words.
+struct Own {
+    Own *self; long value;
+    Own(long v) : self(this), value(v) {}
+    Own(const Own &o) : self(this), value(o.value) {}
+    ~Own() { note(self == this); }
+};
+struct Named { virtual ~Named() {} virtual std::string name(int k) const { if (k & 8) throw k; return k & 1 ? "short" : "a name that does not fit in there"; } };
+struct Renamed : Named { std::string name(int k) const override { return "not " + Named::name(k + 1); } };
+static KEEP Own own(int k, long v) { if (k == 3) throw v; return Own(v); }
+static KEEP std::string joined(int k, const std::string &a) { if (k & 4) throw Error(k); return a + std::to_string(k); }
+static KEEP std::unique_ptr<int> made(int k) { if (k & 1) return nullptr; return std::unique_ptr<int>(new int(k)); }
+static KEEP std::string passed_on(int k, const std::string &a) { note(k); return joined(k + 1, a); }
+
+//@ u64 by_place i32 i64
+TEST uint64_t by_place(int k, long v) {
+    story = 9;
+    try { Own o = own(k & 3, v); note(o.value); note(o.self == &o); } catch (long x) { note(x); }
+    try {
+        std::string s = joined(k & 7, "it is ");
+        note(s.size()); note(s[s.size() - 1]);
+        std::string t = passed_on(k & 1, s);
+        note(t.size()); note(t[5]);
+        s = t;
+        note(s.size());
+    } catch (Error &e) { note(e.code); }
+    std::unique_ptr<int> p = made(k & 63);
+    if (p) note(*p);
+    Named plain; Renamed other;
+    const Named *n = k & 2 ? &plain : &other;
+    try { std::string s = n->name(k & 15); note(s.size()); note(s[3]); } catch (int x) { note(x + 77); }
+    return story;
+}
