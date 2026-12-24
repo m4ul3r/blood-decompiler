@@ -45,6 +45,12 @@ pub struct Plan {
     /// Divisions computed where it is not known yet whether the program gets to them. Dividing by zero
     /// must not stop it there.
     pub early: Set<u32>
+    /// Loads that are written as the name of a variable of the program. See `emit/locals`.
+    pub reads_local: Set<u32>
+    /// Stores that computing their value has already done.
+    pub is_stored: Set<Point>
+    /// Loads that are written as `x++` or `x--`.
+    pub steps: Map<u32, Step>
 }
 
 /// The used results of the call at node `id` other than the one in `rax`.
@@ -87,6 +93,12 @@ priv struct Planner {
     /// Small values that an earlier attempt named without any gain.
     inline_only: Set<u32>
     early: Set<u32>
+    reads_local: Set<u32>
+    is_stored: Set<Point>
+    /// The phi of the program's variable that each of these values is computed into.
+    made_for: Map<u32, u32>
+    /// See `Plan.floating`.
+    floating: Vec<bool>
 }
 
 /// Values with this many operations get a variable at any price. Written out wherever they are used, a
@@ -99,7 +111,7 @@ priv fn collect_sites(f: ir.Func, flow: Flow, live: Vec<bool>, inline_only: Set<
         has_extras: Set.new(), traps: Map.new(),
         sites: [], stands: Vec.filled(count, NOWHERE), has_guarded: false, evaluated: Vec.filled(count, NOWHERE),
         repeated: Vec.filled(count, false), named: Vec.filled(count, false), computed: [],
-        inline_only: inline_only.clone(), early: Set.new(),
+        inline_only: inline_only.clone(), early: Set.new(), reads_local: Set.new(), is_stored: Set.new(), made_for: Map.new(), floating: find_floating(f, live),
     }
     for _ in 0..count { p.sites.push([]) }
     for b in flow.order {
@@ -287,9 +299,42 @@ priv fn Planner.before_loops(p: Planner, f: ir.Func, flow: Flow, id: u32, block:
     best
 }
 
+/// All places where the text for `id` ends up if it has no variable.
+priv fn Planner.uses_of(p: Planner, id: u32) -> Vec<Point> {
+    let out: Vec<Point> = []
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [id]
+    while (try work.pop()).ok() is .Some(at) {
+        for s in p.sites[at] {
+            match s {
+                .At(point) => out.push(point)
+                .Inside(user) => if p.named[user] { out.push(p.evaluated[user]) } else if seen.insert(user) { work.push(user) }
+            }
+        }
+    }
+    out
+}
+
+/// Computes `id` into the variable of the program that it is for, if there is one. See `stored_next`.
+priv fn Planner.make_for_local(mut p: Planner, f: ir.Func, live: Vec<bool>, id: u32, next: Point, is_constant: bool) -> bool {
+    if f.locals.is_empty() || next.block == ir.NONE { return false }
+    let .Some((local, at)) = stored_next(f, live, p.uses_of(id), id, next, is_constant) else { return false }
+    if p.floating[id] != p.floating[local] { return false }
+    p.named[id] = true
+    p.made_for.insert(id, local)
+    p.is_stored.insert(at)
+    true
+}
+
 priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, id: u32) {
     let n = f.nodes[id]
-    if n.op == .Phi || n.op == .Input || n.op == .CallExtra { p.named[id] = true; return }
+    if n.op == .Phi || n.op == .Input || n.op == .CallExtra {
+        p.named[id] = true
+        if n.op == .Phi { let _ = p.make_for_local(f, live, id, Point { block: f.phis[n.imm].block, index: 0 }, false) }
+        if n.op == .Input { let _ = p.make_for_local(f, live, id, Point { block: 0, index: 0 }, true) }
+        if n.op == .CallExtra { let from = p.stands[f.resolve(f.calls[n.call_index()].node)]; let _ = p.make_for_local(f, live, id, Point { index: from.index + 1, ..from }, false) }
+        return
+    }
     if p.sites[id].len() == 0 { return }
     let points: Vec<Point> = []
     let repeated = p.sites[id].len() > 1
@@ -317,6 +362,15 @@ priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, 
         .Pair => { p.evaluated[id] = at; p.repeated[id] = repeated }
         .Load => {
             let from = p.stands[id]
+            p.evaluated[id] = if from.block == ir.NONE { at } else { from }
+            let local = local_at(f, n.a)
+            // One that a folded `&&` guards is made right where the condition is.
+            if local != ir.NONE && (from.block == ir.NONE || stays_same(f, local, from, p.uses_of(id))) {
+                p.named[id] = true
+                p.reads_local.insert(id)
+                return
+            }
+            if p.make_for_local(f, live, id, Point { index: from.index + 1, ..from }, false) { return }
             // A load that a folded `&&` guards has no place of its own and stays in the condition.
             let stays = from.block != ir.NONE && (repeated || at.block != from.block || writes_between(f, live, .Some(f.place_of(id)), from, at))
             p.named[id] = stays
@@ -324,10 +378,12 @@ priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, 
             p.evaluated[id] = if stays { from } else { at }
         }
         .Call => {
-            p.named[id] = p.has_extras.contains(id) || !call_can_move(f, p, live, id, at)
-            p.evaluated[id] = p.stands[id]
+            let from = p.stands[id]
+            p.evaluated[id] = from
+            if !p.make_for_local(f, live, id, Point { index: from.index + 1, ..from }, false) { p.named[id] = p.has_extras.contains(id) || !call_can_move(f, p, live, id, at) }
         }
         _ => {
+            if p.make_for_local(f, live, id, at, false) { p.evaluated[id] = at; p.computed.push((at, id)); return }
             let weight = weight_of(f, id, 0)
             let limit: u64 = if feeds_phi && !p.inline_only.contains(id) { 1 } else if only_addresses { 8 } else { 3 }
             let several = p.sites[id].len() > 1 || repeated
@@ -415,9 +471,23 @@ priv fn find_floating(f: ir.Func, live: Vec<bool>) -> Vec<bool> {
         let n = f.nodes[i]
         if n.op == .Input && n.bits < 80 && (n.imm < lift.XMM_LOW.to_u64() || n.imm >= lift.SLOTS.to_u64()) { out[i] = false }
     }
-    // Phis and choices pass the property along in both directions.
+    // Phis and choices pass the property along in both directions, and so do variables that are still in memory.
+    let reads: Vec<(u32, u32)> = []
+    if !f.locals.is_empty() {
+        for i in 0..f.nodes.len() {
+            if !live[i] || f.nodes[i].op != .Load || f.resolve(i.to_u32()) != i.to_u32() { continue }
+            let local = local_at(f, f.nodes[i].a)
+            if local != ir.NONE { reads.push((i.to_u32(), local)); if counted[i] { counted[local] = true } }
+        }
+    }
     loop {
         let changed = false
+        for (load, local) in reads {
+            if out[load] == out[local] || counted[local] { continue }
+            out[load] = true
+            out[local] = true
+            changed = true
+        }
         for i in 0..f.nodes.len() {
             let id = i.to_u32()
             if !live[i] || f.resolve(id) != id { continue }
@@ -462,6 +532,7 @@ pub fn Plan.new(f: ir.Func, flow: Flow, known: Map<u32, Role>) -> Plan {
 
 priv fn Plan.attempt(f: ir.Func, flow: Flow, inline_only: Set<u32>, known: Map<u32, Role>) -> Plan {
     let live = f.live()
+    for at in f.locals.keys() { live[f.locals.get_cloned(at) ?? 0] = true }
     let extras: Map<u32, Vec<u32>> = Map.new()
     for i in 0..f.nodes.len() {
         let n = f.nodes[i]
@@ -480,11 +551,11 @@ priv fn Plan.attempt(f: ir.Func, flow: Flow, inline_only: Set<u32>, known: Map<u
     p.computed.reverse()
     let place: Map<u32, u32> = Map.new()
     for (at, id) in p.computed { before.push_entry(at, id); place.insert(id, at.block) }
-    let floating = find_floating(f, live)
     let has_uses = [sites.len() > 0 for sites in p.sites]
     let roles = find_roles(f, live, known)
-    let plan = Plan { live, roles, named: p.named, has_uses, extras, before, place, early: p.early, variable: Vec.filled(f.nodes.len(), ir.NONE), variables: [], floating }
-    plan.share_variables(f, flow)
+    let steps = p.find_steps(f)
+    let plan = Plan { live, roles, steps, named: p.named, has_uses, extras, before, place, early: p.early, reads_local: p.reads_local, is_stored: p.is_stored, variable: Vec.filled(f.nodes.len(), ir.NONE), variables: [], floating: p.floating }
+    plan.share_variables(f, flow, p.made_for)
     plan
 }
 
@@ -552,7 +623,7 @@ priv fn Plan.events_of(p: Plan, f: ir.Func, block: u32) -> Vec<Event> {
         match f.blocks[block].stmts[i] {
             .Load(raw) => {
                 let id = f.resolve(raw)
-                if !p.is_named(id) || !p.live[id] { continue }
+                if !p.is_named(id) || !p.live[id] || p.reads_local.contains(id) { continue }
                 let reads: Vec<u32> = []
                 p.reads(f, id, mut reads)
                 out.push(Event { reads, writes: id })
@@ -565,6 +636,7 @@ priv fn Plan.events_of(p: Plan, f: ir.Func, block: u32) -> Vec<Event> {
                 for k in p.extras_of(id) { out.push(Event { reads: [], writes: k }) }
             }
             .Store { addr, value } => {
+                if p.is_stored.contains(Point { block, index: i }) { continue }
                 let reads = p.reads_of_use(f, addr)
                 for r in p.reads_of_use(f, value) { if !reads.contains(r) { reads.push(r) } }
                 out.push(Event { reads, writes: ir.NONE })
@@ -655,14 +727,30 @@ priv fn Liveness.overlap(l: Liveness, x: u32, y: u32) -> bool {
     l.needed_after(x, l.defined[y]) || l.needed_after(y, l.defined[x])
 }
 
-/// Gives each named value a variable, and lets a phi share one with the values that flow into it.
-priv fn Plan.share_variables(mut p: Plan, f: ir.Func, flow: Flow) {
+/// Gives each named value a variable, and lets a phi share one with the values that flow into it. Those of the program
+/// itself stay as they are, with the values that are `made_for` them.
+priv fn Plan.share_variables(mut p: Plan, f: ir.Func, flow: Flow, made_for: Map<u32, u32>) {
     let l = p.liveness(f, flow)
     let groups: Vec<Vec<u32>> = []
+    let places = f.locals.keys()
+    places.sort()
+    for at in places {
+        let phi = f.locals.get_cloned(at) ?? 0
+        p.variable[phi] = groups.len().to_u32()
+        groups.push([phi])
+    }
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        let local = if p.reads_local.contains(id) { local_at(f, f.nodes[id].a) } else { made_for.get_cloned(id) ?? ir.NONE }
+        if local == ir.NONE { continue }
+        p.variable[id] = p.variable[local]
+        groups[p.variable[local]].push(id)
+    }
+    let own = groups.len().to_u32()
     let defined: Vec<Vec<u32>> = Vec.filled(f.blocks.len(), [])
     for i in 0..f.nodes.len() {
         let id = i.to_u32()
-        if p.named[i] && p.live[i] && f.resolve(id) == id && l.defined[i].block != ir.NONE { defined[l.defined[i].block].push(id) }
+        if p.named[i] && p.live[i] && f.resolve(id) == id && l.defined[i].block != ir.NONE && p.variable[i] == ir.NONE { defined[l.defined[i].block].push(id) }
     }
     // Number variables in the order the code defines them.
     for b in flow.order {
@@ -675,7 +763,7 @@ priv fn Plan.share_variables(mut p: Plan, f: ir.Func, flow: Flow) {
     for around in [true, false] {
         for i in 0..f.phis.len() {
             let phi = f.phis[i].node
-            if !f.phi_is_current(i) || !p.live[phi] { continue }
+            if !f.phi_is_current(i) || !p.live[phi] || p.variable[phi] < own { continue }
             let block = f.phis[i].block
             for k in 0..f.phis[i].args.len() {
                 if flow.dominates(block, f.blocks[block].preds[k]) != around { continue }
@@ -683,7 +771,7 @@ priv fn Plan.share_variables(mut p: Plan, f: ir.Func, flow: Flow) {
                 if !p.is_named(arg) || f.nodes[arg].bits != f.nodes[phi].bits || p.floating[arg] != p.floating[phi] { continue }
                 let into = p.variable[phi]
                 let from = p.variable[arg]
-                if into == from { continue }
+                if into == from || from < own { continue }
                 let clash = false
                 for x in groups[into] { for y in groups[from] { if l.overlap(x, y) { clash = true } } }
                 if clash { continue }

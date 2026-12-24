@@ -29,6 +29,8 @@ pub enum Tree {
     Loop { check: Test, cond: u32, index: u32, guard: Option<(u32, u32)>, init: Vec<Tree>, step: Vec<Tree>, body: Vec<Tree> }
     Switch { value: u32, arms: Vec<Arm> }
     Return(u32)
+    /// The jump after this is in the source as well, and what depends on it is a statement of its own.
+    Pin
     Break
     Continue
     Goto(u32)
@@ -58,6 +60,8 @@ pub struct Builder {
     priv pending: Map<u32, u64>
     /// Labels whose only operation is returning a value already available there.
     priv tails: Map<u32, u32>
+    /// Variables with values that the paths to some place only bring there in a register.
+    priv brought: Set<(u32, u32)>
 }
 
 /// The statements of `f`.
@@ -66,7 +70,7 @@ pub fn build(move f: ir.Func, move plan: Plan, move flow: Flow) -> (Builder, Vec
     let b = Builder {
         f, plan, flow, held: Vec.filled(count, false), placed: Vec.filled(count, false),
         opened: Vec.filled(count, false), returns: [], frames: [],
-        pending: Map.new(), tails: Map.new(),
+        pending: Map.new(), tails: Map.new(), brought: Set.new(),
     }
     for k in 0..count { b.returns.push(b.only_returns(k.to_u32())) }
     let out: Vec<Tree> = []
@@ -77,7 +81,8 @@ pub fn build(move f: ir.Func, move plan: Plan, move flow: Flow) -> (Builder, Vec
         if b.flow.rank[k] != ir.NONE && !b.placed[k] && !b.returns[k] { b.region(k.to_u32(), ir.NONE, mut out) }
     }
     find_gotos(out, true, mut b.pending)
-    if !b.pending.is_empty() { b.return_labels(out, .None) }
+    // Without optimization, what paths share in the code they share in the source.
+    if !b.pending.is_empty() && !b.f.marks_jumps { b.return_labels(out, .None) }
     let shaped = b.shape(move out)
     (b, shaped)
 }
@@ -93,6 +98,8 @@ priv fn Builder.is_repeatable(b: Builder, id: u32) -> bool {
 priv fn Builder.only_returns(b: Builder, block: u32) -> bool {
     // The paths to it met before anything was returned.
     if b.f.late_results.contains(b.f.blocks[block].addr) { return false }
+    // The end of a function without a result. A `return` on the way there has a block of its own.
+    if b.f.is_plain && b.is_plain_end(block) { return false }
     if b.flow.rank[block] == ir.NONE || b.flow.forward[block] < 2 || b.flow.loop_at[block] != ir.NONE { return false }
     let .Return { value, float, .. } = b.f.blocks[block].end else { return false }
     for s in b.f.blocks[block].stmts { if s is .Load(id) && !b.plan.live[b.f.resolve(id)] { continue }; return false }
@@ -103,6 +110,10 @@ priv fn Builder.only_returns(b: Builder, block: u32) -> bool {
     }
     let id = if value != ir.NONE { value } else { float }
     if id == ir.NONE { return true }
+    if b.f.is_plain {
+        let n = b.f.nodes[b.f.bare(id)]
+        return n.is_fixed() || n.op == .Phi && b.f.phis[n.imm].block == block
+    }
     let sizes: Map<u32, u64> = Map.new()
     b.text_size(id, mut sizes) <= 3
 }
@@ -157,7 +168,9 @@ priv fn Builder.loop_follow(b: Builder, index: u32, next: u32) -> u32 {
     let header = b.flow.loops[index].header
     for from in b.flow.order {
         if !b.flow.loops[index].body[from] { continue }
-        for to in b.f.blocks[from].end.targets() {
+        for target in b.f.blocks[from].end.targets() {
+            // A `break` leads to the end by way of its own block.
+            let to = if b.f.blocks[target].end is .Jump(beyond) && b.is_jump(target) { beyond } else { target }
             if b.flow.loops[index].body[to] || b.returns[to] { continue }
             // Only blocks this loop dominates can be moved, besides the one that follows anyway.
             if to != next && (!b.flow.dominates(header, to) || b.held[to]) { continue }
@@ -204,7 +217,10 @@ priv fn Builder.statements(mut b: Builder, block: u32, mut out: Vec<Tree>) {
         match b.f.blocks[block].stmts[i] {
             .Load(raw) => {
                 let id = b.f.resolve(raw)
-                if b.plan.live[id] && b.plan.is_named(id) { out.push(.Assign { to: b.plan.variable[id], value: id }) }
+                if !b.plan.live[id] || !b.plan.is_named(id) || b.plan.reads_local.contains(id) || b.plan.steps.contains(id) { continue }
+                // Something is stored in the variable before the value is used.
+                let local = local_at(b.f, b.f.nodes[id].a)
+                out.push(.Assign { to: b.plan.variable[id], value: if local == ir.NONE { id } else { local } })
             }
             .Call(raw) => {
                 let id = b.f.resolve(raw)
@@ -218,7 +234,11 @@ priv fn Builder.statements(mut b: Builder, block: u32, mut out: Vec<Tree>) {
                 }
                 if !written { out.push(.Eval(id)) }
             }
-            .Store { addr, value } => out.push(.Store { addr: b.f.resolve(addr), value: b.f.resolve(value) })
+            .Store { addr, value } => {
+                let local = local_at(b.f, addr)
+                if local == ir.NONE { out.push(.Store { addr: b.f.resolve(addr), value: b.f.resolve(value) }) }
+                else if !b.plan.is_stored.contains(Point { block, index: i.to_u32() }) { out.push(.Assign { to: b.plan.variable[local], value: b.f.resolve(value) }) }
+            }
             .Asm(text) => out.push(.Asm(text))
         }
     }
@@ -239,7 +259,12 @@ priv fn Builder.opposite(mut b: Builder, cond: u32) -> u32 {
     // short-circuit tests built from statements after planning.
     let at = b.f.resolve(cond)
     let op = b.f.nodes[at].op
-    if b.plan.is_named(at) || (op == .LogicalAnd || op == .LogicalOr) && at.to_u64() >= b.plan.named.len() {
+    if (op == .LogicalAnd || op == .LogicalOr) && at.to_u64() >= b.plan.named.len() {
+        let left = b.opposite(b.f.nodes[at].a)
+        let right = b.opposite(b.f.nodes[at].b)
+        return b.f.fresh(ir.Node { op: if op == .LogicalAnd { .LogicalOr } else { .LogicalAnd }, bits: 1, a: left, b: right, c: ir.NONE, imm: 0 })
+    }
+    if b.plan.is_named(at) {
         return b.f.fresh(ir.Node { op: .LogicalNot, bits: 1, a: at, b: ir.NONE, c: ir.NONE, imm: 0 })
     }
     let out = b.f.negate(cond)
@@ -262,7 +287,9 @@ priv fn Builder.copies(mut b: Builder, from: u32, to: u32, mut out: Vec<Tree>) {
         // take. Once an instruction has put it somewhere else, the program does take that path.
         if !b.plan.live[node] || (b.f.nodes[arg].op == .Undef && !(b.f.nodes[arg].left_by() is .Some((register, _)) && register != b.f.phis[phi].variable)) { continue }
         let target = b.plan.variable[node]
-        if b.plan.is_named(arg) && b.plan.variable[arg] == target { continue }
+        if b.f.is_plain { b.brought.insert((target, arg)) }
+        // A variable that keeps its value can still be one of two choices.
+        if b.plan.is_named(arg) && b.plan.variable[arg] == target && !b.plan.reads_local.contains(arg) { continue }
         waiting.push((target, arg, ir.NONE))
     }
     while waiting.len() > 0 {
@@ -326,6 +353,16 @@ priv fn Builder.edge(mut b: Builder, from: u32, to: u32, next: u32, mut out: Vec
     if to != next { out.push(b.jump(to)) }
 }
 
+/// Whether `block` stands for a jump in the source.
+priv fn Builder.is_jump(b: Builder, block: u32) -> bool {
+    if !b.f.jumps.contains(b.f.blocks[block].addr) || !b.f.blocks[block].stmts.is_empty() || b.f.blocks[block].preds.len() != 1 { return false }
+    b.f.blocks[b.f.blocks[block].preds[0]].end is .Branch { .. }
+}
+
+priv fn Builder.is_plain_end(b: Builder, block: u32) -> bool {
+    b.f.blocks[block].stmts.is_empty() && b.f.blocks[block].end is .Return { value: ir.NONE, float: ir.NONE, .. }
+}
+
 priv fn Builder.jump(b: Builder, to: u32) -> Tree {
     let innermost = true
     for k in 0..b.frames.len() {
@@ -345,11 +382,23 @@ priv fn Builder.jump(b: Builder, to: u32) -> Tree {
 
 priv fn Builder.finish(mut b: Builder, block: u32, next: u32, mut out: Vec<Tree>) {
     match b.f.blocks[block].end {
-        .Jump(to) => { let target = to; b.edge(block, target, next, mut out) }
+        .Jump(to) => {
+            let target = to
+            if !b.is_jump(block) || b.flow.idom[target] == block && !b.held[target] { b.edge(block, target, next, mut out); return }
+            if b.returns[target] { out.push(.Pin); b.edge(block, target, next, mut out); return }
+            b.copies(block, target, mut out)
+            out.push(.Pin)
+            out.push(if b.is_plain_end(target) { .Return(ir.NONE) } else { b.jump(target) })
+        }
         .Branch { cond, yes, no } => {
             let c = b.f.resolve(cond)
             let first = yes
             let second = no
+            // What comes first in the code does so in the source.
+            if b.f.is_plain && b.f.blocks[no].addr < b.f.blocks[yes].addr {
+                let _ = std.mem.swap(mut first, mut second)
+                c = b.opposite(c)
+            }
             let left: Vec<Tree> = []
             let right: Vec<Tree> = []
             b.edge(block, first, next, mut left)
@@ -573,7 +622,7 @@ priv fn Builder.push_loop(mut b: Builder, index: u32, move body: Vec<Tree>, mut 
         let result: Option<u32> = if yes[0] is .Return(id) { .Some(id) } else { .None }
         let stay = b.opposite(cond)
         made.truncate(last - 1)
-        if b.enters_when(index, stay) is .Some(top) {
+        if !b.f.is_plain && b.enters_when(index, stay) is .Some(top) {
             b.push_test_first(top, index, move made, mut out)
         } else {
             out.push(.Loop { check: .After, cond: stay, index, guard: .None, init: [], step: [], body: made })
@@ -1034,10 +1083,30 @@ priv fn Builder.close_join(mut b: Builder, to: u32, mut out: Vec<Tree>) {
     }
 }
 
+priv fn pinned(move list: Vec<Tree>) -> Vec<Tree> {
+    if list.is_empty() || list[0] is .Pin { return list }
+    let out: Vec<Tree> = [.Pin]
+    out.append_move(move list)
+    out
+}
+
+/// Whether `id` is one of the values that a register brings to a place for the variable `to`.
+priv fn Builder.is_choice(b: Builder, to: u32, id: u32) -> bool {
+    // The program's own variables come first.
+    if to.to_u64() >= b.f.locals.len() || b.brought.contains((to, id)) {
+        let op = b.f.nodes[id].op
+        return !b.plan.is_named(id) || b.plan.variable[id] != to || b.plan.reads_local.contains(id) || op != .Phi && op != .Input && op != .CallExtra
+    }
+    false
+}
+
 priv fn Builder.push_if(mut b: Builder, test_node: u32, move left: Vec<Tree>, move right: Vec<Tree>, mut out: Vec<Tree>) {
     let cond = test_node
     let yes = left
     let no = right
+    // Both paths meet after all, but this is no part of the statement around it.
+    if yes.len() == 1 && yes[0] is .Pin { yes.clear(); no = pinned(move no) }
+    if no.len() == 1 && no[0] is .Pin { no.clear(); yes = pinned(move yes) }
     // Two paths that transfer to the same join need just one transfer.
     if !yes.is_empty() && !no.is_empty() && yes[yes.len() - 1] is .Goto(dest)
         && no[no.len() - 1] is .Goto(other) && dest == other {
@@ -1052,15 +1121,26 @@ priv fn Builder.push_if(mut b: Builder, test_node: u32, move left: Vec<Tree>, mo
     // A diamond selecting between constants is one value, not two blocks.
     // Use fresh nodes: the planner may already have named an equal expression
     // whose assignment is later, or on a different path.
+    //
+    // Without optimization, it is the other way round: what is in a register where two paths meet belongs to one
+    // expression, and any variable that both paths set is stored twice.
     if yes.len() == 1 && no.len() == 1 && yes[0] is .Assign { to, value: a }
-        && no[0] is .Assign { to: other, value: c } && to == other
-        && b.f.nodes[a].op == .Const && b.f.nodes[c].op == .Const && b.f.nodes[a].bits == b.f.nodes[c].bits {
+        && no[0] is .Assign { to: other, value: c } && to == other && b.f.nodes[a].bits == b.f.nodes[c].bits
+        && if b.f.is_plain { b.is_choice(to, a) && b.is_choice(to, c) } else { b.f.nodes[a].op == .Const && b.f.nodes[c].op == .Const } {
         let bits = b.f.nodes[a].bits
+        // A row of choices reads best with the next one at the end.
+        if b.f.is_plain && b.f.nodes[a].op == .Select && b.f.nodes[c].op != .Select { let _ = std.mem.swap(mut a, mut c); cond = b.opposite(cond) }
+        for id in [a, c] { if b.plan.is_named(id) && !b.plan.reads_local.contains(id) && b.plan.variable[id] == to { b.plan.named[id] = false } }
         let value = if b.f.is_const(a, 1) && b.f.is_const(c, 0) && bits > 1 {
             b.f.fresh(ir.Node { op: .Zext, bits, a: cond, b: ir.NONE, c: ir.NONE, imm: 0 })
+        } else if b.f.is_plain && b.f.is_const(a, 0) && b.f.is_const(c, 1) && bits > 1 {
+            let other = b.opposite(cond)
+            b.f.fresh(ir.Node { op: .Zext, bits, a: other, b: ir.NONE, c: ir.NONE, imm: 0 })
         } else {
             b.f.fresh(ir.Node { op: .Select, bits, a: cond, b: a, c, imm: 0 })
         }
+        // It can be one operand of the next.
+        if b.f.is_plain { b.brought.insert((to, value)) }
         out.push(.Assign { to, value })
         return
     }
@@ -1082,14 +1162,22 @@ priv fn Builder.push_if(mut b: Builder, test_node: u32, move left: Vec<Tree>, mo
     // A branch that leaves needs no `else`, and the shorter one reads best up front.
     let leaves = jumps(yes)
     let stops = !yes.is_empty() && yes[yes.len() - 1] is .NoReturn(_)
-    if jumps(no) && (!leaves || !stops && (no[no.len() - 1] is .NoReturn(_) || size_of(no) < size_of(yes))) {
+    let is_better = if b.f.is_plain { no.len() > 0 && no[0] is .Pin && !(yes.len() > 0 && yes[0] is .Pin) } else { !stops && jumps(no) && (no[no.len() - 1] is .NoReturn(_) || size_of(no) < size_of(yes)) }
+    if jumps(no) && (!leaves || is_better) {
         let _ = std.mem.swap(mut yes, mut no)
         cond = b.opposite(cond)
         leaves = true
     }
     if leaves && no.len() > 0 {
+        // A jump of its own would show in the code, so both tests are one condition.
+        let merged: u64 = 0
+        if b.f.marks_jumps && no[0] is .If { cond: second, yes: exits, no: rest } && rest.is_empty() && same_exit(yes, exits) && !(yes[0] is .Return(_)) {
+            b.merge_exit(yes[0])
+            cond = b.f.fresh(ir.Node { op: .LogicalOr, bits: 1, a: cond, b: second, c: ir.NONE, imm: 0 })
+            merged = 1
+        }
         out.push(.If { cond, yes, no: [] })
-        out.append_move(move no)
+        for t in move no { if merged > 0 { merged -= 1; continue }; out.push(t) }
         return
     }
     // `if (a) { if (b) x; }` is `if (a && b) x;`.
@@ -1108,6 +1196,7 @@ priv fn Builder.observable_test(b: Builder, id: u32) -> bool {
     let seen: Set<u32> = Set.new()
     let work: Vec<u32> = [b.f.resolve(id)]
     while (try work.pop()).ok() is .Some(at) {
+        if b.plan.steps.contains(at) { return true }
         if b.plan.is_named(at) || !seen.insert(at) { continue }
         let op = b.f.nodes[at].op
         if op == .Call || op == .Load || b.f.may_trap(at) { return true }
@@ -1120,7 +1209,7 @@ priv fn size_of(list: Vec<Tree>) -> u64 {
     let total: u64 = 0
     for t in list {
         total += match t {
-            .Label(_) => 0
+            .Label(_) | .Pin => 0
             .If { yes, no, .. } => 1 + size_of(yes) + size_of(no)
             .Loop { body, .. } => 1 + size_of(body)
             .Switch { arms, .. } => { let n: u64 = 1; for a in arms { n += size_of(a.body) }; n }
