@@ -57,6 +57,24 @@ not). Only the second kind is a bug to chase. `--builds` takes other compilers a
 example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
 Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no model.
 
+### Comparing stripped files
+
+Use a separate directory in `target/` per sample. Keep the original as `full` and use `strip --strip-all
+-o stripped full` there (the target's `strip` for other architectures). With `pyelftools`, the two
+headless Python APIs, `GHIDRA_INSTALL_DIR` and a build of the revision under test:
+
+```sh
+for tool in bloodcomp ghidra binja; do
+    python3 tools/compare/collect.py "$tool" target/bin/*/stripped --binary target/bloodcomp
+done
+python3 tools/compare/score.py target/bin/* > target/results.csv
+```
+
+The CSV compares `.text` entries against sized function symbols and instruction boundaries against
+`objdump`. An unmatched start is not necessarily spurious. Signature and text comparisons use only
+functions all three rendered. Warnings are tool-specific; neither short output nor a clean listing
+proves correct behavior. For timing and peak memory, run one input per process.
+
 ## Decisions
 
 - The output must never be silently wrong. What has no model prints as `UNMODELLED("...")`, which
