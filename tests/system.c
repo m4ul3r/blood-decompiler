@@ -1,5 +1,6 @@
 // Instructions that the decompiler has helpers for: system calls, atomic operations, and what the
 // processor knows about itself. `roundtrip.py` runs these like the other tests.
+//@only x86-64
 #include <stdint.h>
 
 typedef uint8_t u8;
