@@ -1,0 +1,120 @@
+/// In an exception handler a new SP can belong to a different context. It
+/// is neither an offset in this function's stack nor a new local allocation.
+namespace lift
+
+/// A plain register copy, not an arithmetic adjustment or a conditional write.
+priv fn register_copy(i: arm32.Insn) -> Option<u8> {
+    if i.class != .DataRegister || i.is_conditional() { return .None }
+    let d = i.data()
+    if d.op != .Mov || d.sets_flags { return .None }
+    let .Register { rm, shift: .Lsl, amount: 0 } = d.operand else { return .None }
+    .Some(rm)
+}
+
+/// All non-null choices must be word-aligned displacements from one
+/// incoming pointer. A disabled path may carry zero through the join.
+priv fn context_base(f: ir.Func, value: u32) -> Option<u32> {
+    let work: Vec<u32> = [value]
+    let seen: Set<u32> = Set.new()
+    let base = ir.NONE
+    while (try work.pop()).ok() is .Some(raw) {
+        let id = f.resolve(raw)
+        if !seen.insert(id) { continue }
+        let n = f.nodes[id]
+        match n.op {
+            .Input if abi.AAPCS32.int_index(n.imm).is_some() => {
+                if base != ir.NONE && base != id { return .None }
+                base = id
+            }
+            .Const if n.imm == 0 => ()
+            .Add | .Sub if f.as_const(n.b) is .Some(offset) && offset % 4 == 0 => work.push(n.a)
+            .Select => { work.push(n.b); work.push(n.c) }
+            .Phi => {
+                let phi: view ir.Phi = f.phis[n.imm]
+                if phi.args.is_empty() || phi.args.len() != f.blocks[phi.block].preds.len() { return .None }
+                for a in phi.args { work.push(a) }
+            }
+            _ => return .None
+        }
+    }
+    if base == ir.NONE { .None } else { .Some(base) }
+}
+
+/// Require a complete software-saved bank from an external buffer. Trace
+/// any register copies back to before the load; do not execute them twice.
+priv fn Lifter.context_bank(mut l: Lifter, code: [arm32.Insn], start: u64) -> Option<u64> {
+    let at = start
+    while at < code.len() && register_copy(code[at]) is .Some(src) && src < arm32.SP && code[at].data().rd < arm32.SP { at += 1 }
+    if at == code.len() || code[at].class != .Multiple || code[at].is_conditional() { return .None }
+    let m = code[at].transfer()
+    if !m.is_load || !m.is_added || m.is_before || m.is_special || m.rn >= arm32.SP || m.registers != 0xff0 { return .None }
+    if m.writes_back && (m.registers >> m.rn.to_u32()) & 1 != 0 { return .None }
+    let src = m.rn
+    for k in 0..at - start {
+        let copy = code[at - k - 1]
+        if copy.data().rd == src { src = register_copy(copy)? }
+    }
+    let saved = l.read_in(l.block, src.to_u32())
+    let _ = context_base(l.f, saved)?
+    .Some(at)
+}
+
+/// Only R0-R3, R12 and LR come from the hardware frame's first six
+/// words. Do not snapshot unrelated live loads, the stacked PC or xPSR.
+priv fn Lifter.record_frame(mut l: Lifter, frame: u32, written: u32) {
+    let mask: u64 = 0
+    let args: Vec<u32> = [ir.NONE]
+    for (r, offset) in [(0u32, 0u64), (1, 4), (2, 8), (3, 12), (12, 16), (14, 20)] {
+        if (written >> r) & 1 == 0 { continue }
+        let .Some(value) = l.leaves_in(l.block, r) else { continue }
+        let n = l.f.node(value)
+        if n.op != .Load || n.bits != 32 { continue }
+        if offset == 0 {
+            if l.f.resolve(n.a) != frame { continue }
+        } else {
+            let a = l.f.node(n.a)
+            if a.op != .Add || l.f.resolve(a.a) != frame || !l.f.is_const(a.b, offset) { continue }
+        }
+        mask |= 1u64 << r.to_u64()
+        args.push(l.f.resolve(value))
+    }
+    if mask == 0 { return }
+    args[0] = l.f.constant(32, mask)
+    let _ = l.call_helper("cortex_m_write_core", args)
+}
+
+/// Only the reader's output names guest registers. A rebuilt program would
+/// carry on with its own stack, so `unit` keeps the note about the move.
+fn Lifter.arm32_body(mut l: Lifter, w: World, code: [arm32.Insn]) {
+    let k: u64 = 0
+    while k < code.len() {
+        let i = code[k]
+        k += 1
+        if w.image.microcontroller && !w.is_exact && i.is_thumb && i.written() & (1u32 << SP_ARM32) != 0
+            && register_copy(i) is .Some(src) && src < arm32.SP && l.context_bank(code, k) is .Some(bank)
+            && context_base(l.f, l.read_in(l.block, src.to_u32())) is .Some(frame) {
+            l.record_frame(frame, 0x500f)
+            l.sets_flags = false
+            let sp = l.r(i, src)
+            l.set_r(arm32.SP, sp)
+            let mask = l.f.constant(32, 1u64 << SP_ARM32.to_u64())
+            let _ = l.call_helper("cortex_m_write_core", [mask, sp])
+            while k <= bank { l.arm32_insn(w, code[k]); k += 1 }
+            let saved: Vec<u32> = [l.f.constant(32, 0xff0)]
+            for r in 4..12u32 { saved.push(l.read_in(l.block, r)) }
+            let _ = l.call_helper("cortex_m_write_core", saved)
+            // The frame pointer can itself be the last register reloaded.
+            while k < code.len() {
+                let next = code[k]
+                if next.class != .LoadStoreImmediate || next.is_conditional() || next.written() & 0xa000 != 0 { break }
+                let a = next.access()
+                if !a.is_load || a.writes_back || a.rn >= arm32.SP || l.read_in(l.block, a.rn.to_u32()) != frame { break }
+                l.arm32_insn(w, next)
+                l.record_frame(frame, next.written())
+                k += 1
+            }
+            continue
+        }
+        l.arm32_insn(w, i)
+    }
+}

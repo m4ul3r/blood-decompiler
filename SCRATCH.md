@@ -39,6 +39,10 @@ observations can therefore give a wrapper and its callees one shared record. Pas
 address of a member, indexing an array or finding overlapping scalar widths is not enough.
 On ARM32, a logical parameter can span core registers and the stack or several VFP lanes;
 large structure results can use a hidden destination. Stripped projections are guesses.
+For Cortex-M code that switches to an external stack and restores the saved
+core registers, `cortex_m_sp`, `cortex_m_lr` and `cortex_m_r` show the guest
+register state. These writes do not change the C program's native stack.
+Stack expressions without sufficient evidence still carry a diagnostic.
 
 ## Layout
 
@@ -66,10 +70,20 @@ blood check && blood test && blood lint
 tools/compare_objdump.py /tmp/bloodcomp FILE...               # disassembly against objdump
 tools/roundtrip.py /tmp/bloodcomp tests/*.c                   # decompile, recompile, compare behavior
 tools/roundtrip.py --random 150 --seed 1 /tmp/bloodcomp       # the same on generated functions
+tools/roundtrip.py --interfaces 200 --seed 1 /tmp/bloodcomp   # functions that hand each other small structures
 tools/instructions.py > i.c && tools/roundtrip.py --partial /tmp/bloodcomp i.c   # every vector instruction (--integer: the others)
 tools/libm.py /tmp/bloodcomp                                  # the math library, bit by bit
 tools/rebuild.py /tmp/bloodcomp /usr/bin/xxd -o /tmp/xxd --run 'xxd /etc/hostname'
 tools/check_helpers.py                                        # each helper compiles without the others
+```
+
+For ARM32 hard-float tests use `gcc-arm-linux-gnueabihf` and `qemu-arm`.
+The differential runner executes only your trusted source fixtures and their
+rebuilt versions, comparing return bits and buffer contents. Use fixed-width
+types in the `//@` descriptions: `long` is 32 bits on ARM32.
+
+```sh
+tools/roundtrip.py --arch arm32 --builds 'gcc -O2 -mthumb,gcc -O2 -marm' target/bloodcomp tests/arm32.c
 ```
 
 For ARM64, these need `gcc-aarch64-linux-gnu`, Clang and `qemu-aarch64`:
@@ -141,6 +155,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   result or an outgoing stack slot, except where an instruction may be there for its flags.
 - Callers decide whether a function returns two words, and how many words it takes on the stack. Its
   own code only counts if nobody calls it. Guesses never confirm each other.
+- On 32-bit ARM, `__aeabi_ldivmod` and `__aeabi_uldivmod` return four words. C only leaves those in registers
+  as a vector, so units declare such functions with `pcs("aapcs")` and `vector_size(16)`.
+- What a call leaves in a register that holds no result is unknown. Where ways through the function meet, it
+  only counts if an instruction has moved it: a path that needs it otherwise does not exist.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
   into the same function, and a note says so.
 - The x87 register stack is resolved while lifting, so `st(i)` is an ordinary variable. The control

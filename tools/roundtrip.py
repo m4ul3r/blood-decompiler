@@ -8,8 +8,8 @@ arguments. Results and buffers have to match.
 A function whose output still contains UNMODELLED or UNDEFINED says itself that it is incomplete,
 so it counts as "partial". A "WRONG" function looks complete and is not: those are the bugs.
 
-With `--arch arm64`, cross compilers build everything, and arm64_runner.c makes the calls under
-qemu-aarch64.
+With `--arch arm32` or `--arch arm64`, cross compilers build the two libraries
+and arm_runner.c calls them under qemu-arm (hard float) or qemu-aarch64.
 """
 import argparse
 import collections
@@ -40,19 +40,22 @@ FLAGS = ["-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict
 
 
 def read_specs(source, arch):
-    """The functions to test, and the names of those that exist on another architecture only. A line
-    `//@only x86-64` says so for all functions after it."""
-    specs, elsewhere, only = [], [], arch
+    """The functions to test, those of them that belong in a library of their own (see `Interfaces`), and the
+    names of those that exist on another architecture only. A line `//@only x86-64` or `//@outside` speaks for
+    all functions after it."""
+    specs, outside, elsewhere, only, is_outside = [], [], [], arch, False
     for line in open(source):
-        if line.startswith("//@"):
+        if line.strip() == "//@outside":
+            is_outside = True
+        elif line.startswith("//@"):
             result, name, *args = line[3:].split()
             if result == "only":
                 only = name
             elif only == arch:
-                specs.append((name, result, args))
+                (outside if is_outside else specs).append((name, result, args))
             else:
                 elsewhere.append(name)
-    return specs, elsewhere
+    return specs, outside, elsewhere
 
 
 class Generator:
@@ -148,6 +151,123 @@ class Generator:
         lines += self.statements(3, 1)
         spec = f"//@ {self.SHORT[result]} {name} {' '.join(self.SHORT[t] for t, _ in params)} {self.SHORT[array]}*"
         return "\n".join([spec, head + " {", *lines, f"    return {self.expression(2)};", "}", ""])
+
+
+class Interfaces:
+    """Writes random functions that hand each other numbers and small structures by value.
+
+    Each `pass_K` takes a few of them and returns one: as it came, changed in part, put together anew, or as another
+    `pass_J` returns it. `check_K` calls it and writes down every number in the result. Some of the checks are for a
+    library of their own, which the decompiler does not get to see. Then only the function itself shows what it
+    takes and returns. Numbers stay small enough that no calculation gives infinity or "not a number".
+    """
+
+    SCALARS = ["int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t", "float", "float", "double", "double"]
+    STRUCTURES = [
+        ["double"] * 2, ["float"] * 2, ["float"] * 3, ["float"] * 4, ["double"] * 3, ["double"] * 4, ["float"], ["double"],
+        ["double", "int64_t"], ["int64_t", "double"], ["int32_t", "float"], ["float", "int32_t"], ["float", "double"], ["double", "float"],
+        ["float", "float", "double"], ["float", "float", "int64_t"], ["int64_t", "float", "float"], ["int32_t", "int32_t", "double"],
+        ["int64_t"] * 2, ["int64_t"] * 3, ["int32_t"] * 2, ["int32_t"] * 3, ["int16_t"] * 3, ["int8_t"] * 3, ["int8_t"] * 5, ["uint8_t"],
+        ["uint8_t", "uint32_t"], ["int16_t", "int64_t"], ["uint64_t", "uint8_t"], ["double", "int64_t", "double"], ["int32_t"] * 6,
+    ]
+    REAL = ("float", "double")
+
+    def __init__(self, seed):
+        self.rng = random.Random(seed)
+        # The functions so far: name, result, parameters, and how deep their calls go.
+        self.made = []
+
+    def fields(self, kind):
+        """The names and types of the numbers in a value of type `kind`, after its name."""
+        if not kind.startswith("struct"):
+            return [("", kind)]
+        return [(f".{'abcdef'[k]}", field) for k, field in enumerate(self.STRUCTURES[int(kind.split("s")[-1])])]
+
+    def number(self, kind, numbers):
+        """An expression of the scalar type `kind`, from some of the `numbers`."""
+        r = self.rng
+        same = [name for name, other in numbers if (other in self.REAL) == (kind in self.REAL)]
+        rest = [name for name, other in numbers if (other in self.REAL) != (kind in self.REAL)]
+        if kind in self.REAL:
+            one = r.choice(same) if same and r.random() < 0.85 else f"({kind})(int16_t){r.choice(rest)}" if rest else f"{r.randrange(1, 40)}.5f"
+            if r.random() < 0.5:
+                return f"({kind}){one}"
+            return f"({kind})({one} {r.choice(['+', '-'])} {r.choice(same) if same else '0.25f'})" if r.random() < 0.7 else f"({kind})({one} * {r.choice(['2.0f', '-1.0f', '0.5f', '3.0f'])})"
+        if rest and r.random() < 0.15:
+            return f"({kind})({r.choice(rest)} < {r.choice(rest)})"
+        one = r.choice(same) if same else str(r.randrange(1, 100))
+        if r.random() < 0.4:
+            return f"({kind}){one}"
+        return f"({kind})({one} {r.choice(['+', '-', '^', '*', '&'])} {r.choice([*same, str(r.randrange(1, 1000))])})"
+
+    def value(self, kind, numbers, whole=()):
+        """An expression of type `kind`. `whole` has the variables that could already be one, with their types."""
+        ready = [name for name, other in whole if other == kind]
+        if ready and self.rng.random() < 0.6:
+            return self.rng.choice(ready)
+        if not kind.startswith("struct"):
+            return self.number(kind, numbers)
+        return f"({kind}){{{', '.join(self.number(field, numbers) for _, field in self.fields(kind))}}}"
+
+    def answer(self, result, numbers, params):
+        """Lines that return a `result`, and how deep the calls in them go."""
+        r = self.rng
+        ready = [name for name, kind in params if kind == result]
+        others = [f for f in self.made if f[1] == result and f[3] < 3]
+        if ready and result.startswith("struct") and r.random() < 0.4:
+            name = r.choice(ready)
+            part, field = r.choice(self.fields(result))
+            changed = f"-{name}{part}" if field in self.REAL and r.random() < 0.5 else self.number(field, numbers)
+            return [f"{name}{part} = {changed};", f"return {name};"], 0
+        if others and r.random() < 0.4:
+            callee, _, wanted, depth = r.choice(others)
+            return [f"return {callee}({', '.join(self.value(kind, numbers, params) for kind in wanted)});"], depth + 1
+        return [f"return {self.value(result, numbers, params)};"], 0
+
+    def function(self, k):
+        r = self.rng
+        structures = [f"struct s{n}" for n in range(len(self.STRUCTURES))]
+        result = r.choice(structures) if r.random() < 0.7 else r.choice(self.SCALARS)
+        kinds = [result if r.random() < 0.25 else r.choice(structures if r.random() < 0.45 else self.SCALARS) for _ in range(r.choice([1, 1, 2, 2, 3, 3, 4, 5, 7, 9]))]
+        params = [(f"p{n}", kind) for n, kind in enumerate(kinds)]
+        numbers = [(name + part, field) for name, kind in params for part, field in self.fields(kind)]
+        lines, depth = self.answer(result, numbers, params)
+        if r.random() < 0.35:
+            other, more = self.answer(result, numbers, params)
+            left, right = r.choice(numbers), r.choice(numbers)
+            lines = [f"if ({left[0]} < {right[0]}) {{", *(f"    {line}" for line in other), "}", *lines]
+            depth = max(depth, more)
+        self.made.append((f"pass_{k}", result, kinds, depth))
+        head = f"{result} pass_{k}({', '.join(f'{kind} {name}' for name, kind in params)})"
+
+        # Every number that goes in is another one, so that none can stand for its neighbor.
+        count, given = 0, []
+        for kind in kinds:
+            parts = []
+            for _, field in self.fields(kind):
+                count += 1
+                source = r.choice(["a", "b"])
+                parts.append(f"({field})(int16_t)({source} + {count * 37}) / 4" if field in self.REAL else f"({field})({source} * {2 * count + 1} + {count * 0x1010101})")
+            given.append(f"({kind}){{{', '.join(parts)}}}" if kind.startswith("struct") else parts[0])
+        check = [f"//@ void check_{k} i64 i32 u64*", f"void check_{k}(int64_t a, int32_t b, uint64_t *mem) {{", f"    {result} r = pass_{k}({', '.join(given)});"]
+        for n, (part, field) in enumerate(self.fields(result)):
+            bits = {"float": f"((union {{ float f; uint32_t u; }}){{ r{part} }}).u", "double": f"((union {{ double f; uint64_t u; }}){{ r{part} }}).u"}
+            check.append(f"    mem[{n}] = {bits.get(field, f'r{part}')};")
+        return head, lines, "\n".join([*check, "}", ""])
+
+    def file(self, first, last):
+        out = ["#include <stdint.h>", ""]
+        for n, kinds in enumerate(self.STRUCTURES):
+            out.append(f"struct s{n} {{ {' '.join(f'{kind} {letter};' for letter, kind in zip('abcdef', kinds))} }};")
+        inside, outside = [], []
+        for k in range(first, last):
+            head, lines, check = self.function(k)
+            kind = self.rng.choice(["alone", "exported", "static"])
+            text = "\n".join([f"{'static ' if kind == 'static' else ''}__attribute__((noinline)) {head} {{", *(f"    {line}" for line in lines), "}", ""])
+            if kind == "alone":
+                outside += [f"{head};", check]
+            inside.append(text if kind == "alone" else text + check)
+        return "\n".join([*out, "", "#ifndef OUTSIDE", *inside, "#else", "//@outside", *outside, "#endif", ""])
 
 
 def number(rng, kind):
@@ -282,10 +402,10 @@ class Native:
 
 
 def element_layout(kind):
-    """The class and the number of bits of a kind that is not a buffer, as arm64_runner.c wants them."""
+    """The scalar class and number of bits for arm_runner.c."""
     if kind in ("void", "text"):
         return kind[0], 64
-    return "f" if kind[0] == "f" else "i", ctypes.sizeof(SCALARS[kind]) * 8
+    return ("f" if kind[0] == "f" else "s" if kind[0] == "i" else "i"), ctypes.sizeof(SCALARS[kind]) * 8
 
 
 def pack_kind(kind):
@@ -306,7 +426,7 @@ def pack_argument(kind, value):
 
 
 def pack_function(spec, trials):
-    """A function and the arguments of all its calls: a `struct function` for arm64_runner.c."""
+    """A function and the arguments of all its calls: a `struct function` for arm_runner.c."""
     name, result, kinds = spec
     rng = random.Random(name)
     head = b"".join(map(pack_kind, [result, *kinds])) + name.encode() + b"\0"
@@ -316,7 +436,7 @@ def pack_function(spec, trials):
 
 
 def unpack_result(kind, word):
-    """A result as arm64_runner.c prints it, in the form that `call` returns."""
+    """A result as arm_runner.c prints it, in the form that `call` returns."""
     if word[0] == '"':
         return bytes.fromhex(word[1:])
     if kind in ("void", "text"):
@@ -328,44 +448,53 @@ def unpack_result(kind, word):
     return SCALARS[kind].from_buffer_copy(raw).value
 
 
-class Arm64:
-    """Builds with cross compilers, and lets tools/arm64_runner.c make the calls under qemu-aarch64."""
+class Arm:
+    """Call trusted test libraries with the target ABI in a QEMU user process."""
+
+    def __init__(self, triple, emulator):
+        self.triple = triple
+        self.emulator = emulator
 
     # A unit has `char` for numbers with a sign, which it is not on ARM otherwise. Without the last flag
     # GCC would fuse additions and multiplications that the original keeps apart.
     flags = [*FLAGS, "-fsigned-char", "-ffp-contract=off"]
-    COMPILERS = {"gcc": ["aarch64-linux-gnu-gcc"], "clang": ["clang", "--target=aarch64-linux-gnu"]}
 
     def compiler(self, name):
-        return self.COMPILERS.get(name, [name])
+        if name == "gcc":
+            return [self.triple + "-gcc"]
+        if name == "clang":
+            flags = ["-march=armv7-a", "-mfpu=vfpv3-d16"] if self.emulator == "qemu-arm" else []
+            return ["clang", "--target=" + self.triple, *flags]
+        return [name]
 
     def prepare(self, pool, work, specs, trials):
         """Builds the runner, and writes the calls for each source once, since all builds make the same."""
-        self.runner = os.path.join(work, "arm64_runner")
-        source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "arm64_runner.c")
+        self.runner = os.path.join(work, "arm_runner")
+        source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "arm_runner.c")
         # Decompiled code may use functions of the mathematical library without asking for that.
         subprocess.run([*self.compiler("gcc"), "-O2", "-o", self.runner, source, "-Wl,--no-as-needed", "-lm"], check=True)
         self.calls = {}
-        for path, listed in specs.items():
-            self.calls[path] = os.path.join(work, os.path.basename(path)[:-2] + ".calls")
-            with open(self.calls[path], "wb") as out:
+        for (path, is_outside), listed in specs.items():
+            calls = os.path.join(work, f"{os.path.basename(path)[:-2]}{'_outside' if is_outside else ''}.calls")
+            self.calls[path, is_outside] = calls
+            with open(calls, "wb") as out:
                 out.write(struct.pack("<II", len(listed), trials))
                 out.writelines(pool.map(pack_function, listed, [trials] * len(listed), chunksize=4))
 
-    def compare(self, source, original_path, rebuilt_path, specs, trials, dropped):
-        command = ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu", self.runner, self.calls[source], original_path, rebuilt_path]
+    def compare(self, key, original_path, rebuilt_path, specs, trials, dropped):
+        command = [self.emulator, "-L", "/usr/" + self.triple, self.runner, self.calls[key], original_path, rebuilt_path]
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         lines = {name: rest for name, *rest in (line.split() for line in done.stdout.splitlines())}
         if done.returncode != 0:
             said = [line for line in done.stderr.splitlines() if not line.startswith("qemu: uncaught target signal")]
-            raise Unusable(said[-1] if said else f"arm64_runner ended with {done.returncode}")
+            raise Unusable(said[-1] if said else f"arm_runner ended with {done.returncode}")
         counts = {"calls": sum(int(rest[0]) for rest in lines.values()), "skipped": sum(int(rest[1]) for rest in lines.values())}
         return {spec[0]: self.explain(spec, lines.get(spec[0])) for spec in specs if spec[0] not in dropped}, counts
 
     def explain(self, spec, line):
         name, result, kinds = spec
         if not line:
-            return f"{name}: arm64_runner did not report on it"
+            return f"{name}: arm_runner did not report on it"
         outcome, *details = line[2:]
         if outcome == "same":
             return ""
@@ -382,11 +511,15 @@ class Arm64:
 RUNTIME = {"_init", "_fini", "_start", "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux", "frame_dummy", "call_weak_fn"}
 
 
+# The start of a function's definition, with its name.
+HEAD = re.compile(r"^(?:__attribute__\(\((?:[^()]|\([^()]*\))*\)\) )?[^\s;=#/][^;=]*?(\w+?)(?:_at_place)?\([^;]*\) \{$")
+
+
 def split_functions(unit):
     """The lines each function of a decompiled unit takes up, as (first, last), by name."""
     found, lines = {}, unit.splitlines()
     for start, line in enumerate(lines):
-        match = re.match(r"^[^\s;=#/][^;=]*?(\w+)\([^;]*\) \{$", line)
+        match = HEAD.match(line)
         if match and not line.startswith("static inline"):
             found[match[1]] = (start, next(n for n in range(start, len(lines)) if lines[n] == "}"))
     return found
@@ -440,7 +573,19 @@ def replacement(folder, source):
     return open(path if os.path.exists(path) else source).read()
 
 
-def check_build(target, tool, source, specs, build, trials, work, show_partial, tool_is_source):
+def compare_outside(target, source, libraries, specs, trials, dropped):
+    """The same for functions that only another library calls. That one is not decompiled, but made for each of
+    the two `libraries`."""
+    if dropped:
+        raise Unusable(" ".join(next(iter(dropped.items()))))
+    paths = []
+    for library in libraries:
+        paths.append(library[:-3] + "_outside.so")
+        subprocess.run([*target.compiler("gcc"), "-O1", "-fwrapv", "-shared", "-fPIC", "-w", "-DOUTSIDE", "-o", paths[-1], source, os.path.abspath(library)], check=True)
+    return target.compare((source, True), *paths, specs, trials, {})
+
+
+def check_build(target, tool, source, specs, outside, build, trials, work, show_partial, tool_is_source):
     """Returns how many functions ended up in each class, and what went wrong with the bad ones."""
     tally, failures = collections.Counter(), []
     label = f"[{build}, {os.path.basename(source)}]"
@@ -458,13 +603,17 @@ def check_build(target, tool, source, specs, build, trials, work, show_partial, 
         unit = replacement(tool, source) if tool_is_source else decompile(tool, original_path)
         texts = {name: with_notes(unit.splitlines(), *span) for name, span in split_functions(unit).items()}
         dropped = compile_unit([*target.compiler(rebuilder), "-O1", *target.flags], unit, unit_path, rebuilt_path, libraries)
-        messages, counts = target.compare(source, original_path, rebuilt_path, specs, trials, dropped)
+        messages, counts = target.compare((source, False), original_path, rebuilt_path, specs, trials, dropped)
+        tally.update(counts)
+        if outside:
+            more, counts = compare_outside(target, source, (original_path, rebuilt_path), outside, trials, dropped)
+            messages.update(more)
+            tally.update(counts)
     except Unusable as problem:
-        tally["WRONG"] = len(specs)
-        return tally, [f"{label} {problem}"]
-    tally.update(counts)
-    for spec in specs:
-        text = texts.get(spec[0], "")
+        return collections.Counter(WRONG=len(specs) + len(outside)), [f"{label} {problem}"]
+    for spec in [*specs, *outside]:
+        # See `Interfaces`: a check says nothing about the function that it is for.
+        text = texts.get(spec[0], "") + texts.get(spec[0].replace("check_", "pass_"), "")
         message = f"{spec[0]} {dropped[spec[0]]}" if spec[0] in dropped else messages[spec[0]]
         if not message:
             tally["same"] += 1
@@ -478,7 +627,11 @@ def check_build(target, tool, source, specs, build, trials, work, show_partial, 
     return tally, failures
 
 
-TARGETS = {"x86-64": Native, "arm64": Arm64}
+TARGETS = {
+    "x86-64": Native,
+    "arm32": lambda: Arm("arm-linux-gnueabihf", "qemu-arm"),
+    "arm64": lambda: Arm("aarch64-linux-gnu", "qemu-aarch64"),
+}
 
 
 def main():
@@ -487,6 +640,7 @@ def main():
     parser.add_argument("sources", nargs="*")
     parser.add_argument("--arch", choices=TARGETS, default="x86-64")
     parser.add_argument("--random", type=int, default=0, metavar="N", help="also test N randomly generated functions")
+    parser.add_argument("--interfaces", type=int, default=0, metavar="N", help="also test N that hand each other numbers and small structures")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--only", help="names of functions to test, separated by commas")
     parser.add_argument("--builds", help="for example 'gcc -O2,clang -O0'")
@@ -511,19 +665,26 @@ def main():
                 for k in range(first, min(first + 50, options.random)):
                     out.write(generator.function(f"random_{k}") + "\n")
             options.sources.append(path)
+        for first in range(0, options.interfaces, 50):
+            path = os.path.join(work, f"interfaces{options.seed}_{first}.c")
+            with open(path, "w") as out:
+                out.write(Interfaces(options.seed * 1000003 + first).file(first, min(first + 50, options.interfaces)))
+            options.sources.append(path)
         specs = {}
         for source in options.sources:
-            found, elsewhere = read_specs(source, options.arch)
+            found, outside, elsewhere = read_specs(source, options.arch)
             if elsewhere:
                 print(f"{source}: skipped, not for {options.arch}: {', '.join(elsewhere)}")
             # A source with nothing but such functions does not even compile.
-            if found or not elsewhere:
-                specs[source] = [s for s in found if not options.only or s[0] in options.only.split(",")]
+            if found or outside or not elsewhere:
+                for is_outside, listed in ((False, found), (True, outside)):
+                    specs[source, is_outside] = [s for s in listed if not options.only or s[0] in options.only.split(",")]
         target.prepare(pool, work, specs, options.trials)
         jobs = []
         for build in builds:
-            for source, listed in specs.items():
-                jobs.append((build, pool.submit(check_build, target, options.tool, source, listed, build, options.trials, work, options.partial, options.tool_is_source)))
+            for source, is_outside in specs:
+                if not is_outside:
+                    jobs.append((build, pool.submit(check_build, target, options.tool, source, specs[source, False], specs[source, True], build, options.trials, work, options.partial, options.tool_is_source)))
         for build in builds:
             tally = collections.Counter()
             for _, job in (j for j in jobs if j[0] == build):

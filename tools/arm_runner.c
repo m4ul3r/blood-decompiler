@@ -1,8 +1,7 @@
-// Calls the original and the rebuilt version of ARM64 functions with the same arguments and compares
-// what they do, for tools/roundtrip.py, which writes the description of the calls and runs this under
-// qemu-aarch64:
+// Calls trusted original and rebuilt functions with identical inputs under
+// qemu-arm (AAPCS32 hard float) or qemu-aarch64, for tools/roundtrip.py.
 //
-//   arm64_runner DESCRIPTION ORIGINAL.so REBUILT.so
+//   arm_runner DESCRIPTION ORIGINAL.so REBUILT.so
 //
 // The description starts with `struct heading`. For each function follow a `struct function`, the kinds
 // of its result and arguments, its name, and the arguments of all trials. Everything is padded to
@@ -20,6 +19,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,8 +37,8 @@ enum { REGISTERS = 8, STACK = 16, SLACK = 64, ARENA = 1 << 16 };
 enum { SECONDS = 10, REAL_SECONDS = 600 };
 
 struct heading { uint32_t functions, trials; };
-// `class` is 'v' for void, 'i' for an integer, 'f' for a floating-point number, 't' for a string that the
-// result points to, and 'b' for a buffer, the only one with a size in bytes.
+// Scalar classes: 'v' void, 'i' unsigned, 's' signed, 'f' floating point.
+// 't' is a returned string and 'b' a buffer with a size in bytes.
 struct kind { char class; uint8_t bits; uint16_t size; };
 // `size` counts the bytes of everything about the function, this structure included.
 struct function { uint32_t size; uint16_t arguments, name_size; struct kind kinds[]; };
@@ -46,12 +46,25 @@ struct function { uint32_t size; uint16_t arguments, name_size; struct kind kind
 // What one call finds in the registers for arguments and on the stack.
 struct registers { uint64_t whole[REGISTERS]; double real[REGISTERS]; uint64_t stack[STACK]; };
 
-// Every register and stack slot gets a value, so that these two types can call any function.
+// Supply every argument register and enough stack slots for the packed call.
 #define EIGHT(type) type, type, type, type, type, type, type, type
 #define EIGHT_OF(v, at) v[at], v[at + 1], v[at + 2], v[at + 3], v[at + 4], v[at + 5], v[at + 6], v[at + 7]
-typedef uint64_t (*returns_whole)(EIGHT(uint64_t), EIGHT(double), EIGHT(uint64_t), EIGHT(uint64_t));
-typedef double (*returns_real)(EIGHT(uint64_t), EIGHT(double), EIGHT(uint64_t), EIGHT(uint64_t));
-#define PASS(r) EIGHT_OF(r->whole, 0), EIGHT_OF(r->real, 0), EIGHT_OF(r->stack, 0), EIGHT_OF(r->stack, 8)
+#ifdef __arm__
+#ifndef __ARM_PCS_VFP
+#error The ARM32 runner requires the hard-float ABI
+#endif
+// R0..R3 occupy two doublewords. D0..D7 also cover all sixteen single lanes.
+#define CORE_TYPES uint64_t, uint64_t
+#define CORE_VALUES(v) v[0], v[1]
+#else
+#define CORE_TYPES EIGHT(uint64_t)
+#define CORE_VALUES(v) EIGHT_OF(v, 0)
+#endif
+#define PARAMETERS CORE_TYPES, EIGHT(double), EIGHT(uint64_t), EIGHT(uint64_t)
+typedef uint64_t (*returns_whole)(PARAMETERS);
+typedef double (*returns_real)(PARAMETERS);
+typedef float (*returns_single)(PARAMETERS);
+#define PASS(r) CORE_VALUES(r->whole), EIGHT_OF(r->real, 0), EIGHT_OF(r->stack, 0), EIGHT_OF(r->stack, 8)
 
 // The child process tells its parent here what it was doing when it ended.
 enum version { NEITHER, ORIGINAL, REBUILT, DONE };
@@ -101,16 +114,58 @@ static size_t trial_size(const struct function *f) {
     return size;
 }
 
+// Compute the destinations once per function; `place_arguments` fills them
+// with a fresh trial in the child. Offsets and widths are in bytes.
+static struct slot { size_t offset, width; } slots[4 + 16 + 2 * STACK];
+
+#ifdef __arm__
+static struct slot arm32_slot(struct kind kind, size_t *core, unsigned *lanes, size_t *stack) {
+    size_t width = kind.bits == 64 ? 8 : 4;
+    if (kind.class == 'f') {
+        // A later single may backfill the hole before an aligned double,
+        // but no VFP argument returns to registers after the first spill.
+        unsigned count = width / 4;
+        for (unsigned i = 0; i + count <= 16; i += count) {
+            unsigned mask = ((1u << count) - 1) << i;
+            if (*lanes & mask) continue;
+            *lanes |= mask;
+            return (struct slot){offsetof(struct registers, real) + 4 * i, width};
+        }
+        *lanes = 0xffff;
+    } else {
+        if (width == 8) *core = padded(*core);
+        if (*core + width <= 16) {
+            *core += width;
+            return (struct slot){offsetof(struct registers, whole) + *core - width, width};
+        }
+        *core = 16;
+    }
+    if (width == 8) *stack = padded(*stack);
+    *stack += width;
+    return (struct slot){offsetof(struct registers, stack) + *stack - width, width};
+}
+#endif
+
 // Rejects what would make the runner itself read or write in the wrong place.
 static void check_function(const struct function *f, uint32_t trials) {
     if (f->size != (size_t)(first_trial(f) - (const uint8_t *)f) + trials * trial_size(f)) fail("the description is damaged");
-    size_t whole = 0, real = 0, memory = 0;
-    for (int i = 1; i <= f->arguments; i++) {
-        if (f->kinds[i].class == 'f') real++; else whole++;
-        if (f->kinds[i].class == 'b') memory += padded(f->kinds[i].size) + 2 * SLACK;
+    if (f->arguments > sizeof slots / sizeof *slots) fail("too many function arguments");
+    size_t whole = 0, on_stack = 0, memory = 0;
+    unsigned real = 0;
+    for (int i = 0; i < f->arguments; i++) {
+        struct kind kind = f->kinds[i + 1];
+        if (kind.class == 'b') memory += padded(kind.size) + 2 * SLACK;
+#ifdef __arm__
+        slots[i] = arm32_slot(kind, &whole, &real, &on_stack);
+#else
+        size_t offset;
+        if (kind.class == 'f' && real < REGISTERS) offset = offsetof(struct registers, real) + 8 * real++;
+        else if (kind.class != 'f' && whole < REGISTERS) offset = offsetof(struct registers, whole) + 8 * whole++;
+        else { offset = offsetof(struct registers, stack) + on_stack; on_stack += 8; }
+        slots[i] = (struct slot){offset, 8};
+#endif
     }
-    size_t on_stack = (whole > REGISTERS ? whole - REGISTERS : 0) + (real > REGISTERS ? real - REGISTERS : 0);
-    if (on_stack > STACK) fail("a function has more arguments than STACK allows");
+    if (on_stack > STACK * 8) fail("a function has more arguments than STACK allows");
     if (memory > ARENA) fail("the buffers of a function do not fit into ARENA");
 }
 
@@ -118,9 +173,13 @@ static void check_function(const struct function *f, uint32_t trials) {
 // into `fresh`. Returns how much of that is in use. Unused registers and the bits above a narrow argument
 // are random: the caller of a function on ARM64 does not extend anything.
 static size_t place_arguments(const struct function *f, const uint8_t *values, uint32_t trial, struct registers *to) {
-    uint64_t state = trial, real[REGISTERS];
-    size_t wholes = 0, reals = 0, on_stack = 0, memory = 0;
-    for (int i = 0; i < REGISTERS; i++) { to->whole[i] = next_random(&state); real[i] = next_random(&state); }
+    uint64_t state = trial;
+    size_t memory = 0;
+    for (int i = 0; i < REGISTERS; i++) {
+        to->whole[i] = next_random(&state);
+        uint64_t bits = next_random(&state);
+        memcpy(&to->real[i], &bits, sizeof bits);
+    }
     for (int i = 0; i < STACK; i++) to->stack[i] = next_random(&state);
     for (int i = 1; i <= f->arguments; i++) {
         struct kind kind = f->kinds[i];
@@ -129,18 +188,22 @@ static size_t place_arguments(const struct function *f, const uint8_t *values, u
             memset(fresh + memory, 0x5a, SLACK);
             memcpy(fresh + memory + SLACK, values, kind.size);
             memset(fresh + memory + SLACK + kind.size, 0xa5, padded(kind.size) - kind.size + SLACK);
-            value = (uint64_t)(arena + memory + SLACK);
+            value = (uintptr_t)(arena + memory + SLACK);
             memory += padded(kind.size) + 2 * SLACK;
         } else {
             memcpy(&value, values, 8);
+#ifdef __arm__
+            // AAPCS32 extends narrow integral arguments to a full word.
+            if (kind.class == 's' && kind.bits < 32 && (value & (1u << (kind.bits - 1))))
+                value |= UINT32_MAX << kind.bits;
+#else
             if (kind.bits < 64) value |= next_random(&state) << kind.bits;
+#endif
         }
         values += argument_size(kind);
-        if (kind.class == 'f' && reals < REGISTERS) real[reals++] = value;
-        else if (kind.class != 'f' && wholes < REGISTERS) to->whole[wholes++] = value;
-        else to->stack[on_stack++] = value;
+        struct slot dest = slots[i - 1];
+        memcpy((uint8_t *)to + dest.offset, &value, dest.width);
     }
-    memcpy(to->real, real, sizeof real);
     return memory;
 }
 
@@ -150,14 +213,20 @@ static uint64_t call(void *function, struct kind result, const struct registers 
     uint64_t value;
     memcpy(arena, fresh, memory);
     progress->calls++;
-    if (result.class == 'f') {
+    if (result.class == 'f' && result.bits == 32) {
+        float real = ((returns_single)function)(PASS(r));
+        uint32_t bits;
+        memcpy(&bits, &real, sizeof bits);
+        value = bits;
+    } else if (result.class == 'f') {
         double real = ((returns_real)function)(PASS(r));
         memcpy(&value, &real, 8);
     } else value = ((returns_whole)function)(PASS(r));
     *text = 0;
     if (result.class == 'v') return 0;
     if (result.class == 't') {
-        if (value && !(*text = strdup((const char *)value))) fail("no memory for a string");
+        value = (uintptr_t)value;
+        if (value && !(*text = strdup((const char *)(uintptr_t)value))) fail("no memory for a string");
         return value != 0;
     }
     return result.bits < 64 ? value & ((1ull << result.bits) - 1) : value;
@@ -252,7 +321,7 @@ static void *find(void *library, const char *path, const char *name) {
 }
 
 int main(int count, char **words) {
-    if (count != 4) fail("usage: arm64_runner DESCRIPTION ORIGINAL REBUILT");
+    if (count != 4) fail("usage: arm_runner DESCRIPTION ORIGINAL REBUILT");
     // Functions may print. That must not end up between the results.
     report = fdopen(dup(1), "w");
     if (!report || !freopen("/dev/null", "w", stdout)) fail("cannot set up the output");
