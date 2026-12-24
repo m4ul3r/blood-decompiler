@@ -443,3 +443,38 @@ static struct value (*volatile step_value)(struct value) = next_value;
 static long (*volatile join_values)(struct value, struct value) = joined_values;
 //@ i64 passes_values i64*
 KEEP long passes_values(const long *p) { struct value a = make_value(p), b = make_value(p + 2); a = step_value(a); return join_values(a, step_value(b)); }
+
+// On ARM64 the first argument arrives where the result goes, so returning it takes no instruction.
+//@ i64 gives_back i64 i32*
+KEEP long gives_back(long a, int *p) { p[a & 7] += (int)a; if (a & 1) p[1] = 3; return a; }
+//@ u32 gives_back_part i64 i16*
+KEEP u32 gives_back_part(long a, short *p) { if (a) p[a & 15] ^= 5; return a; }
+//@ i64 does_nothing i64
+KEEP long does_nothing(long a) { return a; }
+// A caller that has another result is not to take the argument for it.
+static KEEP void puts_down(double *p, long k) { p[k & 7] = p[k & 3] + 1; }
+//@ f64 number_after_store f64* i64
+KEEP double number_after_store(double *p, long k) { puts_down(p, k); return p[1]; }
+// Numbers that are results, although the function needs them for something else and leaves the argument alone.
+//@ f32 rounds_and_stores i32 f32* f32 f32
+KEEP float rounds_and_stores(int n, float *rest, float x, float y) { double exact = (double)x + y; for (int i = 1; i < (n & 15); i++) exact *= i + (double)x; float near = exact; *rest = (exact - near) / 3; return near; }
+//@ f32 copies_and_returns f32* f32
+KEEP float copies_and_returns(float *p, float x) { float first = p[0]; p[1] = first; p[2] += x; return first; }
+// Clearing or filling memory leaves a constant in the first vector register, on one path or on all.
+//@ i64 gives_back_after_fill i64 i64*
+KEEP long gives_back_after_fill(long a, long *p) { if (a & 1) for (int i = 0; i < 8; i++) p[i] = 0x7fffffff; return a; }
+//@ void only_stores i32* i32
+KEEP void only_stores(int *p, int k) { p[k & 7] = k; }
+// Where an index comes from several places, Clang adds it to an aligned address on the stack with a bitwise or.
+//@ i32 index_by_or i32 i32 u8*
+KEEP int index_by_or(int a, int k, u8 *p) {
+    signed char own[16];
+    int at = 2;
+    for (int i = 0; i < 16; i++) own[i] = 2 + i * 5;
+    if (k) {
+        if (own[a & 15] == 7) own[k & 15] = 0;
+        at = a == k ? 0xffff : a * k;
+    }
+    p[1] = own[a & 15];
+    return own[at & 15] >> (a & 7);
+}

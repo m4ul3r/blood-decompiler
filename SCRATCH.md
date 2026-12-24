@@ -34,9 +34,9 @@ decompiled text. It is safe to remove.
 | `elf/` | Sections, symbols with versions, relocations (IFUNC, thread-local slots), function bounds from `.eh_frame` |
 | `thumb/` | Thumb and Thumb-2 decoder and printer for Cortex-M, including scalar VFP |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
-| `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks) |
+| `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `memory`, `alias` and `clobber` (which writes each load can see) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,498 prototypes (`tools/prototypes.py`) |
-| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `learn` infers signatures over the call graph, `world` keeps them, `schedule` spreads the work over threads |
+| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `learn` infers signatures over the call graph, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `lift/thumb*` | Cortex-M registers, memory, arithmetic, calls and AAPCS stack frames |
 | `emit/` | IR to C: control flow (`flow`, `tree`), variables (`plan`), `types`, `roles`, `expr`, `data`, whole files (`unit`); `listing` prints the disassembly |
@@ -141,6 +141,23 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
   arguments with separate instructions. The value only counts if the function computed it for nothing else,
   or if callers set the register and nothing else explains the room. While calls are guessed, something
   undefined stands for the rest (`Lifter.reserve`). Loads still find the register.
+- `emit/tree` only removes a `goto` when every path still runs the same statements. It duplicates a
+  tail only if that returns a name or a constant. Conditions and selects made after planning use
+  `Func.fresh`, because an interned node may already be a variable that is assigned later.
+- On ARM64 the first argument arrives in the register for results, so `return a` and no result can be the same
+  code. `unit` then returns the argument, but only if no number can be the result: one in `v0` may have
+  another use as well. A constant that also fills the upper half of `v0` is part of a vector, not a number.
+- `ir/memory` versions all of memory at once: every store, call and unmodelled instruction makes a version.
+  It is a side table that any change to blocks, statements or nodes makes wrong. `ir/alias` compares byte
+  ranges, and `ir/clobber` finds the last version that can have changed what a load reads. `bloodcomp ir`
+  shows both (`; m3 from m1`), and prints `! memory:` where the table fails its own check.
+- That a load finds the same value elsewhere is not enough to move it: another thread or a device can see
+  the order. `emit/plan` moves loads only past stores where one of the two is the function's own stack,
+  and past calls that write nothing (`lift/effects`). It never merges loads, because reading shared
+  memory twice can be a bug that has to show. `emit/forward` replaces loads from the own stack by a
+  number or a parameter that was stored there. None of this applies to `unit` (`Func.keeps_order`).
+- `tools/roundtrip.py` only sees `unit`. To run changes to these, build a copy without the three checks
+  for exact output (`Func.can_trade`, `forward_stores`, `find_quiet` in `main`) and test that.
 
 ## Known gaps
 
