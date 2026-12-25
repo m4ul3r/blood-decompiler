@@ -210,11 +210,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
   into the same function, and a note says so.
 - To take something else for a function cuts the one around it in two, which is worse than to miss one. For
-  `cfg/discover`, only calls, the startup code and what the file says are certain. Any other address is judged by the
-  code from the last start before it up to the next one: if that jumps through a register and mentions the address, or
-  the table that holds it, this is a label. So is one at an odd place between two functions at multiples of 16. In an
-  image at a fixed place, a number only counts as an address if code ends before it. Where the file does not say where
-  a function ends (`Function.estimated`), that moves when another one is found behind it.
+  `cfg/discover`, only calls, the startup code and what the file says are certain. Any other address is judged by what
+  the code does with it, or with the table that holds it (`cfg/follow`). If it jumps there, or takes the length of the
+  code from there on, this is a label. If it puts the address somewhere out of sight, the code from the last start
+  before the address up to the next one decides: this is a label if that code also jumps through a register. An address
+  at an odd place between two functions at multiples of 16 only counts if a function gets it or it is called, and in an
+  image at a fixed place not if only a table holds it. On ARM64 and i386 nothing is followed, so all addresses there are out of
+  sight. In an image at a fixed place, a number only counts as an address if code ends before it. Where the file does
+  not say where a function ends (`Function.estimated`), that moves when another one is found behind it.
 - The x87 register stack is resolved while lifting, so `st(i)` is an ordinary variable. The control
   word is followed through loops; where it stays unknown, the instruction has no model.
 - `abi.Convention` says how the machines differ: registers, what calls keep, where arguments go. Code
@@ -300,11 +303,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `cpy`/`set`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
 - Stripped x86-64 and ARM64 files without `.eh_frame`: about one in seven functions is not found. Nothing refers to
-  most of those, only a tail jump goes to others, and Clang's code often has some next to a jump through a register,
-  where they look like labels. Go's table of functions (`.gopclntab`) is not read. Parts that GCC moved away are not
-  found, either: a jump there looks like a call of `g_2400()`.
-- Some labels in hand-written assembly count as functions: where the code puts the address of a label in a register and
-  jumps to code that several functions share, which then jumps back through the register. In `libdav1d` 34 do.
+  most of those, and only a tail jump goes to others. On ARM64, some are next to a jump through a register, where they
+  look like labels. Go's table of functions (`.gopclntab`) is not read. Parts that GCC moved away are not found, either:
+  a jump there looks like a call of `g_2400()`.
+- Some labels in hand-written assembly may still count as functions. In `libdav1d`, 19 starts are left that nothing
+  explains yet, apart from a few that are called through a register.
 - Cortex-M calls can miss arguments on the stack, without a note, in two cases. With `-Oz`, Clang moves code that
   stores them into functions of its own (`OUTLINED_FUNCTION_1`). And where the code also uses the address of
   that place, as to check how deep the stack is, the first of them can look like a local variable.
