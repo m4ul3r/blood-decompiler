@@ -2,6 +2,7 @@
 // processor knows about itself. `roundtrip.py` runs these like the other tests.
 //@only x86-64
 #include <stdint.h>
+#include <immintrin.h>
 
 typedef uint8_t u8;
 typedef uint32_t u32;
@@ -59,6 +60,9 @@ KEEP int has_random(int k) { u64 v; u8 has_one; __asm__ volatile("rdrand %0\n\ts
 //@ i32 flushed u8* u8
 KEEP int flushed(u8 *p, u8 k) { p[k & 63] ^= k; __asm__ volatile("clflush %0" : "+m"(p[k & 63])); return p[k & 63]; }
 
+// The mask for the gather is made once, before the loop.
+//@ i32 gathered i32* i32*
+KEEP __attribute__((target("avx2"))) int gathered(int *out, const int *base) { __m256i low = _mm256_set1_epi32(15); for (long i = 0; i < 16; i += 8) { __m256i at = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(base + i)), low); _mm256_storeu_si256((__m256i *)(out + i), _mm256_i32gather_epi32(base, at, 4)); } return out[3]; }
 // Variables that each thread has its own copy of, which a library finds in several ways.
 static __thread long total = 5;
 __thread int shared_numbers[4] = { 1, 2, 3, 4 };
