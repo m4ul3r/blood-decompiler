@@ -23,6 +23,22 @@ int small_products(int a, int b, int c) { unsigned short p = (unsigned short)((u
 //@ i64 small_stores u8* i32 i32
 long small_stores(unsigned char *out, int a, int b) { out[0] = (unsigned char)(a + b * 3 - 1); out[1] = (unsigned char)((a ^ b) + (a >> 3)); ((short *)out)[2] = (short)(a * b - 77); return (signed char)out[0] + ((short *)out)[2]; }
 
+// The cut sum where C would look above its type: an index, the count of a shift, a number with a point, a division.
+//@ i64 sums_in_use i64 i64 i32
+long sums_in_use(long a, long b, int c) {
+    static const short table[256] = { 5, -9, 300, 77, [100] = 41, [200] = -3000, [255] = 12 };
+    unsigned char at = (unsigned char)((a + b) * 3 - c); signed char by = (signed char)((a ^ b) + c); short part = (short)(a * b * c + 9);
+    return table[at] + (c << (by & 31)) + (long)((double)part * 0.5) + part / 7 + (by >> 3) + (at < part) + -by;
+}
+// The whole sum is on another path than the cut, and memory changes between the two.
+//@ i64 sums_apart i64* i64 i32
+long sums_apart(long *p, long a, int c) {
+    long r = 0, first = p[0];
+    if (c & 1) { p[0] = a + 5; r = (signed char)(first * 5 + a - p[1]) >> 1; } else { r = first * 5 + a - p[1]; p[1] = r; }
+    if (c & 2) r += (p[0] * 5 + a - p[1]) >> 7;
+    return r + ((unsigned char)(first * 5 + a - p[1]) > 100) + (short)(p[0] * 5 + a - p[1]);
+}
+
 // Arguments that the declaration of the callee cuts or widens.
 APART int takes_small(short a, unsigned char b, int c) { return a * 3 + b - c; }
 //@ i32 cut_arguments i64 i64 i64
