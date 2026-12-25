@@ -334,6 +334,35 @@ struct __attribute__((packed)) entry { u8 kind; const char *name; };
 static const struct entry entries[] = { { 1, "first" }, { 2, "second" }, { 3, "third" }, { 9, "other" } };
 //@ i32 unaligned_names i32
 KEEP int unaligned_names(int k) { const struct entry *e = &entries[(u32)k % 4]; return e->kind * 1000 + e->name[1] + (int)strlen(e->name); }
+// Arrays at multiples of 64, by declaration and by rounding an address. The callee looks at the lowest bits.
+static KEEP u64 low_bits(const u64 *p) { return ((u64)p & 63) * 1000 + p[0] + p[7] * 10; }
+//@ u64 aligned_array u64*
+KEEP u64 aligned_array(const u64 *p) { __attribute__((aligned(64))) u64 own[8]; for (int i = 0; i < 8; i++) own[i] = p[i] ^ i; return low_bits(own); }
+//@ u64 rounded_array u64*
+KEEP u64 rounded_array(const u64 *p) { char room[128]; u64 *own = (u64 *)(((u64)room + 63) & ~63ul); for (int i = 0; i < 8; i++) own[i] = p[i] + i; return low_bits(own); }
+
+// GCC rounds down to 256 by writing a zero into the lowest byte. The other two choose the array first, and divide.
+static KEEP u64 lowest_byte(const u64 *p) { return ((u64)p & 255) * 1000 + p[0] + p[7] * 10; }
+//@ u64 aligned_to_256 u64*
+KEEP u64 aligned_to_256(const u64 *p) { __attribute__((aligned(256))) u64 own[8]; for (int i = 0; i < 8; i++) own[i] = p[i] ^ i; return lowest_byte(own); }
+//@ u64 rounded_to_256 u64*
+KEEP u64 rounded_to_256(const u64 *p) { char room[320]; u64 *own = (u64 *)(((u64)room + 255) & ~255ul); for (int i = 0; i < 8; i++) own[i] = p[i] + i; return lowest_byte(own); }
+//@ u64 rounded_choice u64* i32
+KEEP u64 rounded_choice(const u64 *p, int k) { char one[128], other[128]; u64 *own = (u64 *)(((u64)(k & 1 ? one : other) + 63) & ~63ul); for (int i = 0; i < 8; i++) own[i] = p[i] - k; return low_bits(own); }
+//@ u64 rounded_by_dividing u64*
+KEEP u64 rounded_by_dividing(const u64 *p) { char room[192]; u64 *own = (u64 *)(((long)room + 64) / 64 * 64); for (int i = 0; i < 8; i++) own[i] = p[i] * 3; return low_bits(own); }
+//@ u64 rounded_to_48 u64*
+KEEP u64 rounded_to_48(const u64 *p) { char room[192]; u64 *own = (u64 *)(((u64)room + 47) / 48 * 48); for (int i = 0; i < 8; i++) own[i] = p[i] * 5; return (u64)own % 48 * 1000 + p[1] + own[7]; }
+//@ u64 rounded_below u64* i32
+KEEP u64 rounded_below(const u64 *p, int k) { char one[320], other[320]; u64 at = (u64)(k & 1 ? one : other) + 200; at -= (unsigned)k % 9 * 8; u64 *own = (u64 *)(at & ~127ul); for (int i = 0; i < 8; i++) own[i] = p[i] + k; return ((u64)own & 127) * 1000 + low_bits(own + 1 - 1); }
+
+// These take several pages, or on ARM64 several steps of 64 KiB, and a loop touches each before use.
+static KEEP u64 spread(char *room, u64 size, u64 k) { for (u64 i = 0; i < size; i += 509) room[i] = i + k; return room[size / 509 / 2 * 509] + (u64)(u8)room[0] * 1000; }
+//@ u64 large_array i32
+KEEP u64 large_array(int k) { char room[150000]; return spread(room, sizeof room, k) + room[509 * ((unsigned)k % 200)]; }
+//@ u64 large_variable_array i32
+KEEP u64 large_variable_array(int k) { unsigned size = (unsigned)k % 5 * 40000 + 700; char room[size]; return spread(room, size, k) + room[509]; }
+
 // A division of 128 bits puts `__udivti3` or `__divti3` of the compiler's library into the file, which must not call itself.
 //@ u64 divides_wide u64 u64 u64 u64
 KEEP u64 divides_wide(u64 a, u64 b, u64 c, u64 d) { unsigned __int128 v = (unsigned __int128)a << 64 | b, by = (unsigned __int128)(c & 3) << 64 | d | 1; return (u64)(v / by) ^ (u64)(v % by); }
