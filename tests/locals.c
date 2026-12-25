@@ -152,3 +152,17 @@ int first_or_other(int a, int b, int *q) { int list[4] = {b, a, 5, 9}; int *p = 
 int64_t first_wide(int64_t a, int64_t b) { int64_t list[3] = {a, b, 7}; int64_t *p = list; *p ^= b; list[1] += *p; return list[0] * 3 + list[1] + list[2]; }
 //@ i32 two_arrays i32 i32
 int two_arrays(int a, int b) { int x[2] = {a, 1}, y[2] = {b, 2}; int *p = x, *q = y; *p += 5; *q -= *p; return x[0] * 3 + y[0] * 5 + x[1] + y[1]; }
+
+// Pointers into an array that go down from there.
+//@ i64 steps_down_once i64 i64
+int64_t steps_down_once(int64_t a, int64_t b) { int64_t x[2] = {b, a}; int64_t *p = x + 1; *--p ^= 5; for (int i = 0; i < 3; i++) *p += i; return x[1] * 7 + *p; }
+//@ i32 looks_back i32 i32
+int looks_back(int a, int b) { int x[3] = {a, b, 9}; int *p = &x[1]; return p[-1] * 3 + p[1] + x[1]; }
+//@ i32 writes_backwards i32 i32
+int writes_backwards(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = &x[3]; *p-- = 7; *p-- = 8; return x[0] + x[1] * 2 + x[2] * 3 + x[3] * 5; }
+//@ i32 down_to_start i32 i32
+int down_to_start(int a, int b) { int x[4] = {a, b, 3, a ^ b}; int *p = x + 4, s = 0; while (p > x) s = s * 3 + *--p; return s + x[0] - x[3]; }
+//@ i32 back_by_index i32 i32
+int back_by_index(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 3; p[-(a & 3)] = b * 3; p -= b & 3; *p += 9; return x[0] + x[1] * 2 + x[2] * 3 + x[3] * 5; }
+//@ i32 back_in_structure i32 i32
+int back_in_structure(int a, int b) { struct { int a, b, c; } s = {a, b, 7}; int *p = &s.b; *p = a * 3; p--; *p = b * 5; return s.a + s.b * 3 + s.c * 5; }

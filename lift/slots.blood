@@ -103,6 +103,193 @@ priv fn lowered(f: ir.Func, live: Vec<bool>) -> Vec<i64> {
     out
 }
 
+/// Says that nobody knows how far down something goes.
+pub const BOTTOM: i64 = std.i64.MIN
+
+/// Where pointers go down from, and the lowest place that they get to, or `BOTTOM`. A pointer can be a variable in memory. Then
+/// it is any address that the function stores there, since nothing tells in which order it does.
+pub fn descents(f: ir.Func, live: Vec<bool>) -> Vec<(i64, i64)> {
+    let held: Map<i64, Vec<u32>> = Map.new()
+    // The blocks that store a value.
+    let places: Map<u32, Vec<u32>> = Map.new()
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            let .Store { addr, value } = s else { continue }
+            let v = f.resolve(value)
+            let .Some(at) = frame_offset(f, addr) else { continue }
+            if f.nodes[v].bits != f.word { continue }
+            let values = held.get_cloned(at) ?? []
+            if !values.contains(v) { values.push(v); held.insert(at, values) }
+            let blocks = places.get_cloned(v) ?? []
+            blocks.push(b.to_u32())
+            places.insert(v, blocks)
+        }
+    }
+    let is_place = holds_places(f, live, held)
+    let out: Vec<(i64, i64)> = []
+    for i in 0..f.nodes.len() {
+        if !live[i] || !is_place[i] || f.forward[i] != i.to_u32() || f.nodes[i].bits != f.word { continue }
+        let n = f.nodes[i]
+        // An index may come first.
+        let (pointer, by) = match n.op {
+            .Add => if f.as_const(n.b) is .Some(k) { if ir.signed(k, n.bits) >= 0 { continue }; (n.a, ir.signed(k, n.bits)) }
+                else if is_negative_index(f, n.b) { (n.a, BOTTOM) } else if is_negative_index(f, n.a) { (n.b, BOTTOM) } else { continue }
+            .Sub if f.as_const(n.b).is_none() => (n.a, BOTTOM)
+            _ => continue
+        }
+        let way = ways_down(f, held, is_place, pointer, i.to_u32())
+        // As in `text[length - 1]`, an index makes up for that, unless this goes on and on.
+        if way.is_indexed && !way.is_round && by != BOTTOM { continue }
+        // The difference of two pointers is a number.
+        if way.starts.is_empty() || (n.op == .Sub && ways_down(f, held, is_place, n.b, ir.NONE).starts.len() > 0) { continue }
+        let most = if way.is_round && by != BOTTOM { all_steps(f, places, way.steps, i.to_u32()) } else { by }
+        for (at, more) in way.starts {
+            let to = if most == BOTTOM { stop_below(f, live, held, is_place, at) } else if way.is_round { at + most } else { at + more + most }
+            if to == BOTTOM || to < at { out.push((at, to)) }
+        }
+    }
+    out
+}
+
+/// Which values are stack addresses, or are counted from one. `held` has the values that each variable gets.
+priv fn holds_places(f: ir.Func, live: Vec<bool>, held: Map<i64, Vec<u32>>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    let users = f.users(live)
+    let work: Vec<u32> = []
+    // The loads that find a value.
+    let found: Map<i64, Vec<u32>> = Map.new()
+    let stored: Map<u32, Vec<i64>> = Map.new()
+    held.for_each { at, values => for k in 0..values.len() { let places = stored.get_cloned(values[k]) ?? []; places.push(at); stored.insert(values[k], places) } }
+    for i in 0..f.nodes.len() {
+        if !live[i] || f.forward[i] != i.to_u32() { continue }
+        let n = f.nodes[i]
+        if n.op == .Frame { out[i] = true; work.push(i.to_u32()) }
+        if n.op == .Load && n.bits == f.word && frame_offset(f, n.a) is .Some(at) && held.contains(at) { let loads = found.get_cloned(at) ?? []; loads.push(i.to_u32()); found.insert(at, loads) }
+    }
+    while (try work.pop()).ok() is .Some(at) {
+        for u in users[at] {
+            if u == ir.NONE || out[u] { continue }
+            let is_one = match f.nodes[u].op { .Phi | .Add => true, .Select => f.resolve(f.nodes[u].a) != at, .Sub => f.resolve(f.nodes[u].a) == at, _ => false }
+            if is_one { out[u] = true; work.push(u) }
+        }
+        let .Some(places) = stored.get_view(at) else { continue }
+        for k in 0..places.len() {
+            let .Some(loads) = found.get_view(places[k]) else { continue }
+            for m in 0..loads.len() { if !out[loads[m]] { out[loads[m]] = true; work.push(loads[m]) } }
+            found.remove(places[k])
+        }
+    }
+    out
+}
+
+/// What a pointer is counted from.
+priv struct Ways {
+    /// The stack addresses, with the lowest number that is added on the way.
+    starts: Vec<(i64, i64)>
+    /// The values on the way that something negative is added for.
+    steps: Vec<u32>
+    /// There is a circle, or there are two ways that differ, so any step can come again.
+    is_round: bool
+    /// There is an index as well.
+    is_indexed: bool
+}
+
+/// See `Ways`. A circle can also go through `itself`.
+priv fn ways_down(f: ir.Func, held: Map<i64, Vec<u32>>, is_place: Vec<bool>, id: u32, itself: u32) -> Ways {
+    let out = Ways { starts: [], steps: [], is_round: false, is_indexed: false }
+    let work: Vec<(u32, i64)> = [(id, 0)]
+    let seen: Map<u32, i64> = Map.new()
+    while (try work.pop()).ok() is .Some((raw, by)) {
+        let at = f.resolve(raw)
+        if !is_place[at] { continue }
+        if at == itself { out.is_round = true; continue }
+        if seen.get_cloned(at) is .Some(before) { if by != before { out.is_round = true }; continue }
+        seen.insert(at, by)
+        let n = f.nodes[at]
+        match n.op {
+            .Frame => out.starts.push((n.imm.to_i64(), by))
+            .Phi => for a in f.phis[n.imm].args { work.push((a, by)) }
+            .Select => { work.push((n.b, by)); work.push((n.c, by)) }
+            .Add => if f.as_const(n.b) is .Some(k) {
+                let step = std.num.min(ir.signed(k, n.bits), 0)
+                if step < 0 { out.steps.push(at) }
+                work.push((n.a, by + step))
+            } else { out.is_indexed = true; work.push((n.a, by)); work.push((n.b, by)) }
+            .Sub => work.push((n.a, by))
+            .Load if n.bits == f.word => if frame_offset(f, n.a) is .Some(place) && held.get_view(place) is .Some(values) { for k in 0..values.len() { work.push((values[k], by)) } }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// How far all of the `steps` and `last` go down together, or `BOTTOM` if one of them can come more than once. The function takes
+/// a step where it stores the result.
+priv fn all_steps(f: ir.Func, places: Map<u32, Vec<u32>>, steps: Vec<u32>, last: u32) -> i64 {
+    let sum: i64 = 0
+    let all = steps.clone()
+    all.push(last)
+    for id in all {
+        let .Some(blocks) = places.get_view(id) else { return BOTTOM }
+        for k in 0..blocks.len() { if comes_back(f, blocks[k]) { return BOTTOM } }
+        sum += ir.signed(f.node(f.nodes[id].b).imm, f.nodes[id].bits)
+    }
+    sum
+}
+
+/// Whether a path leads from block `b` to itself.
+priv fn comes_back(f: ir.Func, b: u32) -> bool {
+    let work: Vec<u32> = [b]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        for to in f.blocks[at].end.targets() { if to == b { return true }; if seen.insert(to) { work.push(to) } }
+    }
+    false
+}
+
+/// Whether a part of the index `id` is taken away from the rest.
+priv fn is_negative_index(f: ir.Func, id: u32) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Neg => return true
+            .Sub => { if f.as_const(n.a) == .Some(0) { return true }; work.push(n.a) }
+            .Mul => { if f.as_const(n.b) is .Some(k) && ir.signed(k, n.bits) < 0 { return true }; work.push(n.a) }
+            .Zext | .Sext | .Trunc | .Shl => work.push(n.a)
+            .Add => { work.push(n.a); work.push(n.b) }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Where a pointer stops that goes down from stack address `from`: at the nearest one below that something counted from `from`
+/// is compared with.
+priv fn stop_below(f: ir.Func, live: Vec<bool>, held: Map<i64, Vec<u32>>, is_place: Vec<bool>, from: i64) -> i64 {
+    let out = BOTTOM
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if !live[i] || f.forward[i] != i.to_u32() || !n.op.is_comparison() { continue }
+        for (stop, pointer) in [(n.a, n.b), (n.b, n.a)] {
+            let stops = ways_down(f, held, is_place, stop, ir.NONE).starts
+            if stops.len() != 1 || stops[0].0 > from { continue }
+            let is_same = for (at, _) in ways_down(f, held, is_place, pointer, ir.NONE).starts { if at == from { break true } } else { false }
+            if is_same && (out == BOTTOM || stops[0].0 < out) { out = stops[0].0 }
+        }
+    }
+    out
+}
+
+/// Where a function keeps its variables: in registers, also in memory, as far as that shows, or all of them in memory.
+@derive(Copy, Eq)
+priv enum Keeping { Registers, Both, Memory }
+
 /// Stack memory the function touches directly, and stack addresses it lets out of sight.
 priv struct Uses {
     accesses: Vec<(i64, u64)>
@@ -125,7 +312,8 @@ priv fn is_kept(c: abi.Convention, v: ir.Node) -> bool {
     v.op == .Canary || (v.op == .Input && (c.is_preserved(v.imm) || (v.imm >= XMM_LOW.to_u64() && c.preserves_half(v.imm - XMM_LOW.to_u64()))))
 }
 
-priv fn stack_uses(c: abi.Convention, f: ir.Func) -> Uses {
+/// `way` says whether pointers can be variables in memory.
+priv fn stack_uses(c: abi.Convention, f: ir.Func, way: Keeping = .Registers) -> Uses {
     let live = f.live()
     let u = Uses { accesses: [], reached: [(r.at, r.size) for r in stack_reach(f, live) if !r.is_direct], escapes: [], saved: Set.new(), unsaved: Set.new() }
     let reachable = f.reachable()
@@ -190,8 +378,14 @@ priv fn stack_uses(c: abi.Convention, f: ir.Func) -> Uses {
     }
     let down = walked_down(f, live)
     for id in whole { if frame_offset(f, id) is .Some(at) { u.escapes.push(Escape { offset: at, both_ways: down.contains(at) }) } }
-    for (at, sum) in sums { u.escapes.push(Escape { offset: at, both_ways: counts_from_below(f, sum) }) }
+    for (at, sum) in sums { u.escapes.push(Escape { offset: at, both_ways: counts_from_below(f, sum) || is_negative_index(f, f.nodes[sum].b) }) }
     for at in lowered(f, live) { u.escapes.push(Escape { offset: at, both_ways: false }) }
+    if way != .Registers {
+        for (from, to) in descents(f, live) {
+            // Optimized code can keep different pointers in one place, one after the other. Then nothing is without a limit.
+            if to != BOTTOM { u.reached.push((to, (from - to).to_u64())) } else if way == .Memory { u.escapes.push(Escape { offset: from, both_ways: true }) }
+        }
+    }
     loop {
         let hidden: Vec<(i64, i64)> = []
         let before = u.escapes.len()
@@ -232,9 +426,9 @@ priv fn is_reached(reached: Vec<(i64, u64)>, offset: i64, size: i64) -> bool {
 }
 
 /// The slots among the stack memory that `f` still accesses. `known` already are variables.
-priv fn find_slots(w: World, f: ir.Func, known: Vec<Slot>, private: Set<i64>) -> Vec<Slot> {
+priv fn find_slots(w: World, f: ir.Func, known: Vec<Slot>, private: Set<i64>, way: Keeping) -> Vec<Slot> {
     let c = w.convention
-    let u = stack_uses(c, f)
+    let u = stack_uses(c, f, way)
     let walls = [s.offset for s in known if s.saved]
     for at in u.saved.items_view() { if !u.unsaved.contains(at) { walls.push(at) } }
     let accesses = u.accesses.clone()
@@ -273,8 +467,8 @@ priv fn find_slots(w: World, f: ir.Func, known: Vec<Slot>, private: Set<i64>) ->
 }
 
 /// The slots that are still safe after lifting with them as variables.
-priv fn drop_aliased(c: abi.Convention, f: ir.Func, slots: Vec<Slot>, private: Set<i64>) -> Vec<Slot> {
-    let u = stack_uses(c, f)
+priv fn drop_aliased(c: abi.Convention, f: ir.Func, slots: Vec<Slot>, private: Set<i64>, way: Keeping) -> Vec<Slot> {
+    let u = stack_uses(c, f, way)
     let walls = [s.offset for s in slots if s.saved]
     let out: Vec<Slot> = []
     for s in slots {
