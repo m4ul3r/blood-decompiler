@@ -57,7 +57,7 @@ priv fn cv_array(mut base: dwarf.Type, sizes: Vec<u64>, indirect: bool, width: u
         if sizes[k] % element != 0 { return false }
         base.name.push("[${sizes[k] / element}]")
     }
-    if !indirect { base.element = .Some((base.kind, base.size)) }
+    base.element = if indirect { .None } else { .Some((base.kind, base.size)) }
     base.kind = if indirect { .Pointer } else { .Other }
     base.size = if indirect { width } else { sizes[0] }
     true
@@ -87,10 +87,10 @@ priv fn CvTypes.resolve(t: CvTypes, bytes: [u8], target: u64, usage: CvUse) -> O
         }
         let leaf = cv_leaf(bytes, t.index, id)?
         match cv_half(leaf, 0) {
-            0x1001 if leaf.len() == 10 => { // LF_MODIFIER
+            0x1001 if leaf.len() >= 8 => { // LF_MODIFIER
                 let flags = cv_half(leaf, 6)
                 let at: u64 = 8
-                if flags > 3 || !cv_align(leaf, mut at) { return .None }
+                if flags > 3 || !cv_align(leaf, mut at) || at != leaf.len() { return .None }
                 if flags & 1 != 0 { constant |= 1u64 << pointers }
                 if flags & 2 != 0 { volatile_ |= 1u64 << pointers }
             }
@@ -125,6 +125,7 @@ priv fn CvTypes.resolve(t: CvTypes, bytes: [u8], target: u64, usage: CvUse) -> O
     if volatile_ & (1u64 << pointers) != 0 { base.name = "volatile ${base.name}" }
     if constant & (1u64 << pointers) != 0 { base.name = "const ${base.name}" }
     if pointers > outer {
+        base.element = base.pointee(pointers - outer, t.pointer_size)
         base.kind = .Pointer
         base.size = t.pointer_size
         if pointers > 1 || !sizes.is_empty() { base.record = 0 }
@@ -200,6 +201,105 @@ priv fn CvTypes.fields(t: CvTypes, bytes: [u8], owner: u64, tag: CvTag, records:
     .None
 }
 
+/// The type without `const` and `volatile`. Of a structure, this is the definition, also if the type only declares it.
+priv fn CvTypes.unqualified(t: CvTypes, bytes: [u8], type_index: u64) -> u64 {
+    let id = type_index
+    for _ in 0..8u64 {
+        let .Some(leaf) = cv_leaf(bytes, t.index, id) else { break }
+        if leaf.len() < 8 || cv_half(leaf, 0) != 0x1001 { break }
+        id = cv_word(leaf, 2)
+    }
+    let .Some(tag) = t.tags.get_view(id) else { return id }
+    let definition = t.definitions.get_cloned(tag.name) ?? 0
+    if t.tags.get_view(definition) is .Some(other) && other.unique == tag.unique { definition } else { id }
+}
+
+/// A number that a parameter has in common with its type in the list of arguments. That one leaves out what `const`,
+/// `volatile` and `restrict` say about the parameter itself, which pointers have in their own record.
+priv fn CvTypes.same_for_argument(t: CvTypes, bytes: [u8], type_index: u64) -> u64 {
+    let id = t.unqualified(bytes, type_index)
+    let plain = if t.pointer_size == 4 { 0x800au64 } else { 0x1000c }
+    if id < 0x1000 { return if id >> 8 == (if t.pointer_size == 4 { 4u64 } else { 6 }) { (id & 255) << 32 | plain } else { id } }
+    let .Some(leaf) = cv_leaf(bytes, t.index, id) else { return id }
+    if leaf.len() != 10 || cv_half(leaf, 0) != 0x1002 { return id }
+    cv_word(leaf, 2) << 32 | (cv_word(leaf, 6) & ~0x1e00u64)
+}
+
+/// How far the registers for arguments are shifted because the first one has the address for the result. `.None` if that
+/// is not clear: small structures come back in a register, unless C++ has something to do for them.
+priv fn hidden_arguments(locals: Vec<Local>, result: dwarf.Type) -> Option<u64> {
+    if result.kind != .Record { return .Some(0) }
+    if result.size != 1 && result.size != 2 && result.size != 4 && result.size != 8 { return .Some(1) }
+    for l in locals {
+        if l.register == .Some(0) { return .Some(0) }
+        if l.register == .Some(locals.len()) { return .Some(1) }
+    }
+    .None
+}
+
+/// Whether each of the locals that starts in a register has the one for its place in the list.
+priv fn is_by_position(locals: Vec<Local>, first: u64) -> bool {
+    for i in 0..locals.len() { if locals[i].register is .Some(r) && r != first + i { return false } }
+    true
+}
+
+/// Which local is in the register of each argument, or their number for an argument without one. `.None` if two are in the
+/// same register, or one in a register that no argument has.
+priv fn by_register(locals: Vec<Local>, first: u64) -> Option<Vec<u64>> {
+    let n = locals.len()
+    let out: Vec<u64> = Vec.filled(n, n)
+    for i in 0..n {
+        let .Some(r) = locals[i].register else { continue }
+        if r < first || r - first >= n || out[r - first] != n { return .None }
+        out[r - first] = i
+    }
+    .Some(out)
+}
+
+/// Which of its locals is each argument of `symbol`, going by `types`, and whether that is sure enough to give it the name.
+///
+/// Clang lists the parameters in the order of the source. Microsoft's compiler lists those that have a place somewhere
+/// first, in order, and those that nothing uses after them. So the order alone says nothing about one of these. The
+/// registers do, and so do types that no other argument has.
+priv fn CvTypes.match_locals(t: CvTypes, bytes: [u8], symbol: Symbol, types: Vec<u64>, result: dwarf.Type) -> Vec<(u64, bool)> {
+    let locals: view Vec<Local> = symbol.params
+    let n = locals.len()
+    let first = hidden_arguments(locals, result)
+    // Where the registers cannot have moved, they have to agree with that.
+    if symbol.is_in_order && (symbol.is_private || is_by_position(locals, first ?? 0)) { return [(k, true) for k in 0..n] }
+    let out: Vec<(u64, bool)> = Vec.filled(n, (n, false))
+    let taken: Vec<bool> = Vec.filled(n, false)
+    let wanted = [t.same_for_argument(bytes, id) for id in types]
+    let own = [t.same_for_argument(bytes, l.type_index.to_u64()) for l in symbol.params]
+    // A private function does without an argument that nothing uses or that is always the same, and can have the others in
+    // other registers then. One that is always the same is set in the function, so it has no place at the start.
+    let has_moved = false
+    if symbol.is_private { for l in symbol.params { if l.entry == .Omitted || (l.has_place && !l.is_at_start) { has_moved = true } } }
+    if !has_moved && first is .Some(shift) {
+        // Without a register for each, this is not what it looks like.
+        let .Some(there) = by_register(locals, shift) else { return [(k, false) for k in 0..n] }
+        for k in 0..n { if there[k] != n && own[there[k]] != wanted[k] { has_moved = true } }
+        if !has_moved { for k in 0..n { if there[k] != n { out[k] = (there[k], true); taken[there[k]] = true } } }
+    }
+    for k in 0..n {
+        if out[k].0 != n { continue }
+        let places = [j for j in k..n if out[j].0 == n && wanted[j] == wanted[k]]
+        let among = [i for i in 0..n if !taken[i] && own[i] == wanted[k]]
+        if places.len() != among.len() { continue }
+        let is_sure = true
+        if among.len() > 1 { for i in among { if !locals[i].has_place { is_sure = false } } }
+        for j in 0..places.len() { out[places[j]] = (among[j], is_sure); taken[among[j]] = true }
+    }
+    let left = [i for i in 0..n if !taken[i]]
+    let next: u64 = 0
+    for k in 0..n {
+        if out[k].0 != n { continue }
+        out[k] = (left[next], left.len() == 1)
+        next += 1
+    }
+    out
+}
+
 priv fn CvTypes.signature(t: CvTypes, data: Data, ipi: CvIndex, symbol: Symbol, mut work: u64) -> Option<dwarf.Function> {
     if !cv_identifier(symbol.name) { return .None }
     let id = symbol.type_index.to_u64()
@@ -228,16 +328,18 @@ priv fn CvTypes.signature(t: CvTypes, data: Data, ipi: CvIndex, symbol: Symbol, 
     let params: Vec<dwarf.Param> = []
     let used: Set<str> = Set.new()
     let fallback = fixed
+    let types = [cv_word(args, 6 + 4 * k) for k in 0..fixed]
+    // A partial S_LOCAL list cannot tell us which arguments were omitted. No compiler has to take more than 127.
+    let locals = if symbol.params.len() == fixed && fixed <= 127 { t.match_locals(data.tpi, symbol, types, result) } else { [] }
     for k in 0..fixed {
-        let type_ = t.resolve(data.tpi, cv_word(args, 6 + 4 * k), .Parameter)?
-        // A partial S_LOCAL list cannot tell us which arguments were omitted.
-        let name = if symbol.params.len() == fixed && cv_identifier(symbol.params[k]) { symbol.params[k].clone() } else { "a${k + 1}" }
+        let type_ = t.resolve(data.tpi, types[k], .Parameter)?
+        let name = if locals.len() > 0 && locals[k].1 && cv_identifier(symbol.params[locals[k].0].name) { symbol.params[locals[k].0].name.clone() } else { "a${k + 1}" }
         while used.contains(name) {
             fallback += 1
             name = "a$fallback"
         }
         let _ = used.insert(name.clone())
-        let entry = if symbol.locations.len() == fixed { symbol.locations[k] } else { dwarf.EntryPlace.Default }
+        let entry = if locals.len() > 0 { symbol.params[locals[k].0].entry } else { dwarf.EntryPlace.Default }
         params.push(dwarf.Param { name, type_, entry })
     }
     .Some(dwarf.Function { name: symbol.name.clone(), result, params, variadic })
