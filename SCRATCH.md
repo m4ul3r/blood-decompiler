@@ -297,10 +297,25 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. On ARM, so are
   `return a` and `return` for the first argument. Such a function only returns nothing if there are callers and none
   of them looks. Dropping a result is worse than showing one too many.
+- "None of them looks" means: all callers are known, none uses the result, and at least one lets it go
+  (`World.may_look`). A caller that returns it on says nothing by itself. It uses the result if somebody uses its own
+  (`World.looked`), and it lets it go if nobody may look at its own. So a function that only ends other functions
+  which anybody may call keeps what its code shows. One that such a function ends in, and that another caller lets go
+  of, still loses it: in optimized code of the trusted programs that was right 73 times of 73.
+- Without optimization, GCC has an instruction that does nothing before the end of a function without a result, also
+  in front of the stack protector's check. So where a program has such functions, a return right after a call, with no
+  jump to anything in between, is `return f()` (`Lifted.returns_call`), and `f` has a result.
+- A jump at the end to a function that never returns ends this function like a call of one: nothing comes back, so
+  that way out has no result, and a function with no other way out never returns either.
+- On x86, a zero from `xor eax, eax` is a result if nothing reads it before the return (`Purpose.Cleared`). One that
+  is stored first may only have been there for that, like any number in a register on ARM64. These rules for
+  leftovers, the one for numbers in `xmm0` that no caller has anywhere, and the two about GCC's mark were checked
+  against the debug information of programs for x86-64 and ARM64 only (`World.knows_leftovers`).
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `lift/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
-  caller that nobody knows.
+  caller that nobody knows. In x86-64 code, a distance only counts as an address if the byte before it names `rip`:
+  the long `nop` that fills the space before a function ends with four zeros, which would be a distance of 0 to it.
 - What one caller passes says nothing about the others, and neither does what it does with a result. A parameter only
   becomes a structure of the C library if all analyzed callers agree, and a result only if the function itself shows
   it. What one caller finds out stays with its call (`HERE` in `emit/prototypes`). Calls to itself do not count.
@@ -369,5 +384,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   also happens to what `__aeabi_ldivmod` and similar helpers return.
 - Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
-- `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
-  no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
+- `decompile` and `fragments` show a result where the source has `void` if something is left in the register and no
+  caller says that it is not wanted: nothing in the file calls the function, as with those that only a table has. In
+  15 programs with debug information (lua, sqlite and zlib for x86-64 and ARM64), that is left for about 250 of 5,217
+  such functions. The other way round, about 90 functions lose a result that the source has: a third of them never
+  return, and all callers of the others let it go, so that Clang has often removed it already.
+- An optimized function that anybody may call and that ends in `f()` returns nothing if `f` has another caller that
+  lets the result go. That may drop a result. The trusted programs have no such case, but nothing proves it.
