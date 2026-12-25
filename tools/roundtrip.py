@@ -9,13 +9,15 @@ A function whose output still contains UNMODELLED or UNDEFINED says itself that 
 so it counts as "partial". A "WRONG" function looks complete and is not: those are the bugs.
 
 With `--arch arm32` or `--arch arm64`, cross compilers build the two libraries, and arm_runner.c calls
-them under qemu-arm (hard float) or qemu-aarch64. `--readable` checks the output for reading instead of
-the one for compiling, as far as functions work on their own.
+them under qemu-arm (hard float) or qemu-aarch64. `--arch i386` does the same with `-m32`: see `I386` for
+what it needs. `--readable` checks the output for reading instead of the one for compiling, as far as
+functions work on their own.
 """
 import argparse
 import collections
 import concurrent.futures
 import ctypes
+import glob
 import math
 import mmap
 import os
@@ -463,6 +465,7 @@ class Arm:
     def __init__(self, triple, emulator):
         self.triple = triple
         self.emulator = emulator
+        self.launch = [emulator, "-L", "/usr/" + triple]
 
     # A unit has `char` for numbers with a sign, which it is not on ARM otherwise. Without the last flag
     # GCC would fuse additions and multiplications that the original keeps apart.
@@ -505,7 +508,7 @@ class Arm:
 
     def run(self, calls, original_path, rebuilt_path):
         """What the runner says about each function, by name."""
-        command = [self.emulator, "-L", "/usr/" + self.triple, self.runner, calls, original_path, rebuilt_path]
+        command = [*self.launch, self.runner, calls, original_path, rebuilt_path]
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         if done.returncode != 0:
             said = [line for line in done.stderr.splitlines() if not line.startswith("qemu: uncaught target signal")]
@@ -527,6 +530,29 @@ class Arm:
         for _ in range(int(details[0]) + 1):
             args = make_args(rng, kinds)
         return describe_difference(name, args, unpack_result(result, details[1]), unpack_result(result, details[2]), details[3] == "0")
+
+
+class I386(Arm):
+    """The same runner for i386, where all arguments are on the stack.
+
+    With a 32-bit compiler and loader installed (gcc-multilib), `-m32` is all it takes and the runner is an
+    ordinary program. Without them, the environment variable I386_ROOT names a folder that has their packages
+    unpacked (lib32gcc-13-dev, libc6-i386, libc6-dev-i386 and what those need), and qemu-i386 runs the runner
+    with the libraries from there. Use sources with fixed-width types: `long` has 32 bits."""
+
+    def __init__(self):
+        super().__init__("i386", None)
+        root = os.environ.get("I386_ROOT")
+        self.launch, self.options = [], ["-m32"]
+        if root:
+            self.launch = ["qemu-i386", "-L", root]
+            # The compiler's own files, then those of the C library. The other headers are the same for both sizes.
+            folders = [*glob.glob(root + "/usr/lib/gcc/x86_64-linux-gnu/*/32"), root + "/usr/lib32"]
+            self.options += [option + folder + end for option, end in (("-B", "/"), ("-L", "")) for folder in folders]
+            self.options += ["-isystem", root + "/usr/include", "-isystem", "/usr/include/x86_64-linux-gnu"]
+
+    def compiler(self, name):
+        return [name, *self.options]
 
 
 RUNTIME = {"_init", "_fini", "_start", "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux", "frame_dummy", "call_weak_fn"}
@@ -709,6 +735,7 @@ TARGETS = {
     "x86-64": Native,
     "arm32": lambda: Arm("arm-linux-gnueabihf", "qemu-arm"),
     "arm64": lambda: Arm("aarch64-linux-gnu", "qemu-aarch64"),
+    "i386": I386,
 }
 
 
