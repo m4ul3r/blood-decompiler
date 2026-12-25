@@ -10,7 +10,8 @@ so it counts as "partial". A "WRONG" function looks complete and is not: those a
 not excuse what the function calls, and a function that nothing could be compared of is left out by name.
 
 With `--arch arm32` or `--arch arm64`, cross compilers build the two libraries, and arm_runner.c calls
-them under qemu-arm (hard float) or qemu-aarch64. `--readable` checks the output for reading instead of
+them under qemu-arm (hard float) or qemu-aarch64. `--arch i386` does the same with `-m32`, without an emulator.
+`--readable` checks the output for reading instead of
 the one for compiling, one function at a time: what a function calls or reads is a second copy of the original.
 """
 import argparse
@@ -507,6 +508,7 @@ class Arm:
         self.triple = triple
         self.emulator = emulator
         self.machine = machine
+        self.launch = [emulator, "-L", "/usr/" + triple]
 
     # A unit has `char` for numbers with a sign, which it is not on ARM otherwise. Without the last flag
     # GCC would fuse additions and multiplications that the original keeps apart.
@@ -550,7 +552,7 @@ class Arm:
 
     def run(self, calls, original_path, rebuilt_path):
         """What the runner says about each function, by name."""
-        command = [self.emulator, "-L", "/usr/" + self.triple, self.runner, calls, original_path, rebuilt_path]
+        command = [*self.launch, self.runner, calls, original_path, rebuilt_path]
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         if done.returncode != 0:
             said = [line for line in done.stderr.splitlines() if not line.startswith("qemu: uncaught target signal")]
@@ -572,6 +574,21 @@ class Arm:
         for _ in range(int(details[0]) + 1):
             args = make_args(rng, kinds)
         return describe_difference(name, args, unpack_result(result, details[1]), unpack_result(result, details[2]), details[3] == "0")
+
+
+class I386(Arm):
+    """The same runner for i386, where all arguments are on the stack. It needs a compiler that knows `-m32`, and
+    sources with types of a fixed width, because `long` has 32 bits."""
+
+    def __init__(self):
+        super().__init__("i386", None, (32, 3))
+        self.launch = []
+
+    flags = FLAGS
+    nan = Native.nan
+
+    def compiler(self, name):
+        return [name, "-m32"]
 
 
 RUNTIME = {"_init", "_fini", "_start", "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux", "frame_dummy", "call_weak_fn"}
@@ -696,7 +713,7 @@ def compile_original(target, command, path, build):
     with open(path, "rb") as made:
         head = made.read(20)
     if (32 * head[4], int.from_bytes(head[18:20], "little")) != target.machine:
-        sys.exit(f"`{build}` makes code for another machine than --arch says. There is no check for 32-bit x86.")
+        sys.exit(f"`{build}` makes code for another machine than --arch says.")
 
 
 def check_build(target, tool, source, specs, outside, build, trials, work, show_partial, tool_is_source):
@@ -936,6 +953,7 @@ TARGETS = {
     "x86-64": Native,
     "arm32": lambda: Arm("arm-linux-gnueabihf", "qemu-arm", (32, 40)),
     "arm64": lambda: Arm("aarch64-linux-gnu", "qemu-aarch64", (64, 183)),
+    "i386": I386,
 }
 
 
