@@ -1,0 +1,145 @@
+/// Arguments that 32-bit x86 code passes in registers. The convention has none, but compilers choose their own one for a
+/// function that nothing outside of the file can call: GCC and Clang put the first words into `eax`, `edx` and `ecx`.
+/// `regparm` and `fastcall` in the source do the same.
+///
+/// The code of the function shows it. By the convention, nothing meaningful is in these registers when it starts, so it
+/// would have no reason to look at them.
+namespace lift
+
+/// The addresses at which something apart from the calls in the code of `image` can call a function.
+fn callable_from_outside(image: elf.Image) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    if image.machine != .I386 { return out }
+    out.insert(image.entry)
+    for s in image.symbols { if s.is_exported { out.insert(s.addr) } }
+    image.relocations.pointers.for_each { _, to => { let _ = out.insert(to) } }
+    out
+}
+
+/// How the function at `addr` gets its arguments, as far as that is known by now.
+pub fn World.convention_of(w: World, addr: u64) -> abi.Convention {
+    if w.convention.style != .Cdecl { return w.convention }
+    if w.found.get_view(addr) is .Some(s) { w.convention.with_registers(s.registers) } else { w.convention }
+}
+
+/// The same for one that has just been lifted.
+fn World.own_convention(w: World, lifted: Lifted) -> abi.Convention { w.convention.with_registers(w.registers_of(lifted)) }
+
+/// The registers that the function takes arguments in, a bit for each.
+///
+/// Pushing any register is a short way to move the stack pointer. If the function then passes on the address of what it
+/// pushed, or calls something that shows no parameters, that looks like an argument that it hands on. A parameter too many
+/// does no harm, but not where others call the function, who do not know about it.
+fn World.registers_of(w: World, lifted: Lifted) -> u32 {
+    let f: view ir.Func = lifted.f
+    let entry = f.blocks[0].addr
+    if w.convention.style != .Cdecl || lifted.variadic.is_some() || w.declared.contains(entry) { return 0 }
+    let inputs: Vec<u32> = []
+    let live = f.live()
+    for i in 0..f.nodes.len() { if live[i] && f.nodes[i].op == .Input && f.nodes[i].imm < 3 && f.resolve(i.to_u32()) == i.to_u32() { inputs.push(i.to_u32()) } }
+    if inputs.is_empty() { return 0 }
+    let users = f.users(live)
+    let idle = idle_uses(f, users, w.outside.contains(entry))
+    let out: u32 = 0
+    for id in inputs { if w.has_purpose(f, users, idle, id) { out |= 1u32 << f.nodes[id].imm.to_u32() } }
+    out | moved_to_result(w.convention, f)
+}
+
+/// The registers whose content some return finds in the one for results, although it has not been there from the start.
+priv fn moved_to_result(c: abi.Convention, f: ir.Func) -> u32 {
+    let out: u32 = 0
+    let reachable = f.reachable()
+    let work: Vec<u32> = []
+    for b in 0..f.blocks.len() { if reachable[b] && f.blocks[b].end is .Return { value, .. } && value != ir.NONE { work.push(value) } }
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Input if n.imm < 3 && n.imm != c.result.to_u64() => out |= 1u32 << n.imm.to_u32()
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Select => { work.push(n.b); work.push(n.c) }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// The values that nothing but a return or a push needs that may only move the stack pointer. Others can call the function
+/// if it `has_others`.
+priv fn idle_uses(f: ir.Func, users: Vec<Vec<u32>>, has_others: bool) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    let real: Set<u32> = Set.new()
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            let .Store { addr, value } = s else { continue }
+            real.insert(f.resolve(addr))
+            let is_idle = f.node(addr).op == .Frame && (has_others || users[f.resolve(addr)].len() == 1)
+            if is_idle { out.insert(f.resolve(value)) } else { real.insert(f.resolve(value)) }
+        }
+        match f.blocks[b].end {
+            // Every register reaches a return with something in it.
+            .Return { value, float, high, rest } => for r in [value, float, high, rest] { if r != ir.NONE { out.insert(f.resolve(r)) } }
+            .Branch { cond, .. } => { let _ = real.insert(f.resolve(cond)) }
+            .Switch { value, .. } => { let _ = real.insert(f.resolve(value)) }
+            .Unknown(target) => { let _ = real.insert(f.resolve(target)) }
+            _ => ()
+        }
+    }
+    out.retain { id => !real.contains(id) }
+    out
+}
+
+/// How many arguments of `call` show that a register has something in it. To move the stack pointer by two words, compilers
+/// push the same register twice before the others, and then it counts for nothing whatever the callee seems to take.
+fn World.pushed_for(w: World, f: ir.Func, call: ir.Call) -> u64 {
+    let count = call.args.len()
+    if w.convention.style != .Cdecl { return count }
+    while count > 1 && f.resolve(call.args[count - 1]) == f.resolve(call.args[count - 2]) && can_be_given(f, call.args[count - 1]) {
+        let same = f.resolve(call.args[count - 1])
+        while count > 0 && f.resolve(call.args[count - 1]) == same { count -= 1 }
+    }
+    count
+}
+
+/// Whether `id` can be what the function found in `eax`, `ecx` or `edx` when it started.
+priv fn can_be_given(f: ir.Func, id: u32) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        if n.op == .Input && n.imm < 3 { return true }
+        if n.op == .Phi { for a in f.phis[n.imm].args { work.push(a) } }
+    }
+    false
+}
+
+/// Whether `value`, word `k` of what this block has on the stack for a call from `start` on, is a parameter that came in a
+/// register: nobody has set that, but something else for the call comes behind it. `sp` is the stack pointer.
+///
+/// Without that, it could be a push that only moves the stack pointer. If just this file calls the function, it counts all
+/// the same, since a parameter too many does no harm there. Compilers push the same register again for more words.
+fn Lifter.hands_on_register(mut l: Lifter, w: World, sp: u32, start: i64, k: u64, value: u32) -> bool {
+    let c = l.convention
+    if c.style != .Cdecl || l.f.node(value).op != .Input || l.f.node(value).imm >= 3 { return false }
+    let is_own = !w.outside.contains(l.f.blocks[0].addr)
+    for more in k + 1..k + MOST_REGISTERS + 1 {
+        let at = start + (more * c.bytes()).to_i64()
+        if !l.outgoing.words.contains((l.block, at)) || (l.called_here && !l.rewritten.contains(at)) { return is_own }
+        // Looking leaves no trace.
+        let count = l.f.blocks[l.block].stmts.len()
+        let next = l.load(l.above(sp, more), c.word)
+        l.f.blocks[l.block].stmts.truncate(count)
+        if !l.is_unset(next) { return true }
+        if more == k + 1 && l.f.resolve(next) == l.f.resolve(value) { return false }
+    }
+    is_own
+}
+
+/// How many words can come in registers.
+priv const MOST_REGISTERS: u64 = 3

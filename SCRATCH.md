@@ -364,7 +364,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - No separate dSYM, split DWARF, legacy PDB or OMAP address translation. Public symbols
   without a type supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
-- i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
+- i386 uses cdecl, and arguments in `eax`, `edx` and `ecx` for functions whose code reads them without setting them
+  (`lift/i386_registers.blood`). A parameter that the function never uses doesn't show, a number of 64 bits in two of
+  them shows as two parameters, and which register came first in the source is a guess: `eax`, `edx`, `ecx`, or `ecx`,
+  `edx` if there is nothing in `eax`. Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
 - C++ exceptions: landing pads are not connected to the code that throws.
 - Statically linked programs do not rebuild: calls of the functions that their startup code picks (`memcpy` and others
