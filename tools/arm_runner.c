@@ -243,6 +243,17 @@ static void print_result(uint64_t value, const char *text) {
     for (; *text; text++) fprintf(report, "%02x", (uint8_t)*text);
 }
 
+// What a caller makes of a result that the decompiled version declares with fewer bits than the original
+// has, `size` of them: it widens them. The instructions do not show whether with a sign, so this takes the
+// way that gives `wanted`, if one does. An original with more in its upper bits than that still differs.
+static uint64_t widened(uint64_t got, uint64_t wanted, struct kind result) {
+    if (result.class == 'b' || !result.size || result.size >= result.bits) return got;
+    uint64_t everything = result.bits < 64 ? (1ull << result.bits) - 1 : ~0ull;
+    uint64_t low = got & ((1ull << result.size) - 1);
+    uint64_t with_sign = (low >> (result.size - 1) ? low | ~0ull << result.size : low) & everything;
+    return with_sign == wanted ? with_sign : low;
+}
+
 // Runs in a process of its own, because a wrong function may crash, never end, or damage memory.
 static void compare(const struct function *f, void *original, void *rebuilt, uint32_t trials, const uint8_t *skip) {
     struct registers registers;
@@ -256,7 +267,7 @@ static void compare(const struct function *f, void *original, void *rebuilt, uin
         uint64_t wanted = call(original, f->kinds[0], &registers, memory, &wanted_text);
         memcpy(wanted_memory, arena, memory);
         progress->version = REBUILT;
-        uint64_t got = call(rebuilt, f->kinds[0], &registers, memory, &text);
+        uint64_t got = widened(call(rebuilt, f->kinds[0], &registers, memory, &text), wanted, f->kinds[0]);
         int other_memory = memcmp(wanted_memory, arena, memory) != 0;
         if (wanted != got || other_memory || (text && strcmp(wanted_text, text) != 0)) {
             begin_line(f, "differs");
