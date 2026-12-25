@@ -262,6 +262,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Lifter.decide_scans`). Nor is there anything to say where each way to it rules a zero out (`is_set_in`).
 - `decompile` is for reading and may guess that data is text. `unit` is exact: it keeps data byte for
   byte, in assembly, with labels, and leaves in `rax` what the original does.
+- Loads from the linker's table of addresses (`.got`) turn into the addresses, also if the slot only shows once all of a
+  loop is known, or if the code chooses between slots (`lift/slot_loads`). A unit only has the table itself if the address
+  of a slot is left over somewhere (`emit/data.data_sections`). A slot in memory that stays writable is a constant until
+  some function writes there or gives out its address (`World.written`); whoever relied on it is analyzed again. With only
+  some functions asked for, not all are searched for that, and a notice names the slots.
+- On ARM64, `x29` and `x30` next to each other on the stack are what the function saves, unless it does not load them
+  again and a pointer leads there, or it gives out the address of the two (`lift/slots.stack_uses`). Then both are values.
 - `unit` declares everything it reads through pointers `volatile` and keeps loads in their order
   (`Func.keeps_order`). Another thread or a signal handler may change memory between two reads, and
   then the C compiler must not merge them. This costs 0 to 30 % of the speed.
