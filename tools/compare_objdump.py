@@ -14,6 +14,7 @@ a copy of each file, and counts how much of the code bloodcomp still prints like
 import collections
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -24,7 +25,8 @@ LINE = re.compile(r"^\s*([0-9a-f]+):\t(.*)$")
 ARM_LINE = re.compile(r"^\s*([0-9a-f]+):\t(?:[0-9a-f]{8}|[0-9a-f]{4}(?: [0-9a-f]{4})?) *\t(.*)$")
 EM_ARM = 40
 EM_ARM64 = 183
-ARM_TOOLS = "arm-linux-gnueabihf-"
+# Any of these reads all 32-bit ARM code.
+ARM_TOOLS = next((p for p in ("arm-linux-gnueabihf-", "arm-linux-gnueabi-", "arm-none-eabi-") if shutil.which(p + "objdump")), "arm-linux-gnueabihf-")
 
 
 def machine_of(path):
@@ -114,8 +116,9 @@ def ours(tool, path):
 
 
 def normal(text):
-    """objdump prints branch targets and shift counts in forms that carry no information."""
-    text = re.sub(r"\s+", " ", text)
+    """objdump prints branch targets and shift counts in forms that carry no information. The word `addr32` stands
+    for a prefix that the instruction has no use for, as in calls that a linker made one byte longer."""
+    text = re.sub(r"\baddr32 ", "", re.sub(r"\s+", " ", text))
     return re.sub(r"^((?:bnd |notrack |repz |data16 |rex\.W |cs |ds )*(?:j\w+|call|loop\w*|xbegin)(?:,p[nt])?) ([0-9a-f]+)$", r"\1 0x\2", text)
 
 
@@ -204,8 +207,17 @@ def main():
     total = collections.Counter()
     kinds = collections.Counter()
     examples = {}
+    failed = 0
+    # Otherwise objdump may ask a server for the debug information of each file.
+    os.environ["DEBUGINFOD_URLS"] = ""
     for path in files:
-        count = check(tool, path, kinds, examples)
+        try:
+            count = check(tool, path, kinds, examples)
+        except (OSError, subprocess.CalledProcessError) as problem:
+            failed += 1
+            said = (getattr(problem, "stderr", "") or "").strip().splitlines()
+            print(f"failed: {path.split('/')[-1]}  {problem}{': ' + said[-1] if said else ''}", flush=True)
+            continue
         total += count
         n = sum(count.values())
         if n == 0:
@@ -218,6 +230,8 @@ def main():
     for key, seen in kinds.most_common(show):
         path, addr, theirs, mine = examples[key]
         print(f"{seen:7}  {key[0]:22} {addr:#x}  objdump: {theirs!r}  ours: {mine!r}  {path.split('/')[-1]}")
+    if failed:
+        sys.exit(f"{failed} of {len(files)} files could not be compared")
 
 
 main()
