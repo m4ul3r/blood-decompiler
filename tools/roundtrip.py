@@ -6,18 +6,18 @@ functions marked `//@`, compiles the result, and calls both versions with the sa
 arguments. Results and buffers have to match.
 
 A function whose output still contains UNMODELLED or UNDEFINED says itself that it is incomplete,
-so it counts as "partial". A "WRONG" function looks complete and is not: those are the bugs.
+so it counts as "partial". A "WRONG" function looks complete and is not: those are the bugs. A gap does
+not excuse what the function calls, and a function that nothing could be compared of is left out by name.
 
 With `--arch arm32` or `--arch arm64`, cross compilers build the two libraries, and arm_runner.c calls
-them under qemu-arm (hard float) or qemu-aarch64. `--arch i386` does the same with `-m32`: see `I386` for
-what it needs. `--readable` checks the output for reading instead of the one for compiling, as far as
-functions work on their own.
+them under qemu-arm (hard float) or qemu-aarch64. `--readable` checks the output for reading instead of
+the one for compiling, one function at a time: what a function calls or reads is a second copy of the original.
 """
 import argparse
 import collections
 import concurrent.futures
 import ctypes
-import glob
+import json
 import math
 import mmap
 import os
@@ -37,11 +37,13 @@ SCALARS = {
     "f32": ctypes.c_float, "f64": ctypes.c_double, "n": ctypes.c_int32, "void": None, "text": ctypes.c_char_p,
 }
 COUNT = 24
+# What is said about a function if every trial had to be skipped.
+NOTHING = "nothing to compare with, since the original crashed or did not finish every time"
 PR_SET_DUMPABLE = 4
 # How long all trials of one function may take: on the processor, and on the clock.
 SECONDS, REAL_SECONDS = 10, 600
 # The original arithmetic wraps, addresses are just numbers, and memory has no types.
-FLAGS = ["-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing"]
+FLAGS = ["-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing", "-fno-builtin"]
 
 
 def read_specs(source, arch):
@@ -275,14 +277,25 @@ class Interfaces:
         return "\n".join([*out, "", "#ifndef OUTSIDE", *inside, "#else", "//@outside", *outside, "#endif", ""])
 
 
+class Trials(collections.namedtuple("Trials", ["count", "seed", "nan"])):
+    """How often to call each function, and which inputs it gets. `nan` is what the processor itself makes for "not a
+    number". No other goes in, since C does not say which one of two of them is the result."""
+
+    def random(self, name):
+        rng = random.Random(f"{name} {self.seed}")
+        rng.nan = self.nan
+        return rng
+
+
 def number(rng, kind):
     if kind == "n":
         return rng.choice([0, 1, 2, 3, COUNT, rng.randrange(COUNT + 1)])
     if kind[0] == "e":
-        # One bit pattern for "not a number", since the order of two of them is up to the compiler.
-        special = [0.0, -0.0, 0.5, -0.5, 1.5, 2.5, -2.5, 1e-310, 3e9, -1e19, math.inf, -math.inf, math.nan]
+        special = [0.0, -0.0, 0.5, -0.5, 1.5, 2.5, -2.5, 1e-310, 3e9, -1e19, math.inf, -math.inf, rng.nan]
         return rng.choice([*special, rng.uniform(-100, 100), rng.uniform(-1e6, 1e6)])
     if kind[0] == "f":
+        if rng.random() < 0.15:
+            return rng.choice([-0.0, 1e-310, 1e-40, math.inf, -math.inf, rng.nan])
         return rng.choice([0.0, 1.0, -1.5, 2.25, rng.uniform(-100, 100), rng.uniform(0, 1e6)])
     bits = int(kind[1:])
     edge = [0, 1, 2, 7, 10, -1, -2, 1 << (bits - 1), (1 << (bits - 1)) - 1, (1 << bits) - 1]
@@ -303,6 +316,10 @@ def make_args(rng, kinds):
             out.append(text.encode().ljust(128, b"\0"))
         elif kind.endswith("*"):
             element = kind[:-1]
+            if out and isinstance(out[-1], bytes) and kinds[len(out) - 1] == kind and rng.random() < 0.1:
+                # Two equal buffers, or nothing would ever get past the first difference.
+                out.append(out[-1])
+                continue
             values = [number(rng, element) for _ in range(COUNT * 4)]
             if rng.random() < 0.5 and element[0] not in "ef":
                 values = [rng.randrange(0, 100) for _ in values]
@@ -322,7 +339,8 @@ def call(function, result, kinds, args):
     buffers = [ctypes.create_string_buffer(b"\x5a" * 64 + a + b"\xa5" * 64, len(a) + 128) if isinstance(a, bytes) else a for a in args]
     value = function(*[ctypes.addressof(b) + 64 if isinstance(a, bytes) else b for a, b in zip(args, buffers)])
     if isinstance(value, float):
-        value = struct.pack("d", value)
+        # A function can negate its "not a number" and then has two of them.
+        value = struct.pack("d", math.nan if value != value else value)
     return value, [b.raw for a, b in zip(args, buffers) if isinstance(a, bytes)]
 
 
@@ -336,27 +354,40 @@ def describe_end(name, number):
     return f"{name}: {'did not finish' if number in (signal.SIGALRM, signal.SIGPROF) else 'crashed with ' + signal.Signals(number).name}"
 
 
-def compare(original, rebuilt, spec, trials, skip, progress):
+def compare(original, rebuilt, spec, inputs, skip, progress):
     """Runs in a child process, because a wrong function may crash or never end. `progress` tells the
-    parent which trial is running, and which of the two versions."""
+    parent which trial is running, which of the two versions, and how many calls there were."""
     name, result, kinds = spec
-    rng = random.Random(name)
     ours, theirs = getattr(rebuilt, name), getattr(original, name)
-    for k in range(trials):
-        args = make_args(rng, kinds)
+    calls = struct.unpack_from("iBi", progress)[2]
+    for k, args in enumerate(inputs):
         if k in skip:
             continue
-        struct.pack_into("iB", progress, 0, k, 1)
+        struct.pack_into("iBi", progress, 0, k, 1, calls + 1)
         want = call(theirs, result, kinds, args)
-        struct.pack_into("iB", progress, 0, k, 2)
+        struct.pack_into("iBi", progress, 0, k, 2, calls + 2)
+        calls += 2
         got = call(ours, result, kinds, args)
         if want != got:
             return describe_difference(name, args, want[0], got[0], want[1] == got[1])
     return ""
 
 
-def isolated(original, rebuilt, spec, trials, skip=()):
-    progress = mmap.mmap(-1, 8)
+def isolated(original, rebuilt, spec, trials):
+    """What is wrong with a function, or "", and how many calls and skipped trials there were."""
+    progress, skip, rng = mmap.mmap(-1, 12), set(), trials.random(spec[0])
+    inputs = [make_args(rng, spec[2]) for _ in range(trials.count)]
+    while True:
+        message, k = attempt(original, rebuilt, spec, inputs, skip, progress)
+        if k is not None:
+            skip.add(k)
+            continue
+        calls = struct.unpack_from("iBi", progress)[2]
+        return (NOTHING if len(skip) == trials.count else message), calls, len(skip)
+
+
+def attempt(original, rebuilt, spec, inputs, skip, progress):
+    """What is wrong, and the trial that has to be skipped if the original does not survive one."""
     read, write = os.pipe()
     child = os.fork()
     if child == 0:
@@ -367,21 +398,26 @@ def isolated(original, rebuilt, spec, trials, skip=()):
         # not make a function look endless. The one on the clock is for a function that waits for something.
         signal.setitimer(signal.ITIMER_PROF, SECONDS)
         signal.alarm(REAL_SECONDS)
-        message = compare(original, rebuilt, spec, trials, skip, progress)
-        os.write(write, message.encode()[:2000])
-        os._exit(1 if message else 0)
+        # Whatever happens, the child ends here. It would go on as another worker of the pool otherwise.
+        try:
+            message = compare(original, rebuilt, spec, inputs, skip, progress)
+        except BaseException as error:
+            message = f"raised {type(error).__name__}: {error}"
+        finally:
+            os.write(write, message.encode(errors="replace")[:2000])
+            os._exit(1 if message else 0)
     os.close(write)
     message = os.read(read, 4000).decode(errors="replace")
     os.close(read)
     _, status = os.waitpid(child, 0)
     if os.WIFSIGNALED(status):
-        k, version = struct.unpack_from("iB", progress)
+        k, version, _ = struct.unpack_from("iBi", progress)
         if version == 1:
             # The compiler broke the original for these arguments. GCC turns `-(x / (y + 1))` into
             # `x / ~y`, for example, which can overflow.
-            return isolated(original, rebuilt, spec, trials, (*skip, k))
-        return describe_end(spec[0], os.WTERMSIG(status))
-    return message
+            return "", k
+        return describe_end(spec[0], os.WTERMSIG(status)), None
+    return message, None
 
 
 class Unusable(Exception):
@@ -392,6 +428,9 @@ class Native:
     """Builds for this machine, and calls the functions from here."""
 
     flags = FLAGS
+    nan = -math.nan
+    # What its files say about the machine: how wide addresses are, and its number.
+    machine = (64, 62)
 
     def compiler(self, name):
         return [name]
@@ -406,10 +445,12 @@ class Native:
             rebuilt = ctypes.CDLL(rebuilt_path)
         except OSError as problem:
             raise Unusable(f"the rebuilt library does not load: {problem}")
-        return {spec[0]: isolated(original, rebuilt, spec, trials) for spec in specs if spec[0] not in dropped}, {}
+        found = {spec[0]: isolated(original, rebuilt, spec, trials) for spec in specs if spec[0] not in dropped}
+        counts = {"calls": sum(calls for _, calls, _ in found.values()), "skipped": sum(skipped for _, _, skipped in found.values())}
+        return {name: message for name, (message, _, _) in found.items()}, counts
 
     def compare_one(self, original_path, rebuilt_path, spec, trials):
-        return isolated(ctypes.CDLL(original_path), ctypes.CDLL(rebuilt_path), spec, trials)
+        return isolated(ctypes.CDLL(original_path), ctypes.CDLL(rebuilt_path), spec, trials)[0]
 
 
 def element_layout(kind):
@@ -439,10 +480,10 @@ def pack_argument(kind, value):
 def pack_function(spec, trials):
     """A function and the arguments of all its calls: a `struct function` for arm_runner.c."""
     name, result, kinds = spec
-    rng = random.Random(name)
+    rng = trials.random(name)
     head = b"".join(map(pack_kind, [result, *kinds])) + name.encode() + b"\0"
     head += b"\0" * (-len(head) % 8)
-    calls = b"".join(pack_argument(kind, value) for _ in range(trials) for kind, value in zip(kinds, make_args(rng, kinds)))
+    calls = b"".join(pack_argument(kind, value) for _ in range(trials.count) for kind, value in zip(kinds, make_args(rng, kinds)))
     return struct.pack("<IHH", 8 + len(head) + len(calls), len(kinds), len(name) + 1) + head + calls
 
 
@@ -462,14 +503,15 @@ def unpack_result(kind, word):
 class Arm:
     """Call trusted test libraries with the target ABI in a QEMU user process."""
 
-    def __init__(self, triple, emulator):
+    def __init__(self, triple, emulator, machine):
         self.triple = triple
         self.emulator = emulator
-        self.launch = [emulator, "-L", "/usr/" + triple]
+        self.machine = machine
 
     # A unit has `char` for numbers with a sign, which it is not on ARM otherwise. Without the last flag
     # GCC would fuse additions and multiplications that the original keeps apart.
     flags = [*FLAGS, "-fsigned-char", "-ffp-contract=off"]
+    nan = math.nan
 
     def compiler(self, name):
         if name == "gcc":
@@ -490,69 +532,46 @@ class Arm:
             calls = os.path.join(work, f"{os.path.basename(path)[:-2]}{'_outside' if is_outside else ''}.calls")
             self.calls[path, is_outside] = calls
             with open(calls, "wb") as out:
-                out.write(struct.pack("<II", len(listed), trials))
+                out.write(struct.pack("<II", len(listed), trials.count))
                 out.writelines(pool.map(pack_function, listed, [trials] * len(listed), chunksize=4))
 
     def compare(self, key, original_path, rebuilt_path, specs, trials, dropped):
         lines = self.run(self.calls[key], original_path, rebuilt_path)
         counts = {"calls": sum(int(rest[0]) for rest in lines.values()), "skipped": sum(int(rest[1]) for rest in lines.values())}
-        return {spec[0]: self.explain(spec, lines.get(spec[0])) for spec in specs if spec[0] not in dropped}, counts
+        return {spec[0]: self.explain(spec, lines.get(spec[0]), trials) for spec in specs if spec[0] not in dropped}, counts
 
     def compare_one(self, original_path, rebuilt_path, spec, trials):
         with open(rebuilt_path + ".calls", "wb") as out:
-            out.write(struct.pack("<II", 1, trials) + pack_function(spec, trials))
+            out.write(struct.pack("<II", 1, trials.count) + pack_function(spec, trials))
         try:
-            return self.explain(spec, self.run(out.name, original_path, rebuilt_path).get(spec[0]))
+            return self.explain(spec, self.run(out.name, original_path, rebuilt_path).get(spec[0]), trials)
         except Unusable as problem:
             return f"{spec[0]}: {problem}"
 
     def run(self, calls, original_path, rebuilt_path):
         """What the runner says about each function, by name."""
-        command = [*self.launch, self.runner, calls, original_path, rebuilt_path]
+        command = [self.emulator, "-L", "/usr/" + self.triple, self.runner, calls, original_path, rebuilt_path]
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         if done.returncode != 0:
             said = [line for line in done.stderr.splitlines() if not line.startswith("qemu: uncaught target signal")]
             raise Unusable(said[-1] if said else f"arm_runner ended with {done.returncode}")
         return {name: rest for name, *rest in (line.split() for line in done.stdout.splitlines())}
 
-    def explain(self, spec, line):
+    def explain(self, spec, line, trials):
         name, result, kinds = spec
         if not line:
             return f"{name}: arm_runner did not report on it"
         outcome, *details = line[2:]
         if outcome == "same":
-            return ""
+            return NOTHING if int(line[1]) == trials.count else ""
         if outcome == "missing":
             return f"{name}: the {details[0]} library lacks it"
         if outcome == "ended":
             return describe_end(name, int(details[0])) if details[0] != "0" else f"{name}: left the process"
-        rng = random.Random(name)
+        rng = trials.random(name)
         for _ in range(int(details[0]) + 1):
             args = make_args(rng, kinds)
         return describe_difference(name, args, unpack_result(result, details[1]), unpack_result(result, details[2]), details[3] == "0")
-
-
-class I386(Arm):
-    """The same runner for i386, where all arguments are on the stack.
-
-    With a 32-bit compiler and loader installed (gcc-multilib), `-m32` is all it takes and the runner is an
-    ordinary program. Without them, the environment variable I386_ROOT names a folder that has their packages
-    unpacked (lib32gcc-13-dev, libc6-i386, libc6-dev-i386 and what those need), and qemu-i386 runs the runner
-    with the libraries from there. Use sources with fixed-width types: `long` has 32 bits."""
-
-    def __init__(self):
-        super().__init__("i386", None)
-        root = os.environ.get("I386_ROOT")
-        self.launch, self.options = [], ["-m32"]
-        if root:
-            self.launch = ["qemu-i386", "-L", root]
-            # The compiler's own files, then those of the C library. The other headers are the same for both sizes.
-            folders = [*glob.glob(root + "/usr/lib/gcc/x86_64-linux-gnu/*/32"), root + "/usr/lib32"]
-            self.options += [option + folder + end for option, end in (("-B", "/"), ("-L", "")) for folder in folders]
-            self.options += ["-isystem", root + "/usr/include", "-isystem", "/usr/include/x86_64-linux-gnu"]
-
-    def compiler(self, name):
-        return [name, *self.options]
 
 
 RUNTIME = {"_init", "_fini", "_start", "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux", "frame_dummy", "call_weak_fn"}
@@ -580,20 +599,24 @@ def with_notes(lines, first, last):
 
 
 def compile_unit(compiler, text, unit_path, rebuilt_path, libraries):
-    """Compiles a unit, dropping functions with errors until the rest compiles. Returns those."""
+    """Compiles a unit, dropping functions with errors until the rest compiles and has all that it calls. Returns those."""
     dropped = {}
     while True:
         open(unit_path, "w").write(text)
         # The unit has what the original took from the compiler's own library, which can come with other parts of that again.
-        done = subprocess.run([*compiler, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,muldefs", "-o", rebuilt_path, unit_path, *libraries], capture_output=True, text=True)
+        done = subprocess.run([*compiler, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,muldefs,-z,defs", "-o", rebuilt_path, unit_path, *libraries, "-lm"], capture_output=True, text=True)
         if done.returncode == 0:
             return dropped
         errors = [(int(m[1]) - 1, m[2]) for m in re.finditer(r"\.c:(\d+):\d+: error: (.*)", done.stderr)]
+        missing = sorted(set(re.findall(r"undefined reference to `(\w+)'", done.stderr)))
         lines, bad = text.splitlines(), {}
         for name, (first, last) in split_functions(text).items():
             for line, message in errors:
                 if first <= line <= last:
                     bad.setdefault(name, (first, last, f"does not compile: {message}: {lines[line].strip()}"))
+            for lacks in missing:
+                if re.search(rf"\b{lacks}\b", "\n".join(lines[first:last + 1])):
+                    bad.setdefault(name, (first, last, f"does not link: nothing defines {lacks}"))
         if not bad:
             sys.exit(f"{unit_path}: {done.stderr[:2000]}")
         for first, last, _ in sorted(bad.values(), reverse=True):
@@ -633,6 +656,49 @@ def compare_outside(target, source, libraries, specs, trials, dropped):
     return target.compare((source, True), *paths, specs, trials, {})
 
 
+def admits(text):
+    """Whether the output says itself that something is missing."""
+    return "UNMODELLED" in text or "UNDEFINED" in text or "Note:" in text
+
+
+def reached(texts, names):
+    """The functions that those with these `names` call, directly or not."""
+    seen, todo = set(names), list(names)
+    while todo:
+        found = set(re.findall(r"\b(\w+)\(", texts.get(todo.pop(), ""))) & texts.keys() - seen
+        seen |= found
+        todo += found
+    return seen - set(names)
+
+
+def works_alone(target, compiler, unit, names, spec, original_path, path, trials):
+    """Whether a function does what the original did if all that it calls is original code. `names` are the parts of
+    the unit that count as the function."""
+    lines = unit.splitlines()
+    for name, (first, last) in sorted(split_functions(unit).items(), key=lambda found: found[1], reverse=True):
+        if name not in names:
+            lines[first:last + 1] = [lines[first].removeprefix("static ").removesuffix(" {") + ";"]
+    open(path + ".c", "w").write("\n".join([*lines, ""]))
+    twin = Twin(original_path, path + "-twin.so")
+    rebuild = [*compiler, "-O1", *target.flags, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
+    built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
+    missing = set(re.findall(r"undefined reference to `(\w+)'", built.stderr))
+    found = {name: place for name in missing if (place := twin.find(name))}
+    if missing and len(found) == len(missing):
+        open(path + ".twin.c", "w").write(twin.pointers(found, [], False))
+        built = subprocess.run([*rebuild, *(f"-D{name}=(*original_{name})" for name in found), "-D_GNU_SOURCE", path + ".twin.c", "-Wl,--no-as-needed", twin.path, "-lm"], capture_output=True, text=True)
+    return built.returncode == 0 and not target.compare_one(original_path, path + ".so", spec, trials)
+
+
+def compile_original(target, command, path, build):
+    """Stops if the result is for another machine, since nothing here could call it."""
+    subprocess.run(command, check=True)
+    with open(path, "rb") as made:
+        head = made.read(20)
+    if (32 * head[4], int.from_bytes(head[18:20], "little")) != target.machine:
+        sys.exit(f"`{build}` makes code for another machine than --arch says. There is no check for 32-bit x86.")
+
+
 def check_build(target, tool, source, specs, outside, build, trials, work, show_partial, tool_is_source):
     """Returns how many functions ended up in each class, and what went wrong with the bad ones."""
     tally, failures = collections.Counter(), []
@@ -646,7 +712,8 @@ def check_build(target, tool, source, specs, outside, build, trials, work, show_
         # Another compiler has to make the second version, and may not round differently.
         rebuilder = "clang" if compiler == "gcc" else "gcc"
         flags.append("-ffp-contract=off")
-    subprocess.run([*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source, *libraries], check=True)
+    command = [*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source, *libraries]
+    compile_original(target, command, original_path, build)
     try:
         unit = replacement(tool, source) if tool_is_source else decompile(tool, original_path)
         texts = {name: with_notes(unit.splitlines(), *span) for name, span in split_functions(unit).items()}
@@ -658,84 +725,217 @@ def check_build(target, tool, source, specs, outside, build, trials, work, show_
             messages.update(more)
             tally.update(counts)
     except Unusable as problem:
-        return collections.Counter(WRONG=len(specs) + len(outside)), [f"{label} {problem}"]
+        outcomes = {spec[0]: ("WRONG", str(problem)) for spec in [*specs, *outside]}
+        return collections.Counter(WRONG=len(outcomes)), [f"{label} {problem}"], dict(build=build, source=source, command=command, functions=outcomes)
+    outcomes = {}
     for spec in [*specs, *outside]:
+        before = tally.copy()
         # See `Interfaces`: a check says nothing about the function that it is for.
-        text = texts.get(spec[0], "") + texts.get(spec[0].replace("check_", "pass_"), "")
+        own = {spec[0], spec[0].replace("check_", "pass_")}
         message = f"{spec[0]} {dropped[spec[0]]}" if spec[0] in dropped else messages[spec[0]]
+        partial = message and any(admits(texts.get(name, "")) for name in own)
+        if partial and spec in specs and spec[0] not in dropped:
+            # That excuses nothing in the functions that it calls.
+            callees = reached(texts, own)
+            if callees and not any(admits(texts[name]) for name in callees) and works_alone(
+                    target, target.compiler(rebuilder), unit, own, spec, original_path, f"{rebuilt_path[:-3]}-{spec[0]}", trials):
+                partial, message = False, f"{message}. One of these is wrong: {', '.join(sorted(callees))}"
         if not message:
             tally["same"] += 1
-        elif "UNMODELLED" in text or "UNDEFINED" in text or "Note:" in text:
+        elif message == NOTHING:
+            tally["apart"] += 1
+            failures.append(f"{label} left out: {spec[0]}, {message}")
+        elif partial:
             tally["partial"] += 1
             if show_partial:
                 failures.append(f"{label} partial: {message}")
         else:
             tally["WRONG"] += 1
             failures.append(f"{label} {message}")
-    return tally, failures
+        outcomes[spec[0]] = (next(iter(tally - before)), message)
+    return tally, failures, dict(build=build, source=source, command=command, functions=outcomes)
 
 
-def as_c_calls(header):
+def as_c_calls(header, wanted):
     """A function that calls the one with this `header` as C does, and what to compile with, if that makes a difference:
-    what a caller passes for a `bool` becomes 0 or 1, and compilers rely on it. This script calls with any value."""
+    what a caller passes for a `bool` becomes 0 or 1, and compilers rely on it. This script calls with any value. And a
+    result that is smaller than the one `wanted` leaves the rest of the register open."""
     match = re.match(r"(.*?)(\w+)\((.*)\) \{$", header)
-    if not match or "..." in header or not re.search(r"\bbool a\d+", match[3]):
+    if not match or "..." in header:
         return "", []
     result, name, params = match.groups()
+    bits = {"bool": 8, "char": 8, "uint8_t": 8, "int8_t": 8, "uint16_t": 16, "int16_t": 16}.get(result.strip(), 64)
+    is_narrow = wanted[0] in "iu" and int(wanted[1:]) > bits
+    if not is_narrow and not re.search(r"\bbool a\d+", params):
+        return "", []
+    if is_narrow:
+        result = f"int{wanted[1:]}_t "
     given, passed = re.sub(r"\bbool (a\d+)", r"uint8_t \1", params), ", ".join(re.findall(r"\ba\d+\b", params))
     return f"\n#undef {name}\n{result}{name}({given}) {{ {'' if result == 'void ' else 'return '}{name}_shown({passed}); }}\n", [f"-D{name}={name}_shown"]
 
 
+class Twin:
+    """A second copy of the original library, for a decompiled function to call and to read. The two versions
+    then change variables of their own, as two whole libraries would.
+
+    `fragments` also names what the library does not export, and places without a name, as the decompiler
+    does. A function that uses those is compiled with `NAME` standing for `(*original_NAME)`, and gets these
+    pointers in a file of their own, which looks up where the loader has put the copy."""
+
+    def __init__(self, original_path, path):
+        self.path, self.places = path, collections.defaultdict(set)
+        with open(path, "wb") as out:
+            out.write(open(original_path, "rb").read())
+        listed = subprocess.run(["readelf", "-sW", path], capture_output=True, text=True, check=True).stdout
+        for line in listed.splitlines():
+            word = line.split()
+            if len(word) == 8 and word[3] in ("FUNC", "OBJECT", "TLS", "NOTYPE") and word[6].isdigit() and word[7][0] != "$":
+                # The name as `identifier` in lift/world.blood makes it.
+                name = re.sub(r"^[0-9]|[^0-9A-Za-z_]", "_", word[7].split("@")[0])
+                self.places[name].add((int(word[1], 16), word[3] == "TLS"))
+
+    def find(self, name):
+        """Where `name` is in the file and whether that is among the thread's variables, or None."""
+        if len(self.places[name]) == 1:
+            return next(iter(self.places[name]))
+        # Several things with one name, or one that C needs itself, have their address behind it. On 32-bit
+        # ARM the lowest bit of a function's address says that it is Thumb code.
+        if at := re.fullmatch(r"(\w+)_([0-9a-f]+)", name):
+            same = [place for place in self.places[at[1]] if int(at[2], 16) in (place[0], place[0] & ~1)]
+            return same[0] if same else (int(at[2], 16), False) if at[1] == "g" else None
+        # All variables of the threads, if the file has no names for them.
+        return (0, True) if name == "thread_data" else None
+
+    def pointers(self, found, unknown, threads):
+        """C that defines `original_NAME` for each of `found` and fills them in when the library is loaded.
+        The `unknown` are registers that the decompiler could not trace: zero, like UNDEFINED in a unit. With
+        `threads`, it also has `thread_offset`, for which a unit asks the linker."""
+        places = {False: "(char *)info->dlpi_addr + {:#x}", True: "__tls_get_addr((size_t[]){{module, {:#x}}})"}
+        known = {"thread_data": 0, **{name: at for name, same in self.places.items() for at, tls in same if tls}}
+        offset = [
+            "// How far a variable of the threads is from the thread pointer.",
+            "intptr_t thread_offset(const char *name) {",
+            "    static const struct { const char *name; size_t at; } known[] = {%s};" % ", ".join('{"%s", %#x}' % place for place in known.items()),
+            "    for (size_t k = 0; k < sizeof known / sizeof *known; k++)",
+            "        if (!strcmp(name, known[k].name)) return (char *)__tls_get_addr((size_t[]){module, known[k].at}) - (char *)__builtin_thread_pointer();",
+            "    abort();", "}"]
+        return "\n".join([
+            "// Where the original library has what the function calls by these names. Made by roundtrip.py.",
+            "#include <link.h>", "#include <stdlib.h>", "#include <string.h>",
+            *(f"#undef {name}" for name in found),
+            "extern void *__tls_get_addr(size_t *);",
+            "static size_t module;",
+            *(f"{'__thread ' if tls else ''}void *original_{name};" for name, (_, tls) in found.items()),
+            *(f"char {name}[16] __attribute__((aligned(16)));" for name in unknown),
+            *(offset if threads else []),
+            "static int fill(struct dl_phdr_info *info, size_t size, void *unused) {",
+            "    const char *file = strrchr(info->dlpi_name, '/');",
+            f'    if (strcmp(file ? file + 1 : info->dlpi_name, "{os.path.basename(self.path)}")) return 0;',
+            "    module = info->dlpi_tls_modid;",
+            *(f"    original_{name} = {places[tls].format(at)};" for name, (at, tls) in found.items()),
+            "    return 1;", "}",
+            "__attribute__((constructor)) static void find_original(void) { if (!dl_iterate_phdr(fill, 0)) abort(); }", ""])
+
+
+def compile_helpers(compiler, tool, original_path, path):
+    """The functions that decompiled code has for what C has no operator for: an object file, or None, and the
+    declaration of each by name. A unit has them before its first prototype, for itself only."""
+    try:
+        unit = decompile(tool, original_path)
+    except Unusable:
+        return None, {}
+    lines, first = unit.splitlines(), next(iter(split_functions(unit)), "")
+    end = next((k for k, line in enumerate(lines) if k and not lines[k - 1] and f"{first}(" in line and line.endswith(";")), 0)
+    with open(path + ".c", "w") as out:
+        # Headers of the compiler need the two words.
+        out.write("\n".join([*(line for line in lines[:end] if line.startswith("#include")), "#define static", "#define inline", *lines[:end], ""]))
+    done = subprocess.run([*compiler, "-c", "-fPIC", "-w", "-aux-info", path + ".h", "-o", path + ".o", path + ".c"], capture_output=True, text=True)
+    if done.returncode:
+        return None, {}
+    return path + ".o", {found[1]: found[0] for found in re.finditer(r"extern [^;]*?(\w+) \([^;]*\);", open(path + ".h").read())}
+
+
 def check_readable(target, tool, source, specs, build, trials, work, show_partial):
     """The same for the output of `fragments`, which takes liberties that `unit` does not. It has neither the
-    functions that one calls nor data of the program, so it uses those of the original if they have a name."""
+    functions that one calls nor data of the program, so it uses those of the original (see `Twin`), and the
+    helpers that a unit has."""
     tally, failures = collections.Counter(), []
     label = f"[{build}, {os.path.basename(source)}]"
     tag = f"{os.path.basename(source)[:-2]}-{build.replace(' ', '')}"
     original_path = os.path.join(work, f"{tag}.so")
     compiler, *flags = build.split()
-    subprocess.run([*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source], check=True)
+    command = [*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source]
+    compile_original(target, command, original_path, build)
+    outcomes = {}
+    twin, helpers = Twin(original_path, os.path.join(work, f"{tag}-twin.so")), None
     for spec in specs:
+        before = tally.copy()
         path = os.path.join(work, f"{tag}-{spec[0]}")
-        made = subprocess.run([tool, "--no-cache", "fragments", original_path, spec[0]], capture_output=True, text=True, timeout=60)
+        try:
+            made = subprocess.run([tool, "--no-cache", "fragments", original_path, spec[0]], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            made = subprocess.CompletedProcess([], 1, "", "it did not finish")
         text = made.stdout
         # Names that the output needs for itself come with the address behind them.
         shown = re.search(r"^// Function: (\w+) @", text, re.M)
         header = text[shown.end():].split("\n")[1] if shown else ""
         rename = [f"-D{shown[1]}={spec[0]}"] if shown and shown[1] != spec[0] else []
-        caller, renames = ("", []) if rename else as_c_calls(header)
+        caller, renames = ("", []) if rename else as_c_calls(header, spec[1])
         rename += renames
         open(path + ".c", "w").write(text + caller)
-        built = subprocess.run([*target.compiler("gcc"), "-O1", *target.flags, *rename, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c", original_path, "-lm"], capture_output=True, text=True)
+        rebuild = [*target.compiler("gcc"), "-O1", *target.flags, *rename, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
+        built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
+        missing, bare = sorted(set(re.findall(r"undefined reference to `(\w+)'", built.stderr))), []
+        if missing and not made.returncode:
+            found = {name: place for name in missing if (place := twin.find(name))}
+            unknown = [name for name in missing if name not in found and name.startswith("unknown_")]
+            rest = [name for name in missing if name not in found and name not in unknown and name != "thread_offset"]
+            if rest and not helpers:
+                helpers = compile_helpers([*target.compiler("gcc"), "-O1", *target.flags], tool, original_path, os.path.join(work, f"{tag}-helpers"))
+            if not rest or helpers[0]:
+                # Without a declaration, C takes a function to return an `int`.
+                bare = [name for name in rest if name in helpers[1] and not re.search(rf"^\s*extern\b.*\b{name}\(", text, re.M)]
+                open(path + ".twin.c", "w").write(twin.pointers(found, unknown, "thread_offset" in missing))
+                lines = [helpers[1][name] for name in bare] + ["intptr_t thread_offset(const char *);"] * ("thread_offset" in missing)
+                open(path + ".h", "w").write("\n".join(["#include <stdint.h>", *(f"struct {tag};" for tag in sorted(set(re.findall(r"struct (\w+)", " ".join(lines))))), *lines, ""]))
+                more = [*(f"-D{name}=(*original_{name})" for name in found), "-include", path + ".h", "-D_GNU_SOURCE", path + ".twin.c", *([helpers[0]] if rest else []), "-Wl,--no-as-needed"]
+                built = subprocess.run([*rebuild, *more, twin.path, "-lm"], capture_output=True, text=True)
         if made.returncode:
             message = f"{spec[0]}: bloodcomp failed: {made.stderr.strip()[-300:]}"
         elif built.returncode and "undefined reference" in built.stderr:
             tally["apart"] += 1
+            outcomes[spec[0]] = ("apart", "")
+            lacks = sorted(set(re.findall(r"undefined reference to `(\w+)'", built.stderr)))
+            failures.append(f"{label} left out: {spec[0]} needs {', '.join(lacks)}")
             continue
         elif built.returncode:
             message = f"{spec[0]} does not compile: {built.stderr[:300]}"
         else:
-            # The rest of the register means nothing if the output says that a function returns less.
-            narrow = {"bool": "u8", "uint8_t": "u8", "char": "i8", "uint16_t": "u16", "int16_t": "i16"}
-            kind = narrow.get(header.split()[0]) if header and spec[1][0] in "iu" else None
-            message = target.compare_one(original_path, path + ".so", (spec[0], kind or spec[1], spec[2]), trials)
+            message = target.compare_one(original_path, path + ".so", spec, trials)
         if not message:
             tally["same"] += 1
-        elif "UNMODELLED" in text or "Note:" in text or "unknown_" in text:
+        elif message == NOTHING:
+            tally["apart"] += 1
+            failures.append(f"{label} left out: {spec[0]}, {message}")
+        elif admits(text) or any(not twin.find(name) for name in re.findall(r"\bunknown_\w+", text)):
             tally["partial"] += 1
             if show_partial:
                 failures.append(f"{label} partial: {message}")
         else:
             tally["WRONG"] += 1
             failures.append(f"{label} {message}")
-    return tally, failures
+        outcomes[spec[0]] = (next(iter(tally - before)), message)
+        if bare and not built.returncode:
+            tally["bare"] += 1
+            if show_partial:
+                failures.append(f"{label} without declaration: {spec[0]} calls {', '.join(bare)}")
+    return tally, failures, dict(build=build, source=source, command=command, functions=outcomes)
 
 
 TARGETS = {
     "x86-64": Native,
-    "arm32": lambda: Arm("arm-linux-gnueabihf", "qemu-arm"),
-    "arm64": lambda: Arm("aarch64-linux-gnu", "qemu-aarch64"),
-    "i386": I386,
+    "arm32": lambda: Arm("arm-linux-gnueabihf", "qemu-arm", (32, 40)),
+    "arm64": lambda: Arm("aarch64-linux-gnu", "qemu-aarch64", (64, 183)),
 }
 
 
@@ -746,7 +946,7 @@ def main():
     parser.add_argument("--arch", choices=TARGETS, default="x86-64")
     parser.add_argument("--random", type=int, default=0, metavar="N", help="also test N randomly generated functions")
     parser.add_argument("--interfaces", type=int, default=0, metavar="N", help="also test N that hand each other numbers and small structures")
-    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=1, help="other generated functions, and other inputs for all")
     parser.add_argument("--only", help="names of functions to test, separated by commas")
     parser.add_argument("--builds", help="for example 'gcc -O2,clang -O0'")
     parser.add_argument("--trials", type=int, default=300)
@@ -754,12 +954,14 @@ def main():
     parser.add_argument("--show", type=int, default=60, metavar="N", help="list at most N functions")
     parser.add_argument("--keep", help="a directory for the compiled and decompiled files")
     parser.add_argument("--readable", action="store_true", help="check the output for reading, one function at a time")
+    parser.add_argument("--report", metavar="FILE", help="write there, as JSON, how each build was made and what came of each of its functions")
     # Tests this program itself: TOOL is a folder with C files to use in place of decompiled ones.
     parser.add_argument("--tool-is-source", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
     target = TARGETS[options.arch]()
     builds = options.builds.split(",") if options.builds else BUILDS
-    total, all_failures = collections.Counter(), []
+    trials = Trials(options.trials, options.seed, target.nan)
+    total, all_failures, report = collections.Counter(), [], []
     with tempfile.TemporaryDirectory() as temporary, concurrent.futures.ProcessPoolExecutor() as pool:
         work = options.keep or temporary
         os.makedirs(work, exist_ok=True)
@@ -785,32 +987,41 @@ def main():
             if found or outside or not elsewhere:
                 for is_outside, listed in ((False, found), (True, outside)):
                     specs[source, is_outside] = [s for s in listed if not options.only or s[0] in options.only.split(",")]
-        target.prepare(pool, work, specs, options.trials)
+        target.prepare(pool, work, specs, trials)
         jobs = []
         for build in builds:
             for source, is_outside in specs:
                 if is_outside:
                     continue
                 listed = specs[source, False]
-                check = (check_readable, target, options.tool, source, listed, build, options.trials, work, options.partial) if options.readable else (
-                    check_build, target, options.tool, source, listed, specs[source, True], build, options.trials, work, options.partial, options.tool_is_source)
+                check = (check_readable, target, options.tool, source, listed, build, trials, work, options.partial) if options.readable else (
+                    check_build, target, options.tool, source, listed, specs[source, True], build, trials, work, options.partial, options.tool_is_source)
                 jobs.append((build, pool.submit(*check)))
         for build in builds:
             tally = collections.Counter()
             for _, job in (j for j in jobs if j[0] == build):
-                counts, failures = job.result()
+                counts, failures, outcomes = job.result()
                 tally += counts
                 all_failures += failures
+                report.append(outcomes)
             total += tally
             print(f"{build:10}  {tally['same']:4} same  {tally['partial']:4} partial  {tally['WRONG']:4} WRONG")
     print(f"{'total':10}  {total['same']:4} same  {total['partial']:4} partial  {total['WRONG']:4} WRONG")
     if total["apart"]:
-        print(f"{total['apart']} functions need others, or data of the program, and were left out")
+        print(f"{total['apart']} functions were left out: they need what neither the original nor a unit has, or the original always crashed")
+    if total["bare"]:
+        print(f"{total['bare']} functions call helpers that they do not declare. Those were declared for them here")
     if total["calls"]:
         print(f"{total['calls']} calls, and {total['skipped']} trials left out because the original crashed or did not finish")
+    all_failures.sort(key=lambda failure: "] left out: " in failure)
     for failure in all_failures[:options.show]:
         print(failure)
+    if options.report:
+        with open(options.report, "w") as out:
+            json.dump(report, out)
     sys.exit(1 if total["WRONG"] else 0)
 
 
-main()
+# Not in the processes of the pool: from Python 3.14 on, these load this file again.
+if __name__ == "__main__":
+    main()

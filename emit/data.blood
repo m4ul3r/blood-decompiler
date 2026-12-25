@@ -105,16 +105,22 @@ pub fn plain_pointers(im: elf.Image) -> Vec<(u64, u64)> {
     if im.fixed.1 == 0 { return out }
     let size: u64 = if im.machine.is_32_bit() { 4 } else { 8 }
     for s in im.sections {
-        if !s.holds_variables || !s.in_file { continue }
+        if !(s.holds_variables || im.is_thread_image(s)) || !s.in_file { continue }
         let at = (size - s.addr % size) % size
         while at + size <= s.size {
             let value = if size == 8 { std.bytes.load_u64_le(im.bytes, s.offset + at) } else { im.code_address(im.word32(im.bytes, s.offset + at).to_u64()) }
             let has_moved = im.relocations.copied_at(value).is_some() || (im.is_code(value) && im.may_point_to(value))
-            if has_moved && !ends_text(im, s, at, value) { out.push((s.addr + at, value)) }
+            if has_moved && !ends_text(im, s, at, value) && !overlaps_marked(im, s.addr + at, size) { out.push((s.addr + at, value)) }
             at += size
         }
     }
     out
+}
+
+/// Whether the file itself says that one of the bytes at `addr` belongs to a pointer.
+priv fn overlaps_marked(im: elf.Image, addr: u64, size: u64) -> bool {
+    for k in 0..2 * size - 1 { if im.relocations.pointers.contains(addr.wrapping_add(k).wrapping_sub(size - 1)) { return true } }
+    false
 }
 
 priv fn is_text(byte: u64) -> bool { (byte >= 32 && byte < 127) || (byte >= 9 && byte <= 13) }
@@ -158,8 +164,8 @@ priv fn Layout.need(mut l: Layout, im: elf.Image, first: u64) {
 
 /// Assembly for the data at each address in `names` and all that it refers to. Functions that are
 /// not in `defined` become weak, so that the unit still links without them. If the unit `is_whole`,
-/// it also has the variables that only other files use.
-priv fn data_block(w: lift.World, move names: Map<u64, str>, defined: Set<str>, is_whole: bool) -> str {
+/// it also has the variables that only other files use. `has_threads` adds those that each thread has a copy of.
+priv fn data_block(w: lift.World, move names: Map<u64, str>, defined: Set<str>, is_whole: bool, has_threads: bool) -> str {
     let im: view elf.Image = w.image
     let exports: Vec<u64> = []
     let unused: Set<u64> = Set.new()
@@ -174,7 +180,8 @@ priv fn data_block(w: lift.World, move names: Map<u64, str>, defined: Set<str>, 
     slots.sort_by { a, b => a.0.cmp(b.0) }
     let islands = find_islands(w, names)
     let l = Layout { from: Vec.filled(im.sections.len(), std.u64.MAX), slots, names, exports, unused, islands }
-    if im.fixed.1 != 0 { return l.fixed_block(w, defined) }
+    let threads = if has_threads && im.thread_data is .Some(t) { l.thread_block(w, t, defined) } else { "" }
+    if im.fixed.1 != 0 { return "${l.fixed_block(w, defined)}$threads" }
     for at in l.names.keys() { if im.relocations.copied_at(at) is .None && !l.on_island(at) { l.need(im, at) } }
     let out = std.bytes.Bytes.new()
     // Where the last section ended. An address near there can belong to either one, so neighbors stay
@@ -194,8 +201,41 @@ priv fn data_block(w: lift.World, move names: Map<u64, str>, defined: Set<str>, 
         last = s.addr + s.size
     }
     l.write_islands(w, mut out)
-    if out.len() == 0 { return "" }
-    "__asm__(\n    \".pushsection .data\\n\"\n${std.bytes.Bytes.into_str(move out) ?? ""}    \".popsection\"\n);\n"
+    if out.len() == 0 { return threads }
+    "__asm__(\n    \".pushsection .data\\n\"\n${std.bytes.Bytes.into_str(move out) ?? ""}    \".popsection\"\n);\n$threads"
+}
+
+/// The variables that each thread has its own copy of. A program's are right below the thread pointer,
+/// so with the same size and alignment, each of them is where the code expects it.
+///
+/// Makes room for the data that they point to.
+priv fn Layout.thread_block(mut l: Layout, w: lift.World, t: elf.ThreadData, defined: Set<str>) -> str {
+    let slots = [s for s in l.slots if s.0 >= t.addr && s.0 < t.addr + t.file_size]
+    for (_, to) in slots { if !w.is_function(to) { l.need(w.image, to) } }
+    let out = std.bytes.Bytes.new()
+    line(mut out, ".balign ${if t.align == 0 { 1u64 } else { t.align }}")
+    line(mut out, "thread_data:")
+    for (at, size, name) in t.names {
+        line(mut out, ".globl $name")
+        line(mut out, ".type $name, ${mark(w)}tls_object")
+        line(mut out, ".size $name, $size")
+        line(mut out, ".set $name, thread_data + $at")
+    }
+    let weak: Set<str> = Set.new()
+    if t.file_size > 0 && w.image.bytes_at(t.addr) is .Some(bytes) && bytes.len() >= t.file_size {
+        let at: u64 = 0
+        for (slot, to) in slots {
+            let start = slot - t.addr
+            if start < at || start + w.convention.bytes() > t.file_size { continue }
+            push_bytes(bytes[at..start], mut out)
+            line(mut out, "${address_directive(w.image.machine)} ${l.reference(w, to, defined, mut weak)}")
+            at = start + w.convention.bytes()
+        }
+        push_bytes(bytes[at..t.file_size], mut out)
+    }
+    if t.size > t.file_size { line(mut out, ".zero ${t.size - t.file_size}") }
+    for name in weak.items_view() { line(mut out, ".weak $name") }
+    "__asm__(\n    \".pushsection .tdata,\\\"awT\\\",${mark(w)}progbits\\n\"\n${std.bytes.Bytes.into_str(move out) ?? ""}    \".popsection\"\n);\n"
 }
 
 /// The data of a program that is linked at a fixed place, in sections of their own that `link_flags`
@@ -220,11 +260,13 @@ priv fn Layout.fixed_block(mut l: Layout, w: lift.World, defined: Set<str>) -> s
     "__asm__(\n${std.bytes.Bytes.into_str(move out) ?? ""});\n// Stops if the link options were left out.\nstatic void __attribute__((constructor(101))) check_layout(void) {$checks }\n"
 }
 
-/// The options for `gcc` that keep the data of such a program where it was, and the new code away
-/// from it.
+/// The options for `gcc` that keep the data of such a program where it was, and the new code behind it. Segments
+/// without data do not count: a core file has one at the very top of memory.
 pub fn link_flags(im: elf.Image) -> str {
     let step: u64 = 0x100_0000
-    let out = "-no-pie -Wl,-Ttext-segment=0x${elf.hex((im.fixed.1 / step + 2) * step)}"
+    let end: u64 = 0
+    for s in im.sections { if s.holds_variables { end = std.num.max(end, s.addr.saturating_add(s.size)) } }
+    let out = "-no-pie -Wl,-Ttext-segment=0x${elf.hex((end / step + 2).saturating_mul(step))}"
     for k in 0..im.sections.len() { if im.sections[k].holds_variables { out.push(",--section-start=.data_$k=0x${elf.hex(im.sections[k].addr)}") } }
     out
 }
@@ -283,6 +325,8 @@ priv fn Layout.section(l: Layout, w: lift.World, k: u64, defined: Set<str>, mut 
             next_label += 1
         }
         let stop = end
+        // In a damaged file, two pointers can share bytes.
+        while next_slot < l.slots.len() && l.slots[next_slot].0 < at { next_slot += 1 }
         if next_slot < l.slots.len() && l.slots[next_slot].0 == at && at + size <= stop {
             // Code can use an address in the middle of a pointer, counting from there to elsewhere.
             while next_label < labels.len() && labels[next_label] < at + size {
