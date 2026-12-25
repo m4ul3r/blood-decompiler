@@ -351,6 +351,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   seen. Where the code before a label runs into it, the source mostly has that code once as well (18 of 21 such
   places in DecBench's sample, counted by the returns of the source's graph), so those jumps stay.
   `unit` and code without optimization (`Func.is_plain`) keep their jumps.
+- A jump table starts at 0, so a compiler subtracts the smallest case first. Where several paths do that before they get to
+  the `switch`, as in front of a loop and at its end, `ir/labels` lets the paths bring the number itself and adds the constant
+  to the cases, in the width of the sum. Only if nothing else needs the sum, or there would be two variables.
 - On ARM64 the first argument arrives in the register for results, so `return a` and no result can be the same
   code. `unit` then returns the argument, but only if no number can be the result: one in `v0` may have
   another use as well. A constant that also fills the upper half of `v0` is part of a vector, not a number.
