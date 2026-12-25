@@ -230,11 +230,14 @@ static uint64_t call(void *function, struct kind result, const struct registers 
     progress->calls++;
     if (result.class == 'f' && result.bits == 32) {
         float real = ((returns_single)function)(PASS(r));
+        // Which "not a number" it is depends on the order of operands, which C leaves open.
+        if (real != real) real = __builtin_nanf("");
         uint32_t bits;
         memcpy(&bits, &real, sizeof bits);
         value = bits;
     } else if (result.class == 'f') {
         double real = ((returns_real)function)(PASS(r));
+        if (real != real) real = __builtin_nan("");
         memcpy(&value, &real, 8);
     } else value = ((returns_whole)function)(PASS(r));
     *text = 0;
