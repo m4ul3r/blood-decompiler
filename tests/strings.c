@@ -48,6 +48,7 @@ static const uint8_t ten[16] = { 10, 0, 0, 1 };
 KEEP int same_bytes(const uint8_t *a, const uint8_t *b) { for (int i = 0; i < 16; i++) if (a[i] != b[i]) return 0; return 1; }
 //@ i32 is_ten u8*
 int is_ten(uint8_t *a) { a[0] = 10; a[1] = a[2] = 0; a[3] = 1; for (int i = 4; i < 16; i++) a[i] = 0; return same_bytes(a, ten); }
+// The readable output of this one and of `to_the_end` is still wrong: three letters are a text whatever the callee does.
 static const char gaps[8] = { 'a', 'b', 'c', 0, 'd', 0, 0, 'e' };
 //@ i64 zeros_in_table i64
 int64_t zeros_in_table(int64_t a) { return weigh_zeros(gaps, 8) + a; }

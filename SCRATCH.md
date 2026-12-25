@@ -40,9 +40,12 @@ evidence of a record. These are reading aids, not a promise of recompilation on 
 
 On PE files, `funcs`, `disasm`, `signatures`, `structs`, `ir` and `decompile` look for
 the CodeView file name and then `IMAGE.pdb` alongside `IMAGE.exe` or `IMAGE.dll`. The
-build machine's directories are ignored. The GUID and age must match. A bad automatic
+build machine's directories are ignored. The GUID and the age of the DBI stream must match. A bad automatic
 match warns and falls back to normal analysis; an explicit `--pdb PATH` fails instead.
 `--no-pdb` disables the search. No symbol server or Windows installation is needed.
+A parameter gets a name from the PDB only if its register or its type shows which one it is: Microsoft's compiler lists
+those that nothing uses last. Otherwise it keeps its number. Clang lists them in the order of the source, so there the
+position is enough.
 
 The reader follows unchanged pointers across direct calls and returns. Compatible field
 observations can therefore give a wrapper and its callees one shared record. Passing the
@@ -69,7 +72,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
-| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `texts` (which addresses are those of texts), `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
+| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `tables` (addresses that are more than those of texts), `texts` (parameters that are texts up to the zero), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
 | `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
 
@@ -251,15 +254,23 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `blsi`, `blsmsk` and `bzhi`, sign and parity after `bextr`, `bsf`, `bsr`, `tzcnt` and `lzcnt`, and everything but
   carry and zero after `bt` and its relatives are not traced, even where one processor sets them in a known way:
   another one does not.
+- `bsf` and `bsr` leave the register alone if the source is zero. Clang and rustc count on that and put the answer for
+  zero there first. The output only says so if the function has put something there itself (`Lifter.kept_without_bits`),
+  and, for reading, if that is a number or nothing in the same block has looked at it since. Otherwise the instruction
+  comes from `__builtin_clz(x)`, whose result for zero C leaves open. In a loop, both only show once all of it is lifted
+  (`Lifter.decide_scans`). Nor is there anything to say where each way to it rules a zero out (`is_set_in`).
 - `decompile` is for reading and may guess that data is text. `unit` is exact: it keeps data byte for
   byte, in assembly, with labels, and leaves in `rax` what the original does.
-- Whether an address is a text, the bytes there do not say: small numbers and tables can look like one. `emit/texts`
-  follows each address, and each parameter, through the code and across calls. The address stays if the program needs
-  the place: it compares or subtracts the address, picks an element by an index that can be larger than
-  the text, or reads past its end. A function reads up to a zero if the library or a format says so, or if its loop
-  cannot come back to a load of a byte that was a zero (`Reader.stops_at_zero`). Only then a text of one or two letters,
-  or none, is a literal as an argument, and only if more text is next to it (`emit/data.short_text_at`), also at the end
-  of a longer text, where the linker puts those. The type `char *` is no evidence: bytes that are only copied get it, too.
+- That guess goes by the bytes, and a table can begin like a text. So an address shows as itself, in all functions, once
+  one of them shows that there is more than a text (`emit/tables`): it adds an index that can be larger than the text,
+  goes on by several bytes in each round of a loop, loads a number that ends behind the text, or compares the address
+  with another one or subtracts them. What a function does with an address that it gets does not count yet: in
+  `sum("word", (char *)g_2008)`, the second one can be the end of the first.
+- An argument of one letter or none is a literal only if the callee reads a text there: a library function or a format says
+  so, or a function of the file hands it to one of these, or gets a longer text in another call (`emit/texts`). That
+  function must not do anything else with the address: no store, no return, no index, no loop over the bytes, no
+  comparison with another address. A loop is no evidence, wherever it ends. Texts of two letters also count where they
+  stand among others, as `World.clear_text_at` has it.
 - `unit` declares everything it reads through pointers `volatile` and keeps loads in their order
   (`Func.keeps_order`). Another thread or a signal handler may change memory between two reads, and
   then the C compiler must not merge them. This costs 0 to 30 % of the speed.
@@ -286,7 +297,26 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - What a call leaves in a register that holds no result is unknown. Where ways through the function meet, it
   only counts if an instruction has moved it: a path that needs it otherwise does not exist.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
-  into the same function, and a note says so.
+  into the same function, and a note says so. The width of a byte, a shift and a mask limit the index, but are no
+  check: compilers leave out entries for values that do not occur. If a table has no entry for the lowest of those that are left, it
+  starts where entries begin to lead into the function. An entry in the middle of another function counts if the code there
+  goes on in this one (`leads_back`: a rare case that GCC moved away, in a stripped file), or if that is so for another entry in
+  the same function (`pieces_of`). It also counts if a later entry is ours; then the note stays, since more cases do less harm than missing ones. The start of a function speaks for no entry before it.
+  The table ends with the last entry that counts, and has the note if some are left. With any limit, an
+  entry of a table of distances may also lead to the start of another function, which the case calls (GCC moves a call
+  of `abort` there). A table whose first entry that is not empty is a function belongs to a call, also if that is
+  this one, unless some entry leads into the middle of this one. A store between the check and a reload of the index only counts if
+  `ir/alias` says that it can reach the place.
+- Copies of one jump share a `switch` if they read the same entries of one table through the same registers,
+  whatever the size of the table (`Hints.copies`). Tables with an entry for each byte do so at once, because no
+  entry can be missing there; if the index gets more values than a byte has later (`has_byte`), they stop. Others do so once a round of lifting shows nothing new: before, some of
+  the ways to a jump are missing, and its range is too small. Without that, an interpreter with a jump at the end of each
+  instruction has a `switch` of all instructions in each of them. A shared jump that has lost its index, or reads two tables
+  then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump.
+- i386: `call` of the next instruction with a `pop` right behind it sets the register and leaves the stack alone,
+  since nothing keeps what is below the stack pointer. The base of the global tables that position-independent
+  code stores on the stack is private like a control word of the x87 unit (`Lifter.private`), so it stays a
+  variable above an array whose address is passed on.
 - To take something else for a function cuts the one around it in two, which is worse than to miss one. For
   `cfg/discover`, only calls, the startup code and what the file says are certain. Any other address is judged by what
   the code does with it, or with the table that holds it (`cfg/follow`). If it jumps there, or takes the length of the
@@ -343,6 +373,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   can also be that of a parameter, as in `f(int a, int b) { g(&b); }`, and on i386 no prologue tells them apart. It counts
   as a list if the function goes through it in a loop or stores the address, if callers pass more words than it uses by
   themselves, or if it saves registers that it has no other use for (`find_variadic_in_a_row`).
+- Where a function hands on its last named argument together with that list, the former counts as a format, but only if the
+  function that gets them can read one (`World.reads_format`): it compares a character with `%` or has one looked for, or it
+  hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
+  finished function (`World.find_formats`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
+  guess: nothing says how many words it takes. So such calls can still show words that are no arguments.
+- What a call left in a register is no result if it only fills the stack before another call for i386, or the rest of a
+  register of which a part is new (`World.is_used_here`).
 - Under AAPCS32, a number of 64 bits starts at an even register or word, and the one before that may never be
   set. The arguments of a call only go on after it if the code stored more for this very call
   (`Outgoing.stored`), because what earlier calls got is still on the stack.
@@ -482,10 +519,6 @@ proves correct behavior. For timing and peak memory, run one input per process.
   also happens to what `__aeabi_ldivmod` and similar helpers return.
 - Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
-- Text with zeros inside that a function only stores shows as its first part, if that has three letters or more: `f("abc", 7)`
-  for `f("abc\0def", 7)`. Where the function reads it, or a library function gets the number of bytes, it is an address.
-- A short text stays an address (`(char *)g_336e9`) where nothing reads it up to the zero: in a variable, a store, a
-  result, among the arguments that a function of the file takes after a format, or for a function called by a pointer.
 - On MIPS32 and Windows x64, the area where a function keeps the arguments that came in registers shows as
   `__builtin_frame_address(0) + N`. A C compiler for MIPS has something else there, so such functions can crash when they
   are rebuilt, most of all those without optimization.
