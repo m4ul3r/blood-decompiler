@@ -65,7 +65,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `dwarf/` | Source prototypes and layouts from embedded debug info |
 | `pdb/` | Native MSF 7, procedure and public symbols, CodeView types and field lists |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
-| `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `memory`, `alias` and `clobber` (which writes each load can see) |
+| `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `switches` (tests that were a `switch`), `memory`, `alias` and `clobber` (which writes each load can see) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
@@ -281,6 +281,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the stack. Otherwise it is a part that GCC moved away (`.cold`): a jump there leaves the stack as it is. If nothing
   refers to the code at all, it has to be at a multiple of 16 behind filler, of the kind that the program has between
   its functions, with no jump through a table before it.
+- Processors without long branches (`has_long`, Cortex-M0) use `bl` for jumps that go far, after a function has saved
+  `lr`. The target is a label if the code there takes more from the stack than it put there (`lift.is_part_arm32`).
+  Never take a function for one, or the code after each call of it is lost without a note: data behind a call that
+  never returns can decode as such code, so one path that leaves the stack as it was is enough to keep it a function.
+  What is found changes what else counts as code, so `find_modes` searches again until there are no more labels, up to
+  five times. `Image.far_jumps` has the jumps.
 - The x87 register stack is resolved while lifting, so `st(i)` is an ordinary variable. The control
   word is followed through loops; where it stays unknown, the instruction has no model.
 - `abi.Convention` says how the machines differ: registers, what calls keep, where arguments go. Code
@@ -311,6 +317,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   on the stack, and takes the address of the first one. A structure that arrives in registers and on the
   stack looks the same and works the same. The end of a local array can be there, too, but loops only
   compare with that or walk down from it.
+- On i386, MIPS32 and Windows x64, all arguments are in a row as well (`Convention.is_in_a_row`), but the address of one
+  can also be that of a parameter, as in `f(int a, int b) { g(&b); }`, and on i386 no prologue tells them apart. It counts
+  as a list if the function goes through it in a loop or stores the address, if callers pass more words than it uses by
+  themselves, or if it saves registers that it has no other use for (`find_variadic_in_a_row`).
 - Under AAPCS32, a number of 64 bits starts at an even register or word, and the one before that may never be
   set. The arguments of a call only go on after it if the code stored more for this very call
   (`Outgoing.stored`), because what earlier calls got is still on the stack.
@@ -344,6 +354,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   part of the loop's condition. What is in a register where two paths meet is one `?:`, because a variable that both
   set is stored twice. Some things look the same all the same: `return a ? b : c` and two returns, `if (a && b)` and two
   `if`s, `a` and `a != 0`.
+- With few cases, or numbers far apart, a compiler turns a `switch` into tests: `==`, `<` to halve what is left, and
+  bits of a mask for cases with the same code. `ir/switches` does not know these forms. It follows numbers through all
+  tests of one value and sees where they come out, each number next to a constant and one between any two of them. What
+  does not only depend on where the number lies, as a bit of a mask, has to be asked for every number.
+- Tests in a row can also be `if`s. In unoptimized code, all tests of a `switch` come before all of its cases. In
+  optimized code, GCC starts with the number in the middle, then halves what is left with `<` for the same number, and
+  both compilers look into masks. What shows none of this stays as `if`s. Clang makes a `switch` of `if`s itself, so
+  with up to three numbers its code is the same for both.
 - `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. On ARM, so are
   `return a` and `return` for the first argument. Such a function only returns nothing if there are callers and none
   of them looks. Dropping a result is worse than showing one too many.
@@ -419,5 +437,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   also happens to what `__aeabi_ldivmod` and similar helpers return.
 - Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
+- On MIPS32 and Windows x64, the area where a function keeps the arguments that came in registers shows as
+  `__builtin_frame_address(0) + N`. A C compiler for MIPS has something else there, so such functions can crash when they
+  are rebuilt, most of all those without optimization.
+- A structure for a call that `rep movs` copies has a note if the number of words comes from memory, as with GCC at `-Os`
+  and Clang at `-O0`.
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
