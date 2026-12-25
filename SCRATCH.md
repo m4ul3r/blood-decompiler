@@ -414,6 +414,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On ARM64, a vector register is a number, the lower half of one with 128 bits, or eight bytes. It
   counts as a whole one if a function made both halves or uses both, not if it passes them on:
   functions that call each other in circles would convince each other.
+- Units for i386 begin with a pragma for the arithmetic of SSE, whatever the original used. What the x87 unit calculated is
+  written as `long double`, and all other numbers have the precision of their type. With its defaults, `gcc -m32` would
+  calculate those with 64 bits, and the last bits would differ. Clang ignores the pragma and needs `-msse2`.
 - ARM64 units need `-fsigned-char -ffp-contract=off`, which their first lines say, too.
 - Nodes that nothing needs become 0, so nothing may find them by their old content (`Func.forget`).
 - Walks over expressions have to visit each node once. They are graphs, and grow exponentially when

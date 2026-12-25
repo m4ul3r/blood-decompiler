@@ -30,14 +30,22 @@ MACHINES = {
 }
 
 
+# The same for one whose programs run here.
+OWN = {3: ["-m32"]}
+
+
 def capture(*command):
     return subprocess.run(command, capture_output=True, text=True, errors="replace")
 
 
-def machine_of(path):
-    """The entry of `MACHINES` for the file, or None if it is for this machine."""
+def number_of(path):
     with open(path, "rb") as f:
-        return MACHINES.get(int.from_bytes(f.read(20)[18:20], "little"))
+        return int.from_bytes(f.read(20)[18:20], "little")
+
+
+def machine_of(path):
+    """The entry of `MACHINES` for the file, or None if its programs run on this machine."""
+    return MACHINES.get(number_of(path))
 
 
 def write_versions(path, out):
@@ -80,7 +88,7 @@ def build(bloodcomp, path, out, machine, root):
     if not is_program and write_versions(path, out + ".versions"):
         kind.append(f"-Wl,--version-script={out}.versions")
     needed = [f"-l:{name}" for name in re.findall(r"NEEDED.*\[(.+)\]", dynamic) if not name.startswith(("libc.so", "libm.so", "ld-linux"))]
-    compiler = ["gcc"]
+    compiler = ["gcc", *OWN.get(number_of(path), [])]
     if machine:
         # Libraries that those of the program need are only in `root`.
         places = [os.path.join(root, "usr/lib", machine[0]), os.path.join(root, "usr/lib")]
