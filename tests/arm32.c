@@ -146,3 +146,33 @@ int32_t negative_cases(int32_t k, int32_t a) {
     default: return k;
     }
 }
+
+// The table would start below address 0, or far behind the end of the program.
+//@ i32 high_cases u16 i32
+int32_t high_cases(uint16_t k, int32_t a) {
+    switch (k) {
+    case 65529: return a * 3;
+    case 65530: return a ^ 77;
+    case 65531: return a - 9;
+    case 65532: return a | 5;
+    case 65533: return a & 1000;
+    case 65534: return ~a;
+    case 65535: return a / 7;
+    default: return k;
+    }
+}
+
+static volatile int32_t far_start = 0x40081230;
+//@ i32 far_cases i32 i32
+int32_t far_cases(int32_t k, int32_t a) {
+    switch (far_start + (k & 15)) {
+    case 0x40081230: return a * 3;
+    case 0x40081231: return a ^ 77;
+    case 0x40081232: return a - 9;
+    case 0x40081233: return a | 5;
+    case 0x40081235: return a & 1000;
+    case 0x40081236: return ~a;
+    case 0x40081239: return a / 7;
+    default: return k;
+    }
+}
