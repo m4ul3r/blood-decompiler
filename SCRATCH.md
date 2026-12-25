@@ -263,9 +263,21 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Func.keeps_order`). Another thread or a signal handler may change memory between two reads, and
   then the C compiler must not merge them. This costs 0 to 30 % of the speed.
 - The first lines of a unit say how to compile it: `-fno-strict-overflow
-  -fno-delete-null-pointer-checks -fno-strict-aliasing`, and for programs with a fixed address the
+  -fno-delete-null-pointer-checks -fno-strict-aliasing -fno-builtin`, and for programs with a fixed address the
   link options. Nothing marks the addresses in the data of those, so the data has to stay in place.
+- `-fno-builtin` is there because of a defect of GCC (13.3 and 16.2): it takes a string whose address was kept in an
+  `int64_t s28[1]` for one inside that array, so `strlen` gives at most 7. Without the `volatile` in the declarations
+  of a unit, `strcmp`, `strchr` and `sprintf` are folded the same way, so the flag is not just for `strlen`.
+  With the flag, Clang no longer knows that `setjmp` returns twice, so the declarations of such functions say it
+  (`RETURNS_TWICE` in `emit/expr`).
+- Where the stack pointer is rounded down to more than its usual alignment, the array `frame` gets that alignment, and
+  each place in it stays a fixed one. Any other address that code rounds that far is computed when the program runs
+  (`Lifter.rounded_place`), because it can be anywhere in an array of the function. The trackers in `lift/*frame` have
+  the same rule, and `frame` then starts at the lowest place that the stack pointer has.
 - Units include no library headers, because programs define functions with the names those declare.
+- `fragments` starts with the definitions of the helpers that its functions use, the same as in a unit
+  (`helper_definitions` in `emit/unit`). Two kinds need the whole file and are only declared, with what they compute:
+  the distance of a thread's variable, and what an exception leaves behind (`DECLARED`).
 - Code without a purpose does not survive a compiler. That argument decides what is an argument, a
   result or an outgoing stack slot, except where an instruction may be there for its flags.
 - Callers decide what a function returns, and how many words it takes on the stack. Its own code counts if nobody
@@ -285,7 +297,26 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - What a call leaves in a register that holds no result is unknown. Where ways through the function meet, it
   only counts if an instruction has moved it: a path that needs it otherwise does not exist.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
-  into the same function, and a note says so.
+  into the same function, and a note says so. The width of a byte, a shift and a mask limit the index, but are no
+  check: compilers leave out entries for values that do not occur. If a table has no entry for the lowest of those that are left, it
+  starts where entries begin to lead into the function. An entry in the middle of another function counts if the code there
+  goes on in this one (`leads_back`: a rare case that GCC moved away, in a stripped file), or if that is so for another entry in
+  the same function (`pieces_of`). It also counts if a later entry is ours; then the note stays, since more cases do less harm than missing ones. The start of a function speaks for no entry before it.
+  The table ends with the last entry that counts, and has the note if some are left. With any limit, an
+  entry of a table of distances may also lead to the start of another function, which the case calls (GCC moves a call
+  of `abort` there). A table whose first entry that is not empty is a function belongs to a call, also if that is
+  this one, unless some entry leads into the middle of this one. A store between the check and a reload of the index only counts if
+  `ir/alias` says that it can reach the place.
+- Copies of one jump share a `switch` if they read the same entries of one table through the same registers,
+  whatever the size of the table (`Hints.copies`). Tables with an entry for each byte do so at once, because no
+  entry can be missing there; if the index gets more values than a byte has later (`has_byte`), they stop. Others do so once a round of lifting shows nothing new: before, some of
+  the ways to a jump are missing, and its range is too small. Without that, an interpreter with a jump at the end of each
+  instruction has a `switch` of all instructions in each of them. A shared jump that has lost its index, or reads two tables
+  then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump.
+- i386: `call` of the next instruction with a `pop` right behind it sets the register and leaves the stack alone,
+  since nothing keeps what is below the stack pointer. The base of the global tables that position-independent
+  code stores on the stack is private like a control word of the x87 unit (`Lifter.private`), so it stays a
+  variable above an array whose address is passed on.
 - To take something else for a function cuts the one around it in two, which is worse than to miss one. For
   `cfg/discover`, only calls, the startup code and what the file says are certain. Any other address is judged by what
   the code does with it, or with the table that holds it (`cfg/follow`). If it jumps there, or takes the length of the
@@ -342,6 +373,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   can also be that of a parameter, as in `f(int a, int b) { g(&b); }`, and on i386 no prologue tells them apart. It counts
   as a list if the function goes through it in a loop or stores the address, if callers pass more words than it uses by
   themselves, or if it saves registers that it has no other use for (`find_variadic_in_a_row`).
+- Where a function hands on its last named argument together with that list, the former counts as a format, but only if the
+  function that gets them can read one (`World.reads_format`): it compares a character with `%` or has one looked for, or it
+  hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
+  finished function (`World.find_formats`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
+  guess: nothing says how many words it takes. So such calls can still show words that are no arguments.
+- What a call left in a register is no result if it only fills the stack before another call for i386, or the rest of a
+  register of which a part is new (`World.is_used_here`).
 - Under AAPCS32, a number of 64 bits starts at an even register or word, and the one before that may never be
   set. The arguments of a call only go on after it if the code stored more for this very call
   (`Outgoing.stored`), because what earlier calls got is still on the stack.
@@ -486,9 +524,5 @@ proves correct behavior. For timing and peak memory, run one input per process.
   are rebuilt, most of all those without optimization.
 - A structure for a call that `rep movs` copies has a note if the number of words comes from memory, as with GCC at `-Os`
   and Clang at `-O0`.
-- `fragments` does not declare the helpers for vectors, x87 and most other instructions (`.Packed` and `.Helper`
-  in `emit/expr`), so as C they return an `int`. `roundtrip.py --readable` declares them and counts the functions:
-  about 210 of 3,800 on x86-64 and 190 of 3,500 on ARM64. It leaves out functions that need a helper which the unit of
-  the same library does not use (`early_rem_u32`).
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
