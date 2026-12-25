@@ -158,8 +158,6 @@ int32_t uses_mixer(int32_t x, int32_t y, uint8_t k) {
     w = mixer(w, adder(v.a, y));
     return adder(w.a * 7 + w.b * 3, w.c ^ v.c);
 }
-//@ i32 ends_with_pointer i32 i32
-int32_t ends_with_pointer(int32_t x, int32_t y) { struct words w = makers[1](x, y); return adder(w.a + w.b, w.c); }
 //@ i32 loops_makers i32 u8
 int32_t loops_makers(int32_t x, uint8_t n) { int32_t sum = 0; for (int32_t k = 0; k < (n & 15); k++) { struct words w = makers[k & 1](x, sum); sum = adder(sum, w.a ^ w.c); } return sum; }
 
@@ -172,6 +170,14 @@ int32_t loops_makers(int32_t x, uint8_t n) { int32_t sum = 0; for (int32_t k = 0
 APART TAKES_ALL int32_t triples(int32_t x) { return x * 3 + 1; }
 //@ i32 uses_triples i32
 int32_t uses_triples(int32_t x) { return triples(x) - triples(x ^ 5); }
+TAKES_ALL int32_t (*volatile tripler)(int32_t) = triples;
+//@ i32 uses_tripler i32 i32
+int32_t uses_tripler(int32_t x, int32_t y) { return tripler(x) + adder(x, y) + tripler(y); }
+// It returns its argument, and what it leaves alone there stays as it was.
+int32_t sets_second = 1;
+APART TAKES_ALL int32_t *may_set(int32_t *p) { if (sets_second) p[1] = 7; return p; }
+//@ i32 uses_may_set i32 i32
+int32_t uses_may_set(int32_t x, int32_t y) { int32_t two[2] = { x, y }; sets_second = x & 1; int32_t *p = may_set(two); return p[0] * 3 + p[1]; }
 
 // Numbers come back in the x87 unit. Through a pointer, only what the code does with them shows that a call returns one.
 APART double blends(double a, int32_t k, double b) { return a * k + b; }
@@ -222,3 +228,23 @@ uint64_t scales_wide_unsigned(uint64_t a, uint64_t b, uint64_t d) {
     return low ^ high * 3;
 }
 #endif
+
+//@only i386
+// Other machines return these structures in two registers. There, the output loses the second one where only an unknown
+// function gets it or hands it on.
+//@ i32 ends_with_pointer i32 i32
+int32_t ends_with_pointer(int32_t x, int32_t y) { struct words w = makers[1](x, y); return adder(w.a + w.b, w.c); }
+
+// A function that hands the address for its result on to one behind a pointer.
+struct source { struct words (*get)(struct source *self, int32_t k); int32_t base; };
+APART struct words gets_words(struct source *self, int32_t k) { return (struct words){ self->base + k, self->base - k, k }; }
+struct source some_source = { gets_words, 40 };
+struct source *volatile current_source = &some_source;
+APART struct words forwards_words(struct source *from, int32_t k) { return from->get(from, k); }
+//@ i32 uses_forwarded i32 i32
+int32_t uses_forwarded(int32_t x, int32_t k) { struct words w = forwards_words(current_source, x); return w.a + w.b * 3 + w.c * 5 + k; }
+// Functions of both kinds in turn, which only the end tells apart if the stack is not kept at a multiple of 16.
+APART int32_t follows(int32_t x) { return x + 1; }
+int32_t (*volatile follower)(int32_t) = follows;
+//@ i32 mixes_kinds i32 i32
+int32_t mixes_kinds(int32_t x, int32_t y) { struct words w = makers[0](x, y); int32_t r = follower(w.a); w = makers[1](r, w.b); return adder(w.a, w.c) + follower(w.b); }
