@@ -69,7 +69,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
-| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
+| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `texts` (which addresses are those of texts), `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
 | `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
 
@@ -253,12 +253,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   another one does not.
 - `decompile` is for reading and may guess that data is text. `unit` is exact: it keeps data byte for
   byte, in assembly, with labels, and leaves in `rax` what the original does.
-- Bytes that are one or two letters and a zero, or only a zero, say little: small numbers look the same. The linker
-  also puts such a text at the end of a longer one, so no zero comes before it. Readable output therefore shows
-  them as a literal only where a call passes the address for a `char *` (`emit/data.short_text_at`,
-  `Printer.text_argument`), and other text is next to it. The address stays if the next argument is a larger number,
-  because the callee may read on behind the zero (`lua_pushlstring(L, "[\0-\x7F...", 14)`), and if the function also
-  has the text that this one is the end of, because it may walk from one address to the other.
+- Whether an address is a text, the bytes there do not say: small numbers and tables can look like one. `emit/texts`
+  follows each address, and each parameter, through the code and across calls. The address stays if the program needs
+  the place: it compares or subtracts the address, picks an element by an index that can be larger than
+  the text, or reads past its end. A function reads up to a zero if the library or a format says so, or if its loop
+  cannot come back to a load of a byte that was a zero (`Reader.stops_at_zero`). Only then a text of one or two letters,
+  or none, is a literal as an argument, and only if more text is next to it (`emit/data.short_text_at`), also at the end
+  of a longer text, where the linker puts those. The type `char *` is no evidence: bytes that are only copied get it, too.
 - `unit` declares everything it reads through pointers `volatile` and keeps loads in their order
   (`Func.keeps_order`). Another thread or a signal handler may change memory between two reads, and
   then the C compiler must not merge them. This costs 0 to 30 % of the speed.
@@ -481,10 +482,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   also happens to what `__aeabi_ldivmod` and similar helpers return.
 - Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
-- Text with zeros inside that a function gets along with its length shows as its first part, if that has three
-  letters or more: `f("abc", 7)` for `f("abc\0def", 7)`. A number behind a longer text is too often something else.
-- A short text stays an address (`(char *)g_336e9`) where no call says that it is one: in a variable, a store, a
-  result, or among the arguments that a function of the file takes after a format.
+- Text with zeros inside that a function only stores shows as its first part, if that has three letters or more: `f("abc", 7)`
+  for `f("abc\0def", 7)`. Where the function reads it, or a library function gets the number of bytes, it is an address.
+- A short text stays an address (`(char *)g_336e9`) where nothing reads it up to the zero: in a variable, a store, a
+  result, among the arguments that a function of the file takes after a format, or for a function called by a pointer.
 - On MIPS32 and Windows x64, the area where a function keeps the arguments that came in registers shows as
   `__builtin_frame_address(0) + N`. A C compiler for MIPS has something else there, so such functions can crash when they
   are rebuilt, most of all those without optimization.
