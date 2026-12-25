@@ -275,6 +275,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   function must not do anything else with the address: no store, no return, no index, no loop over the bytes, no
   comparison with another address. A loop is no evidence, wherever it ends. Texts of two letters also count where they
   stand among others, as `World.clear_text_at` has it.
+  Not every `const char *` of the C library is a text that is only read: `strtol` says where it stopped, and `argz_count`,
+  `mq_send`, `re_search` and others get a length (`length_argument`, `needs_more`). If the library gets new ones, look there.
 - Loads from the linker's table of addresses (`.got`) turn into the addresses, also if the slot only shows once all of a
   loop is known, or if the code chooses between slots (`lift/slot_loads`). A unit only has the table itself if the address
   of a slot is left over somewhere (`emit/data.data_sections`). A slot in memory that stays writable is a constant until
