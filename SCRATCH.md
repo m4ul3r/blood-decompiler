@@ -333,6 +333,6 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Silent errors on 32-bit ARM, found with `tests/calls.c` after its `long` became `long long`: a function with fixed
   arguments and a structure that starts in `r3` looks variadic, and its callers then pass too little
   (`structure_by_value`); arguments on the stack below an array of variable size overlap it (`below_array`, also on
-  Cortex-M); and a `double` that a helper of the compiler leaves in `r0` and `r1` can lose its upper half (`width_of`).
+  Cortex-M); and the table of a `switch` with large numbers can be looked for in the wrong place (`far_cases`).
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
