@@ -183,6 +183,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   too many are harmless, missing ones are not.
 - `decompile` is for reading and may guess that data is text. `unit` is exact: it keeps data byte for
   byte, in assembly, with labels, and leaves in `rax` what the original does.
+- Bytes that are one or two letters and a zero, or only a zero, say little: small numbers look the same. The linker
+  also puts such a text at the end of a longer one, so no zero comes before it. Readable output therefore shows
+  them as a literal only where a call passes the address for a `char *` (`emit/data.short_text_at`,
+  `Printer.text_argument`), and other text is next to it. The address stays if the next argument is a larger number,
+  because the callee may read on behind the zero (`lua_pushlstring(L, "[\0-\x7F...", 14)`), and if the function also
+  has the text that this one is the end of, because it may walk from one address to the other.
 - `unit` declares everything it reads through pointers `volatile` and keeps loads in their order
   (`Func.keeps_order`). Another thread or a signal handler may change memory between two reads, and
   then the C compiler must not merge them. This costs 0 to 30 % of the speed.
@@ -369,5 +375,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   also happens to what `__aeabi_ldivmod` and similar helpers return.
 - Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
+- Text with zeros inside that a function gets along with its length shows as its first part, if that has three
+  letters or more: `f("abc", 7)` for `f("abc\0def", 7)`. A number behind a longer text is too often something else.
+- A short text stays an address (`(char *)g_336e9`) where no call says that it is one: in a variable, a store, a
+  result, or among the arguments that a function of the file takes after a format.
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
