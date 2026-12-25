@@ -65,7 +65,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `dwarf/` | Source prototypes and layouts from embedded debug info |
 | `pdb/` | Native MSF 7, procedure and public symbols, CodeView types and field lists |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
-| `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `memory`, `alias` and `clobber` (which writes each load can see) |
+| `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `switches` (tests that were a `switch`), `memory`, `alias` and `clobber` (which writes each load can see) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
@@ -300,6 +300,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `if`s, `a` and `a != 0`. A result that is used right from its register was used inside of the expression, so the call
   goes there as well (`call_can_move` in `emit/plan`). But C may read the rest of the expression before or after the
   call, so nothing else in there can be memory that the call can change.
+- With few cases, or numbers far apart, a compiler turns a `switch` into tests: `==`, `<` to halve what is left, and
+  bits of a mask for cases with the same code. `ir/switches` does not know these forms. It follows numbers through all
+  tests of one value and sees where they come out, each number next to a constant and one between any two of them. What
+  does not only depend on where the number lies, as a bit of a mask, has to be asked for every number.
+- Tests in a row can also be `if`s. In unoptimized code, all tests of a `switch` come before all of its cases. In
+  optimized code, GCC starts with the number in the middle, then halves what is left with `<` for the same number, and
+  both compilers look into masks. What shows none of this stays as `if`s. Clang makes a `switch` of `if`s itself, so
+  with up to three numbers its code is the same for both.
 - `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. On ARM, so are
   `return a` and `return` for the first argument. Such a function only returns nothing if there are callers and none
   of them looks. Dropping a result is worse than showing one too many.
