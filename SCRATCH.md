@@ -672,11 +672,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - A part of a result does not show if it is an argument that the function leaves where it was, or that it also reads
   itself, unless something in the file uses it. `roundtrip.py --interfaces` finds one such function in about 500 on
   x86-64 and ARM64 and in about 3,000 on ARM32, all among those that only another library calls.
-- On i386, `decompile` and `fragments` show a result of 64 bits if every return finds something in `edx` that was put there
-  for it (`World.has_second`). If a loop goes on with that, or if there is only a call through a pointer, callers decide. They
-  can be wrong, which shows 64 bits for 18 of 8,165 functions of Lua, SQLite and zlib that return less. A function that
-  returns an `int` but ends with a jump to one that returns 64 bits, as `sqlite3_value_int` does, has the same code as if
-  it returned all of it, and shows 64 bits, too.
+- On i386, `decompile` and `fragments` show a result of 64 bits if something goes to `edx` right before a return, unless
+  some return certainly finds nothing there (`World.has_second`, `World.lacks_second`). What an import without a prototype
+  leaves, a call through a pointer, or a function in a circle of calls, is not known. Then callers decide, and also where
+  a loop goes on with the number. Without callers in the file, such a loop loses the upper half, and there is no note.
+  Callers can be wrong, too: 22 of 8,165 functions of Lua, SQLite and zlib that return less show 64 bits because of them.
+  A function that returns an `int` but ends with a call or a jump to one that returns 64 bits, as `sqlite3_value_int` or
+  `return strtoll(s, 0, 10);` do, has the same code as if it returned all of it, and shows 64 bits. So does a cleared
+  `edx` with `-fzero-call-used-regs`, if no function in the file clears a register that cannot have a result.
 - On ARM32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, if nothing in the function shows
   that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`). On Cortex-M, that
   also happens to what `__aeabi_ldivmod` and similar helpers return.
