@@ -303,6 +303,20 @@ pub fn link_name(w: lift.World, at: u64, name: str) -> str {
     if symbol == name { "" } else { " __asm__(\"$symbol\")" }
 }
 
+/// Functions that can return a second time, and then find what the code did in between. GCC knows them by name. Clang
+/// only does without `-fno-builtin`, and otherwise puts two variables in one place although both are still needed.
+priv const RETURNS_TWICE: [str; 11] = [
+    "setjmp", "_setjmp", "__setjmp", "sigsetjmp", "_sigsetjmp", "__sigsetjmp", "__sigsetjmp_cancel", "savectx", "vfork", "__vfork", "getcontext",
+]
+
+priv fn returns_twice(w: lift.World, at: u64) -> bool {
+    let .Some(name) = w.name_of(at) else { return false }
+    // In static programs, the name can have a version.
+    let plain = name[..name.find("@") ?? name.len()]
+    for known in RETURNS_TWICE { if plain == known { return true } }
+    false
+}
+
 /// Declares a function that the output calls or takes the address of.
 ///
 /// `result` is the type to declare when the signature is not known.
@@ -329,7 +343,8 @@ pub fn Printer.declare_function(mut p: Printer, w: lift.World, at: u64, name: st
     }
     if known.helper().len() > 0 { p.helpers.insert(known.helper()) }
     let weak = if w.image.extern_at(at) is .Some(e) && e.is_weak { " __attribute__((weak))" } else { "" }
-    let line = "extern $shown$name($params)${link_name(w, at, name)}$weak;"
+    let twice = if (p.is_exact || w.fragments) && returns_twice(w, at) { " __attribute__((returns_twice))" } else { "" }
+    let line = "extern $shown$name($params)${link_name(w, at, name)}$weak$twice;"
     p.externs.insert("$name", if p.is_exact { settle_pointers(line, true) } else { line })
 }
 
@@ -573,7 +588,6 @@ pub fn Printer.written(mut p: Printer, w: lift.World, id: u32, hint: Type) -> Ex
             plain("__builtin_${if n.op == .Fsqrt { "sqrt" } else { "fabs" }}$suffix(${a.text})", float_type(n.bits), NAME)
         }
         .Fma => {
-            p.helpers.insert("fma")
             let a = p.floating(w, n.a, n.bits)
             let b = p.floating(w, n.b, n.bits)
             let c = p.floating(w, n.c, n.bits)
@@ -582,6 +596,7 @@ pub fn Printer.written(mut p: Printer, w: lift.World, id: u32, hint: Type) -> Ex
                 let z = if n.imm & 2 == 0 { c.at(CHOICE) } else { c.negated() }
                 return plain("__builtin_fma${if n.bits == 32 { "f" } else { "" }}($x, ${b.at(CHOICE)}, $z)", float_type(n.bits), NAME)
             }
+            p.helpers.insert("fma")
             let name: view str = match n.imm { 0 => "fma", 1 => "fnma", 2 => "fms", _ => "fnms" }
             plain("${name}_f${n.bits}(${a.text}, ${b.text}, ${c.text})", float_type(n.bits), NAME)
         }
@@ -633,10 +648,6 @@ pub fn Printer.joined(p: Printer, a: Expr, sign: str, b: Expr, level: u8, t: Typ
 
 /// Calls a helper or builtin on integers.
 pub fn Printer.helper_call(mut p: Printer, w: lift.World, name: str, args: Vec<u32>, result: Type) -> Expr {
-    if w.fragments && !name.starts_with("__builtin_") {
-        let params = [uint_type(p.f.node(a).bits).name() for a in args]
-        p.externs.insert("$name", "extern ${result.declare(name)}(${std.text.join(params, ", ")});")
-    }
     let text = "$name("
     let first = true
     for a in args {
@@ -699,6 +710,12 @@ pub fn Printer.floating_written(mut p: Printer, w: lift.World, id: u32, bits: u8
 pub fn Printer.reinterpret(mut p: Printer, e: Expr, t: Type) -> Expr {
     if p.fragments && (t.bits == 32 || t.bits == 64) && t.bits == e.type_.bits {
         return plain("((union { ${e.type_.declare("input")}; ${t.declare("output")}; }){ .input = ${e.text} }).output", t, NAME)
+    }
+    if e.type_.bits == 128 && t.sort != .Float {
+        // What such a call returns is in a vector register, and its caller reads one for words.
+        p.note("a call seems to return a vector, but its caller uses an integer")
+        let other = p.unknown((p.f.nodes.len() + p.externs.len()).to_u32(), t)
+        return plain("(${e.text}, $other)", t, NAME)
     }
     p.helpers.insert("bits_to_float")
     if t.sort == .Float { return plain("bits_to_f${t.bits}(${e.text})", t, NAME) }
@@ -1114,6 +1131,7 @@ priv fn Printer.thread_offset(mut p: Printer, slot: elf.ThreadSlot) -> Expr {
     p.helpers.insert("thread_offset")
     if slot.name.len() == 0 { p.helpers.insert("threads") }
     let start = plain("thread_offset(\"${if slot.name.len() == 0 { "thread_data" } else { lift.identifier(slot.name) }}\")", p.word(), NAME)
+    if slot.is_negative { return if slot.offset == 0 { plain("-${start.text}", p.word(), UNARY) } else { plain("${slot.offset} - ${start.text}", p.word(), PLUS) } }
     if slot.offset == 0 { return start }
     plain("${start.text} + ${slot.offset}", p.word(), PLUS)
 }
@@ -1181,27 +1199,6 @@ pub fn Printer.guessed_result(p: Printer, w: lift.World, id: u32) -> Type {
     VOID
 }
 
-/// Repeated transfers and atomic operations are calls in the IR. Their
-/// return type is independent of whether this particular caller uses it. Says whether `name` is one of those.
-priv fn Printer.declare_memory_helper(mut p: Printer, name: str, call: u64) -> bool {
-    let repeated = name.starts_with("rep_") || name.starts_with("repe_") || name.starts_with("repne_")
-    if p.f.word != 64 || (!repeated && !name.starts_with("atomic_")) { return false }
-    if p.externs.contains(name) { return true }
-    let result = if name.starts_with("rep_") || name.starts_with("atomic_store") { "void" }
-        else if is_pair_helper(name) { "struct pair" } else { "uint64_t" }
-    let params = ""
-    for k in 0..p.f.calls[call].args.len() {
-        if k > 0 { params.push(", ") }
-        let bits = if repeated { p.f.node(p.f.calls[call].args[k]).bits } else { 64u8 }
-        if k > 0 && !repeated && !is_pair_helper(name) && !name.starts_with("atomic_store") && !name.contains("max") && !name.contains("min") {
-            for size in [8u8, 16, 32] { if name.ends_with("$size") { bits = size } }
-        }
-        params.push("uint${bits}_t")
-    }
-    p.externs.insert(name.clone(), "extern $result $name($params);")
-    true
-}
-
 /// A call, with its arguments converted to what the callee takes.
 pub fn Printer.call(mut p: Printer, w: lift.World, id: u32) -> Expr {
     let call = p.f.nodes[id].imm
@@ -1213,7 +1210,6 @@ pub fn Printer.call(mut p: Printer, w: lift.World, id: u32) -> Expr {
     let is_used = p.plan.has_uses[id] || p.plan.extras_of(id).len() > 0
     let is_pointer = false
     let is_helper = p.f.calls[call].callee is .Helper(_)
-    let is_declared = false
     match p.f.calls[call].callee {
         .Direct(to) => {
             name = w.label(to)
@@ -1227,7 +1223,6 @@ pub fn Printer.call(mut p: Printer, w: lift.World, id: u32) -> Expr {
         }
         .Helper(at) => {
             name = "${p.f.asms[at]}"
-            is_declared = w.fragments && p.declare_memory_helper(name, call)
             p.use_helper(name)
             if name == "va_start" {
                 let list = p.value(w, p.f.calls[call].args[0], p.pointer(.Void, 0))
@@ -1324,11 +1319,14 @@ pub fn Printer.call(mut p: Printer, w: lift.World, id: u32) -> Expr {
         types.push(e.type_.name())
         next += 1
     }
-    if w.fragments && is_helper && !is_declared && !name.starts_with("__builtin_") && !name.starts_with("__sync_") && (result != VOID || !p.externs.contains(name)) {
+    // The intrinsics for Cortex-M are the only ones that `HELPERS` does not define.
+    if w.fragments && is_helper && ((name.starts_with("__") && !name.starts_with("__builtin_") && !name.starts_with("__sync_")) || name.starts_with("cortex_m_")) && (result != VOID || !p.externs.contains(name)) {
         let params = if types.is_empty() { "void" } else { std.text.join(types, ", ") }
-        let type_ = if name.starts_with("__get_") || name.starts_with("cortex_m_svc") { uint_type(32) } else if result.is_integer() { uint_type(64) } else { result }
+        let type_ = if name.starts_with("raw_syscall") && p.f.nodes[id].bits == 32 { int_type(32) } else if name.starts_with("__get_") || name.starts_with("cortex_m_svc") { uint_type(32) } else if result.is_integer() { uint_type(64) } else { result }
         p.externs.insert("$name", "extern ${type_.declare(name)}($params);")
     }
+    // The definition of a helper has the structure from outside of the function.
+    if is_helper && result == PAIR { p.helpers.insert("pair") }
     // Where the callee puts a large structure is no argument in C.
     let place = p.f.nodes[id].a
     let is_placed = p.is_exact && place != ir.NONE
@@ -1367,9 +1365,9 @@ pub fn Printer.call(mut p: Printer, w: lift.World, id: u32) -> Expr {
     }
     if known is .Some(s) && s.result == .Void && is_used { result = p.word(); text = "($text, ${p.unknown(id, result)})" }
     if is_helper && result.is_integer() {
-        // The helpers return 64 bits, and only those for system calls give them a sign.
-        let e = plain(text, if name.starts_with("raw_syscall") { int_type(64) } else { uint_type(64) }, NAME)
-        return if p.f.nodes[id].bits < 64 { e.cast(int_type(p.f.nodes[id].bits)) } else { e }
+        // The helpers return 64 bits, and only those for system calls give them a sign, and 32 bits on i386.
+        let e = plain(text, if name.starts_with("raw_syscall") { int_type(p.f.nodes[id].bits) } else { uint_type(64) }, NAME)
+        return if p.f.nodes[id].bits < e.type_.bits { e.cast(int_type(p.f.nodes[id].bits)) } else { e }
     }
     let e = plain(text, result, NAME)
     if result.is_integer() && p.f.word == 32 && p.returns_pair(w, id) { return e }
