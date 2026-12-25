@@ -1,0 +1,402 @@
+/// Takes jumps out of the statements of optimized code where a small copy does the same.
+///
+/// A compiler keeps code that the source has in several places only once and jumps there (cross-jumping), and
+/// it gives all the tests of a condition with `&&` or `||` one target. Both leave a `goto` where the source has
+/// none. Two changes remove it, and neither changes which statements a path runs or in which order:
+///
+/// - What follows an `if` goes into its branches. A jump from inside the `if` to the place after that code
+///   then just ends its branch.
+/// - What stands between a label and the end of the function goes where the jumps to that label are, if only
+///   jumps lead there. Where the code before the label runs into it, the paths of the source meet as well: of 21
+///   such places in the benchmark's sample, the source had the code once in 18.
+///
+/// Basque and others, "Ahoy SAILR! There is No Need to DREAM of C" (2024), undo the same two
+/// optimizations. Only a few plain statements are ever written twice: no label, loop or `switch`, and
+/// no `?:`, `&&` or `||`, which are branches as well.
+namespace emit
+
+/// The most statements in something that is written a second time.
+priv const LONGEST_COPY: u64 = 4
+
+/// The most statements that the copies for one label add.
+priv const MOST_ADDED: u64 = 12
+
+/// How often the whole function is looked at again: a label that went lets others go.
+priv const ROUNDS: u64 = 3
+
+/// The weight of what cannot be written twice.
+priv const UNFIT: u64 = std.u64.MAX
+
+/// The statements of optimized code with fewer jumps.
+pub fn Builder.untangle(mut b: Builder, move list: Vec<Tree>) -> Vec<Tree> {
+    let out = list
+    for _ in 0..ROUNDS {
+        let counts: Map<u32, u64> = Map.new()
+        find_gotos(out, true, mut counts)
+        if counts.is_empty() { break }
+        let before = total_of(counts)
+        out = b.unthread(move out, counts)
+        // Some lead to other labels now.
+        counts.clear()
+        find_gotos(out, true, mut counts)
+        out = b.seal_joins(move out, mut counts)
+        let tails: Map<u32, Vec<Tree>> = Map.new()
+        b.find_tails(out, counts, mut tails)
+        if !tails.is_empty() { out = copy_tails(move out, tails) }
+        // Count again: only this decides which labels are still needed.
+        counts.clear()
+        find_gotos(out, true, mut counts)
+        out = without_labels(move out, counts)
+        if total_of(counts) >= before { break }
+    }
+    out
+}
+
+priv fn total_of(counts: Map<u32, u64>) -> u64 {
+    let total: u64 = 0
+    counts.for_each { _, n => total += n }
+    total
+}
+
+/// Drops the labels that nothing jumps to.
+priv fn without_labels(move list: Vec<Tree>, counts: Map<u32, u64>) -> Vec<Tree> {
+    let out: Vec<Tree> = Vec.with_capacity(list.len())
+    for t in move list {
+        match move t {
+            .If { cond, yes, no } => out.push(.If { cond, yes: without_labels(move yes, counts), no: without_labels(move no, counts) })
+            .Loop { check, cond, index, guard, init, step, body } => {
+                out.push(.Loop { check, cond, index, guard, init, step, body: without_labels(move body, counts) })
+            }
+            .Switch { value, arms } => {
+                let made: Vec<Arm> = []
+                for a in move arms {
+                    let Arm { values, is_default, body } = move a
+                    made.push(Arm { values, is_default, body: without_labels(move body, counts) })
+                }
+                out.push(.Switch { value, arms: made })
+            }
+            .Label(to) => if counts.contains(to) { out.push(.Label(to)) }
+            other => out.push(other)
+        }
+    }
+    out
+}
+
+/// How many statements `list` has, or `UNFIT` if it cannot stand in two places. Something that ends in a
+/// jump only fits if `ends`.
+priv fn Builder.weight(b: Builder, list: Vec<Tree>, ends: bool) -> u64 {
+    let total: u64 = 0
+    for t in list { total = total.saturating_add(b.weight_of(t, ends)) }
+    total
+}
+
+priv fn Builder.weight_of(b: Builder, t: Tree, ends: bool) -> u64 {
+    match t {
+        .Label(_) | .Loop { .. } | .Switch { .. } | .Asm(_) | .Trap(_) | .Unresolved(_) => UNFIT
+        .If { cond, yes, no } => {
+            if b.has_choice(cond, false) { return UNFIT }
+            b.weight(yes, ends).saturating_add(b.weight(no, ends)).saturating_add(1)
+        }
+        .Pin => 0
+        .Assign { value, .. } | .Second { value, .. } | .Eval(value) => if b.has_choice(value, true) { UNFIT } else { 1 }
+        .Store { addr, value } => if b.has_choice(addr, false) || b.has_choice(value, false) { UNFIT } else { 1 }
+        .Move { .. } => 1
+        .NoReturn(id) => if !ends || b.has_choice(id, true) { UNFIT } else { 1 }
+        .Return(id) => if !ends || b.has_choice(id, false) { UNFIT } else { 1 }
+        .Break | .Continue | .Goto(_) => if ends { 1 } else { UNFIT }
+    }
+}
+
+/// Whether the text for `id` has a `?:`, `&&` or `||`. With `whole`, that text is the expression that
+/// computes `id`, and otherwise the name of its variable if it has one.
+priv fn Builder.has_choice(b: Builder, id: u32, whole: bool) -> bool {
+    if id == ir.NONE { return false }
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [b.f.resolve(id)]
+    let is_first = whole
+    while (try work.pop()).ok() is .Some(at) {
+        let is_written = is_first || !b.plan.is_named(at)
+        is_first = false
+        if !is_written || !seen.insert(at) { continue }
+        let op = b.f.nodes[at].op
+        if op == .Select || op == .LogicalAnd || op == .LogicalOr { return true }
+        // Longer than anything worth a copy.
+        if seen.len() > 64 { return true }
+        if op != .Phi { work.append_move(b.f.operands(at)) }
+    }
+    false
+}
+
+/// Whether something in `list` leaves it for another place than the end of the function.
+priv fn jumps_elsewhere(list: Vec<Tree>) -> bool {
+    for t in list {
+        match t {
+            .Break | .Continue | .Goto(_) | .Unresolved(_) | .Asm(_) => return true
+            .If { yes, no, .. } => if jumps_elsewhere(yes) || jumps_elsewhere(no) { return true }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// `list` once more. `weight` has found that it has no label, loop or `switch`.
+priv fn copy_of(list: Vec<Tree>) -> Vec<Tree> {
+    let out: Vec<Tree> = Vec.with_capacity(list.len())
+    for t in list { copy_into(t, mut out) }
+    out
+}
+
+priv fn copy_into(t: Tree, mut out: Vec<Tree>) {
+    match t {
+        .Assign { to, value } => out.push(.Assign { to, value })
+        .Move { to, from } => out.push(.Move { to, from })
+        .Second { to, value } => out.push(.Second { to, value })
+        .Store { addr, value } => out.push(.Store { addr, value })
+        .Eval(id) => out.push(.Eval(id))
+        .NoReturn(id) => out.push(.NoReturn(id))
+        .If { cond, yes, no } => out.push(.If { cond, yes: copy_of(yes), no: copy_of(no) })
+        .Return(id) => out.push(.Return(id))
+        .Pin => out.push(.Pin)
+        .Break => out.push(.Break)
+        .Continue => out.push(.Continue)
+        .Goto(to) => out.push(.Goto(to))
+        .Asm(_) | .Trap(_) | .Unresolved(_) | .Label(_) | .Loop { .. } | .Switch { .. } => ()
+    }
+}
+
+/// Whether `list` jumps to `to`, at its end or inside its `if`s.
+priv fn leads_to(list: Vec<Tree>, to: u32) -> bool {
+    for t in list {
+        match t {
+            .Goto(dest) => if dest == to { return true }
+            .If { yes, no, .. } => if leads_to(yes, to) || leads_to(no, to) { return true }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Looks at each label together with what stands before it. `counts` says how many jumps lead to each label,
+/// or more, never fewer.
+priv fn Builder.seal_joins(mut b: Builder, move list: Vec<Tree>, mut counts: Map<u32, u64>) -> Vec<Tree> {
+    let out: Vec<Tree> = Vec.with_capacity(list.len())
+    for t in move list {
+        match move t {
+            .If { cond, yes, no } => {
+                let yes = b.seal_joins(move yes, mut counts)
+                let no = b.seal_joins(move no, mut counts)
+                out.push(.If { cond, yes, no })
+            }
+            .Loop { check, cond, index, guard, init, step, body } => {
+                let body = b.seal_joins(move body, mut counts)
+                out.push(.Loop { check, cond, index, guard, init, step, body })
+            }
+            .Switch { value, arms } => {
+                let made: Vec<Arm> = []
+                for a in move arms {
+                    let Arm { values, is_default, body } = move a
+                    made.push(Arm { values, is_default, body: b.seal_joins(move body, mut counts) })
+                }
+                out.push(.Switch { value, arms: made })
+            }
+            .Label(to) => {
+                if counts.contains(to) {
+                    let gone = b.seal(mut out, to, mut counts)
+                    // A copy can hold such a jump, too, so look only now.
+                    let left = counts.get_cloned(to) ?? 0
+                    if gone < left { counts.insert(to, left - gone) } else { let _ = counts.remove(to) }
+                }
+                if counts.contains(to) { out.push(.Label(to)) }
+            }
+            other => out.push(other)
+        }
+    }
+    out
+}
+
+/// The label `to` follows `list`. Takes out the jumps to it that can as well run off the end of `list`, and
+/// returns how many.
+priv fn Builder.seal(mut b: Builder, mut list: Vec<Tree>, to: u32, mut counts: Map<u32, u64>) -> u64 {
+    let gone: u64 = 0
+    let spare = MOST_ADDED
+    loop {
+        while !list.is_empty() && list[list.len() - 1] is .Goto(dest) && dest == to { list.truncate(list.len() - 1); gone += 1 }
+        // The last `if` that leads to such a jump. Another label after it would have to move along.
+        let at = list.len()
+        let after: u64 = 0
+        loop {
+            if at == 0 { return gone }
+            at -= 1
+            if list[at] is .If { yes, no, .. } && (leads_to(yes, to) || leads_to(no, to)) { break }
+            if list[at] is .Label(_) { return gone }
+            if after <= LONGEST_COPY { after = after.saturating_add(b.weight_of(list[at], false)) }
+        }
+        let .If { yes, no, .. } = list[at] else { return gone }
+        let cost = b.branch_cost(yes, no, to, after)
+        if cost > spare { return gone }
+        spare -= cost
+        let closed = b.sink(mut list, at, to, mut counts)
+        if closed == 0 { return gone }
+        gone += closed
+    }
+    gone
+}
+
+/// How many statements have to be written once more to take every jump to `to` out of an `if` with these
+/// branches, when statements of the weight `after` follow it and then the label. `UNFIT` if that cannot be done.
+pub fn Builder.branch_cost(b: Builder, yes: Vec<Tree>, no: Vec<Tree>, to: u32, after: u64) -> u64 {
+    let into_yes = !jumps(yes)
+    let into_no = !jumps(no)
+    let total: u64 = 0
+    // Only what both branches get to is there twice afterwards.
+    if into_yes && into_no && after > 0 {
+        if after > LONGEST_COPY { return UNFIT }
+        total = after
+    }
+    let a = b.list_cost(yes, to, if into_yes { after } else { 0 })
+    let c = b.list_cost(no, to, if into_no { after } else { 0 })
+    total.saturating_add(a).saturating_add(c)
+}
+
+/// The same for the statements of a branch.
+priv fn Builder.list_cost(b: Builder, list: Vec<Tree>, to: u32, after: u64) -> u64 {
+    let total: u64 = 0
+    let behind = after
+    for k in 0..list.len() {
+        let i = list.len() - 1 - k
+        if list[i] is .Goto(dest) && dest == to { continue }
+        if list[i] is .Label(_) {
+            // What stands before another label stays as it is.
+            for j in 0..i {
+                if list[j] is .Goto(dest) && dest == to { return UNFIT }
+                if list[j] is .If { yes, no, .. } && (leads_to(yes, to) || leads_to(no, to)) { return UNFIT }
+            }
+            return total
+        }
+        if list[i] is .If { yes, no, .. } && (leads_to(yes, to) || leads_to(no, to)) {
+            total = total.saturating_add(b.branch_cost(yes, no, to, behind))
+            if total == UNFIT { return UNFIT }
+            // From now on it holds what followed it.
+            let grown = b.weight_of(list[i], false)
+            if !jumps(yes) { grown = grown.saturating_add(behind) }
+            if !jumps(no) { grown = grown.saturating_add(behind) }
+            behind = grown
+            continue
+        }
+        if behind <= LONGEST_COPY { behind = behind.saturating_add(b.weight_of(list[i], false)) }
+    }
+    total
+}
+
+/// Moves what follows the `if` at `at` into its branches and takes the jumps to `to` out of them.
+priv fn Builder.sink(mut b: Builder, mut list: Vec<Tree>, at: u64, to: u32, mut counts: Map<u32, u64>) -> u64 {
+    let rest: Vec<Tree> = Vec.with_capacity(list.len() - at - 1)
+    for i in (at + 1)..list.len() { rest.push(std.mem.replace(mut list[i], Tree.Break)) }
+    list.truncate(at + 1)
+    let .Some(.If { cond, yes, no }) = (try list.pop()).ok() else { return 0 }
+    let into_yes = !jumps(yes)
+    let into_no = !jumps(no)
+    if into_yes == into_no && !rest.is_empty() && (!into_yes || b.weight(rest, false) > LONGEST_COPY) {
+        // Nothing gets to the rest, or it is too much for a copy: `branch_cost` lets neither come here.
+        list.push(.If { cond, yes, no })
+        list.append_move(move rest)
+        return 0
+    }
+    if into_yes && into_no {
+        let copy = copy_of(rest)
+        find_gotos(copy, false, mut counts)
+        yes.append_move(move copy)
+        no.append_move(move rest)
+    } else if into_yes {
+        yes.append_move(move rest)
+    } else {
+        no.append_move(move rest)
+    }
+    let gone = b.close(mut yes, to, mut counts) + b.close(mut no, to, mut counts)
+    b.push_if(cond, move yes, move no, mut list)
+    gone
+}
+
+/// The same as `seal` for the end of a branch, once `list_cost` has found that all such jumps can go.
+priv fn Builder.close(mut b: Builder, mut list: Vec<Tree>, to: u32, mut counts: Map<u32, u64>) -> u64 {
+    let gone: u64 = 0
+    loop {
+        while !list.is_empty() && list[list.len() - 1] is .Goto(dest) && dest == to { list.truncate(list.len() - 1); gone += 1 }
+        let at = list.len()
+        loop {
+            if at == 0 { return gone }
+            at -= 1
+            if list[at] is .If { yes, no, .. } && (leads_to(yes, to) || leads_to(no, to)) { break }
+            if list[at] is .Label(_) { return gone }
+        }
+        let closed = b.sink(mut list, at, to, mut counts)
+        if closed == 0 { return gone }
+        gone += closed
+    }
+    gone
+}
+
+/// The labels that can go because what follows them fits where the jumps to them are: it is short and plain,
+/// every path through it ends the function, and only jumps lead there.
+priv fn Builder.find_tails(b: Builder, list: Vec<Tree>, counts: Map<u32, u64>, mut out: Map<u32, Vec<Tree>>) {
+    for i in 0..list.len() {
+        match list[i] {
+            .If { yes, no, .. } => { b.find_tails(yes, counts, mut out); b.find_tails(no, counts, mut out) }
+            .Loop { body, .. } => b.find_tails(body, counts, mut out)
+            .Switch { arms, .. } => for a in arms { b.find_tails(a.body, counts, mut out) }
+            .Label(to) => {
+                let uses = counts.get_cloned(to) ?? 0
+                if uses == 0 || i + 1 == list.len() || list.len() - i - 1 > LONGEST_COPY { continue }
+                // What the code before it runs into is where the paths of the source meet as well.
+                if i == 0 || !leaves(list[i - 1]) { continue }
+                let size: u64 = 0
+                for k in (i + 1)..list.len() { size = size.saturating_add(b.weight_of(list[k], true)) }
+                // A copy takes the place of a jump.
+                if size == 0 || size > LONGEST_COPY || (size - 1) * uses > MOST_ADDED { continue }
+                let tail: Vec<Tree> = []
+                for k in (i + 1)..list.len() { copy_into(list[k], mut tail) }
+                if jumps(tail) && !jumps_elsewhere(tail) { out.insert(to, tail) }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Whether control never gets past `t`.
+priv fn leaves(t: Tree) -> bool {
+    match t {
+        .Return(_) | .NoReturn(_) | .Trap(_) | .Break | .Continue | .Goto(_) | .Unresolved(_) => true
+        .If { yes, no, .. } => jumps(yes) && jumps(no)
+        _ => false
+    }
+}
+
+/// Puts each of `tails` where a jump to its label is. The label and what follows it go: nothing else gets there.
+priv fn copy_tails(move list: Vec<Tree>, tails: Map<u32, Vec<Tree>>) -> Vec<Tree> {
+    let out: Vec<Tree> = Vec.with_capacity(list.len())
+    for t in move list {
+        match move t {
+            .If { cond, yes, no } => out.push(.If { cond, yes: copy_tails(move yes, tails), no: copy_tails(move no, tails) })
+            .Loop { check, cond, index, guard, init, step, body } => {
+                out.push(.Loop { check, cond, index, guard, init, step, body: copy_tails(move body, tails) })
+            }
+            .Switch { value, arms } => {
+                let made: Vec<Arm> = []
+                for a in move arms {
+                    let Arm { values, is_default, body } = move a
+                    made.push(Arm { values, is_default, body: copy_tails(move body, tails) })
+                }
+                out.push(.Switch { value, arms: made })
+            }
+            .Goto(to) => if tails.get_view(to) is .Some(tail) { out.append_move(copy_of(tail)) } else { out.push(.Goto(to)) }
+            .Label(to) => {
+                if !tails.contains(to) { out.push(.Label(to)); continue }
+                // Only jumps led here, and each of them has its own copy now. The tail is the rest of this list.
+                // Code must never go missing, so look once more whether anything runs into it.
+                if jumps(out) { return out }
+            }
+            other => out.push(other)
+        }
+    }
+    out
+}
