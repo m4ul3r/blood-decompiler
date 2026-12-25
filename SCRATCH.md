@@ -194,6 +194,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
   result or an outgoing stack slot, except where an instruction may be there for its flags.
 - Callers decide what a function returns, and how many words it takes on the stack. Its own code counts if nobody
   calls it. Guesses never confirm each other.
+- A word on the stack only shows that all argument registers are full if the code stored it for the call. Clang moves the
+  stack pointer with `push rax`, and GCC touches the stack with `push rax` and `pop rax` before a call that does not
+  return, whatever the register holds. So a pushed register that no instruction has written is room and not an argument
+  (`Lifter.is_room`). The same goes for `rax`, `r10` and `r11` if they were read since they were written
+  (`Lifter.idle`), unless the code has set all the registers before that word or stores something else there
+  (`Outgoing.reused`). `unit` only takes the first case for room.
+- Where ways through a function meet before a call that is guessed, a register holds no argument if one way leaves in it
+  what the function was called with and every other way only what it needs for itself. It counts like the untouched
+  register then (`held_input`), but not for `unit`. A value that was made for nothing else stays an argument.
+- Slots can stand for every field of a `va_list`, so that only saved registers and the stores that fill in the list are
+  left of a function with variable arguments. `partial_save` (x86-64, also where Clang stores both offsets at once) and
+  `saved_rest` (ARM64) recognize it by those.
 - That code shows a result by what it leaves: an instruction that writes a register which nothing reads again on the way
   to a return is there for the caller (`lift/trails`). A copy counts, too, if the code could have read the register that
   it came from, and so does a sign extension to 64 bits when only the lower half is read. What was put in a register
@@ -371,3 +383,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
+- Too many parameters are left in three cases. A function that nothing calls directly passes on every argument register
+  that it has not written when it calls through a pointer, because it could have that many. A function that shows a
+  result in `xmm0` which the source does not have takes that register as a parameter, and so do its callers. And GCC for
+  ARM64 can save only the registers that a `va_arg` may read, which `saved_rest` does not recognize.
