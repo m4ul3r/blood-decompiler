@@ -186,3 +186,18 @@ int mid_test(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 4, s = 0; for
 int counted_down(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 3, n = 4, s = 0; while (n-- > 0) { if (p == &x[1]) s ^= 9; s = s * 3 + *p--; } return s + x[0] + x[2]; }
 //@ i32 sentinel i32 i32
 int sentinel(int a, int b) { int x[5] = {0, a | 1, b | 1, 4, 5}; int *p = x + 4, s = 0; while (*p) { if (p > x + 3) s++; s = s * 3 + *p; *p-- += 2; } return s + x[1] + x[2] * 3 + x[0]; }
+
+// The comparison is with another variable, with a copy, or with a limit that something else changes.
+__attribute__((noinline)) void lower(int **p, int n) { *p -= n; }
+//@ i32 together_ne i32 i32
+int together_ne(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5, *q = x + 5; while (q != x + 3) { q -= 1; p -= 2; s = s * 3 + *p; *p += 5; } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }
+//@ i32 old_value i32 i32
+int old_value(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5, *q; do { q = p; --p; s = s * 3 + *p; *p += 5; } while (q > x + 1); return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }
+//@ i32 old_break i32 i32
+int old_break(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5; for (;;) { int *q = p--; s = s * 3 + *p; *p += 5; if (q <= x + 1) break; } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }
+//@ i32 down_and_up i32 i32
+int down_and_up(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5; int k = a | 1; while (p > x + 1) { p -= 2; s = s * 3 + *p; *p += 5; if (k & 1) { p++; k >>= 1; k &= 0; } } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }
+//@ i32 moved_limit i32 i32
+int moved_limit(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5, *l = x + 2; lower(&l, 2); while (p > l) { --p; s = s * 3 + *p; *p += 5; } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }
+//@ i32 limit_in_loop i32 i32
+int limit_in_loop(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5, *l = x + 2; int n = 0; while (p > l) { --p; s = s * 3 + *p; *p += 5; if (n++ == 1) lower(&l, 2); } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }
