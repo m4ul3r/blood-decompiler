@@ -63,6 +63,9 @@ KEEP int flushed(u8 *p, u8 k) { p[k & 63] ^= k; __asm__ volatile("clflush %0" : 
 // The mask for the gather is made once, before the loop.
 //@ i32 gathered i32* i32*
 KEEP __attribute__((target("avx2"))) int gathered(int *out, const int *base) { __m256i low = _mm256_set1_epi32(15); for (long i = 0; i < 16; i += 8) { __m256i at = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(base + i)), low); _mm256_storeu_si256((__m256i *)(out + i), _mm256_i32gather_epi32(base, at, 4)); } return out[3]; }
+// `lea` leaves the segment out.
+//@ i64 beside_segment i32
+KEEP long beside_segment(int k) { static const int three[3] = { 7, 21, 63 }; const int *p; __asm__("lea %%fs:%1, %0" : "=r"(p) : "m"(three)); return p[(unsigned)k % 3] + (long)k; }
 // Variables that each thread has its own copy of, which a library finds in several ways.
 static __thread long total = 5;
 __thread int shared_numbers[4] = { 1, 2, 3, 4 };
