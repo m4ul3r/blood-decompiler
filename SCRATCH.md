@@ -244,6 +244,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `blsi`, `blsmsk` and `bzhi`, sign and parity after `bextr`, `bsf`, `bsr`, `tzcnt` and `lzcnt`, and everything but
   carry and zero after `bt` and its relatives are not traced, even where one processor sets them in a known way:
   another one does not.
+- `bsf` and `bsr` leave the register alone if the source is zero. Clang and rustc count on that and put the answer for
+  zero there first. The output only says so if the function has put something there itself (`Lifter.kept_without_bits`),
+  and, for reading, if nothing has looked at it since. Otherwise the instruction comes from `__builtin_clz(x)`, whose
+  result for zero C leaves open. Nor is there anything to say where each way to it rules a zero out (`is_set_in`).
 - `decompile` is for reading and may guess that data is text. `unit` is exact: it keeps data byte for
   byte, in assembly, with labels, and leaves in `rax` what the original does.
 - `unit` declares everything it reads through pointers `volatile` and keeps loads in their order

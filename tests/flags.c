@@ -21,6 +21,34 @@ int highest_bit(unsigned x) { return x ? 31 - __builtin_clz(x) : -1; }
 int lowest_long_bit(unsigned long long x) { return x ? __builtin_ctzll(x) : 64; }
 //@ i32 leading_zeros u32
 int leading_zeros(unsigned x) { return x ? __builtin_clz(x) : 32; }
+// What `bsr` and `bsf` do with zero: they leave the register alone. Newer versions of Clang, and rustc, put the answer for
+// zero there first.
+#ifdef __x86_64__
+#define SCAN(name, before, scan, after) __asm__(".text\n.globl " #name "\n.type " #name ",@function\n" #name ":\n " before "\n " scan "\n " after "\n ret\n.size " #name ",.-" #name "\n");
+SCAN(zeros_or_32, "movl $63,%eax", "bsrl %edi,%eax", "xorl $31,%eax")
+SCAN(zeros_or_64, "movl $127,%eax", "bsrq %rdi,%rax", "xorl $63,%eax")
+SCAN(width_of, "movl $63,%eax", "bsrl %edi,%eax", "xorl $-32,%eax\n addl $33,%eax")
+SCAN(lowest_or_32, "movl $32,%eax", "bsfl %edi,%eax", "")
+SCAN(lowest_or, "movq %rsi,%rax", "bsfq %rdi,%rax", "")
+#else
+int zeros_or_32(unsigned x) { return x ? __builtin_clz(x) : 32; }
+int zeros_or_64(unsigned long long x) { return x ? __builtin_clzll(x) : 64; }
+int width_of(unsigned x) { return x ? 32 - __builtin_clz(x) : 0; }
+int lowest_or_32(unsigned x) { return x ? __builtin_ctz(x) : 32; }
+int64_t lowest_or(unsigned long long x, int64_t other) { return x ? __builtin_ctzll(x) : other; }
+#endif
+//@ i32 zeros_or_32 u32
+int zeros_or_32(unsigned x);
+//@ i32 zeros_or_64 u64
+int zeros_or_64(unsigned long long x);
+//@ i32 width_of u32
+int width_of(unsigned x);
+//@ i32 lowest_or_32 u32
+int lowest_or_32(unsigned x);
+//@ i64 lowest_or u64 i64
+int64_t lowest_or(unsigned long long x, int64_t other);
+//@ i32 sums_places u64
+int sums_places(unsigned long long x) { int n = 0; while (x) { n += __builtin_ctzll(x); x &= x - 1; } return n; }
 //@ i32 bits_until_empty u32
 int bits_until_empty(unsigned x) { int n = 0; while (x) { x &= x - 1; n++; } return n; }
 //@ i32 has_none_of u32 u32
