@@ -87,6 +87,7 @@ tools/instructions.py > i.c && tools/roundtrip.py --partial target/bloodcomp i.c
 tools/libm.py target/bloodcomp                                  # the math library, bit by bit
 tools/rebuild.py target/bloodcomp /usr/bin/xxd -o /tmp/xxd --run 'xxd /etc/hostname'
 tools/check_helpers.py                                        # each helper compiles without the others
+tools/check_types.py OLD NEW [PROGRAM...]                     # types against debug information: fails if numbers become pointers
 ```
 
 For ARM32 hard-float tests use `gcc-arm-linux-gnueabihf` and `qemu-arm`.
@@ -215,8 +216,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   code from there on, this is a label. If it puts the address somewhere out of sight, the code from the last start
   before the address up to the next one decides: this is a label if that code also jumps through a register. An address
   at an odd place between two functions at multiples of 16 only counts if a function gets it or it is called, and in an
-  image at a fixed place not if only a table holds it. On ARM64 and i386 nothing is followed, so all addresses there are out of
-  sight. In an image at a fixed place, a number only counts as an address if code ends before it. Where the file does
+  image at a fixed place not if only a table holds it. On ARM64 nothing is followed, so all addresses there are out of
+  sight. Position-independent code for i386 counts the places of its data from the global offset table. In an image at a fixed place, a number only counts as an address if code ends before it. Where the file does
   not say where a function ends (`Function.estimated`), that moves when another one is found behind it.
 - Once no address leads to more functions, `Clues.split` looks at the code behind the end of something, which belongs
   to no function if nothing around it jumps there or past it. A function that others jump to counts if they do so at
@@ -294,9 +295,22 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `lift/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
   caller that nobody knows.
-- What one caller passes says nothing about the others. A parameter only becomes a structure of the C library if all
-  analyzed callers agree, and a `bool` if `World.sees_callers` holds and all pass 0 or 1. Calls to itself do not
-  count.
+- What one caller passes says nothing about the others, and neither does what it does with a result. A parameter only
+  becomes a structure of the C library if all analyzed callers agree, and a result only if the function itself shows
+  it. What one caller finds out stays with its call (`HERE` in `emit/prototypes`). Calls to itself do not count.
+- `emit/prototypes` keeps what a pointer leads to apart for each field, because a structure can have both a `FILE *`
+  and a `wchar_t *`. Constants only count where nothing else shows a type (`weak`): compilers store and compare
+  several small fields at once.
+- Facts about pointers also go through memory, from a field to all that is stored there or read from it. That is only
+  safe together with `emit/numbers`, because a field can hold a number at other times (Lua's `TValue`, SQLite's `Mem`).
+  It follows what the code calculates with, against and along the way that a value takes. What is a number for the
+  function itself is one for its callers, too. What some caller passes, or what is in memory at times, only means
+  that memory says nothing there. What memory shows fills gaps, and never overrules what the code does itself.
+- In unoptimized code, a parameter and its copies have a part of the uses each. So the first form decides what the
+  parameter leads to (`Prototypes.is_mixed`), and a copy whose uses do not agree hands no type on.
+- A parameter is a `bool` if `World.sees_callers` holds and all pass 0 or 1, or if the function only asks whether it
+  is zero (`is_only_tested`): C turns what a caller passes into 0 or 1, and nothing else would make a difference.
+  `x & 1` asks for one bit, so that stays a number. The harness has to call such functions as C does (`as_c_calls`).
 - Objects on the stack only become variables of their own if nothing that gets their address reaches past the end.
   Whatever a callee, a loop or an unknown function may reach stays in one array. So do an array and an address past
   its end that the code counts down from, and objects whose distance from each other the code uses as a number.
@@ -347,10 +361,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On ARM32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, if nothing in the function shows
   that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`). On Cortex-M, that
   also happens to what `__aeabi_ldivmod` and similar helpers return.
-- Cortex-M0: a `switch` that jumps with `mov pc` or through a helper of libgcc is not resolved. A note says so.
-- Silent errors on 32-bit ARM, found with `tests/calls.c` after its `long` became `long long`: a function with fixed
-  arguments and a structure that starts in `r3` looks variadic, and its callers then pass too little
-  (`structure_by_value`); arguments on the stack below an array of variable size overlap it (`below_array`, also on
-  Cortex-M); and on Cortex-M4 at `-O0`, a `double` made of two swapped halves shows as a `float`.
+- Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
+  the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
