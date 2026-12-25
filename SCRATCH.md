@@ -3,7 +3,7 @@
 A disassembler and decompiler for ELF, PE and Mach-O files, written in Blood. The original
 round-trip targets are x86-64 and ARM64 ELF. Whole programs, among them Python 3.12, git, Perl, OpenSSL
 and Vim, were decompiled to C, compiled again, and then did what the originals do. For ARM64, that
-goes for Bash, Perl, OpenSSL, SQLite and 85 more.
+goes for 42 of 45 programs of Ubuntu 24.04, with a few commands each, and for 44 of 59 of Debian 12.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -21,14 +21,14 @@ target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug
 target/bloodcomp ir FILE NAME...             # the form in between, for debugging
 ```
 
-`funcs` and named `decompile`, `fragments`, `disasm` and `ir` queries reuse a disk cache
+`funcs` and named `decompile`, `fragments`, `signatures`, `structs`, `disasm` and `ir` queries reuse a disk cache
 when `/proc/self/exe` is available. It keeps the x86-64 and ARM64 discovery scan per
 image, and answers per command and ordered list of roots: adding a caller can change a
 callee's signature. Changing the input bytes or rebuilding the tool invalidates those
-entries. Whole-file exports and `unit` bypass it, and so do PE files that may use a PDB. Use `bloodcomp --no-cache COMMAND FILE ...`
-to skip reads and writes, or set `BLOODCOMP_CACHE_DIR` to an absolute directory (default
-`$XDG_CACHE_HOME` or `~/.cache`). The private `bloodcomp/` subdirectory can contain
-decompiled text. It is safe to remove.
+entries. Whole-file exports and `unit` bypass it, and so do commands that look for a PDB, for every PE file.
+Use `bloodcomp --no-cache COMMAND FILE ...` to skip reads and writes, or set
+`BLOODCOMP_CACHE_DIR` to an absolute directory (default `$XDG_CACHE_HOME` or `~/.cache`).
+The private `bloodcomp/` subdirectory can contain decompiled text. It is safe to remove.
 
 The reader accepts linked ELF on x86-64, i386, ARM64, ARM32 (ARM and Thumb) and MIPS32
 (both byte orders), PE32/PE32+ and Mach-O, including supported slices of universal files.
@@ -427,13 +427,23 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - `_Complex long double` results (two x87 values), and structures by value with more than 16 bytes
   that callers copy with AVX (they print a note).
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
-  `cpy`/`set`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
+  `cpy`/`set`, `crc32`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
-- Stripped x86-64 and ARM64 files without `.eh_frame`: about one in twelve functions is not found. Nothing refers to
-  most of those, and they have no filler before them or come behind a jump through a register. For others, a jump leads
-  there from code that `tails` does not get to, as in a `switch`. On ARM64, some are next to a jump through a register,
-  where they look like labels. Go's table of functions (`.gopclntab`) is not read. Parts that GCC moved away are not
-  found, either: a jump there looks like a call of `g_2400()`.
+- 32-bit ARM: no model for NEON, `crc32` and the instructions for AES and SHA.
+- x86 has no model for these, either:
+  - vectors: SM3, SM4, GFNI, AVX-VNNI in all variants, AVX-IFMA, AVX-NE-CONVERT and `maskmovdqu`.
+  - whole numbers: `pushf`, `popf`, `enter`, `cmpxchg8b`, `rep lods`, and `std` with all string instructions that go down
+    after it.
+  - x87: `fxam` of an empty register, `fincstp`, `fdecstp` and `fninit`.
+  - what systems use: `in`, `out`, `cli`, `sti`, `int` with a number, `iretq`, `lgdt`, `rdmsr`, `wrmsr`, `xsave`,
+    `fxsave`, control and debug registers. On i386 also `rdtsc` and system calls (`int 0x80`, `sysenter`).
+- Stripped files without `.eh_frame`: some functions are not found, and how many depends on the program. In twelve
+  programs of Debian 12, it was 7.5 % for ARM64, from 0.3 % in Bash to 22 % in `sed`, and 4.5 % for i386, up to 13 % in
+  `gpgv`. On x86-64, it was 3 % in Tcl and 14 % in Python 3.13. Nothing refers to most of those, and they have no
+  filler before them or come behind a jump through a register. For others, a jump leads there from code that `tails`
+  does not get to, as in a `switch`. On ARM64, some are next to a jump through a register, where they look like labels.
+  Go's table of functions (`.gopclntab`) is not read. Parts that GCC moved away are not found, either: a jump there
+  looks like a call of `g_2400()`.
 - Some labels in hand-written assembly may still count as functions. In `libdav1d`, 19 starts are left that nothing
   explains yet, apart from a few that are called through a register.
 - Cortex-M calls can miss arguments on the stack, without a note, in two cases. With `-Oz`, Clang moves code that
@@ -450,6 +460,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - C++ exceptions: landing pads are not connected to the code that throws.
 - Statically linked programs do not rebuild: calls of the functions that their startup code picks (`memcpy` and others
   with several versions) go through `.plt` entries that the unit does not define.
+- Programs linked against musl do not rebuild, either: without symbols, their startup code counts as a function, so the
+  unit defines `_start` a second time.
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
 - Large functions keep many `goto`s: where a store or call is shared by exits from nested loops or
