@@ -497,9 +497,167 @@ pub struct Outgoing {
     /// The words that are for the call at some address, because no call before it can have taken them, and
     /// whether they are certain to be arguments. Only known under AAPCS32.
     stored: Map<(u64, i64), bool>
+    copied: Vec<Copied>
+    /// Where something is copied to that the function has no use for itself: the place and how many bytes.
+    unread: Vec<(i64, u64)>
 }
 
-pub fn Outgoing.new() -> Outgoing { Outgoing { words: Map.new(), carried: Set.new(), doubtful: Set.new(), padding: Map.new(), stored: Map.new() } }
+pub fn Outgoing.new() -> Outgoing { Outgoing { words: Map.new(), carried: Set.new(), doubtful: Set.new(), padding: Map.new(), stored: Map.new(), copied: [], unread: [] } }
+
+/// What a loop has copied to the stack when `block` starts, which comes right after it.
+@derive(Copy)
+pub struct Copied {
+    pub block: u32
+    pub at: i64
+    pub bytes: u64
+}
+
+/// Whether the word at `at` belongs to a copy that only a call can be meant to have.
+fn Outgoing.is_unread(o: Outgoing, at: i64) -> bool {
+    for (start, bytes) in o.unread { if at >= start && at < start + bytes.to_i64() { return true } }
+    false
+}
+
+/// Everything that the function copies to its stack, by a loop or with `memcpy`: the place and how many bytes. Takes the
+/// uses of those addresses out of `escapes`, since no copy goes beyond its end.
+priv fn bounded_copies(w: World, f: ir.Func, arrays: Set<u32>, loops: Vec<Copied>, mut escapes: Vec<Escape>) -> Vec<(i64, u64)> {
+    let out: Vec<(i64, u64)> = [(x.at, x.bytes) for x in loops]
+    for call in f.calls { if w.copied_by(f, arrays, call) is .Some(place) { out.push(place) } }
+    for (at, _) in out {
+        let is_done = false
+        escapes.retain { e => if !is_done && e.offset == at { is_done = true; false } else { true } }
+    }
+    out
+}
+
+/// What `id` starts with and by how much it grows each time, if it is a variable of the loop that is only block `b`.
+/// Without optimization, it is on the stack.
+priv fn ir.Func.counter(f: ir.Func, id: u32, b: u32) -> Option<(u32, i64)> {
+    let n = f.node(id)
+    if n.op == .Load {
+        let place = frame_offset(f, n.a)?
+        let step: i64 = 0
+        for s in f.blocks[b].stmts {
+            let .Store { addr, value } = s else { continue }
+            let next = f.node(value)
+            if frame_offset(f, addr) == .Some(place) && next.op == .Add && f.resolve(next.a) == f.resolve(id) { step = ir.signed(f.as_const(next.b) ?? 0, next.bits) }
+        }
+        if step == 0 || f.blocks[b].preds.len() != 2 { return .None }
+        let before = if f.blocks[b].preds[0] == b { f.blocks[b].preds[1] } else { f.blocks[b].preds[0] }
+        let start = Option<u32>.None
+        for s in f.blocks[before].stmts { if s is .Store { addr, value } && frame_offset(f, addr) == .Some(place) { start = .Some(f.resolve(value)) } }
+        return .Some((start?, step))
+    }
+    if n.op != .Phi || f.phis[n.imm].block != b || f.phis[n.imm].args.len() != 2 { return .None }
+    for k in 0..2u64 {
+        let next = f.node(f.phis[n.imm].args[k])
+        if next.op != .Add || f.resolve(next.a) != f.resolve(id) { continue }
+        if f.as_const(next.b) is .Some(by) { return .Some((f.resolve(f.phis[n.imm].args[1 - k]), ir.signed(by, n.bits))) }
+    }
+    .None
+}
+
+/// `id` as a variable of the loop `b` and what is added to it.
+priv fn ir.Func.around(f: ir.Func, id: u32, b: u32) -> Option<(u32, i64)> {
+    let at = f.resolve(id)
+    if f.counter(at, b) is .Some(_) { return .Some((at, 0)) }
+    let n = f.nodes[at]
+    if n.op != .Add || f.counter(n.a, b) is .None { return .None }
+    .Some((f.resolve(n.a), ir.signed(f.as_const(n.b)?, n.bits)))
+}
+
+/// How often the loop runs that is only block `b`, if it counts from one number to another.
+priv fn ir.Func.times(f: ir.Func, b: u32) -> Option<u64> {
+    let .Branch { cond, .. } = f.blocks[b].end else { return .None }
+    let last = f.node(cond)
+    if last.op != .Eq && last.op != .Ne { return .None }
+    let (at, by) = f.around(last.a, b)?
+    let (start, step) = f.counter(at, b)?
+    let bits = f.nodes[at].bits
+    let way = ir.signed(f.as_const(last.b)?, bits) - by - ir.signed(f.as_const(start)?, bits)
+    if step == 0 || way % step != 0 || way / step < 0 { return .None }
+    .Some((way / step).to_u64() + 1)
+}
+
+/// Where on the stack the stores of `b` go whose address was itself kept on the stack, by their number. Without
+/// optimization, Clang does that with the place for the arguments of a call.
+priv fn kept_places(c: abi.Convention, f: ir.Func, arrays: Set<u32>, b: ir.Block) -> Map<u64, i64> {
+    let out: Map<u64, i64> = Map.new()
+    // What the block has put in words of the stack so far, and what it got from there.
+    let held: Map<i64, u32> = Map.new()
+    let loaded: Map<u32, u32> = Map.new()
+    for k in 0..b.stmts.len() {
+        match b.stmts[k] {
+            .Load(id) => if frame_offset(f, f.node(id).a) is .Some(from) && held.get_cloned(from) is .Some(value) { loaded.insert(f.resolve(id), value) }
+            .Store { addr, value } => {
+                let n = f.node(addr)
+                let (base, by) = if n.op == .Add && f.as_const(n.b) is .Some(by) { (f.resolve(n.a), ir.signed(by, n.bits)) } else { (f.resolve(addr), 0i64) }
+                let place = frame_offset(f, addr)
+                if place is .None && loaded.get_cloned(base) is .Some(kept) && stack_place(c, f, arrays, kept) is .Some(start) {
+                    out.insert(k, start + by)
+                    place = .Some(start + by)
+                }
+                // One that can be anywhere may change what is held.
+                let .Some(at) = place else { held = Map.new(); continue }
+                let bytes = f.node(value).bits.to_i64() / 8
+                for old in held.keys() { if old < at + bytes && at < old + c.bytes().to_i64() { held.remove(old) } }
+                if bytes == c.bytes().to_i64() { held.insert(at, f.resolve(value)) }
+            }
+            .Call(_) | .Asm(_) => held = Map.new()
+        }
+    }
+    out
+}
+
+/// The loops that only copy something to the stack. Clang writes one for a large structure that it passes by value.
+priv fn find_copies(c: abi.Convention, f: ir.Func, arrays: Set<u32>) -> Vec<Copied> {
+    let out: Vec<Copied> = []
+    for k in 0..f.blocks.len() {
+        let b = k.to_u32()
+        let .Branch { yes, no, .. } = f.blocks[k].end else { continue }
+        if (yes == b) == (no == b) { continue }
+        let .Some(times) = f.times(b) else { continue }
+        let start = ir.NONE
+        let source = ir.NONE
+        let bytes: i64 = 0
+        let step: i64 = 0
+        let is_copy = true
+        // Where it keeps its own variables.
+        let own: Vec<i64> = []
+        for s in f.blocks[k].stmts {
+            match s {
+                .Load(_) => ()
+                .Store { addr, value } => {
+                    if frame_offset(f, addr) is .Some(place) { own.push(place); continue }
+                    if f.node(value).op != .Load { is_copy = false; continue }
+                    let from = f.node(value).a
+                    let (to_start, to_step, to_by) = f.moving(addr, b) ?? (ir.NONE, 0, 0)
+                    let (from_start, from_step, from_by) = f.moving(from, b) ?? (ir.NONE, 0, 1)
+                    // Each part goes on where the last one ended.
+                    if to_start == ir.NONE || to_step != from_step || to_by != from_by || to_by != bytes || (start != ir.NONE && (start != to_start || source != from_start)) { is_copy = false }
+                    start = to_start
+                    source = from_start
+                    step = to_step
+                    bytes += f.node(value).bits.to_i64() / 8
+                }
+                _ => is_copy = false
+            }
+        }
+        if !is_copy || start == ir.NONE || bytes != step { continue }
+        let .Some(at) = stack_place(c, f, arrays, start) else { continue }
+        let whole = times * bytes.to_u64()
+        for place in own { if place >= at && place < at + whole.to_i64() { is_copy = false } }
+        if is_copy { out.push(Copied { block: if yes == b { no } else { yes }, at, bytes: whole }) }
+    }
+    out
+}
+
+/// The same as `counter` for an address that has a number added to it, which comes last.
+priv fn ir.Func.moving(f: ir.Func, id: u32, b: u32) -> Option<(u32, i64, i64)> {
+    let (at, by) = f.around(id, b)?
+    let (start, step) = f.counter(at, b)?
+    .Some((start, step, by))
+}
 
 /// Whether the `long double` that block `b` finds at `at` can be something else when it gets there from
 /// another path.
@@ -564,6 +722,8 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
         l.f.calls[k].floats.truncate(floats)
     }
     let f: view ir.Func = l.f
+    out.copied = find_copies(c, f, arrays)
+    let copies = bounded_copies(w, f, arrays, out.copied, mut escapes)
     out.padding = find_padding(c, f, escapes, l.reserved, given)
     // The pushes that leave such padding, until they come up.
     let spare: Set<(u32, i64, u32)> = Set.new()
@@ -590,14 +750,15 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
         }
         let waiting: Vec<i64> = []
         let is_early = true
-        for s in b.stmts {
-            match s {
+        let kept = if c.word == 32 { kept_places(c, f, arrays, b) } else { Map.new() }
+        for index in 0..b.stmts.len() {
+            match b.stmts[index] {
                 .Load(id) if !probes.contains(f.resolve(id)) && !popped.contains(f.resolve(id)) => if stack_place(c, f, arrays, f.node(id).a) is .Some(at) {
                     let size = f.node(id).bits.to_i64() / 8
                     list.push((at, size, true))
                     loads.push((at, size))
                 }
-                .Store { addr, value } if !probes.contains(f.resolve(value)) => if stack_place(c, f, arrays, addr) is .Some(at) {
+                .Store { addr, value } if !probes.contains(f.resolve(value)) => if (if kept.contains(index) { kept.get_cloned(index) } else { stack_place(c, f, arrays, addr) }) is .Some(at) {
                     // Only the push itself: the same value may be stored there again for a call.
                     if spare.remove((block, at, f.resolve(value))) { continue }
                     if is_kept(c, f.node(value)) { saves.insert((block, list.len())) } else { waiting.push(at) }
@@ -614,13 +775,23 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
         }
         touches.push(list)
     }
+    for (at, bytes) in copies {
+        let is_read = at < BELOW_ARRAYS && is_exposed(escapes, [], at, bytes.to_i64())
+        for (from, size) in loads { if from < at + bytes.to_i64() && at < from + size { is_read = true } }
+        if !is_read { out.unread.push((at, bytes)) }
+    }
     for b in 0..touches.len() {
         for k in 0..touches[b].len() {
             let (at, size, reads) = touches[b][k]
             // Where a register is saved, there is no argument. Only GCC for Cortex-M also pushes registers
             // that need no saving, to make room.
             if reads || (u.saved.contains(at) && (c.word == 64 || saves.contains((b.to_u32(), k)))) { continue }
-            if at < BELOW_ARRAYS && is_exposed(escapes, [], at, size) { let _ = out.doubtful.insert((b.to_u32(), at)); continue }
+            if at < BELOW_ARRAYS && is_exposed(escapes, [], at, size) {
+                out.doubtful.insert((b.to_u32(), at))
+                // Both words of a large number are there.
+                if size == 2 * c.bytes().to_i64() { out.doubtful.insert((b.to_u32(), at + c.bytes().to_i64())) }
+                continue
+            }
             let ever = false
             for (from, bytes) in loads { if from < at + size && at < from + bytes { ever = true } }
             if ever && is_read_after(f, touches, b.to_u32(), k + 1, at, size) { continue }
