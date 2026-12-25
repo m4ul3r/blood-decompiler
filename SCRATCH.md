@@ -69,8 +69,8 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
-| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `loops.c` and `locals.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
+| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
+| `tests/` | C functions for the round trip. `loops.c` and `locals.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
 
 ## Checks
@@ -260,6 +260,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - `emit/tree` only removes a `goto` when every path still runs the same statements. It duplicates a
   tail only if that returns a name or a constant. Conditions and selects made after planning use
   `Func.fresh`, because an interned node may already be a variable that is assigned later.
+- Optimized code has jumps that its source does not have, because the compiler keeps code once that the source has
+  in several places. For `decompile` and `fragments`, `emit/tails` writes such code twice again, after Basque and
+  others, "Ahoy SAILR!" (2024): what follows an `if` goes into both its branches if a jump from inside leads past
+  it, and what stands between a label and the end of the function goes where the jumps to the label are, if only
+  jumps lead there. A copy has at most four statements, no label, loop, `switch`, `?:`, `&&` or `||`, and all
+  copies for one label add at most twelve. Whether the source had the code twice or a `goto` of its own cannot be
+  seen. Where the code before a label runs into it, the source mostly has that code once as well (18 of 21 such
+  places in DecBench's sample, counted by the returns of the source's graph), so those jumps stay.
+  `unit` and code without optimization (`Func.is_plain`) keep their jumps.
 - On ARM64 the first argument arrives in the register for results, so `return a` and no result can be the same
   code. `unit` then returns the argument, but only if no number can be the result: one in `v0` may have
   another use as well. A constant that also fills the upper half of `v0` is part of a vector, not a number.
@@ -340,7 +349,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
 - Large functions keep many `goto`s: where a store or call is shared by exits from nested loops or
-  switches, removing the jump would need a copy of it or a flag.
+  switches, removing the jump would need a copy of it or a flag. `emit/tails` only copies up to four plain
+  statements. Of the jumps in the optimized trusted programs, half lead to code with another label or a loop in
+  it, one in eight to a few statements at the end of a branch or a loop body, and one in forty goes backwards or
+  into a loop: there the compiler copied the test of a loop, and that copy would have to be found.
 - A part of a result does not show if it is an argument that the function leaves where it was, or that it also reads
   itself, unless something in the file uses it. `roundtrip.py --interfaces` finds one such function in about 500 on
   x86-64 and ARM64 and in about 3,000 on ARM32, all among those that only another library calls.
