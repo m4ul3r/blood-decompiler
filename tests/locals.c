@@ -80,6 +80,30 @@ int kept(int v) { int a = v, b = 6; int *list[2] = {&a, &b}; *list[v & 1] += 50;
 //@ i32 bytes_of i32
 int bytes_of(int v) { unsigned char b[4]; memcpy(b, &v, 4); return b[0] * 3 + b[1] * 5 + b[2] * 7 + b[3]; }
 
+// Bytes that are only tested may be a `bool`, and so may variables that are only 0 or 1. Those that just look like it
+// may not.
+//@ i32 tested i8 i32
+int tested(signed char c, int x) { return c ? x + 1 : x * 3; }
+//@ i32 tested_late u8 i32 i32
+int tested_late(unsigned char c, int x, int y) { for (int i = 0; i < (y & 7); i++) x = x * 5 + i; if (!c) return x; return x * y; }
+//@ i32 either u8 u8 i32
+int either(unsigned char a, unsigned char b, int x) { return (a | b) ? x : ~x; }
+//@ i32 parity u8
+int parity(unsigned char c) { return c & 1; }
+//@ i32 toggled u8 i32
+int toggled(unsigned char c, int x) { return (c ^ 1) ? x : 7; }
+//@ i32 masked u8 i32
+int masked(unsigned char c, int x) { return c & (x > 3); }
+//@ i32 flagged str i32
+int flagged(const char *s, int n) { char seen = 0; for (; *s; s++) if (*s % 5 == (n & 3)) seen = 1; return seen ? n : ~n; }
+//@ i32 two_flags str
+int two_flags(const char *s) { char up = 0, down = 0; for (; *s; s++) { if (*s > 'm') up = 1; else if (*s < 'g') down = 1; } return up * 2 + down; }
+//@ i32 three_states str
+int three_states(const char *s) { char state = 0; for (; *s; s++) { if (state == 0 && *s > 'm') state = 1; else if (state == 1 && *s < 'g') state = 2; } return state; }
+APART int next_word(char **p) { char *s = *p; int n = 0; while (*s == ' ') s++; while (*s && *s != ' ') { s++; n++; } *p = s; return n; }
+//@ i32 words str
+int words(char *s) { char *at = s; int n = 0, len; while ((len = next_word(&at)) > 0) n = n * 3 + len; return n + (int)(at - s); }
+
 // Variables that change between two uses, for code that keeps them on the stack.
 //@ i32 old_and_new i32 i32
 int old_and_new(int x, int y) { int t = x; x = y; y = t + x; t = y - t; return x * 3 + y * 5 + t * 7; }
