@@ -17,6 +17,9 @@ priv fn insn_at(im: elf.Image, at: u64, it: u8) -> Option<arm32.Insn> {
     let mode = im.mode_at(at)
     if mode != .Arm && mode != .Thumb { return .None }
     let i = arm32.decode(im.bytes_at(at)?, 0, at, mode == .Thumb, it)?
+    if im.as_table_branch(i) is .Some(jump) { return .Some(jump) }
+    // It never comes back from there.
+    if i.class == .BranchLink && im.far_jumps.contains(at) { i.class = .Branch }
     if i.class == .Unknown { .None } else { .Some(i) }
 }
 
@@ -131,6 +134,7 @@ priv fn build_arm32(im: elf.Image, f: elf.Function, stops: Set<u64>, hints: Hint
     g.runs_off = off
     for at in w.bad.items_view() { g.problems.push("cannot decode the instruction at 0x${elf.hex(at)}") }
     if t.runs.len() > 1 { correlate_predicates(mut g, t) }
+    settle_links(mut g, hints)
     g.drop_unreached()
     g
 }
@@ -262,7 +266,7 @@ priv fn collect_arm32(im: elf.Image, w: Walk, t: Trace, stops: Set<u64>, hints: 
         let end = i.end()
         if w.ends.contains(at) { return Block { start: begin, insns: [], words: [], narrow, exit: .Stop } }
         let flow = i.flow()
-        if flow is .Return && i.class == .BranchExchange && makes_link(narrow) { flow = .JumpRegister }
+        if flow is .Return && uses_link(i) && link_from(narrow) == .Some(.Made) { flow = .JumpRegister }
         let exit: Option<Exit> = match flow {
             .Next | .CallRegister => .None
             .Call { to, .. } => if never_returns(im, stops, to) { .Some(.Stop) } else { .None }
@@ -289,26 +293,53 @@ priv fn collect_arm32(im: elf.Image, w: Walk, t: Trace, stops: Set<u64>, hints: 
     }
 }
 
-/// Whether `code` calculates the address that it leaves in `lr`. Compilers that run out of registers use this one for the
-/// jump of a `switch`, too. Some code also goes back to a place a few bytes after its call.
-priv fn makes_link(code: Vec<arm32.Insn>) -> bool {
+/// Whether `i` is `bx lr` or `mov pc, lr`, which go back to the caller unless the function has made another address.
+priv fn uses_link(i: arm32.Insn) -> bool { i.class == .BranchExchange || i.class == .DataRegister }
+
+/// What `code` leaves in `lr`: an address that it has calculated, or something else.
+@derive(Copy, Eq)
+priv enum Link { Made, Other }
+
+/// None if `code` does not change `lr`. Compilers that run out of registers use this one for the jump of a `switch`, too.
+/// Some code also goes back to a place a few bytes after its call.
+priv fn link_from(code: Vec<arm32.Insn>) -> Option<Link> {
+    let found = Option<Link>.None
     let k = code.len()
     while k > 0 {
         k -= 1
         let i = code[k]
         if (i.written() >> arm32.LR.to_u32()) & 1 == 0 { continue }
+        found = .Some(.Other)
         match i.class {
             .DataImmediate | .DataRegister | .DataShifted | .WideAdd => {
                 let d = i.data()
-                if d.op != .Add && d.op != .Sub { return false }
+                if d.op != .Add && d.op != .Sub { break }
                 if d.rn == arm32.LR || (d.operand is .Register { rm, .. } && rm == arm32.LR) { continue }
-                return true
+                return .Some(.Made)
             }
-            .LoadStoreRegister => return i.access().rn != arm32.SP
-            _ => return false
+            .LoadStoreRegister => return .Some(if i.access().rn != arm32.SP { .Made } else { .Other })
+            _ => break
         }
     }
-    false
+    found
+}
+
+/// Several cases can share the jump to the next one, in a block that says nothing about `lr` itself.
+priv fn settle_links(mut g: Graph, hints: Hints) {
+    let work: Vec<u32> = []
+    for k in 0..g.blocks.len() { if link_from(g.blocks[k].narrow) == .Some(.Made) { work.push(k.to_u32()) } }
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(from) {
+        for to in g.blocks[from].exit.targets() {
+            let .Some(k) = g.index.get_cloned(to) else { continue }
+            let code: view Vec<arm32.Insn> = g.blocks[k].narrow
+            if link_from(code) is .Some(_) || !seen.insert(k) { continue }
+            if g.blocks[k].exit is .Return && uses_link(code[code.len() - 1]) {
+                g.blocks[k].exit = if hints.tables.get_cloned(g.blocks[k].last_addr()) is .Some(targets) { .Table(targets) } else { .Indirect }
+            }
+            work.push(k)
+        }
+    }
 }
 
 /// Whether the run at `from` changes the flags, so that the one behind it at `to` asks about others.
@@ -391,6 +422,18 @@ test "a `switch` can work out where it goes on in `lr`, and other code goes back
     assert thumb_graph(b"\x9e\x46\x70\x47", Hints.new())?.blocks[0].exit is .Return
     // add.w lr,lr,#4; bx lr
     assert thumb_graph(b"\x0e\xf1\x04\x0e\x70\x47", Hints.new())?.blocks[0].exit is .Return
+}
+
+test "blocks that work out where to go on in `lr` can share the jump" {
+    // cmp r0,#0; beq other; ldr.w lr,[r1,r2,lsl #2]; b jump; other: ldr.w lr,[r3,r2,lsl #2]; jump: mov pc,lr; pop {r4,pc}
+    let code = b"\x00\x28\x02\xd0\x51\xf8\x22\xe0\x01\xe0\x53\xf8\x22\xe0\xf7\x46\x10\xbd"
+    let g = thumb_graph(code, Hints.new())?
+    assert g.blocks[g.index.get(0x100e)?].exit is .Indirect
+    let hints = Hints.new()
+    hints.tables.insert(0x100e, [0x1010])
+    let g = thumb_graph(code, hints)?
+    assert g.blocks[g.index.get(0x100e)?].exit is .Table(targets) && targets == [0x1010]
+    assert g.blocks[g.index.get(0x1010)?].exit is .Return
 }
 
 test "a loop stays one if the code after it does not belong to the function" {
