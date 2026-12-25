@@ -58,7 +58,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 
 | Path | What it does |
 | --- | --- |
-| `x86/` | Opcode maps as text (`tables`, with AMD's FMA4 and XOP; `evex` for AVX-512), decoder, Intel-syntax printer |
+| `x86/` | Opcode maps as text (`tables`, with AMD's FMA4 and XOP; `evex` for AVX-512), decoder, Intel-syntax printer, and what instructions change apart from their operands (`effects`) |
 | `arm64/` | ARM64 decoder, printer, and which registers an instruction reads and writes |
 | `arm32/`, `mips/` | ARM/Thumb and MIPS32 instruction decoders and printers |
 | `elf/` | ELF, PE and Mach-O loading, sections, symbols, relocations, imports and function bounds |
@@ -326,6 +326,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the next extension should cost one instruction without a model, not the rest of the function. Among
   bytes that are no code this takes many for an instruction, which objdump calls `(bad)`. XOP gets no
   new instructions, so there an unknown one is not decoded.
+- After an instruction without a model, nothing that it can have written keeps its old value. What the operands do not
+  show of that is in `x86/effects` (`implied_registers`, `writes_through`) and `Insn.writes_through` for ARM, so a new row in
+  the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
+  `Lifter.may_write` forgets a variable or keeps it in memory.
 - Of SVE and SME, ARM64 decodes what works on general registers alone (`arm64.Class.Scalable`: `cntd`,
   `rdvl`, `addvl`, `smstart`, `smstop`, `ldr` and `str` of `za`), because code without vectors has those
   too, as the unwinder in libgcc. They have no model, so each prints as `UNMODELLED` where it is.
@@ -487,8 +491,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
 - What the decoders do not know ends a block with the note "cannot decode the instruction", and the code
-  behind it is missing: APX, 3DNow!, Key Locker and far calls and jumps of i386 on x86, SVE and SME with
-  vector registers on ARM64, and on Cortex-M what ARMv8.1-M added (`dls` and `le` for loops, which GCC
+  behind it is missing: APX, 3DNow!, PadLock, Key Locker, `getsec`, `senduipi`, `umonitor`, `umwait`, `tpause`, what
+  hypervisors use for encrypted memory (`pvalidate`, `tdcall` and the like) and far calls and jumps of i386 on x86,
+  SVE and SME with vector registers on ARM64, and on Cortex-M what ARMv8.1-M added (`dls` and `le` for loops, which GCC
   writes for a Cortex-M55, and MVE).
 - `tools/compare_objdump.py` only finds what the files have. Generated instructions (words of real code with
   a few bits flipped for ARM, random prefixes and opcodes for x86) find more, and no tool for that is
