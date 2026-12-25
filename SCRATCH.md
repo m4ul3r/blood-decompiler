@@ -32,6 +32,7 @@ The private `bloodcomp/` subdirectory can contain decompiled text. It is safe to
 
 The reader accepts linked ELF on x86-64, i386, ARM64, ARM32 (ARM and Thumb) and MIPS32
 (both byte orders), PE32/PE32+ and Mach-O, including supported slices of universal files.
+Of MIPS32 files without section headers, it reads symbols and relocations by way of the dynamic table (`elf/dynamic.blood`).
 Use `signatures` and `structs` with a function name to see what was recovered for that
 function. `structs` without a name also lists unreferenced source records. Fixed accesses
 at compatible offsets can establish an inferred prefix, not a complete size or original
@@ -68,12 +69,12 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `dwarf/` | Source prototypes and layouts from embedded debug info |
 | `pdb/` | Native MSF 7, procedure and public symbols, CodeView types and field lists |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
-| `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `switches` (tests that were a `switch`), `memory`, `alias` and `clobber` (which writes each load can see) |
+| `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `switches` (tests that were a `switch`), `labels` (its cases), `memory`, `alias` and `clobber` (which writes each load can see) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM and i386 (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
-| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
+| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
+| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `noreturn.c` functions of the program that are called `err` or `error`, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
 
 ## Checks
@@ -265,9 +266,21 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Func.keeps_order`). Another thread or a signal handler may change memory between two reads, and
   then the C compiler must not merge them. This costs 0 to 30 % of the speed.
 - The first lines of a unit say how to compile it: `-fno-strict-overflow
-  -fno-delete-null-pointer-checks -fno-strict-aliasing`, and for programs with a fixed address the
+  -fno-delete-null-pointer-checks -fno-strict-aliasing -fno-builtin`, and for programs with a fixed address the
   link options. Nothing marks the addresses in the data of those, so the data has to stay in place.
+- `-fno-builtin` is there because of a defect of GCC (13.3 and 16.2): it takes a string whose address was kept in an
+  `int64_t s28[1]` for one inside that array, so `strlen` gives at most 7. Without the `volatile` in the declarations
+  of a unit, `strcmp`, `strchr` and `sprintf` are folded the same way, so the flag is not just for `strlen`.
+  With the flag, Clang no longer knows that `setjmp` returns twice, so the declarations of such functions say it
+  (`RETURNS_TWICE` in `emit/expr`).
+- Where the stack pointer is rounded down to more than its usual alignment, the array `frame` gets that alignment, and
+  each place in it stays a fixed one. Any other address that code rounds that far is computed when the program runs
+  (`Lifter.rounded_place`), because it can be anywhere in an array of the function. The trackers in `lift/*frame` have
+  the same rule, and `frame` then starts at the lowest place that the stack pointer has.
 - Units include no library headers, because programs define functions with the names those declare.
+- `fragments` starts with the definitions of the helpers that its functions use, the same as in a unit
+  (`helper_definitions` in `emit/unit`). Two kinds need the whole file and are only declared, with what they compute:
+  the distance of a thread's variable, and what an exception leaves behind (`DECLARED`).
 - Code without a purpose does not survive a compiler. That argument decides what is an argument, a
   result or an outgoing stack slot, except where an instruction may be there for its flags.
 - Callers decide what a function returns, and how many words it takes on the stack. Its own code counts if nobody
@@ -307,6 +320,28 @@ proves correct behavior. For timing and peak memory, run one input per process.
   since nothing keeps what is below the stack pointer. The base of the global tables that position-independent
   code stores on the stack is private like a control word of the x87 unit (`Lifter.private`), so it stays a
   variable above an array whose address is passed on.
+- A function never returns only if every way through its lifted code provably ends: in a call of something that never
+  returns, in a jump to one, in an instruction that stops (`hlt`, `ud2`, `brk`, and for x86-64 the system calls `exit`, `exit_group` and
+  `rt_sigreturn`), or in a loop without a way out (`lift.returns`, `World.stops`). A way out through code that was not
+  lifted may return: a jump that nobody could follow, an instruction that cannot be decoded, a branch or a case of a
+  switch that leads out of what the function has (`cfg.Block.is_open`, `lift.leaves_lifted`). To take such a function
+  for one that never returns ends each of its callers at the call, without a note. A function that takes the stack
+  pointer from memory elsewhere on every way out does not return to its caller either (`Lifter.switches_stack`), as
+  `longjmp`, unless it keeps the place of its own stack, as a switch between threads does, or takes its way back along.
+- The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
+  A program can have an `err`, an `error` or an `exit` of its own, so the code decides for a function of the image,
+  also for those of the C library in a program that is linked statically. Names that C reserves (`__stack_chk_fail`,
+  `_Unwind_Resume`) are the exception: compilers call these themselves and rely on what they do, and
+  `_Unwind_Resume` returns as far as its code shows.
+- Code that runs past the end of its function into the start of the next one, or only into filler before that, jumps
+  there (`Graph.run_on`), as hand-written libraries do it: `strcasecmp` of glibc runs into `strcasecmp_l`. The same
+  goes for the way past a test at the very end. That only holds with the stack as it was on entry
+  (`World.check_run_ons`), and not on Windows, where the unwind tables list the parts of a function as if each were
+  one. If it runs into anything else, a note says so. This needs an instruction at the end that nothing but the next one
+  can follow. A call, a system call or a trap there is the end
+  (`cfg.can_end`), because compilers put nothing behind one that does not come back, only filler or constants. If the
+  code of the callee shows that it does come back whatever happens, a note says so (`World.comes_back`). To say so takes
+  proof: a jump to an unknown place or to a function of another file that C does not describe may be the end.
 - To take something else for a function cuts the one around it in two, which is worse than to miss one. For
   `cfg/discover`, only calls, the startup code and what the file says are certain. Any other address is judged by what
   the code does with it, or with the table that holds it (`cfg/follow`). If it jumps there, or takes the length of the
@@ -376,6 +411,25 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - `emit/tree` only removes a `goto` when every path still runs the same statements. It duplicates a
   tail only if that returns a name or a constant. Conditions and selects made after planning use
   `Func.fresh`, because an interned node may already be a variable that is assigned later.
+- Optimized code has jumps that its source does not have, because the compiler keeps code once that the source has
+  in several places. For `decompile` and `fragments`, `emit/tails` writes such code twice again, after Basque and
+  others, "Ahoy SAILR!" (2024): what follows an `if` goes into both its branches if a jump from inside leads past
+  it, and what stands between a label and the end of the function goes where the jumps to the label are, if only
+  jumps lead there. A copy has at most four statements, no label, loop, `switch`, `?:`, `&&` or `||`, and all
+  copies for one label add at most twelve. Whether the source had the code twice or a `goto` of its own cannot be
+  seen. Where the code before a label runs into it, the source mostly has that code once as well (18 of 21 such
+  places in DecBench's sample, counted by the returns of the source's graph), so those jumps stay.
+  `unit` and code without optimization (`Func.is_plain`) keep their jumps.
+  Where a path knows the numbers in its variables, the compiler also lets it jump past what would assign them again, and past
+  tests whose outcome is known (jump threading). `emit/threads` runs those statements with the known numbers. If no
+  variable changes, the jump can end before them, which is mostly the end of an `if`.
+- A row of checks that each go to one exit is a tree of `if`s and `else`s without a jump, a level deeper with each check. Where
+  more than six levels have code of their own, `emit/depth` writes them one below the other, and the shorter branch ends
+  in a jump: `continue`, `break` or `return` if one of them does the same, and else `goto`. One function in a hundred of Lua,
+  zlib and SQLite is deeper than six in its source.
+- A jump table starts at 0, so a compiler subtracts the smallest case first. Where several paths do that before they get to
+  the `switch`, as in front of a loop and at its end, `ir/labels` lets the paths bring the number itself and adds the constant
+  to the cases, in the width of the sum. Only if nothing else needs the sum, or there would be two variables.
 - On ARM64 the first argument arrives in the register for results, so `return a` and no result can be the same
   code. `unit` then returns the argument, but only if no number can be the result: one in `v0` may have
   another use as well. A constant that also fills the upper half of `v0` is part of a vector, not a number.
@@ -484,11 +538,23 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Cortex-M calls can miss arguments on the stack, without a note, in two cases. With `-Oz`, Clang moves code that
   stores them into functions of its own (`OUTLINED_FUNCTION_1`). And where the code also uses the address of
   that place, as to check how deep the stack is, the first of them can look like a local variable.
-- No separate dSYM, split DWARF, legacy PDB or OMAP address translation. Public symbols
+- DWARF is only read from C units in the file itself. Compressed sections, split DWARF, type units, C++ and other
+  languages, types in another unit (GCC's `-flto`) and functions in several pieces are left out, and so are functions
+  with a pointer to a function, a union or an enum without a name in the prototype. One line on standard error counts
+  what was left out, for each reason (`Info.notice`). It says nothing about fields, which are gaps in their record,
+  prototypes of imports, copies that the compiler made of a function (`.constprop`), or debug files elsewhere.
+- No separate dSYM, legacy PDB or OMAP address translation. Public symbols
   and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
-- i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
-  MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
+- i386 uses cdecl, and arguments in `eax`, `edx` and `ecx` for functions whose code reads them without setting them
+  (`lift/i386_registers.blood`). A parameter that the function never uses doesn't show, a number of 64 bits in two of
+  them shows as two parameters, and which register came first in the source is a guess: `eax`, `edx`, `ecx`, or `ecx`,
+  `edx` if there is nothing in `eax`. A register that is only pushed to move the stack pointer can still look like a
+  parameter, most of all before a call with any number of arguments and no format. In SQLite with GCC at `-Os`, that
+  happens to 12 of 1,970 functions. Their callers pass something for it that means nothing. Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
+  MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models. If the header of a file names one of
+  the first two, a message says so. Symbols tell which functions these are. Others without a size that
+  lead to instructions which MIPS32 does not have get a note and do not go on in other functions (`Image.other_code`).
 - Below an array of variable length, a step of the stack pointer by a fixed number of bytes is room for arguments if the code
   takes it back, or if it leaves the stack pointer unaligned in a function that aligns it for its calls, and does not come around again. All others are arrays
   (`argument_rooms`, `Lifter.grow_stack`). Two arrays of the same size at the same place cannot be told apart, which gets a note.
@@ -502,6 +568,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
   pointer, the stack pointer is taken to be where cdecl leaves it. If that is wrong, it does not show.
 - C++ exceptions: landing pads are not connected to the code that throws.
+- In a program that is linked statically, `error(1, ...)` of the C library counts as a call that returns, with a note:
+  its code only ends the program for some arguments. A call of a weak function that the program does not have (`call 0`)
+  counts as an
+  instruction that cannot be decoded, so `__libc_start_main` and `__run_exit_handlers` may return there as far as the
+  tool knows. On MIPS, code that runs into the next function ends there, with a note. Hand-written code whose last instruction is a call or a system call that does
+  come back, so that it runs into the next function behind it, ends there. For a system call, and for a callee that may
+  end the program, there is no note.
 - Statically linked programs do not rebuild: calls of the functions that their startup code picks (`memcpy` and others
   with several versions) go through `.plt` entries that the unit does not define.
 - Programs linked against musl do not rebuild, either: without symbols, their startup code counts as a function, so the
@@ -509,7 +582,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
 - Large functions keep many `goto`s: where a store or call is shared by exits from nested loops or
-  switches, removing the jump would need a copy of it or a flag.
+  switches, removing the jump would need a copy of it or a flag. `emit/tails` only copies up to four plain
+  statements. Of the jumps in the optimized trusted programs, half lead to code with another label or a loop in
+  it, one in eight to a few statements at the end of a branch or a loop body, and one in forty goes backwards or
+  into a loop: there the compiler copied the test of a loop, and that copy would have to be found.
 - A part of a result does not show if it is an argument that the function leaves where it was, or that it also reads
   itself, unless something in the file uses it. `roundtrip.py --interfaces` finds one such function in about 500 on
   x86-64 and ARM64 and in about 3,000 on ARM32, all among those that only another library calls.
@@ -523,9 +599,5 @@ proves correct behavior. For timing and peak memory, run one input per process.
   are rebuilt, most of all those without optimization.
 - A structure for a call that `rep movs` copies has a note if the number of words comes from memory, as with GCC at `-Os`
   and Clang at `-O0`.
-- `fragments` does not declare the helpers for vectors, x87 and most other instructions (`.Packed` and `.Helper`
-  in `emit/expr`), so as C they return an `int`. `roundtrip.py --readable` declares them and counts the functions:
-  about 210 of 3,800 on x86-64 and 190 of 3,500 on ARM64. It leaves out functions that need a helper which the unit of
-  the same library does not use (`early_rem_u32`).
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.

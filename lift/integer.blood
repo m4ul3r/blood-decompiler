@@ -678,8 +678,10 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
         }
         "pop" => {
             let v = l.pop_stack(bits)
-            // Any other value can also be somewhere else.
-            if l.f.node(v).op == .Load { l.popped.insert(v) }
+            // Any other value can also be somewhere else, unless the function has not set it at all. Whether a phi is that shows
+            // at the end.
+            let op = l.f.node(v).op
+            if op == .Load || (l.convention.style == .Cdecl && (op == .Phi || op == .Input)) { l.popped.insert(v) }
             l.put(i, to, v)
         }
         "leave" => {
@@ -695,7 +697,10 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
             let b = l.get(w, i, from)
             let flags = l.f.flags_sub(a, b, ir.NONE)
             l.set_flags(flags)
-            if name == "cmp" { return true }
+            if name == "cmp" {
+                if to is .Reg(r) && r.class == .Gpr && r.num.to_u32() == l.convention.stack_pointer { l.compared_tops.push((a, i.addr)) }
+                return true
+            }
             if l.is_check(from, b) { l.put_check(i, bits); return true }
             let r = l.f.bin(.Sub, bits, a, b)
             l.put(i, to, r)
@@ -1010,16 +1015,26 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
 /// More bytes than this below an array of variable length are another array.
 priv const MOST_ARGUMENT_ROOM: u64 = 512
 
-/// `and rsp, -32` and the like. How much that skips depends on the caller, but nothing is there to be found.
-/// Returns false if the stack pointer is not at a fixed place.
+/// `id` rounded down by `mask`, if that is another fixed place on the stack. Every function starts at a multiple of the
+/// alignment that the convention has. By how much more than that skips depends on the caller. That is fine for the
+/// stack pointer, because nothing is in between, and the memory for the function gets the same alignment. Any other
+/// address has to be computed when the program runs: it can be in the middle of an array.
+pub fn Lifter.rounded_place(mut l: Lifter, id: u32, mask: i64, is_stack_pointer: bool) -> Option<u32> {
+    let n = l.f.node(id)
+    if n.op != .Frame || mask >= 0 { return .None }
+    let (least, residue) = l.convention.alignment
+    if ~mask >= least.to_i64() {
+        if !is_stack_pointer { return .None }
+        if 0 - mask > l.alignment { l.alignment = 0 - mask }
+    }
+    .Some(l.f.frame(((n.imm.to_i64() + residue.to_i64()) & mask) - residue.to_i64()))
+}
+
+/// `and rsp, -32` and the like. Returns false if the stack pointer is not at a fixed place.
 pub fn Lifter.align_stack(mut l: Lifter, i: x86.Insn, before: u32) -> bool {
     let .Imm { value, .. } = i.operands[1] else { return false }
-    let n = l.f.node(before)
-    if n.op != .Frame || value >= 0 { return false }
-    let residue = l.convention.alignment.1.to_i64()
-    let aligned = l.f.frame(((n.imm.to_i64() + residue) & value) - residue)
+    let .Some(aligned) = l.rounded_place(before, value, true) else { return false }
     l.write(x86.RSP.to_u32(), aligned)
-    if 0 - value > l.alignment { l.alignment = 0 - value }
     l.lose_flags()
     true
 }
@@ -1057,7 +1072,9 @@ pub fn Lifter.grow_stack(mut l: Lifter, before: u32, addr: u64) {
     let start = if old > 0 && l.is_top(from) { from } else { before }
     let size = l.f.bin(.Sub, l.convention.word, start, now)
     if l.f.reaches(size, now) || l.f.mentions_frame(size) { l.lost_stack.push(addr); return }
+    let is_foreign = l.f.is_foreign(now)
     let array = l.typed_helper("__builtin_alloca", [size], l.convention.word)
+    if is_foreign { l.foreign_tops.push(array) }
     l.arrays.push(array)
     if !l.moves_up(now) { l.lost_stack.push(addr) }
     // Copies of the new stack pointer are pointers to the array. Another path may make room for its
@@ -1333,6 +1350,8 @@ priv fn ir.Func.settle_loads(mut f: ir.Func) -> bool {
 /// Notes where it is still not clear what the stack pointer is.
 pub fn Lifter.check_stack(mut l: Lifter) {
     for (top, at) in l.open_tops { if !l.is_top(top) { l.lost_stack.push(at) } }
+    // An array from `alloca` is not where a loop expects the stack pointer.
+    for (top, at) in l.compared_tops { if l.f.node(top).op != .Frame { l.lost_stack.push(at) } }
     let live = l.f.live()
     for p in 0..l.f.phis.len() {
         if !l.f.phi_is_current(p) || !live[l.f.phis[p].node] || l.f.phis[p].variable != l.convention.stack_pointer || !l.f.goes_down(p) { continue }
@@ -1490,27 +1509,31 @@ priv fn make_room_above(mut f: ir.Func) {
     }
 }
 
-/// Compilers reserve whole pages first and the rest of an array after that. Makes one array of the two.
+/// Compilers reserve whole pages first, or steps of 64 KiB on ARM64, and the rest of an array after that. Makes one array
+/// of the two.
 priv fn merge_arrays(mut f: ir.Func) {
     let changed = false
     for b in 0..f.blocks.len() {
         for k in 0..f.blocks[b].stmts.len() {
+            // The second array can have been in this block, too.
+            if k >= f.blocks[b].stmts.len() { break }
             let id = if f.blocks[b].stmts[k] is .Call(call) { f.resolve(call) } else { continue }
             let pages = f.array_size(id)
             if pages == ir.NONE { continue }
             let n = f.node(pages)
-            let pages_mask = ir.mask(f.word) & ~0xfffu64
-            if n.op != .And || !f.is_const(n.b, pages_mask) { continue }
+            if n.op == .Zext { n = f.node(n.a) }
+            let .Some(kept) = if n.op == .And { f.as_const(n.b) } else { Option<u64>.None } else { continue }
             let .Some((block, at)) = f.next_array(b.to_u32(), k + 1) else { continue }
             let rest = if f.blocks[block].stmts[at] is .Call(call) { f.resolve(call) } else { continue }
             let size = f.array_size(rest)
-            let m = f.node(size)
-            if m.op == .Zext { m = f.node(m.a) }
-            let .Some(mask) = if m.op == .And { f.as_const(m.b) } else { Option<u64>.None } else { continue }
-            let low = f.trunc(m.bits, n.a)
-            if (mask >> 12) != 0 || low != f.resolve(m.a) { continue }
-            let both = f.constant(f.word, pages_mask | mask)
-            let whole = f.bin(.And, f.word, f.resolve(n.a), both)
+            let part = if f.node(size).op == .Zext { f.resolve(f.node(size).a) } else { size }
+            let m = f.node(part)
+            let mask = ir.mask(m.bits)
+            if m.op == .And && f.as_const(m.b) is .Some(low) { mask = low; part = f.resolve(m.a) }
+            if mask & kept != 0 || m.bits > n.bits || f.trunc(m.bits, n.a) != part { continue }
+            let both = f.constant(n.bits, kept | mask)
+            let whole = f.bin(.And, n.bits, f.resolve(n.a), both)
+            whole = f.zext(f.word, whole)
             let index = f.nodes[id].imm
             let array = f.fresh(f.nodes[id])
             f.calls[index].args[0] = whole
@@ -1524,6 +1547,40 @@ priv fn merge_arrays(mut f: ir.Func) {
         }
     }
     if changed { f.settle() }
+}
+
+/// Notes arrays that nothing uses although another one comes right after. The code takes the two for one. What takes a
+/// frame of fixed size off the stack is no array. It can look like one until all paths to it are known.
+pub fn Lifter.check_arrays(mut l: Lifter) {
+    if l.grown.len() == 0 { return }
+    let live = l.f.live()
+    let users = l.f.users(live)
+    for b in 0..l.f.blocks.len() {
+        let kept: Vec<ir.Stmt> = []
+        for s in l.f.blocks[b].stmts {
+            let is_end = s is .Call(id) && users[l.f.resolve(id)].len() == 0 && l.f.frees_stack(l.f.resolve(id))
+            if !is_end { kept.push(s) }
+        }
+        l.f.blocks[b].stmts = kept
+    }
+    for b in 0..l.f.blocks.len() {
+        for k in 0..l.f.blocks[b].stmts.len() {
+            let id = if l.f.blocks[b].stmts[k] is .Call(call) { l.f.resolve(call) } else { continue }
+            if l.f.array_size(id) == ir.NONE || users[id].len() > 0 || l.f.next_array(b.to_u32(), k + 1) is .None { continue }
+            for (_, array, at) in l.grown.clone() { if l.f.resolve(array) == id && !l.lost_stack.contains(at) { l.lost_stack.push(at) } }
+        }
+    }
+}
+
+/// Whether the call `id` is an array with a size below zero.
+priv fn ir.Func.frees_stack(mut f: ir.Func, id: u32) -> bool {
+    if f.node(id).op != .Call { return false }
+    let size = f.array_size(id)
+    if size == ir.NONE { return false }
+    // The difference of two places on the stack can still be a sum.
+    let n = f.node(size)
+    if n.op == .Add || n.op == .Sub { size = f.bin(n.op, n.bits, f.resolve(n.a), f.resolve(n.b)) }
+    f.as_const(size) is .Some(k) && ir.signed(k, f.word) < 0
 }
 
 /// The size of the array that the call `id` makes room for, or `ir.NONE` if it does something else.
