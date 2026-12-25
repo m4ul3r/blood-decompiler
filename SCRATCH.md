@@ -58,7 +58,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 
 | Path | What it does |
 | --- | --- |
-| `x86/` | Opcode maps as text (`tables`, `evex` for AVX-512), decoder, Intel-syntax printer |
+| `x86/` | Opcode maps as text (`tables`, with AMD's FMA4 and XOP; `evex` for AVX-512), decoder, Intel-syntax printer |
 | `arm64/` | ARM64 decoder, printer, and which registers an instruction reads and writes |
 | `arm32/`, `mips/` | ARM/Thumb and MIPS32 instruction decoders and printers |
 | `elf/` | ELF, PE and Mach-O loading, sections, symbols, relocations, imports and function bounds |
@@ -247,6 +247,17 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Instructions are recognized by their name, except those with an EVEX prefix: masks, rounding and
   512 bits do not show in the name, so `Lifter.insn` turns them away first. AVX-512 is decoded but
   has no model, because neither this CPU nor QEMU can run it to check one.
+- Where objdump prints bytes that the manuals call no instruction, the decoders go by the manuals. A VEX, EVEX
+  or XOP prefix after `lock`, 66, F2, F3 or REX is none, and neither is one that names a second register
+  for an instruction without one. With 64 bits, the prefixes for `cs`, `ds`, `es` and `ss` do nothing, so one
+  of them after `fs` or `gs` leaves that in place.
+- A vector instruction with a VEX or EVEX prefix that the maps have no row for is stepped over as `(vector)`:
+  the next extension should cost one instruction without a model, not the rest of the function. Among
+  bytes that are no code this takes many for an instruction, which objdump calls `(bad)`. XOP gets no
+  new instructions, so there an unknown one is not decoded.
+- Of SVE and SME, ARM64 decodes what works on general registers alone (`arm64.Class.Scalable`: `cntd`,
+  `rdvl`, `addvl`, `smstart`, `smstop`, `ldr` and `str` of `za`), because code without vectors has those
+  too, as the unwinder in libgcc. They have no model, so each prints as `UNMODELLED` where it is.
 - C cannot switch stacks. Where Cortex-M code copies an incoming pointer to `sp` and then reloads all of
   `r4` to `r11` from another one, `lift/arm32_context` has the new registers written to `cortex_m_sp`,
   `cortex_m_lr` and `cortex_m_r[0..12]`, and leaves the C frame alone. Any other such move of `sp` keeps
@@ -369,5 +380,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   also happens to what `__aeabi_ldivmod` and similar helpers return.
 - Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
+- What the decoders do not know ends a block with the note "cannot decode the instruction", and the code
+  behind it is missing: APX, 3DNow!, Key Locker and far calls and jumps of i386 on x86, SVE and SME with
+  vector registers on ARM64, and on Cortex-M what ARMv8.1-M added (`dls` and `le` for loops, which GCC
+  writes for a Cortex-M55, and MVE).
+- `tools/compare_objdump.py` only finds what the files have. Generated instructions (words of real code with
+  a few bits flipped for ARM, random prefixes and opcodes for x86) find more, and no tool for that is
+  in here yet.
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
