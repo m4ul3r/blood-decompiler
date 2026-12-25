@@ -279,7 +279,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   switch that leads out of what the function has (`cfg.Block.is_open`, `lift.leaves_lifted`). To take such a function
   for one that never returns ends each of its callers at the call, without a note. A function that takes the stack
   pointer from memory elsewhere on every way out does not return to its caller either (`Lifter.switches_stack`), as
-  `longjmp`, unless it keeps the place of its own stack, as a switch between threads does.
+  `longjmp`, unless it keeps the place of its own stack, as a switch between threads does, or takes its way back along.
 - The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
   A program can have an `err`, an `error` or an `exit` of its own, so the code decides for a function of the image,
   also for those of the C library in a program that is linked statically. Names that C reserves (`__stack_chk_fail`,
@@ -292,7 +292,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   one. If it runs into anything else, a note says so. This needs an instruction at the end that nothing but the next one
   can follow. A call, a system call or a trap there is the end
   (`cfg.can_end`), because compilers put nothing behind one that does not come back, only filler or constants. If the
-  code of the callee shows that it does come back whatever happens, a note says so (`World.comes_back`).
+  code of the callee shows that it does come back whatever happens, a note says so (`World.comes_back`). To say so takes
+  proof: a jump to an unknown place or to a function of another file that C does not describe may be the end.
 - To take something else for a function cuts the one around it in two, which is worse than to miss one. For
   `cfg/discover`, only calls, the startup code and what the file says are certain. Any other address is judged by what
   the code does with it, or with the table that holds it (`cfg/follow`). If it jumps there, or takes the length of the
