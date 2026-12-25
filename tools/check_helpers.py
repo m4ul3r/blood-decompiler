@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Compiles each helper that a decompiled file can contain on its own, with only what it says it uses.
 
     tools/check_helpers.py [--arm64 COMPILER]

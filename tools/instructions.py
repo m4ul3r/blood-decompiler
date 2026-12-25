@@ -155,7 +155,8 @@ def function(name, operands, form, wide, is_long, in_memory, immediate):
         if immediate is None:
             code.append("mov eax, 0x1f1f1f1f\n\tmovd xmm7, eax\n\tpshufd xmm7, xmm7, 0\n\tpand xmm1, xmm7")
         result = "movq [rdi], xmm0"
-    code.append(f"{name} {', '.join(shown)}")
+    # The tables write a choice of encoding as a part of the name.
+    code.append(f"{name.replace('{vex}_', '{vex} ')} {', '.join(shown)}")
     if has_flags:
         code += [f"set{flag} [rdi + {32 + k}]" for k, flag in enumerate(["z", "c", "s", "o", "p"])]
         if "str" not in name:
