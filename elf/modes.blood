@@ -221,6 +221,9 @@ priv struct Search {
     lone: Vec<(u64, bool)>
     /// Data in the code that something takes the address of.
     data: Set<u64>
+    /// Places that code reads through a register, and how many bytes. Most are constants, but some are code that gets
+    /// copied, so `settle_reads` decides.
+    reads: Vec<(u64, u64)> = []
     /// Places that may be functions, because something has their address, and whether that is certain to
     /// be an address.
     candidates: Vec<(u64, bool, bool)>
@@ -333,6 +336,8 @@ priv fn Search.begin(mut s: Search, addr: u64, is_thumb: bool) {
 priv fn Search.follow(mut s: Search, image: Image) {
     loop {
         if (try s.work.pop()).ok() is .Some((addr, is_thumb, v)) { s.walk(image, addr, is_thumb, v); continue }
+        // Constants can come right behind a call that does not return.
+        if !s.reads.is_empty() { s.settle_reads(image); continue }
         if (try s.later.pop()).ok() is .Some((addr, is_thumb, v)) {
             if !is_thumb && s.asks_flags(image, addr) { s.last.push((addr, v)); continue }
             if s.goes_on(image, addr, is_thumb) { s.walk(image, addr, is_thumb, v) }
@@ -592,7 +597,7 @@ priv fn Search.walk(mut s: Search, image: Image, start: u64, is_thumb: bool, bef
         // after it then leads to the next one.
         if follows_filler && is_save_of_return(i) { s.lone.push((at, true)) }
         follows_filler = is_filler(i)
-        s.note_data(image, i)
+        s.note_data(image, i, v)
         let value = value_of(image, i, v)
         let is_carried = v.is_carried != 0 && value is .Some(_) && value_of(image, i, Values { is_known: v.is_known & ~v.is_carried, ..v }) is .None
         if flow is .JumpRegister { s.follow_table(image, i, v) }
@@ -623,19 +628,81 @@ priv fn Search.walk(mut s: Search, image: Image, start: u64, is_thumb: bool, bef
     }
 }
 
-/// Marks what an instruction reads from a constant address as data.
-priv fn Search.note_data(mut s: Search, image: Image, i: arm32.Insn) {
-    let size: u64 = match i.class {
-        .LoadLiteral => i.access().size.to_u64()
-        .FloatLoadStore => match i.bits(8, 4) { 9 => 2, 10 => 4, _ => 8 }
-        _ => return
+/// Where `i` loads from and how many bytes, if that is close to it or at an address that the code before it has put
+/// together. Constants with more than a word often need two instructions for that.
+priv fn place_read(i: arm32.Insn, v: Values) -> Option<(u64, u64)> {
+    let start = Values { is_known: v.is_known & ~v.is_carried, ..v }
+    match i.class {
+        .LoadLiteral => .Some((i.target()?, i.access().size.to_u64()))
+        .FloatLoadStore => {
+            let size: u64 = match i.bits(8, 4) { 9 => 2, 10 => 4, _ => 8 }
+            if i.target() is .Some(to) { return .Some((to, size)) }
+            if !i.bit(20) { return .None }
+            let distance = i.bits(0, 8).to_u64() * (if size == 2 { 2 } else { 4 })
+            .Some((if i.bit(23) { start.get(i.rn())? + distance } else { start.get(i.rn())?.wrapping_sub(distance) }, size))
+        }
+        .LoadStoreImmediate => {
+            let a = i.access()
+            let .Immediate { value, .. } = a.offset else { return .None }
+            if !a.is_load { return .None }
+            let distance = if a.is_indexed { value.to_u64() } else { 0 }
+            .Some((if a.is_subtracted { start.get(a.rn)?.wrapping_sub(distance) } else { start.get(a.rn)? + distance }, a.size.to_u64()))
+        }
+        .Multiple => {
+            let m = i.transfer()
+            if !m.is_load || !m.is_added || m.is_before { return .None }
+            .Some((start.get(m.rn)?, m.registers.popcount().to_u64() * 4))
+        }
+        .FloatMultiple => if i.bit(20) && i.bit(23) { .Some((start.get(i.rn())?, i.bits(0, 8).to_u64() * 4)) } else { .None }
+        _ => .None
     }
-    let .Some(to) = i.target() else { return }
+}
+
+/// Marks what an instruction reads from a known address as data, if that is close to it. Other places wait for
+/// `settle_reads`. `v` is what the registers hold before it.
+priv fn Search.note_data(mut s: Search, image: Image, i: arm32.Insn, v: Values) {
+    let .Some((to, size)) = place_read(i, v) else { return }
     let .Some(k) = s.area_of(to) else { return }
-    if i.class != .LoadLiteral || size < 4 { s.data.insert(to) }
-    s.areas[k].fill(to & ~1u64, size, .Data)
+    if i.target() is .None {
+        s.reads.push((to, size))
+    } else {
+        if i.class != .LoadLiteral || size < 4 { s.data.insert(to) }
+        s.areas[k].fill(to & ~1u64, size, .Data)
+    }
     // In a file for a fixed place, the constant can be the address of a function.
     if size == 4 && image.fixed.1 != 0 && image.bytes_at(to) is .Some(word) && word.len() >= 4 { s.note_pointer(std.bytes.load_u32_le(word, 0).to_u64(), false) }
+}
+
+/// Marks what code reads through registers as data, unless it looks like a function: some programs copy code to
+/// another place and run it there.
+priv fn Search.settle_reads(mut s: Search, image: Image) {
+    let reads = std.mem.take(mut s.reads)
+    if reads.len() > 1 { reads.sort_by { a, b => a.0.cmp(b.0) } }
+    // Up to where code gets copied piece by piece. A single piece need not look like a function.
+    let copied: u64 = 0
+    for (to, size) in reads {
+        let at = to & ~1u64
+        let .Some(k) = s.area_of(at) else { continue }
+        let mark = s.mark_at(at)
+        let is_piece = copied > 0 && at <= copied
+        if !is_piece && mark == .Unknown && s.copied_mode(image, at) is .Some(is_thumb) {
+            s.begin(at, is_thumb)
+            s.lone.push((at, true))
+            copied = to + size
+        } else if is_piece || mark == .Arm || mark == .Thumb {
+            copied = std.num.max(copied, to + size)
+        } else {
+            s.data.insert(to)
+            s.areas[k].fill(at, size + to % 2, .Data)
+        }
+    }
+}
+
+/// The instruction set of what code reads at `at`, `true` for T32, if that is code itself. Exception vectors load
+/// `pc` with one instruction each.
+priv fn Search.copied_mode(s: Search, image: Image, at: u64) -> Option<bool> {
+    if s.attributes.uses_arm && at % 4 == 0 && image.bytes_at(at) is .Some(code) && arm32.decode(code, 0, at, false, 0) is .Some(i) && i.class == .LoadLiteral && i.access().rt == arm32.PC { return .Some(false) }
+    s.choose(image, at, std.u64.MAX, .High)
 }
 
 /// Notes the address of something in the code, which may be a function. T32 functions have the lowest
@@ -843,6 +910,8 @@ priv fn doubt_of(i: arm32.Insn, has_long: bool) -> u64 {
         .Unknown | .Swap | .CoprocessorData | .LegacyFloat | .SetEndian | .StoreReturnState | .TestTarget | .StatusImmediate => NEVER
         .CoprocessorLoadStore | .LegacyFloatLoadStore | .CoprocessorPair | .ReturnException => if i.is_thumb { NEVER } else { 4 }
         .Exception => if i.is_thumb && i.size == 2 && i.word >> 8 == 0xba { NEVER } else if i.word & 0xff == 0 || i.word & 0xff == 0xff { 0 } else { 1 }
+        // The way back from an exception steps over up to two instructions.
+        .DataImmediate => { let d = i.data(); if !i.is_thumb && d.rd == arm32.PC && d.rn == arm32.LR && d.operand is .Immediate { value, .. } && value > 8 { NEVER } else { 0 } }
         .DataRegister => {
             if i.is_thumb && i.word == 0 { return NEVER }
             // Where there is a long form, compilers do not write a move that sets the flags in this way.
