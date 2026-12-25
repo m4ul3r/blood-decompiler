@@ -64,6 +64,14 @@ static __thread long total = 5;
 __thread int shared_numbers[4] = { 1, 2, 3, 4 };
 static __thread u8 zeros[100];
 static __thread long early __attribute__((tls_model("initial-exec"))) = 11;
+// Each thread starts with addresses, which the loader fills in.
+static KEEP long compute_pi(long k) { return 314159 + k; }
+static const char letters[] = "relocated";
+struct cache { long uses; long (*compute)(long); const char *text; };
+static __thread struct cache cache = { 0, compute_pi, letters + 2 };
+KEEP void set_cache(long (*compute)(long)) { cache.compute = compute; cache.text++; }
+//@ i64 uses_cache i32
+KEEP long uses_cache(int k) { return cache.compute(k) * 3 + cache.text[k & 3] + (cache.uses++ & 0); }
 //@ i64 per_thread i32 i64
 KEEP long per_thread(int k, long a) { total += a; shared_numbers[k & 3] ^= k; zeros[k & 63]++; return total * 3 + shared_numbers[(k + 1) & 3] + zeros[k & 63]; }
 //@ i64 per_thread_early i64
