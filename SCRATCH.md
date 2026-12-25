@@ -455,9 +455,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   also show less, where it finds uses of a record that do not fit together.
 - Callers and what else they call are witnesses (`World.witnesses`): nothing prints them, and what the signature of a
   witness leaves out is no evidence. If it calls something that nobody analyzed, it may take more than it shows, keep
-  more registers or never return (`World.is_partial`). A call of it counts as one that can have further arguments, or a
-  result that it takes from the register where it is would look unused, and what seems to get lost there does not limit
-  the parameters of others. If a function that is printed turns out to call a witness, that is analyzed like all others.
+  more registers or never return (`World.is_partial`). So a call of it can have further arguments, and what seems to get
+  lost there does not limit the parameters of others. If it may take the result of the function in question from the
+  register where that has left it, and what this returns depends on that, the witness is analyzed with all that it leads
+  to after all (`World.open_results`): neither "used" nor "unused" would be safe. So is one that a function in question
+  turns out to call.
 - What one caller passes says nothing about the others, and neither does what it does with a result. A parameter only
   becomes a structure of the C library if all analyzed callers agree, and a result only if the function itself shows
   it. What one caller finds out stays with its call (`HERE` in `emit/prototypes`). Calls to itself do not count.
