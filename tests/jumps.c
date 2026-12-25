@@ -150,3 +150,23 @@ KEEP i32 nested_cases(signed char c, i32 k, i32 a) {
     }
     return a * 2 + 1;
 }
+
+// Two jumps through one table. At first, only the ways in from outside are known, and those leave four of the cases.
+// At -O1, GCC makes one jump of them, behind two loads.
+//@ i32 two_dispatchers i32 u8*
+KEEP i32 two_dispatchers(i32 i, const u8 *code) {
+    static const void *const next[8] = { &&one, &&ten, &&hundred, &&thousand, &&times, &&minus, &&last, &&done };
+    i32 sum = 0, left = 20;
+    u32 k = i & 3;
+    if (i & 8) goto second;
+first: sum += 3; goto *next[k];
+second: sum ^= 5; goto *next[k];
+one: sum += 1; if (!--left) return sum; k = *code++ & 7; goto first;
+ten: sum += 10; if (!--left) return sum; k = *code++ & 7; goto second;
+hundred: sum += 100; if (!--left) return sum; k = *code++ & 7; goto first;
+thousand: sum += 1000; if (!--left) return sum; k = *code++ & 7; goto second;
+times: sum *= 3; if (!--left) return sum; k = *code++ & 7; goto first;
+minus: sum -= 7; if (!--left) return sum; k = *code++ & 7; goto second;
+last: return sum * 9;
+done: return sum;
+}
