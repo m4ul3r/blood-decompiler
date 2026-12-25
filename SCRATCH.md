@@ -120,7 +120,7 @@ not). Only the second kind is a bug to chase. A gap excuses nothing in the funct
 function is right with the original ones, it counts as WRONG. Functions that could not be compared are left out,
 with their names. `--seed` stands for other generated functions and for other inputs of all functions. `--builds`
 takes other compilers and options, for example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
-Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no model.
+Four failures are expected there: `jnl`, `scalbl`, `dsqrtl` and `fsqrtl` use x87 in ways that have no model. They have to stop, not to give another number.
 It calls the functions that take a `_Complex long double` through a small C program, since Python cannot.
 
 What these do not cover: `--random` makes functions of integers and one array, without calls, floating point,
@@ -312,7 +312,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the call left there (`World.follow_stack`): where an instruction takes more than there is, where two ways to the
   same place have different heights, and where one return has less than another. Two values at a return are the
   parts of a `_Complex long double`, real part in `st(0)`. Only System V on x86-64 returns anything like that, so
-  elsewhere a second value still loses the stack.
+  elsewhere a second value still loses the stack. If something was there before the call, it can still be there, so
+  then nothing shows what the call left.
+- How many values a function returns there is up to its own code. What a caller seems to need is a guess
+  (`World.stack_results`): it only counts if every return just passes on what a call left (`World.passed_on`), or if the
+  stack is lost, and never against a caller that calculates with `rax` or `xmm0`. For imports, that is the same.
+  `World.stack_limits` tells the functions in between where a guess turned out wrong. A value that a callee does not leave
+  is `UNDEFINED`, with a note.
+- `ir.Call.extended` says how many values come off that stack again. The type of a call through a pointer and that of an
+  import have to have as many, even if nothing uses them: otherwise the stack is full after eight calls.
+- What rounds asks how the unit rounds (`Lifter.rounding`): also `fst` to 4 and 8 bytes and `fsqrt`, which depends on the
+  precision as well. A direction that is only there for a conversion is left out. If a call or a return gets to see it,
+  the output sets it (`Lifter.hides_control`).
 - A control word that `fldcw` loads from a place on the stack which is no variable is the one that the same block
   stored there (`Lifter.stored_before`). An `fldcw` without a model stops the program, so behind it the word
   counts as the one that the function started with. Otherwise one that was only set for a conversion would
@@ -440,9 +451,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `fsincos` and BCD.
 - Structures by value with more than 16 bytes that callers copy with AVX (they print a note).
 - x87: no model for arithmetic while the unit rounds another way than to the nearest number (the functions of
-  the math library that narrow a result, like `faddl`), and none for a control word that another block
+  the math library that narrow a result, like `faddl` and `dsqrtl`), and none for a control word that another block
   put in a place on the stack which the function also uses for something else (`jnl`, `ynl`). `fnclex` does nothing, so what `fnstsw`
-  reads after it can be older. `__scalbl_finite` pops from an empty register stack on one path, which loses it.
+  reads after it can be older. `__scalbl_finite` pops from an empty register stack on one path, which loses it. Nothing keeps
+  calculations in order with a call that sets the direction of rounding, like `fesetround`, and there is no note.
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
   `cpy`/`set`, `crc32`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.

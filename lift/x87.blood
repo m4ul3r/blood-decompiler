@@ -50,16 +50,27 @@ pub struct RegisterStack {
     pub returns: i64
     /// The code does something that this analysis does not follow.
     pub lost: bool
+    /// The function loads the control word somewhere.
+    loads_control: bool = false
+    /// Other code finds what the function puts into the control word, so that has to happen.
+    sets_control: bool = false
 }
 
 pub fn RegisterStack.unused() -> RegisterStack { RegisterStack { before: [], calls: Map.new(), returns: 0, lost: false } }
 
 /// How many values a call of `to` leaves on the register stack, as far as its signature says.
-priv fn World.left_on_stack(w: World, to: u64) -> i64 {
+fn World.left_on_stack(w: World, to: u64) -> i64 {
     let .Some(s) = w.signature(w.image.target_of(to)) else { return 0 }
     if s.result == .Extended && w.convention.extended == 80 { return if s.pair { 2 } else { 1 } }
     if w.convention.style == .Cdecl && s.result.is_float() { 1 } else { 0 }
 }
+
+/// How many values callers need from the function at `addr` on the register stack.
+fn World.wanted_on_stack(w: World, addr: u64) -> i64 { if w.returns_elsewhere(addr) { 0 } else { w.stack_results.get_cloned(addr) ?? 0 } }
+
+/// Whether some caller calculates with what the function at `addr` leaves in `rax` or `xmm0`. What others seem to need from
+/// the register stack is a wrong guess then.
+fn World.returns_elsewhere(w: World, addr: u64) -> bool { w.word_results.contains(addr) || (w.convention.style == .SystemV && w.float_results.contains(addr)) }
 
 /// Follows the register stack through `g`.
 ///
@@ -67,33 +78,94 @@ priv fn World.left_on_stack(w: World, to: u64) -> i64 {
 /// call returned.
 pub fn World.register_stack(w: World, g: cfg.Graph) -> RegisterStack {
     let s = RegisterStack.unused()
+    if w.image.machine != .X86 && w.image.machine != .I386 { return s }
     let used = false
     let calls: u64 = 0
     for b in g.blocks {
         for i in b.insns {
             let name: view str = w.tables.name(i.name)
-            if name == "call" { calls += 1 }
-            if stack_use(name, i) is .Some(_) || (name == "call" && i.operands[0] is .Target(to) && w.left_on_stack(to) > 0) { used = true }
+            if name == "fldcw" { s.loads_control = true }
+            if name == "call" { calls += 1; if w.may_leave_values(w.called_at(i)) { used = true } }
+            if stack_use(name, i) is .Some(_) { used = true }
         }
-        if b.exit is .Tail(to) && w.left_on_stack(to) > 0 { used = true }
+        if w.tail_of(b) is .Some(to) { calls += 1; if w.may_leave_values(to) { used = true } }
     }
-    let is_expected = w.float_results.get_cloned(g.entry) == .Some(.Extended)
-    if !used && !is_expected { return s }
+    let wanted = w.wanted_on_stack(g.entry)
+    if !used && wanted == 0 { return s }
     // Only a `_Complex long double` comes back in two registers, and only under this convention.
     let most: i64 = if w.convention.style == .SystemV { 2 } else { 1 }
     // Each round learns about one more value that a call leaves.
+    let is_open = true
     for _ in 0..calls * 2 + 1 {
-        let round = w.follow_stack(g, is_expected, most, mut s)
-        if round is .Some((call, count)) { s.calls.insert(call, count) } else { return s }
+        let round = w.follow_stack(g, wanted, most, mut s)
+        if round is .Some((call, count)) { s.calls.insert(call, count) } else { is_open = false; break }
     }
-    s.lost = true
+    if is_open { s.lost = true }
+    // Then only callers show what it returns.
+    if s.lost && wanted > s.returns { s.returns = wanted }
     s
 }
 
-/// The call at `addr` and one more value than the `left` it was taken to leave, if a call can leave as many.
-priv fn one_more(left: Map<u64, i64>, addr: u64, most: i64) -> Option<(u64, i64)> {
+/// Which function the call or jump `i` leads to, if that shows.
+priv fn World.called_at(w: World, i: x86.Insn) -> Option<u64> {
+    if i.operands[0] is .Target(to) { return .Some(to) }
+    if i.operands[0] is .Mem(m) && i.absolute(m) is .Some(at) && w.read_only(at, w.convention.word) is .Some(to) && w.is_function(to) { .Some(to) } else { .None }
+}
+
+/// Whether `b` ends by jumping to another function, and to which one, if that shows.
+priv fn World.tail_of(w: World, b: cfg.Block) -> Option<Option<u64>> {
+    match b.exit {
+        .Tail(to) => .Some(.Some(to))
+        .Indirect => if b.insns.len() > 0 { .Some(w.called_at(b.insns[b.insns.len() - 1])) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn World.may_leave_values(w: World, to: Option<u64>) -> bool { if to is .Some(at) { w.left_on_stack(at) > 0 || w.guessed_on_stack(at) > 0 } else { false } }
+
+/// How many values an import leaves on the register stack that has no known signature, going by what follows other
+/// calls of it.
+priv fn World.guessed_on_stack(w: World, to: u64) -> i64 {
+    let at = w.image.target_of(to)
+    if w.signature(at) is .Some(_) { return 0 }
+    if w.imports.get_view(at) is .Some(s) && s.result == .Extended { if s.pair { 2 } else { 1 } } else { 0 }
+}
+
+/// What a call leaves on the register stack.
+@derive(Copy)
+priv struct Leaves {
+    /// How many values, as far as that is known.
+    count: i64
+    /// How many it can be.
+    most: i64
+    /// See `World.guessed_on_stack`.
+    guess: i64
+    /// How many the callee can return. What the code after the call needs can be more, if it is never reached.
+    limit: i64
+}
+
+priv const NOTHING_LEFT: Leaves = Leaves { count: 0, most: 0, guess: 0, limit: 0 }
+
+/// What the call at `addr` of `to`, if that is known, leaves on the register stack. `height` is how many values are
+/// there before.
+priv fn World.leaves_on_stack(w: World, s: RegisterStack, addr: u64, to: Option<u64>, height: i64, most: i64) -> Leaves {
+    let said = if to is .Some(at) { w.left_on_stack(at) } else { 0 }
+    let count = std.num.max(s.calls.get_cloned(addr) ?? 0, said)
+    let limit = most
+    if to is .Some(at) {
+        let callee = w.image.target_of(at)
+        let is_code = w.image.function_at(callee).is_some() && !w.declared.contains(callee)
+        limit = if w.returns_elsewhere(callee) || (!is_code && w.signature(callee) is .Some(_)) { said } else { w.stack_limits.get_cloned(callee) ?? most }
+    }
+    // Compilers leave nothing there over a call. Where something is, it can still be there afterwards, or the callee
+    // took it, and nothing tells which.
+    Leaves { count, most: if height > 0 { count } else { most }, guess: if to is .Some(at) { w.guessed_on_stack(at) } else { 0 }, limit }
+}
+
+/// The call at `addr` and one more value than it was taken to leave, if it can leave as many.
+priv fn one_more(left: Map<u64, Leaves>, addr: u64) -> Option<(u64, i64)> {
     let .Some(now) = left.get_cloned(addr) else { return .None }
-    if now < most { .Some((addr, now + 1)) } else { .None }
+    if now.count < now.most { .Some((addr, now.count + 1)) } else { .None }
 }
 
 /// One pass over the function. Returns a call that turns out to leave more than was known, and how much.
@@ -101,49 +173,75 @@ priv fn one_more(left: Map<u64, i64>, addr: u64, most: i64) -> Option<(u64, i64)
 /// Whatever is there since the last call, that call left or the code after it put there. So where
 /// something is missing, the call left it: where an instruction needs more than there is, where two
 /// ways to the same place disagree, and where one return has less than another.
-priv fn World.follow_stack(w: World, g: cfg.Graph, is_expected: bool, most: i64, mut s: RegisterStack) -> Option<(u64, i64)> {
+///
+/// The function's own code decides how many values it returns. What callers want only counts if each return just passes on
+/// what a call left, and nothing says how much that is.
+priv fn World.follow_stack(w: World, g: cfg.Graph, wanted: i64, most: i64, mut s: RegisterStack) -> Option<(u64, i64)> {
     let count = g.blocks.len()
     s.before = Vec.filled(count, -1)
-    s.returns = if is_expected { 1 } else { 0 }
+    s.returns = 0
     // The last call before each block, or 0.
     let called: Vec<u64> = Vec.filled(count, 0)
     // What each call was taken to leave in this pass.
-    let left: Map<u64, i64> = Map.new()
+    let left: Map<u64, Leaves> = Map.new()
+    // Whether something is put in the register for results between that call and each block.
+    let has_result: Vec<bool> = Vec.filled(count, false)
     // The height at each return, and the last call before it.
     let ends: Vec<(i64, u64)> = []
+    // Every return only passes on what a call left.
+    let is_passed = true
     let .Some(first) = g.index.get_cloned(g.entry) else { return .None }
     s.before[first] = 0
     let work: Vec<u32> = [first]
     while (try work.pop()).ok() is .Some(b) {
         let height = s.before[b]
         let call = called[b]
+        let is_here = false
+        let is_set = has_result[b]
         for i in g.blocks[b].insns {
             let name: view str = w.tables.name(i.name)
+            if name != "call" { is_set = sets_result(name, i) ?? is_set }
             if name == "call" {
+                if w.is_own_address(i) { continue }
                 call = i.addr
-                height = std.num.max(s.calls.get_cloned(i.addr) ?? 0, if i.operands[0] is .Target(to) { w.left_on_stack(to) } else { 0 })
-                left.insert(call, height)
+                is_here = true
+                is_set = false
+                let leaves = w.leaves_on_stack(s, call, w.called_at(i), height, most)
+                height = leaves.count
+                left.insert(call, leaves)
                 continue
             }
             let .Some(use) = stack_use(name, i) else { continue }
-            if height < use.needs {
-                let more = one_more(left, call, most)
+            while height < use.needs {
+                let more = one_more(left, call)
                 if more is .None { s.lost = true }
-                return more
+                if !is_here { return more }
+                // Nothing before the call depends on what it leaves.
+                let .Some((_, now)) = more else { return .None }
+                s.calls.insert(call, now)
+                left.insert(call, Leaves { count: now, ..left.get_cloned(call) ?? NOTHING_LEFT })
+                height += 1
             }
             height += use.change
             if height > 8 { s.lost = true; return .None }
         }
-        match g.blocks[b].exit {
-            .Return => {
-                if height > most { s.lost = true; return .None }
-                if height > s.returns { s.returns = height }
-                ends.push((height, call))
-            }
-            .Tail(to) => { let passed = w.left_on_stack(to); if passed > s.returns { s.returns = passed } }
-            _ => ()
+        let exit: view cfg.Exit = g.blocks[b].exit
+        let tail = w.tail_of(g.blocks[b])
+        // With something on it, a jump to an unknown place is one within the function.
+        if exit is .Indirect && height > 0 { tail = .None }
+        if tail is .Some(to) {
+            call = g.blocks[b].last_addr()
+            let leaves = w.leaves_on_stack(s, call, to, height, most)
+            height = leaves.count
+            left.insert(call, leaves)
         }
-        for to in g.blocks[b].exit.targets() {
+        if exit is .Return || tail is .Some(_) {
+            if height > most { s.lost = true; return .None }
+            if height > s.returns { s.returns = height }
+            ends.push((height, call))
+            if exit is .Return && is_set { is_passed = false }
+        }
+        for to in exit.targets() {
             let .Some(next) = g.index.get_cloned(to) else { continue }
             // There is nothing on it where a handler starts.
             let is_empty = to >= cfg.HANDLERS
@@ -151,23 +249,54 @@ priv fn World.follow_stack(w: World, g: cfg.Graph, is_expected: bool, most: i64,
             if s.before[next] < 0 {
                 s.before[next] = there
                 called[next] = if is_empty { 0 } else { call }
+                has_result[next] = is_set
                 work.push(next)
             } else if s.before[next] != there {
-                let more = one_more(left, if there < s.before[next] { call } else { called[next] }, most)
+                let more = one_more(left, if there < s.before[next] { call } else { called[next] })
                 if more is .None { s.lost = true }
                 return more
+            } else if is_set && !has_result[next] {
+                has_result[next] = true
+                work.push(next)
             }
         }
     }
+    let needed = if is_passed { std.num.max(s.returns, w.passed_on(ends, left, wanted)) } else { s.returns }
+    s.returns = needed
     for (height, call) in ends {
-        if height >= s.returns { continue }
-        if one_more(left, call, most) is .Some(more) { return .Some(more) }
+        if height >= needed { continue }
+        if one_more(left, call) is .Some(more) { return .Some(more) }
         // One part of two is not a result. Nothing at all is what the code leaves where it does not get to.
         if height > 0 { s.lost = true; return .None }
     }
     // The heights hold for these numbers, whoever said them.
-    for call in left.keys_view() { let count = left.get_cloned(call) ?? 0; if count > 0 { s.calls.insert(call, count) } }
+    for call in left.keys_view() { let count = (left.get_cloned(call)?).count; if count > 0 { s.calls.insert(call, count) } }
     .None
+}
+
+/// Whether `rax` holds something new after `i`, or nothing any more. `.None` if `i` leaves it alone.
+priv fn sets_result(name: view str, i: x86.Insn) -> Option<bool> {
+    // The check for the stack protector is done with it.
+    for n in 0..i.count.to_u64() { if i.operands[n] is .Mem(m) && (m.seg == x86.SEG_FS || m.seg == x86.SEG_GS) && (name == "sub" || name == "xor" || name == "cmp") { return .Some(false) } }
+    if name == "cwde" || name == "cdqe" || name == "cbw" || name == "mul" || name == "div" || name == "idiv" || (name == "imul" && i.count == 1) { return .Some(true) }
+    // `pop rax` is a short way to drop a word.
+    if name == "cmp" || name == "test" || name == "push" || name == "pop" || name == "nop" { return .None }
+    if i.operands[0] is .Reg(r) && r.num == 0 && (r.class == .Gpr || r.class == .High) { .Some(true) } else { .None }
+}
+
+/// How many values a function returns whose `ends` only pass on what calls left: as many as callers want, or as other
+/// calls of the same imports show. 0 if some end does not, or if the calls cannot leave as many.
+priv fn World.passed_on(w: World, ends: Vec<(i64, u64)>, left: Map<u64, Leaves>, wanted: i64) -> i64 {
+    let count = wanted
+    let most: i64 = 2
+    for (height, call) in ends {
+        let .Some(leaves) = left.get_cloned(call) else { return 0 }
+        // Something was popped or loaded since.
+        if height != leaves.count { return 0 }
+        most = std.num.min(most, std.num.min(leaves.most, leaves.limit))
+        if leaves.guess > count { count = leaves.guess }
+    }
+    if ends.len() > 0 && count <= most { count } else { 0 }
 }
 
 /// Starts on block `n` of the graph.
@@ -294,7 +423,7 @@ priv fn Lifter.x87_known(mut l: Lifter, w: World, i: x86.Insn, name: view str) -
             let v = l.st(0)
             match to {
                 .Reg(_) => l.set_st(register(to) ?? 0, v)
-                .Mem(m) => { let at = l.place(i, m); if m.size == 10 { l.store(at, v) } else { let narrow = l.f.un(.FloatCast, m.size * 8, v); l.store(at, narrow) } }
+                .Mem(m) => { if m.size != 10 && l.rounding() != .Some(0) { return false }; let at = l.place(i, m); if m.size == 10 { l.store(at, v) } else { let narrow = l.f.un(.FloatCast, m.size * 8, v); l.store(at, narrow) } }
                 _ => return false
             }
         }
@@ -317,7 +446,7 @@ priv fn Lifter.x87_known(mut l: Lifter, w: World, i: x86.Insn, name: view str) -
         }
         "fchs" => { let v = l.st(0); let r = l.f.un(.Fneg, 80, v); l.set_st(0, r) }
         "fabs" => { let v = l.st(0); let r = l.f.un(.Fabs, 80, v); l.set_st(0, r) }
-        "fsqrt" => { let v = l.st(0); let r = l.f.un(.Fsqrt, 80, v); l.set_st(0, r) }
+        "fsqrt" => { if l.rounding() != .Some(0) || !l.is_precise() { return false }; let v = l.st(0); let r = l.f.un(.Fsqrt, 80, v); l.set_st(0, r) }
         "fcomi" | "fcomip" | "fucomi" | "fucomip" => { let flags = l.x87_compare(w, i, i.operands[1]); l.write(FLAGS, flags) }
         "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" => { let flags = l.x87_compare(w, i, to); l.write(X87_STATUS, flags) }
         "fnstsw" => {
@@ -374,7 +503,8 @@ priv fn Lifter.x87_known(mut l: Lifter, w: World, i: x86.Insn, name: view str) -
             }
             // The first round does not know yet what is on the stack.
             if !word.same && !is_known && l.f.node(v).op == .Load { return false }
-            if !word.same && (!is_known || (word.value & 0x300) != 0x300) { l.sets_control = true }
+            if l.registers.sets_control || (!word.same && (!is_known || (word.value & 0x300) != 0x300)) { l.sets_control = true }
+            if !l.sets_control { l.skips_control = true }
             if l.sets_control { l.call_helper("x87_set_control", [v]) }
             l.write(X87_CONTROL, v)
         }
@@ -417,6 +547,28 @@ priv fn Lifter.stored_before(l: Lifter, at: u32) -> Option<u32> {
         }
     }
     .None
+}
+
+/// Notes what other code finds in the control word, when a call or a return gets there.
+pub fn Lifter.leave_control(mut l: Lifter) { if l.registers.loads_control { let word = l.read(X87_CONTROL); l.left_control.push(word) } }
+
+/// Whether other code would find a control word that the output does not set. What was there at the start does not count.
+fn Lifter.hides_control(l: Lifter) -> bool {
+    if !l.skips_control { return false }
+    let work = l.left_control.clone()
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = l.f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = l.f.node(at)
+        match n.op {
+            .Phi => for a in l.f.phis[n.imm].args { work.push(a) }
+            .Zext | .Trunc => work.push(n.a)
+            .Input if n.imm == X87_CONTROL.to_u64() => ()
+            _ => return true
+        }
+    }
+    false
 }
 
 /// Whether the unit computes with the precision of a `long double`.

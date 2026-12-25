@@ -31,6 +31,8 @@ CALLS = 400
 # Those with a `_Complex long double`: how many they take, and whether the result is one as well.
 COMPLEX = {name + "l": (1, True) for name in "cacos cacosh casin casinh catan catanh ccos ccosh cexp clog clog10 conj cproj csin csinh csqrt ctan ctanh".split()}
 COMPLEX.update({name + "l": (1, False) for name in "cabs carg cimag creal".split()}, cpowl=(2, True))
+# Those that round a square root once to a smaller type, and how many bits that has.
+NARROW = {"dsqrtl": (ctypes.c_double, 8, 53), "fsqrtl": (ctypes.c_float, 4, 24)}
 CALLER = r"""
 #include <dlfcn.h>
 #include <stdio.h>
@@ -61,6 +63,8 @@ int main(int argc, char **argv) {
 
 def signature(name):
     """The argument types, the result type, and how many bytes of the result count."""
+    if name in NARROW:
+        return [ctypes.c_longdouble], *NARROW[name][:2]
     for suffix in ("l", "f", ""):
         if suffix and not name.endswith(suffix):
             continue
@@ -85,6 +89,17 @@ def argument(kind, r):
     return r.uniform(-20, 20) if choice < .8 else struct.unpack("d", struct.pack("Q", r.getrandbits(64)))[0]
 
 
+def near_middle(bits, r):
+    """A number whose root is so close to the middle between two of `bits` bits that rounding it twice goes wrong."""
+    root = r.getrandbits(bits + 1) | 1 | 1 << bits
+    square = root * root
+    size = square.bit_length()
+    mantissa = min(max((square << 64 >> size) + r.choice([-1, 0, 1]), 1 << 63), (1 << 64) - 1)
+    v = ctypes.c_longdouble()
+    ctypes.memmove(ctypes.byref(v), struct.pack("<QH", mantissa, 16383 + size - 1), 10)
+    return v
+
+
 def results(library, name):
     """Calls one function, always with the same arguments."""
     args, result, size = signature(name)
@@ -92,7 +107,7 @@ def results(library, name):
     f.argtypes, f.restype = args, result
     r = random.Random(name)
     for _ in range(CALLS):
-        values = [argument(kind, r) for kind in args]
+        values = [near_middle(NARROW[name][2], r)] if name in NARROW and r.random() < .8 else [argument(kind, r) for kind in args]
         v = f(*values)
         # Which "not a number" it is depends on the order of operands, which C leaves open.
         print(values, v if result in (ctypes.c_int, ctypes.c_long) else "nan" if v != v else bytes(result(v))[:size].hex())

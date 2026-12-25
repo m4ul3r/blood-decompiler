@@ -11,22 +11,25 @@ long double cabsl(both_parts z);
 long double cargl(both_parts z);
 both_parts conjl(both_parts z);
 both_parts cprojl(both_parts z);
+both_parts csinhl(both_parts z);
+long double asinhl(long double x);
+long double expm1l(long double x);
 
 #ifndef OUTSIDE
 static KEEP both_parts join(long double a, long double b) { return __builtin_complex(a, b); }
 static KEEP both_parts swap(both_parts z) { return __builtin_complex(__imag__ z, __real__ z); }
-static KEEP both_parts times(both_parts a, both_parts b) { return __builtin_complex(__real__ a * __real__ b - __imag__ a * __imag__ b, __real__ a * __imag__ b + __imag__ a * __real__ b); }
+static KEEP both_parts multiply(both_parts a, both_parts b) { return __builtin_complex(__real__ a * __real__ b - __imag__ a * __imag__ b, __real__ a * __imag__ b + __imag__ a * __real__ b); }
 /* One return has both parts from a call, one from another call with something to do after it, and one makes them. */
-static KEEP both_parts choose(both_parts a, int k) { if (k & 1) return swap(a); if (k & 2) { both_parts z = times(a, a); return z; } return __builtin_complex(__real__ a + k, 0.5L - __imag__ a); }
+static KEEP both_parts choose(both_parts a, int k) { if (k & 1) return swap(a); if (k & 2) { both_parts z = multiply(a, a); return z; } return __builtin_complex(__real__ a + k, 0.5L - __imag__ a); }
 
 //@ f64 product f64 f64
-KEEP double product(double x, double y) { both_parts z = times(join(x, y), swap(join(y, x + 1))); return (double)(__real__ z * 2 + __imag__ z); }
+KEEP double product(double x, double y) { both_parts z = multiply(join(x, y), swap(join(y, x + 1))); return (double)(__real__ z * 2 + __imag__ z); }
 //@ f64 chosen f64 f64 i32
 KEEP double chosen(double x, double y, int k) { both_parts z = choose(join(x, y), k); return (double)(__real__ z - __imag__ z * 3); }
 //@ f64 one_part f64 f64
 KEEP double one_part(double x, double y) { return (double)(__imag__ swap(join(x, y)) + __real__ join(y, 2)); }
 //@ f64 in_loop f64 f64 i32
-KEEP double in_loop(double x, double y, int n) { both_parts z = join(x, y); for (int i = 0; i < (n & 7); i++) z = times(z, join(0.5L, i)); return (double)(__real__ z + __imag__ z); }
+KEEP double in_loop(double x, double y, int n) { both_parts z = join(x, y); for (int i = 0; i < (n & 7); i++) z = multiply(z, join(0.5L, i)); return (double)(__real__ z + __imag__ z); }
 
 /* What the other library leaves on the register stack only shows in what happens after the call. */
 //@ f64 mirrored f64 f64
@@ -42,9 +45,35 @@ KEEP double scaled(double a, double b, double c) { volatile long double by = c; 
 //@ f64 angle_or f64 f64 i32
 KEEP double angle_or(double a, double b, int k) { long double v; if (k & 1) v = cargl(join(a, b)); else if (k & 2) v = cabsl(join(b, a)) / 3; else v = (long double)a - b; return (double)(v * v); }
 
+/* Only one part has a use, but both have to come off the register stack, or it is full after a few calls. */
+static both_parts (*volatile swap_by)(both_parts) = swap;
+static long double (*volatile one_by[2])(long double) = {asinhl, expm1l};
+//@ f64 real_by_pointer f64 f64
+KEEP double real_by_pointer(double a, double b) { double sum = 0; for (int i = 0; i < 10; i++) sum += (double)__real__ swap_by(join(a + i, b)); return sum; }
+//@ f64 real_of_import f64 f64
+KEEP double real_of_import(double a, double b) { double sum = 0; for (int i = 0; i < 10; i++) sum += (double)__real__ csinhl(join(a, b + i)); return sum; }
+//@ f64 ignored f64 f64
+KEEP double ignored(double a, double b) { for (int i = 0; i < 10; i++) { swap_by(join(a, b)); one_by[i & 1](a); } return (double)((long double)a * b); }
+
+/* Functions that only pass on what another one returns, and the arguments with it. */
+static KEEP both_parts passes(both_parts z) { return cprojl(z); }
+static KEEP both_parts passes_or(both_parts z, int k) { if (k & 1) return cprojl(z); if (k & 2) return passes(z); return __builtin_complex(__imag__ z, 2.0L); }
+static KEEP long double passes_by(long double (*f)(long double), long double x) { return f(x); }
+//@ f64 passed_or f64 f64 i32
+KEEP double passed_or(double a, double b, int k) { both_parts z = passes_or(join(a, b), k); return (double)(__real__ z * 2 - __imag__ z); }
+//@ f64 passed_by f64 i32
+KEEP double passed_by(double a, int k) { return (double)passes_by(one_by[k & 1], a); }
+
+/* A direction of rounding that is there for the functions called next. */
+static KEEP void set_control(unsigned short word) { __asm__ volatile("fldcw %0" : : "m"(word)); }
+static KEEP void toward_zero(void) { unsigned short word; __asm__ volatile("fnstcw %0" : "=m"(word)); word |= 0xc00; __asm__ volatile("fldcw %0" : : "m"(word)); }
+static KEEP void divide(long double *to, double a, double b) { *to = (long double)a / b; }
+//@ f64 rounded_down f64 f64
+KEEP double rounded_down(double a, double b) { long double near, low; divide(&near, a, b); toward_zero(); divide(&low, a, b); set_control(0x37f); return (double)((near - low) / near * 0x1p64L); }
+
 /* Callers that the decompiler does not get to see: only the functions themselves show that they return two parts. */
 KEEP both_parts turned(double a, double b) { return __builtin_complex((long double)b * 3, -(long double)a); }
-KEEP both_parts squared(both_parts z) { return times(z, z); }
+KEEP both_parts squared(both_parts z) { return multiply(z, z); }
 KEEP both_parts first_or_turned(double a, double b, int k) { return k & 1 ? turned(a, b) : __builtin_complex((long double)a, (long double)b); }
 KEEP long double length(double a, double b) { return cabsl(turned(a, b)) + 1; }
 
