@@ -10,8 +10,9 @@ so it counts as "partial". A "WRONG" function looks complete and is not: those a
 not excuse what the function calls, and a function that nothing could be compared of is left out by name.
 
 With `--arch arm32` or `--arch arm64`, cross compilers build the two libraries, and arm_runner.c calls
-them under qemu-arm (hard float) or qemu-aarch64. `--arch mips` and `--arch mipsel` are for MIPS32 with O32
-and hard float in either byte order. `--readable` checks the output for reading instead of
+them under qemu-arm (hard float) or qemu-aarch64. `--arch i386` does the same with `-m32`, without an emulator.
+`--arch mips` and `--arch mipsel` are for MIPS32 with O32 and hard float in either byte order.
+`--readable` checks the output for reading instead of
 the one for compiling, one function at a time: what a function calls or reads is a second copy of the original.
 """
 import argparse
@@ -44,7 +45,14 @@ PR_SET_DUMPABLE = 4
 # How long all trials of one function may take: on the processor, and on the clock.
 SECONDS, REAL_SECONDS = 10, 600
 # The original arithmetic wraps, addresses are just numbers, and memory has no types.
-FLAGS = ["-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing", "-fno-builtin"]
+FLAGS = ["-std=gnu17", "-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing", "-fno-builtin"]
+# Current compilers no longer take these. GCC 13 only makes them errors without -w.
+STRICT = ["-Werror=int-conversion", "-Werror=incompatible-pointer-types"]
+
+
+def errors_in(text):
+    """What a compiler said, without its warnings about decompiled code."""
+    return "\n".join(re.findall(r"^.*(?:error:|undefined|multiple|overflow|cannot find).*$", text, re.M)) or text
 
 
 def read_specs(source, arch):
@@ -508,6 +516,7 @@ class Arm:
         self.triple = triple
         self.emulator = emulator
         self.machine = machine
+        self.launch = [emulator, "-L", "/usr/" + triple]
 
     # A unit has `char` for numbers with a sign, which it is not on ARM otherwise. Without the last flag
     # GCC would fuse additions and multiplications that the original keeps apart.
@@ -551,7 +560,7 @@ class Arm:
 
     def run(self, calls, original_path, rebuilt_path):
         """What the runner says about each function, by name."""
-        command = [self.emulator, "-L", "/usr/" + self.triple, self.runner, calls, original_path, rebuilt_path]
+        command = [*self.launch, self.runner, calls, original_path, rebuilt_path]
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         if done.returncode != 0:
             said = [line for line in done.stderr.splitlines() if not line.startswith("qemu: uncaught target signal")]
@@ -573,6 +582,21 @@ class Arm:
         for _ in range(int(details[0]) + 1):
             args = make_args(rng, kinds)
         return describe_difference(name, args, unpack_result(result, details[1]), unpack_result(result, details[2]), details[3] == "0")
+
+
+class I386(Arm):
+    """The same runner for i386, where all arguments are on the stack. It needs a compiler that knows `-m32`, and
+    sources with types of a fixed width, because `long` has 32 bits."""
+
+    def __init__(self):
+        super().__init__("i386", None, (32, 3))
+        self.launch = []
+
+    flags = FLAGS
+    nan = Native.nan
+
+    def compiler(self, name):
+        return [name, "-m32"]
 
 
 class Mips:
@@ -730,7 +754,7 @@ def compile_unit(compiler, text, unit_path, rebuilt_path, libraries):
     while True:
         open(unit_path, "w").write(text)
         # The unit has what the original took from the compiler's own library, which can come with other parts of that again.
-        done = subprocess.run([*compiler, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,muldefs,-z,defs", "-o", rebuilt_path, unit_path, *libraries, "-lm"], capture_output=True, text=True)
+        done = subprocess.run([*compiler, *STRICT, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,muldefs,-z,defs", "-o", rebuilt_path, unit_path, *libraries, "-lm"], capture_output=True, text=True)
         if done.returncode == 0:
             return dropped
         errors = [(int(m[1]) - 1, m[2]) for m in re.finditer(r"\.c:(\d+):\d+: error: (.*)", done.stderr)]
@@ -806,7 +830,7 @@ def works_alone(target, compiler, unit, names, spec, original_path, path, trials
             lines[first:last + 1] = [lines[first].removeprefix("static ").removesuffix(" {") + ";"]
     open(path + ".c", "w").write("\n".join([*lines, ""]))
     twin = Twin(original_path, path + "-twin.so")
-    rebuild = [*compiler, "-O1", *target.flags, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
+    rebuild = [*compiler, "-O1", *target.flags, *STRICT, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
     built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
     missing = set(re.findall(r"undefined reference to `(\w+)'", built.stderr))
     found = {name: place for name in missing if (place := twin.find(name))}
@@ -822,7 +846,7 @@ def compile_original(target, command, path, build):
     with open(path, "rb") as made:
         head = made.read(20)
     if (32 * head[4], int.from_bytes(head[18:20], "little" if head[5] == 1 else "big")) != target.machine:
-        sys.exit(f"`{build}` makes code for another machine than --arch says. There is no check for 32-bit x86.")
+        sys.exit(f"`{build}` makes code for another machine than --arch says.")
 
 
 def check_build(target, tool, source, specs, outside, build, trials, work, show_partial, tool_is_source):
@@ -1009,7 +1033,7 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
         caller, renames = ("", []) if rename else as_c_calls(header, spec[1])
         rename += renames
         open(path + ".c", "w").write(text + caller)
-        rebuild = [*target.compiler("gcc"), "-O1", *target.flags, *rename, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
+        rebuild = [*target.compiler("gcc"), "-O1", *target.flags, *STRICT, *rename, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
         built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
         missing, bare = sorted(set(re.findall(r"undefined reference to `(\w+)'", built.stderr))), []
         if missing and not made.returncode:
@@ -1035,7 +1059,7 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
             failures.append(f"{label} left out: {spec[0]} needs {', '.join(lacks)}")
             continue
         elif built.returncode:
-            message = f"{spec[0]} does not compile: {built.stderr[:300]}"
+            message = f"{spec[0]} does not compile: {errors_in(built.stderr)[:300]}"
         else:
             message = target.compare_one(original_path, path + ".so", spec, trials)
         if not message:
@@ -1062,6 +1086,7 @@ TARGETS = {
     "x86-64": Native,
     "arm32": lambda: Arm("arm-linux-gnueabihf", "qemu-arm", (32, 40)),
     "arm64": lambda: Arm("aarch64-linux-gnu", "qemu-aarch64", (64, 183)),
+    "i386": I386,
     "mips": lambda: Mips("mips-linux-gnu", "qemu-mips", ">"),
     "mipsel": lambda: Mips("mipsel-linux-gnu", "qemu-mipsel", "<"),
 }
