@@ -519,3 +519,25 @@ KEEP int index_by_or(int a, int k, u8 *p) {
     p[1] = own[a & 15];
     return own[at & 15] >> (a & 7);
 }
+
+// Numbers that a function only hands on to a pointer, or to another function that does, and one of two that are known.
+static double twice_and_one(double a) { return a * 2 + 1; }
+static double three_less(double a, double b) { return a * 3 - b; }
+static double with_word(long k, double a) { return a + k * 7; }
+static float tripled(float a) { return a * 3; }
+static double (*volatile by_one)(double) = twice_and_one;
+static double (*volatile by_two)(double, double) = three_less;
+static double (*volatile by_word)(long, double) = with_word;
+static float (*volatile by_float)(float) = tripled;
+static double seen_number;
+KEEP double hands_on(double a) { return by_one(a); }
+KEEP double hands_on_two(double a, double b) { return by_two(a, b); }
+KEEP double swaps_two(double a, double b) { seen_number = b * 2; return by_two(b, a) + 1; }
+KEEP double hands_on_later(double a, long k) { if (k == 3) return 0; return by_word(k, a); }
+KEEP float hands_on_float(float a) { seen_number += 1; return by_float(a) + 1; }
+KEEP double hands_on_twice(double a, double b) { if (a > 3) return b; return hands_on_two(a, b) * 2; }
+KEEP double picks_number(int c) { return by_one(c ? 1.5 : 2.5); }
+//@ f64 numbers_handed_on i16 i16
+KEEP double numbers_handed_on(short a, short b) { return hands_on(a * 0.5) + hands_on_two(b, 0.25) + swaps_two(a, b) + hands_on_later(a, b); }
+//@ f64 numbers_handed_on_again i16 i16
+KEEP double numbers_handed_on_again(short a, short b) { return hands_on_float(b * 0.5f) + hands_on_twice(b, a) + picks_number(a & 1); }

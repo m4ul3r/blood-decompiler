@@ -549,6 +549,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `unknown_` inputs are zero, as `UNDEFINED` is in a unit.
 - On 32-bit machines the caller extends small arguments, so C drops the conversion of a parameter declared as a `char`.
   `ir/tidy` therefore only makes one smaller than 32 bits if the code converts nothing, or saved it at that width.
+- A number that a function does not touch before it calls through a pointer is an argument if a caller has put one in that
+  register: `World.given_numbers`, as `given` for integers. What a function of the program seems to return is no evidence,
+  since one wrong `double` result would then give a parameter to every function down the chain. Nor is a number that the
+  function stores first in output for reading, because it only is left in the register (`dumpNumber` in Lua at `-O0`).
 - Words on the stack while registers for integers are free belong to a `long double` or to a structure that is too large
   for registers. Such a structure has any number of words: an odd last one is passed along with a zero, and what
   `rep movs` copied there counts in pieces of any size (`Lifter.guess_arguments`).
