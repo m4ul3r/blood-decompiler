@@ -18,7 +18,7 @@ priv fn forget_written(t: x86.Tables, i: x86.Insn, mut s: [i64; 32]) {
     let name: view str = t.name(i.name)
     match name {
         "cmp" | "test" | "nop" | "endbr64" => return
-        "mul" | "div" | "idiv" | "cdq" | "cqo" | "cwd" | "cdqe" | "cwde" | "cbw" | "rdtsc" | "cmpxchg" | "xgetbv" => {
+        "mul" | "div" | "idiv" | "cdq" | "cqo" | "cwd" | "cdqe" | "cwde" | "cbw" | "rdtsc" | "cmpxchg" | "xgetbv" | "rdpkru" | "rdpmc" | "rdmsr" => {
             s[x86.RAX] = UNKNOWN
             s[x86.RDX] = UNKNOWN
         }
@@ -29,7 +29,7 @@ priv fn forget_written(t: x86.Tables, i: x86.Insn, mut s: [i64; 32]) {
             s[x86.RCX] = UNKNOWN
             s[x86.RAX] = UNKNOWN
         }
-        "cpuid" | "syscall" | "cmpxchg8b" | "cmpxchg16b" | "rdtscp" | "loop" | "loope" | "loopne" => {
+        "cpuid" | "syscall" | "int" | "sysenter" | "cmpxchg8b" | "cmpxchg16b" | "rdtscp" | "loop" | "loope" | "loopne" => {
             for r in 0..16u64 { if r != 4 && r != 5 { s[r] = UNKNOWN } }
         }
         _ => ()
@@ -124,7 +124,7 @@ pub fn written_registers(t: x86.Tables, i: x86.Insn) -> u64 {
         }
     }
     // The operands do not name what these write.
-    if name == x86.OPAQUE || name.starts_with("vzero") || name.starts_with("pcmp") && name.contains("stri") || name.starts_with("vpcmp") && name.contains("stri") || name.contains("strm") { return std.u64.MAX }
+    if name == x86.OPAQUE || name.starts_with("vzero") || name.contains("xrstor") || name.starts_with("pcmp") && name.contains("stri") || name.starts_with("vpcmp") && name.contains("stri") || name.contains("strm") { return std.u64.MAX }
     out
 }
 
@@ -136,14 +136,18 @@ pub struct Survey {
     written: u64
     /// It goes somewhere that the code does not show.
     is_open: bool
+    /// Some of its code is not in its graph or has no model, so that nobody knows what that writes: see
+    /// `lifted_whole`.
+    is_partial: bool
     /// It uses `ymm` registers, so their upper halves have to be followed.
     pub is_wide: bool
 }
 
-pub fn Survey.new() -> Survey { Survey { callees: [], written: 0, is_open: false, is_wide: false } }
+pub fn Survey.new() -> Survey { Survey { callees: [], written: 0, is_open: false, is_partial: false, is_wide: false } }
 
 pub fn World.survey(w: World, g: cfg.Graph) -> Survey {
     let s = Survey.new()
+    s.is_partial = !is_followed(g, Jumps.new())
     let seen: Set<u64> = Set.new()
     for b in g.blocks {
         if b.risc.len() > 0 { survey_mips(w, b, mut s, mut seen) }
@@ -202,7 +206,7 @@ pub fn World.untouched(w: World, addr: u64, entry: u64, own: Survey) -> Vec<u32>
         if !seen.insert(at) { continue }
         if seen.len() > 64 { return [] }
         let s: view Survey = if at == entry { own } else if w.surveys.get_view(at) is .Some(known) { known } else { return [] }
-        if s.is_open { return [] }
+        if s.is_open || s.is_partial { return [] }
         written |= s.written
         if written == std.u64.MAX { return [] }
         for to in s.callees { work.push(to) }
@@ -327,15 +331,26 @@ priv fn change_at(w: World, b: cfg.Block, k: u64) -> (u64, Option<i64>) {
 }
 
 /// The instructions of block `n` that lower the stack pointer just for the arguments of a call: the
-/// code raises it again as far, or ends with a call that does not return. All others make arrays.
-pub fn argument_rooms(w: World, g: cfg.Graph, n: u32) -> Set<u64> {
+/// code raises it again as far, or ends with a call that does not return. All others make arrays, which keep it aligned
+/// if the function `is_aligned`.
+pub fn argument_rooms(w: World, g: cfg.Graph, n: u32, is_aligned: bool) -> Set<u64> {
     let out: Set<u64> = Set.new()
     for k in 0..g.blocks[n].count() {
         let (addr, change) = change_at(w, g.blocks[n], k)
         let by = change ?? 0
-        if by < 0 && is_raised_again(w, g, n, k + 1, by) { out.insert(addr) }
+        if by >= 0 || (g.blocks[n].insns.len() > k && w.tables.name(g.blocks[n].insns[k].name) == "push") { continue }
+        let is_unaligned = is_aligned && by % w.convention.alignment.0.to_i64() != 0 && by >= -MOST_ARGUMENT_ROOM.to_i64()
+        if is_raised_again(w, g, n, k + 1, by) || (is_unaligned && !comes_back(w, g, n, k)) { out.insert(addr) }
     }
     out
+}
+
+/// How far all steps of a fixed size together can move the stack pointer down. What the function leaves for calls below an
+/// array of variable length cannot be further below it.
+pub fn deepest_room(w: World, g: cfg.Graph) -> u64 {
+    let total: u64 = 0
+    for b in g.blocks { for k in 0..b.count() { if change_at(w, b, k).1 is .Some(by) && by < 0 { total += (0 - by).to_u64() } } }
+    total
 }
 
 /// Whether the stack pointer, `height` away from where it was, gets back there after instruction
@@ -349,10 +364,66 @@ priv fn is_raised_again(w: World, g: cfg.Graph, block: u32, k: u64, height: i64)
             now += change_at(w, g.blocks[b], m).1 ?? return false
             if now >= 0 { return true }
         }
-        let to = match g.blocks[b].exit { .Next(to) | .Jump(to) => to, .Branch { next, .. } => next, .Stop => return true, _ => return false }
+        let to = match g.blocks[b].exit {
+            .Next(to) | .Jump(to) => to
+            // The way that goes on tells more than the one to a call that does not return, as if the stack guard has changed.
+            .Branch { taken, next, .. } => if g.index.get_cloned(next) is .Some(n) && g.blocks[n].exit is .Stop { taken } else { next }
+            .Stop => return true
+            _ => return false
+        }
         let .Some(next) = g.index.get_cloned(to) else { return false }
         b = next
         from = 0
+    }
+    false
+}
+
+/// Whether the stack pointer is as far below each array of variable length as the convention wants it at every call.
+/// Compilers can also be told to align it less, and then the size of an array says nothing.
+pub fn aligns_calls(w: World, g: cfg.Graph) -> bool {
+    let unit = w.convention.alignment.0.to_i64()
+    let has_call = false
+    let seen: Set<u32> = Set.new()
+    for start in 0..g.blocks.len() {
+        for k in 0..g.blocks[start].insns.len() {
+            if change_at(w, g.blocks[start], k).1.is_some() { continue }
+            let work: Vec<(u32, u64, i64)> = [(start.to_u32(), k + 1, reset_to(w.tables, g.blocks[start].insns[k]))]
+            while (try work.pop()).ok() is .Some((b, from, height)) {
+                let now = height
+                let is_reset = false
+                for m in from..g.blocks[b].insns.len() {
+                    if w.tables.name(g.blocks[b].insns[m].name) == "call" { has_call = true; if now % unit != 0 { return false } }
+                    if change_at(w, g.blocks[b], m).1 is .Some(by) { now += by } else { is_reset = true; break }
+                }
+                if is_reset { continue }
+                for to in g.blocks[b].exit.targets() { if g.index.get_cloned(to) is .Some(next) && seen.insert(next) { work.push((next, 0, now)) } }
+            }
+        }
+    }
+    has_call
+}
+
+/// How far below another register `i` sets the stack pointer.
+priv fn reset_to(t: x86.Tables, i: x86.Insn) -> i64 { if t.name(i.name) == "lea" && i.operands[1] is .Mem(m) && m.index == x86.NO_REG { m.disp } else { 0 } }
+
+/// Whether the code can get back to instruction `k` of `block` from there. It does not count if pushed arguments are
+/// dropped on the way because the stack pointer is set to another place.
+priv fn comes_back(w: World, g: cfg.Graph, block: u32, k: u64) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<(u32, u64, i64)> = [(block, k + 1, 0)]
+    while (try work.pop()).ok() is .Some((b, from, height)) {
+        let now = height
+        let is_dropped = false
+        for m in from..g.blocks[b].count() {
+            // It can also be set to where it is.
+            if change_at(w, g.blocks[b], m).1 is .Some(by) { now += by } else if now < 0 { is_dropped = true; break }
+        }
+        if is_dropped { continue }
+        for to in g.blocks[b].exit.targets() {
+            let .Some(next) = g.index.get_cloned(to) else { continue }
+            if next == block { return true }
+            if seen.insert(next) { work.push((next, 0, now)) }
+        }
     }
     false
 }
