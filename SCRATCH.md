@@ -281,7 +281,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   of `abort` there). A table whose first entry that is not empty is a function belongs to a call. A store between the check and a reload of the index only counts if
   `ir/alias` says that it can reach the place.
 - Copies of one jump share a `switch` if they read the same entries of one table through the same registers,
-  whatever the size of the table (`Hints.copies`). They do so once a round of lifting shows nothing new: before, some of
+  whatever the size of the table (`Hints.copies`). Tables with an entry for each byte do so at once, because no
+  entry can be missing there. Others do so once a round of lifting shows nothing new: before, some of
   the ways to a jump are missing, and its range is too small. Without that, an interpreter with a jump at the end of each
   instruction has a `switch` of all instructions in each of them. A shared jump that has lost its index, or reads two tables
   then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump.
