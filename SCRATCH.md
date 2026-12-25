@@ -216,8 +216,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   code from there on, this is a label. If it puts the address somewhere out of sight, the code from the last start
   before the address up to the next one decides: this is a label if that code also jumps through a register. An address
   at an odd place between two functions at multiples of 16 only counts if a function gets it or it is called, and in an
-  image at a fixed place not if only a table holds it. On ARM64 and i386 nothing is followed, so all addresses there are out of
-  sight. In an image at a fixed place, a number only counts as an address if code ends before it. Where the file does
+  image at a fixed place not if only a table holds it. On ARM64 nothing is followed, so all addresses there are out of
+  sight. Position-independent code for i386 counts the places of its data from the global offset table. In an image at a fixed place, a number only counts as an address if code ends before it. Where the file does
   not say where a function ends (`Function.estimated`), that moves when another one is found behind it.
 - Once no address leads to more functions, `Clues.split` looks at the code behind the end of something, which belongs
   to no function if nothing around it jumps there or past it. A function that others jump to counts if they do so at
@@ -361,10 +361,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On ARM32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, if nothing in the function shows
   that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`). On Cortex-M, that
   also happens to what `__aeabi_ldivmod` and similar helpers return.
-- Cortex-M0: a `switch` that jumps with `mov pc` or through a helper of libgcc is not resolved. A note says so.
-- Silent errors on 32-bit ARM, found with `tests/calls.c` after its `long` became `long long`: a function with fixed
-  arguments and a structure that starts in `r3` looks variadic, and its callers then pass too little
-  (`structure_by_value`); arguments on the stack below an array of variable size overlap it (`below_array`, also on
-  Cortex-M); and on Cortex-M4 at `-O0`, a `double` made of two swapped halves shows as a `float`.
+- Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
+  the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
