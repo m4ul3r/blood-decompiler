@@ -283,6 +283,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   loop back to its start and counts what walks along an array, `lift/endings` finds results that are only left
   over, `emit/arguments` finds parameters that are only an `int` or a `bool`, and `emit/objects` splits the stack
   into variables. All of this is off if `World.is_exact`.
+- Readable output writes a cast only where C would compute something else. Arithmetic below `int` keeps the bits above
+  its type until a store, a comparison or a wider use cuts them (`Expr.over`), and an argument is not cast to the type
+  that the declaration of the callee or of a helper converts it to. `ir.Func.reuse_wide` makes the low bits of a sum a
+  cast of the whole sum where the function computes that anyway. It runs last, because building such a node again
+  narrows it again. `unit` keeps every cast. `tests/casts.c` has the shapes.
+- Only a format of the C library says that `%d` reads an `int` (`emit/arguments` cuts those arguments). A function of the
+  program may read a word there, and C leaves the upper half of the register open for an `int`, so its arguments stay
+  as wide as the code made them (`wide_rest` in `tests/casts.c`).
 - Code that nobody optimized still has the statements of its source. `lift/plain` recognizes a function like that: it
   uses no parameter straight from the register, and what changes in its loops is on the stack, or, without loops, it
   loads what it has just stored. For readable output, `World.lift_as_written` then lifts it once more with its variables
@@ -369,5 +377,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   also happens to what `__aeabi_ldivmod` and similar helpers return.
 - Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
+- Readable output still has two casts in a row for a signed variable that the code widens with zeros, as in
+  `(uint64_t)(uint32_t)v * 16`: about 2,100 times in 690,000 lines of optimized programs. The variable would have to be
+  unsigned. The same goes for what a function of the program takes behind a format.
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
