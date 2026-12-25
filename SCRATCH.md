@@ -23,8 +23,8 @@ target/bloodcomp ir FILE NAME...             # the form in between, for debuggin
 
 `funcs` and named `decompile`, `fragments`, `signatures`, `structs`, `disasm` and `ir` queries reuse a disk cache
 when `/proc/self/exe` is available. It keeps the x86-64 and ARM64 discovery scan per
-image, and answers per command and ordered list of roots: adding a caller can change a
-callee's signature. Changing the input bytes or rebuilding the tool invalidates those
+image, and answers per command and ordered list of names: asking for a caller as well can change a
+callee's signature, because then all that the caller leads to counts, too. Changing the input bytes or rebuilding the tool invalidates those
 entries. Whole-file exports and `unit` bypass it, and so do commands that look for a PDB, for every PE file.
 Use `bloodcomp --no-cache COMMAND FILE ...` to skip reads and writes, or set
 `BLOODCOMP_CACHE_DIR` to an absolute directory (default `$XDG_CACHE_HOME` or `~/.cache`).
@@ -387,6 +387,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `lift/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
   caller that nobody knows.
+- A query by name analyzes the function with all that it leads to, as `unit` does, its callers (`World.find_callers`),
+  and what else those call, but not what that leads to in turn: from a few callers, this is most of a large program. So
+  the types that a caller has from further away are missing in the answer, and `decompile FILE` can show more. It can
+  also show less, where it finds uses of a record that do not fit together.
+- Callers and what else they call are witnesses (`World.witnesses`): nothing prints them, and what the signature of a
+  witness leaves out is no evidence. If it calls something that nobody analyzed, it may take more than it shows, keep
+  more registers or never return (`World.is_partial`). A call of it counts as one that can have further arguments, or a
+  result that it takes from the register where it is would look unused, and what seems to get lost there does not limit
+  the parameters of others. If a function that is printed turns out to call a witness, that is analyzed like all others.
 - What one caller passes says nothing about the others, and neither does what it does with a result. A parameter only
   becomes a structure of the C library if all analyzed callers agree, and a result only if the function itself shows
   it. What one caller finds out stays with its call (`HERE` in `emit/prototypes`). Calls to itself do not count.
