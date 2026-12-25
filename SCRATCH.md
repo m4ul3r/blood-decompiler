@@ -314,6 +314,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   more, no jump keeps what it looked like with that code around it (`pointer_tails`). No range counts that is wider than 65,536, and neither
   does half a word: that is only the width of a type. A store between the check and a reload of the index only counts if
   `ir/alias` says that it can reach the place.
+- If the register with the address of a table has something else on some way to the jump, the table still counts if the entry
+  comes from that very register and is added to it (`own_table`), with a note. A `switch` whose index is not found has an
+  `UNMODELLED("goto *")` in front, because no case ever equals what it compares.
 - Copies of one jump share a `switch` if they read the same entries of one table through the same registers,
   whatever the size of the table (`Hints.copies`). Tables with an entry for each byte do so at once, because no
   entry can be missing there; if the index gets more values than a byte has later (`has_byte`), they stop. Others do so once a round of lifting shows nothing new: before, some of

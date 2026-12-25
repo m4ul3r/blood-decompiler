@@ -17,6 +17,8 @@ pub struct Jumps {
     lost_jumps: Set<u64>
     /// Jumps whose table was read without knowing where it ends.
     guessed_tables: Set<u64>
+    /// Those whose register with the address of the table can have something else on some way, and that address.
+    assumed_tables: Map<u64, u64> = Map.new()
     /// Those with an entry that only a later one speaks for. Its code looks like a part of the function from then on.
     doubted_tables: Set<u64> = Set.new()
     /// The jumps that `Hints.copies` leads to.
@@ -64,6 +66,8 @@ priv struct JumpTable {
     code: bool = false
     /// The lowest bit of an entry, which stands for Thumb, says nothing: the code sets it itself, or the jump ignores it.
     is_marked: bool = false
+    /// The register with `base` has something else on some way to the jump.
+    is_assumed: bool = false
 }
 
 /// Where the entry of `t` for `index` is. An address of 32 bits wraps, as that of a table does whose lowest case is far
@@ -158,6 +162,40 @@ priv fn ir.Func.kept_fixed(f: ir.Func, id: u32) -> Option<u64> {
     found
 }
 
+/// The only address that comes together with other things in the phi `id`.
+priv fn ir.Func.address_among(f: ir.Func, id: u32) -> Option<u64> {
+    let found = Option<u64>.None
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        if seen.len() > 64 { return .None }
+        let n = f.nodes[at]
+        if n.op == .Phi { for a in f.phis[n.imm].args { work.push(a) }; continue }
+        let .Some(k) = f.kept_fixed(at) else { continue }
+        if found is .Some(other) && other != k { return .None }
+        found = .Some(k)
+    }
+    found
+}
+
+/// The register that `n`, a sum with an entry of a table, adds, if the entry comes from the table at that very register, and
+/// its address if that is all that is known about it. Nobody adds the same thing twice like that unless it is the table,
+/// even if a way to the jump has something else there: one that is never taken, or that this program understands wrong.
+priv fn ir.Func.own_table(f: ir.Func, n: ir.Node) -> Option<(u32, u64)> {
+    for (side, other) in [(n.a, n.b), (n.b, n.a)] {
+        let at = f.resolve(side)
+        let entry = f.node(other)
+        if f.nodes[at].op != .Phi || (entry.op != .Sext && entry.op != .Zext) { continue }
+        let load = f.node(entry.a)
+        if load.op != .Load { continue }
+        let place = f.node(load.a)
+        if place.op == .Add && (f.resolve(place.a) == at || f.resolve(place.b) == at) && f.address_among(at) is .Some(k) { return .Some((at, k)) }
+    }
+    .None
+}
+
 /// The conditions of the branches that every path to `block` goes through, with how each of them came out.
 fn ir.Func.known_at(f: ir.Func, block: u32) -> Vec<(u32, bool)> {
     let out: Vec<(u32, bool)> = []
@@ -242,6 +280,11 @@ priv fn match_table(f: ir.Func, target: u32) -> Option<JumpTable> {
     if n.op == .Add {
         if f.kept_fixed(n.b) is .Some(k) { base = k; entry = f.node(n.a) } else if f.kept_fixed(n.a) is .Some(k) { base = k; entry = f.node(n.b) }
     }
+    let own = Option<(u32, u64)>.None
+    if n.op == .Add && base == 0 {
+        own = f.own_table(n)
+        if own is .Some((at, k)) { base = k; entry = f.node(if f.resolve(n.a) == at { n.b } else { n.a }) }
+    }
     let scale: u64 = 1
     if base != 0 && entry.op == .Mul && (f.is_const(entry.b, 4) || (f.word == 32 && f.is_const(entry.b, 2))) {
         scale = f.node(entry.b).imm
@@ -257,6 +300,11 @@ priv fn match_table(f: ir.Func, target: u32) -> Option<JumpTable> {
     // Where the first case is not 0, that is a constant of its own next to an address which was kept on the stack.
     let first: u64 = 0
     if f.as_const(addr.b) is .Some(k) && f.node(addr.a).op == .Add { first = k; addr = f.node(addr.a) }
+    if own is .Some((at, k)) {
+        let scaled = f.node(if f.resolve(addr.a) == at { addr.b } else { addr.a })
+        if scaled.op != .Mul || !f.is_const(scaled.b, width.to_u64()) { return .None }
+        return .Some(JumpTable { at: k, width, base, scale, is_signed, index: f.resolve(scaled.a), step: width.to_u64(), is_assumed: true })
+    }
     let (base_of_table, rest) = if f.kept_fixed(addr.b) is .Some(k) { (k, addr.a) } else { (f.kept_fixed(addr.a)?, addr.b) }
     let at = base_of_table.wrapping_add(first) & ir.mask(f.word)
     let scaled = f.node(rest)
@@ -955,6 +1003,8 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
         let ways: Vec<(u32, u32)> = []
         if table is .None { table = f.common_table(target, b.to_u32(), mut ways) }
         if table is .None { ways.clear(); table = match_steps(f, target, b.to_u32()) }
+        j.assumed_tables.remove(g.blocks[b - 1].last_addr())
+        if table is .Some(t) && t.is_assumed { j.assumed_tables.insert(g.blocks[b - 1].last_addr(), t.at) }
         if table is .Some(t) && keeps_thumb(g.blocks[b - 1]) { t.is_marked = true; table = .Some(t) }
         let range: Option<Range> = .None
         let checked = false
@@ -1198,7 +1248,13 @@ pub fn World.name_switches(w: World, mut f: ir.Func) -> Vec<u32> {
         }
         let .Some(index) = index else {
             // Without a table, the cases are the addresses themselves.
-            if f.blocks[b].end is .Switch { cases, .. } && cases.len() > 0 && cases[0].value != f.blocks[cases[0].block].addr { failed.push(b.to_u32()) }
+            if f.blocks[b].end is .Switch { cases, .. } && cases.len() > 0 && cases[0].value != f.blocks[cases[0].block].addr {
+                failed.push(b.to_u32())
+                // No case is ever equal to what is compared there.
+                let text = f.asms.len().to_u32()
+                f.asms.push("goto *")
+                f.blocks[b].stmts.push(.Asm(text))
+            }
             continue
         }
         // `switch (x - 5)` with cases from 0 is `switch (x)` with cases from 5.
