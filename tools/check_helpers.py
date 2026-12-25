@@ -11,6 +11,7 @@ import argparse
 import concurrent.futures
 import pathlib
 import re
+import shutil
 import subprocess
 
 SOURCE = pathlib.Path(__file__).resolve().parent.parent / "emit" / "unit.blood"
@@ -52,7 +53,8 @@ def closure(every: list[tuple[str, list[str], str]], name: str) -> str:
 
 
 def compiles(compiler: list[str], code: str) -> str:
-    done = subprocess.run([*compiler, "-O1", "-w", "-fsyntax-only", "-x", "c", "-"], input=code, capture_output=True, text=True)
+    # GCC only warns about a macro or function that is not there, up to version 13. It would be one that is used, but not asked for.
+    done = subprocess.run([*compiler, "-O1", "-Werror=implicit-function-declaration", "-fsyntax-only", "-x", "c", "-"], input=code, capture_output=True, text=True)
     return "" if done.returncode == 0 else next((line for line in done.stderr.splitlines() if "error" in line), "failed")
 
 
@@ -65,16 +67,20 @@ def main() -> None:
     pair = "struct pair { int64_t low, high; };\nstruct doubles { double low, high; };\nstruct floats { float low, high; };\n"
     every = groups(constant(text, "HELPERS", 'r#"'))
 
+    has_arm64 = shutil.which(compiler) is not None
+
     def check(group: tuple[str, list[str], str]) -> tuple[str, str]:
         code = common + ("" if group[0] in ("pair", "doubles", "floats") else pair) + closure(every, group[0])
         first = compiles(["gcc"], code)
-        return group[0], first and compiles([compiler], code) and first
+        return group[0], first and (not has_arm64 or compiles([compiler], code)) and first
 
     with concurrent.futures.ThreadPoolExecutor() as pool:
         bad = [(name, error) for name, error in pool.map(check, every) if error]
     for name, error in bad:
         print(f"{name}: {error}")
     print(f"{len(every) - len(bad)} of {len(every)} helpers compile on their own")
+    if bad and not has_arm64:
+        print(f"There is no {compiler}, so those for ARM64 only are among the others")
     raise SystemExit(bool(bad))
 
 
