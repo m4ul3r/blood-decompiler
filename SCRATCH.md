@@ -250,8 +250,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Func.keeps_order`). Another thread or a signal handler may change memory between two reads, and
   then the C compiler must not merge them. This costs 0 to 30 % of the speed.
 - The first lines of a unit say how to compile it: `-fno-strict-overflow
-  -fno-delete-null-pointer-checks -fno-strict-aliasing`, and for programs with a fixed address the
+  -fno-delete-null-pointer-checks -fno-strict-aliasing -fno-builtin`, and for programs with a fixed address the
   link options. Nothing marks the addresses in the data of those, so the data has to stay in place.
+- `-fno-builtin` is there because of a defect of GCC (13.3 and 16.2): it takes a string whose address was kept in an
+  `int64_t s28[1]` for one inside that array, so `strlen` gives at most 7. Without the `volatile` in the declarations
+  of a unit, `strcmp`, `strchr` and `sprintf` are folded the same way, so the flag is not just for `strlen`.
 - Units include no library headers, because programs define functions with the names those declare.
 - Code without a purpose does not survive a compiler. That argument decides what is an argument, a
   result or an outgoing stack slot, except where an instruction may be there for its flags.

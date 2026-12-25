@@ -40,7 +40,7 @@ PR_SET_DUMPABLE = 4
 # How long all trials of one function may take: on the processor, and on the clock.
 SECONDS, REAL_SECONDS = 10, 600
 # The original arithmetic wraps, addresses are just numbers, and memory has no types.
-FLAGS = ["-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing"]
+FLAGS = ["-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing", "-fno-builtin"]
 
 
 def read_specs(source, arch):

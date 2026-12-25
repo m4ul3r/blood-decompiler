@@ -334,6 +334,12 @@ struct __attribute__((packed)) entry { u8 kind; const char *name; };
 static const struct entry entries[] = { { 1, "first" }, { 2, "second" }, { 3, "third" }, { 9, "other" } };
 //@ i32 unaligned_names i32
 KEEP int unaligned_names(int k) { const struct entry *e = &entries[(u32)k % 4]; return e->kind * 1000 + e->name[1] + (int)strlen(e->name); }
+static KEEP void skip(const char **p, int k) { *p += k & 3; }
+// The address of a string in a variable that another function changes. GCC takes it for one into that variable.
+//@ i64 length_after_skip i32
+KEEP long length_after_skip(int k) { const char *p = "a string of thirty-one chars ok"; skip(&p, k); return ((long)strlen(p) + 32) & ~7l; }
+//@ i64 end_after_skip i32
+KEEP long end_after_skip(int k) { const char *p = "a string of thirty-one chars ok"; skip(&p, k); return (strcmp(p, "string of thirty-one chars ok") == 0) + (strchr(p, 'r') - p) * 2 + (strchr(p, 0) - p) * 100; }
 static const char *const names[] = { "zero", "one", "two", "three", "four" };
 //@ i32 from_the_end i32
 KEEP int from_the_end(int k) { int n = 0; for (const char *const *p = names + 5; p-- != names;) n = n * 7 + (*p)[k & 1]; return n; }
