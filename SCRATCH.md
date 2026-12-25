@@ -287,9 +287,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the functions that the callee calls because they were lifted with the same rule, and for one that is still being
   analyzed if no instruction that it can reach writes the register (`World.untouched`). It never holds across an
   import or a pointer. It does not hold for a callee of which some code was not lifted or has no model, because that
-  code can write anything and return (`lifted_whole`): a jump with unknown targets, a table that seems
-  to be longer than what was read (`Jumps.short_tables`), tables that did not settle, everything that makes a function open (`leaves_lifted`), and an instruction without a
-  model on a way that goes on. The same goes for a call, a system call or a trap at the end of a function
+  code can write anything and return (`lifted_whole`): a jump with unknown targets, a table that seems to be longer than
+  what was read (`Jumps.short_tables`), tables that did not settle, everything that makes a function open
+  (`leaves_lifted`), and an instruction without a model on a way that goes on. The same goes for a call, a system call or a trap at the end of a function
   (`cfg.Block.is_unsure`), without a note: most of them do not come back. The call itself writes the link register,
   and one through a stub of the linker leaves nothing in `x16` and `x17`, or in `r12` on 32-bit ARM, which the stub
   may write. `tests/kept.c` has the round trips.
