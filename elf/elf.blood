@@ -63,6 +63,8 @@ pub struct Image {
     /// File-only metadata must not contribute to code or variable ranges.
     pub debug_sections: Vec<Section>
     pub pdb_link: Option<PdbLink> = .None
+    /// The variable whose value guards the stack in Windows programs, or 0 if the file does not say.
+    pub cookie: u64 = 0
     /// Direct transfers seen during discovery. Keep the instruction address until function
     /// bounds have settled; selected-function recovery can then include its callers.
     pub transfers: Vec<(u64, u64)> = []
@@ -125,7 +127,26 @@ priv const PT_INTERP: u32 = 3
 priv const PT_TLS: u32 = 7
 priv const PT_GNU_RELRO: u32 = 0x6474e552
 priv const ET_EXEC: u16 = 2
+priv const ET_DYN: u16 = 3
+priv const DT_FLAGS_1: u64 = 0x6fff_fffb
+priv const DF_1_PIE: u64 = 0x0800_0000
 priv const STT_TLS: u8 = 6
+
+/// Whether the dynamic table says that this is a program that can be anywhere. A static one needs no other program that
+/// loads it, and nothing else tells it from a library.
+priv fn is_marked_program(bytes: [u8], elf: binfmt.Elf64File, is_narrow: bool) -> bool {
+    let size: u64 = if is_narrow { 8 } else { 16 }
+    for p in elf.phdrs {
+        if p.p_type != binfmt.PT_DYNAMIC || !fits(bytes, p.p_offset, p.p_filesz) { continue }
+        for n in 0..p.p_filesz / size {
+            let at = p.p_offset + n * size
+            let tag = wide(bytes, at)
+            if tag == 0 { break }
+            if tag == DT_FLAGS_1 { return wide(bytes, at + size / 2) & DF_1_PIE != 0 }
+        }
+    }
+    false
+}
 
 /// Reads a linked image. The file header, not the filename, selects the reader.
 pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
@@ -149,7 +170,7 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     let thread_data = Option<ThreadData>.None
     let thread_names: Vec<(u64, str)> = []
     for s in elf.shdrs { if s.sh_type == SHT_DYNSYM { read_thread_names(machine, bytes, elf, s, mut thread_names) } }
-    let is_program = elf.ehdr.e_type == ET_EXEC
+    let is_program = elf.ehdr.e_type == ET_EXEC || is_marked_program(bytes, elf, is_narrow)
     for p in elf.phdrs {
         if p.p_type == PT_GNU_RELRO { relro = (p.p_vaddr, p.p_vaddr.wrapping_add(p.p_memsz)) }
         if p.p_type == PT_TLS { thread_data = .Some(ThreadData { addr: p.p_vaddr, file_size: p.p_filesz, size: p.p_memsz, align: p.p_align, names: thread_names.clone() }) }
@@ -212,11 +233,11 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
         note_hooks(mut marks, bytes, elf)
     }
     let attributes = attributes_of(bytes, elf)
-    // Firmware for a fixed place can start at zero.
-    let is_fixed = machine != .Arm32 || elf.ehdr.e_type == ET_EXEC
+    let code = code_ranges(segments, sections)
+    let is_fixed = has_fixed_place(machine, elf.ehdr.e_type, relocations, code)
     let image = Image {
         format: .Elf, big_endian, global_pointer: 0, debug_sections,
-        machine, entry, fixed: if is_fixed { fixed_range(segments, sections, machine == .Arm32) } else { (0, 0) }, modes: [], microcontroller: machine == .Arm32 && attributes.microcontroller, passes_floats: attributes.passes_floats || (machine == .Arm32 && elf.ehdr.e_flags & EF_ARM_HARD_FLOAT != 0), code: code_ranges(segments, sections), thread_data, is_program, segments, sections, symbols: [], indirect, by_addr: Map.new(), functions: [], relocations, sites: [], chains: [], pushes: [], stubs: Map.new(), relro, bytes,
+        machine, entry, fixed: if is_fixed { fixed_range(segments, sections, machine == .Arm32) } else { (0, 0) }, modes: [], microcontroller: machine == .Arm32 && attributes.microcontroller, passes_floats: attributes.passes_floats || (machine == .Arm32 && elf.ehdr.e_flags & EF_ARM_HARD_FLOAT != 0), code, thread_data, is_program, segments, sections, symbols: [], indirect, by_addr: Map.new(), functions: [], relocations, sites: [], chains: [], pushes: [], stubs: Map.new(), relro, bytes,
     }
     match machine {
         .X86 | .I386 => image.find_stubs(mut symbols)
@@ -332,6 +353,14 @@ priv fn Image.stub_base(image: Image) -> u64 {
     got
 }
 
+/// Where the global offset table of an i386 file starts, from which position-independent code counts the places of its
+/// data, or 0. A file that binds its imports when it is loaded has all of it in `.got`.
+pub fn Image.global_table(image: Image) -> u64 {
+    let base = image.stub_base()
+    if base == 0 { for s in image.sections { if s.name == ".got" { base = s.addr } } }
+    base
+}
+
 /// Finds jumps through a PLT slot (absolute or EBX-relative on i386).
 fn Image.find_stubs(mut image: Image, mut symbols: Vec<Symbol>) {
     let got = if image.machine == .I386 { image.stub_base() } else { 0 }
@@ -406,6 +435,19 @@ pub fn Image.segment_at(image: Image, addr: u64) -> Option<Segment> {
         if addr >= s.addr && addr - s.addr < s.size { return .Some(s) }
     }
     .None
+}
+
+/// Whether a file of type `kind` is to be read like one that is linked at a fixed place. Go's linker writes programs that
+/// can be loaded anywhere, but ask for an address. There, relocations mark every address in the data, and the code counts
+/// from where it is.
+///
+/// If the code has addresses of its own, they are only recognized by their range, although relocations mark those as
+/// well. Firmware for a fixed place can start at zero.
+priv fn has_fixed_place(machine: Machine, kind: u16, relocations: Relocations, code: Vec<(u64, u64)>) -> bool {
+    if machine == .Arm32 { return kind == ET_EXEC }
+    if kind != ET_DYN || relocations.pointers.len() == 0 { return true }
+    for (start, end) in code { for slot in relocations.pointers.keys_view() { if slot >= start && slot < end { return true } } }
+    false
 }
 
 /// See `Image.fixed`. If `is_known`, the image is linked at a fixed place even if that is near zero.
@@ -495,7 +537,7 @@ pub fn Image.function_named(image: Image, name: str) -> Option<view Function> {
 }
 
 /// Collects function bounds from the symbol table and from unwind info, which stripped files keep.
-priv fn Image.find_functions(mut image: Image) {
+fn Image.find_functions(mut image: Image) {
     let found: Vec<Function> = []
     let seen: Set<u64> = Set.new()
     let guarded: Vec<Guarded> = []
@@ -511,14 +553,19 @@ priv fn Image.find_functions(mut image: Image) {
         let is_part = name.contains(".cold")
         found.push(Function { name, addr: s.addr, size: s.size, is_part, has_unwind: described.contains(s.addr) })
     }
+    let has_start = image.is_code(image.entry) && (image.machine != .Arm32 || image.is_program)
+    // Linkers also fill in the entry point of a library, often with the start of `.text`, whatever is there.
+    let start = if image.is_program { "_start" } else { "sub_${hex(image.entry)}" }
     for f in ranges {
         if !image.is_code(f.addr) || image.in_plt(f.addr) || !seen.insert(f.addr) { continue }
-        found.push(Function { name: "sub_${hex(f.addr)}", has_unwind: true, ..f })
+        found.push(Function { name: if has_start && f.addr == image.entry { start.clone() } else { "sub_${hex(f.addr)}" }, has_unwind: true, ..f })
     }
-    if image.is_code(image.entry) && (image.machine != .Arm32 || image.is_program) && seen.insert(image.entry) {
-        found.push(Function { name: "_start", addr: image.entry, size: 0, is_part: false })
+    if has_start && seen.insert(image.entry) {
+        found.push(Function { name: start, addr: image.entry, size: 0, is_part: false })
     }
     found.sort_by { a, b => a.addr.cmp(b.addr) }
+    // No function goes on behind its section, although a damaged file or assembly can say so.
+    for i in 0..found.len() { found[i].size = std.num.min(found[i].size, image.section_end(found[i].addr) - found[i].addr) }
     // The rest of the functions in ARM code are only known once the code is told apart from the data.
     if image.machine == .Arm32 { image.functions = found; return }
     for i in 0..found.len() {
