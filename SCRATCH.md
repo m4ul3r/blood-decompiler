@@ -69,7 +69,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
-| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
+| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
 | `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
 
@@ -354,6 +354,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   Where a path knows the numbers in its variables, the compiler also lets it jump past what would assign them again, and past
   tests whose outcome is known (jump threading). `emit/threads` runs those statements with the known numbers. If no
   variable changes, the jump can end before them, which is mostly the end of an `if`.
+- A row of checks that each go to one exit is a tree of `if`s and `else`s without a jump, a level deeper with each check. Where
+  more than six levels have code of their own, `emit/depth` writes them one below the other, and the shorter branch ends
+  in a jump: `continue`, `break` or `return` if one of them does the same, and else `goto`. One function in a hundred of Lua,
+  zlib and SQLite is deeper than six in its source.
 - A jump table starts at 0, so a compiler subtracts the smallest case first. Where several paths do that before they get to
   the `switch`, as in front of a loop and at its end, `ir/labels` lets the paths bring the number itself and adds the constant
   to the cases, in the width of the sum. Only if nothing else needs the sum, or there would be two variables.

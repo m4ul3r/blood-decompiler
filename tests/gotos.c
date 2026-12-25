@@ -165,3 +165,60 @@ int to_letter(int *p, int n) {
     note(p, c);
     return c;
 }
+
+// More checks in a row than anyone would nest, with an exit that they share, in a loop, and with the last one deciding.
+//@ i32 many_checks i32* i32
+int many_checks(int *p, int n) {
+    int line = 0;
+    if (p[0] == n + 0) { line = 1; goto bad; }
+    p[3] += 2;
+    if (p[1] == n + 1) { line = 2; goto bad; }
+    p[4] += 3;
+    if (p[2] == n + 2) { line = 3; goto bad; }
+    p[5] += 4;
+    if (p[3] == n + 3) { line = 4; goto bad; }
+    p[6] += 5;
+    if (p[4] == n + 4) { line = 5; goto bad; }
+    p[7] += 6;
+    if (p[5] == n + 5) { line = 6; goto bad; }
+    p[0] += 7;
+    if (p[6] == n + 6) { line = 7; goto bad; }
+    p[1] += 8;
+    if (p[7] == n + 7) { line = 8; goto bad; }
+    p[2] += 9;
+    if (p[0] == n + 8) { line = 9; goto bad; }
+    p[3] += 10;
+    if (p[1] == n + 9) { line = 10; goto bad; }
+    p[4] += 11;
+    return n;
+bad:
+    note(p, line);
+    p[1] -= line;
+    p[2] ^= n;
+    return -line;
+}
+
+//@ i32 many_continues i32* n
+int many_continues(int *p, int n) {
+    int s = 0;
+    for (int k = 0; k < n; k++) {
+        if (((p[0] >> (k & 7)) & 3) == 0) { s += 1; continue; }
+        p[1] ^= s;
+        if (((p[1] >> (k & 7)) & 3) == 1) { s += 2; continue; }
+        p[2] ^= s;
+        if (((p[2] >> (k & 7)) & 3) == 2) { s += 3; continue; }
+        p[3] ^= s;
+        if (((p[3] >> (k & 7)) & 3) == 3) { s += 4; continue; }
+        p[4] ^= s;
+        if (((p[4] >> (k & 7)) & 3) == 0) { s += 5; continue; }
+        p[5] ^= s;
+        if (((p[5] >> (k & 7)) & 3) == 1) { s += 6; continue; }
+        p[6] ^= s;
+        if (((p[6] >> (k & 7)) & 3) == 2) { s += 7; continue; }
+        p[7] ^= s;
+        if (((p[7] >> (k & 7)) & 3) == 3) { s += 8; continue; }
+        p[0] ^= s;
+        s ^= p[k & 7];
+    }
+    return s;
+}
