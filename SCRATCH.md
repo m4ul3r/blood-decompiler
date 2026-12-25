@@ -645,6 +645,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   unit defines `_start` a second time.
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
+- A pointer that goes down in a loop, from the end of an array on the stack, still gives wrong code without a note in some
+  builds. Clang for ARM64 has the end of the array where the first argument on the stack would be, so with `-O1` and `-Os` the
+  function seems to have variable arguments. A step that is a variable is wrong in a unit even for code without optimization.
+  `tests/known_wrong/locals_down.c` has seven such functions. `tests/*.c` leaves them out, and `--readable` gets the builds
+  with `-O0` right.
 - A caller still counts on the registers that a callee seems to leave alone in these cases: a table without
   a check whose next entry leads neither into the function nor to the start of another one; any table of whole addresses
   without a check, since a table of pointers to functions can follow it; a table entry
