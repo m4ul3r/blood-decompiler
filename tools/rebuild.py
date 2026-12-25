@@ -22,7 +22,9 @@ import sys
 import tempfile
 
 # What the decompiled code relies on, see the comments at the start of OUT.c.
-FLAGS = ["-O1", "-w", "-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing", "-fno-builtin"]
+FLAGS = ["-std=gnu17", "-O1", "-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing", "-fno-builtin"]
+# Current compilers no longer take these. GCC 13 only makes them errors without -w.
+STRICT = ["-Werror=int-conversion", "-Werror=incompatible-pointer-types"]
 # By the number for the machine in the file: the names of its tools and its emulator, and more flags.
 MACHINES = {
     40: ("arm-linux-gnueabihf", "qemu-arm", ["-fsigned-char", "-ffp-contract=off"]),
@@ -93,9 +95,9 @@ def build(bloodcomp, path, out, machine, root):
         # Libraries that those of the program need are only in `root`.
         places = [os.path.join(root, "usr/lib", machine[0]), os.path.join(root, "usr/lib")]
         compiler = [machine[0] + "-gcc", *machine[2], *[f"-L{p}" for p in places], "-Wl,--allow-shlib-undefined"]
-    built = capture(*compiler, *FLAGS, *kind, *" ".join(link).split(), "-o", out, out + ".c", "-Wl,--no-as-needed", *needed, "-l:libm.so.6")
+    built = capture(*compiler, *FLAGS, *STRICT, *kind, *" ".join(link).split(), "-o", out, out + ".c", "-Wl,--no-as-needed", *needed, "-l:libm.so.6")
     if built.returncode:
-        errors = re.findall(r"^.*(?:error|undefined|multiple|overflow|cannot find).*$", built.stderr, re.M)
+        errors = re.findall(r"^.*(?:error:|undefined|multiple|overflow|cannot find).*$", built.stderr, re.M)
         sys.exit("compiling failed:\n" + "\n".join(errors[:10] or [built.stderr[-500:]]))
     gaps = len(re.findall(r"UNMODELLED\(\"", made.stdout))
     print(f"{made.stdout.count(chr(10))} lines of C, {len(re.findall('^}$', made.stdout, re.M))} functions, {gaps} instructions without a model")
