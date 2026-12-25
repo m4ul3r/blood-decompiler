@@ -62,7 +62,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 
 | Path | What it does |
 | --- | --- |
-| `x86/` | Opcode maps as text (`tables`, `evex` for AVX-512), decoder, Intel-syntax printer |
+| `x86/` | Opcode maps as text (`tables`, with AMD's FMA4 and XOP; `evex` for AVX-512), decoder, Intel-syntax printer, and what instructions change apart from their operands (`effects`) |
 | `arm64/` | ARM64 decoder, printer, and which registers an instruction reads and writes |
 | `arm32/`, `mips/` | ARM/Thumb and MIPS32 instruction decoders and printers |
 | `elf/` | ELF, PE and Mach-O loading, sections, symbols, relocations, imports and function bounds |
@@ -71,7 +71,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `switches` (tests that were a `switch`), `labels` (its cases), `memory`, `alias` and `clobber` (which writes each load can see) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM and i386 (`tools/prototypes.py`) |
-| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
+| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `inside` (calls into a function's own middle, on x86); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
 | `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `noreturn.c` functions of the program that are called `err` or `error`, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
@@ -450,6 +450,27 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Instructions are recognized by their name, except those with an EVEX prefix: masks, rounding and
   512 bits do not show in the name, so `Lifter.insn` turns them away first. AVX-512 is decoded but
   has no model, because neither this CPU nor QEMU can run it to check one.
+- Where objdump prints bytes that the manuals call no instruction, the decoders go by the manuals. A VEX, EVEX
+  or XOP prefix after `lock`, 66, F2, F3 or REX is none, and neither is one that names a second register
+  for an instruction without one. With 64 bits, the prefixes for `cs`, `ds`, `es` and `ss` do nothing, so one
+  of them after `fs` or `gs` leaves that in place.
+- A vector instruction with a VEX or EVEX prefix that the maps have no row for is stepped over as `(vector)`:
+  the next extension should cost one instruction without a model, not the rest of the function. Among
+  bytes that are no code this takes many for an instruction, which objdump calls `(bad)`. XOP gets no
+  new instructions, so there an unknown one is not decoded. Neither are the instructions on general registers that APX
+  gives an EVEX prefix (`Decoder.evex_insn`), because an old value would stay in what they write.
+- After an instruction without a model, nothing that it can have written keeps its old value. What the operands do not
+  show of that is in `x86/effects` (`implied_registers`, `writes_through`) and `Insn.writes_through` for ARM, so a new row in
+  the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
+  `Lifter.may_write` forgets a variable or keeps it in memory.
+- A call into a function's own middle can be the way that the function returns: with `-mfunction-return=thunk-inline`, or
+  in code that switches stacks. It can also be a call or jump through a pointer (`-mindirect-branch=thunk-inline`), or only ask for
+  the address behind it. `lift/inside` follows such code with the return addresses that are on the stack, for functions
+  that otherwise never return. A caller loses the code behind a call that is wrongly taken to never return, so where the
+  way gets lost, the function returns, with a note.
+- Of SVE and SME, ARM64 decodes what works on general registers alone (`arm64.Class.Scalable`: `cntd`,
+  `rdvl`, `addvl`, `smstart`, `smstop`, `ldr` and `str` of `za`), because code without vectors has those
+  too, as the unwinder in libgcc. They have no model, so each prints as `UNMODELLED` where it is.
 - C cannot switch stacks. Where Cortex-M code copies an incoming pointer to `sp` and then reloads all of
   `r4` to `r11` from another one, `lift/arm32_context` has the new registers written to `cortex_m_sp`,
   `cortex_m_lr` and `cortex_m_r[0..12]`, and leaves the C frame alone. Any other such move of `sp` keeps
@@ -594,7 +615,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - 32-bit ARM: no model for NEON, `crc32` and the instructions for AES and SHA.
 - x86 has no model for these, either:
   - vectors: SM3, SM4, GFNI, AVX-VNNI in all variants, AVX-IFMA, AVX-NE-CONVERT and `maskmovdqu`.
-  - whole numbers: `pushf`, `popf`, `enter`, `cmpxchg8b`, `rep lods`, and `std` with all string instructions that go down
+  - whole numbers: `pushf`, `popf`, `cmpxchg8b`, `cmpccxadd`, `rep lods`, and `std` with all string instructions that go down
     after it.
   - x87: `fxam` of an empty register, `fincstp`, `fdecstp` and `fninit`.
   - what systems use: `in`, `out`, `cli`, `sti`, `int` with a number, `iretq`, `lgdt`, `rdmsr`, `wrmsr`, `xsave`,
@@ -677,6 +698,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   also happens to what `__aeabi_ldivmod` and similar helpers return.
 - Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
+- What the decoders do not know ends a block with the note "cannot decode the instruction", and the code
+  behind it is missing: APX, 3DNow!, PadLock, Key Locker, `getsec`, `senduipi`, `umonitor`, `umwait`, `tpause`, what
+  hypervisors use for encrypted memory (`pvalidate`, `tdcall`, `seamcall` and the like), `eretu`, `erets`, `rdmsrlist`,
+  `wrmsrlist`, `xsusldtrk`, `mcommit`, and far calls and jumps of i386 on x86, SVE and SME with vector registers on ARM64,
+  and on Cortex-M what ARMv8.1-M added (`dls` and `le` for loops, which GCC writes for a Cortex-M55, and MVE).
+- `tools/compare_objdump.py` only finds what the files have. Generated instructions (words of real code with
+  a few bits flipped for ARM, random prefixes and opcodes for x86) find more, and no tool for that is
+  in here yet.
 - On MIPS32 and Windows x64, the area where a function keeps the arguments that came in registers shows as
   `__builtin_frame_address(0) + N`. A C compiler for MIPS has something else there, so such functions can crash when they
   are rebuilt, most of all those without optimization.
