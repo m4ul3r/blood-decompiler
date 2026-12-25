@@ -12,6 +12,49 @@ pub struct Info {
     pub declarations: Map<str, Function>
     /// What functions are called whose types are not there or cannot be used.
     pub names: Map<u64, str> = Map.new()
+    /// How many units were left out, and functions whose place cannot be read, for each reason.
+    skipped: Map<Skipped, u64> = Map.new()
+    /// Why functions at an address did not get their prototype.
+    unread: Map<u64, Skipped> = Map.new()
+}
+
+/// Why something in the debug information was not used.
+@derive(Copy, Eq, Hash)
+enum Skipped {
+    // Everything
+    Compressed
+    // Units
+    Split, CPlusPlus, Language, TypeUnit, Version, TooLarge, Damaged
+    // Functions
+    Pieces, Elsewhere, InTypeUnit, Types, Names, Reference, TooMany
+    /// It has nothing to read, so nothing is lost.
+    Bare
+}
+
+fn Info.skip(mut info: Info, why: Skipped) {
+    if why != .Bare { info.skipped.insert(why, (info.skipped.get_cloned(why) ?? 0) + 1) }
+}
+
+/// One line about the debug information that is there and was not used, or nothing.
+pub fn Info.notice(info: Info) -> str {
+    let counts = info.skipped.clone()
+    for pc in info.unread.keys_view() { if info.unread.get_cloned(pc) is .Some(why) { counts.insert(why, (counts.get_cloned(why) ?? 0) + 1) } }
+    // Without all of the sections, what the others seem to say about the reasons means nothing.
+    if counts.contains(.Compressed) { return "debug information was not used, or only in part: it is compressed (objcopy --decompress-debug-sections undoes that)" }
+    let reasons: Vec<(Skipped, str, str)> = [
+        (.Split, "unit", "in a separate .dwo file"), (.CPlusPlus, "unit", "in C++"), (.Language, "unit", "in a language that is not supported"),
+        (.TypeUnit, "type unit", "(-fdebug-types-section)"), (.Version, "unit", "in an unknown version of DWARF"),
+        (.TooLarge, "unit", "beyond the limit for the size"), (.Damaged, "unit", "with damage"),
+        (.Pieces, "function", "in several pieces"), (.Elsewhere, "function", "described in another unit or file (as with -flto)"),
+        (.InTypeUnit, "function", "with types in type units"), (.Types, "function", "with types that are not supported, such as function pointers and unions"),
+        (.Names, "function", "whose name, or that of a parameter, is missing or not plain C"), (.Reference, "function", "with damaged references"),
+        (.TooMany, "function", "beyond the limit for the size"),
+    ]
+    let parts: Vec<str> = []
+    for (why, what, how) in reasons {
+        if counts.get_cloned(why) is .Some(n) { parts.push("$n $what${if n == 1 { "" } else { "s" }} $how") }
+    }
+    if parts.is_empty() { "" } else { "some debug information was not used: ${std.text.join(parts, ", ")}" }
 }
 pub struct Function { pub name: str, pub result: Type, pub params: Vec<Param>, pub variadic: bool }
 @derive(Copy, Eq)
@@ -41,9 +84,18 @@ pub fn Type.pointee(t: Type, pointers: u64, word: u64) -> Option<(Kind, u64)> {
     if t.kind == .Int || t.kind == .Uint || t.kind == .Float { .Some((t.kind, t.size)) } else { .None }
 }
 
+/// Whether `read` looks at the section, also if an older tool compressed it.
+priv fn is_needed(name: str) -> bool {
+    let start: u64 = if name.starts_with(".z") { 2 } else { 1 }
+    match name[start..] {
+        "debug_info" | "debug_abbrev" | "debug_str" | "debug_str_offsets" | "debug_addr" | "debug_line_str" | "debug_types" | "debug_ranges" | "debug_rnglists" => true
+        _ => false
+    }
+}
+
 priv fn section(image: elf.Image, name: str) -> [u8] {
     for s in image.debug_sections {
-        if s.name == name && s.in_file && s.offset <= image.bytes.len() && s.size <= image.bytes.len() - s.offset {
+        if s.name == name && !s.compressed && s.in_file && s.offset <= image.bytes.len() && s.size <= image.bytes.len() - s.offset {
             return image.bytes[s.offset..s.offset + s.size]
         }
     }
@@ -57,9 +109,17 @@ pub fn read(image: elf.Image) -> Info {
         info: section(image, ".debug_info"), abbrev: section(image, ".debug_abbrev"),
         strings: section(image, ".debug_str"), offsets: section(image, ".debug_str_offsets"),
         addresses: section(image, ".debug_addr"), line_strings: section(image, ".debug_line_str"),
+        ranges: section(image, ".debug_ranges"), range_lists: section(image, ".debug_rnglists"),
         big: image.big_endian,
     }
-    decode(s, image.machine == .Arm32) { pc => image.is_code(pc) }
+    let info = decode(s, image.machine == .Arm32) { pc => image.is_code(pc) }
+    for s in image.debug_sections {
+        if s.compressed && is_needed(s.name) { info.skip(.Compressed) }
+        if s.name == ".debug_info" && !s.in_file { info.skip(.Damaged) }
+    }
+    // DWARF 4 has type units in a section of their own.
+    for _ in 0..count_units(section(image, ".debug_types"), image.big_endian) { info.skip(.TypeUnit) }
+    info
 }
 
 priv fn identifier(name: str) -> bool {
@@ -113,9 +173,17 @@ priv fn Unit.record_name(u: Unit, e: Entry) -> Option<view str> {
     .None
 }
 
+/// The place of an entry. Without one, `why` says where it is instead.
+priv fn Unit.find(u: Unit, id: u64, mut why: Skipped) -> Option<u64> {
+    let found = u.indices.get_cloned(id)
+    if found.is_none() { why = if id == ELSEWHERE { .Elsewhere } else if id == IN_TYPE_UNIT { .InTypeUnit } else { .Reference } }
+    found
+}
+
 /// Resolve the spelling without descending into a record's fields. The walk is
 /// bounded even for a cycle of typedefs, qualifiers or pointer DIEs.
-priv fn Unit.resolve(u: Unit, target: u64, field: bool) -> Option<Type> {
+priv fn Unit.resolve(u: Unit, target: u64, field: bool, mut why: Skipped) -> Option<Type> {
+    why = .Types
     let id = target
     let pointers: u64 = 0
     let constant: u64 = 0
@@ -123,11 +191,12 @@ priv fn Unit.resolve(u: Unit, target: u64, field: bool) -> Option<Type> {
     for depth in 0..64 {
         if id == 0 { break }
         if depth == 63 { return .None }
-        let index = u.indices.get_cloned(id)?
+        let index = u.find(id, mut why)?
         let e = u.entries[index]
+        if e.in_type_unit { why = .InTypeUnit }
         match e.tag {
             0x01 if field && pointers == 1 => {
-                let array = u.array_field(index)?
+                let array = u.array_field(index, mut why)?
                 let at = (try array.name.find("[")).ok()?
                 return .Some(Type { kind: .Pointer, name: "${array.name[..at]} (*)${array.name[at..]}", size: u.address_size, record: 0 })
             }
@@ -136,7 +205,7 @@ priv fn Unit.resolve(u: Unit, target: u64, field: bool) -> Option<Type> {
                 t = Type { kind: if unsigned { .Uint } else { .Int }, name: "enum ${e.name}", size: e.size, record: 0 }
                 break
             }
-            0x01 if field && pointers == 0 => return u.array_field(index)
+            0x01 if field && pointers == 0 => return u.array_field(index, mut why)
             0x0f => {
                 if e.size != 0 && e.size != u.address_size { return .None }
                 pointers += 1
@@ -178,11 +247,12 @@ priv fn Unit.record(u: Unit, i: u64) -> Option<Record> {
     let name = u.record_name(e)?
     let fields: Vec<Field> = []
     let child = i + 1
+    let why: Skipped = .Types
     while child < e.next {
         let member = u.entries[child]
         child = member.next
         if member.tag != 0x0d || member.bit_field || member.offset >= e.size || !identifier(member.name) { continue }
-        let .Some(type_) = u.resolve(member.target, true) else { continue }
+        let .Some(type_) = u.resolve(member.target, true, mut why) else { continue }
         if type_.size == 0 || type_.size > e.size - member.offset { continue }
         fields.push(Field { name: member.name.clone(), offset: member.offset, type_ })
     }
@@ -191,36 +261,39 @@ priv fn Unit.record(u: Unit, i: u64) -> Option<Record> {
 
 /// Concrete instances can have only a location. The abstract DIE holds the
 /// signature, including parameters optimized away from this particular instance.
-priv fn Unit.source(u: Unit, i: u64) -> Option<u64> {
+priv fn Unit.source(u: Unit, i: u64, mut why: Skipped) -> Option<u64> {
     let index = i
     for _ in 0..16 {
         let e = u.entries[index]
         if e.tag != u.entries[i].tag { return .None }
         if e.origin == 0 { return .Some(index) }
-        index = u.indices.get_cloned(e.origin)?
+        index = u.find(e.origin, mut why)?
     }
     .None
 }
 
-priv fn Unit.signature(u: Unit, i: u64, mut work: u64) -> Option<Function> {
-    let source = u.source(i)?
+/// Without a result, `why` says what is in the way.
+priv fn Unit.signature(u: Unit, i: u64, mut work: u64, mut why: Skipped) -> Option<Function> {
+    why = .Reference
+    let source = u.source(i, mut why)?
     let e = u.entries[source]
-    if !identifier(e.name) { return .None }
-    let result = u.resolve(e.target, false)?
+    if !identifier(e.name) { why = if e.named_elsewhere { .Elsewhere } else { .Names }; return .None }
+    why = .Types
+    let result = u.resolve(e.target, false, mut why)?
     let params: Vec<Param> = []
     let variadic = false
     let child = source + 1
     while child < e.next {
         // Shared abstract definitions can be revisited by many concrete DIEs.
-        if work < 16 { return .None }
+        if work < 16 { why = .TooMany; return .None }
         work -= 16
         let index = child
         child = u.entries[index].next
         match u.entries[index].tag {
             0x05 => {
-                let p = u.entries[u.source(index)?]
-                if variadic || (!identifier(p.name) && !(u.entries[i].declaration && p.name.is_empty())) { return .None }
-                let type_ = u.resolve(p.target, true)?
+                let p = u.entries[u.source(index, mut why)?]
+                if variadic || (!identifier(p.name) && !(u.entries[i].declaration && p.name.is_empty())) { why = if p.named_elsewhere { .Elsewhere } else if variadic { .Types } else { .Names }; return .None }
+                let type_ = u.resolve(p.target, true, mut why)?
                 if type_.kind == .Void { return .None }
                 params.push(Param { name: p.name.clone(), type_ })
             }
@@ -231,7 +304,7 @@ priv fn Unit.signature(u: Unit, i: u64, mut work: u64) -> Option<Function> {
             _ => ()
         }
     }
-    if e.target == 0 && params.is_empty() && !u.has_types { return .None }
+    if e.target == 0 && params.is_empty() && !u.has_types { why = .Bare; return .None }
     .Some(Function { name: e.name.clone(), result, params, variadic })
 }
 
@@ -244,6 +317,7 @@ priv fn same_prototype(a: Function, b: Function) -> bool {
 }
 
 fn Unit.collect(u: Unit, thumb: bool, is_code: u64 -> bool, mut out: Info, mut conflicts: Set<str>, mut work: u64) {
+    let why: Skipped = .Types
     for i in 0..u.entries.len() {
         let e = u.entries[i]
         if e.tag == 0x13 && u.record(i) is .Some(record) { out.records.insert(e.id, record) }
@@ -252,7 +326,7 @@ fn Unit.collect(u: Unit, thumb: bool, is_code: u64 -> bool, mut out: Info, mut c
             // `f()` is not `f(void)`. Require an explicit prototype even when
             // there are no formal DIEs. A linkage override isn't a plain C name.
             if !e.prototyped || e.has_location || e.has_linkage_name || e.origin != 0 || conflicts.contains(e.name) { continue }
-            let .Some(f) = u.signature(i, mut work) else { continue }
+            let .Some(f) = u.signature(i, mut work, mut why) else { continue }
             if out.declarations.get_view(e.name) is .Some(old) {
                 if same_prototype(old, f) { continue }
             } else {
@@ -264,18 +338,28 @@ fn Unit.collect(u: Unit, thumb: bool, is_code: u64 -> bool, mut out: Info, mut c
             continue
         }
         let pc = if thumb { e.pc & ~1u64 } else { e.pc }
+        if pc == 0 && e.piece is .Some(at) {
+            let start = if thumb { at & ~1u64 } else { at }
+            if at == std.u64.MAX { out.skip(.Reference) } else if is_code(start) && !out.functions.contains(start) { out.unread.insert(start, .Pieces) }
+        }
         if pc == 0 || !is_code(pc) || out.functions.contains(pc) { continue }
-        if u.signature(i, mut work) is .Some(f) { out.functions.insert(pc, f); let _ = out.names.remove(pc); continue }
-        if u.source(i) is .Some(source) && identifier(u.entries[source].name) { out.names.insert(pc, u.entries[source].name.clone()) }
+        if u.signature(i, mut work, mut why) is .Some(f) {
+            out.functions.insert(pc, f)
+            let _ = out.names.remove(pc)
+            let _ = out.unread.remove(pc)
+            continue
+        }
+        if why != .Bare { out.unread.insert(pc, why) }
+        if u.source(i, mut why) is .Some(source) && identifier(u.entries[source].name) { out.names.insert(pc, u.entries[source].name.clone()) }
     }
 }
 
 /// DWARF lists C subranges from outermost to innermost. A missing bound
 /// describes no fixed storage we can name (not even a one-element array).
-priv fn Unit.array_field(u: Unit, index: u64) -> Option<Type> {
+priv fn Unit.array_field(u: Unit, index: u64, mut why: Skipped) -> Option<Type> {
     let array = u.entries[index]
     if array.unusual_array { return .None }
-    let t = u.resolve(array.target, false)?
+    let t = u.resolve(array.target, false, mut why)?
     if t.kind != .Int && t.kind != .Uint && t.kind != .Float && t.kind != .Record { return .None }
     t.element = .Some((t.kind, t.size))
     let child = index + 1

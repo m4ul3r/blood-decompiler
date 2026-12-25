@@ -38,19 +38,33 @@ priv const DT_MIPS_SYMTABNO: u64 = 0x7000_0011
 /// Section headers with their names, and the dynamic table that they come from.
 priv struct Outline { headers: Vec<binfmt.Shdr>, names: Vec<str>, tags: Map<u64, u64> }
 
-/// Whether the file has a header for the code in some segment. One for bytes that are not in the file is damaged.
-priv fn describes_code(bytes: [u8], elf: binfmt.Elf64File) -> bool {
+/// Whether the section headers can be right about the segment with the code. That takes one for code in it, or one for
+/// anything else there, as long as the file does not say that there is code outside of them: a library can have just
+/// constants, and its linker puts those into the same segment as code. A header for bytes that are not in the file is
+/// damaged.
+priv fn describes_code(machine: Machine, bytes: [u8], elf: binfmt.Elf64File) -> bool {
     let has_code = false
+    let is_covered = false
     for p in elf.phdrs {
         if p.p_type != binfmt.PT_LOAD || p.p_flags & PF_X == 0 || p.p_memsz == 0 { continue }
         has_code = true
         for s in elf.shdrs {
-            if s.sh_flags & SHF_ALLOC == 0 || s.sh_flags & SHF_EXECINSTR == 0 || s.sh_size == 0 { continue }
-            if s.sh_type != SHT_NOBITS && !fits(bytes, s.sh_offset, s.sh_size) { continue }
-            if s.sh_addr < p.p_vaddr.saturating_add(p.p_memsz) && p.p_vaddr < s.sh_addr.saturating_add(s.sh_size) { return true }
+            if s.sh_flags & SHF_ALLOC == 0 || s.sh_size == 0 || (s.sh_type != SHT_NOBITS && !fits(bytes, s.sh_offset, s.sh_size)) { continue }
+            if s.sh_addr >= p.p_vaddr.saturating_add(p.p_memsz) || p.p_vaddr >= s.sh_addr.saturating_add(s.sh_size) { continue }
+            if s.sh_flags & SHF_EXECINSTR != 0 { return true }
+            if s.sh_offset.wrapping_sub(p.p_offset) == s.sh_addr.wrapping_sub(p.p_vaddr) { is_covered = true }
         }
     }
-    !has_code
+    if !has_code { return true }
+    if !is_covered { return false }
+    let tags = dynamic_tags(bytes, elf, if machine.is_32_bit() { 4 } else { 8 })
+    for at in code_places(elf.shdrs, tags, machine, bytes, elf) {
+        let is_inside = false
+        for p in elf.phdrs { if is_loaded(bytes, p) && p.p_flags & PF_X != 0 && at >= p.p_vaddr && at - p.p_vaddr < p.p_filesz { is_inside = true } }
+        for s in elf.shdrs { if s.sh_flags & SHF_ALLOC != 0 && at >= s.sh_addr && at - s.sh_addr < s.sh_size { is_inside = false } }
+        if is_inside { return false }
+    }
+    true
 }
 
 /// Takes the table of section headers out of the file header `bytes` starts with, because it cannot be read.
@@ -125,35 +139,99 @@ priv fn Outline.count_used(o: Outline, machine: Machine, bytes: [u8], elf: binfm
     out
 }
 
-/// How long the code at `at` in the file is, up to its first return. 0 if there is none nearby.
-priv fn length_to_return(machine: Machine, bytes: [u8], at: u64, left: u64, addr: u64) -> u64 {
+/// The code that the linker puts together for `.init` or `.fini`.
+@derive(Copy)
+priv struct Hook {
+    size: u64
+    /// It sets up the stack and returns, and nothing else.
+    is_empty: bool
+}
+
+/// The code at `at` in the file, if it does what a linker's `.init` or `.fini` does: save registers, call something,
+/// maybe not if that is missing, and return. A program can name functions of its own instead (`-Wl,-init,f`), which mostly
+/// do more. These are nothing special, and other functions follow them.
+priv fn linked_hook(machine: Machine, bytes: [u8], elf: binfmt.Elf64File, at: u64, left: u64, addr: u64) -> Option<Hook> {
     let end = at + std.num.min(left, 256)
     let code = bytes[..end]
     let next = at
+    let is_framed = false
+    let is_empty = true
+    // A branch leads here, and the linker has no return before that.
+    let open: u64 = 0
     match machine {
         .X86 | .I386 => {
             let t = if machine == .I386 { x86.Tables.i386() } else { x86.Tables.new() }
             while next < end {
-                let .Some(i) = (try x86.decode(t, code, next, addr + (next - at))).ok() else { return 0 }
+                let i = (try x86.decode(t, code, next, addr + (next - at))).ok()?
                 next += i.len.to_u64()
-                if t.name(i.name) == "ret" { return next - at }
+                let to_memory = i.operands[0] is .Mem(_)
+                match t.name(i.name) {
+                    "ret" => return if is_framed && addr + (next - at) > open { .Some(Hook { size: next - at, is_empty }) } else { .None }
+                    "push" => is_framed = true
+                    "pop" | "nop" | "endbr64" | "endbr32" => ()
+                    "sub" | "add" => { if to_memory { return .None }; is_framed = true }
+                    // On i386, this only finds out where the code is.
+                    "call" => if !(i.operands[0] is .Target(to) && place_in_file(bytes, elf, to) is .Some((from, room)) && room >= 4 && wide(bytes, from) == 0xc324_1c8b) { is_empty = false }
+                    // For something that is missing, a static program has a zero here.
+                    "mov" => { if to_memory || (i.operands[1] is .Imm { value, .. } && value != 0) { return .None }; is_empty = false }
+                    "test" => is_empty = false
+                    "je" => { let .Target(to) = i.operands[0] else { return .None }; if to < addr + (next - at) { return .None }; open = std.num.max(open, to) }
+                    _ => return .None
+                }
             }
         }
         .Arm64 => while next + 4 <= end {
+            let word = std.bytes.load_u32_le(code, next)
             next += 4
-            if std.bytes.load_u32_le(code, next - 4) == 0xd65f_03c0 { return next - at }
+            if word == 0xd65f_03c0 { return if is_framed { .Some(Hook { size: next - at, is_empty }) } else { .None } }
+            // stp x29, x30, [sp, #-n]!
+            if word & 0xffc0_7fff == 0xa980_7bfd { is_framed = true; continue }
+            if word & 0xfc00_0000 == 0x9400_0000 { is_empty = false; continue }
+            // Hints such as `paciasp`; mov x29, sp; ldp x29, x30, [sp], #n
+            if word & 0xffff_f01f != 0xd503_201f && word != 0x9100_03fd && word & 0xffc0_7fff != 0xa8c0_7bfd { return .None }
         }
         .Mips32 => while next + 8 <= end {
+            let word = word32(bytes, next)
             next += 4
-            if word32(bytes, next - 4) == 0x03e0_0008 { return next + 4 - at }
+            if word == 0x03e0_0008 { return if is_framed && next - at >= open { .Some(Hook { size: next + 4 - at, is_empty }) } else { .None } }
+            let base = word >> 21 & 31
+            match word >> 26 {
+                // Of the jumps to a register, only `jalr` comes back.
+                0 => { if word & 63 == 8 { return .None }; if word & 63 == 9 { is_empty = false } }
+                // bal
+                1 => { if word >> 16 & 31 != 17 { return .None }; is_empty = false }
+                2 => return .None
+                3 => is_empty = false
+                4 | 5 | 6 | 7 => {
+                    let distance = ((word << 16).to_i32() >> 14).to_i64()
+                    if distance < 0 { return .None }
+                    open = std.num.max(open, next - at + distance.to_u64())
+                    is_empty = false
+                }
+                op if op >= 40 => { if base != 29 { return .None }; if word >> 16 & 31 == 31 { is_framed = true } }
+                _ => ()
+            }
         }
         .Arm32 => while next + 2 <= end {
-            let .Some(i) = arm32.decode(code, next, (addr & ~1u64) + (next - at), addr & 1 != 0, 0) else { return 0 }
+            let i = arm32.decode(code, next, (addr & ~1u64) + (next - at), addr & 1 != 0, 0)?
             next += i.size.to_u64()
-            if i.flow() is .Return { return next - at }
+            if i.is_conditional() { return .None }
+            match i.flow() {
+                .Return => return if is_framed { .Some(Hook { size: next - at, is_empty }) } else { .None }
+                .Call { .. } | .CallRegister => { is_empty = false; continue }
+                .Next => ()
+                _ => return .None
+            }
+            match i.class {
+                .Multiple => is_framed = true
+                .Hint => ()
+                .DataImmediate | .DataRegister => is_empty = false
+                .LoadStoreImmediate if i.access().rn == arm32.SP => is_framed = true
+                _ => return .None
+            }
         }
     }
-    0
+    .None
 }
 
 /// Puts a header for what is at `addr` into `o`, as far as that is in the file.
@@ -197,28 +275,40 @@ priv fn search_unwind_table(bytes: [u8], elf: binfmt.Elf64File) -> Option<(u64, 
         if !is_loaded(bytes, p) || p.p_flags & PF_W != 0 { continue }
         let end = p.p_offset + p.p_filesz
         let at = (p.p_offset + 3) & ~3u64
+        let dead: Map<u64, u64> = Map.new()
         while at + 16 <= end {
             // The version, and the letter that all compilers start the description with.
-            if wide(bytes, at + 4) == 0 && bytes[at + 8] == 1 && bytes[at + 9] == 'z' && length_of_records(bytes, at, end) is .Some(size) { return .Some((p.p_vaddr + (at - p.p_offset), size)) }
+            if wide(bytes, at + 4) == 0 && bytes[at + 8] == 1 && bytes[at + 9] == 'z' && !dead.contains(at) && length_of_records(bytes, at, end, mut dead) is .Some(size) { return .Some((p.p_vaddr + (at - p.p_offset), size)) }
             at += 4
         }
     }
     .None
 }
 
+priv const NO_FUNCTION: u64 = std.u64.MAX
+
 /// How long the chain of records at `start` is, if it is one, and at least one of them is for a function.
-priv fn length_of_records(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+///
+/// `dead` has the records that did not lead to an end, so that no part of the file is walked through again and again, and
+/// what was missing there: the shared record at some place, a record for a function (`NO_FUNCTION`), or something that
+/// nothing can help with (0).
+priv fn length_of_records(bytes: [u8], start: u64, end: u64, mut dead: Map<u64, u64>) -> Option<u64> {
     let shared: Set<u64> = Set.new()
+    let walked: Vec<u64> = []
     let has_function = false
+    let missing: u64 = 0
     let at = start
     while at + 4 <= end {
+        if dead.get_cloned(at) is .Some(needed) && !(if needed == NO_FUNCTION { has_function } else { needed != 0 && shared.contains(needed) }) { missing = needed; break }
+        walked.push(at)
         let length = wide(bytes, at)
-        if length == 0 { return if has_function { .Some(at + 4 - start) } else { .None } }
-        if length < 8 || length > end - at - 4 { return .None }
+        if length == 0 { if has_function { return .Some(at + 4 - start) }; missing = NO_FUNCTION; break }
+        if length < 8 || length > end - at - 4 { break }
         let back = wide(bytes, at + 4)
-        if back == 0 { shared.insert(at) } else if back <= at + 4 && shared.contains(at + 4 - back) { has_function = true } else { return .None }
+        if back == 0 { shared.insert(at) } else if back <= at + 4 && shared.contains(at + 4 - back) { has_function = true } else { missing = if back <= at + 4 { at + 4 - back } else { 0 }; break }
         at += 4 + length
     }
+    for place in walked { dead.insert(place, missing) }
     .None
 }
 
@@ -273,9 +363,9 @@ priv fn Outline.add_known(mut o: Outline, machine: Machine, bytes: [u8], elf: bi
 }
 
 /// Addresses at which there is code, as the file says itself.
-priv fn Outline.code_places(o: Outline, machine: Machine, bytes: [u8], elf: binfmt.Elf64File) -> Vec<u64> {
-    let out = [at for at in [elf.ehdr.e_entry, o.tags.get_cloned(DT_INIT.to_u64()) ?? 0, o.tags.get_cloned(DT_FINI.to_u64()) ?? 0] if at != 0]
-    for h in o.headers {
+priv fn code_places(headers: Vec<binfmt.Shdr>, tags: Map<u64, u64>, machine: Machine, bytes: [u8], elf: binfmt.Elf64File) -> Vec<u64> {
+    let out = [at for at in [elf.ehdr.e_entry, tags.get_cloned(DT_INIT.to_u64()) ?? 0, tags.get_cloned(DT_FINI.to_u64()) ?? 0] if at != 0]
+    for h in headers {
         if h.sh_type != SHT_DYNSYM { continue }
         for i in 1..table_rows(bytes, h, row_size(machine)) {
             let row = read_row(machine, bytes, h.sh_offset + i * row_size(machine))
@@ -287,7 +377,7 @@ priv fn Outline.code_places(o: Outline, machine: Machine, bytes: [u8], elf: binf
 
 /// What is between the known parts of each segment: code, constants or variables.
 priv fn Outline.add_rest(mut o: Outline, machine: Machine, bytes: [u8], elf: binfmt.Elf64File) {
-    let places = o.code_places(machine, bytes, elf)
+    let places = code_places(o.headers, o.tags, machine, bytes, elf)
     let known = [(h.sh_addr, h.sh_addr + h.sh_size) for h in o.headers]
     for p in elf.phdrs {
         if !is_loaded(bytes, p) { continue }
@@ -338,13 +428,16 @@ priv fn is_blank(bytes: [u8], elf: binfmt.Elf64File, addr: u64, size: u64) -> bo
 /// constants behind the last of them.
 priv fn Outline.add_code(mut o: Outline, machine: Machine, bytes: [u8], elf: binfmt.Elf64File, from: u64, to: u64, places: Vec<u64>, is_shared: bool) {
     let parts: Vec<(u64, u64, str)> = []
+    let last: u64 = 0
     for (tag, name) in [(DT_INIT.to_u64(), ".init"), (DT_FINI.to_u64(), ".fini")] {
         let .Some(addr) = o.tags.get_cloned(tag) else { continue }
         let start = if machine == .Arm32 { addr & ~1u64 } else { addr }
         if start < from || start >= to { continue }
         let .Some((at, _)) = place_in_file(bytes, elf, start) else { continue }
-        let size = length_to_return(machine, bytes, at, to - start, addr)
-        if size > 0 { parts.push((start, start + size, name.clone())) }
+        let .Some(hook) = linked_hook(machine, bytes, elf, at, to - start, addr) else { continue }
+        parts.push((start, start + hook.size, name.clone()))
+        // Whatever calls something can be a function that others follow.
+        if name == ".fini" && hook.is_empty { last = start + hook.size }
     }
     parts.sort_by { a, b => a.0.cmp(b.0) }
     let next = from
@@ -355,8 +448,27 @@ priv fn Outline.add_code(mut o: Outline, machine: Machine, bytes: [u8], elf: bin
         next = end
     }
     if next >= to { return }
-    let is_last = is_shared && parts.len() > 0 && parts[parts.len() - 1].2 == ".fini" && !holds_one(places, next, to)
-    if is_last { o.add(bytes, elf, ".rodata", SHT_PROGBITS, 0, next, to - next, 0) } else { o.add(bytes, elf, ".text", SHT_PROGBITS, SHF_EXECINSTR, next, to - next, 0) }
+    if is_shared && next == last && !holds_one(places, next, to) { o.add(bytes, elf, ".rodata", SHT_PROGBITS, 0, next, to - next, 0) } else { o.add(bytes, elf, ".text", SHT_PROGBITS, SHF_EXECINSTR, next, to - next, 0) }
+}
+
+/// Keeps what the headers of the file say about bytes that are not loaded, as far as that can be right: the symbols and the
+/// debug information.
+priv fn Outline.keep_others(mut o: Outline, machine: Machine, bytes: [u8], elf: binfmt.Elf64File) {
+    for k in 0..elf.shdrs.len() {
+        let h = elf.shdrs[k]
+        if h.sh_flags & SHF_ALLOC != 0 || h.sh_type == SHT_NOBITS || !fits(bytes, h.sh_offset, h.sh_size) { continue }
+        let name = binfmt.section_name(bytes, elf, k) ?? ""
+        if h.sh_type == SHT_SYMTAB {
+            if h.sh_entsize != row_size(machine) || h.sh_link.to_u64() >= elf.shdrs.len() { continue }
+            let strings = elf.shdrs[h.sh_link]
+            if strings.sh_type != SHT_STRTAB || !fits(bytes, strings.sh_offset, strings.sh_size) { continue }
+            h.sh_link = o.headers.len().to_u32() + 1
+            o.headers.push(h)
+            o.names.push(name)
+            o.headers.push(strings)
+            o.names.push(".strtab")
+        } else if is_for_debugging(name) { o.headers.push(h); o.names.push(name) }
+    }
 }
 
 /// The section headers for a file without useful ones.
@@ -381,7 +493,9 @@ priv fn outline(machine: Machine, bytes: [u8], elf: binfmt.Elf64File) -> Outline
         if h.sh_type == SHT_DYNSYM { h.sh_link = strings }
         if h.sh_type == SHT_REL || h.sh_type == SHT_RELA || h.sh_type == SHT_VERSIONS { h.sh_link = symbols }
     }
-    Outline { headers, names, tags: o.tags }
+    let out = Outline { headers, names, tags: o.tags }
+    out.keep_others(machine, bytes, elf)
+    out
 }
 
 /// Makes `from..to` a section of its own, called `name`, out of the one that it is in.
@@ -505,7 +619,7 @@ priv fn Image.stubs_start(image: Image, least: u64, at: u64, step: u64, got: u64
     start
 }
 
-/// The size of the stub at `at`, if there is one that jumps through a slot with a name, or just looks like one if it
+/// The size of the stub at `at`, if there is one that jumps through a slot with a name, or one of the linker's if it
 /// `is_next` to others. `got` is where `ebx` points.
 priv fn Image.stub_at(image: Image, at: u64, got: u64, is_next: bool) -> Option<u64> {
     let code = image.bytes_at(at)?
@@ -521,7 +635,7 @@ priv fn Image.stub_at(image: Image, at: u64, got: u64, is_next: bool) -> Option<
             if code.len() < jump + 8 || code[jump] != 0xff || (code[jump + 1] != 0x25 && !relative) { return .None }
             let to = std.bytes.load_i32_le(code, jump + 2).to_u64()
             let slot = if image.machine == .X86 { (at + jump + 6).wrapping_add(to) } else { ((if relative { got } else { 0 }).wrapping_add(to)) & 0xffff_ffff }
-            if !is_next && !image.relocations.bound.contains(slot) { return .None }
+            if !image.is_for_stub(slot, is_next) { return .None }
             // A push of the number of the relocation, or filler.
             if is_marked || (code[6] == 0x68 && at % 16 == 0 && code.len() >= 16) { return .Some(16) }
             if code[6] == 0x66 && code[7] == 0x90 { .Some(8) } else { .None }
@@ -532,7 +646,7 @@ priv fn Image.stub_at(image: Image, at: u64, got: u64, is_next: bool) -> Option<
             let page = arm64.decode(std.bytes.load_u32_le(code, next), at + next)
             let load = arm64.decode(std.bytes.load_u32_le(code, next + 4), 0)
             if page.word & 0x9f00_001f != 0x9000_0010 || load.word & 0xffc0_03ff != 0xf940_0211 || std.bytes.load_u32_le(code, next + 8) & 0xffc0_03ff != 0x9100_0210 { return .None }
-            if !is_next && !image.relocations.bound.contains((page.target() ?? 0) + load.bits(10, 12).to_u64() * 8) { return .None }
+            if !image.is_for_stub((page.target() ?? 0) + load.bits(10, 12).to_u64() * 8, is_next) { return .None }
             next += 12
             // The jump, maybe after a check of the address and with filler behind it.
             while next + 4 <= code.len() && next < 24 {
@@ -546,11 +660,21 @@ priv fn Image.stub_at(image: Image, at: u64, got: u64, is_next: bool) -> Option<
             // bx pc; nop
             let next: u64 = if std.bytes.load_u16_le(code, 0) == 0x4778 { 4 } else { 0 }
             let (slot, end) = stub_slot(image, at + next, false) ?? (stub_slot(image, at + next, true)?)
-            if !is_next && !image.relocations.bound.contains(slot) { return .None }
+            if !image.is_for_stub(slot, is_next) { return .None }
             next = (end + 3 & ~3u64) - at
             while next % 16 != 0 && next + 4 <= code.len() && std.bytes.load_u32_le(code, next) == 0xd4d4_d4d4 { next += 4 }
             .Some(next)
         }
         .Mips32 => .None
     }
+}
+
+/// Whether a stub can jump through `slot`. For one that `is_next` to others, the slot may have no name: it can be somewhere
+/// else in the linker's table, or empty for something that the program does not have. A variable of the program is neither.
+priv fn Image.is_for_stub(image: Image, slot: u64, is_next: bool) -> bool {
+    if image.relocations.bound.contains(slot) { return true }
+    if !is_next { return false }
+    for s in image.sections { if (s.name == ".got" || s.name == ".got.plt") && slot >= s.addr && slot - s.addr < s.size { return true } }
+    let size: u64 = if image.machine.is_32_bit() { 4 } else { 8 }
+    !image.relocations.pointers.contains(slot) && image.bytes_at(slot) is .Some(held) && held.len() >= size && load_word(held, 0, size) == 0
 }
