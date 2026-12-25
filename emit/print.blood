@@ -157,6 +157,14 @@ priv fn Printer.write_core(mut p: Printer, w: lift.World, id: u32, mut l: Lines)
     true
 }
 
+priv fn has_case(arms: Vec<Arm>, fits: (u64) -> bool) -> bool {
+    for a in arms { for v in a.values { if fits(v) { return true } } }
+    false
+}
+
+/// Whether text has `v` in it, among other things as the end of a string.
+priv fn is_character(v: u64) -> bool { v == 0 || v >= '\t' && v <= '\r' || v >= ' ' && v < 127 }
+
 priv fn Printer.statements(mut p: Printer, w: lift.World, list: Vec<Tree>, result: Type, mut l: Lines) {
     for t in list {
         match t {
@@ -208,10 +216,19 @@ priv fn Printer.statements(mut p: Printer, w: lift.World, list: Vec<Tree>, resul
             .Switch { value, arms } => {
                 let bits = p.f.node(value).bits
                 let t = if bits == 1 { uint_type(1) } else { int_type(bits) }
+                let is_text = false
+                if !p.is_exact && bits > 1 {
+                    // Without negative numbers, the sign makes no difference.
+                    let own = p.value(w, value, t).type_
+                    if own == uint_type(bits) && !has_case(arms, { v => ir.signed(v, bits) < 0 }) { t = own }
+                    let n = p.f.node(value)
+                    let own_bits = if n.op == .Zext || n.op == .Sext { p.f.node(n.a).bits } else { bits }
+                    is_text = own_bits == 8 && has_case(arms, { v => v > ' ' }) && !has_case(arms, { v => !is_character(v) })
+                }
                 let e = p.integer(w, value, t)
                 l.line("switch (${e.text}) {")
                 for a in arms {
-                    for v in a.values { l.line("case ${number(v, bits, t)}:") }
+                    for v in a.values { l.line("case ${if is_text { quoted_character(v.to_u8()) } else { number(v, bits, t) }}:") }
                     if a.is_default { l.line("default:") }
                     l.depth += 1
                     p.statements(w, a.body, result, mut l)
@@ -384,8 +401,10 @@ pub fn prepare(w: lift.World, move fun: elf.Function, move lifted: lift.Lifted, 
     if !is_plain && forward_stores(mut lifted.f) { lifted.f.settle() }
     if hints.narrow_result(fun.addr) is .Some(t) { narrow_returns(mut lifted.f, t.bits) }
     hints.shorten(w, fun.addr, mut lifted)
+    if !w.is_exact { lifted.f.find_switches() }
     lifted.f.tidy()
     hints.mark_truths(w, fun.addr, mut lifted)
+    if !w.is_exact && lifted.f.narrow_flags() { lifted.f.settle() }
     if !w.is_exact && !is_plain { straighten_loops(mut lifted.f) }
     // All functions wait for each other before they are printed.
     lifted.f.compact()
@@ -393,14 +412,37 @@ pub fn prepare(w: lift.World, move fun: elf.Function, move lifted: lift.Lifted, 
     let flow = Flow.new(lifted.f)
     let plan = Plan.new(lifted.f, flow, library_roles(w, lifted.f))
     let globals = find_globals(lifted.f, plan, w)
-    let (types, layouts) = infer_types(lifted.f, plan, w, hints, fun.addr, lifted.slots)
-    plan.settle_steps(types)
+    let (types, layouts) = infer_types(lifted, plan, w, hints, fun.addr)
     let params = parameter_variables(w, fun.addr, lifted, plan, signature)
+    use_source_types(w, fun.addr, signature, params, mut types, mut layouts)
+    plan.settle_steps(types)
     for i in 0..params.len() {
         let v = params[i]
         if signature.params[i] == .Text && layouts.remove(v).is_some() { types[v] = type_of_kind(.Text, w.convention.word) }
     }
     Prepared { fun, lifted, signature, flow, plan, types, layouts, params, globals }
+}
+
+/// The parameter of the source that parameter `i` of the function at `addr` is. The compiler can have removed others.
+priv fn source_parameter(w: lift.World, addr: u64, i: u64) -> Option<view dwarf.Param> {
+    if !w.declared.contains(addr) || w.aggregates.contains(addr) { return .None }
+    let source = w.debug.functions.get_view(addr)?
+    .Some(source.params[if w.locations.get_view(addr) is .Some(places) { places[i].source } else { i }])
+}
+
+/// Has the variables of parameters count as what the header declares them to be. C takes the size of a step along a
+/// pointer from there, whatever the code does with it.
+priv fn use_source_types(w: lift.World, addr: u64, s: abi.Signature, params: Vec<u64>, mut types: Vec<Type>, mut layouts: Map<u64, RecordLayout>) {
+    for i in 0..params.len() {
+        let v = params[i]
+        if v == ir.NONE.to_u64() { continue }
+        let .Some(param) = source_parameter(w, addr, i) else { continue }
+        let t: view dwarf.Type = param.type_
+        let bits = s.params[i].bits()
+        let _ = layouts.remove(v)
+        if t.record != 0 && w.debug.records.contains(t.record) { layouts.insert(v, .Source(t.record)) }
+        types[v] = match t.kind { .Int => int_type(bits), .Uint => uint_type(bits), .Float => float_type(bits), _ => source_pointer(t, w.convention.word) }
+    }
 }
 
 /// Use one binding for the definition and its declarations in sibling
@@ -442,31 +484,33 @@ priv fn uses_thread_data(w: lift.World, f: ir.Func, plan: Plan) -> bool {
     false
 }
 
-/// Whether the function saves `r3` right below the arguments on the stack and uses an address in the registers saved
+/// Whether the function saves the last register for arguments right below those on the stack and uses an address in the registers saved
 /// there for more than a fixed place. A structure that is partly in registers looks like that, so an index or
 /// a pointer into it can go on into those arguments.
-priv fn continues_registers(f: ir.Func, live: Vec<bool>) -> bool {
+priv fn continues_registers(c: abi.Convention, f: ir.Func, live: Vec<bool>) -> bool {
     let is_saved = false
+    let last = c.stack_start - c.bytes().to_i64()
+    let from = c.stack_start - (c.int_count * c.bytes()).to_i64()
     for b in f.blocks {
         for s in b.stmts {
-            if s is .Store { addr, value } && f.node(addr).op == .Frame && f.node(addr).imm.to_i64() == -4 && f.node(value).op == .Input && f.node(value).imm == 3 { is_saved = true }
+            if s is .Store { addr, value } && f.node(addr).op == .Frame && f.node(addr).imm.to_i64() == last && f.node(value).op == .Input && f.node(value).imm == c.ints[c.int_count - 1].to_u64() { is_saved = true }
         }
     }
     if !is_saved { return false }
-    if lift.hands_out(f, live, -16) { return true }
+    if lift.hands_out(f, live, from) { return true }
     for i in 0..f.nodes.len() {
         if !live[i] || f.resolve(i.to_u32()) != i.to_u32() { continue }
         let n = f.nodes[i]
-        if n.op == .Phi { for a in f.phis[n.imm].args { if is_saved_place(f, a) { return true } } }
-        if n.op == .Add && ((is_saved_place(f, n.a) && f.as_const(n.b) is .None) || is_saved_place(f, n.b)) { return true }
+        if n.op == .Phi { for a in f.phis[n.imm].args { if is_saved_place(c, f, a) { return true } } }
+        if n.op == .Add && ((is_saved_place(c, f, n.a) && f.as_const(n.b) is .None) || is_saved_place(c, f, n.b)) { return true }
     }
     false
 }
 
-/// Whether `id` is an address where `r0` to `r3` can lie right below the arguments on the stack.
-priv fn is_saved_place(f: ir.Func, id: u32) -> bool {
+/// Whether `id` is an address where the registers for arguments can lie right below those on the stack.
+priv fn is_saved_place(c: abi.Convention, f: ir.Func, id: u32) -> bool {
     let n = f.node(id)
-    n.op == .Frame && n.imm.to_i64() >= -16 && n.imm.to_i64() < 0
+    n.op == .Frame && n.imm.to_i64() >= c.stack_start - (c.int_count * c.bytes()).to_i64() && n.imm.to_i64() < c.stack_start
 }
 
 /// Prints a function once the types of shared globals and parameters are known.
@@ -483,21 +527,24 @@ pub fn print(w: lift.World, move ready: Prepared, known: Map<u64, Global>, hints
     let stack_words = if on_stack > convention.int_count { on_stack - convention.int_count } else { 0 }
     let outside = find_outside(f, plan, lowest, convention, stack_words > 0 || signature.open, signature.open)
     let meets_arguments = false
-    let runs_over = stack_words > 0 && convention.style == .Aapcs32 && continues_registers(f, plan.live)
+    let runs_over = stack_words > 0 && convention.splits_structures() && continues_registers(convention, f, plan.live)
     for r in lift.stack_reach(f, plan.live) {
         if r.base == 0 && stack_words > 0 && convention.stack_start == 0 { meets_arguments = true }
-        if r.base < 0 && r.at + r.size.to_i64() > 0 { runs_over = true }
+        if r.base < convention.stack_start && r.at + r.size.to_i64() > convention.stack_start { runs_over = true }
     }
     let rest_from = rest_from(convention, signature)
-    // On 32-bit ARM, a structure can be partly in registers. The function puts those right below the arguments on the
+    // On 32-bit ARM and MIPS, a structure can be partly in registers. The function puts those right below the arguments on the
     // stack, and its pointers go on from there. In C, that takes a copy of the arguments behind the local variables.
-    let frame_end = if runs_over && convention.style == .Aapcs32 && !signature.open { 4 * stack_words.to_i64() } else { 0i64 }
-    let objects = stack_objects(f, plan, slots, outside, if signature.open && rest_from < 0 { rest_from } else { frame_end })
+    let frame_end = if runs_over && convention.splits_structures() && !signature.open { convention.stack_start + (convention.bytes() * stack_words).to_i64() } else { 0i64 }
+    // Parameters whose address is needed are there.
+    let home: (i64, i64) = (0, 0)
+    if !signature.open { for r in lift.stack_reach(f, plan.live) { if convention.in_home(r.at, r.at + r.size.to_i64()) { home = (convention.stack_start - convention.home().to_i64(), convention.stack_start) } } }
+    let objects = stack_objects(f, plan, slots, outside, if signature.open && rest_from < 0 { rest_from } else { frame_end }, home)
     let floor = if outside.len() > 0 || frame_end > 0 || reaches_below(f, plan) { Option.Some(lowest) } else { Option<i64>.None }
     let is_masked = masks_stack(f, plan.live)
     // Pointers that go on from the local variables to the arguments need both in one array.
     let is_split = !is_exact && floor is .None && !is_masked && !meets_arguments && alignment <= 16
-    if is_split { arrange_objects(w, f, plan, hints, mut objects) }
+    if is_split { arrange_objects(w, f, fun.addr, plan, hints, mut objects) }
     let (made, tree) = build(move f, move plan, move flow)
     // Placing copies can add temporaries, which have the type of the value they hold.
     for v in types.len()..made.plan.variables.len() {
@@ -508,7 +555,7 @@ pub fn print(w: lift.World, move ready: Prepared, known: Map<u64, Global>, hints
     let p = Printer {
         fragments: w.fragments, hints,
         layouts, records: w.debug.records, argument_addresses: Map.new(),
-        f: made.f, plan: made.plan, types, names: [], used: [], pointed_at: Set.new(), guards: Set.new(), is_exact, place: signature.place, is_variadic: signature.open, from_end: false, takes_registers: signature.open && !signature.beyond, convention, alignment, is_masked, rest_from, last_named: last_named(signature), objects, is_split, outside, floor, frame_end, stack_words, meets_arguments, globals: known, externs: Map.new(), data: Map.new(), helpers: Set.new(), problems, wholes: [], quads: quads_of(signature), places: lift.number_places(convention, signature.params).0, uses_rest: false, starts: [],
+        f: made.f, plan: made.plan, types, names: [], used: [], pointed_at: Set.new(), guards: Set.new(), is_exact, place: signature.place, is_variadic: signature.open, from_end: false, takes_registers: signature.open && !signature.beyond, convention, alignment, is_masked, rest_from, last_named: last_named(convention, signature), objects, is_split, outside, floor, frame_end, stack_words, meets_arguments, globals: known, externs: Map.new(), data: Map.new(), helpers: Set.new(), problems, wholes: [], quads: quads_of(signature), places: lift.number_places(convention, signature.params).0, uses_rest: false, starts: [],
     }
     if uses_threads {
         // The variables of a program lie at fixed distances from the thread pointer.
@@ -533,15 +580,14 @@ pub fn print(w: lift.World, move ready: Prepared, known: Map<u64, Global>, hints
 
 priv fn rest_from(c: abi.Convention, s: abi.Signature) -> i64 {
     let ints: u64 = 0
-    for k in s.params { if !k.is_float() { ints += 1 } }
-    // On 32-bit ARM, the registers that such a function saves end where the arguments on the stack start.
-    if c.is_narrow() && !s.beyond { return (ints.to_i64() - c.int_count.to_i64()) * c.bytes().to_i64() }
+    for k in s.params { if !k.is_float() || c.style == .Windows { ints += 1 } }
+    if c.is_in_a_row() && !s.beyond { return c.row_start() + (ints * c.bytes()).to_i64() }
     c.stack_start + if ints > c.int_count { ((ints - c.int_count) * c.bytes()).to_i64() } else { 0 }
 }
 
-priv fn last_named(s: abi.Signature) -> str {
+priv fn last_named(c: abi.Convention, s: abi.Signature) -> str {
     let ints: u64 = 0
-    for k in s.params { if !k.is_float() { ints += 1 } }
+    for k in s.params { if !k.is_float() || c.style == .Windows { ints += 1 } }
     if s.params.len() > ints { "x${s.params.len() - ints}" } else { "a$ints" }
 }
 
@@ -575,19 +621,20 @@ priv fn Printer.rest_argument(p: Printer, slots: Vec<lift.Slot>, variable: u64, 
     if variable >= lift.SLOTS.to_u64() && variable < lift.FS_BASE.to_u64() {
         let offset = slots[variable - lift.SLOTS.to_u64()].offset
         if offset < c.stack_start || offset < p.rest_from { return .None }
-        return .Some("(*(${t.name()} *)((uint8_t *)rest->${if c.is_narrow() { "next" } else { "overflow_arg_area" }} + ${offset - p.rest_from}))")
+        return .Some("(*(${t.name()} *)((uint8_t *)rest->${if c.is_in_a_row() { "next" } else { "overflow_arg_area" }} + ${offset - p.rest_from}))")
     }
     if !p.takes_registers { return .None }
+    // On Windows, numbers and words share their places.
+    let named = if c.style == .Windows { ints + floats } else { ints }
     let low = lift.XMM_LOW.to_u64()
     let high = lift.XMM_HIGH.to_u64()
     if c.vector_count is .Some(r) && variable == r.to_u64() { return .Some("(${c.float_count})") }
     let at = ir.NONE.to_u64()
-    if c.int_index(variable) is .Some(k) && k >= ints { at = k }
+    if c.int_index(variable) is .Some(k) && k >= named { at = k }
     if variable >= low + floats && variable < low + c.float_count { at = c.int_count + (variable - low) * 2 }
     if variable >= high + floats && variable < high + c.float_count { at = c.int_count + 1 + (variable - high) * 2 }
     if at == ir.NONE.to_u64() { return .None }
-    // On 32-bit ARM, all of them lie in a row, and those on the stack come right after.
-    if c.is_narrow() { return if at < c.int_count { .Some("((int32_t *)rest->next)[${at.to_i64() - ints.to_i64()}]") } else { .None } }
+    if c.is_in_a_row() { return if at < c.int_count { .Some("((int${c.word}_t *)rest->next)[${at.to_i64() - named.to_i64()}]") } else { .None } }
     let (area, place) = if c.vector_count is .Some(_) { ("reg_save_area", "$at") } else {
         // On ARM64, `rest` has the ends of two areas, and the registers are in front of those.
         if at < c.int_count { ("gr_top", "-${c.int_count - at}") } else { ("vr_top", "-${c.int_count + c.float_count * 2 - at}") }
@@ -602,6 +649,14 @@ priv fn Printer.half_of(p: Printer, variable: u64) -> Option<(u64, u64)> {
     if variable < low || variable >= lift.X87.to_u64() { return .None }
     let (k, at) = if variable < high { (variable - low, 0u64) } else { (variable - high, 1u64) }
     if k < p.quads.len() && p.quads[k] { .Some((k, at)) } else { .None }
+}
+
+/// The address of the thread block on Windows, which compilers have functions for.
+priv fn Printer.thread_block(mut p: Printer) -> str {
+    let (name, text, line) = if p.f.word == 64 { ("__readgsqword", "__readgsqword(0x30)", "extern unsigned long long __readgsqword(unsigned long);") }
+        else { ("__readfsdword", "__readfsdword(0x18)", "extern unsigned long __readfsdword(unsigned long);") }
+    p.externs.insert(name, line)
+    text
 }
 
 priv fn Printer.name_variables(mut p: Printer, tree: Vec<Tree>, slots: Vec<lift.Slot>, ints: u64, floats: u64) {
@@ -633,9 +688,10 @@ priv fn Printer.name_variables(mut p: Printer, tree: Vec<Tree>, slots: Vec<lift.
             } else if p.place > 0 && p.convention.result_place is .Some(r) && variable == r.to_u64() {
                 p.starts.push((v, "(${p.types[v].name()})${if p.is_exact { "placed.at" } else { "&result" }}"))
                 "place"
-            } else if variable == lift.FS_BASE.to_u64() {
-                if is_alone { p.types[v] = p.pointer(.Uint, 8); "((uint8_t *)__builtin_thread_pointer())" } else {
-                    p.starts.push((v, "(${p.types[v].name()})__builtin_thread_pointer()"))
+            } else if variable == lift.FS_BASE.to_u64() || variable == lift.THREAD_BLOCK.to_u64() {
+                let base = if variable == lift.FS_BASE.to_u64() { "__builtin_thread_pointer()" } else { p.thread_block() }
+                if is_alone { p.types[v] = p.pointer(.Uint, 8); "((uint8_t *)$base)" } else {
+                    p.starts.push((v, "(${p.types[v].name()})$base"))
                     "thread"
                 }
             } else {
@@ -669,7 +725,7 @@ priv fn Printer.declare_references(p: Printer, w: lift.World, name: str, result:
     names.sort()
     for h in names { head.line(definition(h)) }
     if p.uses_rest {
-        if p.convention.is_narrow() { head.line("struct va_rest { void *next; };") }
+        if p.convention.is_in_a_row() { head.line("struct va_rest { void *next; };") }
         else if p.convention.vector_count.is_some() { head.line("struct va_rest { uint32_t gp_offset, fp_offset; void *overflow_arg_area, *reg_save_area; };") }
         else { head.line("struct va_rest { void *stack, *gr_top, *vr_top; int32_t gr_offs, vr_offs; };") }
     }
@@ -705,9 +761,7 @@ priv fn Printer.function(mut p: Printer, w: lift.World, name: str, tree: Vec<Tre
         if k.is_float() { floats += 1 } else { ints += 1 }
         if k == .Quad { params.push(type_of_kind(k, p.f.word).declare("q$floats")); continue }
         let found = vars[i]
-        if declared && w.debug.functions.get_view(pc) is .Some(source) {
-            let index = if locations is .Some(places) { places[i].source } else { i }
-            let param = source.params[index]
+        if source_parameter(w, pc, i) is .Some(param) {
             let label = param.name.clone()
             // Keep locals introduced for loop counters and temporaries distinct from source names.
             for v in 0..p.names.len() { if v != found && p.names[v] == label { label.push("_arg") } }
@@ -716,16 +770,6 @@ priv fn Printer.function(mut p: Printer, w: lift.World, name: str, tree: Vec<Tre
             if found != ir.NONE.to_u64() {
                 is_param[found] = true
                 p.names[found] = label.clone()
-                if param.type_.record != 0 && w.debug.records.contains(param.type_.record) {
-                    p.layouts.insert(found, .Source(param.type_.record))
-                    p.types[found] = p.pointer(.Uint, 8)
-                } else {
-                    let _ = p.layouts.remove(found)
-                    if param.type_.kind == .Pointer && param.type_.name.contains("(*)") { p.layouts.insert(found, .ArrayPointer) }
-                    if param.type_.kind == .Int { p.types[found] = int_type(k.bits()) }
-                    if param.type_.kind == .Uint { p.types[found] = uint_type(k.bits()) }
-                    if param.type_.kind == .Float { p.types[found] = float_type(k.bits()) }
-                }
             }
             if params.len() + 1 == s.params.len() { p.last_named = label.clone() }
             params.push(named_type(param.type_.name, label))
@@ -771,7 +815,7 @@ priv fn Printer.function(mut p: Printer, w: lift.World, name: str, tree: Vec<Tre
     if p.place > 0 && !is_placed { head.line("struct bytes${p.place} result;"); p.helpers.insert("bytes${p.place}"); declared = true }
     if p.uses_rest {
         head.line("struct va_rest rest[1];")
-        p.helpers.insert(if p.convention.vector_count is .Some(_) { "rest" } else if p.convention.is_narrow() { "rest_arm32" } else { "rest_arm64" })
+        p.helpers.insert(if p.convention.vector_count is .Some(_) { "rest" } else if p.convention.is_in_a_row() { "rest_in_a_row" } else { "rest_arm64" })
         declared = true
     }
     let done: Vec<bool> = Vec.filled(p.names.len(), false)
@@ -801,7 +845,7 @@ priv fn Printer.function(mut p: Printer, w: lift.World, name: str, tree: Vec<Tre
     }
     if reads_control { p.helpers.insert("x87_control") }
     if p.frame_end > 0 && p.frame_start() is .Some(start) {
-        for k in 0..p.stack_words { head.line("*(volatile int32_t *)(frame + ${4 * k.to_i64() - start}) = a${p.convention.int_count + k + 1};") }
+        for k in 0..p.stack_words { head.line("*(volatile int32_t *)(frame + ${p.convention.stack_start + 4 * k.to_i64() - start}) = a${p.convention.int_count + k + 1};") }
     }
     head.out.push_bytes(body.out)
     head.out.push_str("}\n")
@@ -826,7 +870,7 @@ priv fn Printer.declare_objects(p: Printer, mut head: Lines) {
     let .Some(start) = p.frame_start() else {
         for k in 0..p.objects.len() {
             let o = p.objects[k]
-            if o.frame != 0 { p.declare_shared(k, o.frame, "frame_${elf.hex((0i64 - o.frame).to_u64())}", mut head); continue }
+            if o.frame is .Some(start) { p.declare_shared(k, start, if start < 0 { "frame_${elf.hex((0i64 - start).to_u64())}" } else { "stored_frame" }, mut head); continue }
             // On 32-bit ARM, some instructions need words at multiples of 4.
             let needs_words = p.convention.is_narrow() && o.value.is_none() && !o.is_untouched && o.offset % 4 == 0
             let aligned = if is_strict && (o.offset - p.convention.stack_start) % 16 == 0 { " __attribute__((aligned(16)))" } else if needs_words { " __attribute__((aligned(4)))" } else { "" }
@@ -835,7 +879,9 @@ priv fn Printer.declare_objects(p: Printer, mut head: Lines) {
         }
         return
     }
-    head.line("char frame[${p.frame_end - start}]${if p.alignment > 16 || is_strict || p.convention.is_narrow() { " __attribute__((aligned(${p.alignment})))" } else { "" }};")
+    let end = p.frame_end
+    for o in p.objects { end = std.num.max(end, o.offset + o.size.to_i64()) }
+    head.line("char frame[${end - start}]${if p.alignment > 16 || is_strict || p.convention.is_narrow() { " __attribute__((aligned(${p.alignment})))" } else { "" }};")
     for k in 0..p.objects.len() { p.declare_shared(k, start, "frame", mut head) }
 }
 
@@ -844,7 +890,7 @@ priv fn Printer.declare_shared(p: Printer, k: u64, start: i64, frame: str, mut h
     let o = p.objects[k]
     if p.is_split && o.offset == start {
         let end = start
-        for other in p.objects { if other.frame == start { end = other.offset + other.size.to_i64() } }
+        for other in p.objects { if other.frame == .Some(start) { end = other.offset + other.size.to_i64() } }
         head.line("char $frame[${end - start}]${if p.convention.is_narrow() { " __attribute__((aligned(8)))" } else { "" }};")
     }
     let at = if o.offset == start { "$frame" } else { "$frame + ${o.offset - start}" }
