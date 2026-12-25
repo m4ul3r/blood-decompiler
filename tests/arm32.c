@@ -176,3 +176,42 @@ int32_t far_cases(int32_t k, int32_t a) {
     default: return k;
     }
 }
+
+static __attribute__((noinline)) int64_t eight_values(const int32_t *v, int32_t n, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h) {
+    int64_t sum = c - d + e - f + g * 3 - h;
+    for (int32_t i = 0; i < n; i++) sum = sum * 5 + v[i];
+    return sum;
+}
+
+// The arguments on the stack are below an array whose size is only known at run time.
+//@ i64 below_array i32 i32*
+int64_t below_array(int32_t n, const int32_t *p) {
+    int32_t size = (n & 15) + 1;
+    int32_t own[size];
+    for (int32_t i = 0; i < size; i++) own[i] = p[i] ^ n;
+    return eight_values(own, size, n, p[0], p[1], p[2], p[3], n + 1) + own[size - 1];
+}
+
+static __attribute__((noinline)) uint64_t both_words(uint32_t a, uint32_t b) {
+    return ((uint64_t)b << 32 | (a ^ 0x5a5a)) & 0x3fffffff3fffffff;
+}
+
+// What a call leaves in r0 and r1 goes into one register for numbers, in either order or only in part.
+//@ f64 halves_in_order u32 u32
+double halves_in_order(uint32_t a, uint32_t b) {
+    union { uint64_t n; double d; } x = { both_words(a, b) };
+    return x.d;
+}
+
+//@ f64 halves_swapped u32 u32
+double halves_swapped(uint32_t a, uint32_t b) {
+    uint64_t v = both_words(a, b);
+    union { uint64_t n; double d; } x = { v << 32 | v >> 32 };
+    return x.d;
+}
+
+//@ f32 upper_half u32 u32
+float upper_half(uint32_t a, uint32_t b) {
+    union { uint32_t n; float f; } x = { both_words(a, b) >> 32 };
+    return x.f;
+}
