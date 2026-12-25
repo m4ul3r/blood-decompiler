@@ -32,6 +32,7 @@ The private `bloodcomp/` subdirectory can contain decompiled text. It is safe to
 
 The reader accepts linked ELF on x86-64, i386, ARM64, ARM32 (ARM and Thumb) and MIPS32
 (both byte orders), PE32/PE32+ and Mach-O, including supported slices of universal files.
+Of MIPS32 files without section headers, it reads symbols and relocations by way of the dynamic table (`elf/dynamic.blood`).
 Use `signatures` and `structs` with a function name to see what was recovered for that
 function. `structs` without a name also lists unreferenced source records. Fixed accesses
 at compatible offsets can establish an inferred prefix, not a complete size or original
@@ -515,7 +516,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
 - i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
-  MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
+  MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models. If the header of a file names one of
+  the first two, a message says so. Symbols tell which functions these are. Others without a size that
+  lead to instructions which MIPS32 does not have get a note and do not go on in other functions (`Image.other_code`).
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
   pointer, the stack pointer is taken to be where cdecl leaves it. If that is wrong, it does not show.
