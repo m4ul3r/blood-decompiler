@@ -628,6 +628,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models. If the header of a file names one of
   the first two, a message says so. Symbols tell which functions these are. Others without a size that
   lead to instructions which MIPS32 does not have get a note and do not go on in other functions (`Image.other_code`).
+- Below an array of variable length, a step of the stack pointer by a fixed number of bytes is room for arguments if the code
+  takes it back, or if it leaves the stack pointer unaligned in a function that aligns it for its calls, and does not come around again. All others are arrays
+  (`argument_rooms`, `Lifter.grow_stack`). Two arrays of the same size at the same place cannot be told apart, which gets a note.
+  Rounding can be right by chance, so the array is made as large as all of these steps together may need. A place that is computed
+  from the stack pointer before the array, with an index or with what the function has kept on the stack, gets a note if it
+  cannot be told apart from what was there before. So does a loop that lowers the stack pointer each time.
 - On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in the
   libraries of Windows, a `long double` is a `double` (`Image.has_short_doubles`). A format that only
   shows once the whole function is lifted has the function lifted again, since it says how many words each argument has.

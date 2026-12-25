@@ -1,6 +1,7 @@
-// Pointers that go down in a loop, for tools/roundtrip.py --readable with `-O0`: see ../locals.c. They are not in
-// tests/*.c because they are still wrong in other builds, without a note. With Clang for ARM64 and `-O1` or `-Os`, the end of the array is where the first argument
-// on the stack would be, so the function seems to have variable arguments. `var_step` is wrong in a unit, too.
+// Pointers that go down in a loop, for tools/roundtrip.py --readable with `-O0`: see ../locals.c. They are not in tests/*.c
+// because they are still wrong in other builds, without a note. With Clang for ARM64 and `-O1` or `-Os`, the end of the array
+// is where the first argument on the stack would be, so the function seems to have variable arguments. `var_step` is wrong in
+// a unit, too.
 #include <stdint.h>
 
 //@ i32 down_to_start i32 i32
