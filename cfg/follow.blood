@@ -17,6 +17,17 @@ priv enum Use {
     Label
 }
 
+/// That, and what tells a table from a function.
+@derive(Copy)
+priv struct Fate {
+    use: Use
+    /// It reads or writes what is at the address.
+    is_data: bool = false
+    /// The address, or one that it made of that, may get to other code: it stores, returns or passes it on, or goes where
+    /// this does not follow it. A jump there can also be a call at the end.
+    is_kept: bool = false
+}
+
 /// The more important of what two places do with the same address.
 priv fn Use.and(a: Use, b: Use) -> Use {
     if a == .Label || b == .Label { .Label } else if a == .Unknown || b == .Unknown { .Unknown } else if a == .Passed || b == .Passed { .Passed } else { .Other }
@@ -28,6 +39,10 @@ priv struct Holders {
     exact: u32
     /// Something that the code made of it, such as an entry of the table.
     derived: u32
+    /// The address itself, and no call since. One that never returns has code of something else behind it.
+    fresh: u32 = 0
+    /// The address, or what the code calculated from it. What it loaded from a table there is not in here.
+    own: u32 = 0
 }
 
 @derive(Copy)
@@ -35,6 +50,8 @@ priv struct Trail {
     use: Use
     /// The address if it is one in code, or else 0.
     code: i64
+    is_data: bool = false
+    is_kept: bool = false
 }
 
 /// More instructions than it takes from the start of an interpreter to its first jump.
@@ -46,18 +63,26 @@ priv const LOST: u32 = 0x0fc7
 /// The registers for arguments: `rdi`, `rsi`, `rdx`, `rcx`, `r8` and `r9`.
 priv const ARGUMENTS: u32 = 0x03c6
 
+/// The registers for results: `rax` and `rdx`.
+priv const RESULTS: u32 = 0x0005
+
 /// Both for i386: `eax`, `ecx` and `edx`, where functions of the same file may pass arguments.
 priv const LOST_I386: u32 = 0x0007
 
 priv fn Holders.has(h: Holders, r: u8) -> bool { r < 16 && ((h.exact | h.derived) >> r.to_u32()) & 1 != 0 }
 
 /// The same for one register, as the lowest bits.
-priv fn Holders.at(h: Holders, bit: u32) -> Holders { Holders { exact: (h.exact >> bit) & 1, derived: (h.derived >> bit) & 1 } }
+priv fn Holders.at(h: Holders, bit: u32) -> Holders { Holders { exact: (h.exact >> bit) & 1, derived: (h.derived >> bit) & 1, fresh: (h.fresh >> bit) & 1, own: (h.own >> bit) & 1 } }
 
 priv fn Holders.set(mut h: Holders, bit: u32, value: Holders) {
     h.exact = (h.exact & ~(1u32 << bit)) | (value.exact << bit)
     h.derived = (h.derived & ~(1u32 << bit)) | (value.derived << bit)
+    h.fresh = (h.fresh & ~(1u32 << bit)) | (value.fresh << bit)
+    h.own = (h.own & ~(1u32 << bit)) | (value.own << bit)
 }
+
+/// What there is if the code can have come either way.
+priv fn Holders.or(a: Holders, b: Holders) -> Holders { Holders { exact: a.exact | b.exact, derived: a.derived | b.derived, fresh: a.fresh | b.fresh, own: a.own | b.own } }
 
 priv const NOTHING: Holders = Holders { exact: 0, derived: 0 }
 
@@ -72,6 +97,20 @@ priv fn Holders.value(h: Holders, o: x86.Operand) -> Holders {
         }
         _ => NOTHING
     }
+}
+
+/// Whether `i`, which does not jump or call, reads or writes what is at the address, or an entry of a table there. With a
+/// distance, this is something else: hand-written code also counts the places of its tables from the start of a function.
+priv fn Holders.accesses(h: Holders, i: x86.Insn, name: str) -> bool {
+    if name == "lea" || name == "nop" || name.starts_with("prefetch") || name.starts_with("clflush") || name == "clwb" || name == "cldemote" { return false }
+    for o in i.operands { if o is .Mem(m) && m.disp == 0 && m.base < 16 && h.at(m.base.to_u32()).fresh != 0 { return true } }
+    false
+}
+
+/// Whether an operand that `i` reads has the address, or what the code calculated from it.
+priv fn Holders.gives(h: Holders, i: x86.Insn) -> bool {
+    for n in 1..i.operands.len() { if i.operands[n] is .Reg(r) && r.class == .Gpr && h.at(r.num.to_u32()).own != 0 { return true } }
+    false
 }
 
 /// Whether the subtraction `i` measures the code from the address on, or up to it.
@@ -90,7 +129,9 @@ priv fn Trail.call(mut trail: Trail, t: x86.Tables, i: x86.Insn, mut h: Holders)
     }
     let lost = if t.is_i386 { LOST_I386 } else { LOST }
     if is_called || (h.exact | h.derived) & (if t.is_i386 { lost } else { ARGUMENTS }) != 0 { trail.use = trail.use.and(.Passed) }
-    h = Holders { exact: h.exact & ~lost, derived: h.derived & ~lost }
+    // In any register: Clang calls `__llvm_retpoline_r11` to go to the address in there.
+    trail.is_kept = trail.is_kept || h.own != 0
+    h = Holders { exact: h.exact & ~lost, derived: h.derived & ~lost, own: h.own & ~lost }
 }
 
 /// Whether an instruction leaves its first operand alone.
@@ -99,6 +140,13 @@ priv fn only_reads(name: str) -> bool { name == "cmp" || name == "test" || name 
 /// Goes over an instruction that does not jump or call.
 priv fn Trail.step(mut trail: Trail, t: x86.Tables, i: x86.Insn, mut h: Holders) {
     let name: view str = t.name(i.name)
+    if h.accesses(i, name) { trail.is_data = true }
+    match name {
+        // The operands do not name all that these read.
+        "syscall" | "sysenter" | "int" | "wrmsr" | "cmpxchg8b" | "cmpxchg16b" | "stos" => if h.own != 0 { trail.is_kept = true }
+        "push" => if i.operands[0] is .Reg(r) && r.class == .Gpr && h.at(r.num.to_u32()).own != 0 { trail.is_kept = true }
+        _ => if name == x86.OPAQUE && h.own != 0 { trail.is_kept = true }
+    }
     // Code for i386 passes arguments on the stack.
     if t.is_i386 && name == "push" && h.value(i.operands[0]) != NOTHING { trail.use = trail.use.and(.Passed); return }
     if only_reads(name) { return }
@@ -107,9 +155,19 @@ priv fn Trail.step(mut trail: Trail, t: x86.Tables, i: x86.Insn, mut h: Holders)
         // Only a sum, and the same address if nothing is added.
         let is_same = m.index == x86.NO_REG && m.disp == 0
         let base = if m.base < 16 { h.at(m.base.to_u32()) } else { NOTHING }
-        if is_same { base } else { Holders { exact: 0, derived: if h.has(m.base) || h.has(m.index) { 1 } else { 0 } } }
+        if is_same { base } else { Holders { exact: 0, derived: if h.has(m.base) || h.has(m.index) { 1 } else { 0 }, own: base.own | (if m.index < 16 { h.at(m.index.to_u32()).own } else { 0 }) } }
     } else { h.value(i.operands[1]) }
     let is_held = value != NOTHING
+    let gives = h.gives(i)
+    // What it writes apart from its first operand is no longer the address.
+    let changed = (lift.written_registers(t, i) & 0xffff).to_u32()
+    if i.operands[0] is .Reg(r) && r.class == .Gpr { changed &= ~(1u32 << r.num.to_u32()) }
+    h.fresh &= ~changed
+    if (name == "xchg" || name == "xadd") && i.operands[0] is .Reg(a) && i.operands[1] is .Reg(b) && a.class == .Gpr && b.class == .Gpr {
+        let both = h.at(a.num.to_u32()).or(h.at(b.num.to_u32()))
+        both.fresh = 0
+        h.set(b.num.to_u32(), both)
+    }
     match i.operands[0] {
         .Reg(r) if r.class == .Gpr => {
             let bit = r.num.to_u32()
@@ -117,25 +175,29 @@ priv fn Trail.step(mut trail: Trail, t: x86.Tables, i: x86.Insn, mut h: Holders)
             if is_move && r.size >= 4 {
                 h.set(bit, if name == "pop" || name == "xor" || name == "sub" { NOTHING } else { value })
             } else if name.starts_with("cmov") {
-                h.set(bit, Holders { exact: h.at(bit).exact | value.exact, derived: h.at(bit).derived | value.derived })
+                h.set(bit, h.at(bit).or(value))
             } else if is_held || h.has(r.num) {
-                h.set(bit, Holders { exact: 0, derived: 1 })
+                h.set(bit, Holders { exact: 0, derived: 1, own: h.at(bit).own | (if gives { 1 } else { 0 }) })
             }
         }
-        _ => if is_held { trail.use = trail.use.and(.Unknown) }
+        _ => {
+            if is_held { trail.use = trail.use.and(.Unknown) }
+            if gives { trail.is_kept = true }
+        }
     }
 }
 
 /// What the code from the instruction at `from` on does with the address that this mentions. The function around it is
 /// in `low..high`.
-priv fn use_of(im: elf.Image, t: x86.Tables, from: u64, low: u64, high: u64) -> Use {
-    let .Some(first) = im.bytes_at(from) else { return .Unknown }
-    let .Some(i) = (try x86.decode(t, first, 0, from)).ok() else { return .Unknown }
+priv fn use_of(im: elf.Image, t: x86.Tables, from: u64, low: u64, high: u64) -> Fate {
+    let unknown = Fate { use: .Unknown, is_kept: true }
+    let .Some(first) = im.bytes_at(from) else { return unknown }
+    let .Some(i) = (try x86.decode(t, first, 0, from)).ok() else { return unknown }
     let name: view str = t.name(i.name)
     // An entry of the table at the address.
     let is_entry = i.operands[0] is .Mem(m) && m.index != x86.NO_REG
-    if name == "jmp" { return if is_entry { .Label } else { .Unknown } }
-    if name == "call" || (t.is_i386 && name == "push") { return .Passed }
+    if name == "jmp" { return Fate { use: if is_entry { .Label } else { .Unknown }, is_kept: true } }
+    if name == "call" || (t.is_i386 && name == "push") { return Fate { use: .Passed } }
     let address = match i.operands[1] {
         .Imm { value, .. } => value.to_u64()
         .Mem(m) => if name == "lea" { i.absolute(m) ?? 0 } else { 0 }
@@ -143,10 +205,10 @@ priv fn use_of(im: elf.Image, t: x86.Tables, from: u64, low: u64, high: u64) -> 
     }
     let trail = Trail { use: .Other, code: if im.is_code(address) { address.to_i64() } else { 0 } }
     let h = NOTHING
-    let value = if (name == "lea" && i.operands[1] is .Mem(m) && m.index == x86.NO_REG) || i.operands[1] is .Imm { .. } { Holders { exact: 1, derived: 0 } } else { Holders { exact: 0, derived: 1 } }
+    let value = if (name == "lea" && i.operands[1] is .Mem(m) && m.index == x86.NO_REG) || i.operands[1] is .Imm { .. } { Holders { exact: 1, derived: 0, fresh: 1, own: 1 } } else { Holders { exact: 0, derived: 1 } }
     match i.operands[0] {
         .Reg(r) if r.class == .Gpr => h.set(r.num.to_u32(), value)
-        _ => return .Unknown
+        _ => return unknown
     }
     let seen: Map<u64, Holders> = Map.new()
     let work: Vec<(u64, Holders)> = [(i.end(), h)]
@@ -156,12 +218,16 @@ priv fn use_of(im: elf.Image, t: x86.Tables, from: u64, low: u64, high: u64) -> 
         loop {
             let old = seen.get_cloned(at) ?? NOTHING
             // Nothing new, or the address is gone.
-            if h.exact & ~old.exact == 0 && h.derived & ~old.derived == 0 { break }
-            h = Holders { exact: h.exact | old.exact, derived: h.derived | old.derived }
+            if h.exact & ~old.exact == 0 && h.derived & ~old.derived == 0 && h.fresh & ~old.fresh == 0 && h.own & ~old.own == 0 { break }
+            h = h.or(old)
             seen.insert(at, h)
-            if seen.len() > FAR { return .Unknown }
+            if seen.len() > FAR { return Fate { use: .Unknown, is_data: trail.is_data, is_kept: true } }
             let .Some(code) = im.bytes_at(at) else { break }
-            let .Some(i) = (try x86.decode(t, code, 0, at)).ok() else { trail.use = trail.use.and(.Unknown); break }
+            let .Some(i) = (try x86.decode(t, code, 0, at)).ok() else {
+                trail.use = trail.use.and(.Unknown)
+                trail.is_kept = trail.is_kept || h.own != 0
+                break
+            }
             let name: view str = t.name(i.name)
             at = i.end()
             if i.operands[0] is .Target(to) {
@@ -169,6 +235,7 @@ priv fn use_of(im: elf.Image, t: x86.Tables, from: u64, low: u64, high: u64) -> 
                     trail.call(t, i, mut h)
                 } else if to < low || to >= high {
                     trail.use = trail.use.and(.Unknown)
+                    trail.is_kept = trail.is_kept || h.own != 0
                     if name == "jmp" { break }
                 } else if name == "jmp" {
                     at = to
@@ -176,21 +243,23 @@ priv fn use_of(im: elf.Image, t: x86.Tables, from: u64, low: u64, high: u64) -> 
                     work.push((to, h))
                 }
             } else if name == "jmp" {
-                if i.operands[0] is .Reg(r) && h.has(r.num) { return .Label }
-                if i.operands[0] is .Mem(m) && (h.has(m.base) || h.has(m.index)) { return .Label }
+                if i.operands[0] is .Reg(r) && h.has(r.num) { return Fate { use: .Label, is_kept: true } }
+                if i.operands[0] is .Mem(m) && (h.has(m.base) || h.has(m.index)) { return Fate { use: .Label, is_kept: true } }
+                trail.is_kept = trail.is_kept || h.own != 0
                 break
             } else if name == "call" {
                 trail.call(t, i, mut h)
             } else if is_end(name) {
                 if name == "ret" && h.has(x86.RAX) { trail.use = trail.use.and(.Unknown) }
+                if name == "ret" && h.own & RESULTS != 0 { trail.is_kept = true }
                 break
             } else {
                 trail.step(t, i, mut h)
-                if trail.use == .Label { return .Label }
+                if trail.use == .Label { return Fate { use: .Label, is_kept: true } }
             }
         }
     }
-    trail.use
+    Fate { use: trail.use, is_data: trail.is_data, is_kept: trail.is_kept }
 }
 
 /// Whether the code jumps to the address that the instruction at `from` puts in a register before anything else gets in
