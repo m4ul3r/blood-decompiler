@@ -44,6 +44,13 @@ PR_SET_DUMPABLE = 4
 SECONDS, REAL_SECONDS = 10, 600
 # The original arithmetic wraps, addresses are just numbers, and memory has no types.
 FLAGS = ["-std=gnu17", "-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing", "-fno-builtin"]
+# Current compilers no longer take these. GCC 13 only makes them errors without -w.
+STRICT = ["-Werror=int-conversion", "-Werror=incompatible-pointer-types"]
+
+
+def errors_in(text):
+    """What a compiler said, without its warnings about decompiled code."""
+    return "\n".join(re.findall(r"^.*(?:error:|undefined|multiple|overflow|cannot find).*$", text, re.M)) or text
 
 
 def read_specs(source, arch):
@@ -604,7 +611,7 @@ def compile_unit(compiler, text, unit_path, rebuilt_path, libraries):
     while True:
         open(unit_path, "w").write(text)
         # The unit has what the original took from the compiler's own library, which can come with other parts of that again.
-        done = subprocess.run([*compiler, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,muldefs,-z,defs", "-o", rebuilt_path, unit_path, *libraries, "-lm"], capture_output=True, text=True)
+        done = subprocess.run([*compiler, *STRICT, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,muldefs,-z,defs", "-o", rebuilt_path, unit_path, *libraries, "-lm"], capture_output=True, text=True)
         if done.returncode == 0:
             return dropped
         errors = [(int(m[1]) - 1, m[2]) for m in re.finditer(r"\.c:(\d+):\d+: error: (.*)", done.stderr)]
@@ -680,7 +687,7 @@ def works_alone(target, compiler, unit, names, spec, original_path, path, trials
             lines[first:last + 1] = [lines[first].removeprefix("static ").removesuffix(" {") + ";"]
     open(path + ".c", "w").write("\n".join([*lines, ""]))
     twin = Twin(original_path, path + "-twin.so")
-    rebuild = [*compiler, "-O1", *target.flags, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
+    rebuild = [*compiler, "-O1", *target.flags, *STRICT, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
     built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
     missing = set(re.findall(r"undefined reference to `(\w+)'", built.stderr))
     found = {name: place for name in missing if (place := twin.find(name))}
@@ -883,7 +890,7 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
         caller, renames = ("", []) if rename else as_c_calls(header, spec[1])
         rename += renames
         open(path + ".c", "w").write(text + caller)
-        rebuild = [*target.compiler("gcc"), "-O1", *target.flags, *rename, "-shared", "-fPIC", "-w", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
+        rebuild = [*target.compiler("gcc"), "-O1", *target.flags, *STRICT, *rename, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
         built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
         missing, bare = sorted(set(re.findall(r"undefined reference to `(\w+)'", built.stderr))), []
         if missing and not made.returncode:
@@ -909,7 +916,7 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
             failures.append(f"{label} left out: {spec[0]} needs {', '.join(lacks)}")
             continue
         elif built.returncode:
-            message = f"{spec[0]} does not compile: {built.stderr[:300]}"
+            message = f"{spec[0]} does not compile: {errors_in(built.stderr)[:300]}"
         else:
             message = target.compare_one(original_path, path + ".so", spec, trials)
         if not message:
