@@ -122,6 +122,7 @@ For the arguments of calls on Cortex-M, with `arm-none-eabi-gcc`, Clang and `qem
 ```sh
 tools/thumb_calls.py target/bloodcomp --verbose                 # generated functions: count arguments, run both versions
 tools/thumb_calls.py OLD NEW --seed 2 --callers               # fails if a function got worse. Also with --plain
+tools/thumb_calls.py --strict --builds 'gcc -O2' -- TOOL       # fails if any function is not right, as in GitHub's checks
 ```
 
 ## The climb
