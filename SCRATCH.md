@@ -75,7 +75,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `lift/mips*` | The same for MIPS32: `mips` (delay slots), `_integer`, `_memory` (also `lwl` with `lwr`), `_float` (coprocessor 1), `_frame`. Arguments under O32 are in `arm32_arguments` (`Taken.leads`) |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `noreturn.c` functions of the program that are called `err` or `error`, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
+| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `complex.c` complex results with callers that the decompiler does not get to see, `noreturn.c` functions of the program that are called `err` or `error`, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
 | `tools/` | The checks below |
 
 ## Checks
@@ -116,7 +116,7 @@ For MIPS32 with O32 and hard float, in either byte order, with `gcc-mips-linux-g
 `qemu-mips`, `qemu-mipsel`. No other check runs these, so do it after any change to `mips/` or `lift/mips*`:
 
 ```sh
-tools/roundtrip.py --arch mips --builds 'gcc -O0,gcc -O2' target/bloodcomp tests/mips.c     # also --arch mipsel
+tools/roundtrip.py --arch mips --builds 'gcc -O0,gcc -O2' target/bloodcomp tests/mips.c tests/complex.c     # also --arch mipsel
 ```
 
 For ARM64, these need `gcc-aarch64-linux-gnu`, Clang and `qemu-aarch64`:
@@ -469,6 +469,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
   sets `$f12` and the callee is not known to take it, a note says so, and also if the function has made what is in both,
   in other blocks. In a program without `.MIPS.abiflags`, as older linkers make it, arithmetic of coprocessor 1 anywhere
   in the code decides (`Image.keeps_floats_in_pairs`).
+- The second number, in `$f2`, only comes back with a `_Complex`. GCC and Clang return a structure in memory under O32, even one
+  with a single `double`, so `unit` cannot use one for it. After a call of such a function `$f2` still has the second
+  part, and `z += 1` is the same code as `creal(z) + 1`. That counts as one number, with a note unless a caller in the file shows more
+  (`World.hands_on`, `World.finish`).
+- What a function of another library returns only shows in its callers. One that hands it on cannot tell a word from
+  a number, so it is worth nothing against one that calculates with a number, and is analyzed again when there is one
+  (`World.is_number_import`). Not on x86-64, where both can come back.
+- C passes a `float` as a `double` if there is no prototype. So a call with a `float` for a function that nothing is known about
+  goes through a pointer whose type says so.
 - Under O32 a result is in `v0` or in `$f0`, never in both. Clang leaves the global pointer or an unused zero in `v0`, so
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
 - What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
