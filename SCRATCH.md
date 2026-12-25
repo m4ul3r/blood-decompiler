@@ -317,6 +317,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   read as trees. They are also deep: a hash is one chain of operations over all that it reads. `emit/plan` gives a value
   with `DEEPEST` operations around it a variable, but a row of `&&` and `||` stays one expression however long it is,
   because what its tests load or call has no other place. `Printer.tests` writes it without calling itself.
+- How deep code is inside of other code grows with the length of a function, too: each early `return` puts the rest
+  into one more `if` until `Builder.shape` is done, and thousands of blocks are nothing special for a generated lexer. So
+  `Builder.place`, `shape`, `Printer.statements` and `World.meaningful_bits` have lists of what is left to do instead of
+  calling themselves. What does call itself goes only as deep as the C that comes out.
 - Instructions are recognized by their name, except those with an EVEX prefix: masks, rounding and
   512 bits do not show in the name, so `Lifter.insn` turns them away first. AVX-512 is decoded but
   has no model, because neither this CPU nor QEMU can run it to check one.
