@@ -460,8 +460,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   its code only ends the program for some arguments. A call of a weak function that the program does not have (`call 0`)
   counts as an
   instruction that cannot be decoded, so `__libc_start_main` and `__run_exit_handlers` may return there as far as the
-  tool knows. On MIPS, code that stops at an instruction that cannot be decoded or at the end of the function still
-  counts as an end (`collect_mips`). Hand-written code whose last instruction is a call or a system call that does
+  tool knows. On MIPS, code that runs into the next function ends there, with a note. Hand-written code whose last instruction is a call or a system call that does
   come back, so that it runs into the next function behind it, ends there. For a system call, and for a callee that may
   end the program, there is no note.
 - Statically linked programs do not rebuild: calls of the functions that their startup code picks (`memcpy` and others
