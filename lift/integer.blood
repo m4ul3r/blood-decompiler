@@ -951,6 +951,19 @@ pub fn Lifter.align_stack(mut l: Lifter, i: x86.Insn, before: u32) -> bool {
     true
 }
 
+/// Whether the stack pointer is a little below an array now because `lea` has put it there, given a register with the
+/// address of the array. That leaves room for arguments.
+pub fn Lifter.is_below_array(mut l: Lifter, i: x86.Insn, name: str) -> bool {
+    if name != "lea" { return false }
+    if i.operands[1] is .Mem(m) && m.base == x86.RSP { return false }
+    let now = l.read(l.convention.stack_pointer)
+    let n = l.f.node(now)
+    let .Some(by) = if n.op == .Add { l.f.as_const(n.b) } else { Option<u64>.None } else { return false }
+    if (0u64).wrapping_sub(by) & ir.mask(n.bits) > MOST_ARGUMENT_ROOM { return false }
+    for a in l.arrays { if l.f.resolve(a) == l.f.resolve(n.a) { return true } }
+    false
+}
+
 /// Makes sense of an instruction that moved the stack pointer from `before` by an amount that only
 /// the running program knows: it made room for an array of variable length, or called `alloca`.
 pub fn Lifter.grow_stack(mut l: Lifter, before: u32, addr: u64) {
@@ -959,6 +972,11 @@ pub fn Lifter.grow_stack(mut l: Lifter, before: u32, addr: u64) {
     // It may also be back at the last array, or where paths with and without one met.
     if n.op == .Frame || l.arrays.contains(now) || now == l.f.resolve(before) || (n.op == .Phi && l.f.phis[n.imm].variable == l.convention.stack_pointer) { return }
     if l.rooms.contains(addr) { return }
+    // Giving a fixed number of bytes back makes no array.
+    let (old, new) = (l.f.distance_below(before), l.f.distance_below(now))
+    let from = if old == 0 { before } else { l.f.node(before).a }
+    let to = if new == 0 { now } else { n.a }
+    if new < old && l.f.resolve(from) == l.f.resolve(to) { return }
     if n.op == .Phi { l.open_tops.push((now, addr)); return }
     // Back to where it was before the first array, which the function kept on the stack.
     if l.f.spilled(now) is .Some(top) && l.f.node(top).op == .Frame { l.write(l.convention.stack_pointer, top); return }
@@ -1034,11 +1052,91 @@ priv fn Lifter.is_top(l: Lifter, id: u32) -> bool {
 
 /// Replaces the address of an array as the code computed it by the array.
 pub fn Lifter.settle(mut l: Lifter) {
+    if l.grown.len() > 0 && l.find_arrays_again() { l.f.settle() }
     let count: Map<u32, u64> = Map.new()
-    for (from, _, _) in l.grown { count.insert(from, (count.get_cloned(from) ?? 0) + 1) }
-    for (from, array, _) in l.grown.clone() { if count.get_cloned(from) == .Some(1) && l.f.is_behind(array, from) { l.f.replace(from, array) } }
+    for (from, _, _) in l.grown { let at = l.f.resolve(from); count.insert(at, (count.get_cloned(at) ?? 0) + 1) }
+    for (from, array, at) in l.grown.clone() {
+        if count.get_cloned(l.f.resolve(from)) != .Some(1) || !l.f.is_behind(array, from) { continue }
+        if !l.f.rebase(from, array) { l.lost_stack.push(at) }
+        l.f.replace(from, array)
+    }
     l.f.settle()
     if l.f.settle_loads() { l.f.settle() }
+}
+
+/// Compilers can keep the stack pointer from before an array in the frame, and also the size of the array, to compute its
+/// address again from there. Finds these sums. Returns whether there were any.
+///
+/// Anything else that is read there may have changed: a structure can hold the address of a buffer next to it, and a
+/// function that gets the structure can put another one there.
+priv fn Lifter.find_arrays_again(mut l: Lifter) -> bool {
+    let known: Vec<(u32, u32, u32)> = []
+    for (from, _, _) in l.grown {
+        let n = l.f.node(from)
+        if n.op == .Sub { known.push((l.f.resolve(from), l.f.resolve(n.a), l.f.resolve(n.b))) }
+    }
+    if known.is_empty() { return false }
+    let found: Vec<(u32, u32)> = []
+    for i in 0..l.f.nodes.len() {
+        let n = l.f.nodes[i]
+        if (n.op != .Add && n.op != .Sub) || n.bits != l.convention.word || l.f.forward[i] != i.to_u32() { continue }
+        if l.f.node(n.a).op != .Load && l.f.node(n.b).op != .Load { continue }
+        let (a, b) = (l.f.kept_value(n.a), l.f.kept_value(n.b))
+        for (from, before, size) in known {
+            let is_same = if n.op == .Sub { a == before && b == size } else { (a == before && l.f.is_minus(b, size)) || (b == before && l.f.is_minus(a, size)) }
+            if is_same { found.push((i.to_u32(), from)); break }
+        }
+    }
+    for (id, from) in found { l.f.replace(id, from) }
+    found.len() > 0
+}
+
+priv fn ir.Func.is_minus(f: ir.Func, id: u32, size: u32) -> bool { f.node(id).op == .Neg && f.resolve(f.node(id).a) == size }
+
+/// What `id` stands for, also if the function has kept that on the stack in the meantime.
+priv fn ir.Func.kept_value(f: ir.Func, id: u32) -> u32 { f.resolve(f.spilled(id) ?? id) }
+
+/// If the stack pointer went down by a fixed number of bytes to `from`, code can also get to that `array` from where the
+/// stack pointer was before. Gives such places in the array their distance from its start. Returns false if code without
+/// the array uses one of them as well.
+priv fn ir.Func.rebase(mut f: ir.Func, from: u32, array: u32) -> bool {
+    let is_clear = true
+    let size = f.distance_below(from)
+    let before = f.resolve(f.node(from).a)
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        let below = f.distance_below(id)
+        if below <= 0 || below >= size || f.resolve(id) != id || f.resolve(f.nodes[i].a) != before { continue }
+        // Before there was the array, arguments of a call can have been in the same place.
+        let (is_before, is_after) = f.uses_around(id, array)
+        if is_before || !f.is_behind(array, id) { if is_after { is_clear = false }; continue }
+        let inside = f.constant(f.word, (size - below).to_u64())
+        let place = f.bin(.Add, f.word, array, inside)
+        f.replace(id, place)
+    }
+    is_clear
+}
+
+/// Whether statements before the call `array` use `id`, and whether some after it do, both in its own block.
+priv fn ir.Func.uses_around(f: ir.Func, id: u32, array: u32) -> (bool, bool) {
+    let users = f.computed_from(id)
+    for b in f.blocks {
+        let (is_before, is_after, is_found) = (false, false, false)
+        for s in b.stmts {
+            if s is .Call(call) && f.resolve(call) == f.resolve(array) { is_found = true }
+            else if f.mentions(s, users) { if is_found { is_after = true } else { is_before = true } }
+        }
+        if is_found { return (is_before, is_after) }
+    }
+    (false, false)
+}
+
+/// How many bytes `id` is below the value that it adds a number to, or 0 if it does not add one.
+priv fn ir.Func.distance_below(f: ir.Func, id: u32) -> i64 {
+    let n = f.node(id)
+    if n.op != .Add { return 0 }
+    // Of the smallest number, there is no opposite.
+    if f.as_const(n.b) is .Some(k) && ir.signed(k, n.bits) > -(1i64 << 62) { -ir.signed(k, n.bits) } else { 0 }
 }
 
 /// Whether every way to something that uses the value `from` goes through the block with the call `array`. The same address
@@ -1305,9 +1403,23 @@ fn Lifter.push_stack(mut l: Lifter, value: u32) {
     if l.f.node(new).op != .Frame { l.pushed.push((new, l.f.resolve(value))) }
 }
 
+/// The value of `bits` that the last statement stored at `at`, the top of the stack. As it is about to be popped, and
+/// nothing below the stack pointer lasts, the store goes away. `call next; pop ebx` gets the address of `next` like that.
+priv fn Lifter.just_pushed(mut l: Lifter, at: u32, bits: u8) -> Option<u32> {
+    if l.convention.red_zone != 0 { return .None }
+    let count = l.f.blocks[l.block].stmts.len()
+    if count == 0 { return .None }
+    let .Store { addr, value } = l.f.blocks[l.block].stmts[count - 1] else { return .None }
+    if l.f.resolve(addr) != l.f.resolve(at) || l.f.node(value).bits != bits { return .None }
+    l.f.blocks[l.block].stmts.truncate(count - 1)
+    let pushes = l.pushed.len()
+    if pushes > 0 && l.f.resolve(l.pushed[pushes - 1].0) == l.f.resolve(at) { l.pushed.truncate(pushes - 1) }
+    .Some(value)
+}
+
 fn Lifter.pop_stack(mut l: Lifter, bits: u8) -> u32 {
     let sp = l.read(x86.RSP.to_u32())
-    let value = l.load(sp, bits)
+    let value = l.just_pushed(sp, bits) ?? l.load(sp, bits)
     let bytes = l.f.constant(l.convention.word, bits.to_u64() / 8)
     let new = l.f.bin(.Add, l.convention.word, sp, bytes)
     l.write(x86.RSP.to_u32(), new)
