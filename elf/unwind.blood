@@ -33,6 +33,15 @@ priv fn read_encoded(image: Image, bytes: [u8], at: u64, encoding: u8, addr: u64
     }
 }
 
+/// Where the stack frame is: so many bytes from what a register holds.
+@derive(Copy, Eq)
+priv struct Frame {
+    register: u64
+    distance: u64
+    /// The rules say it in another way, which no function starts with.
+    is_other: bool
+}
+
 /// What a CIE says about the FDEs that belong to it.
 priv struct Shared {
     /// How they encode addresses of code, and that of the table with handlers. 0xff means there is none.
@@ -42,15 +51,19 @@ priv struct Shared {
     personality: u64
     /// Extra data follows the pointers.
     has_more: bool
+    /// The code is what a signal handler returns to.
+    is_signal: bool
     /// How many bytes of code a step in the rules stands for.
     unit: u64
-    /// The code already has a stack frame where it starts.
-    is_inside: bool
+    /// Where the frame is at the start of a function, and after all the rules of the CIE.
+    entry: Frame
+    start: Frame
 }
 
 /// What the CIE at `at` says, whose contents start after its length field. `base` is the address of `bytes`.
 priv fn read_shared(image: Image, bytes: [u8], base: u64, at: u64, end: u64) -> Option<Shared> {
-    let out = Shared { pointers: 0, tables: 0xff, personality: 0, has_more: false, unit: 1, is_inside: false }
+    let unknown = Frame { register: std.u64.MAX, distance: std.u64.MAX, is_other: false }
+    let out = Shared { pointers: 0, tables: 0xff, personality: 0, has_more: false, is_signal: false, unit: 1, entry: unknown, start: unknown }
     // CIE id, version, then the augmentation string.
     let p = at + 5
     let augmentation = p
@@ -71,13 +84,15 @@ priv fn read_shared(image: Image, bytes: [u8], base: u64, at: u64, end: u64) -> 
     // The first rule says where the frame is at the start of a function.
     let rules = p + bytes[p - 1].to_u64()
     if rules < end && bytes[rules] == 0x0C {
-        out.is_inside = starts_inside(bytes, after_number(bytes, after_number(bytes, rules + 1)), end)
+        out.entry = frame_after(bytes, rules, after_number(bytes, after_number(bytes, rules + 1)), unknown)
+        out.start = frame_after(bytes, rules, end, out.entry)
     }
     for i in 1..letters.len() {
         if p >= end { return .None }
         match letters[i] {
             'R' => { out.pointers = bytes[p]; p += 1 }
             'L' => { out.tables = bytes[p]; p += 1 }
+            'S' => out.is_signal = true
             'P' => {
                 let encoding = bytes[p]
                 let r = Reader { bytes, at: base + p + 1, base }
@@ -168,30 +183,34 @@ priv fn after_number(bytes: [u8], at: u64) -> u64 {
     p + 1
 }
 
-/// Whether the code that the unwind instructions in `at..end` describe already has a stack frame
-/// where it starts. Then it is not a function but the part of one that GCC put elsewhere, because
-/// it seldom runs.
-priv fn starts_inside(bytes: [u8], at: u64, end: u64) -> bool {
-    let p = at
-    while p < end {
-        let op = bytes[p]
-        p += 1
+/// Where the frame is after the unwind instructions in `at..end` that are for the first instruction of the code, if it
+/// was at `frame` before those.
+priv fn frame_after(bytes: [u8], at: u64, end: u64, frame: Frame) -> Frame {
+    if end > bytes.len() { return frame }
+    let r = Reader { bytes: bytes[..end], at, base: 0 }
+    let out = frame
+    let kept: Vec<Frame> = []
+    while r.byte() is .Some(op) {
         match op & 0xC0 {
-            0x40 => return false
-            0x80 => { p = after_number(bytes, p); continue }
+            0x40 => return out
+            0x80 => { let _ = r.number(false); continue }
             0xC0 => continue
             _ => ()
         }
         match op {
-            0x00 | 0x0A | 0x0B | 0x2D => ()
-            // The frame's address is something other than the entry stack pointer.
-            0x0C | 0x0D | 0x0E | 0x0F | 0x12 | 0x13 => return true
-            0x06 | 0x07 | 0x08 | 0x2E => p = after_number(bytes, p)
-            0x05 | 0x09 | 0x11 => { p = after_number(bytes, p); p = after_number(bytes, p) }
-            _ => return false
+            0x00 | 0x2D => ()
+            0x0A => kept.push(out)
+            0x0B => out = (try kept.pop()).ok() ?? out
+            0x0C => out = Frame { register: r.number(false) ?? 0, distance: r.number(false) ?? 0, is_other: false }
+            0x0D => out.register = r.number(false) ?? 0
+            0x0E => out.distance = r.number(false) ?? 0
+            0x0F | 0x12 | 0x13 => { out.is_other = true; return out }
+            0x06 | 0x07 | 0x08 | 0x2E => { let _ = r.number(false) }
+            0x05 | 0x09 | 0x11 => { let _ = r.number(false); let _ = r.number(false) }
+            _ => return out
         }
     }
-    false
+    out
 }
 
 /// Every function that `.eh_frame` describes, without a name. Adds the ones with handlers to `guarded`.
@@ -229,7 +248,13 @@ priv fn unwind_ranges(image: Image, mut guarded: Vec<Guarded>) -> Vec<Function> 
                                     })
                                 }
                             }
-                            out.push(Function { name: "", addr: start.0, size: size.0, is_part: shared.is_inside || starts_inside(bytes, rest, end) })
+                            // What a signal handler returns to is no call, but unwinding looks up the address before it all the
+                            // same. So the rules for it start one byte early, in the filler before a multiple of 16.
+                            let early: u64 = if shared.is_signal && start.0 % 16 == 15 && size.0 > 1 { 1 } else { 0 }
+                            // Code that already has a frame where it starts is no function but the part of one that GCC put
+                            // elsewhere, because it seldom runs. Below a signal handler, the frame is that of the kernel.
+                            let is_part = !shared.is_signal && frame_after(bytes, rest, end, shared.start) != shared.entry
+                            out.push(Function { name: "", addr: start.0 + early, size: size.0 - early, is_part })
                         }
                     }
                 }
