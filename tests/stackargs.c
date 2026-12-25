@@ -1,0 +1,95 @@
+// What calls pass on the stack, and calls that pass nothing there although the callee looks, for
+// tools/roundtrip.py: see roundtrip.c for what the `//@` lines mean.
+#include <stdarg.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+#define KEEP __attribute__((noinline))
+
+// A function that asks where its frame begins takes the address of its first argument on the stack, as one with
+// a structure there does. None of its callers passes anything on the stack.
+static KEEP long low_bits(const void *p, long a) { return ((u64)p & 7) * 1000 + a; }
+static KEEP long frame_start(long a) { return low_bits(__builtin_dwarf_cfa(), a * 3 + 1); }
+//@ i64 asks_for_frame i64 i64
+KEEP long asks_for_frame(long a, long b) { long first = frame_start(a); return first * 5 - frame_start(b ^ first); }
+// The same from a caller that has variables on its stack, some of which it gives away.
+static KEEP void fill(long *v, long a) { for (int i = 0; i < 6; i++) v[i] = a * (i + 2) + i; }
+//@ i64 asks_with_locals i64 i32
+KEEP long asks_with_locals(long a, int k) {
+    long v[6];
+    fill(v, a);
+    long first = frame_start(v[k & 3]);
+    v[(k >> 2) & 3] ^= first;
+    fill(v + 2, first);
+    return frame_start(v[1] + v[5]) + v[k & 3] * 7;
+}
+// And in a loop, with a call before it that does take words on the stack.
+static KEEP long nine(long a, long b, long c, long d, long e, long f, long g, long h, long i) { return a - b * 2 + c * 3 - d * 5 + e * 7 - f * 11 + g * 13 - h * 17 + i * 19; }
+//@ i64 asks_after_words i64 i64 i32
+KEEP long asks_after_words(long a, long b, int n) {
+    long sum = 0;
+    for (int i = 0; i < (n & 7) + 1; i++) sum = sum * 3 + nine(a, b, i, sum, a ^ b, 6, a + i, b - i, sum ^ i) + frame_start(sum + i);
+    return sum;
+}
+
+// Twelve arguments through a pointer: nothing says how many there are but what the caller stores.
+static KEEP long twelve(long a, long b, long c, long d, long e, long f, long g, long h, long i, long j, long k, long l) {
+    return a + b * 2 + c * 3 + d * 5 + e * 7 + f * 11 + g * 13 + h * 17 + i * 19 + j * 23 + k * 29 + l * 31;
+}
+static long (*volatile with_twelve)(long, long, long, long, long, long, long, long, long, long, long, long) = twelve;
+//@ i64 many_through_pointer i64 i64 i32
+KEEP long many_through_pointer(long a, long b, int k) { return with_twelve(a, b, k, a ^ b, a + b, a - b, a * 3, b * 5, k + 1, a ^ k, b ^ k, 12) + with_twelve(1, 2, 3, 4, 5, 6, b, a, k, 10, a, b); }
+// The words for the call are stored on two paths that meet before it.
+//@ i64 stored_before_branch i64 i64 i32
+KEEP long stored_before_branch(long a, long b, int k) {
+    long x = a, y = b;
+    if (k & 1) { x = a * b; y = a - k; }
+    return with_twelve(1, 2, 3, 4, 5, 6, k & 2 ? x : y, k & 4 ? y : a, x, y, x ^ y, k);
+}
+
+// A structure of more than 16 bytes by value, through a pointer.
+struct three { long a, b, c; };
+struct five { long v[5]; };
+struct forty { long v[40]; };
+static KEEP long takes_three(struct three s, long k) { return s.a * 3 + s.b * 5 - s.c * 7 + k; }
+static KEEP long takes_five(long k, struct five s, struct three t) { return k + s.v[0] + s.v[1] * 2 + s.v[2] * 3 + s.v[3] * 5 + s.v[4] * 7 - t.a - t.b * 11 - t.c * 13; }
+static KEEP long takes_forty(struct forty s, long k) { return k + s.v[0] + s.v[1] * 3 + s.v[7] * 5 + s.v[19] * 7 + s.v[38] * 11 + s.v[39] * 13; }
+static long (*volatile with_three)(struct three, long) = takes_three;
+static long (*volatile with_five)(long, struct five, struct three) = takes_five;
+static long (*volatile with_forty)(struct forty, long) = takes_forty;
+//@ i64 three_words_by_value i64 i64 i32
+KEEP long three_words_by_value(long a, long b, int k) { struct three s = { a, b, k }, t = { b ^ k, a + 1, a * b }; return with_three(s, k) * 3 + with_three(t, a); }
+//@ i64 two_structures i64* i64
+KEEP long two_structures(const long *p, long a) {
+    struct five s;
+    struct three t = { a, p[5], p[6] ^ a };
+    memcpy(&s, p, sizeof s);
+    s.v[2] += a;
+    return with_five(a, s, t) + with_five(p[7], s, t);
+}
+//@ i64 forty_words_by_value i64* i64
+KEEP long forty_words_by_value(const long *p, long a) {
+    struct forty s;
+    for (int i = 0; i < 40; i++) s.v[i] = p[i & 7] * (i + 1) + a;
+    return with_forty(s, a) ^ with_forty(s, p[3]);
+}
+
+// Calls below an array whose size only shows when the function runs.
+//@ i64 words_after_alloca i64* i32 i64
+KEEP long words_after_alloca(const long *p, int n, long a) {
+    int count = (n & 15) + 4;
+    long *v = __builtin_alloca(count * sizeof *v);
+    for (int i = 0; i < count; i++) v[i] = p[i & 7] + a * i;
+    long sum = with_twelve(v[0], v[1], v[2], v[3], a, count, v[count - 1], v[count - 2], v[count - 3], a ^ v[1], 11, v[count - 4]);
+    struct three s = { v[2], sum, v[count - 1] };
+    return sum + with_three(s, v[1]);
+}
+// There, nothing says where the words for the call would be, so nothing shows that there are none.
+//@ i64 asks_after_alloca i64* i32 i64
+KEEP long asks_after_alloca(const long *p, int n, long a) {
+    int count = (n & 15) + 2;
+    long *v = __builtin_alloca(count * sizeof *v);
+    for (int i = 0; i < count; i++) v[i] = p[i & 7] ^ (a + i);
+    return frame_start(v[1]) + v[count - 1];
+}

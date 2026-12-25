@@ -131,6 +131,116 @@ priv fn Lifter.wide_argument(mut l: Lifter, sp: u32, n: u32) -> u32 {
     l.f.float_words(128, low, high)
 }
 
+/// Where the first word on the stack without a name would be for a call made with the stack pointer at `sp`, if
+/// that is a known distance from where the stack pointer was when the function started.
+priv fn Lifter.first_unnamed(l: Lifter, sp: u32) -> Option<i64> {
+    let c = l.convention
+    if c.style != .SystemV && c.style != .Aapcs64 { return .None }
+    let at = frame_offset(l.f, sp)? + (l.stack_used * c.bytes()).to_i64()
+    .Some(at)
+}
+
+/// Whether the function never puts anything at `at` on the stack for the call at `addr`. Then that call passes
+/// nothing there: what it passes starts at `at`.
+///
+/// Either that place in its frame is a variable: the function reads it again by itself, or gives its address to
+/// a call that nothing follows which could take words from the stack. Compilers only let the address of an
+/// argument out to have it filled in, and the call that takes it comes next. Or nothing has written there since
+/// the last call on any way to this one, except to save a register. A call takes what was put on the stack for
+/// it, and may change it. What was at or above the stack pointer when the function started is not its own:
+/// nothing is known about that until some call has been in between. `escapes` are the addresses that the
+/// function lets out of sight.
+fn Lifter.is_bare(l: Lifter, w: World, arrays: Set<u32>, escapes: Vec<Escape>, addr: u64, at: i64) -> bool {
+    let c = l.convention
+    let f: view ir.Func = l.f
+    let size = c.bytes().to_i64()
+    let reachable = f.reachable()
+    let popped: Set<u32> = Set.new()
+    for id in l.popped.items_view() { popped.insert(f.resolve(id)) }
+    let start = Option<(u32, u64)>.None
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        let stmts: view Vec<ir.Stmt> = f.blocks[b].stmts
+        for k in 0..stmts.len() {
+            match stmts[k] {
+                .Call(id) => {
+                    let call: view ir.Call = f.calls[f.node(id).imm]
+                    if call.callee is .Helper(_) { continue }
+                    if call.addr == addr { start = .Some((b.to_u32(), k)) }
+                    let is_given = false
+                    for n in 0..std.num.min(call.certain, call.args.len()) { if frame_offset(f, call.args[n]) is .Some(place) && place >= at && place < at + size { is_given = true } }
+                    if at < 0 && is_given && w.takes_no_words_after(f, b.to_u32(), k + 1) { return true }
+                }
+                .Load(id) => {
+                    let n = f.node(id)
+                    let .Some(from) = stack_place(c, f, arrays, n.a) else { continue }
+                    // Calls with a prototype look for their arguments like this, and so does a probe of new stack.
+                    let is_probe = k + 1 < stmts.len() && stmts[k + 1] is .Store { addr: to, value } && f.resolve(value) == f.resolve(id) && f.resolve(to) == f.resolve(n.a)
+                    if is_probe || l.passed.contains(from) || popped.contains(f.resolve(id)) { continue }
+                    if at < 0 && from < at + size && at < from + n.bits.to_i64() / 8 { return true }
+                }
+                _ => ()
+            }
+        }
+    }
+    let .Some((first, index)) = start else { return false }
+    let is_open = is_exposed(escapes, [], at, size)
+    let work: Vec<(u32, u64)> = [(first, index)]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some((b, end)) {
+        let stmts: view Vec<ir.Stmt> = f.blocks[b].stmts
+        let is_taken = for back in 0..end {
+            match stmts[end - 1 - back] {
+                .Store { addr: to, value } => {
+                    let v = f.node(value)
+                    let bytes = v.bits.to_i64() / 8
+                    match stack_place(c, f, arrays, to) {
+                        .Some(place) => if place < at + size && at < place + bytes && !is_kept(c, v) && !(v.op == .Input && !l.is_argument(v.imm)) { return false }
+                        .None => if is_open && f.as_fixed(to) is .None { return false }
+                    }
+                }
+                .Call(id) => {
+                    let call: view ir.Call = f.calls[f.node(id).imm]
+                    // A copy can start there, by `rep movs` or by a function like `memcpy`.
+                    for a in call.args { if stack_place(c, f, arrays, a) is .Some(place) && place < at + size { return false } }
+                    if call.callee is .Helper(name) {
+                        if f.asms[name].starts_with("rep_") && is_open { return false }
+                        continue
+                    }
+                    break true
+                }
+                .Asm(_) => return false
+                .Load(_) => ()
+            }
+        } else { false }
+        if is_taken { continue }
+        if at >= 0 && (b == 0 || f.blocks[b].preds.len() == 0) { return false }
+        for p in f.blocks[b].preds { if reachable[p] && seen.insert(p) { work.push((p, f.blocks[p].stmts.len())) } }
+    }
+    true
+}
+
+/// Whether some way on from statement `from` of `block` gets to the end of the function, or to a call that takes
+/// nothing from the stack, before any call that may.
+priv fn World.takes_no_words_after(w: World, f: ir.Func, block: u32, from: u64) -> bool {
+    let work: Vec<(u32, u64)> = [(block, from)]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some((b, first)) {
+        let stmts: view Vec<ir.Stmt> = f.blocks[b].stmts
+        let is_called = for k in first..stmts.len() {
+            let .Call(id) = stmts[k] else { continue }
+            let callee = f.calls[f.node(id).imm].callee
+            if callee is .Helper(_) { continue }
+            if !w.may_take_words(callee) { return true }
+            break true
+        } else { false }
+        if is_called { continue }
+        if f.blocks[b].end is .Return { .. } { return true }
+        for to in f.blocks[b].end.targets() { if seen.insert(to) { work.push((to, 0)) } }
+    }
+    false
+}
+
 /// How many words in a row a call may leave as they are among the ones it passes on the stack.
 const MOST_UNSET: u64 = 8
 
@@ -244,6 +354,8 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, from: u64, is_beyond: bo
     if is_split { call.args.push(l.f.undef(c.word)) }
     let ints_full = call.args.len() >= c.int_count && (call.certain >= c.int_count || is_set || handed > k)
     if ints_full && call.certain < c.int_count { call.certain = c.int_count }
+    // How many pairs of words were found that are on the stack although registers are free.
+    let pairs: u64 = 0
     while k < MOST_ON_STACK {
         let at = start + k.to_i64() * word
         let from = if l.outgoing.words.contains((l.block, at)) { l.block } else { ir.NONE }
@@ -306,21 +418,32 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, from: u64, is_beyond: bo
             k += 1
             continue
         }
-        // Where they fill a register, they only go there after all of those are in use.
-        if !ints_full && call.certain_floats < c.float_count && c.extended == 128 { break }
-        if !ints_full && call.certain_floats < c.float_count {
-            // Integers would be in registers, so two words belong to a `long double` or a structure.
+        // Where they fill a register, they only go there after all of those are in use. A `long double` and
+        // the words of a structure never do.
+        let numbers: u64 = 0
+        for n in 0..call.certain_floats { if l.f.node(call.floats[n]).bits != 80 { numbers += 1 } }
+        if !ints_full && numbers < c.float_count && c.extended == 128 { break }
+        if !ints_full && numbers < c.float_count {
+            // Integers would be in registers, so two words belong to a `long double` or a structure. One that
+            // is too large for registers goes on after them, with any number of words.
             let next = at + 8
             let source = if l.outgoing.words.contains((l.block, next)) { l.block } else { ir.NONE }
-            if k % 2 != 1 || size != 8 || l.outgoing.words.get_cloned((source, next)) != .Some(8) { break }
-            let low = l.take_argument(place, 64)
-            let above = l.above(sp, k)
-            let high = l.take_argument(above, 64)
+            let follows = l.outgoing.words.get_cloned((source, next))
+            // What a copy put there is certain to be an argument, in pieces of any size.
+            let is_whole = (size == 8 && follows == .Some(8)) || (l.is_filled(at) && follows.is_some())
+            if pairs == 0 && (k % 2 != 1 || !is_whole) { break }
+            if size > 8 || (follows is .Some(bytes) && bytes > 8) { break }
+            let low = l.word_argument(from, place, at, size)
+            let high = if follows is .Some(bytes) {
+                let above = l.above(sp, k)
+                k += 1
+                l.word_argument(source, above, next, bytes)
+            } else { l.f.constant(64, 0) }
             if l.f.node(low).op == .Undef || l.f.node(high).op == .Undef { break }
             call.floats.push(l.f.intern(ir.Node { op: .FloatWords, bits: 80, a: l.f.resolve(low), b: l.f.resolve(high), c: ir.NONE, imm: 0 }))
             call.on_stack.push(true)
             call.certain_floats = call.floats.len()
-            k += 1
+            pairs += 1
             continue
         }
         // Several small ones share a word.
@@ -333,6 +456,16 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, from: u64, is_beyond: bo
         call.on_stack.push(!ints_full)
         if ints_full { call.args.push(l.f.zext(c.word, value)); call.certain += 1 } else { call.floats.push(value); call.certain_floats += 1 }
     }
+}
+
+/// The whole word at the address `place`, which is `at` on the stack, where block `from` stored `size` bytes for a
+/// call.
+priv fn Lifter.word_argument(mut l: Lifter, from: u32, place: u32, at: i64, size: u8) -> u32 {
+    let word = l.convention.word
+    // Several small ones share a word.
+    for more in 1..l.convention.bytes().to_i64() { if l.outgoing.words.contains((from, at + more)) { return l.load(place, word) } }
+    let value = l.take_argument(place, size * 8)
+    l.f.zext(word, value)
 }
 
 /// Whether `value` is nothing that this function can pass to a call.
@@ -738,7 +871,10 @@ pub fn Lifter.call_to(mut l: Lifter, w: World, addr: u64, target: ir.Callee, tai
         } else if s.open || s.format > 0 {
             let from = call.args.len()
             l.guess_arguments(w, from, s.beyond, handed, sp, mut call)
-            if s.beyond && call.args.len() <= from { l.lost_arguments.push(addr) }
+            if s.beyond && call.args.len() <= from {
+                if !tail && l.first_unnamed(sp) is .Some(at) { l.asked.push((addr, at)) }
+                if !l.outgoing.bare.contains(addr) { l.lost_arguments.push(addr) }
+            }
         }
     } else if !(callee is .Direct(to) && w.busy.contains(to)) {
         l.guess_arguments(w, 0, false, handed, sp, mut call)
