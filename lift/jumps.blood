@@ -17,13 +17,22 @@ pub struct Jumps {
     lost_jumps: Set<u64>
     /// Jumps whose table was read without knowing where it ends.
     guessed_tables: Set<u64>
-    /// Those of them that seem to be longer than what was read, so that some case has no code here: a check right before
-    /// the jump allows more entries, or the next one is where another function starts.
+    /// Those of them that seem to be longer than what was read, so that some case has no code here: a check allows more
+    /// entries, or the next one is where another function starts.
     short_tables: Set<u64> = Set.new()
-    /// The first jump of each kind that needs no check, because its table covers every byte.
-    whole_jumps: Map<str, u64>
-    /// The ones among them that `Hints.copies` leads to.
+    /// Those with an entry that only a later one speaks for. Its code looks like a part of the function from then on.
+    doubted_tables: Set<u64> = Set.new()
+    /// The jumps that `Hints.copies` leads to.
     shared_jumps: Set<u64>
+    /// Those of them that have an entry for each byte, by what they read.
+    full_jumps: Map<str, u64> = Map.new()
+    /// Jumps that cannot stand for others, because nobody finds the index then.
+    lone_jumps: Set<u64> = Set.new()
+    /// Those that seemed to have one for each byte until more of the function was known.
+    wide_jumps: Set<u64> = Set.new()
+    /// How many instructions the function had when its jumps came to share a `switch`, and how often that was too early.
+    shared_size: u64 = 0
+    splits: u64 = 0
     /// Instructions that copy a large structure to where a call takes its arguments.
     copied: Set<u64>
     /// Jumps through a register that turned out to have the address to return to.
@@ -38,7 +47,7 @@ fn Jumps.misses_cases(j: Jumps, b: cfg.Block) -> bool {
 }
 
 pub fn Jumps.new() -> Jumps {
-    Jumps { hints: cfg.Hints.new(), pointer_tails: Set.new(), label_jumps: Set.new(), first_cases: Map.new(), table_changes: Map.new(), lost_jumps: Set.new(), guessed_tables: Set.new(), whole_jumps: Map.new(), shared_jumps: Set.new(), copied: Set.new(), returns: Set.new() }
+    Jumps { hints: cfg.Hints.new(), pointer_tails: Set.new(), label_jumps: Set.new(), first_cases: Map.new(), table_changes: Map.new(), lost_jumps: Set.new(), guessed_tables: Set.new(), shared_jumps: Set.new(), copied: Set.new(), returns: Set.new() }
 }
 
 /// A table of code addresses, indexed by `index`.
@@ -108,10 +117,25 @@ priv fn World.starts_insn(w: World, to: u64) -> bool {
     }
 }
 
-/// The address or number `id`, even if the function keeps it on the stack.
+/// The address or number `id`, even if the function keeps it on the stack, or if it comes around loops from
+/// places that each have it.
 priv fn ir.Func.kept_fixed(f: ir.Func, id: u32) -> Option<u64> {
     if f.as_fixed(id) is .Some(k) { return .Some(k) }
-    f.as_fixed(f.spilled(id)?)
+    let found = Option<u64>.None
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        if seen.len() > 64 { return .None }
+        let n = f.nodes[at]
+        if n.op == .Phi { for a in f.phis[n.imm].args { work.push(a) }; continue }
+        // Whatever the function stored where a load finds it has to be that, too.
+        let .Some(k) = f.as_fixed(at) else { for v in f.stored_for(at)?.0 { work.push(v) }; continue }
+        if found is .Some(other) && other != k { return .None }
+        found = .Some(k)
+    }
+    found
 }
 
 /// The conditions of the branches that every path to `block` goes through, with how each of them came out.
@@ -216,6 +240,13 @@ priv fn match_table(f: ir.Func, target: u32) -> Option<JumpTable> {
     let (base_of_table, rest) = if f.kept_fixed(addr.b) is .Some(k) { (k, addr.a) } else { (f.kept_fixed(addr.a)?, addr.b) }
     let at = base_of_table.wrapping_add(first) & ir.mask(f.word)
     let scaled = f.node(rest)
+    // What the table is counted from can be a part of its own: an address that the function keeps on the stack.
+    if scaled.op == .Add {
+        let (more, other) = if f.kept_fixed(scaled.a) is .Some(k) { (k, scaled.b) } else if f.kept_fixed(scaled.b) is .Some(k) { (k, scaled.a) } else { (0u64, rest) }
+        at = at.wrapping_add(more) & ir.mask(addr.bits)
+        rest = other
+        scaled = f.node(rest)
+    }
     if width == 1 && scaled.op != .Mul { return .Some(JumpTable { at, width, base, scale, is_signed, index: f.resolve(rest), step: 1 }) }
     if scaled.op != .Mul { return .None }
     let .Some(step) = f.as_const(scaled.b) else { return .None }
@@ -223,28 +254,60 @@ priv fn match_table(f: ir.Func, target: u32) -> Option<JumpTable> {
     .Some(JumpTable { at, width, base, scale, is_signed, index: f.resolve(scaled.a), step })
 }
 
-/// Whether the index of `t` is a byte, so that a table can cover all of its values.
-priv fn ir.Func.is_byte_index(f: ir.Func, t: JumpTable) -> bool { t.index != ir.NONE && f.node(t.index).op == .Zext && f.node(f.node(t.index).a).bits == 8 }
-
-/// The table that `target` comes from on every path, if paths with an entry for some byte meet before
-/// the jump. The index is the one from the first path.
-priv fn ir.Func.common_table(f: ir.Func, target: u32) -> Option<JumpTable> {
+/// The table that `target`, which `block` jumps to, comes from on every path, if paths that have each read an entry meet
+/// before the jump. The index is the one from the first path, and `ways` gets the blocks where the paths end that
+/// lead here, each with its index.
+priv fn ir.Func.common_table(f: ir.Func, target: u32, block: u32, mut ways: Vec<(u32, u32)>) -> Option<JumpTable> {
     let found = Option<JumpTable>.None
     let start = f.node(target)
     let is_marked = f.is_marked(start)
-    let work: Vec<u32> = [if is_marked { start.a } else { target }]
-    let seen: Set<u32> = Set.new()
-    while (try work.pop()).ok() is .Some(raw) {
+    let work: Vec<(u32, u32)> = [(block, if is_marked { start.a } else { target })]
+    let seen: Set<(u32, u32)> = Set.new()
+    while (try work.pop()).ok() is .Some((from, raw)) {
         let at = f.resolve(raw)
-        if !seen.insert(at) { continue }
         let n = f.nodes[at]
-        if n.op == .Phi { for a in f.phis[n.imm].args { work.push(a) }; continue }
+        if !seen.insert(if n.op == .Phi { (ir.NONE, at) } else { (from, at) }) { continue }
+        if n.op == .Phi {
+            let phi: view ir.Phi = f.phis[n.imm]
+            for k in 0..phi.args.len() { work.push((f.blocks[phi.block].preds[k], phi.args[k])) }
+            continue
+        }
         let t = match_table(f, at)?
         if is_marked { t.is_marked = true }
-        if !f.is_byte_index(t) || (found is .Some(other) && (other.at != t.at || other.width != t.width || other.base != t.base || other.step != t.step)) { return .None }
+        if t.index == ir.NONE || (found is .Some(other) && (other.at != t.at || other.width != t.width || other.base != t.base || other.step != t.step)) { return .None }
+        ways.push((from, t.index))
         if found is .None { found = .Some(t) }
     }
     found
+}
+
+/// Whether a `switch` on `target` can name the index: every way brings an entry of the same table with one.
+priv fn ir.Func.has_index(f: ir.Func, target: u32) -> bool {
+    let ways: Vec<(u32, u32)> = []
+    match_table(f, target) is .Some(t) && t.index != ir.NONE || f.common_table(target, ir.NONE, mut ways) is .Some(_)
+}
+
+/// What is known about the index of `table` if it is one of several, as `common_table` finds them.
+priv fn range_on_ways(f: ir.Func, table: JumpTable, ways: Vec<(u32, u32)>, mut checked: bool) -> Option<Range> {
+    let all = NOTHING
+    let is_checked = true
+    for (block, index) in ways {
+        all = all.join(range_of(f, JumpTable { index, ..table }, block, mut checked)?)
+        if !checked { is_checked = false }
+    }
+    checked = is_checked
+    if all.fits_table() { .Some(all) } else { .None }
+}
+
+/// Whether the index of the table that `target`, which `block` jumps to, comes from has no more values than a byte.
+priv fn ir.Func.has_byte(f: ir.Func, target: u32, block: u32) -> bool {
+    let ways: Vec<(u32, u32)> = []
+    let checked = false
+    let table = match_table(f, target)
+    if table is .None { table = f.common_table(target, block, mut ways) }
+    let .Some(t) = table else { return false }
+    let range = if ways.len() > 0 { range_on_ways(f, t, ways, mut checked) } else { range_of(f, t, block, mut checked) }
+    range is .Some(r) && r.high - r.low <= 256
 }
 
 /// The places in the function that starts at `entry` whose addresses `target` can be, in order, if it
@@ -301,6 +364,9 @@ priv fn Range.narrowed(a: Range, b: Range) -> Range { let both = a.meet(b); if b
 /// The range of `x + k` if this is the range of `x`.
 priv fn Range.plus(r: Range, k: i64) -> Range { if r.low >= r.high { r } else { Range { low: r.low.saturating_add(k), high: r.high.saturating_add(k) } } }
 
+/// Whether a table can have an entry for each value.
+priv fn Range.fits_table(r: Range) -> bool { r.high > r.low && r.high - r.low <= 4096 }
+
 /// What limits a table's index on every path to it.
 priv struct Bounds {
     f: view ir.Func
@@ -310,6 +376,9 @@ priv struct Bounds {
     budget: u64
     /// How many values this one is computed from.
     depth: u64
+    /// On some path, only what the index is computed with limits it: the width of a byte, a shift or a mask. Compilers
+    /// may know that some of the values do not occur, so the table need not have an entry for each.
+    is_unchecked: bool = false
 }
 
 /// The range of another value that the one in question is computed from. That one starts over with
@@ -319,6 +388,7 @@ priv fn Bounds.of_part(mut s: Bounds, block: u32, index: u32) -> Option<Range> {
     let part = Bounds { f: s.f, seen: Set.new(), budget: s.budget, depth: s.depth + 1 }
     let out = part.of(block, index)
     s.budget = part.budget
+    if part.is_unchecked { s.is_unchecked = true }
     out
 }
 
@@ -331,17 +401,32 @@ priv fn Bounds.of(mut s: Bounds, block: u32, index: u32) -> Option<Range> {
     if n.op == .Const { let k = ir.signed(n.imm, n.bits); return .Some(Range { low: k, high: k + 1 }) }
     // Even a value with few bits can have checks that allow less than those.
     let own: Option<Range> = .None
+    // Whether that is all because of what the value is computed with, and not of a check of its parts.
+    let is_computed = true
     if n.op == .And && s.f.as_const(n.b) is .Some(m) && m < 4096 { own = .Some(Range { low: s.f.certain_bits(wanted, 4).to_i64(), high: m.to_i64() + 1 }) }
     if n.bits == 1 { own = .Some(Range { low: 0, high: 2 }) }
     // Interpreters go to `targets[*code++]` without any check, because the table covers every byte.
     let whole = s.f.node(index)
-    if own is .None && whole.op == .Zext && s.f.node(whole.a).bits == 8 { own = .Some(Range { low: 0, high: 256 }) }
-    if n.op == .Select && s.of_part(block, n.b) is .Some(a) && s.of_part(block, n.c) is .Some(b) { own = .Some(a.join(b)) }
+    let is_any_byte = own is .None && whole.op == .Zext && s.f.node(whole.a).bits == 8
+    if is_any_byte { own = .Some(Range { low: 0, high: 256 }) }
+    if n.op == .Select && s.of_part(block, n.b) is .Some(a) && s.of_part(block, n.c) is .Some(b) { own = .Some(a.join(b)); is_computed = false }
     if n.op == .HighBit { own = .Some(Range { low: 0, high: n.bits.to_i64() }) }
-    if n.op == .Sub { own = s.difference(block, n) }
+    if n.op == .Sub { own = s.difference(block, n); is_computed = false }
+    // `x >> k` leaves few bits, or `x` was checked.
+    if n.op == .Shr && s.f.as_const(n.b) is .Some(k) && k < n.bits.to_u64() {
+        if n.bits.to_u64() - k <= 12 { own = .Some(Range { low: 0, high: (1u64 << (n.bits.to_u64() - k)).to_i64() }) }
+        if k < 32 && s.of_part(block, n.a) is .Some(a) && a.low >= 0 && a.low < a.high {
+            own = .Some(Range { low: (a.low.to_u64() >> k).to_i64(), high: ((a.high - 1).to_u64() >> k).to_i64() + 1 })
+            is_computed = false
+        }
+    }
     let checked = s.on_paths(block, wanted, own)
     if checked is .None && own is .None && n.op == .Add && s.f.as_const(n.b) is .Some(k) { return .Some(s.of_part(block, n.a)?.plus(ir.signed(k, n.bits))) }
-    if own is .Some(a) && checked is .Some(b) && b.low < b.high { return .Some(a.meet(b)) }
+    if own is .Some(a) && checked is .Some(b) && b.low < b.high {
+        if is_computed && b.high > a.high { s.is_unchecked = true }
+        return .Some(a.meet(b))
+    }
+    if own is .Some(_) && is_computed { s.is_unchecked = true }
     if own is .Some(_) { own } else { checked }
 }
 
@@ -468,6 +553,13 @@ priv fn ir.Func.checked_before(f: ir.Func, block: u32, value: u32) -> Range {
 /// every path. Compilers keep an index or an address there when they run out of registers, where no
 /// pointer leads to it.
 pub fn ir.Func.spilled(f: ir.Func, id: u32) -> Option<u32> {
+    let (values, between) = f.stored_for(id)?
+    if values.len() == 1 && !f.changes_in(values[0], between) { .Some(values[0]) } else { .None }
+}
+
+/// The values that the function put in the place on the stack that `id` loads from, one for each store that
+/// the load can find, and the blocks that lie between storing a value and loading it.
+priv fn ir.Func.stored_for(f: ir.Func, id: u32) -> Option<(Vec<u32>, Set<u32>)> {
     let at = f.resolve(id)
     let n = f.nodes[at]
     if n.op != .Load || f.node(n.a).op != .Frame { return .None }
@@ -477,17 +569,32 @@ pub fn ir.Func.spilled(f: ir.Func, id: u32) -> Option<u32> {
         for k in 0..f.blocks[b].stmts.len() { if f.blocks[b].stmts[k] is .Load(load) && f.resolve(load) == at { work.push((b.to_u32(), k)) } }
     }
     let seen: Set<u32> = Set.new()
-    // The blocks that lie between storing the value and loading it.
     let between: Set<u32> = Set.new()
-    let found = Option<u32>.None
+    let found: Vec<u32> = []
+    let own = f.place_of(at)
     while (try work.pop()).ok() is .Some((b, end)) {
         let is_set = false
-        for i in 0..end {
-            let .Store { addr, value } = f.blocks[b].stmts[end - 1 - i] else { continue }
-            if f.resolve(addr) != place { continue }
+        let k = end
+        while k > 0 {
+            k -= 1
+            let .Store { addr, value } = f.blocks[b].stmts[k] else { continue }
+            if f.resolve(addr) != place {
+                // A store to the stack next to it that also covers a part of the place leaves something else there.
+                let other = f.place(addr, f.node(value).bits)
+                if other.base == .Frame && f.overlap(other, own) != .Apart { return .None }
+                continue
+            }
             let v = strip(f, value)
-            if f.node(value).bits < n.bits || (found is .Some(other) && other != v) { return .None }
-            found = .Some(v)
+            // Code that has just loaded the value may store it once more, in the place that it came from. Then it
+            // is what was there at the load.
+            if f.nodes[v].op == .Load && f.resolve(f.nodes[v].a) == place && f.nodes[v].bits == n.bits {
+                let before = k
+                for m in 0..before { if f.blocks[b].stmts[m] is .Load(other) && f.resolve(other) == v { k = m } }
+                if k == before { return .None }
+                continue
+            }
+            if f.node(value).bits < n.bits { return .None }
+            if !found.contains(v) { found.push(v) }
             is_set = true
             break
         }
@@ -496,7 +603,7 @@ pub fn ir.Func.spilled(f: ir.Func, id: u32) -> Option<u32> {
         between.insert(b)
         for p in f.blocks[b].preds { if seen.insert(p) { work.push((p, f.blocks[p].stmts.len())) } }
     }
-    if found is .Some(v) && !f.changes_in(v, between) { .Some(v) } else { .None }
+    if found.is_empty() { .None } else { .Some((found, between)) }
 }
 
 /// Whether going through `blocks` can give the expression `id` another value than before.
@@ -534,15 +641,16 @@ priv fn is_same_value(f: ir.Func, from: u32, to: u32, a: u32, b: u32) -> bool {
         return (j & low) == (k & low) && strip(f, x.a) == strip(f, y.a)
     }
     if x.op != .Load || y.op != .Load || x.bits != y.bits || f.resolve(x.a) != f.resolve(y.a) { return false }
-    // Nothing between the two may write to memory.
+    // Nothing between the two may write there. A store to another field of the same structure does not.
+    let place = f.place_of(b)
     let is_past_first = false
     for s in f.blocks[from].stmts {
         if s is .Load(id) { if f.resolve(id) == a { is_past_first = true }; continue }
-        if is_past_first { return false }
+        if is_past_first && f.can_write(s, place) { return false }
     }
     for s in f.blocks[to].stmts {
-        let .Load(id) = s else { return false }
-        if f.resolve(id) == b { return is_past_first }
+        if s is .Load(id) && f.resolve(id) == b { return is_past_first }
+        if f.can_write(s, place) { return false }
     }
     false
 }
@@ -581,21 +689,15 @@ priv fn ir.Func.range_if(f: ir.Func, from: u32, to: u32, cond: u32, holds: bool,
     .Some(Range { low: first, high: first + count.to_i64() })
 }
 
-/// What is known about a table's index in block `b`, where the jump is.
-priv fn range_of(f: ir.Func, table: JumpTable, b: u32) -> Option<Range> {
+/// What is known about a table's index in block `b`, where the jump is. `checked` tells whether the code makes
+/// sure of that on every path. See `Bounds.is_unchecked`.
+priv fn range_of(f: ir.Func, table: JumpTable, b: u32, mut checked: bool) -> Option<Range> {
+    checked = false
     if table.index == ir.NONE { return .Some(Range { low: 0, high: 1 }) }
     let paths = Bounds { f: f, seen: Set.new(), budget: 256, depth: 0 }
-    if paths.of(b, table.index) is .Some(r) && r.high > r.low && r.high - r.low <= 4096 { .Some(r) } else { .None }
-}
-
-/// What the checks on the last steps to block `b` allow the index of `table` to be, if each of them has one. The
-/// width of the index does not count here: a table can end before that.
-priv fn checked_before(f: ir.Func, table: JumpTable, b: u32) -> Option<Range> {
-    if table.index == ir.NONE || f.blocks[b].preds.len() == 0 { return .None }
-    let wanted = strip(f, table.index)
-    let all = NOTHING
-    for from in f.blocks[b].preds { all = all.join(f.checked_on(from, b, wanted, .None)?) }
-    if all.high > all.low { .Some(all) } else { .None }
+    let out = if paths.of(b, table.index) is .Some(r) && r.fits_table() { Option<Range>.Some(r) } else { .None }
+    checked = out.is_some() && !paths.is_unchecked
+    out
 }
 
 /// Whether `g`, or another entry of its `table`, goes to the middle of `other`. Then that is a part of
@@ -609,6 +711,32 @@ priv fn World.enters(w: World, g: cfg.Graph, table: JumpTable, r: Range, other: 
         if to > other.addr && to < end { return true }
     }
     false
+}
+
+/// Whether `to` is in a part of some function that the compiler put elsewhere.
+priv fn World.is_part(w: World, to: u64) -> bool { w.image.function_at(to) is .Some(f) && f.is_part }
+
+/// Whether the code at `to`, which is in another function, goes on in the middle of the one at `entry`. Then it is a part
+/// of that, although nothing else in the file says so.
+priv fn World.leads_back(w: World, to: u64, entry: u64) -> bool {
+    let .Some(other) = w.image.function_at(to) else { return false }
+    let rest = elf.Function { name: "", addr: to, size: other.addr + other.size - to, is_part: true }
+    for b in w.graph_of(rest).blocks { if b.start != entry && same_function(w, entry, b.start) { return true } }
+    false
+}
+
+/// Where the functions start that some entry of `table` in `range` leads to and whose code there goes back to the one at
+/// `entry`. One such entry is enough: the other cases that are there can all return.
+priv fn World.pieces_of(w: World, table: JumpTable, range: Range, entry: u64) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let seen: Set<u64> = Set.new()
+    for k in range.low..range.high {
+        let .Some(to) = w.entry_of(table, k) else { break }
+        if !w.image.is_code(to) { break }
+        if !seen.insert(to) || same_function(w, entry, to) { continue }
+        if w.image.function_at(to) is .Some(other) && !out.contains(other.addr) && w.leads_back(to, entry) { out.insert(other.addr) }
+    }
+    out
 }
 
 /// Whether `to`, which is no function of its own, is in a piece of code that `g` also jumps to, or has
@@ -646,8 +774,16 @@ priv fn World.addresses_in(w: World, f: elf.Function) -> Set<u64> {
 
 /// The entries of `table` for the indexes in `range`. `starts` has the addresses of all tables, and `from` ends
 /// with the jump. Without a range, reads entries from `first` for as long as they point into this function.
-priv fn World.read_table(w: World, g: cfg.Graph, from: cfg.Block, starts: Set<u64>, table: JumpTable, range: Option<Range>, first: i64) -> Vec<u64> {
+/// `checked` says that the code makes sure of the range. `is_guess` is set if some entry in between may be none of the
+/// table: too many cases do less harm than missing ones.
+priv fn World.read_table(w: World, g: cfg.Graph, from: cfg.Block, starts: Set<u64>, table: JumpTable, range: Option<Range>, first: i64, checked: bool, mut is_guess: bool) -> Vec<u64> {
     let targets: Vec<u64> = []
+    // How many entries there are before the ones that only a later entry can speak for.
+    let doubt = Option<u64>.None
+    let pieces = Option<Set<u64>>.None
+    // Whether not even the first one speaks for itself. Then the table can also start later.
+    let is_late = false
+    is_guess = false
     let r = range ?? Range { low: first, high: 1024 }
     // Nothing shows where code stops being a table.
     if table.code && range.is_none() { return targets }
@@ -668,9 +804,13 @@ priv fn World.read_table(w: World, g: cfg.Graph, from: cfg.Block, starts: Set<u6
         // Compilers send an index that cannot occur to where the function ends.
         if to == end && table.base != 0 { targets.push(NO_CODE); continue }
         if !w.image.is_code(to) { break }
-        // A table of functions belongs to a call.
-        if to != g.entry && w.image.function_at(to) is .Some(other) && other.addr == to && !other.is_part && !w.enters(g, table, r, other) { break }
-        if range is .None && !same_function(w, g.entry, to) && !w.shares(g, to) { break }
+        // A table of functions belongs to a call. Not if its entries are distances and something limits the
+        // index: only a compiler makes such a table, and then a case goes on in another function, as where GCC
+        // has moved the call of `abort` away.
+        let is_case = range.is_some() && table.base != 0
+        if !is_case && to != g.entry && w.image.function_at(to) is .Some(other) && other.addr == to && !other.is_part && !w.enters(g, table, r, other) { break }
+        let is_outside = !same_function(w, g.entry, to) && !w.shares(g, to)
+        if range is .None && is_outside { break }
         // The width of the index can be all that limits it. If the entry goes to another function, and that
         // one uses the entry's address, it is the start of a table there.
         if k > r.low && w.image.function_at(to) is .Some(other) && other.addr != g.entry {
@@ -678,8 +818,25 @@ priv fn World.read_table(w: World, g: cfg.Graph, from: cfg.Block, starts: Set<u6
             if used.get_view(other.addr) is .Some(all) && all.contains(w.entry_place(table, k)) { break }
         }
         if splits_insn(g, to) { break }
+        // Without a check, this can be past the end, in the table of another function. But rare paths of this one can
+        // also be elsewhere, and then the code there or a later entry leads back.
+        let is_ours = checked || !is_outside || w.is_part(to)
+        if !is_ours {
+            if pieces is .None { pieces = .Some(w.pieces_of(table, Range { low: k, high: r.high }, g.entry)) }
+            is_ours = pieces is .Some(all) && w.image.function_at(to) is .Some(other) && all.contains(other.addr)
+        }
+        if !is_ours {
+            if targets.len() == 0 { is_late = true }
+            if doubt is .None { doubt = .Some(targets.len()) }
+        } else if doubt is .Some(_) && !(w.image.function_at(to) is .Some(other) && other.addr == to && to != g.entry && !other.is_part) {
+            // The start of another function says nothing about the entries before it.
+            is_guess = true
+            doubt = .None
+        }
         targets.push(to)
     }
+    if doubt is .Some(count) { targets.truncate(count) }
+    if is_late && targets.len().to_i64() != r.high - r.low { return [] }
     if table.code && targets.len().to_i64() != r.high - r.low { return [] }
     targets
 }
@@ -689,17 +846,22 @@ priv fn World.starts_function(w: World, g: cfg.Graph, table: JumpTable, k: i64) 
     w.entry_of(table, k) is .Some(to) && to != g.entry && w.image.function_at(to) is .Some(other) && other.addr == to
 }
 
-/// Whether the entries of `table` from `first` on are functions rather than places in this one.
-priv fn World.holds_functions(w: World, table: JumpTable, first: i64) -> bool {
-    if table.code { return false }
+/// Whether the entries of `table` from `first` on, and before `end`, are functions rather than places in the one at `entry`,
+/// which can be one of them.
+priv fn World.holds_functions(w: World, table: JumpTable, first: i64, end: i64, entry: u64) -> bool {
+    if table.code || table.base != 0 { return false }
     if table.width.to_u64() != w.convention.bytes() { return false }
-    // There can be none for the lowest numbers.
-    for k in 0..8i64 {
-        let .Some(to) = w.entry_of(table, first + k) else { return false }
+    let found = false
+    for k in first..end {
+        let .Some(to) = w.entry_of(table, k) else { break }
+        // There can be none for the lowest numbers.
         if to == 0 { continue }
-        return if w.image.function_at(to) is .Some(f) { f.addr == to } else { w.image.extern_at(to) is .Some(_) }
+        if to != entry && same_function(w, entry, to) { return false }
+        if found { continue }
+        found = if w.image.function_at(to) is .Some(f) { f.addr == to } else { w.image.extern_at(to) is .Some(_) }
+        if !found { return false }
     }
-    false
+    found
 }
 
 /// Whether `to` is in the middle of an instruction, where no `case` can start.
@@ -725,24 +887,29 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
     let f: view ir.Func = l.f
     let learned = false
     let reachable = f.reachable()
-    let jumps: Vec<(u32, u32, Option<JumpTable>, Option<Range>)> = []
-    // The first index that a check before each jump rules out, where there is one.
-    let limits: Map<u32, i64> = Map.new()
+    let jumps: Vec<(u32, u32, Option<JumpTable>, Option<Range>, bool)> = []
     let starts: Set<u64> = Set.new()
     for b in 1..f.blocks.len() {
         if g.blocks[b - 1].count() == 0 || !reachable[b] { continue }
         let is_known = g.blocks[b - 1].exit is .Table(_)
         let raw = if f.blocks[b].end is .Unknown(t) { t } else if is_known { l.jump_values.get_cloned(b.to_u32()) ?? ir.NONE } else { continue }
-        if raw == ir.NONE || j.shared_jumps.contains(g.blocks[b - 1].last_addr()) { continue }
+        if raw == ir.NONE { continue }
         let target = f.resolve(raw)
+        let shared = g.blocks[b - 1].last_addr()
+        if j.shared_jumps.contains(shared) {
+            if !f.has_index(target) && match_steps(f, target, b.to_u32()) is .None { let _ = j.lone_jumps.insert(shared) }
+            if j.is_full(shared) && !f.has_byte(target, b.to_u32()) { let _ = j.wide_jumps.insert(shared); j.shared_size = 0 }
+            continue
+        }
         let table = match_table(f, target)
-        if table is .None { table = f.common_table(target) }
-        if table is .None { table = match_steps(f, target, b.to_u32()) }
+        let ways: Vec<(u32, u32)> = []
+        if table is .None { table = f.common_table(target, b.to_u32(), mut ways) }
+        if table is .None { ways.clear(); table = match_steps(f, target, b.to_u32()) }
         if table is .Some(t) && keeps_thumb(g.blocks[b - 1]) { t.is_marked = true; table = .Some(t) }
         let range: Option<Range> = .None
+        let checked = false
         if table is .Some(t) {
-            range = range_of(f, t, b.to_u32())
-            if checked_before(f, t, b.to_u32()) is .Some(c) { limits.insert(b.to_u32(), c.high) }
+            range = if ways.len() > 0 { range_on_ways(f, t, ways, mut checked) } else { range_of(f, t, b.to_u32(), mut checked) }
             if range is .Some(r) && r.low < 0 && r.high > 0 {
                 // No check says so, but the index cannot be below the table: widening made such numbers
                 // large, or there is no code to go to.
@@ -765,9 +932,10 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
                 starts.insert(w.entry_place(t, low))
             }
         }
-        jumps.push((b.to_u32(), target, table, range))
+        jumps.push((b.to_u32(), target, table, range, checked))
     }
-    for (b, target, table, range) in jumps {
+    let kinds: Vec<(str, u64)> = []
+    for (b, target, table, range, checked) in jumps {
         let from: view cfg.Block = g.blocks[b - 1]
         let jump = from.last_addr()
         if j.lost_jumps.contains(jump) { continue }
@@ -777,29 +945,46 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
         let is_shifted = false
         if table is .Some(t) {
             let first = if range is .Some(r) { r.low } else { 0 }
-            targets = w.read_table(g, from, starts, t, range, first)
+            let is_guess = false
+            // A call through a table of functions is no `switch`, although one of them can be this one.
+            let holds_functions = w.holds_functions(t, first, if range is .Some(r) { r.high } else { 1024 }, g.entry)
+            if !holds_functions { targets = w.read_table(g, from, starts, t, range, first, checked, mut is_guess) }
             // Assembly may leave out the case that never happens.
-            if targets.len() == 0 && range is .None { first = 1; targets = w.read_table(g, from, starts, t, range, first) }
+            if targets.len() == 0 && range is .None && !holds_functions { first = 1; targets = w.read_table(g, from, starts, t, range, first, false, mut is_guess) }
             let is_whole = range is .Some(r) && targets.len().to_i64() == r.high - r.low
-            if is_whole { j.guessed_tables.remove(jump) } else { j.guessed_tables.insert(jump) }
+            // What an index is computed with is no check. A table that does not have an entry for the first of its
+            // values begins where the entries start to lead into this function.
+            if range is .Some(r) && targets.len() == 0 && !checked && !t.code && !holds_functions {
+                for k in r.low..r.high {
+                    if w.read_table(g, from, starts, t, .None, k, false, mut is_guess).len() == 0 { continue }
+                    first = k
+                    targets = w.read_table(g, from, starts, t, .Some(Range { low: k, high: r.high }), k, false, mut is_guess)
+                    break
+                }
+            }
+            if is_guess { let _ = j.doubted_tables.insert(jump) }
+            if is_whole && !j.doubted_tables.contains(jump) { j.guessed_tables.remove(jump) } else { j.guessed_tables.insert(jump) }
             let next = first + targets.len().to_i64()
-            let is_short = !is_whole && ((limits.get_cloned(b) is .Some(limit) && limit > next) || (!starts.contains(w.entry_place(t, next)) && w.starts_function(g, t, next)))
+            let is_short = !is_whole && ((checked && range is .Some(r) && r.high > next) || (!starts.contains(w.entry_place(t, next)) && w.starts_function(g, t, next)))
             if is_short { j.short_tables.insert(jump) } else { j.short_tables.remove(jump) }
             is_shifted = j.first_cases.get_cloned(jump) != .Some(first.to_u64())
             j.first_cases.insert(jump, first.to_u64())
-            if is_whole && !t.code && targets.len() == 256 && from.risc.len() == 0 && from.narrow.len() == 0 {
-                let kind = "${elf.hex(t.at)} ${if from.words.len() > 0 { "" } else { w.tables.text(from.insns[from.insns.len() - 1]) }}"
-                if j.whole_jumps.get_cloned(kind) is .Some(other) {
-                    if other != jump {
+            // Jumps that read the same entries through the same registers do the same. Each had its own check before it.
+            if range is .Some(r) && !t.code && targets.len() > 0 && from.risc.len() == 0 && from.narrow.len() == 0 {
+                let through = if from.words.len() > 0 { "x${from.words[from.words.len() - 1].rn()}" } else { w.tables.text(from.insns[from.insns.len() - 1]) }
+                let kind = "${elf.hex(t.at)} ${r.low} ${r.high} $through"
+                // Nothing that shows up later adds an entry to a table that has one for every byte, or `has_byte` finds that out.
+                if is_whole && targets.len() == 256 && !j.lone_jumps.contains(jump) && !j.wide_jumps.contains(jump) {
+                    let other = j.full_jumps.get_cloned(kind) ?? jump
+                    if other == jump || !j.is_full(other) { j.full_jumps.insert("$kind", jump) } else {
                         j.hints.tables.insert(jump, targets)
                         j.hints.copies.insert(jump, other)
                         j.shared_jumps.insert(other)
                         learned = true
                         continue
                     }
-                } else {
-                    j.whole_jumps.insert(kind, jump)
                 }
+                kinds.push((kind, jump))
             }
         } else if f.as_fixed(target) is .Some(raw) {
             // The index is known here, because the compiler jumps into the `switch` from outside.
@@ -826,7 +1011,7 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
                 j.hints.tables.remove(jump)
             }
             learned = true
-        } else if (table is .Some(t) && !w.holds_functions(t, if range is .Some(r) { r.low } else { 0 })) || j.pointer_tails.contains(jump) {
+        } else if (table is .Some(t) && !w.holds_functions(t, if range is .Some(r) { r.low } else { 0 }, if range is .Some(r) { r.high } else { 1024 }, g.entry)) || j.pointer_tails.contains(jump) {
             continue
         } else if at_entry_depth(f, g, w, b) {
             if !from.narrow.is_empty() && from.narrow[from.narrow.len() - 1].class == .TableBranch { continue }
@@ -835,7 +1020,58 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
             learned = true
         }
     }
-    learned
+    j.share(g, move kinds, learned)
+}
+
+/// Whether others share the `switch` of `jump` from the start, because its table has an entry for each byte.
+priv fn Jumps.is_full(j: Jumps, jump: u64) -> bool {
+    if j.lone_jumps.contains(jump) || j.wide_jumps.contains(jump) { return false }
+    let found = false
+    j.full_jumps.for_each { _, other => if other == jump { found = true } }
+    found
+}
+
+/// Lets jumps of the same kind share the `switch` of the first one, and returns whether anything is new.
+///
+/// This has to wait until nothing else is. Before, only some of the ways to a jump are known, so its range is too
+/// small, and a shared jump is not looked at again: its other cases would be lost. If more of the function shows up
+/// after that, each jump gets its own `switch` back. The same goes for a jump that has lost its index: compilers can
+/// compute the address of the entry before the jump, and then different ones meet there.
+priv fn Jumps.share(mut j: Jumps, g: cfg.Graph, move kinds: Vec<(str, u64)>, learned: bool) -> bool {
+    // A copy has lost its jump.
+    let size = j.hints.copies.len()
+    for b in g.blocks { size += b.count() }
+    let full: Set<u64> = Set.new()
+    j.full_jumps.for_each { _, jump => if j.is_full(jump) { let _ = full.insert(jump) } }
+    let is_lone = false
+    let is_early = false
+    for jump in j.shared_jumps.items_view() { if j.lone_jumps.contains(jump) { is_lone = true } else if !full.contains(jump) { is_early = true } }
+    if is_lone || is_early {
+        if !is_lone && !learned && size <= j.shared_size { return false }
+        for (jump, other) in [(jump, j.hints.copies.get_cloned(jump) ?? 0) for jump in j.hints.copies.keys()] {
+            if !full.contains(other) { let _ = j.hints.copies.remove(jump); let _ = j.shared_jumps.remove(other) }
+        }
+        if !is_lone { j.splits += 1 }
+        return true
+    }
+    // Sharing itself can change what is known about another jump, and that must not go on forever.
+    if learned || j.splits > 2 { return learned }
+    let first: Map<str, u64> = Map.new()
+    let is_new = false
+    for (kind, jump) in move kinds {
+        if j.lone_jumps.contains(jump) { continue }
+        if first.get_cloned(kind) is .Some(other) {
+            if j.hints.tables.get_view(jump) is .Some(own) && j.hints.tables.get_view(other) is .Some(same) && own == same {
+                j.hints.copies.insert(jump, other)
+                j.shared_jumps.insert(other)
+                is_new = true
+            }
+        } else {
+            first.insert(kind, jump)
+        }
+    }
+    j.shared_size = size
+    is_new
 }
 
 /// Whether `b` ends with `mov pc, rN` in Thumb code, which stays in Thumb whatever the lowest bit of the address is.
@@ -927,4 +1163,110 @@ test "the lowest case of a switch can be negative" {
         let low: i64 = if word == 32 { -6 } else { 0xffff_fffa }
         assert f.range_on_edge(0, 1, k, .None) is .Some(r) && r.low == low && r.high == low + 7
     }
+}
+
+/// What GCC has for `c->busy = 1; switch (c->state)`: `cmp byte [rdi+5], 8; mov byte [rdi+7], 1; ja; movzx eax, byte [rdi+5]`.
+test "a store to another field between the check and the reload of the index leaves the check" {
+    for apart in [true, false] {
+        let f = ir.Func.new()
+        f.word = 64
+        let p = f.input(7, 64)
+        let five = f.constant(64, 5)
+        let field = f.bin(.Add, 64, p, five)
+        let seven = f.constant(64, if apart { 7 } else { 5 })
+        let other = f.bin(.Add, 64, p, seven)
+        let first = f.load(field, 8)
+        let again = f.load(field, 8)
+        let one = f.constant(8, 1)
+        let eight = f.constant(8, 8)
+        let cond = f.bin(.Ult, 1, eight, first)
+        f.blocks = [ir.Block { addr: 0x1000, stmts: [.Load(first), .Store { addr: other, value: one }], end: .Branch { cond, yes: 2, no: 1 }, preds: [] },
+            ir.Block { addr: 0x1010, stmts: [.Load(again)], end: .Stop, preds: [0] }, ir.Block { addr: 0x1020, stmts: [], end: .Stop, preds: [0] }]
+        let found = f.range_on_edge(0, 1, again, .None)
+        assert found.is_some() == apart
+        if found is .Some(r) { assert r.low == 0 && r.high == 9 }
+    }
+}
+
+/// GCC for i386 keeps the base of the global tables on the stack, loads it, stores it once more in the same
+/// place, and goes around a loop with it.
+test "the base of a table is still known where it comes around a loop from the stack" {
+    let f = ir.Func.new()
+    f.word = 32
+    let place = f.frame(-16)
+    let base = f.address(32, 0x51ff4)
+    let loaded = f.load(place, 32)
+    let again = f.load(place, 32)
+    let merged = f.phi(1, 3, 32)
+    f.phis[f.nodes[merged].imm].args = [base, again]
+    f.blocks = [ir.Block { addr: 0x1000, stmts: [.Store { addr: place, value: base }], end: .Jump(1), preds: [] },
+        ir.Block { addr: 0x1010, stmts: [], end: .Jump(2), preds: [0, 2] },
+        ir.Block { addr: 0x1020, stmts: [.Load(loaded), .Store { addr: place, value: loaded }, .Load(again)], end: .Jump(1), preds: [1] }]
+    assert f.kept_fixed(merged) == .Some(0x51ff4)
+    assert f.spilled(again) == .Some(base)
+    // Another number in the same place is another base.
+    let other = f.constant(32, 7)
+    f.blocks[2].stmts = [.Store { addr: place, value: other }, .Load(again)]
+    assert f.kept_fixed(merged) is .None
+}
+
+test "an entry can be loaded in several places before one jump, each with a check of its own" {
+    let f = ir.Func.new()
+    f.word = 64
+    let base = f.address(64, 0x2000)
+    let k = f.input(0, 64)
+    let eight = f.constant(64, 8)
+    let entries: Vec<u32> = []
+    for m in [3u64, 7] {
+        let mask = f.constant(64, m)
+        let index = f.bin(.And, 64, k, mask)
+        let distance = f.bin(.Mul, 64, index, eight)
+        let place = f.bin(.Add, 64, distance, base)
+        entries.push(f.load(place, 64))
+    }
+    let target = f.phi(3, 0, 64)
+    f.phis[f.nodes[target].imm].args = entries.clone()
+    let cond = f.input(1, 1)
+    f.blocks = [ir.Block { addr: 0x1000, stmts: [], end: .Branch { cond, yes: 1, no: 2 }, preds: [] },
+        ir.Block { addr: 0x1010, stmts: [.Load(entries[0])], end: .Jump(3), preds: [0] },
+        ir.Block { addr: 0x1020, stmts: [.Load(entries[1])], end: .Jump(3), preds: [0] },
+        ir.Block { addr: 0x1030, stmts: [], end: .Unknown(target), preds: [1, 2] }]
+    let ways: Vec<(u32, u32)> = []
+    let .Some(table) = f.common_table(target, 3, mut ways) else { assert false; return }
+    assert table.at == 0x2000 && table.width == 8 && ways.len() == 2
+    let checked = false
+    assert range_on_ways(f, table, ways, mut checked) is .Some(r) && r.low == 0 && r.high == 8
+    assert f.has_index(target)
+    // The cases of one table say nothing about the entries of another.
+    let elsewhere = f.address(64, 0x3000)
+    let other = f.bin(.Add, 64, f.node(f.node(entries[0]).a).a, elsewhere)
+    let both = f.phi(3, 0, 64)
+    f.phis[f.nodes[both].imm].args = [f.load(other, 64), entries[1]]
+    assert !f.has_index(both)
+    // If the addresses of the entries meet instead of the entries, there is no index to compare with.
+    let place = f.phi(3, 0, 64)
+    f.phis[f.nodes[place].imm].args = [f.node(entries[0]).a, f.node(entries[1]).a]
+    let late = f.load(place, 64)
+    assert !f.has_index(late)
+}
+
+test "an index has a byte only if it has on every way to the jump" {
+    let f = ir.Func.new()
+    f.word = 64
+    let base = f.address(64, 0x2000)
+    let eight = f.constant(64, 8)
+    let byte = f.zext(64, f.input(0, 8))
+    let wide = f.bin(.And, 64, f.input(1, 64), f.constant(64, 511))
+    let entries: Vec<u32> = []
+    for index in [byte, wide] { entries.push(f.load(f.bin(.Add, 64, f.bin(.Mul, 64, index, eight), base), 64)) }
+    let target = f.phi(3, 0, 64)
+    f.phis[f.nodes[target].imm].args = [entries[0], entries[0]]
+    f.blocks = [ir.Block { addr: 0x1000, stmts: [], end: .Branch { cond: f.input(2, 1), yes: 1, no: 2 }, preds: [] },
+        ir.Block { addr: 0x1010, stmts: [.Load(entries[0])], end: .Jump(3), preds: [0] },
+        ir.Block { addr: 0x1020, stmts: [.Load(entries[1])], end: .Jump(3), preds: [0] },
+        ir.Block { addr: 0x1030, stmts: [], end: .Unknown(target), preds: [1, 2] }]
+    assert f.has_byte(target, 3)
+    // Code that shows up later can bring an index with more values.
+    f.phis[f.nodes[target].imm].args = [entries[0], entries[1]]
+    assert !f.has_byte(target, 3)
 }
