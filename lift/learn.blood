@@ -62,6 +62,7 @@ priv enum Note {
 priv struct Finding {
     lifted: Lifted
     signature: abi.Signature
+    returns: bool
     /// It leaves nothing that could be the second word of a result.
     is_single: bool
     /// See `World.starved`.
@@ -220,6 +221,7 @@ pub fn World.study(w: World, addr: u64) -> Report {
         .Done(done) => done
     }
     let is_doubtful = w.doubtful.contains(addr) || lifted.dropped || lifted.trusted
+    let returns = w.returns(lifted)
     let is_single = !w.can_be_pair(lifted)
     let place = w.place_size(lifted.f)
     let shape = w.decide_result(lifted, place)
@@ -233,13 +235,13 @@ pub fn World.study(w: World, addr: u64) -> Report {
     for (to, passed) in lifted.passed_flags { notes.push(.Flags { to, passed }) }
     let takes_flags = takes_flags(lifted.f)
     lifted.f.compact()
-    Report { addr, jumps, outcome: .Done(Finding { lifted, signature, is_single, is_starved, takes_flags, basis: w.basis(addr, is_doubtful), demand: w.demand(addr), at: w.clock, notes }) }
+    Report { addr, jumps, outcome: .Done(Finding { lifted, signature, returns, is_single, is_starved, takes_flags, basis: w.basis(addr, is_doubtful), demand: w.demand(addr), at: w.clock, notes }) }
 }
 
 /// Adds what the analysis of the function at `addr` showed, and marks the functions that this changes
 /// something for.
 pub fn World.apply(mut w: World, addr: u64, move found: Finding) {
-    let Finding { lifted, signature, is_single, is_starved, takes_flags, basis, demand, at, notes } = move found
+    let Finding { lifted, signature, returns, is_single, is_starved, takes_flags, basis, demand, at, notes } = move found
     for to in lifted.callees { w.add_caller(to, addr) }
     w.busy.remove(addr)
     w.surveys.insert(addr, lifted.survey.clone())
@@ -248,7 +250,7 @@ pub fn World.apply(mut w: World, addr: u64, move found: Finding) {
     if lifted.hands_over { w.hands_over.insert(addr) }
     let new_evidence = (lifted.dropped || lifted.trusted) && w.doubtful.insert(addr)
     if lifted.trusted && !w.callers.contains(addr) { w.trusting.insert(addr) }
-    let changed = !lifted.returns && w.stops.insert(addr)
+    let changed = !returns && w.stops.insert(addr)
     if new_evidence || (takes_flags && w.takes_flags.insert(addr)) { changed = true }
     if is_single { w.single.insert(addr) } else { w.single.remove(addr) }
     if !(w.found.get_view(addr) is .Some(old) && old == signature) { changed = true }
@@ -749,11 +751,137 @@ priv fn World.place_size(w: World, f: ir.Func) -> u64 {
     if !is_used { 0 } else if size <= 16 { 24 } else { (size + 7) & ~7u64 }
 }
 
-fn returns(f: ir.Func) -> bool {
-    let reachable = f.reachable()
-    for b in 0..f.blocks.len() {
+/// Whether some way through `g` goes on in code that was not lifted: behind an instruction that could not be decoded
+/// or the end of the function (`cfg.Block.is_open`), or where a jump or a case of a switch leads that the graph has
+/// no block for.
+priv fn leaves_lifted(g: cfg.Graph) -> bool {
+    for n in lifting_order(g) {
+        let b = g.blocks[n]
+        if b.is_open { return true }
+        match b.exit {
+            .Jump(to) => if !g.index.contains(to) { return true }
+            .Table(targets) => for to in targets { if to != NO_CODE && !g.index.contains(to) { return true } }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Whether every way out of the function takes the stack pointer from memory that is not on its stack, as `longjmp` and
+/// code that starts another program do. That is not the way back to the caller, unless the function has kept the place of
+/// its own stack for later, as one that switches between threads does.
+fn Lifter.switches_stack(l: Lifter) -> bool {
+    if l.last_tops.is_empty() { return false }
+    for (top, link) in l.last_tops {
+        // The way back may still be in its register.
+        if link != ir.NONE && l.f.node(link).op == .Input { return false }
+        let is_foreign = l.f.is_foreign(top)
+        for array in l.foreign_tops { if l.f.apart(array).0 == l.f.apart(top).0 { is_foreign = true } }
+        if !is_foreign { return false }
+    }
+    for b in l.f.blocks {
+        for s in b.stmts {
+            match s {
+                // On x86, the way back is on the stack, and it may take that along.
+                .Load(id) => if l.convention.stack_start != 0 && l.f.node(l.f.node(id).a).op == .Frame && l.f.node(l.f.node(id).a).imm == 0 { return false }
+                .Store { addr, value } => if l.f.is_on_stack(value) && !l.f.is_on_stack(addr) { return false }
+                _ => ()
+            }
+        }
+    }
+    // Another function can keep the place for it.
+    for c in l.f.calls { for a in c.args { if l.f.is_on_stack(a) { return false } } }
+    true
+}
+
+/// Whether `id` comes from memory that is not on the stack of the function, give or take some bytes.
+fn ir.Func.is_foreign(f: ir.Func, id: u32) -> bool { let n = f.node(f.apart(id).0); n.op == .Load && !f.is_on_stack(n.a) }
+
+/// Whether `id` can be an address on the stack of the function, going by what it is counted from.
+priv fn ir.Func.is_on_stack(f: ir.Func, id: u32) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Frame => return true
+            .Add | .Sub | .And => work.push(n.a)
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Select => { work.push(n.b); work.push(n.c) }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Whether the function at `to`, or anything that it calls, may end the program, as far as anyone knows.
+priv fn World.may_end(w: World, to: u64) -> bool {
+    let seen: Set<u64> = Set.new()
+    let work: Vec<u64> = [to]
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        if seen.len() > 64 || cfg.never_returns(w.image, w.stops, at) { return true }
+        if w.image.extern_at(w.image.target_of(at)) is .Some(_) { continue }
+        let .Some(s) = w.surveys.get_view(at) else { return true }
+        if w.finished.get_view(at) is .Some(done) {
+            let reachable = done.lifted.f.reachable()
+            for b in 0..done.lifted.f.blocks.len() { if reachable[b] && done.lifted.f.blocks[b].end is .Stop { return true } }
+        }
+        for next in s.callees { work.push(next) }
+    }
+    false
+}
+
+/// Whether the code of the function at `to` shows that a call of it comes back, whatever it is given: it and all that it
+/// calls were lifted as a whole, go nowhere that nobody knows, and only call functions of other files that C describes.
+fn World.comes_back(w: World, to: u64) -> bool {
+    if w.may_end(to) || !(w.finished.get_view(to) is .Some(first) && w.returns(first.lifted)) { return false }
+    let seen: Set<u64> = Set.new()
+    let work: Vec<u64> = [to]
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        if w.image.extern_at(at) is .Some(e) { if w.library.contains(e.name) { continue }; return false }
+        let .Some(done) = w.finished.get_view(at) else { return false }
+        if done.lifted.is_open || done.lifted.switches_stack { return false }
+        for b in done.lifted.f.blocks { if b.end is .Unknown(_) { return false } }
+        for c in done.lifted.f.calls {
+            match c.callee { .Direct(next) => work.push(w.image.target_of(next)), .Pointer(_) => return false, .Helper(_) => () }
+        }
+    }
+    true
+}
+
+/// Whether the call `c` hands a status that is not zero to a function of the image called `error` that may end the
+/// program. In the C library, that one does so for each such status.
+fn World.may_report(w: World, f: ir.Func, c: ir.Call) -> bool {
+    let .Direct(to) = c.callee else { return false }
+    if c.args.len() == 0 || w.image.extern_at(to) is .Some(_) || !(w.name_of(to) is .Some(name) && cfg.reports_error(name)) { return false }
+    f.as_const(c.args[0]) is .Some(status) && status != 0 && w.may_end(to)
+}
+
+/// Whether the last thing that block `b` does is to call a function that never returns. That was a jump: behind a call,
+/// the block would not go on. On Windows, programs call `exit` through a function with nothing but such a jump.
+priv fn World.ends_elsewhere(w: World, f: ir.Func, b: u64) -> bool {
+    let count = f.blocks[b].stmts.len()
+    count > 0 && f.blocks[b].stmts[count - 1] is .Call(id) && f.calls[f.node(id).imm].callee is .Direct(to) && cfg.never_returns(w.image, w.stops, to)
+}
+
+/// Whether the function can come back to its caller. It never does if every way through its code ends: in a call of
+/// something that never returns, in a jump to one, in an instruction that stops, or in a loop without a way out. A jump
+/// that nobody could follow may lead back, and so may code that was not lifted.
+fn World.returns(w: World, lifted: Lifted) -> bool {
+    if lifted.is_open || lifted.returns_inside { return true }
+    if lifted.switches_stack { return false }
+    let reachable = lifted.f.reachable()
+    for b in 0..lifted.f.blocks.len() {
         if reachable[b] {
-            match f.blocks[b].end { .Return { .. } | .Unknown(_) => return true, _ => () }
+            match lifted.f.blocks[b].end {
+                .Unknown(_) => return true
+                .Return { .. } => if !w.ends_elsewhere(lifted.f, b) { return true }
+                _ => ()
+            }
         }
     }
     false

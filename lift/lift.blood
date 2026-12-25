@@ -41,8 +41,8 @@ pub struct Lifted {
     /// It hands out the address of an argument, and how much callers pass shows what is there.
     is_addressed: bool
     pub problems: Vec<str>
-    /// Some way through it goes back to the caller.
-    returns: bool
+    /// It can come back to its caller from a place in its own middle that it calls. See `World.ending_inside`.
+    returns_inside: bool = false
     survey: Survey
     /// All functions that it calls, also those that it finds the address of in a register or a table.
     callees: Vec<u64>
@@ -52,6 +52,10 @@ pub struct Lifted {
     trusted: bool
     /// See `Lifter.hands_over`.
     hands_over: bool
+    /// Some way through the function goes on in code that was not lifted. See `leaves_lifted`.
+    pub is_open: bool
+    /// It only leaves with another stack than that of its caller. See `Lifter.switches_stack`.
+    switches_stack: bool
 }
 
 /// What came of lifting a function.
@@ -235,6 +239,10 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         }
         if body < last && w.image.machine == .Arm32 { l.arm32_jump(w, b.narrow[body]) }
         let end = l.end_of(w, g, n, j)
+        if end is .Return { .. } || end is .Unknown(_) { 
+            let link = match w.image.machine { .Arm64 => l.read_in(block, 30), .Arm32 => l.read_in(block, arm32.LR.to_u32()), _ => ir.NONE }
+            l.last_tops.push((l.read_in(block, l.convention.stack_pointer), link))
+         }
         l.f.blocks[block].end = end
         l.origins[block] = l.origin
         done[block] = true
@@ -451,13 +459,23 @@ priv const MOST_ROUNDS_OF_JUMPS: u64 = 24
 fn World.graph(w: World, f: elf.Function, j: Jumps) -> cfg.Graph {
     let g = cfg.build(w.image, w.tables, f, w.stops, j.hints)
     skip_probes(w.tables, mut g)
+    w.check_run_ons(mut g)
     g
+}
+
+/// Code only runs on into another function if the stack is as it was on entry, as for a jump there. Otherwise that is
+/// the rest of this one, as with a part that was moved away and that the file describes on its own.
+priv fn World.check_run_ons(w: World, mut g: cfg.Graph) {
+    if g.run_ons.is_empty() { return }
+    let state = frame_offsets(w, g)
+    for at in g.run_ons.clone() { if g.index.get_cloned(at) is .Some(k) && state[k.to_u64() + 1][w.convention.stack_pointer] != 0 { g.lose(at) } }
 }
 
 /// The graph of a function other than the one that is being lifted, as far as it is known.
 pub fn World.graph_of(w: World, f: elf.Function) -> cfg.Graph {
-    if w.jumps.get_view(f.addr) is .Some(j) { return cfg.build(w.image, w.tables, f, w.stops, j.hints) }
-    cfg.build(w.image, w.tables, f, w.stops, cfg.Hints.new())
+    let g = if w.jumps.get_view(f.addr) is .Some(j) { cfg.build(w.image, w.tables, f, w.stops, j.hints) } else { cfg.build(w.image, w.tables, f, w.stops, cfg.Hints.new()) }
+    w.check_run_ons(mut g)
+    g
 }
 
 /// The function at `addr`, if it still has to be analyzed and nothing has been done about that.
@@ -562,10 +580,21 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let problems = g.problems.clone()
         if l.registers.lost { problems.push("the register stack of the x87 unit could not be traced") }
         if changed { problems.push("the jump tables did not settle") }
-        for note in l.notes { if !problems.contains(note) { problems.push(note.clone()) } }
+        let noted: Set<str> = Set.new()
+        for note in problems { noted.insert(note.clone()) }
+        for note in l.notes { if noted.insert(note.clone()) { problems.push(note.clone()) } }
         if l.sets_rounding && l.f.computes_floats() { problems.push("this changes how numbers are rounded, which a compiler does not keep in order with the calculations") }
         for b in unnamed { problems.push("what the switch at the end of block 0x${elf.hex(l.f.blocks[b].addr)} depends on was not found") }
         for at in l.lost_arguments { problems.push("what the call at 0x${elf.hex(at)} passes on the stack was not found") }
+        for c in l.f.calls { if w.may_report(l.f, c) { problems.push("the call at 0x${elf.hex(c.addr)} ends the program if this is `error` of the C library") } }
+        let runs_on = false
+        for b in g.blocks {
+            if !(b.exit is .Stop) || b.is_open || b.count() == 0 { continue }
+            if b.last_call(w.tables) is .Some(to) && w.comes_back(to) {
+                runs_on = true
+                problems.push("the call at the end, before 0x${elf.hex(b.after())}, comes back, and what the code does then is not known")
+            }
+        }
         for at in l.lost_stack { problems.push("the stack pointer moves in a way that was not understood at 0x${elf.hex(at)}") }
         for b in g.blocks {
             if b.count() == 0 { continue }
@@ -602,15 +631,6 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         l.f.jumps = habits.jumps
         l.f.marks_jumps = habits.is_gcc || habits.is_clang
         l.f.tests_last = habits.is_gcc
-        let returns = returns(l.f)
-        if !returns {
-            match w.ending_inside(g, j) {
-                .Ordinary => ()
-                .Waits(more) => return .Waits(more)
-                .Returns(at) => { returns = true; problems.push("the function returns from its own middle after the call at 0x${elf.hex(at)}, which the code below does not show") }
-                .Unknown(at) => { returns = true; problems.push("the call at 0x${elf.hex(at)} goes to the middle of this function, and where that leads was not found: the function may never return") }
-            }
-        }
         let callees = survey.callees.clone()
         for to in w.called_by(l.f) { if !callees.contains(to) { callees.push(to) } }
         let (direct, passed) = l.leaves(.Yes, true)
@@ -625,9 +645,18 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             if n.op == .Phi { for a in l.f.phis[n.imm].args { work.push(a) } }
             if n.op == .Select { work.push(n.b); work.push(n.c) }
         }
-        return .Done(Lifted {
-            f: l.f, slots, kept, float_lead, leaves, may_leave: l.leaves(.Maybe, true).0, ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, popped, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, flagged, moved, variadic, is_addressed, problems, returns,
-            survey, callees, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, hands_over: l.hands_over,
-        })
+        let done = Lifted {
+            f: l.f, slots, kept, float_lead, leaves, may_leave: l.leaves(.Maybe, true).0, ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, popped, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, flagged, moved, variadic, is_addressed, problems,
+            survey, callees, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, hands_over: l.hands_over, is_open: leaves_lifted(g) || runs_on, switches_stack: l.switches_stack(),
+        }
+        if !w.returns(done) {
+            match w.ending_inside(g, j) {
+                .Ordinary => ()
+                .Waits(more) => return .Waits(more)
+                .Returns(at) => { done.returns_inside = true; done.problems.push("the function returns from its own middle after the call at 0x${elf.hex(at)}, which the code below does not show") }
+                .Unknown(at) => { done.returns_inside = true; done.problems.push("the call at 0x${elf.hex(at)} goes to the middle of this function, and where that leads was not found: the function may never return") }
+            }
+        }
+        return .Done(done)
     }
 }
