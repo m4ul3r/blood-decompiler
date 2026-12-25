@@ -110,3 +110,20 @@ KEEP long zero_after_alloca(int n, long a) {
     for (int i = 0; i < count; i++) v[i] = s + i;
     return v[0] ^ v[count - 1];
 }
+
+// Compilers copy the end of such structures with a store that overlaps the one before.
+struct cell { int v[7]; };
+static KEEP long takes_cell(struct cell s, long k) { return s.v[0] + s.v[1] * 3L + s.v[3] * 5L + s.v[4] * 7L + s.v[6] * 11L + k; }
+static long (*volatile with_cell)(struct cell, long) = takes_cell;
+//@ i64 cell_by_value i32* i64
+KEEP long cell_by_value(const int *p, long a) { return with_cell(*(const struct cell *)p, a) ^ with_cell(*(const struct cell *)(p + 1), 5); }
+struct odd { unsigned char v[23]; };
+static KEEP long takes_odd(struct odd s, long k) { return s.v[0] + s.v[8] * 3 + s.v[15] * 5 + s.v[16] * 7 + s.v[21] * 11 + s.v[22] * 13 + k; }
+static long (*volatile with_odd)(struct odd, long) = takes_odd;
+//@ i64 odd_by_value u8* i64
+KEEP long odd_by_value(const unsigned char *p, long a) { return with_odd(*(const struct odd *)p, a) * 3 ^ with_odd(*(const struct odd *)(p + 7), 5); }
+// The result goes on as it is, and no register for numbers is in use.
+static KEEP long takes_both(struct three s, struct cell t, struct three u) { return s.a + s.c * 3 + t.v[0] * 5L + t.v[6] * 7L + u.a * 11 + u.c * 13; }
+static long (*volatile with_both)(struct three, struct cell, struct three) = takes_both;
+//@ i64 both_by_value i64* i64
+KEEP long both_by_value(const long *p, long a) { struct three s = { a, p[1], p[2] ^ a }; return with_both(s, *(const struct cell *)(p + 3), s); }
