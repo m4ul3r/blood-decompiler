@@ -113,9 +113,16 @@ advice. They run on a machine of our own, in a sandbox that `ci/setup-runner.sh`
 workflow run for a fork without reading its changes: it would run on that machine.
 
 `roundtrip.py` tells "partial" (the output admits a gap) from "WRONG" (it looks complete and is
-not). Only the second kind is a bug to chase. `--builds` takes other compilers and options, for
-example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
+not). Only the second kind is a bug to chase. A gap excuses nothing in the functions that are called: if the
+function is right with the original ones, it counts as WRONG. Functions that could not be compared are left out,
+with their names. `--seed` stands for other generated functions and for other inputs of all functions. `--builds`
+takes other compilers and options, for example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
 Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no model.
+
+What these do not cover: `--random` makes functions of integers and one array, without calls, floating point,
+structures, `while` or an early `return`. Two buffers can be equal but never overlap, and a count `n` is 24 at most.
+What the decompiler prints is only compiled with `gcc -O1`. `tests/builtins.c` has the copies and comparisons that
+compilers write out in place of a call, since all originals are built with `-fno-builtin`.
 
 For the arguments of calls on Cortex-M, with `arm-none-eabi-gcc`, Clang and `qemu-arm`:
 
