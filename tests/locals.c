@@ -146,3 +146,50 @@ int fixed_parts(int v, int n) {
 // The address to return to is a value here, although the function also has to keep it for itself.
 //@ i64 knows_its_caller i64
 long knows_its_caller(long v) { struct request r; r.given = v; r.caller = __builtin_return_address(0); answer(&r); return r.answer; }
+
+// A pointer that is a variable itself and leads to the start of an array, whose elements are also used by name.
+//@ i32 writes_first i32 i32
+int writes_first(int a, int b) { int list[4] = {b, a, 5, 9}; int *p = list; *p = a * 7; return list[0] + list[1]; }
+//@ i32 reads_first i32 i32
+int reads_first(int a, int b) { int list[4] = {b, a, 5, 9}; int *p = list; return *p * 3 + list[1]; }
+//@ i32 first_or_other i32 i32 i32*
+int first_or_other(int a, int b, int *q) { int list[4] = {b, a, 5, 9}; int *p = q; if (a > 3) p = list; *p += b; return *p * 3 + list[0] - list[2]; }
+//@ i64 first_wide i64 i64
+int64_t first_wide(int64_t a, int64_t b) { int64_t list[3] = {a, b, 7}; int64_t *p = list; *p ^= b; list[1] += *p; return list[0] * 3 + list[1] + list[2]; }
+//@ i32 two_arrays i32 i32
+int two_arrays(int a, int b) { int x[2] = {a, 1}, y[2] = {b, 2}; int *p = x, *q = y; *p += 5; *q -= *p; return x[0] * 3 + y[0] * 5 + x[1] + y[1]; }
+
+// Pointers into an array that go down from there.
+//@ i64 steps_down_once i64 i64
+int64_t steps_down_once(int64_t a, int64_t b) { int64_t x[2] = {b, a}; int64_t *p = x + 1; *--p ^= 5; for (int i = 0; i < 3; i++) *p += i; return x[1] * 7 + *p; }
+//@ i32 looks_back i32 i32
+int looks_back(int a, int b) { int x[3] = {a, b, 9}; int *p = &x[1]; return p[-1] * 3 + p[1] + x[1]; }
+//@ i32 writes_backwards i32 i32
+int writes_backwards(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = &x[3]; *p-- = 7; *p-- = 8; return x[0] + x[1] * 2 + x[2] * 3 + x[3] * 5; }
+//@ i32 back_by_index i32 i32
+int back_by_index(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 3; p[-(a & 3)] = b * 3; p -= b & 3; *p += 9; return x[0] + x[1] * 2 + x[2] * 3 + x[3] * 5; }
+//@ i32 back_in_structure i32 i32
+int back_in_structure(int a, int b) { struct { int a, b, c; } s = {a, b, 7}; int *p = &s.b; *p = a * 3; p--; *p = b * 5; return s.a + s.b * 3 + s.c * 5; }
+
+// How far down a pointer goes in a loop. Not every comparison is its limit, and a step can go past it.
+//@ i32 post_stop i32 i32
+int post_stop(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 3, s = 0; while (p-- > x + 1) s = s * 3 + *p; *p += 5; return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7; }
+//@ i32 do_down_mid i32 i32
+int do_down_mid(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 3, s = 0; do { p--; s = s * 3 + *p; *p = s; } while (p >= x + 1); return s + x[0] + x[1] * 3; }
+//@ i32 mid_test i32 i32
+int mid_test(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 4, s = 0; for (int i = 0; i < 4; i++) { --p; if (p == x + 2) s += 5; *p += i; } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7; }
+//@ i32 counted_down i32 i32
+int counted_down(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 3, n = 4, s = 0; while (n-- > 0) { if (p == &x[1]) s ^= 9; s = s * 3 + *p--; } return s + x[0] + x[2]; }
+//@ i32 sentinel i32 i32
+int sentinel(int a, int b) { int x[5] = {0, a | 1, b | 1, 4, 5}; int *p = x + 4, s = 0; while (*p) { if (p > x + 3) s++; s = s * 3 + *p; *p-- += 2; } return s + x[1] + x[2] * 3 + x[0]; }
+
+// The comparison is with another variable, with a copy, or with a limit that something else changes.
+__attribute__((noinline)) void lower(int **p, int n) { *p -= n; }
+//@ i32 together_ne i32 i32
+int together_ne(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5, *q = x + 5; while (q != x + 3) { q -= 1; p -= 2; s = s * 3 + *p; *p += 5; } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }
+//@ i32 down_and_up i32 i32
+int down_and_up(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5; int k = a | 1; while (p > x + 1) { p -= 2; s = s * 3 + *p; *p += 5; if (k & 1) { p++; k >>= 1; k &= 0; } } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }
+//@ i32 moved_limit i32 i32
+int moved_limit(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5, *l = x + 2; lower(&l, 2); while (p > l) { --p; s = s * 3 + *p; *p += 5; } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }
+//@ i32 limit_in_loop i32 i32
+int limit_in_loop(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5, *l = x + 2; int n = 0; while (p > l) { --p; s = s * 3 + *p; *p += 5; if (n++ == 1) lower(&l, 2); } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }

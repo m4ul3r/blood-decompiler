@@ -33,7 +33,7 @@ COMPILERS = {"gcc": ["arm-none-eabi-gcc", "-fno-common"], "clang": ["clang", "--
 CROSS = ["arm-none-eabi-gcc", "-mthumb", "-mfloat-abi=soft", "-ffreestanding", "-w"]
 # The original arithmetic wraps, addresses are just numbers, and memory has no types. The two halves of the
 # program are too far apart for a direct call.
-RECOMPILE = CROSS + ["-mcpu=cortex-m4", "-std=gnu17", "-O1", "-fno-builtin", "-mlong-calls", "-fwrapv", "-fno-strict-aliasing"]
+RECOMPILE = CROSS + ["-mcpu=cortex-m4", "-std=gnu17", "-O1", "-fno-builtin", "-mlong-calls", "-fwrapv", "-fno-strict-aliasing", "-fsigned-char", "-ffp-contract=off"]
 RUNNER = pathlib.Path(__file__).with_name("thumb_runner.c")
 
 PRELUDE = r"""

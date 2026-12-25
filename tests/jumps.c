@@ -210,3 +210,109 @@ KEEP i32 rare_cases(u32 word, i32 a) {
     }
     return r * 5 + (word >> 3);
 }
+
+// A table without a check next to one with a check, in both orders. Clang counts the first kind from five entries before
+// its start on i386.
+static __attribute__((noinline)) i32 checked_first(u8 tag, u32 k, i32 a) {
+    switch (k) {
+    case 0: a += 3; break;
+    case 1: a *= 5; break;
+    case 2: a ^= 9; break;
+    case 3: a -= 70; break;
+    case 4: a = ~a; break;
+    case 5: a &= 0x5555; break;
+    case 6: a |= 0x101; break;
+    case 7: a /= 3; break;
+    default: return 7;
+    }
+    warnings++;
+    switch (tag) {
+    case 5: return a * 3;
+    case 6: return a ^ 77;
+    case 7: warnings += 2; return a - 9;
+    case 8: return a >> 2;
+    case 9: return a & 1000;
+    case 10: return ~a;
+    case 11: return a % 11;
+    default: __builtin_unreachable();
+    }
+}
+static __attribute__((noinline)) i32 checked_last(u8 tag, u32 k, i32 a) {
+    switch (tag) {
+    case 5: a += 3; break;
+    case 6: a *= 5; break;
+    case 7: a ^= 9; break;
+    case 8: a -= 70; break;
+    case 9: a = ~a; break;
+    case 10: a &= 0x5555; break;
+    case 11: a |= 0x101; break;
+    default: __builtin_unreachable();
+    }
+    warnings++;
+    switch (k) {
+    case 0: return a * 3;
+    case 1: return a ^ 77;
+    case 2: warnings += 2; return a - 9;
+    case 3: return a >> 2;
+    case 4: return a & 1000;
+    case 5: return ~a;
+    case 6: return a % 11;
+    default: return 5;
+    }
+}
+//@ i32 tables_in_a_row u32 u32 i32
+KEEP i32 tables_in_a_row(u32 tag, u32 k, i32 a) { return checked_first(tag % 7 + 5, k % 10, a) ^ checked_last(tag % 7 + 5, k % 9, a); }
+
+// Two tables without a check. The first ends where the second starts, and nothing else shows that.
+static __attribute__((noinline)) i32 unchecked_twice(u8 first, u8 second, i32 a) {
+    switch (first) {
+    case 0: a ^= 77; break;
+    case 1: a -= 9; break;
+    case 2: a = a * 5 + 1; break;
+    case 3: a /= 7; break;
+    case 4: a = ~a; break;
+    case 5: a &= 1000; break;
+    case 6: a |= 257; break;
+    case 7: a >>= 2; break;
+    default: __builtin_unreachable();
+    }
+    warnings++;
+    switch (second) {
+    case 0: a &= 1000; break;
+    case 1: a |= 257; break;
+    case 2: a /= 7; break;
+    case 3: a -= 9; break;
+    case 4: a *= 3; break;
+    case 5: a += 5; break;
+    case 6: a = ~a; break;
+    case 7: a = -a; break;
+    case 8: a %= 11; break;
+    default: __builtin_unreachable();
+    }
+    warnings++;
+    return a;
+}
+//@ i32 two_without_a_check u32 u32 i32
+KEEP i32 two_without_a_check(u32 k, u32 m, i32 a) { return unchecked_twice(k % 8, m % 9, a); }
+
+// The numbers below 0 are above any limit in a comparison without a sign.
+//@ i32 below_zero u32 u32 i32
+KEEP i32 below_zero(u32 x, u32 y, i32 a) {
+    i32 d = (i32)(x & 7) - (i32)(y & 7);
+    if ((u32)d < 3) return 1;
+    switch (d) {
+    case -7: return a * 3;
+    case -6: return a ^ 77;
+    case -5: return a - 9;
+    case -4: return a & 1000;
+    case -3: return ~a;
+    case -2: return a % 7;
+    case -1: return a + 5;
+    case 3: return a * 7;
+    case 4: return a ^ 99;
+    case 5: return a | 9;
+    case 6: return a & 10;
+    case 7: return -a;
+    default: __builtin_unreachable();
+    }
+}
