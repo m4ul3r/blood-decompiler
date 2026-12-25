@@ -113,9 +113,16 @@ advice. They run on a machine of our own, in a sandbox that `ci/setup-runner.sh`
 workflow run for a fork without reading its changes: it would run on that machine.
 
 `roundtrip.py` tells "partial" (the output admits a gap) from "WRONG" (it looks complete and is
-not). Only the second kind is a bug to chase. `--builds` takes other compilers and options, for
-example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
+not). Only the second kind is a bug to chase. A gap excuses nothing in the functions that are called: if the
+function is right with the original ones, it counts as WRONG. Functions that could not be compared are left out,
+with their names. `--seed` stands for other generated functions and for other inputs of all functions. `--builds`
+takes other compilers and options, for example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
 Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no model.
+
+What these do not cover: `--random` makes functions of integers and one array, without calls, floating point,
+structures, `while` or an early `return`. Two buffers can be equal but never overlap, and a count `n` is 24 at most.
+What the decompiler prints is only compiled with `gcc -O1`. `tests/builtins.c` has the copies and comparisons that
+compilers write out in place of a call, since all originals are built with `-fno-builtin`.
 
 For the arguments of calls on Cortex-M, with `arm-none-eabi-gcc`, Clang and `qemu-arm`:
 
@@ -218,9 +225,9 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
 
 ## Comparing stripped files
 
-Use a separate directory in `target/` per sample. Keep the original as `full` and use `strip --strip-all
--o stripped full` there (the target's `strip` for other architectures). With `pyelftools`, the two
-headless Python APIs, `GHIDRA_INSTALL_DIR` and a build of the revision under test:
+This takes ELF files only. Use a separate directory in `target/` per sample. Keep the original as `full` and
+use `strip --strip-all -o stripped full` there. Other architectures need their own `strip` and `objdump`. With
+`pyelftools`, the two headless Python APIs, `GHIDRA_INSTALL_DIR` and a build of the revision under test:
 
 ```sh
 for tool in bloodcomp ghidra binja; do
@@ -230,7 +237,8 @@ python3 tools/compare/score.py target/bin/* > target/results.csv
 ```
 
 The CSV compares `.text` entries against sized function symbols and instruction boundaries against
-`objdump`. An unmatched start is not necessarily spurious. Signature and text comparisons use only
+`objdump`. An instruction only counts for a tool that found it to be code, which for `bloodcomp` means that it
+lies in a function. An unmatched start is not necessarily spurious. Signature and text comparisons use only
 functions all three rendered. Warnings are tool-specific; neither short output nor a clean listing
 proves correct behavior. For timing and peak memory, run one input per process.
 
@@ -436,6 +444,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
 - i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
+- On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
+  `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
+  pointer, the stack pointer is taken to be where cdecl leaves it. If that is wrong, it does not show.
 - C++ exceptions: landing pads are not connected to the code that throws.
 - Statically linked programs do not rebuild: calls of the functions that their startup code picks (`memcpy` and others
   with several versions) go through `.plt` entries that the unit does not define.
