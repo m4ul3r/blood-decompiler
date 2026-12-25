@@ -321,6 +321,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   can also be that of a parameter, as in `f(int a, int b) { g(&b); }`, and on i386 no prologue tells them apart. It counts
   as a list if the function goes through it in a loop or stores the address, if callers pass more words than it uses by
   themselves, or if it saves registers that it has no other use for (`find_variadic_in_a_row`).
+- Where a function hands on its last named argument together with that list, the former counts as a format
+  (`forwards_rest`). In output for reading, it then says what each call passes, also if its text only shows in the
+  finished function (`World.find_formats`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
+  guess: nothing says how many words it takes. So such calls can still show words that are no arguments.
+- What a call left in a register is no result if it only fills the stack before another call for i386, or the rest of a
+  register of which a part is new (`World.is_used_here`).
 - Under AAPCS32, a number of 64 bits starts at an even register or word, and the one before that may never be
   set. The arguments of a call only go on after it if the code stored more for this very call
   (`Outgoing.stored`), because what earlier calls got is still on the stack.
