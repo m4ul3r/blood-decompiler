@@ -225,6 +225,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the stack. Otherwise it is a part that GCC moved away (`.cold`): a jump there leaves the stack as it is. If nothing
   refers to the code at all, it has to be at a multiple of 16 behind filler, of the kind that the program has between
   its functions, with no jump through a table before it.
+- Processors without long branches (`has_long`, Cortex-M0) use `bl` for jumps that go far, after a function has saved
+  `lr`. The target is a label if the code there takes more from the stack than it put there (`lift.is_part_arm32`).
+  Never take a function for one, or the code after each call of it is lost without a note: data behind a call that
+  never returns can decode as such code, so one path that leaves the stack as it was is enough to keep it a function.
+  What is found changes what else counts as code, so `find_modes` searches again until there are no more labels, up to
+  five times. `Image.far_jumps` has the jumps.
 - The x87 register stack is resolved while lifting, so `st(i)` is an ordinary variable. The control
   word is followed through loops; where it stays unknown, the instruction has no model.
 - `abi.Convention` says how the machines differ: registers, what calls keep, where arguments go. Code
