@@ -251,6 +251,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - The output must never be silently wrong. What has no model prints as `UNMODELLED("...")`, which
   stops the program, and what cannot be traced as `UNDEFINED` or a `// Note:`. Arguments and results
   too many are harmless, missing ones are not.
+- Where the code goes on in something that the graph does not have (`Graph.gap_behind`: an instruction that cannot be decoded, the
+  end of the function, a jump to nowhere), the block ends with an `UNMODELLED`, too. A note alone would let the program run on.
 - A flag has a value only if the processor's manual defines it after the instruction. The parity after `andn`, `blsr`,
   `blsi`, `blsmsk` and `bzhi`, sign and parity after `bextr`, `bsf`, `bsr`, `tzcnt` and `lzcnt`, and everything but
   carry and zero after `bt` and its relatives are not traced, even where one processor sets them in a known way:
