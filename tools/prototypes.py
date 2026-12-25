@@ -166,8 +166,13 @@ ARM32_ONLY = {"__aeabi_memcpy": "v p p u", "__aeabi_memcpy4": "v p p u", "__aeab
               "_Znwj": "p u", "_Znaj": "p u", "_ZdlPvj": "v p u", "_ZdaPvj": "v p u", "_ZnwjRKSt9nothrow_t": "p u p", "_ZnajRKSt9nothrow_t": "p u p",
               "__cxa_end_cleanup": "v", "__cxa_type_match": "i p p i p"}
 
+# The same for i386, where compilers have functions of their own for numbers of 64 bits.
+I386_ONLY = {"__divdi3": "l l l", "__moddi3": "l l l", "__udivdi3": "z z z", "__umoddi3": "z z z", "__divmoddi4": "l l l p", "__udivmoddi4": "z z z p", "__popcountsi2": "i u",
+             "__popcountdi2": "i z", "__clzdi2": "i z", "__ctzdi2": "i z", "__ffsdi2": "i l", "_Znwj": "p u", "_Znaj": "p u", "_ZdlPvj": "v p u", "_ZdaPvj": "v p u",
+             "_ZnwjRKSt9nothrow_t": "p u p", "_ZnajRKSt9nothrow_t": "p u p", "__cxa_type_match": "i p p i p"}
+
 # The same as `CLASSIFY` without the C++ library, which few systems have for other machines.
-CLASSIFY_ARM32 = r"""
+CLASSIFY_NARROW = r"""
 #include <type_traits>
 template <class T, bool R> const char *letter() {
     using U = std::remove_cv_t<T>;
@@ -175,7 +180,7 @@ template <class T, bool R> const char *letter() {
     else if constexpr (std::is_same_v<U, const char *> && !R) return "s";
     else if constexpr (std::is_pointer_v<U> || std::is_reference_v<T> || std::is_null_pointer_v<U> || std::is_same_v<U, __builtin_va_list>) return "p";
     else if constexpr (std::is_same_v<U, float>) return "f";
-    else if constexpr (std::is_same_v<U, double> || std::is_same_v<U, long double>) return "d";
+    else if constexpr (std::is_same_v<U, double> || std::is_same_v<U, long double>) return sizeof(U) == 8 ? "d" : "D";
     else if constexpr (std::is_integral_v<U> || std::is_enum_v<U>) {
         if (sizeof(U) == 1 && R) return "b";
         bool is_signed = (U)-1 < (U)0;
@@ -193,19 +198,28 @@ template <class R, class... A> struct Signature<R(A..., ...) noexcept> { static 
 """
 
 
-def narrow(signature):
-    """What a signature for 64-bit machines says where a word has 32 bits, if its types are the usual ones."""
-    return signature.replace("l", "i").replace("z", "u").replace("D", "d")
+class Narrow:
+    """A machine whose words have 32 bits: how to build and run programs for it, and what its functions of 64-bit
+    machines look like if their types are the usual ones."""
+    def __init__(self, target, gcc, run, readelf, relocation, long_double, only):
+        self.target, self.gcc, self.run, self.readelf, self.relocation, self.long_double, self.only = target, gcc, run, readelf, relocation, long_double, only
+
+    def narrow(self, signature):
+        return signature.replace("l", "i").replace("z", "u").replace("D", self.long_double)
 
 
-def signatures_arm32(names, defines, includes, d):
-    """The signatures of `names` on 32-bit ARM."""
+ARM32 = Narrow("--target=arm-linux-gnueabihf", ["arm-linux-gnueabihf-gcc"], ["qemu-arm"], "arm-linux-gnueabihf-readelf", "R_ARM_ABS32", "d", ARM32_ONLY)
+I386 = Narrow("-m32", ["gcc", "-m32"], [], "readelf", "R_386_32", "D", I386_ONLY)
+
+
+def signatures_narrow(machine, names, defines, includes, d):
+    """The signatures of `names` on `machine`."""
     version = subprocess.run(["g++", "-dumpversion"], capture_output=True, text=True, check=True).stdout.strip().split(".")[0]
-    clang = ["clang++", "--target=arm-linux-gnueabihf", "-nostdinc++", "-isystem", f"/usr/include/c++/{version}", "-isystem", f"/usr/include/x86_64-linux-gnu/c++/{version}"]
+    clang = ["clang++", machine.target, "-nostdinc++", "-isystem", f"/usr/include/c++/{version}", "-isystem", f"/usr/include/x86_64-linux-gnu/c++/{version}"]
     left = names
     while True:
         body = "\n".join(f"#undef {n}" for n in left) + "\nint main() {\n" + "\n".join(f"show({n});" for n in left) + "\n}\n"
-        source = defines + "#include <stdio.h>\n" + includes + CLASSIFY_ARM32
+        source = defines + "#include <stdio.h>\n" + includes + CLASSIFY_NARROW
         open(f"{d}/c.cc", "w").write(source + body)
         done = subprocess.run([*clang, "-std=c++17", "-O1", "-w", "-ferror-limit=0", "-fno-exceptions", "-fno-rtti", "-c", "-o", f"{d}/c.o", f"{d}/c.cc"], capture_output=True, text=True)
         first = (source + body).split("\n").index("int main() {") + 2
@@ -215,33 +229,33 @@ def signatures_arm32(names, defines, includes, d):
         left = [n for n in left if n not in bad]
     if done.returncode != 0:
         sys.exit(done.stderr[:2000])
-    subprocess.run(["arm-linux-gnueabihf-gcc", "-static", "-o", f"{d}/c", f"{d}/c.o"], check=True)
-    return dict(line.split("\t") for line in subprocess.run(["qemu-arm", f"{d}/c"], capture_output=True, text=True, check=True).stdout.splitlines())
+    subprocess.run([*machine.gcc, "-static", "-o", f"{d}/c", f"{d}/c.o"], check=True)
+    return dict(line.split("\t") for line in subprocess.run([*machine.run, f"{d}/c"], capture_output=True, text=True, check=True).stdout.splitlines())
 
 
-def names_in_files(names, defines, includes, d):
+def names_in_files(machine, names, defines, includes, d):
     """What the linker knows `names` as, for those that a header renames."""
     open(f"{d}/n.c", "w").write(defines + includes + "\n".join(f"#undef {n}" for n in names) + "\nvoid *const all[] = {" + ", ".join(f"(void *){n}" for n in names) + "};\n")
-    subprocess.run(["arm-linux-gnueabihf-gcc", "-w", "-c", "-o", f"{d}/n.o", f"{d}/n.c"], check=True)
-    lines = subprocess.run(["arm-linux-gnueabihf-readelf", "-rW", f"{d}/n.o"], capture_output=True, text=True, check=True).stdout.splitlines()
-    symbols = [line.split()[-1] for line in lines if "R_ARM_ABS32" in line]
+    subprocess.run([*machine.gcc, "-fno-pic", "-w", "-c", "-o", f"{d}/n.o", f"{d}/n.c"], check=True)
+    lines = subprocess.run([machine.readelf, "-rW", f"{d}/n.o"], capture_output=True, text=True, check=True).stdout.splitlines()
+    symbols = [line.split()[-1] for line in lines if machine.relocation + " " in line]
     return {n: s for n, s in zip(names, symbols, strict=True) if n != s}
 
 
-def arm32(wide, includes, d):
-    """The functions of 32-bit ARM whose signature is not `narrow` of the one that they have in `wide`."""
+def different(machine, wide, includes, d):
+    """The functions of `machine` whose signature is not `narrow` of the one that they have in `wide`."""
     names = sorted(n for n in wide if n not in OVERLOADED and n not in UNDECLARED and not n.startswith("__isoc"))
-    found = signatures_arm32(names, DEFINES, includes, d)
+    found = signatures_narrow(machine, names, DEFINES, includes, d)
     # Programs that count seconds in 64 bits use other functions, which the headers give the same names.
     large = DEFINES + "#define _FILE_OFFSET_BITS 64\n#define _TIME_BITS 64\n"
-    later = signatures_arm32(names, large, includes, d)
-    for name, symbol in names_in_files(sorted(later), large, includes, d).items():
+    later = signatures_narrow(machine, names, large, includes, d)
+    for name, symbol in names_in_files(machine, sorted(later), large, includes, d).items():
         found.setdefault(symbol, later[name])
     out = {}
     for name, signature in finished(found).items():
-        if signature != narrow(wide.get(name, "")):
+        if signature != machine.narrow(wide.get(name, "")):
             out[name] = signature
-    out.update(ARM32_ONLY)
+    out.update(machine.only)
     return out
 
 
@@ -313,7 +327,8 @@ def main():
         found.update(OVERLOADED)
         found.update(UNDECLARED)
         found = finished(found)
-        other = arm32(found, includes, d)
+        other = different(ARM32, found, includes, d)
+        i386 = different(I386, found, includes, d)
     pointees.update({name: text.split() for name, text in POINTEES.items()})
     for name in list(pointees):
         for prefix in ("__isoc23_", "__isoc99_"):
@@ -325,7 +340,9 @@ def main():
         write_pointees(out, {n: p for n, p in pointees.items() if n in found}, c_names(includes, sizes), sizes)
         out.write("\n/// The ones that 32-bit ARM has, or that are not the same there with 32 bits for each `long`.\npriv const LIBRARY_ARM32: str = r#\"\n")
         out.write(table(other) + "\n\"#\n")
-    print(f"{len(found)} functions, {len(other)} of their own for 32-bit ARM")
+        out.write("\n/// The same for i386, where a `long double` has 80 bits.\npriv const LIBRARY_I386: str = r#\"\n")
+        out.write(table(i386) + "\n\"#\n")
+    print(f"{len(found)} functions, {len(other)} of their own for 32-bit ARM, {len(i386)} for i386")
 
 
 main()
