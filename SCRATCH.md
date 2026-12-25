@@ -386,7 +386,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   returns, in a jump to one, in an instruction that stops (`hlt`, `ud2`, `brk`, and for x86-64 the system calls `exit`, `exit_group` and
   `rt_sigreturn`), or in a loop without a way out (`lift.returns`, `World.stops`). A way out through code that was not
   lifted may return: a jump that nobody could follow, an instruction that cannot be decoded, a branch or a case of a
-  switch that leads out of what the function has (`cfg.Block.is_open`, `lift.leaves_lifted`). To take such a function
+  switch that leads out of what the function has (`cfg.Block.is_open`, `lift.leaves_lifted`), a far jump, or a far or
+  interrupt return, since the address that it takes from the stack can be the caller's (`cfg.Block.leads_away`). To take such a function
   for one that never returns ends each of its callers at the call, without a note. A function that takes the stack
   pointer from memory elsewhere on every way out does not return to its caller either (`Lifter.switches_stack`), as
   `longjmp`, unless it keeps the place of its own stack, as a switch between threads does, or takes its way back along.
