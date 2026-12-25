@@ -41,6 +41,8 @@ pub struct Lifted {
     /// See `Lifter.moved`.
     pub moved: Set<u32>
     pub variadic: Option<Variadic>
+    /// See `World.registers_of`. It is filled in before anything looks at the result.
+    registers: u32
     /// It hands out the address of an argument, and how much callers pass shows what is there.
     is_addressed: bool
     pub problems: Vec<str>
@@ -99,7 +101,7 @@ priv fn Lifter.insn(mut l: Lifter, w: World, i: x86.Insn) {
 priv fn Lifter.plain_insn(mut l: Lifter, w: World, i: x86.Insn, name: str) {
     // Masks, rounding modes and 512 bits have no model, and the name does not show them.
     if i.evex.is_some() { l.unmodelled(w, i); return }
-    let moves_stack = gpr64(i.operands[0]) is .Some(4) && i.count == 2 && name != "cmp" && name != "test"
+    let moves_stack = i386_stack_reg(i.operands[0]) && i.count == 2 && name != "cmp" && name != "test"
     let before = if moves_stack { l.read(x86.RSP.to_u32()) } else { ir.NONE }
     if moves_stack && name == "and" && l.align_stack(i, before) { return }
     if i.lock || (name == "xchg" && i.operands[0] is .Mem(_)) { if !l.atomic(w, i, name) { l.unmodelled(w, i) }; return }
@@ -152,20 +154,23 @@ priv fn lifting_order(g: cfg.Graph) -> Vec<u32> {
     let .Some(first) = g.index.get_cloned(g.entry) else { return post }
     let seen: Vec<bool> = Vec.filled(g.blocks.len(), false)
     let stack: Vec<(u32, u64)> = [(first, 0)]
+    // The targets of each block on the stack.
+    let targets: Vec<Vec<u64>> = [g.blocks[first].exit.targets()]
     seen[first] = true
     while stack.len() > 0 {
         let top = stack.len() - 1
         let (block, at) = stack[top]
-        let targets = g.blocks[block].exit.targets()
-        if at >= targets.len() {
+        if at >= targets[top].len() {
             post.push(block)
             stack.truncate(top)
+            targets.truncate(top)
             continue
         }
         stack[top] = (block, at + 1)
-        if g.index.get_cloned(targets[at]) is .Some(next) && !seen[next] {
+        if g.index.get_cloned(targets[top][at]) is .Some(next) && !seen[next] {
             seen[next] = true
             stack.push((next, 0))
+            targets.push(g.blocks[next].exit.targets())
         }
     }
     post.reverse()
@@ -452,6 +457,7 @@ priv const MOST_ROUNDS_OF_JUMPS: u64 = 24
 priv fn World.graph(w: World, f: elf.Function, j: Jumps) -> cfg.Graph {
     let g = cfg.build(w.image, w.tables, f, w.stops, j.hints)
     skip_probes(w.tables, mut g)
+    skip_probes_arm64(mut g)
     w.check_run_ons(mut g)
     g
 }
@@ -506,6 +512,8 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
     let round: u64 = 0
     loop {
         round += 1
+        // With more code, a call can have another format.
+        j.calls = Map.new()
         let g = w.graph(f, j)
         let survey = w.survey(g)
         let unknown = [to for to in survey.callees if w.unstudied(to) is .Some(_)]
@@ -538,7 +546,12 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             let kept = drop_aliased(w.convention, l.f, slots, l.private)
             // The other way round, pointers that were kept in slots may turn out to go nowhere else.
             let more = if rounds < 3 { find_slots(w, l.f, slots, l.private) } else { [] }
-            if kept.len() == slots.len() && more.len() == 0 { break }
+            if kept.len() == slots.len() && more.len() == 0 {
+                // A format can show only now, in a register that keeps it across blocks. On i386, that is also what says how
+                // many words each argument has, and then other places on the stack belong together.
+                if w.convention.style != .Cdecl || j.calls.len() > 0 || !w.find_formats(l, mut j) { break }
+                continue
+            }
             slots = kept
             for s in more { slots.push(s) }
             rounds += 1
@@ -568,6 +581,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         if w.convention.style != .Aapcs32 { narrow_float_results(mut l.f) }
         l.check_stack()
         merge_arrays(mut l.f)
+        l.check_arrays()
         let lowest = make_room_below(mut l.f, l.convention.stack_pointer)
         if lowest < l.deepest { l.deepest = lowest }
         if (w.image.machine != .X86 && w.image.machine != .I386) || w.convention.style == .Windows { make_room_above(mut l.f) }
@@ -627,7 +641,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         if is_plain && !as_written { is_plain = loops_on_stack(l.f) ?? is_reloading }
         let ends_empty = l.wiped || ends_idle(w, g) || (is_plain && l.skips_result())
         let popped: Set<u32> = Set.new()
-        for id in l.popped.items_view() { popped.insert(l.f.resolve(id)) }
+        for id in l.popped.items_view() { if l.f.nodes[id].op != .Phi || l.f.node(id).op == .Input { popped.insert(l.f.resolve(id)) } }
         let flagged: Set<u32> = Set.new()
         for id in l.flagged.items_view() { flagged.insert(l.f.bare(id)) }
         let moved: Set<u32> = Set.new()
@@ -654,7 +668,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let unmodelled = l.f.inputs_of(l.unmodelled_reads)
         return .Done(Lifted {
             f: l.f, unmodelled, slots, kept, float_lead, leaves, may_leave: l.leaves(.Maybe, true).0, ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, popped, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, flagged, moved, variadic, is_addressed, problems,
-            survey, callees, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, hands_over: l.hands_over, is_open: leaves_lifted(g) || runs_on, switches_stack: l.switches_stack(),
+            survey, callees, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, hands_over: l.hands_over, is_open: leaves_lifted(g) || runs_on, switches_stack: l.switches_stack(), registers: 0,
         })
     }
 }
