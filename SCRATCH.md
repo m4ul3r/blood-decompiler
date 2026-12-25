@@ -84,6 +84,7 @@ tools/roundtrip.py --readable target/bloodcomp tests/*.c        # the same for `
 tools/roundtrip.py --random 150 --seed 1 target/bloodcomp       # the same on generated functions
 tools/roundtrip.py --interfaces 200 --seed 1 target/bloodcomp   # functions that hand each other small structures
 tools/instructions.py > i.c && tools/roundtrip.py --partial target/bloodcomp i.c   # every vector instruction (--integer: the others)
+tools/instructions.py --integer --undefined > i.c && tools/roundtrip.py target/bloodcomp i.c   # also the flags that the manual leaves undefined: none may be WRONG
 tools/libm.py target/bloodcomp                                  # the math library, bit by bit
 tools/rebuild.py target/bloodcomp /usr/bin/xxd -o /tmp/xxd --run 'xxd /etc/hostname'
 tools/check_helpers.py                                        # each helper compiles without the others
@@ -237,6 +238,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - The output must never be silently wrong. What has no model prints as `UNMODELLED("...")`, which
   stops the program, and what cannot be traced as `UNDEFINED` or a `// Note:`. Arguments and results
   too many are harmless, missing ones are not.
+- A flag has a value only if the processor's manual defines it after the instruction. The parity after `andn`, `blsr`,
+  `blsi`, `blsmsk` and `bzhi`, sign and parity after `bextr`, `bsf`, `bsr`, `tzcnt` and `lzcnt`, and everything but
+  carry and zero after `bt` and its relatives are not traced, even where one processor sets them in a known way:
+  another one does not.
 - `decompile` is for reading and may guess that data is text. `unit` is exact: it keeps data byte for
   byte, in assembly, with labels, and leaves in `rax` what the original does.
 - `unit` declares everything it reads through pointers `volatile` and keeps loads in their order
