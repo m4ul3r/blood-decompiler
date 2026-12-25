@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 
-TOOLS = {62: "", 183: "aarch64-linux-gnu-", 40: "arm-none-eabi-"}
+TOOLS = {62: "", 3: "", 183: "aarch64-linux-gnu-", 40: "arm-none-eabi-"}
 
 
 def run(*command):
