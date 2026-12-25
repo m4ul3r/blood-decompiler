@@ -6,6 +6,9 @@
 It has what other tests lack: functions with `float`, `double` and `long double` results that call each
 other, variants that are picked when the library is loaded, `errno`, and old symbol versions. Each
 function runs in a process of its own. One that has instructions without a model ends with SIGILL.
+
+Python cannot call functions that take or return a `_Complex long double`, whose two parts come back on the
+register stack of the x87 unit. A small C program calls those.
 """
 import ctypes
 import math
@@ -25,6 +28,35 @@ fmaxmag fminmag""".split())
 TYPES = {"": (ctypes.c_double, 8), "f": (ctypes.c_float, 4), "l": (ctypes.c_longdouble, 10)}
 SPECIAL = [0.0, -0.0, 1.0, -1.0, 0.5, 2.0, 1e-300, 1e300, 5e-324, math.inf, -math.inf, math.nan, math.pi, 1e-10, 1e10, 709.0, -745.0, 3.0, 0.1, 1e22]
 CALLS = 400
+# Those with a `_Complex long double`: how many they take, and whether the result is one as well.
+COMPLEX = {name + "l": (1, True) for name in "cacos cacosh casin casinh catan catanh ccos ccosh cexp clog clog10 conj cproj csin csinh csqrt ctan ctanh".split()}
+COMPLEX.update({name + "l": (1, False) for name in "cabs carg cimag creal".split()}, cpowl=(2, True))
+CALLER = r"""
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+typedef _Complex long double both;
+static void show(long double v) {
+    unsigned char bytes[16];
+    memcpy(bytes, &v, 10);
+    if (v != v) printf("nan"); else for (int i = 0; i < 10; i++) printf("%02x", bytes[i]);
+}
+int main(int argc, char **argv) {
+    void *library = dlopen(argv[1], RTLD_NOW), *f = library ? dlsym(library, argv[2]) : 0;
+    int count = argv[3][0] - '0', is_complex = argv[3][1] == 'c';
+    double v[4] = {0};
+    if (!f) { fprintf(stderr, "undefined symbol: %s\n", argv[2]); return 1; }
+    while (scanf("%la %la", &v[0], &v[1]) == 2 && (count == 1 || scanf("%la %la", &v[2], &v[3]) == 2)) {
+        both a = __builtin_complex((long double)v[0], (long double)v[1]), b = __builtin_complex((long double)v[2], (long double)v[3]);
+        if (is_complex) {
+            both r = count == 2 ? ((both (*)(both, both))f)(a, b) : ((both (*)(both))f)(a);
+            show(__real__ r); printf(" "); show(__imag__ r);
+        } else show(((long double (*)(both))f)(a));
+        printf("\n");
+    }
+    return 0;
+}
+"""
 
 
 def signature(name):
@@ -66,12 +98,20 @@ def results(library, name):
         print(values, v if result in (ctypes.c_int, ctypes.c_long) else "nan" if v != v else bytes(result(v))[:size].hex())
 
 
-def run(library, name):
+def run(library, name, caller):
+    command, given = [sys.executable, __file__, "--call", library, name], None
+    if name in COMPLEX:
+        count, is_complex = COMPLEX[name]
+        r = random.Random(name)
+        values = [[argument(ctypes.c_longdouble, r) for _ in range(2 * count)] for _ in range(CALLS)]
+        command, given = [caller, library, name, f"{count}{'c' if is_complex else 'r'}"], "".join(" ".join(v.hex() for v in line) + "\n" for line in values)
     try:
-        done = subprocess.run([sys.executable, __file__, "--call", library, name], capture_output=True, text=True, timeout=120)
+        done = subprocess.run(command, input=given, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
         return "did not finish"
-    return done.stdout if done.returncode == 0 else f"ended with {done.returncode} {done.stderr.strip()[-80:]}"
+    if done.returncode:
+        return f"ended with {done.returncode} {done.stderr.strip()[-80:]}"
+    return done.stdout if given is None else "".join(f"{a} {b}\n" for a, b in zip(values, done.stdout.splitlines()))
 
 
 def main():
@@ -80,14 +120,17 @@ def main():
     tool = os.path.abspath(sys.argv[1])
     original = sys.argv[2] if len(sys.argv) > 2 else "/usr/lib/x86_64-linux-gnu/libm.so.6"
     listed = subprocess.run(["nm", "-D", "--defined-only", original], capture_output=True, text=True).stdout
-    names = sorted({n for n in (line.split()[-1].split("@")[0] for line in listed.splitlines()) if signature(n)})
+    names = sorted({n for n in (line.split()[-1].split("@")[0] for line in listed.splitlines()) if signature(n) or n in COMPLEX})
     with tempfile.TemporaryDirectory() as place:
-        source, rebuilt = os.path.join(place, "libm.c"), os.path.join(place, "libm.so")
+        source, rebuilt, caller = os.path.join(place, "libm.c"), os.path.join(place, "libm.so"), os.path.join(place, "caller")
+        with open(caller + ".c", "w") as out:
+            out.write(CALLER)
+        subprocess.run(["gcc", "-O1", "-o", caller, caller + ".c", "-ldl"], check=True)
         with open(source, "w") as out:
             subprocess.run([tool, "unit", original], stdout=out, check=True)
         subprocess.run(["gcc", *FLAGS, "-o", rebuilt, source], check=True)
         with ThreadPoolExecutor(8) as pool:
-            pairs = list(pool.map(lambda n: (n, run(original, n), run(rebuilt, n)), names))
+            pairs = list(pool.map(lambda n: (n, run(original, n, caller), run(rebuilt, n, caller)), names))
     different = 0
     for name, want, got in pairs:
         # Some old names are only there for programs that were linked against them.
