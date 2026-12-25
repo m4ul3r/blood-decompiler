@@ -453,7 +453,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - DWARF is only read from C units in the file itself. Compressed sections, split DWARF, type units, C++ and other
   languages, types in another unit (GCC's `-flto`) and functions in several pieces are left out, and so are functions
   with a pointer to a function, a union or an enum without a name in the prototype. One line on standard error counts
-  what was left out, for each reason (`Info.notice`). A field that cannot be read is only a gap in its record.
+  what was left out, for each reason (`Info.notice`). It says nothing about fields, which are gaps in their record,
+  prototypes of imports, copies that the compiler made of a function (`.constprop`), or debug files elsewhere.
 - No separate dSYM, legacy PDB or OMAP address translation. Public symbols
   and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
