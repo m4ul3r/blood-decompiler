@@ -35,6 +35,71 @@ pub fn Lifter.read_memory(mut l: Lifter, w: World, addr: u32, bits: u8) -> u32 {
     l.load(addr, bits)
 }
 
+/// What `bsf` or `bsr` leaves for the source `a`. If that is zero, as `empty` says, the register stays as it was. Clang
+/// and rustc put the answer for zero there first, while GCC tests for zero itself.
+priv fn Lifter.kept_without_bits(mut l: Lifter, w: World, i: x86.Insn, a: u32, empty: u32, found: u32) -> u32 {
+    let known = l.f.known_at(l.block)
+    if l.f.is_set(known, a) { return found }
+    let .Reg(r) = i.operands[0] else { return found }
+    let held = l.read_in(l.block, r.num.to_u32())
+    // GCC and Clang use `bsr` for `__builtin_clz(x)`, whose result for zero is undefined in C. Then whatever the register
+    // had is just left over. To trace that to a caller or a call would make parameters and results of what nobody passes
+    // on, and C says the same about it: the result for zero is unknown.
+    if l.is_unset(held) || !l.origin_of(held, r.num.to_u64()).0 { return found }
+    // The upper half only matters if there is something. Some older processors clear it.
+    let size = if r.size == 4 && (l.f.possible_bits(held, 6) >> 32) != 0 { l.convention.word } else { r.size * 8 }
+    let old = l.f.trunc(size, held)
+    let found = l.f.zext(size, found)
+    if l.f.as_const(empty) is .Some(_) { return l.f.select(empty, old, found) }
+    // Elsewhere, the same question may be open.
+    let asked = l.f.fresh(l.f.node(empty))
+    l.scans.insert(asked, Scan { block: l.block, source: a, empty, held, register: r.num.to_u64(), is_new: l.unread[r.num] })
+    l.f.select(asked, old, found)
+}
+
+/// Decides for each bit scan whether what the register had before can be left. In a loop, what leads back to its start
+/// only shows once all of it is lifted.
+fn Lifter.decide_scans(mut l: Lifter, w: World) {
+    for asked in l.scans.keys_view().to_vec() {
+        let s = l.scans.get_cloned(asked) ?? continue
+        let (is_here, has_number) = l.origin_of(s.held, s.register)
+        // For reading, something that the code computed only counts if nothing else has looked at it in this block. A number
+        // always does: nothing else would have put it there.
+        let counts = is_here && (w.is_exact || s.is_new || has_number)
+        let answer = if !counts || l.f.is_set_in(s.block, s.source, mut Set.new()) { l.f.constant(1, 0) } else { s.empty }
+        l.f.replace(asked, answer)
+    }
+}
+
+/// Whether the function itself has put `id` in register `own`, whatever way it came there, and whether some way has a
+/// number for it. While a loop is still being lifted, this only knows about the ways that are there already.
+priv fn Lifter.origin_of(l: Lifter, id: u32, own: u64) -> (bool, bool) {
+    let f = l.f
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    let has_number = false
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Undef | .Call | .CallExtra => return (false, false)
+            .Input if n.imm == own => return (false, false)
+            .Const | .Address => has_number = true
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Select => {
+                // What another bit scan leaves for zero is only there if the function has put it there.
+                let is_dropped = l.scans.contains(f.resolve(n.a)) || f.is_const(n.a, 0)
+                if !is_dropped { work.push(n.b) }
+                work.push(n.c)
+            }
+            .Zext | .Sext | .Trunc => work.push(n.a)
+            _ => ()
+        }
+    }
+    (true, has_number)
+}
+
 /// An immediate can name an address at word width. On x86-64, moving it to
 /// the lower half of a register also clears the rest.
 priv fn loads_address(w: World, i: x86.Insn) -> bool {
@@ -165,7 +230,7 @@ priv fn Lifter.lift_shift(mut l: Lifter, w: World, i: x86.Insn, op: ir.Op) {
     let limit_node = l.f.constant(8, limit)
     let low = l.f.bin(.And, 8, raw, limit_node)
     if l.f.as_const(low) is .Some(n) {
-        if n == 0 { return }
+        if n == 0 { l.write_back(i, to); return }
         let count = l.f.constant(bits, if op == .Rol || op == .Ror { n % bits.to_u64() } else { n })
         let r = if n >= bits.to_u64() && (op == .Shl || op == .Shr) { l.f.constant(bits, 0) } else { l.f.bin(op, bits, a, count) }
         l.put(i, to, r)
@@ -218,6 +283,12 @@ priv fn Lifter.lift_shift(mut l: Lifter, w: World, i: x86.Insn, op: ir.Op) {
         l.set_flags(flags)
     }
     l.keep_flags_if(nothing, old)
+}
+
+/// A shift by no places leaves the operand and the flags alone. But it writes the operand all the same, and writing 32
+/// bits of a register clears the rest of it.
+priv fn Lifter.write_back(mut l: Lifter, i: x86.Insn, to: x86.Operand) {
+    if to is .Reg(r) && r.size == 4 && l.convention.word == 64 { let value = l.reg(r); l.put(i, to, value) }
 }
 
 /// A rotation changes only carry, which is the bit that went around last, and overflow, which is defined
@@ -298,7 +369,7 @@ priv fn Lifter.rotate_with_carry(mut l: Lifter, w: World, i: x86.Insn, left: boo
     let .Imm { value, .. } = i.operands[1] else { return false }
     let n = value.to_u64() & (if bits == 64 { 63 } else { 31 })
     if bits < 32 { n %= bits.to_u64() + 1 }
-    if n == 0 { return true }
+    if n == 0 { l.write_back(i, to); return true }
     let a = l.get(w, i, to)
     let old = l.carry()
     let carry = l.f.zext(bits, old)
@@ -563,7 +634,7 @@ pub fn Lifter.call_helper(mut l: Lifter, name: str, args: Vec<u32>) -> u32 {
     l.typed_helper(name, args, 64)
 }
 
-priv fn Lifter.typed_helper(mut l: Lifter, name: str, args: Vec<u32>, bits: u8) -> u32 {
+fn Lifter.typed_helper(mut l: Lifter, name: str, args: Vec<u32>, bits: u8) -> u32 {
     let index = l.f.calls.len()
     let node = l.f.fresh(ir.Node { op: .Call, bits, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: index })
     let helper = l.f.asms.len().to_u32()
@@ -842,6 +913,7 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
                     let leading = l.f.bin(.Sub, bits, last, found)
                     l.f.select(empty, width, leading)
                 }
+                "bsf" | "bsr" => l.kept_without_bits(w, i, a, empty, found)
                 _ => found
             }
             if name == "popcnt" {
@@ -964,7 +1036,9 @@ pub fn Lifter.grow_stack(mut l: Lifter, before: u32, addr: u64) {
     if l.f.spilled(now) is .Some(top) && l.f.node(top).op == .Frame { l.write(l.convention.stack_pointer, top); return }
     let size = l.f.bin(.Sub, l.convention.word, before, now)
     if l.f.reaches(size, now) || l.f.mentions_frame(size) { l.lost_stack.push(addr); return }
+    let is_foreign = l.f.is_foreign(now)
     let array = l.typed_helper("__builtin_alloca", [size], l.convention.word)
+    if is_foreign { l.foreign_tops.push(array) }
     l.arrays.push(array)
     if !l.moves_up(now) { l.lost_stack.push(addr) }
     // Copies of the new stack pointer are pointers to the array. Another path may make room for its

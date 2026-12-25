@@ -17,7 +17,7 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-FLAGS = ["-O1", "-w", "-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing", "-shared", "-fPIC", "-Wl,-Bsymbolic"]
+FLAGS = ["-O1", "-w", "-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing", "-fno-builtin", "-shared", "-fPIC", "-Wl,-Bsymbolic"]
 ONE = set("""acos acosh asin asinh atan atanh cbrt ceil cos cosh erf erfc exp exp10 exp2 expm1 fabs floor j0 j1 lgamma log log10 log1p log2
 logb nearbyint rint round roundeven sin sinh sqrt tan tanh tgamma trunc y0 y1 gamma significand""".split())
 TWO = set("""atan2 copysign drem fdim fmax fmin fmod hypot nextafter pow remainder scalb fmaximum fminimum fmaximum_num fminimum_num
