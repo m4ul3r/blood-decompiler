@@ -294,3 +294,25 @@ static __attribute__((noinline)) i32 unchecked_twice(u8 first, u8 second, i32 a)
 }
 //@ i32 two_without_a_check u32 u32 i32
 KEEP i32 two_without_a_check(u32 k, u32 m, i32 a) { return unchecked_twice(k % 8, m % 9, a); }
+
+// The numbers below 0 are above any limit in a comparison without a sign.
+//@ i32 below_zero u32 u32 i32
+KEEP i32 below_zero(u32 x, u32 y, i32 a) {
+    i32 d = (i32)(x & 7) - (i32)(y & 7);
+    if ((u32)d < 3) return 1;
+    switch (d) {
+    case -7: return a * 3;
+    case -6: return a ^ 77;
+    case -5: return a - 9;
+    case -4: return a & 1000;
+    case -3: return ~a;
+    case -2: return a % 7;
+    case -1: return a + 5;
+    case 3: return a * 7;
+    case 4: return a ^ 99;
+    case 5: return a | 9;
+    case 6: return a & 10;
+    case 7: return -a;
+    default: __builtin_unreachable();
+    }
+}
