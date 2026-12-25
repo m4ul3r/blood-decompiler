@@ -70,6 +70,54 @@ priv fn Lifter.callee_of(mut l: Lifter, w: World, i: x86.Insn) -> ir.Callee {
     .Pointer(target)
 }
 
+/// The function at `to`, or if that is the one for indirect calls with Control Flow Guard, what `rax` points to. In the
+/// file, that function is only `jmp rax`: Windows replaces it with one that checks the target. No argument is in `rax`, so
+/// this is not a function that calls one of its parameters.
+priv fn Lifter.behind_jump(mut l: Lifter, w: World, to: u64) -> ir.Callee {
+    if w.image.format != .Pe || w.image.machine != .X86 { return .Direct(to) }
+    let .Some(bytes) = w.image.bytes_at(w.after_jumps(to)) else { return .Direct(to) }
+    if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xe0 { .Pointer(l.read(x86.RAX.to_u32())) } else { .Direct(to) }
+}
+
+/// The function that the x86 function at `to` is or just jumps to, over one more at most.
+priv fn World.after_jumps(w: World, to: u64) -> u64 {
+    let at = to
+    for _ in 0..2u64 {
+        let .Some(bytes) = w.image.bytes_at(at) else { break }
+        if bytes.len() < 5 || bytes[0] != 0xe9 { break }
+        at = (at + 5).wrapping_add(std.bytes.load_u32_le(bytes, 1).to_i32().to_u64()) & ir.mask(w.convention.word)
+    }
+    at
+}
+
+/// Whether `o` is `rcx`, or a part of it.
+priv fn is_rcx(o: x86.Operand) -> bool { o is .Reg(r) && r.class == .Gpr && r.num == x86.RCX }
+
+/// Whether the function at `to` is the one of Microsoft's C library that compares its argument, in `rcx` or `ecx`, with
+/// the value that guards the stack. It only comes back if they are the same, and all other registers are as before then:
+/// compilers leave the result of a function in `rax` across the call.
+priv fn World.checks_cookie(w: World, to: u64) -> bool {
+    if w.image.cookie == 0 || (w.image.machine != .X86 && w.image.machine != .I386) { return false }
+    let at = w.after_jumps(to)
+    let .Some(code) = w.image.bytes_at(at) else { return false }
+    let t: view x86.Tables = w.tables
+    let next: u64 = 0
+    // It compares, leaves if that is not the same, may do so again after a look at the upper bits, and returns.
+    for k in 0..8u64 {
+        let .Some(i) = (try x86.decode(t, code, next, at + next)).ok() else { return false }
+        next += i.len.to_u64()
+        let name: view str = t.name(i.name)
+        let is_known = match k {
+            0 => name == "cmp" && is_rcx(i.operands[0]) && i.operands[1] is .Mem(m) && i.absolute(m) == .Some(w.image.cookie)
+            1 => name == "jne"
+            _ => name == "jne" || name == "test" || (name == "rol" && is_rcx(i.operands[0]))
+        }
+        if k > 1 && name == "ret" { return true }
+        if !is_known { return false }
+    }
+    false
+}
+
 /// The next `bits` on the stack for a call made with the stack pointer at `sp`.
 priv fn Lifter.stack_argument(mut l: Lifter, sp: u32, bits: u8) -> u32 {
     // A `long double` has two words to itself, at a multiple of its size.
@@ -91,7 +139,18 @@ fn Lifter.above(mut l: Lifter, sp: u32, k: u64) -> u32 {
 /// The argument of `bits` at the address `at`.
 fn Lifter.take_argument(mut l: Lifter, at: u32, bits: u8) -> u32 {
     let .Some(value) = l.take_pushed(at) else { return l.load(at, bits) }
-    if bits <= 64 || l.convention.word < 64 { return l.f.trunc(bits, value) }
+    if bits <= l.convention.word || l.f.node(value).bits >= bits { return l.f.trunc(bits, value) }
+    if l.convention.word == 32 {
+        // On i386, a number of 64 bits is pushed in two words, and a `long double` in three.
+        let four = l.f.constant(32, 4)
+        let second = l.f.bin(.Add, 32, at, four)
+        let middle = l.take_argument(second, 32)
+        let low = l.wide(value, middle)
+        if bits == 64 { return low }
+        let third = l.f.bin(.Add, 32, second, four)
+        let last = l.take_argument(third, 32)
+        return l.f.intern(ir.Node { op: .FloatWords, bits: 80, a: low, b: l.f.zext(64, last), c: ir.NONE, imm: 0 })
+    }
     // A copy of a `long double` is pushed in two halves.
     let eight = l.f.constant(64, 8)
     let above = l.f.bin(.Add, 64, at, eight)
@@ -427,8 +486,10 @@ priv fn has_certain_use(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
     while (try work.pop()).ok() is .Some(at) {
         if !seen.insert(at) { continue }
         let left: u64 = 0
-        for b in f.blocks {
-            if b.end is .Return { value, float, high, rest } { for r in [value, float, high, rest] { if r != ir.NONE && f.resolve(r) == at { left += 1 } } }
+        if users[at].contains(ir.NONE) {
+            for b in f.blocks {
+                if b.end is .Return { value, float, high, rest } { for r in [value, float, high, rest] { if r != ir.NONE && f.resolve(r) == at { left += 1 } } }
+            }
         }
         for u in users[at] {
             if u == ir.NONE { if left == 0 { return true }; left -= 1; continue }
@@ -509,6 +570,7 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, is_pair: bool) -> Tri
         f.forget_placed_results()
     }
     let full: Vec<Vec<u32>> = []
+    let unmade: Set<u32> = Set.new()
     for c in 0..f.calls.len() {
         if !w.is_exact {
             for k in 0..std.num.min(f.calls[c].registers.len(), f.calls[c].args.len()) {
@@ -563,7 +625,7 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, is_pair: bool) -> Tri
             }
             if f.nodes[id].bits == 128 { if w.is_whole_for_calls(f, users, id) { last = k + 1 }; continue }
             let is_number = is_float_like(f, users, id)
-            if w.is_made_for_calls(f, users, id) || (is_open && is_number) { last = k + 1; continue }
+            if w.is_made_for_calls(f, users, id, mut unmade) || (is_open && is_number) { last = k + 1; continue }
             let bare = f.bare(id)
             if !is_number && (f.nodes[bare].op == .Input || f.nodes[bare].op == .Undef || f.nodes[bare].op == .CallExtra) { is_open = false }
         }
@@ -728,7 +790,7 @@ pub fn Lifter.call(mut l: Lifter, w: World, i: x86.Insn, tail: bool) -> u32 {
 pub fn Lifter.call_to(mut l: Lifter, w: World, addr: u64, target: ir.Callee, tail: bool) -> u32 {
     let c = l.convention
     let known = l.known_calls.get_cloned(addr)
-    let callee = if target is .Pointer(_) && known is .Some(k) { ir.Callee.Direct(k.callee) } else { target }
+    let callee = if target is .Pointer(_) && known is .Some(k) { ir.Callee.Direct(k.callee) } else if target is .Direct(to) { l.behind_jump(w, to) } else { target }
     if !w.is_exact && c.style == .Aapcs32 && callee is .Direct(to) && w.name_of(to) is .Some(name) {
         if abi.long_division(name) is .Some(signed) && l.arm_divmod(signed) is .Some(q) { return q }
         if name == "__aeabi_lmul" || name == "__muldi3" { return l.arm_multiply(w) }
@@ -759,8 +821,10 @@ pub fn Lifter.call_to(mut l: Lifter, w: World, addr: u64, target: ir.Callee, tai
     l.taken = Taken.none(c.float_count == 0 || (signature is .Some(s) && (s.format > 0 || s.open)) || (callee is .Direct(to) && w.label(to).starts_with("__aeabi_")))
     let handed = if tail { l.own_words } else { 0 }
     if signature is .Some(s) {
+        let in_registers = c.with_registers(s.registers)
         for kind in s.params {
             let k = call.args.len()
+            if s.registers != 0 && k < in_registers.int_count { let value = l.read(in_registers.ints[k]); call.args.push(l.f.trunc(c.bits(kind), value)); continue }
             if c.style == .Cdecl && callee is .Direct(to) && w.locations.get_view(to) is .Some(places) {
                 let reg = places[k + call.floats.len()].variable
                 if reg != ir.NONE { let value = l.read(reg); call.args.push(l.f.trunc(c.bits(kind), value)); continue }
@@ -777,6 +841,7 @@ pub fn Lifter.call_to(mut l: Lifter, w: World, addr: u64, target: ir.Callee, tai
             call.certain = call.args.len()
             call.certain_floats = call.floats.len()
         } else if s.open || s.format > 0 {
+            if (!w.is_exact || c.style == .Cdecl) && (s.format > 0 || s.forwards_rest) { l.hidden_formats.insert(addr) }
             let named = call.args.len()
             l.guess_arguments(w, true, s.beyond, handed, sp, mut call)
             if s.beyond && call.args.len() <= named { l.lost_arguments.push(addr) }
@@ -811,7 +876,7 @@ pub fn Lifter.call_to(mut l: Lifter, w: World, addr: u64, target: ir.Callee, tai
     l.note_filled(w, call)
     l.f.calls.push(call)
     l.push(.Call(node))
-    let kept: Vec<u32> = if callee is .Direct(to) { w.kept.get_cloned(to) ?? (if w.busy.contains(to) { l.untouched_by(w, to) } else { [] }) } else { [] }
+    let kept: Vec<u32> = if callee is .Direct(to) && w.checks_cookie(to) { unwritten(c, 1u64 << x86.RCX.to_u64()) } else if callee is .Direct(to) { w.kept.get_cloned(to) ?? (if w.busy.contains(to) { l.untouched_by(w, to) } else { [] }) } else { [] }
     let from_prototype = signature is .Some(_) && callee is .Direct(to) && w.image.extern_at(to) is .Some(_)
     // An identity aggregate can leave both result registers physically unchanged. Still
     // name each part as a result of this one source call; don't drop or repeat that call.
@@ -951,12 +1016,15 @@ pub fn Lifter.unmodelled(mut l: Lifter, w: World, i: x86.Insn) {
 
 /// Whether the function computes `id`, on some path, for nothing but calls that are not known to
 /// take it. Then one of them does, or the original would not have computed it.
-priv fn World.is_made_for_calls(w: World, f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
+///
+/// `unmade` keeps the values for which that is not so, since the paths to all calls have most of them in common.
+priv fn World.is_made_for_calls(w: World, f: ir.Func, users: Vec<Vec<u32>>, id: u32, mut unmade: Set<u32>) -> bool {
     let work: Vec<u32> = [id]
     let seen: Set<u32> = Set.new()
+    let is_final = true
     while (try work.pop()).ok() is .Some(raw) {
         let at = f.resolve(raw)
-        if !seen.insert(at) { continue }
+        if unmade.contains(at) || !seen.insert(at) { continue }
         let n = f.nodes[at]
         match n.op {
             .Phi => for a in f.phis[n.imm].args { work.push(a) }
@@ -964,9 +1032,15 @@ priv fn World.is_made_for_calls(w: World, f: ir.Func, users: Vec<Vec<u32>>, id: 
             .Insert => { work.push(n.a); work.push(n.b) }
             .CallExtra if !w.is_float_result(f, n) => ()
             .Undef | .Call | .Input | .Const | .Address => ()
-            _ => if only_guesses_use(f, users, at) { return true }
+            _ => match use_of(f, users, at) {
+                .Guesses => return true
+                .Certain => ()
+                // The call can still lose that argument.
+                .Argument => is_final = false
+            }
         }
     }
+    if is_final { for at in seen.items_view() { let _ = unmade.insert(at) } }
     false
 }
 
@@ -993,26 +1067,31 @@ priv fn World.is_whole_for_calls(w: World, f: ir.Func, users: Vec<Vec<u32>>, id:
     is_made
 }
 
-/// Whether `id` ends up nowhere but in calls that may or may not take it.
-priv fn only_guesses_use(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
+/// Where a value ends up: only in calls that may or may not take it, in one that has it among the arguments that are no
+/// numbers, or somewhere else.
+@derive(Copy, Eq)
+priv enum Use { Guesses, Argument, Certain }
+
+priv fn use_of(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> Use {
     let work: Vec<u32> = [id]
     let seen: Set<u32> = Set.new()
+    let is_argument = false
     while (try work.pop()).ok() is .Some(at) {
         if !seen.insert(at) { continue }
         for u in users[at] {
-            if u == ir.NONE { return false }
+            if u == ir.NONE { return .Certain }
             match f.nodes[u].op {
                 .Call => {
                     let c: view ir.Call = f.calls[f.nodes[u].imm]
-                    for k in 0..c.certain_floats { if f.resolve(c.floats[k]) == at { return false } }
-                    for a in c.args { if f.resolve(a) == at { return false } }
+                    for k in 0..c.certain_floats { if f.resolve(c.floats[k]) == at { return .Certain } }
+                    for a in c.args { if f.resolve(a) == at { is_argument = true } }
                 }
                 .Phi | .Trunc | .Zext | .Insert | .FloatWords => work.push(u)
-                _ => return false
+                _ => return .Certain
             }
         }
     }
-    true
+    if is_argument { .Argument } else { .Guesses }
 }
 
 /// Whether `n` is a number that a function is known to return.
