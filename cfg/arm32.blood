@@ -17,6 +17,9 @@ priv fn insn_at(im: elf.Image, at: u64, it: u8) -> Option<arm32.Insn> {
     let mode = im.mode_at(at)
     if mode != .Arm && mode != .Thumb { return .None }
     let i = arm32.decode(im.bytes_at(at)?, 0, at, mode == .Thumb, it)?
+    if im.as_table_branch(i) is .Some(jump) { return .Some(jump) }
+    // It never comes back from there.
+    if i.class == .BranchLink && im.far_jumps.contains(at) { i.class = .Branch }
     if i.class == .Unknown { .None } else { .Some(i) }
 }
 
@@ -49,7 +52,7 @@ priv fn run_from(im: elf.Image, first: arm32.Insn, correlated: bool) -> Option<R
     }
 }
 
-priv fn build_arm32(im: elf.Image, f: elf.Function, stops: Set<u64>, hints: Hints) -> Graph {
+priv fn build_arm32(im: elf.Image, tables: x86.Tables, f: elf.Function, stops: Set<u64>, hints: Hints) -> Graph {
     let w = Walk { insns: Map.new(), leaders: Set.new(), pending: [f.addr], ranges: [(f.addr, f.addr + f.size)], bad: Set.new(), ends: Map.new() }
     let t = Trace { insns: Map.new(), runs: Map.new() }
     w.leaders.insert(f.addr)
@@ -61,10 +64,18 @@ priv fn build_arm32(im: elf.Image, f: elf.Function, stops: Set<u64>, hints: Hint
         let it: u8 = 0
         let previous: u8 = arm32.ALWAYS
         let run_end: u64 = 0
+        // The last instruction that does anything.
+        let last: Vec<arm32.Insn> = []
         // The last instruction that put a number in the first argument register, and the number.
         let status: (u64, u64) = (0, 0)
         while w.inside(at) && !t.insns.contains(at) {
-            let .Some(i) = insn_at(im, at, it) else { w.bad.insert(at); break }
+            let .Some(i) = insn_at(im, at, it) else {
+                // The constants of a function are behind its last instruction, which can be a call.
+                let is_code = im.mode_at(at) == .Arm || im.mode_at(at) == .Thumb
+                if is_code || !can_end_arm32(last) { w.bad.insert(at) }
+                break
+            }
+            if !fills_space(i) { last = [i] }
             let end = i.end()
             it = i.next_it()
             if i.is_conditional() && i.class != .Branch && i.class != .CompareBranch {
@@ -93,7 +104,7 @@ priv fn build_arm32(im: elf.Image, f: elf.Function, stops: Set<u64>, hints: Hint
                 }
                 .Call { to, .. } => {
                     if never_returns(im, stops, to) { break }
-                    if status.1 != 0 && im.symbol_at(to) is .Some(s) && reports_error(s.name) { w.ends.insert(at, status.0); break }
+                    if status.1 != 0 && reports_error_at(im, to) { w.ends.insert(at, status.0); break }
                     status = (0, 0)
                 }
                 .CallRegister => status = (0, 0)
@@ -121,6 +132,7 @@ priv fn build_arm32(im: elf.Image, f: elf.Function, stops: Set<u64>, hints: Hint
             g.blocks.push(collect_arm32(im, w, t, stops, hints, start, true))
         }
     }
+    g.close_ends(im, tables, w.bad)
     // A conditional jump to another function becomes a branch to a block that only tail-calls it.
     for to in tails.items_view() {
         if g.index.contains(to) { continue }
@@ -129,6 +141,7 @@ priv fn build_arm32(im: elf.Image, f: elf.Function, stops: Set<u64>, hints: Hint
     }
     for at in w.bad.items_view() { g.problems.push("cannot decode the instruction at 0x${elf.hex(at)}") }
     if t.runs.len() > 1 { correlate_predicates(mut g, t) }
+    settle_links(mut g, hints)
     g.drop_unreached()
     g
 }
@@ -249,13 +262,15 @@ priv fn collect_arm32(im: elf.Image, w: Walk, t: Trace, stops: Set<u64>, hints: 
     }
     let begin = if is_inside { start + 1 } else { start }
     loop {
-        let .Some(i) = t.insns.get_cloned(at) else { return Block { start: begin, insns: [], words: [], narrow, exit: .Stop } }
+        let .Some(i) = t.insns.get_cloned(at) else {
+            return Block { start: begin, insns: [], words: [], narrow, exit: .Stop, is_open: w.bad.contains(at) || !can_end_arm32(narrow), is_unsure: !w.bad.contains(at) && can_end_arm32(narrow) }
+        }
         if is_inside { i.condition = arm32.ALWAYS }
         narrow.push(i)
         let end = i.end()
         if w.ends.contains(at) { return Block { start: begin, insns: [], words: [], narrow, exit: .Stop } }
         let flow = i.flow()
-        if flow is .Return && i.class == .BranchExchange && makes_link(narrow) { flow = .JumpRegister }
+        if flow is .Return && uses_link(i) && link_from(narrow) == .Some(.Made) { flow = .JumpRegister }
         let exit: Option<Exit> = match flow {
             .Next | .CallRegister => .None
             .Call { to, .. } => if never_returns(im, stops, to) { .Some(.Stop) } else { .None }
@@ -282,26 +297,66 @@ priv fn collect_arm32(im: elf.Image, w: Walk, t: Trace, stops: Set<u64>, hints: 
     }
 }
 
-/// Whether `code` calculates the address that it leaves in `lr`. Compilers that run out of registers use this one for the
-/// jump of a `switch`, too. Some code also goes back to a place a few bytes after its call.
-priv fn makes_link(code: Vec<arm32.Insn>) -> bool {
+/// The same as `can_end`.
+priv fn can_end_arm32(code: Vec<arm32.Insn>) -> bool {
+    let k = code.len()
+    while k > 0 && fills_space(code[k - 1]) { k -= 1 }
+    k > 0 && (code[k - 1].class == .Exception || (match code[k - 1].flow() { .Call { .. } | .CallRegister => true, _ => false }))
+}
+
+/// The same with the wide `nop` for T32, which only fills space.
+priv fn fills_space(i: arm32.Insn) -> bool { is_idle(i) || (i.is_thumb && i.word == 0xf3af_8000) }
+
+/// Whether `i` does nothing. `mov r8, r8` and `mov r0, r0` are for processors without an instruction of its own for this.
+pub fn is_idle(i: arm32.Insn) -> bool { if i.is_thumb { i.word == 0xbf00 || i.word == 0x46c0 } else { i.word == 0xe320_f000 || i.word == 0xe1a0_0000 } }
+
+/// Whether `i` is `bx lr` or `mov pc, lr`, which go back to the caller unless the function has made another address.
+priv fn uses_link(i: arm32.Insn) -> bool { i.class == .BranchExchange || i.class == .DataRegister }
+
+/// What `code` leaves in `lr`: an address that it has calculated, or something else.
+@derive(Copy, Eq)
+priv enum Link { Made, Other }
+
+/// None if `code` does not change `lr`. Compilers that run out of registers use this one for the jump of a `switch`, too.
+/// Some code also goes back to a place a few bytes after its call.
+priv fn link_from(code: Vec<arm32.Insn>) -> Option<Link> {
+    let found = Option<Link>.None
     let k = code.len()
     while k > 0 {
         k -= 1
         let i = code[k]
         if (i.written() >> arm32.LR.to_u32()) & 1 == 0 { continue }
+        found = .Some(.Other)
         match i.class {
             .DataImmediate | .DataRegister | .DataShifted | .WideAdd => {
                 let d = i.data()
-                if d.op != .Add && d.op != .Sub { return false }
+                if d.op != .Add && d.op != .Sub { break }
                 if d.rn == arm32.LR || (d.operand is .Register { rm, .. } && rm == arm32.LR) { continue }
-                return true
+                return .Some(.Made)
             }
-            .LoadStoreRegister => return i.access().rn != arm32.SP
-            _ => return false
+            .LoadStoreRegister => return .Some(if i.access().rn != arm32.SP { .Made } else { .Other })
+            _ => break
         }
     }
-    false
+    found
+}
+
+/// Several cases can share the jump to the next one, in a block that says nothing about `lr` itself.
+priv fn settle_links(mut g: Graph, hints: Hints) {
+    let work: Vec<u32> = []
+    for k in 0..g.blocks.len() { if link_from(g.blocks[k].narrow) == .Some(.Made) { work.push(k.to_u32()) } }
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(from) {
+        for to in g.blocks[from].exit.targets() {
+            let .Some(k) = g.index.get_cloned(to) else { continue }
+            let code: view Vec<arm32.Insn> = g.blocks[k].narrow
+            if link_from(code) is .Some(_) || !seen.insert(k) { continue }
+            if g.blocks[k].exit is .Return && uses_link(code[code.len() - 1]) {
+                g.blocks[k].exit = if hints.tables.get_cloned(g.blocks[k].last_addr()) is .Some(targets) { .Table(targets) } else { .Indirect }
+            }
+            work.push(k)
+        }
+    }
 }
 
 /// Whether the run at `from` changes the flags, so that the one behind it at `to` asks about others.
@@ -315,13 +370,18 @@ priv fn changes_flags(w: Walk, t: Trace, from: u64, to: u64) -> bool {
     false
 }
 
-/// The graph of one T32 function at 0x1000 that is all of `bytes`.
-priv fn thumb_graph(bytes: [u8], hints: Hints) -> Graph fails { elf.Unsupported } {
+/// A program with one T32 function at 0x1000 that is all of `bytes`.
+priv fn thumb_image(bytes: [u8]) -> elf.Image fails { elf.Unsupported } {
     let seg = elf.Segment { addr: 0x1000, size: bytes.len(), file_size: bytes.len(), offset: 0, writable: false, executable: true }
     let text = elf.Section { name: ".text", addr: 0x1000, size: bytes.len(), offset: 0, executable: true, in_file: true, holds_variables: false }
     let entry = elf.Symbol { name: "conditional", addr: 0x1001, size: bytes.len(), kind: .Function, is_exported: true }
-    let im = elf.foreign_image(.Elf, .Arm32, bytes.to_vec(), 0x1001, true, [seg], [text], [entry], [])?
-    build_arm32(im, im.functions[0], Set.new(), hints)
+    elf.foreign_image(.Elf, .Arm32, bytes.to_vec(), 0x1001, true, [seg], [text], [entry], [])?
+}
+
+/// The graph of that function.
+priv fn thumb_graph(bytes: [u8], hints: Hints) -> Graph fails { elf.Unsupported } {
+    let im = thumb_image(bytes)?
+    build_arm32(im, x86.Tables.new(), im.functions[0], Set.new(), hints)
 }
 
 priv fn thumb_guards(bytes: [u8]) -> u64 fails { elf.Unsupported } {
@@ -386,12 +446,24 @@ test "a `switch` can work out where it goes on in `lr`, and other code goes back
     assert thumb_graph(b"\x0e\xf1\x04\x0e\x70\x47", Hints.new())?.blocks[0].exit is .Return
 }
 
+test "blocks that work out where to go on in `lr` can share the jump" {
+    // cmp r0,#0; beq other; ldr.w lr,[r1,r2,lsl #2]; b jump; other: ldr.w lr,[r3,r2,lsl #2]; jump: mov pc,lr; pop {r4,pc}
+    let code = b"\x00\x28\x02\xd0\x51\xf8\x22\xe0\x01\xe0\x53\xf8\x22\xe0\xf7\x46\x10\xbd"
+    let g = thumb_graph(code, Hints.new())?
+    assert g.blocks[g.index.get(0x100e)?].exit is .Indirect
+    let hints = Hints.new()
+    hints.tables.insert(0x100e, [0x1010])
+    let g = thumb_graph(code, hints)?
+    assert g.blocks[g.index.get(0x100e)?].exit is .Table(targets) && targets == [0x1010]
+    assert g.blocks[g.index.get(0x1010)?].exit is .Return
+}
+
 test "a loop stays one if the code after it does not belong to the function" {
     // adds r4,#1; cmp r4,r2; blt 0x1000
     let bytes = b"\x01\x34\x94\x42\xfc\xdb"
     let g = thumb_graph(bytes, Hints.new())?
     assert !g.index.contains(0x1006)
-    g.close_branches()
+    g.close_branches(thumb_image(bytes)?, x86.Tables.new())
     assert g.blocks[g.index.get_cloned(0x1000) ?? 9].exit is .Branch { taken, next, .. } && taken == 0x1000 && next == 0x1006
     assert g.blocks[g.index.get_cloned(0x1006) ?? 9].exit is .Stop
     assert g.problems.len() == 1
