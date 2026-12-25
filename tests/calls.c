@@ -341,6 +341,17 @@ KEEP u64 aligned_array(const u64 *p) { __attribute__((aligned(64))) u64 own[8]; 
 //@ u64 rounded_array u64*
 KEEP u64 rounded_array(const u64 *p) { char room[128]; u64 *own = (u64 *)(((u64)room + 63) & ~63ul); for (int i = 0; i < 8; i++) own[i] = p[i] + i; return low_bits(own); }
 
+// GCC rounds down to 256 by writing a zero into the lowest byte. The other two choose the array first, and divide.
+static KEEP u64 lowest_byte(const u64 *p) { return ((u64)p & 255) * 1000 + p[0] + p[7] * 10; }
+//@ u64 aligned_to_256 u64*
+KEEP u64 aligned_to_256(const u64 *p) { __attribute__((aligned(256))) u64 own[8]; for (int i = 0; i < 8; i++) own[i] = p[i] ^ i; return lowest_byte(own); }
+//@ u64 rounded_to_256 u64*
+KEEP u64 rounded_to_256(const u64 *p) { char room[320]; u64 *own = (u64 *)(((u64)room + 255) & ~255ul); for (int i = 0; i < 8; i++) own[i] = p[i] + i; return lowest_byte(own); }
+//@ u64 rounded_choice u64* i32
+KEEP u64 rounded_choice(const u64 *p, int k) { char one[128], other[128]; u64 *own = (u64 *)(((u64)(k & 1 ? one : other) + 63) & ~63ul); for (int i = 0; i < 8; i++) own[i] = p[i] - k; return low_bits(own); }
+//@ u64 rounded_by_dividing u64*
+KEEP u64 rounded_by_dividing(const u64 *p) { char room[192]; u64 *own = (u64 *)(((long)room + 64) / 64 * 64); for (int i = 0; i < 8; i++) own[i] = p[i] * 3; return low_bits(own); }
+
 // A division of 128 bits puts `__udivti3` or `__divti3` of the compiler's library into the file, which must not call itself.
 //@ u64 divides_wide u64 u64 u64 u64
 KEEP u64 divides_wide(u64 a, u64 b, u64 c, u64 d) { unsigned __int128 v = (unsigned __int128)a << 64 | b, by = (unsigned __int128)(c & 3) << 64 | d | 1; return (u64)(v / by) ^ (u64)(v % by); }
