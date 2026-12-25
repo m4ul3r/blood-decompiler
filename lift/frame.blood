@@ -383,8 +383,14 @@ pub fn frame_offsets(w: World, g: cfg.Graph) -> Vec<[i64; 32]> {
     out
 }
 
+/// The general register that `o` is, if it is a whole one.
+priv fn whole_reg(t: x86.Tables, o: x86.Operand) -> Option<u64> {
+    if o is .Reg(r) && r.class == .Gpr && r.size == (if t.is_i386 { 4 } else { 8 }) { .Some(r.num.to_u64()) } else { .None }
+}
+
 /// Compilers touch each page of a large stack frame as they reserve it, in a loop that ends when
-/// the stack pointer reaches a limit they computed before. Only that limit matters here.
+/// the stack pointer reaches a limit they computed before. Only that limit matters here. `Lifter.check_stack` notes the
+/// loops that look different.
 priv fn skip_probes(t: x86.Tables, mut g: cfg.Graph) {
     let Some(mov) = t.id_of("mov") else { return }
     let probes: Vec<(u64, u64)> = []
@@ -396,8 +402,8 @@ priv fn skip_probes(t: x86.Tables, mut g: cfg.Graph) {
         let limit = b.insns[2]
         let touch = b.insns[1]
         let touches = touch.operands[0] is .Mem(m) && m.base == x86.RSP && touch.operands[1] is .Imm { value: 0, .. }
-        if gpr64(b.insns[0].operands[0]) != .Some(4) || !touches || t.name(limit.name) != "cmp" || gpr64(limit.operands[0]) != .Some(4) { continue }
-        if gpr64(limit.operands[1]) is .None { continue }
+        if whole_reg(t, b.insns[0].operands[0]) != .Some(4) || !touches || t.name(limit.name) != "cmp" || whole_reg(t, limit.operands[0]) != .Some(4) { continue }
+        if whole_reg(t, limit.operands[1]) is .None { continue }
         limit.name = mov
         let after = next
         probes.push((b.start, after))
@@ -410,10 +416,10 @@ priv fn skip_probes(t: x86.Tables, mut g: cfg.Graph) {
         let .Branch { cc: 4, taken, next } = g.blocks[n].exit else { continue }
         if count < 2 || t.name(g.blocks[n].insns[count - 2].name) != "cmp" { continue }
         let limit = g.blocks[n].insns[count - 2]
-        if gpr64(limit.operands[0]) != .Some(4) || gpr64(limit.operands[1]) is .None { continue }
+        if whole_reg(t, limit.operands[0]) != .Some(4) || whole_reg(t, limit.operands[1]) is .None { continue }
         let Some(body) = g.index.get_cloned(next) else { continue }
         let b = g.blocks[body]
-        let is_probe = b.exit is .Jump(back) && back == g.blocks[n].start && b.insns.len() == 3 && t.name(b.insns[0].name) == "sub" && gpr64(b.insns[0].operands[0]) == .Some(4)
+        let is_probe = b.exit is .Jump(back) && back == g.blocks[n].start && b.insns.len() == 3 && t.name(b.insns[0].name) == "sub" && whole_reg(t, b.insns[0].operands[0]) == .Some(4)
             && b.insns[1].operands[0] is .Mem(m) && m.base == x86.RSP && b.insns[1].operands[1] is .Imm { value: 0, .. }
         if !is_probe { continue }
         limit.name = mov
@@ -426,11 +432,43 @@ priv fn skip_probes(t: x86.Tables, mut g: cfg.Graph) {
     for n in 0..g.blocks.len() {
         let .Branch { taken, next, .. } = g.blocks[n].exit else { continue }
         let count = g.blocks[n].insns.len()
-        if !probes.contains((next, taken)) || count < 2 || gpr64(g.blocks[n].insns[count - 2].operands[0]) != .Some(4) { continue }
-        g.blocks[n].insns.truncate(count - 1)
+        if !probes.contains((next, taken)) || count < 3 || whole_reg(t, g.blocks[n].insns[count - 2].operands[0]) != .Some(4) { continue }
+        g.blocks[n].insns.truncate(if t.name(g.blocks[n].insns[count - 2].name) == "cmp" { count - 2 } else { count - 1 })
         g.blocks[n].exit = .Next(next)
     }
 }
+
+/// The same for ARM64, where GCC touches each 64 KiB and Clang each page.
+priv fn skip_probes_arm64(mut g: cfg.Graph) {
+    let probes: Vec<(u64, u64)> = []
+    for n in 0..g.blocks.len() {
+        let b = g.blocks[n]
+        let .Branch { taken, next, .. } = b.exit else { continue }
+        if taken != b.start || b.words.len() != 4 { continue }
+        // sub sp, sp, #N; str xzr, [sp, #K]; cmp sp, xR; b.ne. The two in the middle can be the other way round.
+        let is_store_first = b.words[1].word & 0xffc0_03ff == 0xf900_03ff
+        let limit = b.words[if is_store_first { 2 } else { 1 }]
+        let touch = b.words[if is_store_first { 1 } else { 2 }]
+        let is_probe = b.words[0].word & 0xff80_03ff == 0xd100_03ff && touch.word & 0xffc0_03ff == 0xf900_03ff && compares_top(limit) && b.words[3].word & 0xff00_001f == 0x5400_0001
+        if !is_probe { continue }
+        // mov sp, xR
+        let after = next
+        probes.push((b.start, after))
+        g.blocks[n].words = [arm64.decode(0x9100_001f | (limit.rm().to_u32() << 5), limit.addr)]
+        g.blocks[n].exit = .Next(after)
+    }
+    // The loop is skipped if the limit is already reached, which changes nothing.
+    for n in 0..g.blocks.len() {
+        let .Branch { taken, next, .. } = g.blocks[n].exit else { continue }
+        let count = g.blocks[n].words.len()
+        if !probes.contains((next, taken)) || count < 3 || !compares_top(g.blocks[n].words[count - 2]) { continue }
+        g.blocks[n].words.truncate(count - 2)
+        g.blocks[n].exit = .Next(next)
+    }
+}
+
+/// Whether `i` is `cmp sp, xR`.
+priv fn compares_top(i: arm64.Insn) -> bool { i.word & 0xffe0_ffff == 0xeb20_63ff }
 
 test "clearing the lowest byte of the stack pointer rounds it down, and leaves other registers unknown" {
     // GCC writes `mov spl, 0` and `xor al, al` for `and` with -256.
