@@ -429,7 +429,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   stores them into functions of its own (`OUTLINED_FUNCTION_1`). And where the code also uses the address of
   that place, as to check how deep the stack is, the first of them can look like a local variable.
 - No separate dSYM, split DWARF, legacy PDB or OMAP address translation. Public symbols
-  without a type supply names, not prototypes. Unresolved source types and bit-fields can
+  and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
 - i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
