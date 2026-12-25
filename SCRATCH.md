@@ -355,8 +355,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   would take in `a0` to `a3`. So a signature lists them first, and the general registers count from the word after
   them (`Taken.leads`, `number_places`). A call without a prototype cannot pass both `$f12` and `a0`: what the block
   has set decides, then what the function computed, then what it was called with (`o32_guess_numbers`). If a block
-  sets `$f12` and the callee is not known to take it, a note says so. Programs without `.MIPS.abiflags` count as
-  made for general registers only: the instructions are lifted all the same, but no call passes a number.
+  sets `$f12` and the callee is not known to take it, a note says so, and also if the function has made what is in both,
+  in other blocks. In a program without `.MIPS.abiflags`, as older linkers make it, arithmetic of coprocessor 1 anywhere
+  in the code decides (`Image.keeps_floats_in_pairs`).
+- Under O32 a result is in `v0` or in `$f0`, never in both. Clang leaves the global pointer or an unused zero in `v0`, so
+  if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
+- What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
+  drop the argument, and nothing there would say so.
 - `lwl` and `lwr`, or `swl` and `swr`, are one word at any address. The second can be anywhere later in the block if
   nothing in between uses the register or changes memory (`mips_partner`). `unit` reads and writes four bytes there,
   because a C compiler takes the address of a word for a multiple of four. Output for reading shows the word.
@@ -513,7 +518,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - MIPS32: no model for integers of 64 bits in coprocessor 1 (`trunc.l`, `cvt.d.l`), its control register (`cfc1`,
   `ctc1`), `recip`, `rsqrt`, `luxc1`, `suxc1`, pairs of singles and MSA. A half of `lwl` and `lwr` whose other half is
   in another block, or behind a store that may be the same memory, has none either. `decompile` and `fragments`
-  show `*(uint32_t *)` for such a word, which a compiler for MIPS would load with `lw`.
+  show `*(uint32_t *)` for such a word, which a compiler for MIPS would load with `lw`, and say so.
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
   pointer, the stack pointer is taken to be where cdecl leaves it. If that is wrong, it does not show.
