@@ -309,8 +309,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   entry of a table of distances may also lead to the start of another function, which the case calls (GCC moves a call
   of `abort` there). A table whose first entry that is not empty is a function belongs to a call, also if that is
   this one, unless some entry leads into the middle of this one. One table ends where another starts, if that
-  start is certain (`first_index`): with a check, on x86-64 where the distances count from the table itself, and on ARM64 if the
-  code has its address. Elsewhere, an index without a check can count from in front of the first entry. If a target of the last round is none any
+  start is certain (`first_index`): with a check, on x86-64 where the distances count from the table itself, on ARM64 if the
+  code has its address, and where the instruction that loads the entry has it. In code for i386 with whole addresses, an index without a check can count from in front of the first entry. If a target of the last round is none any
   more, no jump keeps what it looked like with that code around it (`pointer_tails`). No range counts that is wider than 65,536, and neither
   does half a word: that is only the width of a type. A store between the check and a reload of the index only counts if
   `ir/alias` says that it can reach the place.
