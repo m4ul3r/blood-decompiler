@@ -218,9 +218,9 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
 
 ## Comparing stripped files
 
-Use a separate directory in `target/` per sample. Keep the original as `full` and use `strip --strip-all
--o stripped full` there (the target's `strip` for other architectures). With `pyelftools`, the two
-headless Python APIs, `GHIDRA_INSTALL_DIR` and a build of the revision under test:
+This takes ELF files only. Use a separate directory in `target/` per sample. Keep the original as `full` and
+use `strip --strip-all -o stripped full` there. Other architectures need their own `strip` and `objdump`. With
+`pyelftools`, the two headless Python APIs, `GHIDRA_INSTALL_DIR` and a build of the revision under test:
 
 ```sh
 for tool in bloodcomp ghidra binja; do
@@ -230,7 +230,8 @@ python3 tools/compare/score.py target/bin/* > target/results.csv
 ```
 
 The CSV compares `.text` entries against sized function symbols and instruction boundaries against
-`objdump`. An unmatched start is not necessarily spurious. Signature and text comparisons use only
+`objdump`. An instruction only counts for a tool that found it to be code, which for `bloodcomp` means that it
+lies in a function. An unmatched start is not necessarily spurious. Signature and text comparisons use only
 functions all three rendered. Warnings are tool-specific; neither short output nor a clean listing
 proves correct behavior. For timing and peak memory, run one input per process.
 
