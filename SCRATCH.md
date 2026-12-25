@@ -407,6 +407,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the stack. Otherwise it is a part that GCC moved away (`.cold`): a jump there leaves the stack as it is. If nothing
   refers to the code at all, it has to be at a multiple of 16 behind filler, of the kind that the program has between
   its functions, with no jump through a table before it.
+- On 32-bit ARM without symbols, `elf/modes` follows the code first, marks what that reads as data, and guesses only
+  about the rest. A guess never steps over code that only looks doubtful: behind that, it would begin in the middle
+  of an instruction. What comes right behind the end of a function is another one, unless something shows that it
+  belongs to that (`settle_lone`): a jump from there, a jump back into its middle, a jump through a register whose
+  targets are not known, or registers that it needs. A32 wins where both sets make sense and four words in a row would
+  run in any case (`is_plain_arm`). To check a change, compare `funcs` and `modes` of stripped files
+  with `$a`, `$t`, `$d` and the functions of the same files with symbols, on armel, armhf and Cortex-M: a rule that
+  helps one of them easily hurts another.
 - Processors without long branches (`has_long`, Cortex-M0) use `bl` for jumps that go far, after a function has saved
   `lr`. The target is a label if the code there takes more from the stack than it put there (`lift.is_part_arm32`).
   Never take a function for one, or the code after each call of it is lost without a note: data behind a call that
