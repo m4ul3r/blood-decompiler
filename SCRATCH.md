@@ -386,6 +386,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - What one caller passes says nothing about the others, and neither does what it does with a result. A parameter only
   becomes a structure of the C library if all analyzed callers agree, and a result only if the function itself shows
   it. What one caller finds out stays with its call (`HERE` in `emit/prototypes`). Calls to itself do not count.
+- `decompile` declares no globals, so where `g_x` stands alone, that is its value, and its address is `&g_x`, also for an
+  array. Sums start from `&g_x[0]` or `(uint8_t *)&g_x`, since `&g_x + 1` is behind the whole array. Only tables whose
+  definition it prints keep their name. `fragments` and `unit` have declarations and need none of this.
 - `emit/prototypes` keeps what a pointer leads to apart for each field, because a structure can have both a `FILE *`
   and a `wchar_t *`. Constants only count where nothing else shows a type (`weak`): compilers store and compare
   several small fields at once.
@@ -437,7 +440,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   stores them into functions of its own (`OUTLINED_FUNCTION_1`). And where the code also uses the address of
   that place, as to check how deep the stack is, the first of them can look like a local variable.
 - No separate dSYM, split DWARF, legacy PDB or OMAP address translation. Public symbols
-  without a type supply names, not prototypes. Unresolved source types and bit-fields can
+  and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
 - i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
