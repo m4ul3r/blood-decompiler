@@ -630,7 +630,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   itself, unless something in the file uses it. `roundtrip.py --interfaces` finds one such function in about 500 on
   x86-64 and ARM64 and in about 3,000 on ARM32, all among those that only another library calls.
 - On i386, `decompile` and `fragments` show a result of 64 bits if every return finds something in `edx` that was put there
-  for it (`World.has_second`). A function that returns an `int` but ends with a jump to one that returns 64 bits, as
+  for it (`World.has_second`). If a loop goes on with that, or a call through a pointer has left it, callers decide. They
+  can be wrong: 15 of 8,165 functions show 64 bits because of a push that only aligns the stack. A function that returns an `int` but ends with a jump to one that returns 64 bits, as
   `sqlite3_value_int` does, has the same code as if it returned all of it, and shows 64 bits, too.
 - On ARM32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, if nothing in the function shows
   that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`). On Cortex-M, that
