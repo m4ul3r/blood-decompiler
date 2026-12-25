@@ -73,7 +73,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM and i386 (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `inside` (calls into a function's own middle, on x86); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
-| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `tables` (addresses that are more than those of texts), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
+| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `tables` (addresses that are more than those of texts), `texts` (parameters that are texts up to the zero), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
 | `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `noreturn.c` functions of the program that are called `err` or `error`, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
 | `tools/` | The checks below |
 
@@ -280,6 +280,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   and in `git` one of them would take `"refs/heads/"` from all others.
   Not seen yet: what a function does with an address that it gets (`sum("word", (char *)g_2008)`, where the second one is
   the end of the first), one byte at a fixed place behind the text, and the size that a call names (`memcpy(x, "A", 160)`).
+- An argument of one letter or none is a literal only if the callee reads a text there: a library function or a format says
+  so, or a function of the file hands it to one of these, or gets a longer text in another call (`emit/texts`). That
+  function must not do anything else with the address: no store, no return, no index, no loop over the bytes, no
+  comparison with another address. A loop is no evidence, wherever it ends. Texts of two letters also count where they
+  stand among others, as `World.clear_text_at` has it.
+  Not every `const char *` of the C library is a text that is only read: `strtol` says where it stopped, and `argz_count`,
+  `mq_send`, `re_search` and others get a length (`length_argument`, `needs_more`). If the library gets new ones, look there.
 - Loads from the linker's table of addresses (`.got`) turn into the addresses, also if the slot only shows once all of a
   loop is known, or if the code chooses between slots (`lift/slot_loads`). A unit only has the table itself if the address
   of a slot is left over somewhere (`emit/data.data_sections`). A slot in memory that stays writable is a constant until
