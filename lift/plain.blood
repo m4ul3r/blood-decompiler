@@ -1,0 +1,310 @@
+/// Code that was compiled without optimization. It still has the variables and the jumps of its source, one by one.
+///
+/// To print such a function, it is lifted once more with its variables left in memory (`Slot.in_memory`), so that each
+/// assignment stays at its place.
+namespace lift
+
+/// Whether `raw`, which has all of the stack as memory, uses a parameter straight from the register that it comes in.
+/// Without optimization, the first thing to happen to a parameter is that it goes on the stack.
+priv fn uses_parameters(c: abi.Convention, raw: ir.Func) -> bool {
+    let live = raw.live()
+    let used: Vec<u32> = []
+    for i in 0..raw.nodes.len() {
+        if !live[i] || raw.resolve(i.to_u32()) != i.to_u32() { continue }
+        let n = raw.nodes[i]
+        match n.op {
+            .Trunc | .Pair | .Phi | .CallExtra => ()
+            // Calls may only seem to take what is still in the other registers.
+            .Call => for k in 0..raw.calls[n.imm].certain { if k < raw.calls[n.imm].args.len() { used.push(raw.calls[n.imm].args[k]) } }
+            _ => { used.push(n.a); used.push(n.b); used.push(n.c) }
+        }
+    }
+    for b in raw.blocks {
+        for s in b.stmts { if s is .Store { addr, value } { used.push(addr); if raw.node(addr).op != .Frame { used.push(value) } } }
+        match b.end { .Branch { cond, .. } => used.push(cond), .Switch { value, .. } => used.push(value), _ => () }
+    }
+    for id in used {
+        if id == ir.NONE { continue }
+        let n = raw.node(id)
+        if n.op == .Trunc { n = raw.node(n.a) }
+        if n.op == .Input && (c.int_index(n.imm).is_some() || (n.imm >= XMM_LOW.to_u64() && n.imm < XMM_LOW.to_u64() + c.float_count)) { return true }
+    }
+    false
+}
+
+/// Whether `raw` loads something from its own stack that it has just read from or written to the same place, and so still
+/// has in a register. Anywhere else, the program itself can ask for that: a device has something new each time.
+priv fn reloads(raw: ir.Func) -> bool {
+    // Everything goes through memory on its way to and from the x87 unit.
+    for n in raw.nodes { if n.bits == 80 { return false } }
+    let live = raw.live()
+    // Where these places are, and how many bits they have.
+    let known: Set<(i64, u8)> = Set.new()
+    for b in 0..raw.blocks.len() {
+        if b == 0 || raw.blocks[b].preds.len() != 1 || raw.blocks[b].preds[0].to_u64() + 1 != b { known.clear() }
+        for s in raw.blocks[b].stmts {
+            match s {
+                .Load(raw_id) => {
+                    let id = raw.resolve(raw_id)
+                    if !live[id] || raw.nodes[id].op != .Load { continue }
+                    let .Some(at) = frame_offset(raw, raw.nodes[id].a) else { continue }
+                    // What the caller put on the stack never was in a register.
+                    if at < 0 && !known.insert((at, raw.nodes[id].bits)) { return true }
+                }
+                .Store { addr, value } => {
+                    // Only stores through pointers can change any variable.
+                    let .Some(at) = frame_offset(raw, addr) else { known.clear(); continue }
+                    let bits = raw.node(value).bits
+                    let end = at + (bits / 8).to_i64()
+                    known.retain { place => place.0 >= end || place.0 + (place.1 / 8).to_i64() <= at }
+                    if at < 0 { let _ = known.insert((at, bits)) }
+                }
+                .Call(_) | .Asm(_) => known.clear()
+            }
+        }
+    }
+    false
+}
+
+/// Whether the target of a jump comes from a variable, as for `goto *p`. That only makes sense with what is stored there.
+fn Lifter.jumps_by_variable(raw: Lifter) -> bool {
+    for b in raw.jump_values.keys_view() {
+        let n = raw.f.node(raw.jump_values.get_cloned(b) ?? 0)
+        if n.op == .Load && frame_offset(raw.f, n.a).is_some() { return true }
+    }
+    false
+}
+
+/// Whether the variables that change from round to round of a loop are on the stack in `f`: `.None` if no loop has any.
+priv fn loops_on_stack(f: ir.Func) -> Option<bool> {
+    let starts = loop_starts(f)
+    if starts.is_empty() { return .None }
+    // Every register reaches a return with something in it.
+    let live = f.needed(false, false, false)
+    let registers: u64 = 0
+    let stack: u64 = 0
+    for p in 0..f.phis.len() {
+        if !f.phi_is_current(p) || !live[f.phis[p].node] || !starts.contains(f.phis[p].block) { continue }
+        if f.phis[p].variable >= SLOTS { stack += 1 } else { registers += 1 }
+    }
+    // The source can ask for a register.
+    if registers + stack == 0 { .None } else { .Some(registers * 2 <= stack) }
+}
+
+/// The blocks that something jumps back to, and for each whether that lies before it in the code.
+priv fn loop_starts(f: ir.Func) -> Map<u32, bool> {
+    let out: Map<u32, bool> = Map.new()
+    let is_open: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let seen: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let work: Vec<(u32, u64)> = [(0, 0)]
+    while work.len() > 0 {
+        let top = work.len() - 1
+        let (block, at) = work[top]
+        seen[block] = true
+        is_open[block] = true
+        let targets = f.blocks[block].end.targets()
+        if at == targets.len() { is_open[block] = false; work.truncate(top); continue }
+        work[top] = (block, at + 1)
+        if is_open[targets[at]] { out.insert(targets[at], (out.get_cloned(targets[at]) ?? false) || f.blocks[block].addr < f.blocks[targets[at]].addr) } else if !seen[targets[at]] { work.push((targets[at], 0)) }
+    }
+    out
+}
+
+/// What the code of a function shows about the source, as far as that depends on the compiler.
+priv struct Habits {
+    /// Nobody optimized it. All else is only known then.
+    is_plain: bool = false
+    /// The slots that parameters go to first.
+    given: Set<i64> = Set.new()
+    /// Where on the stack something is stored, and how many bytes.
+    stores: Set<(i64, u8)> = Set.new()
+    /// The slots that are no variables of the source, or only ever hold a parameter as it came, which itself says as much.
+    fixed: Set<i64> = Set.new()
+    /// The addresses of blocks that do nothing but jump. See `ir.Func.jumps`.
+    jumps: Set<u64> = Set.new()
+    /// Which compiler this was, if that is clear.
+    is_gcc: bool = false
+    is_clang: bool = false
+}
+
+/// Finds out about `raw`, which has all of the stack as memory.
+///
+/// GCC marks the jumps of the source with an instruction that does nothing, puts the test of a loop last, and has
+/// variables above the parameters. Clang puts them below, apart from the one for the result.
+priv fn find_habits(w: World, g: cfg.Graph, raw: ir.Func) -> Habits {
+    let out = Habits { is_plain: true, fixed: rounding_homes(raw) }
+    let given: Set<i64> = Set.new()
+    // The blocks that store to each other slot.
+    let stored: Map<i64, Vec<u32>> = Map.new()
+    let loaded: Map<i64, Vec<u32>> = Map.new()
+    for b in 0..raw.blocks.len() {
+        for s in raw.blocks[b].stmts {
+            match s {
+                .Store { addr, value } => {
+                    let .Some(at) = frame_offset(raw, addr) else { continue }
+                    let n = raw.node(value)
+                    out.stores.insert((at, n.bits / 8))
+                    if n.op == .Trunc { n = raw.node(n.a) }
+                    if n.op != .Input || given.contains(at) || stored.contains(at) { stored.push_entry(at, b.to_u32()) } else { given.insert(at) }
+                }
+                .Load(id) => if frame_offset(raw, raw.node(raw.resolve(id)).a) is .Some(at) { loaded.push_entry(at, b.to_u32()) }
+                _ => ()
+            }
+        }
+    }
+    let lowest = std.i64.MAX
+    for at in given.items_view() {
+        lowest = std.num.min(lowest, at)
+        if !stored.contains(at) { out.fixed.insert(at) }
+    }
+    let above: u64 = 0
+    let below: u64 = 0
+    if !given.is_empty() {
+        for at in stored.keys_view() {
+            if at >= 0 || given.contains(at) || out.fixed.contains(at) { continue }
+            let from = stored.get_cloned(at) ?? []
+            let to = loaded.get_cloned(at) ?? []
+            // What GCC needs for a moment is down there as well.
+            if at < lowest { if to.len() > 1 || from.len() == 1 && to.len() == 1 && from[0] != to[0] { below += 1 } } else if to.len() > 0 { above += 1 }
+        }
+    }
+    out.is_gcc = above > 1 || has_idle_code(w, g) || tests_last(raw)
+    out.is_clang = !out.is_gcc && below > 0
+    // It keeps values of its own on the stack as well: what it needs again later, and what the paths to some place bring there.
+    if out.is_clang {
+        for at in stored.keys_view() {
+            if given.contains(at) { continue }
+            let from = stored.get_cloned(at) ?? []
+            let to = loaded.get_cloned(at) ?? []
+            let meets = to.len() == 1
+            for b in from { if meets && !leads_to(raw, b, to[0]) { meets = false } }
+            if from.len() == 1 || meets { out.fixed.insert(at) }
+        }
+    }
+    // How many targets a jump has only shows with the value itself.
+    for b in raw.blocks {
+        let .Switch { value, .. } = b.end else { continue }
+        for part in raw.parts_of(value) {
+            // This is the address from a table.
+            if raw.nodes[part].op != .Load { continue }
+            for k in raw.parts_of(raw.nodes[part].a) {
+                if raw.nodes[k].op == .Load && frame_offset(raw, raw.nodes[k].a) is .Some(at) && (stored.get_cloned(at) ?? []).len() == 1 { out.fixed.insert(at) }
+            }
+        }
+    }
+    out.jumps = jump_blocks(w, g, out.is_clang)
+    out.given = given
+    out
+}
+
+/// Leaves the variables of the program among `slots` in memory: those that are not `passed` to a call, and that are only
+/// stored as a whole.
+priv fn keep_variables(mut slots: Vec<Slot>, habits: Habits, passed: Set<i64>) {
+    for s in mut slots {
+        s.given = habits.given.contains(s.offset)
+        s.in_memory = !s.saved && s.offset < 0 && !habits.fixed.contains(s.offset) && !passed.contains(s.offset)
+        if !s.in_memory { continue }
+        for (at, size) in habits.stores.items_view() { if at >= s.offset && at < s.offset + s.size.to_i64() && size < s.size { s.in_memory = false } }
+    }
+}
+
+/// Whether nothing else happens on the way from the end of `block` to `to`.
+priv fn leads_to(raw: ir.Func, block: u32, to: u32) -> bool {
+    let at = block
+    for _ in 0..4u64 {
+        let .Jump(next) = raw.blocks[at].end else { return false }
+        if next == to { return true }
+        if !raw.blocks[next].stmts.is_empty() { return false }
+        at = next
+    }
+    false
+}
+
+/// Where on the stack `raw` keeps how the x87 unit rounds, while a conversion to an integer changes that.
+priv fn rounding_homes(raw: ir.Func) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    loop {
+        let is_new = false
+        for b in raw.blocks {
+            for s in b.stmts {
+                let .Store { addr, value } = s else { continue }
+                let .Some(at) = frame_offset(raw, addr) else { continue }
+                if raw.node(value).bits != 16 || out.contains(at) { continue }
+                for part in raw.parts_of(value) {
+                    let n = raw.nodes[part]
+                    let is_copy = n.op == .Load && frame_offset(raw, n.a) is .Some(from) && out.contains(from)
+                    if is_copy || n.op == .Input && n.imm == X87_CONTROL.to_u64() { let _ = out.insert(at); is_new = true; break }
+                }
+            }
+        }
+        if !is_new { return out }
+    }
+}
+
+/// The addresses of the blocks that stand for a jump in the source. GCC has an instruction that does nothing there, and a
+/// block with just a jump only leads around others. With Clang, it is one if it comes right after the test.
+priv fn jump_blocks(w: World, g: cfg.Graph, is_clang: bool) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    if is_clang {
+        for b in g.blocks {
+            let .Branch { next, .. } = b.exit else { continue }
+            let .Some(k) = g.index.get_cloned(next) else { continue }
+            while k.to_u64() + 1 < g.blocks.len() && g.blocks[k].count() == 1 && g.blocks[k].exit is .Jump(to) {
+                // For ARM64, there can be a jump to the next block before it.
+                if to != g.blocks[k + 1].start { out.insert(g.blocks[k].start); break }
+                k += 1
+            }
+        }
+        return out
+    }
+    for b in g.blocks {
+        let count = match b.exit { .Next(_) => b.count(), .Jump(_) if b.count() > 0 => b.count() - 1, _ => continue }
+        let is_idle = count > 0
+        for k in 0..count { if step_at(w, b, k) != .Nothing { is_idle = false; break } }
+        if is_idle { let _ = out.insert(b.start) }
+    }
+    out
+}
+
+/// Whether `f` has a loop with the test after the rest of its code, where only GCC puts it.
+priv fn tests_last(f: ir.Func) -> bool {
+    let starts = loop_starts(f)
+    for block in starts.keys_view() { if starts.get_cloned(block) ?? false { return true } }
+    false
+}
+
+priv fn has_idle_code(w: World, g: cfg.Graph) -> bool {
+    for b in g.blocks { for k in 0..b.count() { if step_at(w, b, k) == .Nothing { return true } } }
+    false
+}
+
+/// Whether a test leads straight to a return, and nothing on that way fills the register for results. Without
+/// optimization, that is the last thing that `return x` does.
+fn Lifter.skips_result(l: Lifter) -> bool {
+    for b in 0..l.f.blocks.len() {
+        if !(l.f.blocks[b].end is .Return { .. }) { continue }
+        let at = b.to_u32()
+        // Checks of the stack protector and empty blocks may lie in between.
+        for _ in 0..4u64 {
+            if l.trails[at][FIRST_WORD].first != .Untouched || l.trails[at][FIRST_NUMBER].first != .Untouched { break }
+            for p in l.f.blocks[at].preds { if l.f.blocks[p].end is .Branch { .. } { return true } }
+            if l.f.blocks[at].preds.len() != 1 { break }
+            at = l.f.blocks[at].preds[0]
+        }
+    }
+    false
+}
+
+/// Whether `block` makes the number `id` itself, although several paths meet there: no register has it on all of them.
+fn Lifter.sets_here(l: Lifter, block: u32, id: u32) -> bool {
+    if id == ir.NONE || !l.f.node(id).is_fixed() || l.f.blocks[block].preds.len() < 2 { return false }
+    let wanted = l.f.node(id)
+    for r in 0..l.convention.registers {
+        let has = for p in l.f.blocks[block].preds {
+            let n = if l.leaves_in(p, r) is .Some(known) { l.f.node(known) } else { ir.Node { op: .Undef, ..wanted } }
+            if n.op != wanted.op || n.imm & ir.mask(wanted.bits) != wanted.imm { break false }
+        } else { true }
+        if has { return false }
+    }
+    true
+}

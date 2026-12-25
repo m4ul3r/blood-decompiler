@@ -67,9 +67,9 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `memory`, `alias` and `clobber` (which writes each load can see) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM (`tools/prototypes.py`) |
-| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
+| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
-| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
+| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
 | `tests/` | C functions for the round trip. `loops.c` and `locals.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
 
@@ -276,6 +276,17 @@ proves correct behavior. For timing and peak memory, run one input per process.
   loop back to its start and counts what walks along an array, `lift/endings` finds results that are only left
   over, `emit/arguments` finds parameters that are only an `int` or a `bool`, and `emit/objects` splits the stack
   into variables. All of this is off if `World.is_exact`.
+- Code that nobody optimized still has the statements of its source. `lift/plain` recognizes a function like that: it
+  uses no parameter straight from the register, and what changes in its loops is on the stack, or, without loops, it
+  loads what it has just stored. For readable output, `World.lift_as_written` then lifts it once more with its variables
+  in memory (`Slot.in_memory`), and `emit/locals` stands for each of them with a phi of all that is stored there. All
+  analysis uses the first form, so a wrong guess changes the style and not the meaning. The one exception: a test that
+  leads straight to the return shows that there is no result (`Lifter.skips_result`), unless a caller uses one.
+- In such code, GCC has a `nop` for each `break`, `continue`, `goto` and `return` that only depends on a test, and Clang
+  a block with nothing but a jump right after the test (`Func.jumps`, `Tree.Pin`). A way out of a loop without one is
+  part of the loop's condition. What is in a register where two paths meet is one `?:`, because a variable that both
+  set is stored twice. Some things look the same all the same: `return a ? b : c` and two returns, `if (a && b)` and two
+  `if`s, `a` and `a != 0`.
 - `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. On ARM, so are
   `return a` and `return` for the first argument. Such a function only returns nothing if there are callers and none
   of them looks. Dropping a result is worse than showing one too many.

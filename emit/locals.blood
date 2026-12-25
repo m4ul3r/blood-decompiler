@@ -1,0 +1,146 @@
+/// Variables that stay as the program has them, in code that nobody optimized.
+///
+/// `lift/plain` leaves them in memory. The planner writes a load of one as its name if nothing is stored there before all
+/// uses of the value, and the tree has an assignment for each store.
+namespace emit
+
+/// Finds these variables and gives each its phi. See `ir.Func.locals`.
+pub fn find_locals(mut f: ir.Func, slots: Vec<lift.Slot>) {
+    let index: Map<i64, u64> = Map.new()
+    for k in 0..slots.len() { if slots[k].in_memory { index.insert(slots[k].offset, k) } }
+    if index.is_empty() { return }
+    let live = f.live()
+    let reachable = f.reachable()
+    let is_used: Vec<bool> = Vec.filled(slots.len(), false)
+    let stored: Vec<Vec<u32>> = Vec.filled(slots.len(), [])
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            match s {
+                .Load(raw) => {
+                    let id = f.resolve(raw)
+                    if live[id] && f.nodes[id].op == .Load && slot_at(f, index, f.nodes[id].a) is .Some(k) { is_used[k] = true }
+                }
+                .Store { addr, value } => if slot_at(f, index, addr) is .Some(k) { is_used[k] = true; stored[k].push(f.resolve(value)) }
+                _ => ()
+            }
+        }
+    }
+    for k in 0..slots.len() {
+        if !is_used[k] { continue }
+        let node = f.fresh(ir.Node { op: .Phi, bits: slots[k].size * 8, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: f.phis.len() })
+        f.phis.push(ir.Phi { node, block: 0, variable: lift.SLOTS + k.to_u32(), args: std.mem.take(mut stored[k]) })
+        f.locals.insert(slots[k].offset, node)
+        if slots[k].given { f.given.insert(node) }
+    }
+}
+
+priv fn slot_at(f: ir.Func, index: Map<i64, u64>, addr: u32) -> Option<u64> {
+    let n = f.node(addr)
+    if n.op == .Frame { index.get_cloned(n.imm.to_i64()) } else { .None }
+}
+
+/// The phi of the variable at the address `addr`, or `ir.NONE`.
+pub fn local_at(f: ir.Func, addr: u32) -> u32 {
+    if f.locals.is_empty() || addr == ir.NONE { return ir.NONE }
+    let n = f.node(addr)
+    if n.op == .Frame { f.locals.get_cloned(n.imm.to_i64()) ?? ir.NONE } else { ir.NONE }
+}
+
+/// Whether nothing is stored to `local` between a load at `from` and any of `points`.
+priv fn stays_same(f: ir.Func, local: u32, from: Point, points: Vec<Point>) -> bool {
+    for p in points {
+        if p.block != from.block { return false }
+        for i in from.index.to_u64() + 1..std.num.min(p.index.to_u64(), f.blocks[p.block].stmts.len()) {
+            if f.blocks[p.block].stmts[i] is .Store { addr, .. } && local_at(f, addr) == local { return false }
+        }
+    }
+    true
+}
+
+/// The variable that `id` is for, if it is stored there before it is used for anything else, and where that is. Its other
+/// `uses` can read it from there. `next` is the first statement after it is ready. Nothing may happen in between, unless
+/// `is_constant` and it does not matter to the variable.
+priv fn stored_next(f: ir.Func, live: Vec<bool>, uses: Vec<Point>, id: u32, next: Point, is_constant: bool) -> Option<(u32, Point)> {
+    let stmts: view Vec<ir.Stmt> = f.blocks[next.block].stmts
+    let at = next
+    let local = ir.NONE
+    while at.index.to_u64() < stmts.len() {
+        if stmts[at.index] is .Store { addr, value } && f.resolve(value) == id { local = local_at(f, addr); break }
+        if !(is_constant || stmts[at.index] is .Load(raw) && !live[f.resolve(raw)]) { return .None }
+        at.index += 1
+    }
+    if local == ir.NONE || f.nodes[local].bits != f.nodes[id].bits { return .None }
+    for i in next.index..at.index { if stmts[i] is .Load(raw) && live[f.resolve(raw)] && local_at(f, f.node(raw).a) == local { return .None } }
+    let others = [p for p in uses if p != at]
+    for p in others { if p.block == at.block && p.index < at.index { return .None } }
+    if stays_same(f, local, at, others) { .Some((local, at)) } else { .None }
+}
+
+/// A load whose value is needed from before its variable moves on by `by`, but only right after that, as in `x++`.
+@derive(Copy)
+pub struct Step { local: u32, by: i64, sum: u32, store: Point }
+
+/// Finds these loads. `sites` are the uses of each value.
+fn Planner.find_steps(p: Planner, f: ir.Func) -> Map<u32, Step> {
+    let out: Map<u32, Step> = Map.new()
+    for local in f.locals.keys() {
+        let phi = f.locals.get_cloned(local) ?? 0
+        for sum in f.phis[f.nodes[phi].imm].args {
+            let n = f.node(sum)
+            let id = if n.a == ir.NONE { ir.NONE } else { f.resolve(n.a) }
+            if n.op != .Add || f.as_const(n.b) is .None || p.made_for.get_cloned(sum) != .Some(phi) || p.sites[sum].len() != 1 { continue }
+            if f.nodes[id].op != .Load || local_at(f, f.nodes[id].a) != phi || p.reads_local.contains(id) || p.sites[id].len() != 2 { continue }
+            let store = p.evaluated[sum]
+            let other = if p.sites[id][0] == .Inside(sum) { p.sites[id][1] } else { p.sites[id][0] }
+            let Some(at) = written_once(p, f, id, other) else { continue }
+            if at.block != store.block || at.index <= store.index || at.index.to_u64() > f.blocks[at.block].stmts.len() || p.stands[id].block != at.block { continue }
+            // Nothing else may look at the variable until then.
+            let is_free = true
+            for i in store.index + 1..=at.index {
+                if i.to_u64() == f.blocks[at.block].stmts.len() { break }
+                match f.blocks[at.block].stmts[i] {
+                    .Load(raw) => if local_at(f, f.node(raw).a) == phi { is_free = false }
+                    .Store { addr, .. } => if local_at(f, addr) == phi { is_free = false }
+                    _ => ()
+                }
+            }
+            if is_free { out.insert(id, Step { local: phi, by: ir.signed(f.as_const(n.b) ?? 0, n.bits), sum: f.resolve(sum), store }) }
+        }
+    }
+    out
+}
+
+/// Where `id` is evaluated by way of `first`, if that happens in any case, and the text for it comes up just once.
+priv fn written_once(p: Planner, f: ir.Func, id: u32, first: Site) -> Option<Point> {
+    let at = id
+    let site = first
+    loop {
+        let .Inside(user) = site else { return if site is .At(point) { .Some(point) } else { .None } }
+        match f.nodes[user].op {
+            .Load | .Zext | .Sext | .Trunc | .Add | .Sub | .Mul | .And | .Or | .Xor | .Shl | .Shr | .Sar | .Neg | .Not | .IntToFloat | .Fadd | .Fsub | .Fmul | .Fdiv => ()
+            .Eq | .Ne | .Slt | .Sle | .Ult | .Ule | .LogicalNot => ()
+            // The other side comes later, and maybe not at all.
+            .LogicalAnd | .LogicalOr if f.resolve(f.nodes[user].a) == at && f.resolve(f.nodes[user].b) != at => ()
+            _ => return .None
+        }
+        if p.named[user] { return .Some(p.evaluated[user]) }
+        if p.sites[user].len() != 1 { return .None }
+        at = user
+        site = p.sites[user][0]
+    }
+}
+
+/// Has `++` and `--` replace the stores of `steps`, where that is what the types of the variables make of them. The other
+/// steps go on as assignments.
+pub fn Plan.settle_steps(mut p: Plan, types: Vec<Type>) {
+    for id in p.steps.keys() {
+        let .Some(step) = p.steps.get_cloned(id) else { continue }
+        let t = types[p.variable[step.local]]
+        let unit: i64 = if t.sort == .Pointer { (t.stride() / 8).to_i64() } else if t.is_integer() && t.bits > 1 { 1 } else { 0 }
+        if unit == 0 || (step.by != unit && step.by != -unit) { let _ = p.steps.remove(id); continue }
+        p.is_stored.insert(step.store)
+        p.variable[id] = p.variable[step.local]
+        if p.before.get_cloned(step.store) is .Some(list) { p.before.insert(step.store, [other for other in list if other != step.sum]) }
+    }
+}

@@ -79,3 +79,31 @@ int chosen(int v, int w) { int a = 1, b = 2; int *p = v < w ? &a : &b; *p = v; r
 int kept(int v) { int a = v, b = 6; int *list[2] = {&a, &b}; *list[v & 1] += 50; return a * 3 + b; }
 //@ i32 bytes_of i32
 int bytes_of(int v) { unsigned char b[4]; memcpy(b, &v, 4); return b[0] * 3 + b[1] * 5 + b[2] * 7 + b[3]; }
+
+// Variables that change between two uses, for code that keeps them on the stack.
+//@ i32 old_and_new i32 i32
+int old_and_new(int x, int y) { int t = x; x = y; y = t + x; t = y - t; return x * 3 + y * 5 + t * 7; }
+//@ i32 steps_inside i32* n
+int steps_inside(int *p, int n) { int i = 0, s = 0; while (i < n) { s += p[i++] * 3; s ^= i; } return s * 2 + i; }
+//@ i32 steps_back u8* n
+int steps_back(uint8_t *p, int n) { int s = 0; while (n-- > 0) s = s * 5 + p[n]; return s + n; }
+//@ i32 steps_or_not str i32
+int steps_or_not(char *s, int k) { int n = 0; while (*s && n++ < (k & 15)) s++; return n * 100 + *s; }
+//@ i32 copies_text u8* str
+int copies_text(uint8_t *d, const char *s) { uint8_t *p = d; while (p - d < 15 && *s) *p++ = *s++ ^ 1; *p = 0; return p - d; }
+//@ i32 wraps u8 i16
+int wraps(uint8_t c, short k) { int n = 0; while (c++) { n++; k -= 700; } return n * 1000 + k + c; }
+//@ i32 steps_a_flag i32
+int steps_a_flag(int n) { _Bool seen = 0; int k = 0; for (n &= 15; n; n--) { if (seen++) k += n; else k -= n; } return k * 2 + seen; }
+//@ i32 row_of_choices i32
+int row_of_choices(int x) { int k = x < -9 ? 1 : x < 0 ? x * 2 : x == 7 ? 3 : x > 1000 ? 4 : x + 5; return k * 10 + (k > 3 ? k : 3); }
+//@ i32 keeps_or_takes i32 i32
+int keeps_or_takes(int a, int b) { int m = a; m = b & 1 ? m : b; m = a & 2 ? m + 1 : m; return m; }
+//@ f64 chooses_numbers f64 f64 i32
+double chooses_numbers(double x, double y, int k) { double m = x < y ? -x : y; float f = k & 1 ? 1.5f : (float)k; m = k & 2 ? m : m + f; return m * 2; }
+//@ i32 either_and_both i32 i32
+int either_and_both(int a, int b) { int r = a && b, q = a > 5 || b < 3; if (a && b) r += 4; if (!q || !b) r += 8; return r * 2 + q; }
+//@ i32 leaves_early i32* n i32
+int leaves_early(int *p, int n, int x) { int r = -1, i; for (i = 0; i < n; i++) { if (p[i] & 1) continue; if ((p[i] & 6) == (x & 6)) goto out; if (i > 9) break; r += p[i] & 15; } r = -r; out: return r * 16 + i; }
+//@ i32 two_ends i32 i32
+int two_ends(int a, int b) { int n = 0; do { a >>= 1; if (!(a & 3)) return n * 2; n++; } while (n < 20 && a != (b & 7)); return n + 100; }
