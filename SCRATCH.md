@@ -361,6 +361,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On ARM32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, if nothing in the function shows
   that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`). On Cortex-M, that
   also happens to what `__aeabi_ldivmod` and similar helpers return.
-- Cortex-M0: a `switch` that jumps with `mov pc` or through a helper of libgcc is not resolved. A note says so.
+- Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
+  the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
