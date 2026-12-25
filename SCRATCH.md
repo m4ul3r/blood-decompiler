@@ -70,7 +70,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `loops.c` and `locals.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
+| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
 
 ## Checks
@@ -395,6 +395,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   version. Expected ones: `minus_quotient` and `quotient_times`, because GCC turns `-(x / y)` into `x / -y`, which
   overflows for the smallest `x`, and on ARM64 functions that return their first argument, because they look as if
   they returned nothing (`gives_back`). On ARM32, use sources with fixed-width types.
+- A function in that check calls and reads a second copy of the original library (`Twin` in `roundtrip.py`), so that
+  a failure blames one function and both versions change variables of their own. What the library does not export
+  and what only has an address (`g_8c78`) is reached through pointers that a generated file fills in when the copy
+  is loaded. Helpers come from the first lines of a unit, except `thread_offset`, which that file has as well.
+  `unknown_` inputs are zero, as `UNDEFINED` is in a unit.
 - On 32-bit machines the caller extends small arguments, so C drops the conversion of a parameter declared as a `char`.
   `ir/tidy` therefore only makes one smaller than 32 bits if the code converts nothing, or saved it at that width.
 
@@ -442,5 +447,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   are rebuilt, most of all those without optimization.
 - A structure for a call that `rep movs` copies has a note if the number of words comes from memory, as with GCC at `-Os`
   and Clang at `-O0`.
+- `fragments` does not declare the helpers for vectors, x87 and most other instructions (`.Packed` and `.Helper`
+  in `emit/expr`), so as C they return an `int`. `roundtrip.py --readable` declares them and counts the functions:
+  about 210 of 3,800 on x86-64 and 190 of 3,500 on ARM64. It leaves out functions that need a helper which the unit of
+  the same library does not use (`early_rem_u32`).
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
