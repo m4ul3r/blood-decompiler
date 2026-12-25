@@ -577,7 +577,7 @@ class Mips:
 
     # Numbers at the edges: the arguments for other machines have none of these.
     SPECIAL = [math.nan, math.inf, -math.inf, -0.0, 0.0, 0.5, -0.5, 1.5, 2.5, -2.5, 5e-324, 1e308, 2147483647.5, 2147483648.0, -2147483649.0, 4294967296.0, 1e19, 16777217.0]
-    C_TYPES = {"i8": "int8_t", "u8": "uint8_t", "i16": "int16_t", "u16": "uint16_t", "i32": "int32_t", "u32": "uint32_t", "i64": "int64_t", "u64": "uint64_t", "f32": "float", "f64": "double", "n": "int32_t", "void": "void"}
+    C_TYPES = {"i8": "int8_t", "u8": "uint8_t", "i16": "int16_t", "u16": "uint16_t", "i32": "int32_t", "u32": "uint32_t", "i64": "int64_t", "u64": "uint64_t", "f32": "float", "f64": "double", "n": "int32_t", "void": "void", "text": "const char *"}
 
     def __init__(self, triple, emulator, order):
         self.triple = triple
@@ -614,50 +614,60 @@ class Mips:
         return out
 
     def driver(self, listed, trials):
-        """A C program: `driver LIBRARY NAME` calls that function for each trial and prints the result as bits, with
-        a sum of the buffers and the bytes around them."""
-        lines = ["#include <dlfcn.h>", "#include <stdint.h>", "#include <stdio.h>", "#include <string.h>", "",
-                 "static uint8_t arena[1 << 16];",
+        """A C program and the arguments that it reads: `driver LIBRARY NAME DATA PLACE` calls that function for each
+        trial and prints the result as bits, with a sum of the buffers and the bytes around them. The arguments of its
+        first call are at `PLACE`, and `places` has that for each function."""
+        lines = ["#include <dlfcn.h>", "#include <stdint.h>", "#include <stdio.h>", "#include <stdlib.h>", "#include <string.h>", "",
+                 "static uint8_t arena[1 << 16], row[1 << 16];",
                  "static uint32_t sum(const uint8_t *p, unsigned n) { uint32_t h = 2166136261u; while (n--) h = (h ^ *p++) * 16777619u; return h; }",
                  "static uint64_t bits(double x) { uint64_t b; memcpy(&b, &x, 8); return x != x ? 0x7ff8000000000000ull : b; }",
                  "static uint64_t single_bits(float x) { uint32_t b; memcpy(&b, &x, 4); return x != x ? 0x7fc00000u : b; }",
-                 "static double number(uint64_t b) { double x; memcpy(&x, &b, 8); return x; }",
-                 "static float single(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }", ""]
-        body = []
+                 "static uint64_t text_bits(const char *s) { return s ? 1ull << 32 | sum((const uint8_t *)s, strlen(s)) : 0; }",
+                 "static uint64_t word(unsigned at) { uint64_t b; memcpy(&b, row + at, 8); return b; }",
+                 "static double number(unsigned at) { double x; memcpy(&x, row + at, 8); return x; }",
+                 "static float single(unsigned at) { float x; uint32_t b = word(at); memcpy(&x, &b, 4); return x; }", ""]
+        body, data, places = [], bytearray(), {}
         for name, result, kinds in listed:
             rows = self.arguments((name, result, kinds), trials)
-            types, values, setup, size = [], [], [], 0
+            places[name] = len(data)
+            for row in rows:
+                data += b"".join(v if isinstance(v, bytes) else struct.pack(self.order + "Q", v & (1 << 64) - 1) for v in row)
+            types, values, setup, size, at = [], [], [], 0, 0
             for k, kind in enumerate(kinds):
                 if kind == "str" or kind.endswith("*"):
                     width = len(rows[0][k])
-                    lines.append(f"static const uint8_t {name}_{k}[{trials.count}][{width}] = {{{', '.join('{' + ', '.join(map(str, row[k])) + '}' for row in rows)}}};")
-                    setup.append(f"memset(arena + {size}, 0x5a, 64); memcpy(arena + {size + 64}, {name}_{k}[t], {width}); memset(arena + {size + 64 + width}, 0xa5, 64);")
+                    setup.append(f"memset(arena + {size}, 0x5a, 64); memcpy(arena + {size + 64}, row + {at}, {width}); memset(arena + {size + 64 + width}, 0xa5, 64);")
                     types.append("void *")
                     values.append(f"arena + {size + 64}")
                     size += width + 128
+                    at += width
                 else:
-                    lines.append(f"static const uint64_t {name}_{k}[{trials.count}] = {{{', '.join(f'{row[k] & (1 << 64) - 1:#x}ull' for row in rows)}}};")
                     types.append(self.C_TYPES[kind])
-                    values.append(f"number({name}_{k}[t])" if kind == "f64" else f"single({name}_{k}[t])" if kind == "f32" else f"({self.C_TYPES[kind]}){name}_{k}[t]")
+                    values.append(f"number({at})" if kind == "f64" else f"single({at})" if kind == "f32" else f"({self.C_TYPES[kind]})word({at})")
+                    at += 8
             call = f"(({self.C_TYPES[result]} (*)({', '.join(types) or 'void'}))f)({', '.join(values)})"
-            shown = "0" if result == "void" else f"bits({call})" if result == "f64" else f"single_bits({call})" if result == "f32" else f"(uint64_t)({call})"
-            body.append(f"    if (!strcmp(argv[2], \"{name}\")) for (int t = 0; t < {trials.count}; t++) {{ {' '.join(setup)} uint64_t r = {shown if result != 'void' else '0'}; {call + ';' if result == 'void' else ''} printf(\"%016llx %08x\\n\", (unsigned long long)r, sum(arena, {size})); fflush(stdout); }}")
+            shown = {"void": f"({call}, 0)", "f64": f"bits({call})", "f32": f"single_bits({call})", "text": f"text_bits({call})"}.get(result, f"(uint64_t){call}")
+            body.append(f"    if (!strcmp(argv[2], \"{name}\")) for (int t = 0; t < {trials.count}; t++) {{ fread(row, 1, {at}, data); {' '.join(setup)} uint64_t r = {shown}; "
+                        f"printf(\"%016llx %08x\\n\", (unsigned long long)r, sum(arena, {size})); fflush(stdout); }}")
         return "\n".join([*lines, "int main(int argc, char **argv) {", "    void *library = dlopen(argv[1], RTLD_NOW);", "    void *f = library ? dlsym(library, argv[2]) : 0;",
-                          "    if (!f) { puts(\"missing\"); return 0; }", *body, "    return 0;", "}", ""])
+                          "    if (!f) { puts(\"missing\"); return 0; }", "    FILE *data = fopen(argv[3], \"rb\");", "    fseek(data, atol(argv[4]), SEEK_SET);",
+                          *body, "    return 0;", "}", ""]), data, places
 
     def prepare(self, pool, work, specs, trials):
-        self.drivers, self.rows = {}, {}
+        self.drivers = {}
         for (path, is_outside), listed in specs.items():
             driver = os.path.join(work, f"{os.path.basename(path)[:-2]}{'_outside' if is_outside else ''}_driver")
-            open(driver + ".c", "w").write(self.driver(listed, trials))
+            text, data, places = self.driver(listed, trials)
+            open(driver + ".c", "w").write(text)
+            open(driver + ".data", "wb").write(data)
             subprocess.run([*self.compiler("gcc"), "-O1", "-w", "-o", driver, driver + ".c", "-ldl", "-Wl,--no-as-needed", "-lm"], check=True)
             for spec in listed:
-                self.drivers[spec[0]] = driver
-                self.rows[spec[0]] = self.arguments(spec, trials)
+                self.drivers[str(spec)] = [driver, spec[0], driver + ".data", str(places[spec[0]])]
 
-    def run(self, library, name):
+    def run(self, library, spec):
         root = "/usr/" + self.triple
-        command = [self.emulator, *(["-L", root] if os.path.isdir(root) else []), self.drivers[name], os.path.abspath(library), name]
+        driver, *rest = self.drivers[str(spec)]
+        command = [self.emulator, *(["-L", root] if os.path.isdir(root) else []), driver, os.path.abspath(library), *rest]
         try:
             done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
         except subprocess.TimeoutExpired as late:
@@ -666,15 +676,15 @@ class Mips:
 
     def compare_one(self, original_path, rebuilt_path, spec, trials):
         name, result, kinds = spec
-        (wanted, _), (got, end) = self.run(original_path, name), self.run(rebuilt_path, name)
+        (wanted, _), (got, end) = self.run(original_path, spec), self.run(rebuilt_path, spec)
         if "missing" in wanted + got:
             return f"{name}: the {'rebuilt' if 'missing' in got else 'original'} library lacks it"
         # `--readable` can ask for less of the result than the function has.
-        mask = (1 << ctypes.sizeof(SCALARS[result]) * 8) - 1 if result[0] in "iu" else (1 << 64) - 1
+        mask = (1 << ctypes.sizeof(SCALARS[result]) * 8) - 1 if result[0] in "iun" else (1 << 64) - 1
         for t, (a, b) in enumerate(zip(wanted, got)):
             (want, memory), (have, other) = a.split(), b.split()
             if int(want, 16) & mask != int(have, 16) & mask or memory != other:
-                args = [v if isinstance(v, bytes) else struct.unpack("<f" if kind == "f32" else "<d", struct.pack("<I" if kind == "f32" else "<Q", v))[0] if kind[0] == "f" else v for kind, v in zip(kinds, self.rows[name][t])]
+                args = [v if isinstance(v, bytes) else struct.unpack("<f" if kind == "f32" else "<d", struct.pack("<I" if kind == "f32" else "<Q", v))[0] if kind[0] == "f" else v for kind, v in zip(kinds, self.arguments(spec, trials)[t])]
                 return describe_difference(name, args, want, have, memory == other)
         if not wanted:
             return NOTHING
