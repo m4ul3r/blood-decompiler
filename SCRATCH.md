@@ -297,7 +297,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   a block with nothing but a jump right after the test (`Func.jumps`, `Tree.Pin`). A way out of a loop without one is
   part of the loop's condition. What is in a register where two paths meet is one `?:`, because a variable that both
   set is stored twice. Some things look the same all the same: `return a ? b : c` and two returns, `if (a && b)` and two
-  `if`s, `a` and `a != 0`.
+  `if`s, `a` and `a != 0`. A result that is used right from its register was used inside of the expression, so the call
+  goes there as well (`call_can_move` in `emit/plan`). But C may read the rest of the expression before or after the
+  call, so nothing else in there can be memory that the call can change.
 - `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. On ARM, so are
   `return a` and `return` for the first argument. Such a function only returns nothing if there are callers and none
   of them looks. Dropping a result is worse than showing one too many.
