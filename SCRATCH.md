@@ -32,7 +32,7 @@ The private `bloodcomp/` subdirectory can contain decompiled text. It is safe to
 
 The reader accepts linked ELF on x86-64, i386, ARM64, ARM32 (ARM and Thumb) and MIPS32
 (both byte orders), PE32/PE32+ and Mach-O, including supported slices of universal files.
-Of MIPS32 files without section headers, it reads symbols and relocations by way of the dynamic table (`elf/dynamic.blood`).
+ELF files need no section headers (`elf/outline`).
 Use `signatures` and `structs` with a function name to see what was recovered for that
 function. `structs` without a name also lists unreferenced source records. Fixed accesses
 at compatible offsets can establish an inferred prefix, not a complete size or original
@@ -365,6 +365,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   since nothing keeps what is below the stack pointer. The base of the global tables that position-independent
   code stores on the stack is private like a control word of the x87 unit (`Lifter.private`), so it stays a
   variable above an array whose address is passed on.
+- The loader needs no section headers, so if there are none, or the file says that there is code outside of what they
+  describe, `elf/outline` makes some up from the segments and the dynamic table, before anything else reads the file. What
+  the relocations show, `.got` and `.plt`, it adds after those. Nothing else has to know. The names of sections are what
+  readers go by, so what is made up has the usual ones.
 - A function never returns only if every way through its lifted code provably ends: in a call of something that never
   returns, in a jump to one, in an instruction that stops (`hlt`, `ud2`, `brk`, and for x86-64 the system calls `exit`, `exit_group` and
   `rt_sigreturn`), or in a loop without a way out (`lift.returns`, `World.stops`). A way out through code that was not
@@ -556,6 +560,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 
 ## Known gaps
 
+- Files without section headers: a static program has no dynamic table, so its stubs for functions that it picks when it
+  starts have no names. If such a file has constants in the same segment as its code and no `.fini` of the linker before
+  them, they count as code. `.gcc_except_table` and `.ARM.extab` count as constants of the program.
 - No model for AVX-512, SHA-512, most of MMX, shadow stacks, `lahf`, `rcl`/`rcr` by `cl`, `fptan`,
   `fsincos` and BCD.
 - `_Complex long double` results (two x87 values), and structures by value with more than 16 bytes
