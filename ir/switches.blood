@@ -1,0 +1,392 @@
+/// `switch` statements that a compiler turned into comparisons.
+///
+/// With few cases, or numbers far apart, there is no jump table. What is left is a tree of tests of one value against
+/// constants: `==`, `<` to halve what remains, and bits of a mask for cases with the same code. Instead of knowing all the
+/// forms these take, this works out which block each number leads to.
+namespace ir
+
+/// The most numbers that one `switch` can list, and that can lead to one place: more are a range.
+priv const MOST_CASES: u64 = 128
+priv const MOST_ALIKE: u64 = 40
+
+/// The tests of `value` that start at the block `root`.
+priv struct Decisions {
+    value: u32
+    root: u32
+    /// The other blocks that do nothing but test `value`, and empty ones on the way.
+    inner: Set<u32> = Set.new()
+}
+
+/// Where a number leads to: the target, and the block before it.
+@derive(Copy)
+priv struct Way { from: u32, to: u32, looks_up: bool }
+
+/// Edges that lead to the same block with the same values.
+priv struct Target { to: u32, from: Vec<u32>, brought: Vec<u32>, count: u64 }
+
+/// Turns such tests into a `Switch`. `is_plain` code still has the order of its source, so there it shows whether all
+/// tests come before all cases.
+pub fn Func.find_switches(mut f: Func) {
+    let reachable = f.reachable()
+    let live = f.live()
+    for root in 0..f.blocks.len() {
+        if !reachable[root] || !(f.blocks[root].end is .Branch { .. }) { continue }
+        if f.decisions(root.to_u32()) is .Some(d) { f.make_switch(live, d) }
+    }
+}
+
+/// The number that `cond` compares with a constant, without what a compiler adds to it for that.
+priv fn Func.tested(f: Func, cond: u32) -> Option<u32> {
+    let id = f.resolve(cond)
+    while f.nodes[id].op == .LogicalNot || f.nodes[id].op == .LogicalAnd || f.nodes[id].op == .LogicalOr { id = f.resolve(f.nodes[id].a) }
+    let n = f.nodes[id]
+    if !n.op.is_comparison() || f.node(n.a).bits > 64 { return .None }
+    id = if f.as_const(n.b).is_some() { f.resolve(n.a) } else if f.as_const(n.a).is_some() { f.resolve(n.b) } else { return .None }
+    loop {
+        let m = f.nodes[id]
+        id = match m.op {
+            .Add if f.as_const(m.b).is_some() => f.resolve(m.a)
+            .Zext | .Sext => f.resolve(m.a)
+            _ => match f.selecting(id) { .Some(count) => f.bare(count), .None => return if m.op == .Const { .None } else { .Some(id) } }
+        }
+    }
+}
+
+/// What says which bit of a constant `id` is about, in `1 << x & mask` or `mask >> x & 1`.
+priv fn Func.selecting(f: Func, id: u32) -> Option<u32> {
+    let n = f.node(id)
+    if n.op != .And || f.as_const(n.b).is_none() { return .None }
+    let moved = f.node(n.a)
+    while moved.op == .Trunc || moved.op == .Zext { moved = f.node(moved.a) }
+    if (moved.op == .Shl || moved.op == .Shr) && f.as_const(moved.a).is_some() { .Some(f.resolve(moved.b)) } else { .None }
+}
+
+/// Whether `id` is `value`, or the same variable loaded once more.
+priv fn Func.is_same(f: Func, id: u32, value: u32) -> bool {
+    if id == value { return true }
+    let a = f.nodes[id]
+    let b = f.nodes[value]
+    f.is_plain && a.op == .Load && b.op == .Load && a.bits == b.bits && f.resolve(a.a) == f.resolve(b.a) && f.node(a.a).op == .Frame
+}
+
+/// Which value `id` has some bits of, and which ones.
+priv fn Func.bits_of(f: Func, id: u32) -> (u32, u64) {
+    let at = f.resolve(id)
+    let kept = mask(f.nodes[at].bits)
+    loop {
+        let n = f.nodes[at]
+        kept = match n.op {
+            .Trunc | .Zext => kept & mask(f.node(n.a).bits)
+            .Sext if kept & ~mask(f.node(n.a).bits) == 0 => kept
+            .And if f.as_const(n.b).is_some() => kept & (f.as_const(n.b) ?? 0)
+            _ => return (at, kept)
+        }
+        at = f.resolve(n.a)
+    }
+}
+
+/// What `id` is if `value` is `x`, and whether that is only known for this very number: a sum or a comparison is the same
+/// for all numbers up to the next constant, but a bit of a mask is not.
+priv fn Func.with_value(f: Func, id: u32, value: u32, x: u64, depth: u64) -> Option<(u64, bool)> {
+    let at = f.resolve(id)
+    if f.is_same(at, value) { return .Some((x, false)) }
+    let n = f.nodes[at]
+    if n.op == .Const { return .Some((n.imm, false)) }
+    // Fewer bits of the same.
+    let (whole, all) = f.bits_of(value)
+    let (part, some) = f.bits_of(at)
+    if part == whole && some & ~all == 0 { return .Some((x & some, some != all)) }
+    if depth > 12 || !n.op.is_pure() || n.a == NONE || n.c != NONE { return .None }
+    let .Some((a, looked)) = f.with_value(n.a, value, x, depth + 1) else { return .None }
+    let from = f.node(n.a).bits
+    let looks_up = looked || !(n.op.is_comparison() || n.op == .Add || n.op == .Zext || n.op == .Sext || n.op == .LogicalNot || n.op == .LogicalAnd || n.op == .LogicalOr)
+    if n.b == NONE {
+        let out: u64 = match n.op {
+            .Zext | .Trunc => a
+            .Sext => signed(a, from).to_u64()
+            .Not => ~a
+            .Neg => (0u64).wrapping_sub(a)
+            .LogicalNot => 1 - a
+            _ => return .None
+        }
+        return .Some((out & mask(n.bits), looks_up))
+    }
+    let .Some((b, more)) = f.with_value(n.b, value, x, depth + 1) else { return .None }
+    looks_up = looks_up || more
+    if n.op == .LogicalAnd || n.op == .LogicalOr { return .Some((if n.op == .LogicalAnd { a & b } else { a | b }, looks_up)) }
+    // Comparisons have one bit, but look at all of their operands.
+    let .Some(out) = fold(n.op, if n.op.is_comparison() { from } else { n.bits }, a, b) else { return .None }
+    .Some((out, looks_up))
+}
+
+/// Whether `block` has no effects, and only the way through `from` leads there.
+priv fn Func.is_idle(f: Func, block: u32, value: u32) -> bool {
+    if f.blocks[block].preds.len() != 1 { return false }
+    for p in f.phis_of(block) { if f.phi_is_current(p) { return false } }
+    for s in f.blocks[block].stmts { if s is .Load(id) && f.is_same(f.resolve(id), value) { continue }; return false }
+    true
+}
+
+/// Follows `x` through the tests of `d`.
+priv fn Func.way_of(f: Func, d: Decisions, x: u64) -> Option<Way> {
+    let at = d.root
+    let from = NONE
+    let looks_up = false
+    // There is no way back into the tests, besides to the first one.
+    loop {
+        if at != d.root && !d.inner.contains(at) || from != NONE && at == d.root { return .Some(Way { from, to: at, looks_up }) }
+        from = at
+        match f.blocks[at].end {
+            .Jump(to) => at = to
+            .Branch { cond, yes, no } => {
+                let .Some((holds, looked)) = f.with_value(cond, d.value, x, 0) else { return .None }
+                looks_up = looks_up || looked
+                at = if holds != 0 { yes } else { no }
+            }
+            _ => return .None
+        }
+    }
+}
+
+/// Finds the tests that follow `root` and looks at their shape.
+priv fn Func.decisions(f: Func, root: u32) -> Option<Decisions> {
+    let .Branch { cond, .. } = f.blocks[root].end else { return .None }
+    let .Some(value) = f.tested(cond) else { return .None }
+    // The first test starts it.
+    if f.blocks[root].preds.len() == 1 && f.is_idle(root, value) && f.blocks[f.blocks[root].preds[0]].end is .Branch { cond: before, .. }
+        && f.tested(before) is .Some(other) && f.is_same(other, value) { return .None }
+    let d = Decisions { value, root }
+    let work: Vec<u32> = [root]
+    while (try work.pop()).ok() is .Some(at) {
+        for to in f.blocks[at].end.targets() {
+            if to == root || d.inner.contains(to) || !f.is_idle(to, value) { continue }
+            let is_test = match f.blocks[to].end {
+                // One that brings a value along is a case.
+                .Jump(beyond) => !f.jumps.contains(f.blocks[to].addr) && f.incoming(to, beyond).is_empty()
+                .Branch { cond: next, .. } => f.with_value(next, value, 0, 0).is_some()
+                _ => false
+            }
+            if is_test { d.inner.insert(to); work.push(to) }
+        }
+    }
+    for at in d.inner.items_view() { if f.blocks[at].end is .Branch { .. } { return .Some(d) } }
+    .None
+}
+
+/// All that is added to a number on the way to `id`, one inside the other.
+priv fn Func.added_in(f: Func, id: u32) -> u64 {
+    let at = f.resolve(id)
+    let sum: u64 = 0
+    loop {
+        let n = f.nodes[at]
+        match n.op {
+            .Add if f.as_const(n.b).is_some() => sum = sum.wrapping_add(signed(f.as_const(n.b) ?? 0, n.bits).to_u64())
+            .Zext | .Sext => ()
+            _ => return sum
+        }
+        at = f.resolve(n.a)
+    }
+}
+
+/// All numbers next to which some test of `d` can change its answer, in order, up to the largest there can be.
+priv fn Func.edges_of(f: Func, d: Decisions) -> (Vec<u64>, u64) {
+    let whole = mask(f.nodes[d.value].bits)
+    let possible = f.possible_bits(d.value, 6)
+    let most = if possible & possible.wrapping_add(1) == 0 { possible } else { whole }
+    if most <= 0xff { return ([x for x in 0..=most], most) }
+    // A sum also changes its answer where it starts over, or gets another sign.
+    let numbers: Set<u64> = Set.new()
+    let moves: Set<u64> = Set.new()
+    let _ = numbers.insert(0)
+    let _ = moves.insert(0)
+    let tests = d.inner.clone()
+    let _ = tests.insert(d.root)
+    for at in tests.items_view() {
+        let .Branch { cond, .. } = f.blocks[at].end else { continue }
+        for id in f.parts_of(cond) {
+            let n = f.nodes[id]
+            if n.op == .Const { let _ = numbers.insert(n.imm) }
+            if n.op == .Add && f.as_const(n.b).is_some() { let _ = moves.insert(f.added_in(id)); let _ = numbers.insert((mask(n.bits) >> 1) + 1) }
+            if (n.op == .Shl || n.op == .Shr) && f.as_const(n.b).is_none() { for bit in 0..65u64 { let _ = numbers.insert(bit) } }
+        }
+    }
+    let sign = (whole >> 1) + 1
+    let found: Set<u64> = Set.new()
+    for x in [0u64, most, sign, sign - 1] { let _ = found.insert(x) }
+    for x in numbers.items_view() { for k in moves.items_view() { for near in 0..3u64 { let _ = found.insert(x.wrapping_sub(k).wrapping_add(near).wrapping_sub(1) & whole) } } }
+    let out = found.items()
+    out.retain { x => x <= most }
+    out.sort()
+    (out, most)
+}
+
+/// Replaces the tests of `d` if they are a `switch`.
+priv fn Func.make_switch(mut f: Func, live: Vec<bool>, d: Decisions) {
+    // How many numbers lead to each target, and which. There can be too many to list.
+    let targets: Vec<Target> = []
+    let cases: Vec<Case> = []
+    let (edges, most) = f.edges_of(d)
+    for i in 0..edges.len() {
+        let last = if i + 1 < edges.len() { edges[i + 1] - 1 } else { most }
+        // The number itself, then all up to the next one.
+        for step in 0..2u64 {
+            if step > last - edges[i] { continue }
+            let x = edges[i] + step
+            let .Some(way) = f.way_of(d, x) else { return }
+            // Between the numbers that were looked at, a mask has to be out of reach.
+            if step == 1 && way.looks_up { return }
+            let size = if step == 0 { 1 } else { (last - x).saturating_add(1) }
+            let t = f.target_of(live, way, mut targets)
+            targets[t].count = targets[t].count.saturating_add(size)
+            if size <= MOST_ALIKE { for k in 0..size { cases.push(Case { value: x + k, block: t.to_u32() }) } }
+        }
+    }
+    // The first test decides something in any case.
+    for to in f.blocks[d.root].end.targets() {
+        let is_taken = d.inner.contains(to)
+        for t in targets { if t.to == to && t.from.contains(d.root) { is_taken = true } }
+        if !is_taken { return }
+    }
+    // If each number has a case of its own, the last one stands for the default.
+    let default: u64 = 0
+    for t in 1..targets.len() { if targets[t].count >= targets[default].count { default = t } }
+    let listed: u64 = 0
+    for t in 0..targets.len() {
+        if t == default { continue }
+        if targets[t].count > MOST_ALIKE { return }
+        listed += targets[t].count
+    }
+    if targets.len() < 3 || listed > MOST_CASES || !f.is_switch(d, targets) || !f.is_only_tested(d) { return }
+    let sign = f.sign_of(d)
+    if sign is .Some(is_signed) { f.signs.insert(f.blocks[d.root].addr, is_signed) }
+    // In C, a `switch` has at least an `int`. Without the tests, nothing else may say how the number gets there.
+    let bits = f.nodes[d.value].bits
+    let value = if bits >= 32 || bits == 1 { d.value } else { match sign { .Some(true) => f.sext(32, d.value), .Some(false) => f.zext(32, d.value), .None => d.value } }
+    let blocks: Vec<u32> = []
+    for t in 0..targets.len() { blocks.push(f.enter(d.root, targets, t)) }
+    cases.retain { c => c.block.to_u64() != default }
+    for c in mut cases {
+        c.block = blocks[c.block]
+        if value != d.value && f.nodes[value].op == .Sext { c.value = signed(c.value, f.nodes[d.value].bits).to_u64() & mask(32) }
+    }
+    let known: view Vec<Block> = f.blocks
+    // The cases of the source are in the order of their code.
+    if f.is_plain { cases.sort_by { a, c => known[a.block].addr.cmp(known[c.block].addr) } }
+    f.blocks[d.root].end = .Switch { value, cases, default: blocks[default] }
+    // Besides the tests, this can be a case that no number leads to.
+    f.unlink_unreachable()
+}
+
+/// Whether nothing but the tests of `d` needs what they load once more.
+priv fn Func.is_only_tested(f: Func, d: Decisions) -> bool {
+    let work: Vec<u32> = []
+    let conds: Set<u32> = Set.new()
+    for at in d.inner.items_view() {
+        for s in f.blocks[at].stmts { if s is .Load(id) { work.push(f.resolve(id)) } }
+        if f.blocks[at].end is .Branch { cond, .. } { let _ = conds.insert(f.resolve(cond)) }
+    }
+    if work.is_empty() { return true }
+    let users = f.users(f.live())
+    while (try work.pop()).ok() is .Some(at) {
+        if conds.contains(at) && users[at] == [NONE] { continue }
+        for u in users[at] {
+            if u == NONE || !f.nodes[u].op.is_pure() { return false }
+            work.push(u)
+        }
+    }
+    true
+}
+
+/// Which of `targets` `way` leads to. Another one if none does.
+priv fn Func.target_of(f: Func, live: Vec<bool>, way: Way, mut targets: Vec<Target>) -> u64 {
+    let brought = [arg for (p, arg) in f.incoming(way.from, way.to) if live[f.phis[p].node]]
+    for t in 0..targets.len() {
+        if targets[t].to != way.to || targets[t].brought != brought { continue }
+        if !targets[t].from.contains(way.from) { targets[t].from.push(way.from) }
+        return t
+    }
+    targets.push(Target { to: way.to, from: [way.from], brought, count: 0 })
+    targets.len() - 1
+}
+
+/// Leads one edge from `root` to `targets[t]` in place of all these. If others bring other values there, it gets a block
+/// of its own.
+priv fn Func.enter(mut f: Func, root: u32, targets: Vec<Target>, t: u64) -> u32 {
+    let to = targets[t].to
+    let first = targets[t].from[0]
+    let is_shared = false
+    for k in 0..targets.len() { if k != t && targets[k].to == to { is_shared = true } }
+    for k in 1..targets[t].from.len() { f.remove_edge(targets[t].from[k], to) }
+    if !is_shared { f.rename_pred(to, first, root); return to }
+    let own = f.blocks.len().to_u32()
+    f.blocks.push(Block { addr: f.blocks[first].addr, stmts: [], end: .Jump(to), preds: [root] })
+    f.rename_pred(to, first, own)
+    own
+}
+
+/// Whether the tests of `d` take its number for signed, if they agree on that.
+priv fn Func.sign_of(f: Func, d: Decisions) -> Option<bool> {
+    let is_signed = false
+    let is_unsigned = false
+    let tests = d.inner.clone()
+    let _ = tests.insert(d.root)
+    for at in tests.items_view() {
+        let .Branch { cond, .. } = f.blocks[at].end else { continue }
+        for id in f.parts_of(cond) {
+            let n = f.nodes[id]
+            let is_direct = n.a != NONE && f.resolve(n.a) == d.value || n.b != NONE && f.resolve(n.b) == d.value
+            if !is_direct { continue }
+            if n.op == .Sext || n.op == .Slt || n.op == .Sle { is_signed = true }
+            if n.op == .Zext || n.op == .Ult || n.op == .Ule { is_unsigned = true }
+        }
+    }
+    if is_signed == is_unsigned { .None } else { .Some(is_signed) }
+}
+
+/// Whether nothing but a `switch` looks like `d`, which leads to `targets`.
+priv fn Func.is_switch(f: Func, d: Decisions, targets: Vec<Target>) -> bool {
+    let start = f.blocks[d.root].addr
+    if f.is_plain {
+        // An `if` has its code right after the test, and a loop its test after the code.
+        let end = start
+        for at in d.inner.items_view() {
+            if f.blocks[at].addr < start { return false }
+            if f.blocks[at].end is .Branch { .. } { end = std.num.max(end, f.blocks[at].addr) }
+        }
+        for t in targets { if f.blocks[t.to].addr > start && f.blocks[t.to].addr < end { return false } }
+        return true
+    }
+    // The numbers of tests for equality, in the order they happen as long as each leads to the next.
+    let equal: Vec<u64> = []
+    let is_halving = false
+    let lookups: u64 = 0
+    let work: Vec<u32> = [d.root]
+    while (try work.pop()).ok() is .Some(at) {
+        for to in f.blocks[at].end.targets() { if d.inner.contains(to) { work.push(to) } }
+        let .Branch { cond, yes, no } = f.blocks[at].end else { continue }
+        let n = f.node(cond)
+        if (n.op == .Eq || n.op == .Ne) && f.selecting(n.a).is_some() { lookups += 1; continue }
+        if f.equal_to(cond, d.value) is .Some(k) { equal.push(k); continue }
+        if n.op != .Ult && n.op != .Ule && n.op != .Slt && n.op != .Sle { continue }
+        if d.inner.contains(yes) && d.inner.contains(no) { is_halving = true; continue }
+        // With nothing left to test on one side, this follows the test for the number itself. A loop that was unrolled
+        // starts with a limit as well.
+        if at == d.root || !d.inner.contains(yes) && !d.inner.contains(no) { continue }
+        let .Branch { cond: before, .. } = f.blocks[f.blocks[at].preds[0]].end else { continue }
+        let all = mask(f.nodes[d.value].bits)
+        if f.equal_to(before, d.value) is .Some(k) && f.with_value(cond, d.value, k.wrapping_sub(1) & all, 0) != f.with_value(cond, d.value, k.wrapping_add(1) & all, 0) { is_halving = true }
+    }
+    // GCC starts with the number in the middle. For three of them, no test for `<` shows that.
+    lookups > 1 || is_halving && equal.len() + lookups > 1 || equal.len() == 3 && d.inner.len() == 2 && equal[2] < equal[0] && equal[0] < equal[1]
+}
+
+/// The number that `value` has to be for `cond` to choose the other way than for all others.
+priv fn Func.equal_to(f: Func, cond: u32, value: u32) -> Option<u64> {
+    let n = f.node(cond)
+    if n.op != .Eq && n.op != .Ne { return .None }
+    let k = f.as_const(n.b)?
+    let at = f.resolve(n.a)
+    let sum = f.added_in(at)
+    while f.nodes[at].op == .Zext || f.nodes[at].op == .Sext || f.nodes[at].op == .Add && f.as_const(f.nodes[at].b).is_some() { if f.is_same(at, value) { break }; at = f.resolve(f.nodes[at].a) }
+    if f.is_same(at, value) { .Some(k.wrapping_sub(sum) & mask(f.nodes[value].bits)) } else { .None }
+}
