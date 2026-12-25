@@ -253,6 +253,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   another one does not.
 - `decompile` is for reading and may guess that data is text. `unit` is exact: it keeps data byte for
   byte, in assembly, with labels, and leaves in `rax` what the original does.
+- Loads from the linker's table of addresses (`.got`) turn into the addresses, also if the slot only shows once all of a
+  loop is known, or if the code chooses between slots (`lift/slot_loads`). A unit only has the table itself if the address
+  of a slot is left over somewhere (`emit/data.data_sections`).
 - `unit` declares everything it reads through pointers `volatile` and keeps loads in their order
   (`Func.keeps_order`). Another thread or a signal handler may change memory between two reads, and
   then the C compiler must not merge them. This costs 0 to 30 % of the speed.
