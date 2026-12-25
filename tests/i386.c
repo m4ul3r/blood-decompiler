@@ -173,6 +173,24 @@ APART TAKES_ALL int32_t triples(int32_t x) { return x * 3 + 1; }
 //@ i32 uses_triples i32
 int32_t uses_triples(int32_t x) { return triples(x) - triples(x ^ 5); }
 
+// Numbers come back in the x87 unit. Through a pointer, only what the code does with them shows that a call returns one.
+APART double blends(double a, int32_t k, double b) { return a * k + b; }
+APART double blends_back(double a, int32_t k, double b) { return b - a / (k | 1); }
+APART int64_t flips(int64_t a) { return a ^ 5; }
+APART double blends_twice(double (*f)(double, int32_t, double), double a, double b, int32_t k) { return f(a, k, b) + f(b, k + 1, a); }
+//@ f64 uses_blends i32 f64 f64
+double uses_blends(int32_t k, double a, double b) { return blends_twice(k & 1 ? blends : blends_back, a, b, k); }
+double (*volatile blender)(double, int32_t, double) = blends;
+int64_t (*volatile flipper)(int64_t) = flips;
+struct either { union { int64_t whole; double number; } u; int32_t is_number; };
+APART struct either makes_either(int32_t k, int64_t a, double b) {
+    struct either e;
+    if (k & 1) { e.u.number = blender(b, k, b); e.is_number = 1; } else { e.u.whole = flipper(a); e.is_number = 0; }
+    return e;
+}
+//@ i64 uses_either i32 i64 f64
+int64_t uses_either(int32_t k, int64_t a, double b) { struct either e = makes_either(k, a, b); return e.is_number ? e.u.number < 100 : e.u.whole; }
+
 //@only x86-64
 #ifdef __x86_64__
 // The same with 128 bits: `__udivti3`, `__umodti3`, `__divti3` and `__modti3` divide two words of 64 bits by one.
