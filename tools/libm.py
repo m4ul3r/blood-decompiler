@@ -114,11 +114,18 @@ def run(library, name, caller):
     return done.stdout if given is None else "".join(f"{a} {b}\n" for a, b in zip(values, done.stdout.splitlines()))
 
 
+def system_library():
+    """Where this system has the math library. GCC knows, and prints only the name if there is none."""
+    return os.path.realpath(subprocess.run(["gcc", "-print-file-name=libm.so.6"], capture_output=True, text=True, check=True).stdout.strip())
+
+
 def main():
     if sys.argv[1] == "--call":
         return results(*sys.argv[2:])
     tool = os.path.abspath(sys.argv[1])
-    original = sys.argv[2] if len(sys.argv) > 2 else "/usr/lib/x86_64-linux-gnu/libm.so.6"
+    original = sys.argv[2] if len(sys.argv) > 2 else system_library()
+    if not os.path.exists(original):
+        sys.exit(f"there is no {original}: give the path of libm.so.6 as the second argument")
     listed = subprocess.run(["nm", "-D", "--defined-only", original], capture_output=True, text=True).stdout
     names = sorted({n for n in (line.split()[-1].split("@")[0] for line in listed.splitlines()) if signature(n) or n in COMPLEX})
     with tempfile.TemporaryDirectory() as place:
