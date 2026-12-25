@@ -513,6 +513,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `return a` and `return` for the first argument. Such a function only returns nothing if there are callers and none
   of them looks. Dropping a result is worse than showing one too many. The same goes for numbers (`leaves_no_number`),
   where the code can also contradict itself: no function returns a `float` on one path and a `double` on another.
+  A jump to a function that never returns is no return, so that path says nothing about a result either.
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `lift/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
