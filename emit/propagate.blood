@@ -4,6 +4,25 @@
 namespace emit
 
 priv const RETURN_PORT: u64 = std.u64.MAX
+/// From here on, a number stands for what a field of the thing in some port leads to. See `field_port`.
+priv const FIELDS: u64 = 1 << 32
+
+priv fn is_field(key: (u64, u64)) -> bool { key.1 >= FIELDS && key.1 != RETURN_PORT }
+
+/// What is loaded from the word at `distance` in the thing that `key` leads to. A field of a field has none.
+fn field_port(key: (u64, u64), distance: i64) -> Option<(u64, u64)> {
+    let at = if key.1 == RETURN_PORT { 0 } else { key.1 + 1 }
+    if at >= FIELDS >> 16 || distance < 0 || distance > 65535 { return .None }
+    .Some((key.0, FIELDS + (at << 16) + distance.to_u64()))
+}
+
+/// The name of the record that the group of port `key` leads to.
+priv fn record_label(key: (u64, u64)) -> str {
+    if key.1 == RETURN_PORT { return "shared_${elf.hex(key.0)}_0" }
+    if key.1 < FIELDS { return "shared_${elf.hex(key.0)}_${key.1 + 1}" }
+    let field = key.1 - FIELDS
+    "shared_${elf.hex(key.0)}_${field >> 16}_${elf.hex(field & 0xffff)}"
+}
 
 struct Shape {
     port: (u64, u64)
@@ -14,6 +33,8 @@ struct Shape {
     uses: Vec<Access>
     /// What the functions do with things that are only like the one in the port.
     more: Vec<Access> = []
+    /// Whether there is a parameter or result in it, and not only fields.
+    is_passed: bool
 }
 
 struct Shapes {
@@ -24,6 +45,10 @@ struct Shapes {
     likely: Vec<((u64, u64), (u64, u64))> = []
     /// From where and to where something goes unchanged.
     certain: Vec<((u64, u64), (u64, u64))> = []
+    /// The port with the thing, and the distance, for each port that stands for a field.
+    fields: Map<(u64, u64), ((u64, u64), i64)> = Map.new()
+    /// From where and to where something goes unchanged if one of the two is a field.
+    through: Vec<((u64, u64), (u64, u64))> = []
     groups: Vec<Shape>
 }
 
@@ -31,7 +56,7 @@ fn Shapes.index(mut shapes: Shapes, key: (u64, u64)) -> u64 {
     let index = shapes.indices.get_cloned(key) ?? shapes.groups.len()
     if index == shapes.groups.len() {
         shapes.indices.insert(key, index)
-        shapes.groups.push(Shape { port: key, parent: index, weight: 1, source: 0, conflict: false, uses: [] })
+        shapes.groups.push(Shape { port: key, parent: index, weight: 1, source: 0, conflict: false, uses: [], is_passed: !is_field(key) })
     }
     index
 }
@@ -53,8 +78,11 @@ fn Shapes.bind(mut shapes: Shapes, left: (u64, u64), right: (u64, u64)) {
     shapes.groups[b].parent = a
     shapes.groups[a].weight += shapes.groups[b].weight
     // Canonical tags do not depend on parallel lifting or the order of CLI selectors.
-    if shapes.groups[b].port < shapes.groups[a].port { shapes.groups[a].port = shapes.groups[b].port }
+    // A field gives no name to what functions pass each other.
+    let (x, y) = (shapes.groups[a].port, shapes.groups[b].port)
+    if (is_field(y), y) < (is_field(x), x) { shapes.groups[a].port = shapes.groups[b].port }
     if shapes.groups[b].conflict { shapes.groups[a].conflict = true }
+    if shapes.groups[b].is_passed { shapes.groups[a].is_passed = true }
     let id = shapes.groups[b].source
     if shapes.groups[a].source == 0 { shapes.groups[a].source = id }
     if id != 0 && shapes.groups[a].source != id { shapes.groups[a].conflict = true }
@@ -159,24 +187,36 @@ priv fn port_like(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, alike: Alike
     if port.is_some() { port } else { origin(w, f, slots, raw) }
 }
 
-priv fn Shapes.access(mut shapes: Shapes, w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, alike: Alike, addr: u32, bits: u8, sort: Sort, value: u32) {
-    if device_base(w, f, addr).is_some() { return }
+/// The base and the distance of the address `addr`, if that is a fixed one.
+priv fn fixed_place(f: ir.Func, addr: u32) -> Option<(u32, i64)> {
     let base = f.resolve(addr)
     let n = f.nodes[base]
-    let offset: i64 = 0
-    if n.op == .Add || n.op == .Sub {
-        let .Some(distance) = f.as_const(n.b) else {
-            // An unscaled sum does not tell us which input is the index.
-            for side in [n.a, n.b] {
-                if origin(w, f, slots, side) is .Some(key) { let root = shapes.port(key); shapes.groups[root].conflict = true }
-            }
-            return
+    if n.op != .Add && n.op != .Sub { return .Some((base, 0)) }
+    let distance = ir.signed(f.as_const(n.b)?, f.word)
+    .Some((f.resolve(n.a), if n.op == .Sub { 0i64.wrapping_sub(distance) } else { distance }))
+}
+
+/// The port that stands for the word at `addr`, and what it is a field of.
+fn field_at(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, addr: u32) -> Option<((u64, u64), (u64, u64), i64)> {
+    let (base, distance) = fixed_place(f, addr)?
+    let key = origin(w, f, slots, base)?
+    .Some((field_port(key, distance)?, key, distance))
+}
+
+priv fn Shapes.access(mut shapes: Shapes, w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, alike: Alike, loaded: Map<u32, (u64, u64)>, addr: u32, bits: u8, sort: Sort, value: u32) {
+    if device_base(w, f, addr).is_some() { return }
+    let .Some((base, offset)) = fixed_place(f, addr) else {
+        // An unscaled sum does not tell us which input is the index.
+        let n = f.node(addr)
+        for side in [n.a, n.b] {
+            let from = origin(w, f, slots, side)
+            if from.is_none() && side != ir.NONE { from = loaded.get_cloned(f.resolve(side)) }
+            if from is .Some(key) { let root = shapes.port(key); shapes.groups[root].conflict = true }
         }
-        offset = ir.signed(distance, f.word)
-        if n.op == .Sub { offset = 0i64.wrapping_sub(offset) }
-        base = f.resolve(n.a)
+        return
     }
     let own = origin(w, f, slots, base)
+    if own.is_none() { own = loaded.get_cloned(base) }
     let .Some(key) = if own.is_some() { own } else { port_like(w, f, slots, alike, base) } else { return }
     let root = shapes.port(key)
     let is_link = bits == f.word && alike.root(f.resolve(value)) == alike.root(base)
@@ -225,6 +265,17 @@ priv fn Shapes.observe(mut shapes: Shapes, w: lift.World, pc: u64, done: lift.Fi
     }
     let live = f.live()
     let alike = find_alike(f, live, direct_ports(w, f, slots, live))
+    // What is loaded from fields, as far as the function does anything with that but look whether it is null.
+    let loaded: Map<u32, (u64, u64)> = Map.new()
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        if !live[i] || f.forward[i] != id || f.nodes[i].op != .Load || f.nodes[i].bits != f.word || alike.ports.contains(alike.root(id)) { continue }
+        if device_base(w, f, f.nodes[i].a).is_some() { continue }
+        let .Some((field, key, distance)) = field_at(w, f, slots, f.nodes[i].a) else { continue }
+        if numbers.contains(port_of(key.0, key.1)) || numbers.contains(word_at(port_of(key.0, key.1), distance)) { continue }
+        loaded.insert(id, field)
+        shapes.fields.insert(field, (key, distance))
+    }
     for i in 0..f.nodes.len() {
         let id = i.to_u32()
         if !live[i] || f.forward[i] != id || (f.nodes[i].op != .Input && f.nodes[i].op != .Call) { continue }
@@ -248,14 +299,17 @@ priv fn Shapes.observe(mut shapes: Shapes, w: lift.World, pc: u64, done: lift.Fi
                 if !numbers.contains(port_of(from.0, from.1)) { shapes.certain.push((from, (to, at))) }
             } else if port_like(w, f, slots, alike, value) is .Some(from) {
                 if !numbers.contains(port_of(from.0, from.1)) { shapes.likely.push((from, (to, at))) }
-            } else if value != ir.NONE && may_lead(f, f.resolve(value)) { let _ = shapes.passed.insert((to, at)) }
+            } else if value != ir.NONE && may_lead(f, f.resolve(value)) {
+                let _ = shapes.passed.insert((to, at))
+                if loaded.get_cloned(f.resolve(value)) is .Some(field) { shapes.through.push((field, (to, at))) }
+            }
         }
     }
     let returned = Option<(u64, u64)>.None
     let compatible = !done.signature.pair && done.signature.place == 0 && !done.signature.result.is_float() && w.convention.bits(done.signature.result) == f.word
     for b in f.blocks {
         for s in b.stmts {
-            if s is .Store { addr, value } { shapes.access(w, f, slots, alike, addr, f.node(value).bits, if f.node(value).makes_number() { .Float } else { .Void }, value) }
+            if s is .Store { addr, value } { shapes.access(w, f, slots, alike, loaded, addr, f.node(value).bits, if f.node(value).makes_number() { .Float } else { .Void }, value) }
         }
         if compatible && b.end is .Return { value, .. } && value != ir.NONE && !f.is_const(value, 0) {
             let .Some(key) = origin(w, f, slots, value) else {
@@ -273,7 +327,7 @@ priv fn Shapes.observe(mut shapes: Shapes, w: lift.World, pc: u64, done: lift.Fi
         let n = f.nodes[i]
         if n.op != .Load || !live[i] || f.forward[i] != i.to_u32() { continue }
         let sort = load_usage(f, users, i.to_u32())
-        shapes.access(w, f, slots, alike, n.a, n.bits, sort, i.to_u32())
+        shapes.access(w, f, slots, alike, loaded, n.a, n.bits, sort, i.to_u32())
     }
 }
 
@@ -304,8 +358,7 @@ fn share_records(mut w: lift.World, numbers: Set<Port>) {
             continue
         }
         if group.weight < 2 { continue }
-        let tag = if group.port.1 == RETURN_PORT { 0 } else { group.port.1 + 1 }
-        let label = "shared_${elf.hex(group.port.0)}_$tag"
+        let label = record_label(group.port)
         // Where not all of it fits together, what is only alike is something else.
         let all = shapes.groups[i].uses.clone()
         for access in shapes.groups[i].more { all.push(access) }
