@@ -284,8 +284,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the functions that the callee calls because they were lifted with the same rule, and for one that is still being
   analyzed if no instruction that it can reach writes the register (`World.untouched`). It never holds across an
   import or a pointer. It does not hold for a callee of which some code was not lifted or has no model, because that
-  code can write anything and return (`lifted_whole`): a jump with unknown targets, a table whose end no check shows,
-  tables that did not settle, everything that makes a function open (`leaves_lifted`), and an instruction without a
+  code can write anything and return (`lifted_whole`): a jump with unknown targets, a table that seems
+  to be longer than what was read (`Jumps.short_tables`), tables that did not settle, everything that makes a function open (`leaves_lifted`), and an instruction without a
   model on a way that goes on. The same goes for a call, a system call or a trap at the end of a function
   (`cfg.Block.is_unsure`), without a note: most of them do not come back. The call itself writes the link register,
   and one through a stub of the linker leaves nothing in `x16` and `x17`, or in `r12` on 32-bit ARM, which the stub
@@ -506,7 +506,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   unit defines `_start` a second time.
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
-- A caller still counts on the registers that a callee seems to leave alone in these cases: a table entry
+- A caller still counts on the registers that a callee seems to leave alone in these cases: a table without
+  a check whose next entry leads neither into the function nor to the start of another one; a table entry
   that leads exactly to the end of the function, which is taken for a case that cannot happen; a function of the image
   that another library replaces when the program is loaded; and a `setjmp` in the image that returns twice.
 - Large functions keep many `goto`s: where a store or call is shared by exits from nested loops or
