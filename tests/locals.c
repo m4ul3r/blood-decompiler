@@ -140,3 +140,15 @@ int fixed_parts(int v, int n) {
     for (int i = 0; i < (n & 63); i++) y[i] = x[i];
     return (memcmp(x, y, 4) == 0) + (memcmp(x + 40, y + 40, 8) > 0) * 2 + (memcmp(x + 48, y + 48, 7) < 0) * 4 + (memcmp(x + 56, y + 56, 2) <= 0) * 8;
 }
+
+// A pointer that is a variable itself and leads to the start of an array, whose elements are also used by name.
+//@ i32 writes_first i32 i32
+int writes_first(int a, int b) { int list[4] = {b, a, 5, 9}; int *p = list; *p = a * 7; return list[0] + list[1]; }
+//@ i32 reads_first i32 i32
+int reads_first(int a, int b) { int list[4] = {b, a, 5, 9}; int *p = list; return *p * 3 + list[1]; }
+//@ i32 first_or_other i32 i32 i32*
+int first_or_other(int a, int b, int *q) { int list[4] = {b, a, 5, 9}; int *p = q; if (a > 3) p = list; *p += b; return *p * 3 + list[0] - list[2]; }
+//@ i64 first_wide i64 i64
+int64_t first_wide(int64_t a, int64_t b) { int64_t list[3] = {a, b, 7}; int64_t *p = list; *p ^= b; list[1] += *p; return list[0] * 3 + list[1] + list[2]; }
+//@ i32 two_arrays i32 i32
+int two_arrays(int a, int b) { int x[2] = {a, 1}, y[2] = {b, 2}; int *p = x, *q = y; *p += 5; *q -= *p; return x[0] * 3 + y[0] * 5 + x[1] + y[1]; }
