@@ -682,7 +682,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   callers use what is there, unless it is certain that this is no upper half (`World.has_second`, `World.lacks_second`).
   Only that is certain: a return finds nothing there, or an address, or what a function leaves of which one of these is
   known, or whose prototype says so. Everything else stays open, since a lost upper half is worse than one too many.
-  Callers can be wrong, as they push any register to align the stack: 74 of 8,165 functions of Lua, SQLite and zlib that
+  Callers can be wrong, as they push any register to align the stack: 64 of 8,165 functions of Lua, SQLite and zlib that
   return less show 64 bits. A loop that goes on with the number and has no caller in the file loses its upper half, and
   there is no note. A function that returns an `int` but ends with a call or a jump to one that returns 64 bits, as
   `sqlite3_value_int` or `return strtoll(s, 0, 10);` do, has the same code as if it returned all of it, and shows 64
