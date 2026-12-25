@@ -198,11 +198,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   stack pointer with `push rax`, and GCC touches the stack with `push rax` and `pop rax` before a call that does not
   return, whatever the register holds. So a pushed register that no instruction has written is room and not an argument
   (`Lifter.is_room`). The same goes for `rax`, `r10` and `r11` if they were read since they were written
-  (`Lifter.idle`), unless the code has set all the registers before that word or stores something else there
-  (`Outgoing.reused`). `unit` only takes the first case for room.
+  (`Lifter.idle`), but only directly below a saved register or the return address, where a compiler makes room
+  (`Outgoing.padded`), and not if the code has set all the registers before that word or stores something else there
+  (`Outgoing.reused`). `unit` does not ask at all: a function that swaps its first arguments and passes the rest on looks
+  to its callers as if it took two, and then only the word on the stack keeps the other arguments.
 - Where ways through a function meet before a call that is guessed, a register holds no argument if one way leaves in it
-  what the function was called with and every other way only what it needs for itself. It counts like the untouched
-  register then (`held_input`), but not for `unit`. A value that was made for nothing else stays an argument.
+  what the function was called with, every other way only what it needs for itself, and a caller leaves that register
+  with whatever another call left in it (`World.limits`). It counts like the untouched register then (`held_input`),
+  but not for `unit`. Without such a caller it stays: the other way may have set a real parameter anew.
 - Slots can stand for every field of a `va_list`, so that only saved registers and the stores that fill in the list are
   left of a function with variable arguments. `partial_save` (x86-64, also where Clang stores both offsets at once) and
   `saved_rest` (ARM64) recognize it by those.
