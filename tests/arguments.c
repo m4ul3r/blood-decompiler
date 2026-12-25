@@ -58,6 +58,12 @@ KEEP long looped(long a, long b, long c) { long sum = 0; for (int k = 0; k < 3; 
 //@ i64 constant_or_own i64 i64 i64
 KEEP long constant_or_own(long a, long b, long c) { if (a > 5) c = 12; return p3(a, b, c) + 1; }
 
+// Clang does not set an argument that the callee ignores, but it sets the ones after that.
+KEEP long ignores_first(long a, long b, long c) { return total("ll", b, c) + 1; }
+KEEP long ignores_second(long a, long b, long c) { return total("ll", a, c) * 3; }
+//@ i64 skips_ignored i64 i64
+KEEP long skips_ignored(long a, long b) { return ignores_first(b, a, b * 3) + ignores_second(a, 1, b + 2); }
+
 // A seventh argument that was compared, stored or made in an earlier block before it goes on the stack.
 //@ i64 ptr7_compared i64 i64 i64 i64 i64 i64
 KEEP long ptr7_compared(long a, long b, long c, long d, long e, long f) { long x = a * b; if (x > c) seen++; return p7(a, b, c, d, e, f, x) + 1; }

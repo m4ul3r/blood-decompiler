@@ -266,7 +266,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Outgoing.reused`). `unit` does not ask at all: a function that swaps its first arguments and passes the rest on looks
   to its callers as if it took two, and then only the word on the stack keeps the other arguments. The same function loses them when
   reading, as it always did where no push stood there by chance, on ARM64: `f(b, a, c, d)` through a pointer is the same
-  code as `f(b, a)`, and if nothing calls the function, nothing shows the difference.
+  code as `f(b, a)`, and if nothing calls the function, nothing shows the difference. A caller that leaves a register with nothing only
+  shows that there is no parameter if it sets no later one for the call: Clang skips arguments that the callee ignores.
 - Where ways through a function meet before a call that is guessed, a register holds no argument if one way leaves in it
   what the function was called with, every other way only what it needs for itself, and a caller leaves that register
   with whatever another call left in it (`World.limits`). It counts like the untouched register then (`held_input`),
