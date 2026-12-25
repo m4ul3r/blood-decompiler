@@ -71,9 +71,23 @@ static __thread long total = 5;
 __thread int shared_numbers[4] = { 1, 2, 3, 4 };
 static __thread u8 zeros[100];
 static __thread long early __attribute__((tls_model("initial-exec"))) = 11;
+// Each thread starts with addresses, which the loader fills in.
+static KEEP long compute_pi(long k) { return 314159 + k; }
+static const char letters[] = "relocated";
+struct cache { long uses; long (*compute)(long); const char *text; };
+static __thread struct cache cache = { 0, compute_pi, letters + 2 };
+KEEP void set_cache(long (*compute)(long)) { cache.compute = compute; cache.text++; }
+//@ i64 uses_cache i32
+KEEP long uses_cache(int k) { return cache.compute(k) * 3 + cache.text[k & 3] + (cache.uses++ & 0); }
 //@ i64 per_thread i32 i64
 KEEP long per_thread(int k, long a) { total += a; shared_numbers[k & 3] ^= k; zeros[k & 63]++; return total * 3 + shared_numbers[(k + 1) & 3] + zeros[k & 63]; }
 //@ i64 per_thread_early i64
 KEEP long per_thread_early(long a) { early = early * 3 + a; return early; }
 //@ u64 per_thread_place i32
 KEEP u64 per_thread_place(int k) { u8 *volatile p = &zeros[k & 63]; *p += 3; return *p + p[1]; }
+
+// `enter` in place of the usual three instructions, also with the frames of two enclosing functions.
+//@ i64 entered i64 i64
+long entered(long a, long b); __asm__(".text\n.globl entered\n.type entered,@function\nentered:\n enter $32, $0\n mov %rdi, -8(%rbp)\n mov %rsi, (%rsp)\n mov 24(%rsp), %rax\n lea (%rax,%rax,2), %rax\n sub -32(%rbp), %rax\n leave\n ret\n.size entered,.-entered\n");
+//@ i64 entered_deep i64 i64
+long entered_deep(long a, long b); __asm__(".text\n.globl entered_deep\n.type entered_deep,@function\nentered_deep:\n push %rbp\n mov %rsp, %rbp\n push %rdi\n push %rsi\n enter $16, $3\n mov -8(%rbp), %rax\n mov -16(%rbp), %rcx\n lea (%rax,%rcx,4), %rax\n mov -24(%rbp), %rcx\n sub %rbp, %rcx\n add %rcx, %rax\n mov %rdi, (%rsp)\n add 40(%rsp), %rax\n sub 40(%rsp), %rax\n add -40(%rbp), %rax\n leave\n pop %rsi\n pop %rdi\n pop %rbp\n ret\n.size entered_deep,.-entered_deep\n");

@@ -1,0 +1,246 @@
+/// Finds out whether a function returns from a place in its own middle that it calls.
+///
+/// Some of these are ordinary: the called code goes back to behind the call. Others are not what they look like, so this
+/// follows them with all addresses that calls leave on the stack:
+/// - `call 1f; ...; 1: mov [rsp],rax; ret` goes to the address in `rax`, and leaves a loop behind the call where a processor
+///   that guesses wrong can do no harm. Compilers write this for a jump or a call through a pointer, and with
+///   `lea rsp,[rsp+8]` in place of the `mov` for a return.
+/// - Code that switches stacks, as in the C library, puts back the old stack pointer before it returns.
+/// - `call 1f; 1: pop rax` only asks for the address.
+namespace lift
+
+/// An address that a call left, which leads to an instruction in one of the graphs. `at` is its place on the stack, counted
+/// from the stack pointer that the function starts with, or `HELD` and the number of a register.
+@derive(Copy, Eq)
+priv struct Mark { at: i64, graph: u32, block: u32, insn: u64 }
+
+priv const HELD: i64 = -0x4000_0000_0000_0000
+/// Stands for a stack pointer that is not known when the function calls the place.
+priv const ELSEWHERE: i64 = 0x100_0000_0000
+/// More steps than this mean that the code does something else with its stack.
+priv const MOST_SPOTS: u64 = 4096
+
+/// A place that the code gets to, with what the registers hold there as far as that is an address on the stack.
+priv struct Spot {
+    graph: u32
+    block: u32
+    insn: u64
+    state: [i64; 32]
+    marks: Vec<Mark>
+    /// The call in the function that this began with.
+    from: u64
+    /// The code is a part of the function for certain. Otherwise it only counts if it shows that.
+    is_sure: bool
+}
+
+/// What comes of a call into the middle.
+pub enum Ending {
+    /// All ways go back to behind the call, or end the program.
+    Ordinary
+    /// The function can return there, through the call at this address.
+    Returns(u64)
+    /// Where the code goes after the call at this address was not found.
+    Unknown(u64)
+    /// These functions that it calls there have to be analyzed first.
+    Waits(Vec<u64>)
+}
+
+/// The place in the function at `entry` that `i` calls, if it does, and whether it is there for certain. If the file does not
+/// say where the function ends, a place that is called looks like the start of the next one.
+priv fn World.place_inside(w: World, entry: u64, i: x86.Insn) -> Option<(u64, bool)> {
+    if w.tables.name(i.name) != "call" { return .None }
+    let .Target(to) = i.operands[0] else { return .None }
+    let around = w.image.function_at(to)?
+    if (around.addr == entry && to != entry) || around.is_part { return .Some((to, true)) }
+    let own = w.image.function_at(entry)?
+    if own.estimated && to == own.addr + own.size { .Some((to, false)) } else { .None }
+}
+
+/// Whether the function with the graph `g` returns from a place in its own middle that it calls.
+pub fn World.ending_inside(w: World, g: cfg.Graph, j: Jumps) -> Ending {
+    let walk = InsideWalk { entry: g.entry, graphs: [], places: Map.new(), work: [], unstudied: [], ending: .Ordinary }
+    let states: Vec<[i64; 32]> = []
+    for n in 0..g.blocks.len() {
+        for k in 0..g.blocks[n].insns.len() {
+            let i = g.blocks[n].insns[k]
+            let .Some((to, is_sure)) = w.place_inside(g.entry, i) else { continue }
+            if states.is_empty() { states = frame_offsets(w, g); walk.graphs.push(g.clone()) }
+            let state = states[n + 1]
+            for m in 0..k { w.step_one(g.blocks[n].insns[m], mut state) }
+            if state[x86.RSP] == UNKNOWN { state[x86.RSP] = ELSEWHERE }
+            walk.enter(w, j, to, Spot { graph: 0, block: n.to_u32(), insn: k + 1, state, marks: [], from: i.addr, is_sure })
+        }
+    }
+    if walk.unstudied.len() > 0 { return .Waits(walk.unstudied) }
+    let seen: Map<str, [i64; 32]> = Map.new()
+    while !(walk.ending is .Returns(_)) && (try walk.work.pop()).ok() is .Some(spot) {
+        let key = "${spot.graph} ${spot.block} ${spot.insn}"
+        for m in spot.marks { key.push(" ${m.at} ${m.graph} ${m.block} ${m.insn}") }
+        if seen.get_cloned(key) is .Some(old) {
+            // Only what holds each time counts.
+            let is_new = false
+            for r in 0..32u64 { if old[r] != UNKNOWN && old[r] != spot.state[r] { old[r] = UNKNOWN; is_new = true } }
+            if !is_new { continue }
+            spot.state = old
+        }
+        if seen.len() >= MOST_SPOTS { walk.lose(spot); break }
+        seen.insert(key, spot.state)
+        walk.follow(w, j, spot)
+    }
+    if walk.unstudied.len() > 0 { return .Waits(walk.unstudied) }
+    walk.ending
+}
+
+priv struct InsideWalk {
+    entry: u64
+    /// That of the function, and one from each place that is called.
+    graphs: Vec<cfg.Graph>
+    places: Map<u64, u32>
+    work: Vec<Spot>
+    unstudied: Vec<u64>
+    ending: Ending
+}
+
+fn World.step_one(w: World, i: x86.Insn, mut s: [i64; 32]) { if w.tables.is_i386 { step_i386(w.tables, i, mut s, w.removed_by(i)) } else { step(w.tables, i, mut s) } }
+
+/// Goes on at `to`, which code calls that would go on at `next`.
+priv fn InsideWalk.enter(mut k: InsideWalk, w: World, j: Jumps, to: u64, next: Spot) {
+    if !k.places.contains(to) {
+        let size = if w.image.function_at(to) is .Some(around) { around.addr + around.size - to } else { 0 }
+        k.places.insert(to, k.graphs.len().to_u32())
+        let g = w.graph(elf.Function { name: "", addr: to, size, is_part: false }, j)
+        for callee in w.survey(g).callees { if w.unstudied(callee) is .Some(_) { k.unstudied.push(callee) } }
+        k.graphs.push(g)
+    }
+    let graph = k.places.get_cloned(to) ?? 0
+    let .Some(block) = k.graphs[graph].index.get_cloned(to) else { k.lose(next); return }
+    let spot = next.clone()
+    let word = w.convention.word.to_i64() / 8
+    if spot.state[x86.RSP] != UNKNOWN {
+        let at = spot.state[x86.RSP] - word
+        spot.state[x86.RSP] = at
+        spot.overwrite(at, word, word)
+        spot.marks.push(Mark { at, graph: next.graph, block: next.block, insn: next.insn })
+    }
+    spot.graph = graph
+    spot.block = block
+    spot.insn = 0
+    k.work.push(spot)
+}
+
+priv fn InsideWalk.lose(mut k: InsideWalk, spot: Spot) { if spot.is_sure && k.ending is .Ordinary { k.ending = .Unknown(spot.from) } }
+
+/// Follows the code from `spot` to the end of its block.
+priv fn InsideWalk.follow(mut k: InsideWalk, w: World, j: Jumps, spot: Spot) {
+    let b = k.graphs[spot.graph].blocks[spot.block].clone()
+    let now = spot.clone()
+    let count = b.insns.len()
+    let has_jump = count > 0 && (match b.exit { .Next(_) | .Stop | .Guarded { .. } => false, _ => true })
+    for n in spot.insn..(if has_jump { count - 1 } else { count }) {
+        let i = b.insns[n]
+        if w.place_inside(k.entry, i) is .Some((to, _)) { now.insn = n + 1; k.enter(w, j, to, now); return }
+        // These load the stack pointer along with the address.
+        match w.tables.name(i.name) { "iret" | "iretq" | "retf" | "sysretd" | "sysretq" | "sysexit" => { k.lose(now); return }, _ => () }
+        now.pass(w, i)
+    }
+    let last: view str = if count > 0 { w.tables.name(b.insns[count - 1].name) } else { "" }
+    match b.exit {
+        .Return => {
+            let extra: i64 = if b.insns[count - 1].operands[0] is .Imm { value, .. } { value & 0xffff } else { 0 }
+            k.go_back(w, now, extra, true)
+        }
+        .Tail(to) => if to != k.entry && !cfg.never_returns(w.image, w.stops, to) { k.go_back(w, now, 0, false) }
+        .Indirect => {
+            if now.place_of(w, b.insns[count - 1].operands[0]) is .Some(at) && now.mark_at(at) is .Some(m) { k.resume(m, now) } else { k.go_back(w, now, 0, false) }
+        }
+        .Stop => if b.is_open { k.lose(now) }
+        _ => for to in b.exit.targets() {
+            if k.graphs[spot.graph].index.get_cloned(to) is .Some(block) {
+                let next = now.clone()
+                next.block = block
+                next.insn = 0
+                k.work.push(next)
+            } else if to != NO_CODE && last != "call" { k.lose(now) }
+        }
+    }
+}
+
+/// Follows a return, or a jump to code outside if not `is_return`. That code returns to what is on top of the stack then.
+priv fn InsideWalk.go_back(mut k: InsideWalk, w: World, spot: Spot, extra: i64, is_return: bool) {
+    let word = w.convention.word.to_i64() / 8
+    let next = spot.clone()
+    let sp = next.state[x86.RSP]
+    if is_return && sp != UNKNOWN {
+        let above = sp + word + extra
+        if next.mark_at(sp) is .Some(m) { next.state[x86.RSP] = above; k.resume(m, next); return }
+        // If this is not the function's own, something else is there, which is the address of other code.
+        if sp != 0 { sp = above }
+    }
+    if next.mark_at(sp) is .Some(m) {
+        next.state[x86.RSP] = sp + word
+        next.forget_volatile()
+        k.resume(m, next)
+    } else if sp == 0 { k.ending = .Returns(spot.from) } else { k.lose(spot) }
+}
+
+/// Goes on behind the call that left the address `m`.
+priv fn InsideWalk.resume(mut k: InsideWalk, m: Mark, spot: Spot) {
+    // The function's own graph has what comes there.
+    if m.graph == 0 { return }
+    let next = spot.clone()
+    next.graph = m.graph
+    next.block = m.block
+    next.insn = m.insn
+    k.work.push(next)
+}
+
+priv fn Spot.mark_at(s: Spot, at: i64) -> Option<Mark> {
+    for m in s.marks { if m.at == at && at != UNKNOWN { return .Some(m) } }
+    .None
+}
+
+/// Where `o` is, for `Mark.at`, if it can hold an address.
+priv fn Spot.place_of(s: Spot, w: World, o: x86.Operand) -> Option<i64> {
+    let word = w.convention.word / 8
+    match o {
+        .Reg(r) if r.class == .Gpr && r.size == word => .Some(HELD + r.num.to_i64())
+        .Mem(m) if m.size == word && m.index == x86.NO_REG && m.base < 32 && m.seg != x86.SEG_FS && m.seg != x86.SEG_GS && s.state[m.base] != UNKNOWN => .Some(s.state[m.base] + m.disp)
+        _ => .None
+    }
+}
+
+/// Forgets the addresses of which `size` bytes at `at` have a part.
+priv fn Spot.overwrite(mut s: Spot, at: i64, size: i64, word: i64) { s.marks = [m for m in s.marks if m.at >= at + size || m.at + word <= at] }
+
+priv fn Spot.forget_volatile(mut s: Spot) {
+    for r in 0..32u64 { if is_volatile(r) { s.state[r] = UNKNOWN } }
+    s.marks = [m for m in s.marks if m.at >= HELD + 32 || !is_volatile((m.at - HELD).to_u64())]
+}
+
+/// Applies one instruction.
+priv fn Spot.pass(mut s: Spot, w: World, i: x86.Insn) {
+    let name: view str = w.tables.name(i.name)
+    let word = w.convention.word.to_i64() / 8
+    let sp = s.state[x86.RSP]
+    let moved = match name {
+        "pop" => s.mark_at(sp)
+        "push" => if s.place_of(w, i.operands[0]) is .Some(at) { s.mark_at(at) } else { Option<Mark>.None }
+        "mov" => if s.place_of(w, i.operands[1]) is .Some(at) { s.mark_at(at) } else { Option<Mark>.None }
+        _ => Option<Mark>.None
+    }
+    let to = if name == "push" { Option<i64>.None } else { s.place_of(w, i.operands[0]) }
+    if i.operands[0] is .Mem(m) && !x86.keeps_first(name) && m.index == x86.NO_REG && m.base < 32 && s.state[m.base] != UNKNOWN {
+        s.overwrite(s.state[m.base] + m.disp, if m.size > 0 { m.size.to_i64() } else { word }, word)
+    }
+    w.step_one(i, mut s.state)
+    let written = written_registers(w.tables, i)
+    s.marks = [m for m in s.marks if m.at >= HELD + 32 || (written >> (m.at - HELD).to_u64()) & 1 == 0]
+    let top = s.state[x86.RSP]
+    if name == "call" {
+        s.forget_volatile()
+        // What it calls has its own things below.
+        if top != UNKNOWN { s.marks = [m for m in s.marks if m.at < HELD + 32 || m.at >= top] }
+    }
+    if (name.starts_with("push") || name == "enter") && top != UNKNOWN { s.overwrite(top, sp - top, word); if name == "push" { to = .Some(top) } }
+    if moved is .Some(m) && to is .Some(at) { s.marks.push(Mark { at, ..m }) }
+}
