@@ -170,3 +170,22 @@ minus: sum -= 7; if (!--left) return sum; k = *code++ & 7; goto second;
 last: return sum * 9;
 done: return sum;
 }
+
+// Some rare cases, which GCC moves into a part of its own. The first of them comes after other code there.
+static volatile i32 warnings;
+static __attribute__((noinline, cold)) void note_rare(i32 k) { warnings += k; }
+//@ i32 rare_cases u32 i32
+KEEP i32 rare_cases(u32 word, i32 a) {
+    i32 r = a * 7;
+    switch (word & 7) {
+    case 0: r ^= 33; break;
+    case 1: note_rare(a); r += 2; break;
+    case 2: r = a - 9; break;
+    case 3: r = warnings & 0; break;
+    case 4: note_rare(r); note_rare(3); r -= a; break;
+    case 5: r = ~a; break;
+    case 6: r = a / 7; break;
+    case 7: note_rare(a + 1); r ^= 9; break;
+    }
+    return r * 5 + (word >> 3);
+}
