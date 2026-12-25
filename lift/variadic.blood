@@ -155,6 +155,21 @@ priv fn find_variadic(c: abi.Convention, slots: Vec<Slot>, f: ir.Func, words: u6
     .Some(Variadic { ints: c.int_count, floats, on_stack: c.stack_index(open_end(c, f, c.stack_start)?.0) ?? 0, area: NOWHERE, vectors: NOWHERE })
 }
 
+/// How many of the first registers for numbers the function calculates with. Those are parameters with a name, which
+/// a list that leaves out the registers for numbers does not count.
+fn named_numbers(c: abi.Convention, f: ir.Func) -> u64 {
+    let live = f.live()
+    let used = needed_as_words(f)
+    let users = f.users(live)
+    let floats: u64 = 0
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if !live[i] || f.forward[i] != i.to_u32() || n.op != .Input || n.imm < XMM_LOW.to_u64() || n.imm >= XMM_LOW.to_u64() + c.float_count { continue }
+        if n.imm - XMM_LOW.to_u64() >= floats && calculates_with(f, users, used, i.to_u32()) { floats = n.imm - XMM_LOW.to_u64() + 1 }
+    }
+    floats
+}
+
 /// What the function needs for more than the numbers in its returns. Every register reaches those, so that means nothing
 /// yet.
 priv fn needed_as_words(f: ir.Func) -> Vec<bool> {
@@ -431,6 +446,49 @@ priv fn list_arm64(f: ir.Func, mut v: Variadic, b: u64, at: u64) -> Option<(i64,
     .Some((list, fields))
 }
 
+/// A function with variable arguments on ARM64 whose list has become variables, field by field: see `partial_save`.
+/// Then only the stores that fill it in show that the registers were saved for it: the next argument on the stack,
+/// the ends of both areas, and how far before the end of the first one the next register is. That register has to
+/// be stored there, so this does not find a function that only saves some of them.
+priv fn saved_rest(f: ir.Func) -> Option<Variadic> {
+    for b in f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            if f.node(addr).op != .Frame || !f.is_frame(value, 0) { continue }
+            let list = f.node(addr).imm.to_i64()
+            let top = NOWHERE
+            let vectors = NOWHERE
+            let offsets: (i64, i64) = (1, 1)
+            for field in b.stmts {
+                let .Store { addr: at, value: raw } = field else { continue }
+                if f.node(at).op != .Frame { continue }
+                let offset = f.node(at).imm.to_i64() - list
+                let n = f.node(raw)
+                if offset == 8 && n.op == .Frame { top = n.imm.to_i64() }
+                if offset == 16 && n.op == .Frame { vectors = n.imm.to_i64() }
+                if n.op != .Const { continue }
+                if offset == 24 { offsets.0 = ir.signed(n.imm & 0xFFFF_FFFF, 32) }
+                if offset == 24 && n.bits == 64 { offsets.1 = ir.signed(n.imm >> 32, 32) }
+                if offset == 28 && n.bits == 32 { offsets.1 = ir.signed(n.imm, 32) }
+            }
+            if top == NOWHERE || vectors == NOWHERE || offsets.0 >= 0 || offsets.0 < -56 || offsets.0 % 8 != 0 { continue }
+            if offsets.1 > 0 || offsets.1 < -128 || offsets.1 % 16 != 0 { continue }
+            let index = (8 + offsets.0 / 8).to_u64()
+            for block in f.blocks {
+                for spill in block.stmts {
+                    let .Store { addr: at, value: raw } = spill else { continue }
+                    if !f.is_frame(at, top + offsets.0) { continue }
+                    let n = f.node(raw)
+                    if n.op != .Input || n.imm != abi.AAPCS64.ints[index].to_u64() || n.bits != 64 { continue }
+                    let floats = if offsets.1 < 0 { (8 + offsets.1 / 16).to_u64() } else { 0 }
+                    return .Some(Variadic { ints: index, floats, on_stack: 0, area: top - 64, vectors: if offsets.1 < 0 { vectors - 128 } else { NOWHERE } })
+                }
+            }
+        }
+    }
+    .None
+}
+
 /// Puts `va_start` back where the function fills in a `va_list`, and drops the code that saved the
 /// registers if nothing else reads it.
 priv fn restore_va_start(c: abi.Convention, mut f: ir.Func, mut v: Variadic) {
@@ -556,6 +614,10 @@ pub struct Outgoing {
     copied: Vec<Copied>
     /// Where something is copied to that the function has no use for itself: the place and how many bytes.
     unread: Vec<(i64, u64)>
+    /// The places in `Lifter.idle` that the function also writes in another way, as it does to store an argument there.
+    reused: Set<i64> = Set.new()
+    /// The ones with padding above them, which only an argument needs.
+    padded: Set<i64> = Set.new()
 }
 
 pub fn Outgoing.new() -> Outgoing { Outgoing { words: Map.new(), carried: Set.new(), doubtful: Set.new(), padding: Map.new(), stored: Map.new(), written: Map.new(), copied: [], unread: [] } }
@@ -872,6 +934,14 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
         }
     }
     if out.words.len() > 0 { carry_arguments(c, f, arrays, mut out) }
+    if l.idle.len() > 0 {
+        let writes: Map<i64, u64> = Map.new()
+        for b in f.blocks {
+            for s in b.stmts { if s is .Store { addr, .. } && frame_offset(f, addr) is .Some(at) && l.idle.contains(at) { writes.insert(at, (writes.get_cloned(at) ?? 0) + 1) } }
+        }
+        for at in writes.keys() { if (writes.get_cloned(at) ?? 0) > 1 { out.reused.insert(at) } }
+        for at in l.idle.keys() { if at + 8 != 0 && !u.saved.contains(at + 8) { out.padded.insert(at) } }
+    }
     for (addr, block, at) in found {
         let is_certain = out.words.contains((block, at))
         if is_certain || out.doubtful.contains((block, at)) { out.stored.insert((addr, at), is_certain) }
