@@ -1,0 +1,152 @@
+// Jump tables whose bound is not a comparison right before the jump, for tools/roundtrip.py:
+// see roundtrip.c for what the `//@` lines mean.
+#include <stdint.h>
+
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+typedef int32_t i32; typedef int64_t i64;
+#define KEEP __attribute__((noinline))
+#define RARE __attribute__((noinline, noreturn, cold))
+
+// GCC compares a field in memory, stores to the one next to it, and then loads the first once more for the jump.
+struct collector { u8 unused[5]; u8 state; u8 other; u8 busy; i32 work; };
+static KEEP i32 one_step(struct collector *c, i32 a) {
+    i32 work;
+    c->busy = 1;
+    switch (c->state) {
+    case 0: work = a * 3; break;
+    case 1: work = a ^ 77; c->state = 2; break;
+    case 2: work = a - 9; break;
+    case 3: work = c->work | 5; break;
+    case 4: work = a & 1000; c->state = 0; break;
+    case 5: work = ~a; break;
+    case 6: work = a / 7; break;
+    case 7: work = c->work + a; c->state = 8; break;
+    case 8: work = 4; break;
+    default: return 0;
+    }
+    c->busy = 0;
+    return work;
+}
+//@ i32 field_between u8* i32
+KEEP i32 field_between(u8 *raw, i32 a) {
+    struct collector *c = (struct collector *)raw;
+    c->state &= 15;
+    c->work = a * 5;
+    return one_step(c, a) + one_step(c, a + 1) * 3 + c->state;
+}
+
+// Each instruction ends with its own copy of the jump to the next one. The table has an entry for every
+// value that the mask leaves.
+//@ i32 threaded u8* n
+KEEP i32 threaded(const u8 *code, int n) {
+    static const void *const next[8] = { &&push, &&add, &&times, &&minus, &&skip, &&flip, &&twice, &&done };
+    i32 stack[16], top = 0, pc = 0;
+    stack[0] = 1;
+    if (n <= 0) return 0;
+    u8 op = code[pc++];
+    goto *next[op & 7];
+push: if (top < 15) stack[++top] = op >> 3; if (pc >= n) goto done; op = code[pc++]; goto *next[op & 7];
+add: if (top) { stack[top - 1] += stack[top]; top--; } if (pc >= n) goto done; op = code[pc++]; goto *next[op & 7];
+times: if (top) { stack[top - 1] *= stack[top]; top--; } if (pc >= n) goto done; op = code[pc++]; goto *next[op & 7];
+minus: stack[top] = -stack[top]; if (pc >= n) goto done; op = code[pc++]; goto *next[op & 7];
+skip: if (stack[top] & 1) pc += op >> 6; if (pc >= n) goto done; op = code[pc++]; goto *next[op & 7];
+flip: stack[top] ^= op; if (pc >= n) goto done; op = code[pc++]; goto *next[op & 7];
+twice: if (top < 15) { stack[top + 1] = stack[top]; top++; } if (pc >= n) goto done; op = code[pc++]; goto *next[op & 7];
+done: return stack[top] * 31 + top - pc;
+}
+
+// No comparison at all: the compiler was told that no other value occurs. The table starts at the lowest case.
+static KEEP i32 kind_of(u8 tag, i32 a) {
+    switch (tag) {
+    case 5: return a + 28;
+    case 6: case 38: return a + 8;
+    case 7: return a + 16;
+    case 8: return a + 40;
+    case 10: return a + 80;
+    case 9: return a * 3;
+    default: __builtin_unreachable();
+    }
+}
+//@ i32 unchecked_cases i32 i32
+KEEP i32 unchecked_cases(i32 k, i32 a) { return kind_of((u8)(5 + (u32)k % 6), a) - kind_of(38, a); }
+
+// The index is what a shift leaves of a checked number, or all that it leaves of a word.
+//@ i32 shifted_index u32 i32
+KEEP i32 shifted_index(u32 k, i32 a) {
+    if (k > 15) return a;
+    switch (k >> 1) {
+    case 0: return a * 3;
+    case 1: return a ^ 77;
+    case 2: return a - 9;
+    case 3: return a | 5;
+    case 4: return a & 1000;
+    case 5: return ~a;
+    case 6: return a / 7;
+    default: return 11;
+    }
+}
+//@ i32 top_bits u32 i32
+KEEP i32 top_bits(u32 word, i32 a) {
+    switch (word >> 29) {
+    case 0: return a * 3;
+    case 1: return a ^ 77;
+    case 2: return a - 9;
+    case 3: return a | 5;
+    case 4: return a & 1000;
+    case 5: return ~a;
+    case 6: return a / 7;
+    default: return (i32)word;
+    }
+}
+
+// Some cases only end the program, and GCC moves that call out of the function.
+static volatile i32 failures;
+static RARE void give_up(void) { failures++; for (;;) __builtin_trap(); }
+//@ i32 cases_that_leave i32 i32
+KEEP i32 cases_that_leave(i32 k, i32 a) {
+    switch ((k & 3) * 3) {
+    case 0: return a * 3;
+    case 1: give_up();
+    case 2: give_up();
+    case 3: return a ^ 77;
+    case 4: give_up();
+    case 5: give_up();
+    case 6: return a - 9;
+    case 7: give_up();
+    case 8: give_up();
+    case 9: return a | 5;
+    case 10: give_up();
+    case 11: return a & 1000;
+    case 12: return ~a;
+    default: give_up();
+    }
+}
+
+// Dense and sparse cases, a `char` for the index, a lowest case below zero, cases that run on into the next,
+// and one `switch` in another.
+//@ i32 nested_cases i8 i32 i32
+KEEP i32 nested_cases(signed char c, i32 k, i32 a) {
+    switch (c) {
+    case -3: a += 5; // fallthrough
+    case -2: a *= 3; break;
+    case -1: return a ^ 77;
+    case 0:
+        switch (k & 7) {
+        case 0: a -= 9; // fallthrough
+        case 1: a |= 5; break;
+        case 2: return a & 1000;
+        case 3: a = ~a; // fallthrough
+        case 4: a /= 7; break;
+        case 5: return k;
+        default: a += k;
+        }
+        break;
+    case 1: a -= k; // fallthrough
+    case 2: a ^= k; break;
+    case 3: return 3;
+    case 90: return a + 90;
+    case 100: return a - 100;
+    default: return c;
+    }
+    return a * 2 + 1;
+}

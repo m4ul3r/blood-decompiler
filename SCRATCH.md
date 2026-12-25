@@ -209,7 +209,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - What a call leaves in a register that holds no result is unknown. Where ways through the function meet, it
   only counts if an instruction has moved it: a path that needs it otherwise does not exist.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
-  into the same function, and a note says so.
+  into the same function, and a note says so. The width of a byte is no check: a table that has no entry for each
+  of its values starts where entries begin to lead into the function. A comparison, a mask or a shift is one, and
+  then an entry of a table of distances may also lead to the start of another function, which the case calls
+  (GCC moves a call of `abort` there). A store between the check and a reload of the index only counts if
+  `ir/alias` says that it can reach the place.
+- Copies of one jump share a `switch` if they read the same entries of one table through the same registers,
+  whatever the size of the table (`Hints.copies`). Without that, an interpreter with a jump at the end of each
+  instruction has a `switch` of all instructions in each of them.
+- i386: `call` of the next instruction with a `pop` right behind it sets the register and leaves the stack alone,
+  since nothing keeps what is below the stack pointer. The base of the global tables that position-independent
+  code stores on the stack is private like a control word of the x87 unit (`Lifter.private`), so it stays a
+  variable above an array whose address is passed on.
 - To take something else for a function cuts the one around it in two, which is worse than to miss one. For
   `cfg/discover`, only calls, the startup code and what the file says are certain. Any other address is judged by what
   the code does with it, or with the table that holds it (`cfg/follow`). If it jumps there, or takes the length of the
