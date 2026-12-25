@@ -362,9 +362,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`). On Cortex-M, that
   also happens to what `__aeabi_ldivmod` and similar helpers return.
 - Cortex-M0: a `switch` that jumps with `mov pc` or through a helper of libgcc is not resolved. A note says so.
-- Silent errors on 32-bit ARM, found with `tests/calls.c` after its `long` became `long long`: a function with fixed
+- A silent error on 32-bit ARM, found with `tests/calls.c` after its `long` became `long long`: a function with fixed
   arguments and a structure that starts in `r3` looks variadic, and its callers then pass too little
-  (`structure_by_value`); arguments on the stack below an array of variable size overlap it (`below_array`, also on
-  Cortex-M); and on Cortex-M4 at `-O0`, a `double` made of two swapped halves shows as a `float`.
+  (`structure_by_value`).
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
