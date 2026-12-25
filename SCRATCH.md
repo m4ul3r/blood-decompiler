@@ -207,6 +207,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   as a vector, so units declare such functions with `pcs("aapcs")` and `vector_size(16)`.
 - What a call leaves in a register that holds no result is unknown. Where ways through the function meet, it
   only counts if an instruction has moved it: a path that needs it otherwise does not exist.
+- A call does leave a register alone that the convention lets it change, if the callee is a function of the image
+  and every way through it returns with what the register held (`Lifted.kept`). GCC relies on that between the
+  functions of one file (`-fipa-ra`), so the caller's value lives on, in `unit` as a C variable. It holds across
+  the functions that the callee calls because they were lifted with the same rule, and for one that is still being
+  analyzed if no instruction that it can reach writes the register (`World.untouched`). It never holds across an
+  import or a pointer, or for a callee that goes on in code which was not lifted, like behind a jump with unknown
+  targets: that code can write anything and return. `tests/kept.c` has the round trips.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
   into the same function, and a note says so.
 - To take something else for a function cuts the one around it in two, which is worse than to miss one. For
