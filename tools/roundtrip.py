@@ -36,6 +36,8 @@ SCALARS = {
 }
 COUNT = 24
 PR_SET_DUMPABLE = 4
+# How long all trials of one function may take: on the processor, and on the clock.
+SECONDS, REAL_SECONDS = 10, 600
 # The original arithmetic wraps, addresses are just numbers, and memory has no types.
 FLAGS = ["-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing"]
 
@@ -359,7 +361,10 @@ def isolated(original, rebuilt, spec, trials, skip=()):
         os.close(read)
         # Incomplete functions crash on purpose, so the system need not write that down.
         ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0)
-        signal.alarm(10)
+        # The limit is on the time that the processor spends here, as in arm_runner.c, so that a busy machine does
+        # not make a function look endless. The one on the clock is for a function that waits for something.
+        signal.setitimer(signal.ITIMER_PROF, SECONDS)
+        signal.alarm(REAL_SECONDS)
         message = compare(original, rebuilt, spec, trials, skip, progress)
         os.write(write, message.encode()[:2000])
         os._exit(1 if message else 0)
