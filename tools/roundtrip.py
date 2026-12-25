@@ -16,6 +16,7 @@ import argparse
 import collections
 import concurrent.futures
 import ctypes
+import json
 import math
 import mmap
 import os
@@ -620,7 +621,8 @@ def check_build(target, tool, source, specs, outside, build, trials, work, show_
         # Another compiler has to make the second version, and may not round differently.
         rebuilder = "clang" if compiler == "gcc" else "gcc"
         flags.append("-ffp-contract=off")
-    subprocess.run([*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source, *libraries], check=True)
+    command = [*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source, *libraries]
+    subprocess.run(command, check=True)
     try:
         unit = replacement(tool, source) if tool_is_source else decompile(tool, original_path)
         texts = {name: with_notes(unit.splitlines(), *span) for name, span in split_functions(unit).items()}
@@ -632,8 +634,11 @@ def check_build(target, tool, source, specs, outside, build, trials, work, show_
             messages.update(more)
             tally.update(counts)
     except Unusable as problem:
-        return collections.Counter(WRONG=len(specs) + len(outside)), [f"{label} {problem}"]
+        outcomes = {spec[0]: ("WRONG", str(problem)) for spec in [*specs, *outside]}
+        return collections.Counter(WRONG=len(outcomes)), [f"{label} {problem}"], dict(build=build, source=source, command=command, functions=outcomes)
+    outcomes = {}
     for spec in [*specs, *outside]:
+        before = tally.copy()
         # See `Interfaces`: a check says nothing about the function that it is for.
         text = texts.get(spec[0], "") + texts.get(spec[0].replace("check_", "pass_"), "")
         message = f"{spec[0]} {dropped[spec[0]]}" if spec[0] in dropped else messages[spec[0]]
@@ -646,7 +651,8 @@ def check_build(target, tool, source, specs, outside, build, trials, work, show_
         else:
             tally["WRONG"] += 1
             failures.append(f"{label} {message}")
-    return tally, failures
+        outcomes[spec[0]] = (next(iter(tally - before)), message)
+    return tally, failures, dict(build=build, source=source, command=command, functions=outcomes)
 
 
 def as_c_calls(header):
@@ -668,8 +674,11 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
     tag = f"{os.path.basename(source)[:-2]}-{build.replace(' ', '')}"
     original_path = os.path.join(work, f"{tag}.so")
     compiler, *flags = build.split()
-    subprocess.run([*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source], check=True)
+    command = [*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source]
+    subprocess.run(command, check=True)
+    outcomes = {}
     for spec in specs:
+        before = tally.copy()
         path = os.path.join(work, f"{tag}-{spec[0]}")
         made = subprocess.run([tool, "--no-cache", "fragments", original_path, spec[0]], capture_output=True, text=True, timeout=60)
         text = made.stdout
@@ -685,6 +694,7 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
             message = f"{spec[0]}: bloodcomp failed: {made.stderr.strip()[-300:]}"
         elif built.returncode and "undefined reference" in built.stderr:
             tally["apart"] += 1
+            outcomes[spec[0]] = ("apart", "")
             continue
         elif built.returncode:
             message = f"{spec[0]} does not compile: {built.stderr[:300]}"
@@ -702,7 +712,8 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
         else:
             tally["WRONG"] += 1
             failures.append(f"{label} {message}")
-    return tally, failures
+        outcomes[spec[0]] = (next(iter(tally - before)), message)
+    return tally, failures, dict(build=build, source=source, command=command, functions=outcomes)
 
 
 TARGETS = {
@@ -727,12 +738,13 @@ def main():
     parser.add_argument("--show", type=int, default=60, metavar="N", help="list at most N functions")
     parser.add_argument("--keep", help="a directory for the compiled and decompiled files")
     parser.add_argument("--readable", action="store_true", help="check the output for reading, one function at a time")
+    parser.add_argument("--report", metavar="FILE", help="write there, as JSON, how each build was made and what came of each of its functions")
     # Tests this program itself: TOOL is a folder with C files to use in place of decompiled ones.
     parser.add_argument("--tool-is-source", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
     target = TARGETS[options.arch]()
     builds = options.builds.split(",") if options.builds else BUILDS
-    total, all_failures = collections.Counter(), []
+    total, all_failures, report = collections.Counter(), [], []
     with tempfile.TemporaryDirectory() as temporary, concurrent.futures.ProcessPoolExecutor() as pool:
         work = options.keep or temporary
         os.makedirs(work, exist_ok=True)
@@ -771,9 +783,10 @@ def main():
         for build in builds:
             tally = collections.Counter()
             for _, job in (j for j in jobs if j[0] == build):
-                counts, failures = job.result()
+                counts, failures, outcomes = job.result()
                 tally += counts
                 all_failures += failures
+                report.append(outcomes)
             total += tally
             print(f"{build:10}  {tally['same']:4} same  {tally['partial']:4} partial  {tally['WRONG']:4} WRONG")
     print(f"{'total':10}  {total['same']:4} same  {total['partial']:4} partial  {total['WRONG']:4} WRONG")
@@ -783,6 +796,9 @@ def main():
         print(f"{total['calls']} calls, and {total['skipped']} trials left out because the original crashed or did not finish")
     for failure in all_failures[:options.show]:
         print(failure)
+    if options.report:
+        with open(options.report, "w") as out:
+            json.dump(report, out)
     sys.exit(1 if total["WRONG"] else 0)
 
 

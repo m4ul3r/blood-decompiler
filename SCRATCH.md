@@ -65,7 +65,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `dwarf/` | Source prototypes and layouts from embedded debug info |
 | `pdb/` | Native MSF 7, procedure and public symbols, CodeView types and field lists |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
-| `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `memory`, `alias` and `clobber` (which writes each load can see) |
+| `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `switches` (tests that were a `switch`), `memory`, `alias` and `clobber` (which writes each load can see) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
@@ -123,6 +123,62 @@ For the arguments of calls on Cortex-M, with `arm-none-eabi-gcc`, Clang and `qem
 tools/thumb_calls.py target/bloodcomp --verbose                 # generated functions: count arguments, run both versions
 tools/thumb_calls.py OLD NEW --seed 2 --callers               # fails if a function got worse. Also with --plain
 ```
+
+## The climb
+
+The loop that improves the decompiler climbs one number: how many functions come out clean. `tools/climb.py` counts
+them in programs that we compile ourselves, with their debug information as the truth. It needs no benchmark, so it
+runs anywhere, and what it measures cannot be learned by heart.
+
+```sh
+tools/climb.py target/bloodcomp                    # builds tests/*.c with gcc, clang and aarch64-linux-gnu-gcc at -O0 and -O2
+tools/climb.py target/bloodcomp --base OLD --tests --programs DIR --sources ROOT   # also the pairs NAME and NAME.dbg in DIR
+./autoresearch.sh                                  # build, `blood test`, then the count as lines `METRIC name=value`
+```
+
+A function is clean if its text in `fragments FILE` passes on four axes:
+
+1. Behavior: `roundtrip.py --readable` compiles it again and gets the same results. A function that the round trip
+   cannot call has no say here.
+2. Signature: as many parameters as the source has, a result exactly if the source has one, and no type among them
+   that `tools/check_types.py` calls `wrong`. A `vague` one passes.
+3. Shape: no more `goto` than its source has, with those of the functions that were inlined into it. `--graphs` asks
+   for the graph of the source instead, with DecBench's parser.
+4. Nothing admitted: no `UNMODELLED`, no `// Note:`, no `unknown_` input.
+
+Functions with structures by value or variable arguments, and copies that the compiler made of a function with other
+parameters (`.isra`, `.constprop`, `.part`), have no signature to compare with and are counted apart. `climb.py` has
+no comparison of types of its own: it imports `check_types.py` for how to read a type from debug information and for
+the verdict on each parameter and result.
+
+Below the count, `climb.py` lists the functions that fail one axis only, by cause, the largest group first with three
+examples. With `--base OLD` it measures both binaries, and the exit status is 1 if a gate fails: a function is WRONG
+that was not, a result that the source has is dropped that was not, a file fails or takes more than three times as
+long, fewer functions are clean, or more numbers became pointers than the other way round (the rule of
+`check_types.py`). `--json FILE` has everything about each function. `CLIMB_BASE`,
+`CLIMB_PROGRAMS`, `CLIMB_SOURCES` and `CLIMB_PYTHON` (one with pyelftools) say the same to `autoresearch.sh`.
+
+The loop:
+
+1. Measure, and keep the binary as the base.
+2. Take the largest group of functions that is one step from clean, and read its examples.
+3. Find the general cause in the decompiler, not in the example.
+4. Fix it, with a test that fails without the fix.
+5. Measure again with `--base`. Keep the change only if the gates hold and the count rises.
+
+DecBench stays the check from outside and is not the goal: its development set before and after a change, the
+holdout set once per pull request. A change that raises the count here and lowers a score there needs an
+explanation before it is merged.
+
+A goal to paste after `/autoresearch` or `/goal`:
+
+> Raise `METRIC clean` of `./autoresearch.sh`, with `CLIMB_BASE` set to a build of the commit you start from. In each
+> round, take the largest group under "one step from clean" that you have not tried, read its examples with
+> `target/bloodcomp fragments FILE NAME`, find the general cause in the decompiler and fix it with a test that fails
+> without the fix. Keep the change only if `./autoresearch.sh` exits with 0 and `clean` is higher than before;
+> otherwise undo it and write down why. Never treat a file, a name or an address specially, never remove a note, a
+> parameter or a result without proof in the code, and never change `tools/climb.py`, `tools/roundtrip.py` or a test
+> to pass. Stop after three groups in a row that gave nothing, and report the causes that are left.
 
 ## DecBench
 
@@ -266,6 +322,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   on the stack, and takes the address of the first one. A structure that arrives in registers and on the
   stack looks the same and works the same. The end of a local array can be there, too, but loops only
   compare with that or walk down from it.
+- On i386, MIPS32 and Windows x64, all arguments are in a row as well (`Convention.is_in_a_row`), but the address of one
+  can also be that of a parameter, as in `f(int a, int b) { g(&b); }`, and on i386 no prologue tells them apart. It counts
+  as a list if the function goes through it in a loop or stores the address, if callers pass more words than it uses by
+  themselves, or if it saves registers that it has no other use for (`find_variadic_in_a_row`).
 - Under AAPCS32, a number of 64 bits starts at an even register or word, and the one before that may never be
   set. The arguments of a call only go on after it if the code stored more for this very call
   (`Outgoing.stored`), because what earlier calls got is still on the stack.
@@ -299,6 +359,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   part of the loop's condition. What is in a register where two paths meet is one `?:`, because a variable that both
   set is stored twice. Some things look the same all the same: `return a ? b : c` and two returns, `if (a && b)` and two
   `if`s, `a` and `a != 0`.
+- With few cases, or numbers far apart, a compiler turns a `switch` into tests: `==`, `<` to halve what is left, and
+  bits of a mask for cases with the same code. `ir/switches` does not know these forms. It follows numbers through all
+  tests of one value and sees where they come out, each number next to a constant and one between any two of them. What
+  does not only depend on where the number lies, as a bit of a mask, has to be asked for every number.
+- Tests in a row can also be `if`s. In unoptimized code, all tests of a `switch` come before all of its cases. In
+  optimized code, GCC starts with the number in the middle, then halves what is left with `<` for the same number, and
+  both compilers look into masks. What shows none of this stays as `if`s. Clang makes a `switch` of `if`s itself, so
+  with up to three numbers its code is the same for both.
 - `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. On ARM, so are
   `return a` and `return` for the first argument. Such a function only returns nothing if there are callers and none
   of them looks. Dropping a result is worse than showing one too many.
@@ -374,5 +442,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   also happens to what `__aeabi_ldivmod` and similar helpers return.
 - Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
+- On MIPS32 and Windows x64, the area where a function keeps the arguments that came in registers shows as
+  `__builtin_frame_address(0) + N`. A C compiler for MIPS has something else there, so such functions can crash when they
+  are rebuilt, most of all those without optimization.
+- A structure for a call that `rep movs` copies has a note if the number of words comes from memory, as with GCC at `-Os`
+  and Clang at `-O0`.
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
