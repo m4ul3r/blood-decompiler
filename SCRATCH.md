@@ -264,7 +264,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Lifter.idle`), but only directly below a saved register or the return address, where a compiler makes room
   (`Outgoing.padded`), and not if the code has set all the registers before that word or stores something else there
   (`Outgoing.reused`). `unit` does not ask at all: a function that swaps its first arguments and passes the rest on looks
-  to its callers as if it took two, and then only the word on the stack keeps the other arguments.
+  to its callers as if it took two, and then only the word on the stack keeps the other arguments. The same function loses them when
+  reading, as it always did where no push stood there by chance, on ARM64: `f(b, a, c, d)` through a pointer is the same
+  code as `f(b, a)`, and if nothing calls the function, nothing shows the difference.
 - Where ways through a function meet before a call that is guessed, a register holds no argument if one way leaves in it
   what the function was called with, every other way only what it needs for itself, and a caller leaves that register
   with whatever another call left in it (`World.limits`). It counts like the untouched register then (`held_input`),
