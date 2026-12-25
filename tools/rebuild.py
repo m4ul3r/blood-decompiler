@@ -22,7 +22,7 @@ import sys
 import tempfile
 
 # What the decompiled code relies on, see the comments at the start of OUT.c.
-FLAGS = ["-O1", "-w", "-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing"]
+FLAGS = ["-O1", "-w", "-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing", "-fno-builtin"]
 # By the number for the machine in the file: the names of its tools and its emulator, and more flags.
 MACHINES = {
     40: ("arm-linux-gnueabihf", "qemu-arm", ["-fsigned-char", "-ffp-contract=off"]),

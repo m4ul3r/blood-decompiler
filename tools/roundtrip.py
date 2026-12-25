@@ -44,7 +44,7 @@ PR_SET_DUMPABLE = 4
 # How long all trials of one function may take: on the processor, and on the clock.
 SECONDS, REAL_SECONDS = 10, 600
 # The original arithmetic wraps, addresses are just numbers, and memory has no types.
-FLAGS = ["-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing"]
+FLAGS = ["-fno-strict-overflow", "-fno-delete-null-pointer-checks", "-fno-strict-aliasing", "-fno-builtin"]
 
 
 def read_specs(source, arch):
@@ -399,9 +399,14 @@ def attempt(original, rebuilt, spec, inputs, skip, progress):
         # not make a function look endless. The one on the clock is for a function that waits for something.
         signal.setitimer(signal.ITIMER_PROF, SECONDS)
         signal.alarm(REAL_SECONDS)
-        message = compare(original, rebuilt, spec, inputs, skip, progress)
-        os.write(write, message.encode()[:2000])
-        os._exit(1 if message else 0)
+        # Whatever happens, the child ends here. It would go on as another worker of the pool otherwise.
+        try:
+            message = compare(original, rebuilt, spec, inputs, skip, progress)
+        except BaseException as error:
+            message = f"raised {type(error).__name__}: {error}"
+        finally:
+            os.write(write, message.encode(errors="replace")[:2000])
+            os._exit(1 if message else 0)
     os.close(write)
     message = os.read(read, 4000).decode(errors="replace")
     os.close(read)
