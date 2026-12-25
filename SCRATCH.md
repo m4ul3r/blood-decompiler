@@ -123,6 +123,62 @@ tools/thumb_calls.py target/bloodcomp --verbose                 # generated func
 tools/thumb_calls.py OLD NEW --seed 2 --callers               # fails if a function got worse. Also with --plain
 ```
 
+## The climb
+
+The loop that improves the decompiler climbs one number: how many functions come out clean. `tools/climb.py` counts
+them in programs that we compile ourselves, with their debug information as the truth. It needs no benchmark, so it
+runs anywhere, and what it measures cannot be learned by heart.
+
+```sh
+tools/climb.py target/bloodcomp                    # builds tests/*.c with gcc, clang and aarch64-linux-gnu-gcc at -O0 and -O2
+tools/climb.py target/bloodcomp --base OLD --tests --programs DIR --sources ROOT   # also the pairs NAME and NAME.dbg in DIR
+./autoresearch.sh                                  # build, `blood test`, then the count as lines `METRIC name=value`
+```
+
+A function is clean if its text in `fragments FILE` passes on four axes:
+
+1. Behavior: `roundtrip.py --readable` compiles it again and gets the same results. A function that the round trip
+   cannot call has no say here.
+2. Signature: as many parameters as the source has, a result exactly if the source has one, and no type among them
+   that `tools/check_types.py` calls `wrong`. A `vague` one passes.
+3. Shape: no more `goto` than its source has, with those of the functions that were inlined into it. `--graphs` asks
+   for the graph of the source instead, with DecBench's parser.
+4. Nothing admitted: no `UNMODELLED`, no `// Note:`, no `unknown_` input.
+
+Functions with structures by value or variable arguments, and copies that the compiler made of a function with other
+parameters (`.isra`, `.constprop`, `.part`), have no signature to compare with and are counted apart. `climb.py` has
+no comparison of types of its own: it imports `check_types.py` for how to read a type from debug information and for
+the verdict on each parameter and result.
+
+Below the count, `climb.py` lists the functions that fail one axis only, by cause, the largest group first with three
+examples. With `--base OLD` it measures both binaries, and the exit status is 1 if a gate fails: a function is WRONG
+that was not, a result that the source has is dropped that was not, a file fails or takes more than three times as
+long, fewer functions are clean, or more numbers became pointers than the other way round (the rule of
+`check_types.py`). `--json FILE` has everything about each function. `CLIMB_BASE`,
+`CLIMB_PROGRAMS`, `CLIMB_SOURCES` and `CLIMB_PYTHON` (one with pyelftools) say the same to `autoresearch.sh`.
+
+The loop:
+
+1. Measure, and keep the binary as the base.
+2. Take the largest group of functions that is one step from clean, and read its examples.
+3. Find the general cause in the decompiler, not in the example.
+4. Fix it, with a test that fails without the fix.
+5. Measure again with `--base`. Keep the change only if the gates hold and the count rises.
+
+DecBench stays the check from outside and is not the goal: its development set before and after a change, the
+holdout set once per pull request. A change that raises the count here and lowers a score there needs an
+explanation before it is merged.
+
+A goal to paste after `/autoresearch` or `/goal`:
+
+> Raise `METRIC clean` of `./autoresearch.sh`, with `CLIMB_BASE` set to a build of the commit you start from. In each
+> round, take the largest group under "one step from clean" that you have not tried, read its examples with
+> `target/bloodcomp fragments FILE NAME`, find the general cause in the decompiler and fix it with a test that fails
+> without the fix. Keep the change only if `./autoresearch.sh` exits with 0 and `clean` is higher than before;
+> otherwise undo it and write down why. Never treat a file, a name or an address specially, never remove a note, a
+> parameter or a result without proof in the code, and never change `tools/climb.py`, `tools/roundtrip.py` or a test
+> to pass. Stop after three groups in a row that gave nothing, and report the causes that are left.
+
 ## DecBench
 
 Use the [external sample kit](https://github.com/Noelo-Lab/decbench#compete-externally).
