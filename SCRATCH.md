@@ -282,12 +282,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   into the same function, and a note says so. The width of a byte, a shift and a mask limit the index, but are no
   check: compilers leave out entries for values that do not occur. If a table has no entry for the lowest of those that are left, it
   starts where entries begin to lead into the function. An entry in the middle of another function counts if the code there
-  goes on in this one (`leads_back`: a rare case that GCC moved away, in a stripped file), or if that is so for another entry in
-  the same function (`pieces_of`). It also counts if a later entry is ours; then the note stays, since more cases do less harm than missing ones. The start of a function speaks for no entry before it.
+  goes on in this one (`pieces_of`: a rare case that GCC moved away, in a stripped file), or if that is so for another entry in
+  the same function. It also counts if a later entry is ours; then the note stays, since more cases do less harm than missing ones. The start of a function speaks for no entry before it.
   The table ends with the last entry that counts, and has the note if some are left. With any limit, an
   entry of a table of distances may also lead to the start of another function, which the case calls (GCC moves a call
   of `abort` there). A table whose first entry that is not empty is a function belongs to a call, also if that is
-  this one, unless some entry leads into the middle of this one. A store between the check and a reload of the index only counts if
+  this one, unless some entry leads into the middle of this one. No range counts that is wider than 65,536, and neither
+  does half a word: that is only the width of a type. A store between the check and a reload of the index only counts if
   `ir/alias` says that it can reach the place.
 - Copies of one jump share a `switch` if they read the same entries of one table through the same registers,
   whatever the size of the table (`Hints.copies`). Tables with an entry for each byte do so at once, because no
