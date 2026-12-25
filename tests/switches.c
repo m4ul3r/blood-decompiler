@@ -34,3 +34,47 @@ int one_after_another(int x, int y) { x &= 3; if (x == 1) x = 2; if (x == 2) x =
 int by_ranges(int c) { c &= 127; if (c >= '0' && c <= '9') return c - '0'; if (c >= 'a' && c <= 'f') return c - 'a' + 10; if (c >= 'A' && c <= 'F') return c - 'A' + 10; return -1; }
 //@ i32 bits_are_no_cases u32 u32
 int bits_are_no_cases(unsigned x, unsigned y) { int n = 0; for (x &= 1023; x; x >>= 1) { if (x & 1) n += y; else if (x == 2) n ^= 6; y *= 3; } return n; }
+
+// A compiler subtracts the smallest case before the loop and at its end.
+//@ i32 text_loop i32* i32
+int text_loop(int *p, int n) {
+    const unsigned char *s = (const unsigned char *)p; int r = 0;
+    for (int i = 0; i < 24; i++) switch (s[i]) {
+    case 'a': r += 1; break; case 'b': r ^= 7; break; case 'c': r *= 3; break; case 'd': r -= n; break; case 'e': r = -r; break;
+    case 'g': return r; case 'k': r += p[1]; break; case 0: r++; break; case 200: r += 5; break; default: r += 2; }
+    return r;
+}
+//@ i32 signed_text_loop i32* i32
+int signed_text_loop(int *p, int n) {
+    const signed char *s = (const signed char *)p; int r = 0; int i = 0;
+    while (1) { switch (s[i]) {
+    case -3: r += 1; break; case -2: r ^= 7; break; case -1: r *= 3; break; case 0: r -= n; break; case 1: r = -r; break;
+    case 2: return r; case 4: r += p[1]; break; case 6: r++; break; default: r += 2; }
+    if (++i >= 24) break; }
+    return r;
+}
+//@ i32 word_loop i32* i32
+int word_loop(int *p, int n) {
+    int r = 0; int i = 0;
+    while (1) { switch (p[i]) {
+    case 100: r += 1; break; case 101: r ^= 7; break; case 102: r *= 3; break; case 103: r -= n; break; case 104: r = -r; break;
+    case 105: return r; case 107: r += p[1]; break; case 109: r++; break; }
+    if (++i >= 8) break; }
+    return r;
+}
+//@ i32 wide_loop i32* i32
+int wide_loop(int *p, int n) {
+    int64_t x = p[0]; int r = 0;
+    for (int i = 0; i < 9; i++) { switch (x) {
+    case 10: r += 1; x = p[1]; break; case 11: r ^= 7; x = p[2]; break; case 12: r *= 3; x = n; break; case 13: r -= n; x = p[i & 7]; break; case 14: r = -r; x = 17; break;
+    case 15: return r; case 17: r += p[1]; x = p[3] + 1; break; case 19: r++; break; default: r += x; x = p[(x + i) & 7]; } }
+    return r;
+}
+//@ i32 state_loop i32* i32
+int state_loop(int *p, int n) {
+    int s = n; int r = 0;
+    for (int i = 0; i < 12; i++) switch (s) {
+    case 3: r += 1; s = p[i & 7]; break; case 4: r ^= 7; s = 5; break; case 5: r *= 3; s = 8; break; case 6: r -= n; s = 3; break; case 7: r = -r; s = 4; break;
+    case 8: r += p[1]; s = r & 7; break; default: s = p[2] & 7; }
+    return r;
+}

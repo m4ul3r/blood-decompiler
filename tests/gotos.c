@@ -145,3 +145,23 @@ bad:
     note(p, 3);
     return -1;
 }
+
+// Compilers let a path jump past what it is known not to change: `n = p[3]` for some, `n = 0` and the test for others.
+//@ i32 clamped i32* i32
+int clamped(int *p, int n) {
+    if ((unsigned)n > 65536u) n = 65536;
+    if ((unsigned)n > (unsigned)p[3]) n = p[3];
+    if (n > 0) note(p, p[4] - n);
+    p[5] = n;
+    p[3] ^= n;
+    return n;
+}
+
+//@ i32 to_letter i32* i32
+int to_letter(int *p, int n) {
+    int c = p[n & 7] == -1 ? 'D' : (p[n & 7] & 127);
+    if (c < 'B') c = 'A'; else if (c > 'B') c = 'C';
+    p[8] = c;
+    note(p, c);
+    return c;
+}
