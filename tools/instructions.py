@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Writes a C file with one function for every vector instruction in x86/tables.blood.
 
-usage: instructions.py [--integer] [NAME...] > /tmp/instructions.c
+usage: instructions.py [--integer [--undefined]] [NAME...] > /tmp/instructions.c
 
 Each function loads its registers from memory, runs the one instruction, and stores what it left behind,
 flags included. There is one for the SSE form, for the 128-bit and for the 256-bit VEX form, with the
 last operand in a register and in memory. With `--integer`, the instructions are those on general
-registers, in every width. `roundtrip.py` then compares the decompiled functions with
+registers, in every width. With `--undefined` as well, they also store the flags that the manual calls
+undefined after an instruction: the output has to say that it does not know those, so none of the
+functions may come out as WRONG. `roundtrip.py` then compares the decompiled functions with
 what the processor does:
 
     tools/instructions.py > /tmp/instructions.c
@@ -209,14 +211,16 @@ REGISTERS = {
 UNDEFINED = [
     (r"^(lock_)?(and|or|xor|test|add|sub|adc|sbb|cmp|inc|dec|neg|xadd|cmpxchg|popcnt)$", ""), (r"^(rol|ror|rcl|rcr)_1$", ""), (r"^(rol|ror|rcl|rcr)", "o"),
     (r"^(shl|shr|sar|shld|shrd)_1$", ""), (r"^(shl|shr|sar|shld|shrd)", "o"), (r"^i?mul$", "zsp"), (r"^i?div$", "zcsop"),
-    (r"^bs[fr]$", "csop"), (r"^(lock_)?bt", "sop"), (r"^[lt]zcnt$", "sop"), (r"^(andn|blsr|blsi|blsmsk|bzhi)$", "p"), (r"^bextr$", "sp"), (r"", ""),
+    (r"^bs[fr]$", "csop"), (r"^(lock_)?bt", "sop"), (r"^[lt]zcnt$", "sop"), (r"^(andn|blsr|blsi|blsmsk|bzhi)(_memory)?$", "p"), (r"^bextr(_memory)?$", "sp"), (r"", ""),
 ]
+# See `--undefined`.
+STORES_UNDEFINED = "--undefined" in sys.argv
 
 
 def integer(label, size, setup, text, results, after=()):
     """One test on general registers: `r8`, `r9`, `r10` and `rcx` have numbers, and `rsi` leads to some."""
     symbol = re.sub(r"\W", "_", f"{label}_{size * 8}")
-    undefined = next(value for pattern, value in UNDEFINED if re.search(pattern, label))
+    undefined = "" if STORES_UNDEFINED else next(value for pattern, value in UNDEFINED if re.search(pattern, label))
     code = ["mov r8, [rdx]", "mov r9, [rdx + 8]", "mov r10, [rdx + 16]", "mov rax, [rdx + 24]", "mov r11, rcx", "mov rcx, [rdx + 32]", "mov rdx, [rdx + 40]", *setup]
     # Flags that the instruction does not touch have to stay what this makes them.
     code += ["cmp r11, 1", text]
@@ -321,7 +325,7 @@ def integers():
 
 def main():
     if "--integer" in sys.argv:
-        wanted = {a for a in sys.argv[1:] if a != "--integer"}
+        wanted = {a for a in sys.argv[1:] if a not in ("--integer", "--undefined")}
         print("// Written by tools/instructions.py --integer.\n")
         for name, text in integers():
             if not wanted or name in wanted:
