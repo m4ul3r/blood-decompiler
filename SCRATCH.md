@@ -261,6 +261,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   on the stack, and takes the address of the first one. A structure that arrives in registers and on the
   stack looks the same and works the same. The end of a local array can be there, too, but loops only
   compare with that or walk down from it.
+- On i386, MIPS32 and Windows x64, all arguments are in a row as well (`Convention.is_in_a_row`), but the address of one
+  can also be that of a parameter, as in `f(int a, int b) { g(&b); }`, and on i386 no prologue tells them apart. It counts
+  as a list if the function goes through it in a loop or stores the address, if callers pass more words than it uses by
+  themselves, or if it saves registers that it has no other use for (`find_variadic_in_a_row`).
 - Under AAPCS32, a number of 64 bits starts at an even register or word, and the one before that may never be
   set. The arguments of a call only go on after it if the code stored more for this very call
   (`Outgoing.stored`), because what earlier calls got is still on the stack.
@@ -369,5 +373,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   also happens to what `__aeabi_ldivmod` and similar helpers return.
 - Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
+- On MIPS32 and Windows x64, the area where a function keeps the arguments that came in registers shows as
+  `__builtin_frame_address(0) + N`. A C compiler for MIPS has something else there, so such functions can crash when they
+  are rebuilt, most of all those without optimization.
+- A structure for a call that `rep movs` copies has a note if the number of words comes from memory, as with GCC at `-Os`
+  and Clang at `-O0`.
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
