@@ -71,6 +71,15 @@ static KEEP void divide(long double *to, double a, double b) { *to = (long doubl
 //@ f64 rounded_down f64 f64
 KEEP double rounded_down(double a, double b) { long double near, low; divide(&near, a, b); toward_zero(); divide(&low, a, b); set_control(0x37f); return (double)((near - low) / near * 0x1p64L); }
 
+/* In a loop, `xmm0` can still count as an argument of the next call after one that returns a `long double`. */
+static KEEP long double halve(long double x) { return x / 2 + 1; }
+static KEEP long double repeat(long double x, int n, long double (*f)(long double)) { do x = f(x); while (--n > 0); return x; }
+static KEEP long double sum(double x, int n, long double (*f)(long double)) { long double s = 0; for (int i = 0; i < n; i++) s += f(x + i); return s; }
+//@ f64 repeated f64 i32
+KEEP double repeated(double x, int n) { return (double)repeat(x, n & 15, halve); }
+//@ f64 summed f64 i32
+KEEP double summed(double x, int n) { return (double)sum(x, n & 15, halve); }
+
 /* Callers that the decompiler does not get to see: only the functions themselves show that they return two parts. */
 KEEP both_parts turned(double a, double b) { return __builtin_complex((long double)b * 3, -(long double)a); }
 KEEP both_parts squared(both_parts z) { return multiply(z, z); }
