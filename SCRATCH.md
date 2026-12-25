@@ -396,7 +396,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Under O32 a result is in `v0` or in `$f0`, never in both. Clang leaves the global pointer or an unused zero in `v0`, so
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
 - What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
-  drop the argument, and nothing there would say so.
+  drop the argument, and nothing there would say so. System calls are left out: how many arguments they have depends on the
+  number, so callers of functions such as `munmap` in a static program still drop them.
 - `lwl` and `lwr`, or `swl` and `swr`, are one word at any address. The second can be anywhere later in the block if
   nothing in between uses the register or changes memory (`mips_partner`). `unit` reads and writes four bytes there,
   because a C compiler takes the address of a word for a multiple of four. Output for reading shows the word.
