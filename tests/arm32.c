@@ -131,3 +131,18 @@ uint32_t huge_struct(uint32_t k, const uint8_t *p) {
     s.count = 40;
     return by_far(s, k);
 }
+
+// The lowest case is negative, and its distance from 0 ends up in the address of the table.
+//@ i32 negative_cases i32 i32
+int32_t negative_cases(int32_t k, int32_t a) {
+    switch (k % 8) {
+    case -6: return a * 3;
+    case -5: return a ^ 77;
+    case -4: return a - 9;
+    case -3: return a | 5;
+    case -2: return a & 1000;
+    case -1: return ~a;
+    case 0: return a / 7;
+    default: return k;
+    }
+}

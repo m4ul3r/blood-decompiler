@@ -324,7 +324,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   itself, unless something in the file uses it. `roundtrip.py --interfaces` finds one such function in about 500 on
   x86-64 and ARM64 and in about 3,000 on ARM32, all among those that only another library calls.
 - On ARM32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, if nothing in the function shows
-  that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`).
+  that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`). On Cortex-M, that
+  also happens to what `__aeabi_ldivmod` and similar helpers return.
+- Cortex-M0: a `switch` that jumps with `mov pc` or through a helper of libgcc is not resolved. A note says so.
 - Silent errors on 32-bit ARM, found with `tests/calls.c` after its `long` became `long long`: a function with fixed
   arguments and a structure that starts in `r3` looks variadic, and its callers then pass too little
   (`structure_by_value`); arguments on the stack below an array of variable size overlap it (`below_array`, also on
