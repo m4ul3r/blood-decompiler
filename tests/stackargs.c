@@ -127,3 +127,11 @@ static KEEP long takes_both(struct three s, struct cell t, struct three u) { ret
 static long (*volatile with_both)(struct three, struct cell, struct three) = takes_both;
 //@ i64 both_by_value i64* i64
 KEEP long both_by_value(const long *p, long a) { struct three s = { a, p[1], p[2] ^ a }; return with_both(s, *(const struct cell *)(p + 3), s); }
+
+// Two calls that take different sizes from the same place.
+static KEEP long takes_long_last(long a, long b, long c, long d, long e, long f, long g, long h, long i) { return a + b * 2 + c * 3 + d * 5 + e * 7 + f * 11 + g * 13 + h * 17 + i * 19; }
+static KEEP long takes_int_last(long a, long b, long c, long d, long e, long f, long g, long h, int i) { return a - b * 2 + c * 3 - d * 5 + e * 7 - f * 11 + g * 13 - h * 17 + i * 19L; }
+static long (*volatile with_long_last)(long, long, long, long, long, long, long, long, long) = takes_long_last;
+static long (*volatile with_int_last)(long, long, long, long, long, long, long, long, int) = takes_int_last;
+//@ i64 sizes_in_one_place i64 i32
+KEEP long sizes_in_one_place(long a, int b) { long first = with_long_last(a, b, 1, 2, 3, 4, 5, 6, a ^ b); return first ^ with_int_last(b, a, 1, 2, 3, 4, 5, 6, b); }
