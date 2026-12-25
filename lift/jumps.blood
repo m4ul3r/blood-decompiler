@@ -343,8 +343,9 @@ priv struct Bounds {
     budget: u64
     /// How many values this one is computed from.
     depth: u64
-    /// On some path, nothing but the width of a byte limits the index.
-    by_width: bool = false
+    /// On some path, only what the index is computed with limits it: the width of a byte, a shift or a mask. Compilers
+    /// may know that some of the values do not occur, so the table need not have an entry for each.
+    is_unchecked: bool = false
 }
 
 /// The range of another value that the one in question is computed from. That one starts over with
@@ -354,7 +355,7 @@ priv fn Bounds.of_part(mut s: Bounds, block: u32, index: u32) -> Option<Range> {
     let part = Bounds { f: s.f, seen: Set.new(), budget: s.budget, depth: s.depth + 1 }
     let out = part.of(block, index)
     s.budget = part.budget
-    if part.by_width { s.by_width = true }
+    if part.is_unchecked { s.is_unchecked = true }
     out
 }
 
@@ -367,26 +368,32 @@ priv fn Bounds.of(mut s: Bounds, block: u32, index: u32) -> Option<Range> {
     if n.op == .Const { let k = ir.signed(n.imm, n.bits); return .Some(Range { low: k, high: k + 1 }) }
     // Even a value with few bits can have checks that allow less than those.
     let own: Option<Range> = .None
+    // Whether that is all because of what the value is computed with, and not of a check of its parts.
+    let is_computed = true
     if n.op == .And && s.f.as_const(n.b) is .Some(m) && m < 4096 { own = .Some(Range { low: s.f.certain_bits(wanted, 4).to_i64(), high: m.to_i64() + 1 }) }
     if n.bits == 1 { own = .Some(Range { low: 0, high: 2 }) }
     // Interpreters go to `targets[*code++]` without any check, because the table covers every byte.
     let whole = s.f.node(index)
     let is_any_byte = own is .None && whole.op == .Zext && s.f.node(whole.a).bits == 8
     if is_any_byte { own = .Some(Range { low: 0, high: 256 }) }
-    if n.op == .Select && s.of_part(block, n.b) is .Some(a) && s.of_part(block, n.c) is .Some(b) { own = .Some(a.join(b)) }
+    if n.op == .Select && s.of_part(block, n.b) is .Some(a) && s.of_part(block, n.c) is .Some(b) { own = .Some(a.join(b)); is_computed = false }
     if n.op == .HighBit { own = .Some(Range { low: 0, high: n.bits.to_i64() }) }
-    if n.op == .Sub { own = s.difference(block, n) }
+    if n.op == .Sub { own = s.difference(block, n); is_computed = false }
     // `x >> k` leaves few bits, or `x` was checked.
     if n.op == .Shr && s.f.as_const(n.b) is .Some(k) && k < n.bits.to_u64() {
         if n.bits.to_u64() - k <= 12 { own = .Some(Range { low: 0, high: (1u64 << (n.bits.to_u64() - k)).to_i64() }) }
         if k < 32 && s.of_part(block, n.a) is .Some(a) && a.low >= 0 && a.low < a.high {
             own = .Some(Range { low: (a.low.to_u64() >> k).to_i64(), high: ((a.high - 1).to_u64() >> k).to_i64() + 1 })
+            is_computed = false
         }
     }
     let checked = s.on_paths(block, wanted, own)
     if checked is .None && own is .None && n.op == .Add && s.f.as_const(n.b) is .Some(k) { return .Some(s.of_part(block, n.a)?.plus(ir.signed(k, n.bits))) }
-    if own is .Some(a) && checked is .Some(b) && b.low < b.high { return .Some(a.meet(b)) }
-    if is_any_byte { s.by_width = true }
+    if own is .Some(a) && checked is .Some(b) && b.low < b.high {
+        if is_computed && b.high > a.high { s.is_unchecked = true }
+        return .Some(a.meet(b))
+    }
+    if own is .Some(_) && is_computed { s.is_unchecked = true }
     if own is .Some(_) { own } else { checked }
 }
 
@@ -650,13 +657,13 @@ priv fn ir.Func.range_if(f: ir.Func, from: u32, to: u32, cond: u32, holds: bool,
 }
 
 /// What is known about a table's index in block `b`, where the jump is. `checked` tells whether the code makes
-/// sure of that on every path, by a comparison or a mask, rather than leaving it to the width of a byte.
+/// sure of that on every path. See `Bounds.is_unchecked`.
 priv fn range_of(f: ir.Func, table: JumpTable, b: u32, mut checked: bool) -> Option<Range> {
     checked = false
     if table.index == ir.NONE { return .Some(Range { low: 0, high: 1 }) }
     let paths = Bounds { f: f, seen: Set.new(), budget: 256, depth: 0 }
     let out = if paths.of(b, table.index) is .Some(r) && r.fits_table() { Option<Range>.Some(r) } else { .None }
-    checked = out.is_some() && !paths.by_width
+    checked = out.is_some() && !paths.is_unchecked
     out
 }
 
@@ -672,6 +679,9 @@ priv fn World.enters(w: World, g: cfg.Graph, table: JumpTable, r: Range, other: 
     }
     false
 }
+
+/// Whether `to` is in a part of some function that the compiler put elsewhere.
+priv fn World.is_part(w: World, to: u64) -> bool { w.image.function_at(to) is .Some(f) && f.is_part }
 
 /// Whether `to`, which is no function of its own, is in a piece of code that `g` also jumps to, or has
 /// code from. That is a part of this one which the compiler put elsewhere.
@@ -731,12 +741,14 @@ priv fn World.read_table(w: World, g: cfg.Graph, from: cfg.Block, starts: Set<u6
         // Compilers send an index that cannot occur to where the function ends.
         if to == end && table.base != 0 { targets.push(NO_CODE); continue }
         if !w.image.is_code(to) { break }
-        // A table of functions belongs to a call. Not if its entries are distances and the code has checked the
+        // A table of functions belongs to a call. Not if its entries are distances and something limits the
         // index: only a compiler makes such a table, and then a case goes on in another function, as where GCC
         // has moved the call of `abort` away.
-        let is_case = checked && range.is_some() && table.base != 0
+        let is_case = range.is_some() && table.base != 0
         if !is_case && to != g.entry && w.image.function_at(to) is .Some(other) && other.addr == to && !other.is_part && !w.enters(g, table, r, other) { break }
-        if range is .None && !same_function(w, g.entry, to) && !w.shares(g, to) { break }
+        // Without a check, this can be past the end, in the table of another function. Rare paths of this one can also
+        // be elsewhere.
+        if (range is .None || (!checked && !w.is_part(to))) && !same_function(w, g.entry, to) && !w.shares(g, to) { break }
         // The width of the index can be all that limits it. If the entry goes to another function, and that
         // one uses the entry's address, it is the start of a table there.
         if k > r.low && w.image.function_at(to) is .Some(other) && other.addr != g.entry {
@@ -842,9 +854,9 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
             // Assembly may leave out the case that never happens.
             if targets.len() == 0 && range is .None { first = 1; targets = w.read_table(g, from, starts, t, range, first, false) }
             let is_whole = range is .Some(r) && targets.len().to_i64() == r.high - r.low
-            // The width of an index or a mask is no check. A table that does not have an entry for each of its
+            // What an index is computed with is no check. A table that does not have an entry for each of its
             // values begins where the entries start to lead into this function, and ends where they stop to.
-            if range is .Some(r) && !is_whole && !t.code {
+            if range is .Some(r) && !is_whole && !checked && !t.code {
                 targets = []
                 for k in r.low..r.high {
                     let some = w.read_table(g, from, starts, t, .None, k, false)

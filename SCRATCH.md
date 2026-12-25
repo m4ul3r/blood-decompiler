@@ -271,10 +271,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - What a call leaves in a register that holds no result is unknown. Where ways through the function meet, it
   only counts if an instruction has moved it: a path that needs it otherwise does not exist.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
-  into the same function, and a note says so. The width of a byte is no check: a table that has no entry for each
-  of its values starts where entries begin to lead into the function. A comparison, a mask or a shift is one, and
-  then an entry of a table of distances may also lead to the start of another function, which the case calls
-  (GCC moves a call of `abort` there). A store between the check and a reload of the index only counts if
+  into the same function, and a note says so. The width of a byte, a shift and a mask limit the index, but are no
+  check: compilers leave out entries for values that do not occur. If a table has no entry for each of those that are left, it
+  starts where entries begin to lead into the function, ends where they stop to, and has the note. With any limit, an
+  entry of a table of distances may also lead to the start of another function, which the case calls (GCC moves a call
+  of `abort` there). A store between the check and a reload of the index only counts if
   `ir/alias` says that it can reach the place.
 - Copies of one jump share a `switch` if they read the same entries of one table through the same registers,
   whatever the size of the table (`Hints.copies`). They do so once a round of lifting shows nothing new: before, some of
