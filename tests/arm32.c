@@ -176,3 +176,40 @@ int32_t far_cases(int32_t k, int32_t a) {
     default: return k;
     }
 }
+
+// A comparison of 64 bits limits the index.
+//@ i32 wide_cases i64 i32
+int32_t wide_cases(int64_t k, int32_t a) {
+    switch (k) {
+    case -7: return a * 3;
+    case -6: return a ^ 77;
+    case -5: return a - 9;
+    case -4: return a | 5;
+    case -3: return a & 1000;
+    case -2: return ~a;
+    case -1: return a / 7;
+    case 0: return a >> 3;
+    default: return a + 1;
+    }
+}
+
+// An interpreter jumps from each of its cases, through a table that covers every byte. GCC only sets the mark for Thumb
+// right before the jump.
+//@ i64 threaded u8* i64
+int64_t threaded(const uint8_t *code, int64_t a) {
+    static const void *const targets[256] = {
+        [0 ... 40] = &&add, [41 ... 90] = &&twice, [91 ... 97] = &&less, [98 ... 99] = &&swap, [100 ... 200] = &&flip, [201 ... 254] = &&skip, [255] = &&end,
+    };
+    const uint8_t *last = code + 60;
+    int64_t b = 1;
+#define NEXT do { if (code >= last) goto end; goto *targets[*code++]; } while (0)
+    NEXT;
+add: a += b; b ^= code[-1]; NEXT;
+twice: a = a * 2 + 1; NEXT;
+less: b -= a < 0 ? 3 : code[-1]; NEXT;
+swap: { int64_t t = a; a = b; b = t; } NEXT;
+flip: a = ~a - *code; NEXT;
+skip: code += 1; NEXT;
+end: return a ^ b * 3;
+#undef NEXT
+}
