@@ -17,7 +17,7 @@ KEEP long asks_for_frame(long a, long b) { long first = frame_start(a); return f
 static KEEP void fill(long *v, long a) { for (int i = 0; i < 6; i++) v[i] = a * (i + 2) + i; }
 //@ i64 asks_with_locals i64 i32
 KEEP long asks_with_locals(long a, int k) {
-    long v[6];
+    long v[8];
     fill(v, a);
     long first = frame_start(v[k & 3]);
     v[(k >> 2) & 3] ^= first;
