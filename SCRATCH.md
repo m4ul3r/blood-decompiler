@@ -218,6 +218,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   image at a fixed place not if only a table holds it. On ARM64 and i386 nothing is followed, so all addresses there are out of
   sight. In an image at a fixed place, a number only counts as an address if code ends before it. Where the file does
   not say where a function ends (`Function.estimated`), that moves when another one is found behind it.
+- Once no address leads to more functions, `Clues.split` looks at the code behind the end of something, which belongs
+  to no function if nothing around it jumps there or past it. A function that others jump to counts if they do so at
+  their end, with nothing of their own on the stack, and if it does not need what other code left in registers or on
+  the stack. Otherwise it is a part that GCC moved away (`.cold`): a jump there leaves the stack as it is. If nothing
+  refers to the code at all, it has to be at a multiple of 16 behind filler, of the kind that the program has between
+  its functions, with no jump through a table before it.
 - The x87 register stack is resolved while lifting, so `st(i)` is an ordinary variable. The control
   word is followed through loops; where it stays unknown, the instruction has no model.
 - `abi.Convention` says how the machines differ: registers, what calls keep, where arguments go. Code
@@ -302,10 +308,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
   `cpy`/`set`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
-- Stripped x86-64 and ARM64 files without `.eh_frame`: about one in seven functions is not found. Nothing refers to
-  most of those, and only a tail jump goes to others. On ARM64, some are next to a jump through a register, where they
-  look like labels. Go's table of functions (`.gopclntab`) is not read. Parts that GCC moved away are not found, either:
-  a jump there looks like a call of `g_2400()`.
+- Stripped x86-64 and ARM64 files without `.eh_frame`: about one in twelve functions is not found. Nothing refers to
+  most of those, and they have no filler before them or come behind a jump through a register. For others, a jump leads
+  there from code that `tails` does not get to, as in a `switch`. On ARM64, some are next to a jump through a register,
+  where they look like labels. Go's table of functions (`.gopclntab`) is not read. Parts that GCC moved away are not
+  found, either: a jump there looks like a call of `g_2400()`.
 - Some labels in hand-written assembly may still count as functions. In `libdav1d`, 19 starts are left that nothing
   explains yet, apart from a few that are called through a register.
 - Cortex-M calls can miss arguments on the stack, without a note, in two cases. With `-Oz`, Clang moves code that
