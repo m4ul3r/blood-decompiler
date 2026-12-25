@@ -70,7 +70,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `loops.c` and `locals.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
+| `tests/` | C functions for the round trip. `loops.c` and `locals.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
 | `tools/` | The checks below |
 
 ## Checks
@@ -97,6 +97,16 @@ types in the `//@` descriptions: `long` is 32 bits on ARM32.
 
 ```sh
 tools/roundtrip.py --arch arm32 --builds 'gcc -O2 -mthumb,gcc -O2 -marm' target/bloodcomp tests/arm32.c
+```
+
+For i386, install `gcc-multilib`. Without it, `I386_ROOT` names a folder with its packages unpacked
+(`lib32gcc-13-dev`, `libc6-i386`, `libc6-dev-i386`), and `qemu-i386` runs the tests. The same runner
+puts all arguments on the stack. `tests/i386.c` is made for this. The other files say `long` where their
+`//@` lines say 64 bits, and `tests/roundtrip.c` uses `__int128`, so convert them first.
+
+```sh
+tools/roundtrip.py --arch i386 target/bloodcomp tests/i386.c    # also with --readable
+I386_ROOT=/path/to/root tools/roundtrip.py --arch i386 target/bloodcomp tests/i386.c
 ```
 
 For ARM64, these need `gcc-aarch64-linux-gnu`, Clang and `qemu-aarch64`:
@@ -267,6 +277,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - `emit/tree` only removes a `goto` when every path still runs the same statements. It duplicates a
   tail only if that returns a name or a constant. Conditions and selects made after planning use
   `Func.fresh`, because an interned node may already be a variable that is assigned later.
+- `div` and `idiv` of two words by one are the instruction itself in a unit (`div_wide_u32` and the like), on
+  machines that have it. In C they are a division of twice the width, which compilers take from their library:
+  `__udivdi3` with 32 bits, `__udivti3` with 64. The unit can hold that very function, which then calls itself
+  for ever. Like the instruction, the helpers stop the program if the quotient does not fit into one word.
+- An address in a unit's data is a `.long` for i386, because a `.word` has two bytes for x86. ARM and MIPS
+  keep `.word`, which has four there.
 - On ARM64 the first argument arrives in the register for results, so `return a` and no result can be the same
   code. `unit` then returns the argument, but only if no number can be the result: one in `v0` may have
   another use as well. A constant that also fills the upper half of `v0` is part of a vector, not a number.
