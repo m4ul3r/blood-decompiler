@@ -381,7 +381,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - `ir.Call.extended` says how many values come off that stack again. The type of a call through a pointer and that of an
   import have to have as many, even if nothing uses them: otherwise the stack is full after eight calls.
 - What rounds asks how the unit rounds (`Lifter.rounding`): also `fst` to 4 and 8 bytes and `fsqrt`, which depends on the
-  precision as well. A direction that is only there for a conversion is left out. If a call or a return gets to see it,
+  precision as well (`x87_sqrt`). A direction that is only there for a conversion is left out. If a call or a return gets to see it,
   the output sets it (`Lifter.hides_control`).
 - A control word that `fldcw` loads from a place on the stack which is no variable is the one that the same block
   stored there (`Lifter.stored_before`). An `fldcw` without a model stops the program, so behind it the word
