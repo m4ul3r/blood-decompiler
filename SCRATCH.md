@@ -275,8 +275,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - To take something else for a function cuts the one around it in two, which is worse than to miss one. For
   `cfg/discover`, only calls, the startup code and what the file says are certain. Any other address is judged by what
   the code does with it, or with the table that holds it (`cfg/follow`). If it jumps there, or takes the length of the
-  code from there on, this is a label. If it reads what is there before it calls anything, and no code hands the
-  address over, this is a table. If it puts the address somewhere out of sight, the code from the last start
+  code from there on, this is a label. If it reads what is there before it calls anything, and neither code nor
+  data can give the address to code that calls it, this is a table. If it puts the address somewhere out of sight, the code from the last start
   before the address up to the next one decides: this is a label if that code also jumps through a register. An address
   at an odd place between two functions at multiples of 16 only counts if a function gets it or it is called, and in an
   image at a fixed place not if only a table holds it. On ARM64 nothing is followed, so all addresses there are out of
