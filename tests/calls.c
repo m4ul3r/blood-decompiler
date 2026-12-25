@@ -334,6 +334,12 @@ struct __attribute__((packed)) entry { u8 kind; const char *name; };
 static const struct entry entries[] = { { 1, "first" }, { 2, "second" }, { 3, "third" }, { 9, "other" } };
 //@ i32 unaligned_names i32
 KEEP int unaligned_names(int k) { const struct entry *e = &entries[(u32)k % 4]; return e->kind * 1000 + e->name[1] + (int)strlen(e->name); }
+// A division of 128 bits puts `__udivti3` or `__divti3` of the compiler's library into the file, which must not call itself.
+//@ u64 divides_wide u64 u64 u64 u64
+KEEP u64 divides_wide(u64 a, u64 b, u64 c, u64 d) { unsigned __int128 v = (unsigned __int128)a << 64 | b, by = (unsigned __int128)(c & 3) << 64 | d | 1; return (u64)(v / by) ^ (u64)(v % by); }
+//@ i64 divides_wide_signed i64 u64 i64
+KEEP long divides_wide_signed(long a, u64 b, long c) { __int128 v = (__int128)((unsigned __int128)(u64)a << 64 | b); return (long)(v / (c | 1)) - (long)(v % (c | 1)); }
+
 static KEEP void skip(const char **p, int k) { *p += k & 3; }
 // The address of a string in a variable that another function changes. GCC takes it for one into that variable.
 //@ i64 length_after_skip i32
