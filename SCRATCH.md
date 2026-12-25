@@ -259,9 +259,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - `unit` declares everything it reads through pointers `volatile` and keeps loads in their order
   (`Func.keeps_order`). Another thread or a signal handler may change memory between two reads, and
   then the C compiler must not merge them. This costs 0 to 30 % of the speed.
-- The first lines of a unit say how to compile it: `-fno-strict-overflow
+- The first lines of a unit say how to compile it: `-std=gnu17 -fno-strict-overflow
   -fno-delete-null-pointer-checks -fno-strict-aliasing -fno-builtin`, and for programs with a fixed address the
   link options. Nothing marks the addresses in the data of those, so the data has to stay in place.
+- GCC 14 and Clang 16 take no integer for a pointer, and no pointer for one of another type, unless there is a cast.
+  `Expr.record` has what `Expr.type_` cannot say about the C type of a text: a structure or a function. `-std=gnu17` is
+  for `()`, which leaves the parameters of a function open that nothing is known about.
 - `-fno-builtin` is there because of a defect of GCC (13.3 and 16.2): it takes a string whose address was kept in an
   `int64_t s28[1]` for one inside that array, so `strlen` gives at most 7. Without the `volatile` in the declarations
   of a unit, `strcmp`, `strchr` and `sprintf` are folded the same way, so the flag is not just for `strlen`.
