@@ -84,3 +84,5 @@ int stores_bound(int *p, int n) { p[15] = n & 7; for (int i = 0; i < p[15]; i++)
 int powers(unsigned b, unsigned e) { unsigned r = 1; for (e &= 31; e; e >>= 1) { if (e & 1) r *= b; b *= b; } return r; }
 //@ i32 common_divisor u32 u32
 int common_divisor(unsigned a, unsigned b) { while (b) { unsigned t = a % b; a = b; b = t; } return a; }
+//@ i32 looks_twice i32* i32
+int looks_twice(int *p, int x) { int v = x; for (int i = 0; i < 3; i++) for (int j = 0; j < 16; j++) v = v * 3 + p[j]; if (x > 5 || p[v & 15] == p[1]) return x; return -v; }
