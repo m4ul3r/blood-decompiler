@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import time
 
+from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 
 
@@ -87,10 +88,13 @@ def bloodcomp(c, binary):
     shown = run('decompile')
     c.stop_timer(resource.RUSAGE_CHILDREN)
     labels = {}
+    inside = bytearray(c.size)
     for line in run('funcs').splitlines():
-        addr, _, name = line.split(None, 2)
+        addr, length, name = line.split(None, 2)
         addr = int(addr, 16)
         offset = addr - c.start
+        for at in range(max(offset, 0), min(offset + int(length), c.size)):
+            inside[at] = 1
         if c.found(offset):
             name = re.sub(r'\W', '_', name.split('@')[0])
             labels.setdefault(name, offset)
@@ -101,14 +105,18 @@ def bloodcomp(c, binary):
         if offset is None:
             unmatched += 1  # Includes functions outside .text, e.g. _init and _fini.
             continue
-        params = match['args'].strip()
+        # The parameters of a parameter do not count.
+        params, nested = match['args'].strip(), 1
+        while nested:
+            params, nested = re.subn(r'\([^()]*\)', '', params)
         argc = 0 if params in ('void', '') else params.count(',') + 1 - ('...' in params)
         text = match[0]
         warning = any(word in text for word in ('UNMODELLED(', 'UNDEFINED', '// Note:'))
         c.rendered(offset, text, argc, match['result'].strip() == 'void', warning)
     c.meta['unassigned_bodies'] = unmatched
-    # An ARM sweep skips inline data. End the preceding instruction at the mode
-    # boundary instead of treating an entire literal pool as its final bytes.
+    # A sweep decodes everything, but the other tools only count what they found to be code. So
+    # this takes what lies in a function. An ARM sweep skips inline data. End the preceding instruction
+    # at the mode boundary instead of treating an entire literal pool as its final bytes.
     boundaries = iter(())
     if c.machine == 'EM_ARM':
         boundaries = iter(int(line.split()[0], 16) - c.start for line in run('modes').splitlines())
@@ -123,7 +131,7 @@ def bloodcomp(c, binary):
             c.widths[previous] = min(offset, boundary) - previous
         while boundary <= offset:
             boundary = next(boundaries, c.size)
-        previous = None if insn.startswith(('(bad)', '.inst', '.word')) else offset
+        previous = offset if inside[offset] and not insn.startswith(('(bad)', '.inst', '.word')) else None
     if previous is not None:
         c.widths[previous] = min(c.size, boundary) - previous
 
@@ -226,7 +234,10 @@ def main():
     parser.add_argument('--binary', type=Path, default=Path('target/bloodcomp'))
     args = parser.parse_args()
     for path in args.files:
-        capture = Capture(path.resolve())
+        try:
+            capture = Capture(path.resolve())
+        except ELFError:
+            parser.error(f'{path} is no ELF file')
         if args.engine == 'bloodcomp':
             bloodcomp(capture, args.binary.resolve())
         elif args.engine == 'binja':

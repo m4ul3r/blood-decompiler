@@ -9,6 +9,8 @@ priv struct Sections {
     offsets: [u8]
     addresses: [u8]
     line_strings: [u8]
+    ranges: [u8]
+    range_lists: [u8]
     big: bool
 }
 
@@ -57,6 +59,9 @@ priv struct Header {
     address_size: u64
     offsets_base: u64
     addr_base: u64
+    lists_base: u64 = 0
+    /// Where the unit starts, as it says it: the form and the value.
+    low: (u64, u64)
 }
 
 /// Both DW_FORM_strx and DW_FORM_addrx index a table *after* its header.
@@ -75,11 +80,58 @@ priv fn indexed(bytes: [u8], big: bool, h: Header, base: u64, index: u64, addres
     r.number(stride)
 }
 
+/// The address in a DW_AT_low_pc.
+priv fn address_of(s: Sections, h: Header, form: u64, value: u64) -> Option<u64> {
+    if form == 1 { return .Some(value) }
+    if form == 0x1b || (form >= 0x29 && form <= 0x2c) { indexed(s.addresses, s.big, h, h.addr_base, value, true) } else { .None }
+}
+
+/// Where the first piece of a function starts, by its DW_AT_ranges. A list without pieces is all that some linkers leave
+/// of a function that they removed, and gives 0.
+priv fn first_piece(s: Sections, h: Header, form: u64, value: u64) -> Option<u64> {
+    let base = address_of(s, h, h.low.0, h.low.1)
+    if h.version < 5 {
+        let r = Reader { bytes: s.ranges, at: value, big: s.big }
+        let highest = std.u64.MAX >> (64 - 8 * h.address_size)
+        loop {
+            let from = r.number(h.address_size)?
+            let to = r.number(h.address_size)?
+            if from == highest { base = .Some(to); continue }
+            if from == 0 && to == 0 { return .Some(0) }
+            if from != to { return .Some(base?.wrapping_add(from) & highest) }
+        }
+    }
+    let at = value
+    if form == 0x23 {
+        let r = Reader { bytes: s.range_lists, at: h.lists_base.wrapping_add(value.wrapping_mul(h.width)), big: s.big }
+        at = h.lists_base.wrapping_add(r.number(h.width)?)
+    }
+    let r = Reader { bytes: s.range_lists, at, big: s.big }
+    loop {
+        match r.number(1)? {
+            1 => base = indexed(s.addresses, s.big, h, h.addr_base, r.leb(false)?, true)
+            2 | 3 => {
+                let from = indexed(s.addresses, s.big, h, h.addr_base, r.leb(false)?, true)
+                let _ = r.leb(false)?
+                return from
+            }
+            4 => {
+                let from = r.leb(false)?
+                if r.leb(false)? != from { return .Some(base?.wrapping_add(from)) }
+            }
+            5 => base = .Some(r.number(h.address_size)?)
+            6 | 7 => return r.number(h.address_size)
+            0 => return .Some(0)
+            _ => return .None
+        }
+    }
+}
+
 priv struct Attribute { key: u64, form: u64, implicit: u64 }
 priv struct Abbrev { tag: u64, children: bool, attrs: Vec<Attribute> }
 
 /// Charge repeated table reads and zero-byte forms as well as actual input bytes.
-priv fn abbreviations(s: Sections, at: u64, mut work: u64) -> Option<Map<u64, Abbrev>> {
+priv fn abbreviations(s: Sections, at: u64, mut work: u64, mut why: Skipped) -> Option<Map<u64, Abbrev>> {
     let r = Reader { bytes: s.abbrev, at, big: s.big }
     let out: Map<u64, Abbrev> = Map.new()
     loop {
@@ -91,7 +143,7 @@ priv fn abbreviations(s: Sections, at: u64, mut work: u64) -> Option<Map<u64, Ab
         if children > 1 || tag == 0 { return .None }
         let attrs: Vec<Attribute> = []
         loop {
-            if work == 0 { return .None }
+            if work == 0 { why = .TooLarge; return .None }
             work -= 1
             let key = r.leb(false)?
             let form = r.leb(false)?
@@ -162,9 +214,16 @@ priv fn name_at(s: Sections, h: Header, form: u64, value: u64) -> str {
     }
 }
 
+/// What a reference is that leads out of its unit: into a type unit, or into another unit or file.
+priv const IN_TYPE_UNIT: u64 = std.u64.MAX - 1
+priv const ELSEWHERE: u64 = std.u64.MAX - 2
+
 /// Zero is reserved for *absent* DW_AT_type (void). A present but unusable
 /// reference must never turn a damaged return type into void.
-priv fn reference(h: Header, form: u64, value: u64) -> u64 {
+priv fn reference(h: Header, form: u64, value: u64, size: u64) -> u64 {
+    if form == 0x20 { return IN_TYPE_UNIT }
+    if form == 0x1c || form == 0x24 || form == 0x1f20 { return ELSEWHERE }
+    if form == 0x10 && value != 0 && value < size && (value < h.start || value >= h.end) { return ELSEWHERE }
     if form >= 0x11 && form <= 0x15 && value != 0 && value < h.end - h.start { return h.start + value }
     if form == 0x10 && value > h.start && value < h.end { return value }
     std.u64.MAX
@@ -199,6 +258,11 @@ priv struct Entry {
     declaration: bool
     prototyped: bool
     has_location: bool
+    /// Where the first piece of a function in several of them starts. The highest number if that cannot be read.
+    piece: Option<u64> = .None
+    /// The type itself is in a type unit, or the name in another file.
+    in_type_unit: bool = false
+    named_elsewhere: bool = false
     has_linkage_name: bool
     bit_field: bool
     extent: u64 = 0
@@ -210,9 +274,14 @@ struct Unit {
     entries: Vec<Entry>
     indices: Map<u64, u64>
     aliases: Map<u64, u64>
+    /// Whether anything in it has a type. With `-g1` there are only names. Clang still calls the functions of a library
+    /// prototyped then, but none of the unit itself.
+    has_types: bool = false
+    /// The rest of it is in a file of its own.
+    is_split: bool = false
 }
 
-priv fn Reader.entry(mut r: Reader, s: Sections, mut h: Header, a: Abbrev, id: u64, next: u64) -> Option<Entry> {
+priv fn Reader.entry(mut r: Reader, s: Sections, mut h: Header, a: Abbrev, id: u64, next: u64, mut why: Skipped) -> Option<Entry> {
     let e = Entry { id, tag: a.tag, next, name: "", size: 0, encoding: 0, target: 0, origin: 0,
         pc: 0, offset: std.u64.MAX, declaration: false, prototyped: false, has_location: false,
         has_linkage_name: false, bit_field: false }
@@ -226,7 +295,12 @@ priv fn Reader.entry(mut r: Reader, s: Sections, mut h: Header, a: Abbrev, id: u
         if a.tag == 0x11 || a.tag == 0x3c {
             if attr.key == 0x72 && form == 0x17 { h.offsets_base = value }
             if attr.key == 0x73 && form == 0x17 { h.addr_base = value }
-            if attr.key == 0x13 && value != 1 && value != 2 && value != 0x0c && value != 0x1d && value != 0x2c { return .None }
+            if attr.key == 0x74 && form == 0x17 { h.lists_base = value }
+            if attr.key == 0x11 { h.low = (form, value) }
+            if attr.key == 0x13 && value != 1 && value != 2 && value != 0x0c && value != 0x1d && value != 0x2c {
+                why = match value { 0x04 | 0x19 | 0x1a | 0x21 | 0x2a | 0x2b | 0x3a => .CPlusPlus, 0x31 | 0x8001 => .Bare, _ => .Language }
+                return .None
+            }
             continue
         }
         if a.tag == 0x01 || a.tag == 0x21 {
@@ -245,26 +319,25 @@ priv fn Reader.entry(mut r: Reader, s: Sections, mut h: Header, a: Abbrev, id: u
             }
         }
         match attr.key {
-            0x03 => e.name = name_at(s, h, form, value)
+            0x03 => { e.name = name_at(s, h, form, value); e.named_elsewhere = form == 0x1d || form == 0x1f21 }
             0x0b => { if constant(form) { e.size = value } }
             0x0c | 0x0d | 0x6b => e.bit_field = true
             0x11 => {
                 e.has_location = true
-                if form == 1 { e.pc = value }
-                if form == 0x1b || (form >= 0x29 && form <= 0x2c) {
-                    e.pc = indexed(s.addresses, s.big, h, h.addr_base, value, true) ?? 0
-                }
+                e.pc = address_of(s, h, form, value) ?? 0
             }
-            0x31 | 0x47 => e.origin = reference(h, form, value)
+            0x31 | 0x47 => e.origin = reference(h, form, value, s.info.len())
             0x38 => e.offset = member_offset(r, form, value) ?? std.u64.MAX
-            0x12 | 0x52 | 0x55 => e.has_location = true // high_pc, entry_pc, ranges
+            0x12 | 0x52 => e.has_location = true // high_pc, entry_pc
+            0x55 => { e.has_location = true; e.piece = .Some(first_piece(s, h, form, value) ?? std.u64.MAX) } // ranges
             0x27 => e.prototyped = (form == 0x0c || form == 0x19) && value == 1
             0x3c => {
                 if (form != 0x0c && form != 0x19) || value > 1 { return .None }
                 e.declaration = value == 1
             }
             0x3e => { if constant(form) { e.encoding = value } }
-            0x49 => e.target = reference(h, form, value)
+            0x49 => e.target = reference(h, form, value, s.info.len())
+            0x69 => e.in_type_unit = true
             0x6e | 0x2007 => e.has_linkage_name = true
             _ => ()
         }
@@ -272,20 +345,25 @@ priv fn Reader.entry(mut r: Reader, s: Sections, mut h: Header, a: Abbrev, id: u
     .Some(e)
 }
 
-priv fn unit(s: Sections, start: u64, at: u64, width: u64, end: u64, mut work: u64) -> Option<Unit> {
+/// Without a result, `why` says what is in the way.
+priv fn unit(s: Sections, start: u64, at: u64, width: u64, end: u64, mut work: u64, mut why: Skipped) -> Option<Unit> {
+    why = .Damaged
     let r = Reader { bytes: s.info[0..end], at, big: s.big }
     let version = r.number(2)?
     let address_size: u64 = 0
     if version == 5 {
         let kind = r.number(1)?
-        if kind != 1 && kind != 3 { return .None }
+        if kind != 1 && kind != 3 {
+            if kind == 2 { why = .TypeUnit } else if kind >= 4 && kind <= 6 { why = .Split }
+            return .None
+        }
         address_size = r.number(1)?
-    } else if version < 2 || version > 4 { return .None }
+    } else if version < 2 || version > 4 { why = .Version; return .None }
     let table = r.number(width)?
     if version < 5 { address_size = r.number(1)? }
     if address_size != 4 && address_size != 8 { return .None }
-    let h = Header { version, start, end, width, address_size, offsets_base: 0, addr_base: 0 }
-    let codes = abbreviations(s, table, mut work)?
+    let h = Header { version, start, end, width, address_size, offsets_base: 0, addr_base: 0, low: (1, 0) }
+    let codes = abbreviations(s, table, mut work, mut why)?
     let u = Unit { address_size, entries: [], indices: Map.new(), aliases: Map.new() }
     let parents: Vec<u64> = []
     while r.at < end {
@@ -300,12 +378,14 @@ priv fn unit(s: Sections, start: u64, at: u64, width: u64, end: u64, mut work: u
             let a = codes.get_view(code)?
             if i == 0 && a.tag != 0x11 && a.tag != 0x3c { return .None }
             if i != 0 && (a.tag == 0x11 || a.tag == 0x3c) { return .None }
-            if i >= 262144 || parents.len() >= 128 || work < 16 + a.attrs.len() { return .None }
+            if i >= 262144 || parents.len() >= 128 || work < 16 + a.attrs.len() { why = .TooLarge; return .None }
             work -= 16 + a.attrs.len()
-            let e = r.entry(s, mut h, a, id, i + 1)?
+            let e = r.entry(s, mut h, a, id, i + 1, mut why)?
+            if i == 0 { for attr in a.attrs { if attr.key == 0x76 || attr.key == 0x2130 { u.is_split = true } } }
             if e.tag == 0x16 && e.target != 0 && !e.name.is_empty() && !u.aliases.contains(e.target) {
                 u.aliases.insert(e.target, i)
             }
+            if e.target != 0 || (e.tag == 0x2e && e.prototyped && !e.declaration) { u.has_types = true }
             u.indices.insert(id, i)
             u.entries.push(e)
             if a.children { parents.push(i) }
@@ -318,18 +398,37 @@ priv fn unit(s: Sections, start: u64, at: u64, width: u64, end: u64, mut work: u
     .None
 }
 
+fn count_units(bytes: [u8], big: bool) -> u64 {
+    let r = Reader { bytes, at: 0, big }
+    let count: u64 = 0
+    while r.length() is .Some((_, end)) {
+        if end != r.at { count += 1 }
+        r.at = end
+    }
+    count
+}
+
 priv fn decode(s: Sections, thumb: bool, is_code: u64 -> bool) -> Info {
     let out = Info { functions: Map.new(), records: Map.new(), declarations: Map.new() }
     let conflicts: Set<str> = Set.new()
     let r = Reader { bytes: s.info, at: 0, big: s.big }
     let work: u64 = 8_000_000
-    while r.at < r.bytes.len() && work >= 64 {
-        work -= 64
+    let why: Skipped = .Damaged
+    while r.at < r.bytes.len() {
         let start = r.at
-        let .Some((width, end)) = r.length() else { break }
-        if unit(s, start, r.at, width, end, mut work) is .Some(u) {
-            u.collect(thumb, is_code, mut out, mut conflicts, mut work)
+        let .Some((width, end)) = r.length() else {
+            // A few zeros can be filler, too.
+            if (for i in start..r.bytes.len() { if r.bytes[i] != 0 { break true } } else { false }) { out.skip(.Damaged) }
+            break
         }
+        // Zeros are filler.
+        if end == r.at { continue }
+        if work < 64 { out.skip(.TooLarge); r.at = end; continue }
+        work -= 64
+        if unit(s, start, r.at, width, end, mut work, mut why) is .Some(u) {
+            if u.is_split { out.skip(.Split) }
+            u.collect(thumb, is_code, mut out, mut conflicts, mut work)
+        } else { out.skip(why) }
         r.at = end
     }
     out
