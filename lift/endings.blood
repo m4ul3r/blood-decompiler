@@ -76,25 +76,67 @@ priv fn step_at(w: World, b: cfg.Block, k: u64) -> Step {
     if name == "nop" && b.insns[k].len == 1 { .Nothing } else if name == "call" { .Call } else { .Else }
 }
 
-/// Whether there is an instruction that does nothing right before some return. Without optimization, GCC marks the
-/// closing brace of a function without a result in that way. `return x` leads straight to the end. On 64-bit Windows,
-/// a call always has something between it and that end, so that unwinding knows where it is.
-priv fn ends_idle(w: World, g: cfg.Graph) -> bool {
-    for b in g.blocks {
-        if !(b.exit is .Return) { continue }
-        let count = b.count()
-        for k in 1..count {
-            if k > LONGEST_ENDING { break }
-            let at = count - 1 - k
-            match step_at(w, b, at) {
-                .Nothing => { if w.convention.style == .Windows && at > 0 && step_at(w, b, at - 1) == .Call { break }; return true }
-                .Call => break
-                .Else => ()
-            }
+/// What comes last before the end of a block, apart from what restores registers.
+@derive(Copy, Eq)
+priv enum Ending {
+    /// An instruction that does nothing.
+    Idle
+    Call
+    /// Neither, up to the start of the block.
+    Start
+    /// Neither, among as many instructions as were looked at.
+    Long
+}
+
+/// What the instructions before number `end` of `b` end with, looking at `most` of them.
+priv fn ending_before(w: World, b: cfg.Block, end: u64, most: u64) -> Ending {
+    for k in 1..=end {
+        if k > most { return .Long }
+        let at = end - k
+        match step_at(w, b, at) {
+            // On 64-bit Windows, a call always has something between it and the end, so that unwinding knows where it is.
+            // That says nothing about a result, either way.
+            .Nothing => return if w.convention.style == .Windows && at > 0 && step_at(w, b, at - 1) == .Call { .Long } else { .Idle }
+            .Call => return .Call
+            .Else => ()
         }
+    }
+    .Start
+}
+
+/// The most instructions that check the stack protector, without the jump at their end.
+priv const LONGEST_CHECK: u64 = 8
+
+/// The block that chooses between the return in `b` and a call that never comes back, as the check of the stack protector
+/// does. That check comes after everything else, so the end of the function's body is in there.
+priv fn check_before(g: cfg.Graph, b: cfg.Block) -> Option<u64> {
+    for k in 0..g.blocks.len() {
+        let .Branch { taken, next, .. } = g.blocks[k].exit else { continue }
+        let other = if taken == b.start { next } else if next == b.start { taken } else { continue }
+        if g.index.get_cloned(other) is .Some(o) && g.blocks[o].exit is .Stop && g.blocks[o].count() == 1 { return .Some(k) }
+    }
+    .None
+}
+
+/// Whether some return of the function comes after this `ending`, with nothing else that the source has in between.
+priv fn ends_with(w: World, g: cfg.Graph, ending: Ending) -> bool {
+    let looks_through = w.knows_leftovers()
+    for b in g.blocks {
+        if !(b.exit is .Return) || b.count() == 0 { continue }
+        let last = ending_before(w, b, b.count() - 1, LONGEST_ENDING)
+        if last == .Start && looks_through && check_before(g, b) is .Some(k) && g.blocks[k].count() > 0 { last = ending_before(w, g.blocks[k], g.blocks[k].count() - 1, LONGEST_CHECK) }
+        if last == ending { return true }
     }
     false
 }
+
+/// Whether there is an instruction that does nothing right before some return. Without optimization, GCC marks the
+/// closing brace of a function without a result in that way. `return x` leads straight to the end.
+fn ends_idle(w: World, g: cfg.Graph) -> bool { ends_with(w, g, .Idle) }
+
+/// Whether some return comes right after a call, and no jump leads to anything in between. Where GCC marks the end of
+/// functions without a result, this one has `return f()`.
+fn ends_in_call(w: World, g: cfg.Graph) -> bool { w.knows_leftovers() && ends_with(w, g, .Call) }
 
 /// `kind`, unless what is in the registers for results when the function returns is only left over from something
 /// else, although it could be a result. Callers that use it know better.
@@ -103,7 +145,10 @@ fn World.without_leftovers(w: World, lifted: Lifted, kind: abi.Kind, int: Candid
     if kind == .Void || w.is_exact || lifted.leaves[FIRST_WORD] || lifted.leaves[FIRST_NUMBER] { return kind }
     if w.results.contains(entry) || w.pairs.contains(entry) || w.float_results.contains(entry) || w.label(entry) == "main" { return kind }
     if lifted.ends_empty { return .Void }
-    if kind.is_float() || !w.leaves_nothing(lifted, int) { return kind }
+    if lifted.returns_call { return kind }
+    // A number that no instruction put there for the caller, and no caller has anywhere after the call.
+    if kind.is_float() { return if !w.knows_leftovers() || w.float_looks.contains(entry) || w.may_look(entry, 0) { kind } else { .Void } }
+    if !w.leaves_nothing(lifted, int) { return kind }
     if float.computed && float.any_dedicated && !float.missing { float.kind } else { .Void }
 }
 
@@ -136,14 +181,20 @@ priv fn World.leaves_nothing(w: World, lifted: Lifted, c: Candidate) -> bool {
     if is_call && w.only_asks(lifted.f, c.values) { return false }
     // Some path puts nothing there.
     if c.is_lost { return true }
-    if is_fixed { return false }
-    // All of it had a purpose before. `return f()` looks the same as `f()` at the end, and `return *p = x` the same
-    // as `*p = x`, so only callers can tell: there are some, and none of them uses it.
-    if !w.callers.contains(entry) || !w.sees_callers(entry) { return false }
-    // On ARM, compilers turn to the register for results last, so a value there may be meant to be one. That is, if
-    // no path leaves the first argument there.
-    is_call || c.missing || ((w.image.machine == .X86 || w.image.machine == .I386) && !is_kept_for_return(lifted, c.values))
+    // A number is meant to be there if nothing read it. Any other write would show as much, but on x86 a zero can also
+    // be there to hide what was in the register. See `Lifter.end_x86`.
+    if is_fixed && (lifted.leaves_zero || !w.knows_leftovers()) { return false }
+    let is_x86 = w.image.machine == .X86 || w.image.machine == .I386
+    // All of it had a purpose before. `return f()` looks the same as `f()` at the end, and `return *p = x` the same as
+    // `*p = x`, so only callers can tell: all of them are known, none uses it, and some let it go.
+    if w.may_look(entry, 0) { return false }
+    // Optimizing compilers for x86 compare with memory directly, unless they want the value in a register, too.
+    is_call || c.missing || w.image.machine == .Arm64 || (is_x86 && !is_kept_for_return(lifted, c.values))
 }
+
+/// Whether the rules for what is only left over in a register were checked against the source of programs for this
+/// machine: numbers, and what is in the register for results by the way.
+priv fn World.knows_leftovers(w: World) -> bool { w.image.machine == .X86 || w.image.machine == .Arm64 }
 
 /// Whether one of `values` comes from a library function that only reads, and nothing here looks at it. Nobody asks for
 /// something like that without handing it on.
