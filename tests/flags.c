@@ -30,7 +30,10 @@ SCAN(zeros_or_64, "movl $127,%eax", "bsrq %rdi,%rax", "xorl $63,%eax")
 SCAN(width_of, "movl $63,%eax", "bsrl %edi,%eax", "xorl $-32,%eax\n addl $33,%eax")
 SCAN(lowest_or_32, "movl $32,%eax", "bsfl %edi,%eax", "")
 SCAN(lowest_or, "movq %rsi,%rax", "bsfq %rdi,%rax", "")
+// As rustc does with opt-level=z: the answer is loaded once, before the loop.
+SCAN(zeros_of_four, "xorl %edx,%edx\n movl $4,%esi\n pushq $63\n popq %rcx\n1: movl %ecx,%eax", "bsrl %edi,%eax", "xorl $31,%eax\n leal (%rdx,%rdx,2),%edx\n addl %eax,%edx\n shrl $9,%edi\n decl %esi\n jne 1b\n movl %edx,%eax")
 #else
+unsigned zeros_of_four(unsigned x) { unsigned n = 0; for (int k = 0; k < 4; k++) { n = n * 3 + (x ? __builtin_clz(x) : 32); x >>= 9; } return n; }
 int zeros_or_32(unsigned x) { return x ? __builtin_clz(x) : 32; }
 int zeros_or_64(unsigned long long x) { return x ? __builtin_clzll(x) : 64; }
 int width_of(unsigned x) { return x ? 32 - __builtin_clz(x) : 0; }
@@ -47,6 +50,8 @@ int width_of(unsigned x);
 int lowest_or_32(unsigned x);
 //@ i64 lowest_or u64 i64
 int64_t lowest_or(unsigned long long x, int64_t other);
+//@ u32 zeros_of_four u32
+unsigned zeros_of_four(unsigned x);
 //@ i32 sums_places u64
 int sums_places(unsigned long long x) { int n = 0; while (x) { n += __builtin_ctzll(x); x &= x - 1; } return n; }
 //@ i32 bits_until_empty u32
