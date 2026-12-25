@@ -238,7 +238,8 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, from: u64, is_beyond: bo
     // Parameters with a name may have taken some of it already.
     let k = l.stack_used
     let first = k
-    let is_set = l.outgoing.words.contains((l.block, start + k.to_i64() * word))
+    // A push that only moves the stack pointer fills no register.
+    let is_set = l.outgoing.words.contains((l.block, start + k.to_i64() * word)) && !l.is_room(sp, k, start + k.to_i64() * word, w.is_exact, call.certain < c.int_count)
     // A structure of two words goes there when only one register is left, and takes that one away as well.
     let is_split = is_set && call.args.len() + 1 == c.int_count && call.certain + 1 >= c.int_count && l.outgoing.words.contains((l.block, start + (k + 1).to_i64() * word))
     if is_split { call.args.push(l.f.undef(c.word)) }
@@ -335,6 +336,30 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, from: u64, is_beyond: bo
     }
 }
 
+/// Whether word `k` on the stack, at `place`, holds nothing that this function can pass to a call: pushing whatever
+/// is in some register is a short way to move the stack pointer. Output for reading takes one path on which that is
+/// so as enough, and if `may_be_idle`, also a register that was read before the push.
+priv fn Lifter.is_room(mut l: Lifter, sp: u32, k: u64, place: i64, is_exact: bool, may_be_idle: bool) -> bool {
+    let unread = l.unread
+    let at = l.above(sp, k)
+    let value = l.load(at, l.convention.word)
+    l.unread = unread
+    if is_exact { return l.is_unset(value) }
+    let idle = if may_be_idle && !l.refilled.contains(place) { l.idle.get_cloned(place) ?? ir.NONE } else { ir.NONE }
+    // Nothing else is ever stored there.
+    if idle != ir.NONE && !l.outgoing.reused.contains(place) { return true }
+    let work: Vec<u32> = [value]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let id = l.f.resolve(raw)
+        if !seen.insert(id) { continue }
+        if l.is_unset(id) || (idle != ir.NONE && id == l.f.resolve(idle)) { return true }
+        let n = l.f.nodes[id]
+        if n.op == .Phi { for a in l.f.phis[n.imm].args { work.push(a) } }
+    }
+    false
+}
+
 /// Whether `value` is nothing that this function can pass to a call.
 fn Lifter.is_unset(l: Lifter, value: u32) -> bool {
     let v = l.f.node(value)
@@ -425,13 +450,41 @@ priv fn ir.Func.forget_placed_results(mut f: ir.Func) {
 
 /// An untouched register followed only by values already needed elsewhere
 /// is not proof of a longer call. Retain anything computed just for this call.
-priv fn unused_suffix(c: abi.Convention, f: ir.Func, users: Vec<Vec<u32>>, args: Vec<u32>, start: u64) -> bool {
+priv fn unused_suffix(f: ir.Func, users: Vec<Vec<u32>>, args: Vec<u32>, held: Vec<u32>, start: u64) -> bool {
     for k in start..args.len() {
-        let id = f.resolve(args[k])
-        if is_untouched(c, f, id, k) { continue }
-        if !has_certain_use(f, users, f.bare(id)) { return false }
+        if held[k] != ir.NONE { continue }
+        if !has_certain_use(f, users, f.bare(args[k])) { return false }
     }
     true
+}
+
+/// The value that the function was called with in argument register `k`, if a call that takes `id` from there
+/// can still find it, and nothing that the function made for a call. `NONE` otherwise.
+///
+/// Where ways through the function meet, that is so if one of them leaves the register alone and each of the others
+/// has put something there that it needs for itself. A constant or what another call returned may be an argument.
+priv fn held_input(c: abi.Convention, f: ir.Func, users: Vec<Vec<u32>>, id: u32, k: u64, is_exact: bool) -> u32 {
+    if k >= c.int_count { return ir.NONE }
+    let first = f.resolve(id)
+    if is_untouched(c, f, first, k) { return first }
+    if is_exact || f.nodes[first].op != .Phi { return ir.NONE }
+    let found = ir.NONE
+    let work: Vec<u32> = [first]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        if n.op == .Input { if n.imm == c.ints[k].to_u64() { found = at; continue }; return ir.NONE }
+        if n.op == .Undef { return ir.NONE }
+        // The same node stands for all uses of a constant.
+        if n.op != .Const && n.op != .Address && at != first && has_certain_use(f, users, at) { continue }
+        if n.op == .Phi { for a in f.phis[n.imm].args { work.push(a) }; continue }
+        // The code may only read a part of what it put there. A part of what the function was called with has been moved.
+        if (n.op != .Zext && n.op != .Trunc) || f.node(n.a).op == .Input { return ir.NONE }
+        work.push(n.a)
+    }
+    found
 }
 
 /// Only a disproven input can be padding at the end of an aligned SysV
@@ -468,6 +521,8 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, is_pair: bool) -> Tri
         f.forget_placed_results()
     }
     let full: Vec<Vec<u32>> = []
+    // For each argument, what `held_input` found.
+    let inputs: Vec<Vec<u32>> = []
     for c in 0..f.calls.len() {
         if !w.is_exact {
             for k in 0..std.num.min(f.calls[c].registers.len(), f.calls[c].args.len()) {
@@ -485,13 +540,14 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, is_pair: bool) -> Tri
             }
         }
         full.push(f.calls[c].args.clone())
+        let held = [held_input(w.convention, f, users, f.calls[c].args[k], k, w.is_exact) for k in 0..f.calls[c].args.len()]
         let keep = f.calls[c].certain
         for k in keep..f.calls[c].args.len() {
             let id = f.resolve(f.calls[c].args[k])
             if !w.is_defined(f, id, !w.convention.is_high(k)) { break }
-            if !is_untouched(w.convention, f, id, k) { keep = k + 1; continue }
+            if held[k] == ir.NONE { keep = k + 1; continue }
             if !w.is_exact && k + 1 < f.calls[c].args.len() && !has_certain_use(f, users, id)
-                && unused_suffix(w.convention, f, users, f.calls[c].args, k + 1) {
+                && unused_suffix(f, users, f.calls[c].args, held, k + 1) {
                 if k >= given { break }
                 // With no known callers, 'given' includes every input. When
                 // the first caller arrives this decision has to be revisited.
@@ -499,6 +555,7 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, is_pair: bool) -> Tri
             }
         }
         f.calls[c].args.truncate(keep)
+        inputs.push(held)
         // A range check may forward the incoming float on one edge and clamp it on
         // another. Its producer is then neither a fresh write here nor a float op.
         if !w.is_exact {
@@ -535,13 +592,13 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, is_pair: bool) -> Tri
     }
     for c in 0..f.calls.len() {
         for k in f.calls[c].args.len()..full[c].len() {
-            let id = f.resolve(full[c][k])
-            if !is_untouched(w.convention, f, id, k) || (!live[id] && k >= given) { break }
+            let input = inputs[c][k]
+            if input == ir.NONE || (!live[input] && k >= given) { break }
             // Unknown imports don't prove that all the caller's registers hold arguments.
-            if !w.is_exact && !live[id] && f.calls[c].certain > 0 && !w.given.contains(f.blocks[0].addr)
+            if !w.is_exact && !live[input] && f.calls[c].certain > 0 && !w.given.contains(f.blocks[0].addr)
                 && f.calls[c].callee is .Direct(to) && w.image.extern_at(to).is_some() && !(w.signature(to) is .Some(s) && !s.open) { break }
-            if !live[id] { out.trusted = true }
-            f.calls[c].args.push(id)
+            if !live[input] { out.trusted = true }
+            f.calls[c].args.push(f.resolve(full[c][k]))
         }
         if f.calls[c].args.len() < full[c].len() { out.dropped = true }
     }
