@@ -86,6 +86,8 @@ pub struct Graph {
     pub index: Map<u64, u32>
     /// What the analysis could not follow, for the reader.
     pub problems: Vec<str>
+    /// Where code goes on in the next function without a jump: the blocks that `Graph.run_on` has added.
+    pub run_ons: Vec<u64> = []
 }
 
 /// What is known about the indirect jumps of a function.
@@ -160,14 +162,16 @@ priv fn telling_name(im: elf.Image, target: u64) -> Option<view str> {
     if is_reserved(s.name) { .Some(s.name) } else { .None }
 }
 
-/// Whether a call of `target` never comes back. `stops` has the functions of the image whose code shows that. A name
-/// only says so about a function of another file, or if it is reserved: a program can have an `err` of its own.
-priv fn never_returns(im: elf.Image, stops: Set<u64>, target: u64) -> bool {
-    if stops.contains(im.target_of(target)) { return true }
+/// Whether the name of `target` says that a call of it never comes back. It only does for a function of another file, or
+/// if it is reserved: a program can have an `err` of its own.
+priv fn ends_by_name(im: elf.Image, target: u64) -> bool {
     let .Some(name) = telling_name(im, target) else { return false }
     // The second kind are the C++ library's throw helpers.
     is_no_return(name) || (name.starts_with("_ZSt") && name.contains("__throw_"))
 }
+
+/// Whether a call of `target` never comes back. `stops` has the functions of the image whose code shows that.
+pub fn never_returns(im: elf.Image, stops: Set<u64>, target: u64) -> bool { stops.contains(im.target_of(target)) || ends_by_name(im, target) }
 
 /// The import a `call [rip + slot]` goes to.
 pub fn import_slot(im: elf.Image, i: x86.Insn) -> Option<view str> {
@@ -190,23 +194,60 @@ priv fn ends_in_call(t: x86.Tables, insns: Vec<x86.Insn>) -> bool {
     k > 0 && t.name(insns[k - 1].name) == "call"
 }
 
-/// The address behind the last instruction of a block for x86 or ARM64 that has one.
+/// The address behind the last instruction of a block that has one, for any machine but MIPS.
 priv fn Block.after(b: Block) -> u64 {
-    if b.words.len() > 0 { b.words[b.words.len() - 1].addr + 4 } else { b.insns[b.insns.len() - 1].end() }
+    if b.words.len() > 0 { return b.words[b.words.len() - 1].addr + 4 }
+    if b.narrow.len() > 0 { b.narrow[b.narrow.len() - 1].end() } else { b.insns[b.insns.len() - 1].end() }
 }
 
-/// Deals with the blocks of `g` whose code runs past the end of the function. Hand-written code runs into the function
-/// that comes next instead of jumping there, so that is a jump for `tails`. Anything else gets a note, unless an
-/// instruction in `bad` is what comes next: that has one already.
-fn Graph.close_ends(mut g: Graph, im: elf.Image, bad: Set<u64>, mut tails: Set<u64>) {
+/// The address behind the instruction at `at` if that one does nothing, as those that fill the space up to the next
+/// function. `int3` does so, too, but nothing gets past it. `is_thumb` is for 32-bit ARM, where no function shows the
+/// mode of what is between two of them.
+priv fn behind_filler(im: elf.Image, t: x86.Tables, at: u64, is_thumb: bool) -> Option<u64> {
+    match im.machine {
+        .X86 | .I386 => {
+            let i = (try x86.decode(t, im.bytes_at(at)?, 0, at)).ok()?
+            if is_filler(t, i) && t.name(i.name) != "int3" { .Some(i.end()) } else { .None }
+        }
+        .Arm64 => if word_at(im, at)?.word == 0xd503_201f { .Some(at + 4) } else { .None }
+        .Arm32 => { let i = arm32.decode(im.bytes_at(at)?, 0, at, is_thumb, 0)?; if fills_space(i) { .Some(i.end()) } else { .None } }
+        .Mips32 => .None
+    }
+}
+
+/// The function that code gets to which goes on at `at`, where nothing but filler comes before it.
+priv fn runs_into(im: elf.Image, t: x86.Tables, at: u64) -> Option<u64> {
+    let to = at
+    let is_thumb = im.machine == .Arm32 && im.mode_at(at - 1) == .Thumb
+    loop {
+        if im.function_at(to) is .Some(f) { return if f.addr == to && !f.is_part { .Some(to) } else { .None } }
+        to = behind_filler(im, t, to, is_thumb)?
+    }
+}
+
+/// Gives the code at `at`, behind the end of the function, a block if it only leads into the next function. Hand-written
+/// code runs into that instead of jumping there. Returns whether there is one. On Windows, most of what looks like this
+/// is one function: the unwind tables list its parts as if each were one.
+fn Graph.run_on(mut g: Graph, im: elf.Image, t: x86.Tables, at: u64) -> bool {
+    if g.index.contains(at) { return true }
+    if im.format == .Pe { return false }
+    let .Some(to) = runs_into(im, t, at) else { return false }
+    g.index.insert(at, g.blocks.len().to_u32())
+    g.blocks.push(Block { start: at, insns: [], words: [], narrow: [], exit: .Tail(to) })
+    g.run_ons.push(at)
+    true
+}
+
+/// Deals with the blocks of `g` whose code runs past the end of the function. If it does not run into the next one, it
+/// gets a note, unless an instruction in `bad` is what comes next: that has one already.
+fn Graph.close_ends(mut g: Graph, im: elf.Image, t: x86.Tables, bad: Set<u64>) {
     for k in 0..g.blocks.len() {
         if !g.blocks[k].is_open || g.blocks[k].count() == 0 { continue }
-        let to = g.blocks[k].after()
-        if bad.contains(to) { continue }
-        if im.function_at(to) is .Some(next) && next.addr == to && !next.is_part {
-            g.blocks[k].exit = .Next(to)
+        let at = g.blocks[k].after()
+        if bad.contains(at) { continue }
+        if g.run_on(im, t, at) {
+            g.blocks[k].exit = .Next(at)
             g.blocks[k].is_open = false
-            tails.insert(to)
         } else {
             g.problems.push("the code at 0x${elf.hex(g.blocks[k].last_addr())} runs past the end of the function")
         }
@@ -245,28 +286,38 @@ priv fn follow(mut w: Walk, im: elf.Image, f: elf.Function, target: u64) -> bool
 /// Builds the graph of `f`.
 pub fn build(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hints: Hints) -> Graph {
     let g = trace(im, t, f, stops, hints)
-    g.close_branches()
+    g.close_branches(im, t)
     g
 }
 
 /// Gives each side of a branch that leaves the code of the function a block, which just ends there. That happens if the
 /// end of the function is not known for sure. The other side stays as it is.
-fn Graph.close_branches(mut g: Graph) {
+fn Graph.close_branches(mut g: Graph, im: elf.Image, t: x86.Tables) {
     let missing: Vec<u64> = []
     for b in g.blocks {
         let .Branch { taken, next, .. } = b.exit else { continue }
         for to in [taken, next] { if !g.index.contains(to) && !missing.contains(to) { missing.push(to) } }
     }
     for to in missing {
+        if g.run_on(im, t, to) { continue }
         g.index.insert(to, g.blocks.len().to_u32())
-        g.blocks.push(Block { start: to, insns: [], words: [], narrow: [], exit: .Stop, is_open: true })
-        g.problems.push("the code goes on at 0x${elf.hex(to)}, outside of this function")
+        g.blocks.push(Block { start: to, insns: [], words: [], narrow: [], exit: .Stop })
+        g.lose(to)
     }
 }
 
+/// Ends the way through `g` that leads to the block at `to`, because what comes there is no part of the function and
+/// nothing that it could jump to.
+pub fn Graph.lose(mut g: Graph, to: u64) {
+    let .Some(k) = g.index.get_cloned(to) else { return }
+    g.blocks[k].exit = .Stop
+    g.blocks[k].is_open = true
+    g.problems.push("the code goes on at 0x${elf.hex(to)}, outside of this function")
+}
+
 priv fn trace(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hints: Hints) -> Graph {
-    if im.machine == .Arm64 { return build_arm64(im, f, stops, hints) }
-    if im.machine == .Arm32 { return build_arm32(im, f, stops, hints) }
+    if im.machine == .Arm64 { return build_arm64(im, t, f, stops, hints) }
+    if im.machine == .Arm32 { return build_arm32(im, t, f, stops, hints) }
     if im.machine == .Mips32 { return build_mips(im, f, stops, hints) }
     let w = Walk {
         insns: Map.new(), leaders: Set.new(), pending: [f.addr], ranges: [(f.addr, f.addr + f.size)], bad: Set.new(), ends: Map.new(),
@@ -331,7 +382,7 @@ priv fn trace(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hi
         g.index.insert(start, g.blocks.len().to_u32())
         g.blocks.push(collect(im, t, w, stops, hints, start))
     }
-    g.close_ends(im, w.bad, mut tails)
+    g.close_ends(im, t, w.bad)
     add_handlers(mut g)
     // A conditional jump to another function becomes a branch to a block that only tail-calls it.
     for to in tails.items_view() {

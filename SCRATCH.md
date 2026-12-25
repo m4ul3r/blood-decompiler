@@ -273,7 +273,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
   into the same function, and a note says so.
 - A function never returns only if every way through its lifted code provably ends: in a call of something that never
-  returns, in an instruction that stops (`hlt`, `ud2`, `brk`, and for x86-64 the system calls `exit`, `exit_group` and
+  returns, in a jump to one, in an instruction that stops (`hlt`, `ud2`, `brk`, and for x86-64 the system calls `exit`, `exit_group` and
   `rt_sigreturn`), or in a loop without a way out (`lift.returns`, `World.stops`). A way out through code that was not
   lifted may return: a jump that nobody could follow, an instruction that cannot be decoded, a branch or a case of a
   switch that leads out of what the function has (`cfg.Block.is_open`, `lift.leaves_lifted`). To take such a function
@@ -283,9 +283,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   also for those of the C library in a program that is linked statically. Names that C reserves (`__stack_chk_fail`,
   `_Unwind_Resume`) are the exception: compilers call these themselves and rely on what they do, and
   `_Unwind_Resume` returns as far as its code shows.
-- Code that runs past the end of its function into the start of the next one jumps there (`Graph.close_ends`), as
-  hand-written libraries do it: `strcasecmp` of glibc runs into `strcasecmp_l`. If it runs into anything else, a note
-  says so. A call as the last instruction, apart from filler, never returns: a compiler does not let code run into
+- Code that runs past the end of its function into the start of the next one, or only into filler before that, jumps
+  there (`Graph.run_on`), as hand-written libraries do it: `strcasecmp` of glibc runs into `strcasecmp_l`. The same
+  goes for the way past a test at the very end. That only holds with the stack as it was on entry
+  (`World.check_run_ons`), and not on Windows, where the unwind tables list the parts of a function as if each were
+  one. If it runs into anything else, a note says so. A call as the last instruction, apart from filler, never returns: a compiler does not let code run into
   whatever comes next.
 - To take something else for a function cuts the one around it in two, which is worse than to miss one. For
   `cfg/discover`, only calls, the startup code and what the file says are certain. Any other address is judged by what
@@ -452,9 +454,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - In a program that is linked statically, `error(1, ...)` of the C library counts as a call that returns: its code only
   ends the program for some arguments. A call of a weak function that the program does not have (`call 0`) counts as an
   instruction that cannot be decoded, so `__libc_start_main` and `__run_exit_handlers` may return there as far as the
-  tool knows. On 32-bit ARM and MIPS, code that stops at an instruction that cannot be decoded still counts as an end
-  (`collect_arm32`, `collect_mips`), and the search for functions still takes any symbol called `abort` or `err` for
-  one that never returns (`cfg/discover`, `read_code_arm64`).
+  tool knows. On MIPS, code that stops at an instruction that cannot be decoded or at the end of the function still
+  counts as an end (`collect_mips`). Hand-written code whose last instruction is a call that does come back, so that it
+  runs into the next function behind it, ends at the call without a note.
 - Statically linked programs do not rebuild: calls of the functions that their startup code picks (`memcpy` and others
   with several versions) go through `.plt` entries that the unit does not define.
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.

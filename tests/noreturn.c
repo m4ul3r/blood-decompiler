@@ -37,23 +37,45 @@ KEEP i64 after_error(i64 a, i64 *where) {
     return where[0] * a + where[1] - errors;
 }
 
-// One symbol that runs into the next, as hand-written libraries have it: `add_slow` goes on in `add_fast`.
+// One symbol that runs into the next, as hand-written libraries have it: `add_slow` goes on in `add_fast`, and
+// `twice_more` in `twice`, with filler between them that belongs to neither.
 #if defined(__x86_64__)
 __asm__(".text\n.globl add_slow\n.type add_slow,%function\nadd_slow:\n lea 1(%rdi),%rdi\n.size add_slow,.-add_slow\n"
-        ".globl add_fast\n.type add_fast,%function\nadd_fast:\n lea (%rdi,%rsi),%rax\n ret\n.size add_fast,.-add_fast\n");
+        ".globl add_fast\n.type add_fast,%function\nadd_fast:\n lea (%rdi,%rsi),%rax\n ret\n.size add_fast,.-add_fast\n"
+        ".globl twice_more\n.type twice_more,%function\ntwice_more:\n add %rsi,%rdi\n.size twice_more,.-twice_more\n .p2align 5\n"
+        ".globl twice\n.type twice,%function\ntwice:\n lea (%rdi,%rdi),%rax\n ret\n.size twice,.-twice\n");
 #elif defined(__aarch64__)
 __asm__(".text\n.globl add_slow\n.type add_slow,%function\nadd_slow:\n add x0, x0, #1\n.size add_slow,.-add_slow\n"
-        ".globl add_fast\n.type add_fast,%function\nadd_fast:\n add x0, x0, x1\n ret\n.size add_fast,.-add_fast\n");
+        ".globl add_fast\n.type add_fast,%function\nadd_fast:\n add x0, x0, x1\n ret\n.size add_fast,.-add_fast\n"
+        ".globl twice_more\n.type twice_more,%function\ntwice_more:\n add x0, x0, x1\n.size twice_more,.-twice_more\n .p2align 5\n"
+        ".globl twice\n.type twice,%function\ntwice:\n add x0, x0, x0\n ret\n.size twice,.-twice\n");
+#elif defined(__arm__)
+#ifdef __thumb__
+#define MODE ".thumb\n"
+#else
+#define MODE ".arm\n"
+#endif
+__asm__(".text\n.syntax unified\n.p2align 2\n" MODE ".globl add_slow\n.type add_slow,%function\nadd_slow:\n adds r0, r0, #1\n adc r1, r1, #0\n.size add_slow,.-add_slow\n"
+        ".globl add_fast\n.type add_fast,%function\nadd_fast:\n adds r0, r0, r2\n adc r1, r1, r3\n bx lr\n.size add_fast,.-add_fast\n .p2align 2\n"
+        ".globl twice_more\n.type twice_more,%function\ntwice_more:\n adds r0, r0, r2\n adc r1, r1, r3\n.size twice_more,.-twice_more\n .p2align 5\n"
+        ".globl twice\n.type twice,%function\ntwice:\n adds r0, r0, r0\n adc r1, r1, r1\n bx lr\n.size twice,.-twice\n");
 #else
 KEEP i64 add_fast(i64 a, i64 b) { return a + b; }
 KEEP i64 add_slow(i64 a, i64 b) { return add_fast(a + 1, b); }
+KEEP i64 twice(i64 a) { return a + a; }
+KEEP i64 twice_more(i64 a, i64 b) { return twice(a + b); }
 #endif
 i64 add_slow(i64 a, i64 b);
 i64 add_fast(i64 a, i64 b);
+i64 twice(i64 a);
+i64 twice_more(i64 a, i64 b);
 //@ i64 uses_slow i64 i64 i64
 KEEP i64 uses_slow(i64 a, i64 b, i64 c) { return add_slow(a, b) * 3 + c; }
 //@ i64 uses_fast i64 i64 i64
 KEEP i64 uses_fast(i64 a, i64 b, i64 c) { return add_fast(a, b) * 3 + c; }
+
+//@ i64 uses_twice i64 i64 i64
+KEEP i64 uses_twice(i64 a, i64 b, i64 c) { return twice_more(a, b) * 5 - twice(c); }
 
 // What really ends the program still does: the C library's functions, and one of the program that only calls them.
 //@ i64 after_abort i64 i64
