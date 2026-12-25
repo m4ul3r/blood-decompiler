@@ -177,6 +177,126 @@ int32_t far_cases(int32_t k, int32_t a) {
     }
 }
 
+// A large structure that is copied to the stack for each call, and whose address the callee passes on.
+struct settings { int32_t words[50]; };
+static __attribute__((noinline)) int64_t all_settings(const struct settings *s) {
+    int64_t sum = 0;
+    for (int32_t i = 0; i < 50; i++) sum = sum * 31 + s->words[i];
+    return sum;
+}
+static __attribute__((noinline)) int64_t with_settings(int32_t a, const char *b, int32_t c, struct settings s) {
+    int64_t sum = all_settings(&s);
+    return s.words[42] ? sum * a + *b : sum + c;
+}
+//@ i64 structure_by_value i32* i32
+int64_t structure_by_value(const int32_t *p, int32_t k) {
+    struct settings s;
+    for (int32_t i = 0; i < 50; i++) s.words[i] = p[i & 15] + i;
+    int64_t sum = with_settings(k, "x", 3, s);
+    s.words[42] = 0;
+    return sum - with_settings(k, "y", 5, s);
+}
+
+// Nothing shows what the function behind a pointer takes.
+static int32_t from_settings(struct settings s, int32_t k) { return s.words[k & 31] * 3 + s.words[49] - k; }
+static int32_t (*volatile behind)(struct settings, int32_t) = from_settings;
+//@ i32 structure_to_pointer i32* i32
+int32_t structure_to_pointer(const int32_t *p, int32_t k) {
+    struct settings s;
+    for (int32_t i = 0; i < 50; i++) s.words[i] = p[i & 15] - i;
+    return behind(s, k);
+}
+
+// Only the caller shows that `wraps` has arguments on the stack, with a word between them that nobody sets.
+typedef int64_t (*taker)(int64_t, int64_t, int32_t, int64_t);
+static int64_t takes_four(int64_t a, int64_t b, int32_t c, int64_t d) { return a * 3 - b + c * 5 + (d >> 1); }
+static volatile taker next_taker = takes_four;
+static __attribute__((noinline)) int64_t wraps(int64_t a, int64_t b, int32_t c, int64_t d) { return next_taker(a, b, c, d); }
+//@ i64 calls_wrapper i32 i64 i64
+int64_t calls_wrapper(int32_t i, int64_t a, int64_t b) { return wraps(a, b, i, a ^ b) + 1; }
+
+// Clang keeps the place for the arguments of the inner call on the stack without optimization.
+typedef int64_t (*large_taker)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t *, int64_t, int32_t);
+static int64_t takes_nine(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t *g, int64_t h, int32_t i) {
+    return a - b + c - d + e - f + *g * 3 - h + i;
+}
+static volatile large_taker next_large = takes_nine;
+static __attribute__((noinline)) int64_t hands_over(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t *g, int64_t h, int32_t i) {
+    if (*g < h) {
+        do {
+            if (a > 9) return takes_nine(i, h, a, b, c, d, g, e, 1);
+            *g += 1 + (i & 7);
+            a += *g & 1;
+        } while (*g < h);
+    }
+    return next_large(a, b, c, d, e, f, g, h, i);
+}
+//@ i64 calls_through i32 i64 i64
+int64_t calls_through(int32_t i, int64_t a, int64_t b) {
+    int64_t g = i & 15;
+    return hands_over(a & 7, b, a, a ^ b, b - 1, a + 2, &g, (b & 31) + 3, i) + g;
+}
+
+// Several calls that share their last instructions, which pass different things in the same place on the stack.
+static __attribute__((noinline)) int64_t gather(const char *kinds, ...) {
+    va_list list;
+    va_start(list, kinds);
+    int64_t sum = 0;
+    for (; *kinds; kinds++) sum = sum * 31 + (*kinds == 'd' ? (int64_t)(va_arg(list, double) * 16) : *kinds == 'p' ? *va_arg(list, int64_t *) : va_arg(list, int64_t));
+    va_end(list);
+    return sum;
+}
+//@ i64 shared_call i32 i64 i32
+int64_t shared_call(int32_t k, int64_t a, int32_t n) {
+    int64_t there = a ^ 0x1234567890abcdef;
+    double d = n * 0.25;
+    switch (k & 3) {
+    case 0: return gather("iiidp", (int64_t)1, (int64_t)2, a, d, &there) + there;
+    case 1: return gather("iiiip", (int64_t)1, (int64_t)2, a, a + 1, &there) + there;
+    case 2: return gather("iiiiip", (int64_t)1, (int64_t)2, a, a + 1, a - 1, &there) + there;
+    default: return gather("iiiipp", (int64_t)1, (int64_t)2, a, a * 7, &there, &there) + there;
+    }
+}
+
+static __attribute__((noinline)) int64_t eight_values(const int32_t *v, int32_t n, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h) {
+    int64_t sum = c - d + e - f + g * 3 - h;
+    for (int32_t i = 0; i < n; i++) sum = sum * 5 + v[i];
+    return sum;
+}
+
+// The arguments on the stack are below an array whose size is only known at run time.
+//@ i64 below_array i32 i32*
+int64_t below_array(int32_t n, const int32_t *p) {
+    int32_t size = (n & 15) + 1;
+    int32_t own[size];
+    for (int32_t i = 0; i < size; i++) own[i] = p[i] ^ n;
+    return eight_values(own, size, n, p[0], p[1], p[2], p[3], n + 1) + own[size - 1];
+}
+
+static __attribute__((noinline)) uint64_t both_words(uint32_t a, uint32_t b) {
+    return ((uint64_t)b << 32 | (a ^ 0x5a5a)) & 0x3fffffff3fffffff;
+}
+
+// What a call leaves in r0 and r1 goes into one register for numbers, in either order or only in part.
+//@ f64 halves_in_order u32 u32
+double halves_in_order(uint32_t a, uint32_t b) {
+    union { uint64_t n; double d; } x = { both_words(a, b) };
+    return x.d;
+}
+
+//@ f64 halves_swapped u32 u32
+double halves_swapped(uint32_t a, uint32_t b) {
+    uint64_t v = both_words(a, b);
+    union { uint64_t n; double d; } x = { v << 32 | v >> 32 };
+    return x.d;
+}
+
+//@ f32 upper_half u32 u32
+float upper_half(uint32_t a, uint32_t b) {
+    union { uint32_t n; float f; } x = { both_words(a, b) >> 32 };
+    return x.f;
+}
+
 // A comparison of 64 bits limits the index.
 //@ i32 wide_cases i64 i32
 int32_t wide_cases(int64_t k, int32_t a) {
