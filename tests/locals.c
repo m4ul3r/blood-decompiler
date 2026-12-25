@@ -9,6 +9,7 @@
 
 struct point { int x, y; };
 struct mixed { char tag; short size; int count; long total; char *name; };
+struct request { long given; void *caller; long answer; };
 struct nested { int before; struct point inside; int list[3]; int after; };
 
 APART void set_one(int *p, int v) { *p = v; }
@@ -26,6 +27,7 @@ APART void swap(int *a, int *b) { int t = *a; *a = *b; *b = t; }
 APART int sum_of(const int *p, int n) { int s = 0; for (int i = 0; i < n; i++) s = s * 3 + p[i]; return s; }
 APART int down_to(int *p, int depth) { if (depth <= 0) return *p; *p += depth; return down_to(p, depth - 1); }
 APART int points_at(struct nested *n) { return n->inside.x * 5 + n->list[1] - n->after; }
+APART void answer(struct request *r) { r->answer = r->given * 2 + (r->caller != 0); }
 
 //@ i32 one_value i32
 int one_value(int v) { int a; set_one(&a, v); return a + 1; }
@@ -140,3 +142,7 @@ int fixed_parts(int v, int n) {
     for (int i = 0; i < (n & 63); i++) y[i] = x[i];
     return (memcmp(x, y, 4) == 0) + (memcmp(x + 40, y + 40, 8) > 0) * 2 + (memcmp(x + 48, y + 48, 7) < 0) * 4 + (memcmp(x + 56, y + 56, 2) <= 0) * 8;
 }
+
+// The address to return to is a value here, although the function also has to keep it for itself.
+//@ i64 knows_its_caller i64
+long knows_its_caller(long v) { struct request r; r.given = v; r.caller = __builtin_return_address(0); answer(&r); return r.answer; }
