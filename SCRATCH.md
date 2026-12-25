@@ -450,7 +450,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Cortex-M calls can miss arguments on the stack, without a note, in two cases. With `-Oz`, Clang moves code that
   stores them into functions of its own (`OUTLINED_FUNCTION_1`). And where the code also uses the address of
   that place, as to check how deep the stack is, the first of them can look like a local variable.
-- No separate dSYM, split DWARF, legacy PDB or OMAP address translation. Public symbols
+- DWARF is only read from C units in the file itself. Compressed sections, split DWARF, type units, C++ and other
+  languages, types in another unit (GCC's `-flto`) and functions in several pieces are left out, and so are functions
+  with a pointer to a function, a union or an enum without a name in the prototype. One line on standard error counts
+  what was left out, for each reason (`Info.notice`). A field that cannot be read is only a gap in its record.
+- No separate dSYM, legacy PDB or OMAP address translation. Public symbols
   and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
 - i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
