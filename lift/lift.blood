@@ -51,6 +51,10 @@ pub struct Lifted {
     trusted: bool
     /// See `Lifter.hands_over`.
     hands_over: bool
+    /// Some way through the function goes on in code that was not lifted. See `leaves_lifted`.
+    pub is_open: bool
+    /// It only leaves with another stack than that of its caller. See `Lifter.switches_stack`.
+    switches_stack: bool
 }
 
 /// What came of lifting a function.
@@ -60,13 +64,19 @@ pub enum Attempt {
     Waits(Vec<u64>)
 }
 
+/// Whether the graph `g` shows all the code that the function can get to.
+fn is_followed(g: cfg.Graph, j: Jumps) -> bool {
+    // The problems are an instruction that cannot be decoded, a branch out of the function, a delay slot that is missing.
+    if g.problems.len() > 0 || leaves_lifted(g, j) { return false }
+    for b in g.blocks { if b.is_unsure { return false } }
+    true
+}
+
 /// Whether all the code that the function `f` with the graph `g` can get to was lifted, and all of it has a model.
 /// `is_settled` says that reading its jump tables came to an end. Otherwise nobody knows what the rest of it writes
 /// before it returns.
 fn lifted_whole(g: cfg.Graph, f: ir.Func, j: Jumps, is_settled: bool) -> bool {
-    // An instruction that cannot be decoded, a branch out of the function, a delay slot that is missing.
-    if !is_settled || g.problems.len() > 0 { return false }
-    for b in g.blocks { if strays(g, b) || j.misses_cases(b) { return false } }
+    if !is_settled || !is_followed(g, j) { return false }
     for b in f.blocks {
         if b.end is .Unknown(_) { return false }
         // What an instruction without a model writes is a guess from its operands. That only matters on a way that
@@ -241,6 +251,10 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         }
         if body < last && w.image.machine == .Arm32 { l.arm32_jump(w, b.narrow[body]) }
         let end = l.end_of(w, g, n, j)
+        if end is .Return { .. } || end is .Unknown(_) { 
+            let link = match w.image.machine { .Arm64 => l.read_in(block, 30), .Arm32 => l.read_in(block, arm32.LR.to_u32()), _ => ir.NONE }
+            l.last_tops.push((l.read_in(block, l.convention.stack_pointer), link))
+         }
         l.f.blocks[block].end = end
         l.origins[block] = l.origin
         done[block] = true
@@ -456,13 +470,23 @@ priv const MOST_ROUNDS_OF_JUMPS: u64 = 24
 priv fn World.graph(w: World, f: elf.Function, j: Jumps) -> cfg.Graph {
     let g = cfg.build(w.image, w.tables, f, w.stops, j.hints)
     skip_probes(w.tables, mut g)
+    w.check_run_ons(mut g)
     g
+}
+
+/// Code only runs on into another function if the stack is as it was on entry, as for a jump there. Otherwise that is
+/// the rest of this one, as with a part that was moved away and that the file describes on its own.
+priv fn World.check_run_ons(w: World, mut g: cfg.Graph) {
+    if g.run_ons.is_empty() { return }
+    let state = frame_offsets(w, g)
+    for at in g.run_ons.clone() { if g.index.get_cloned(at) is .Some(k) && state[k.to_u64() + 1][w.convention.stack_pointer] != 0 { g.lose(at) } }
 }
 
 /// The graph of a function other than the one that is being lifted, as far as it is known.
 pub fn World.graph_of(w: World, f: elf.Function) -> cfg.Graph {
-    if w.jumps.get_view(f.addr) is .Some(j) { return cfg.build(w.image, w.tables, f, w.stops, j.hints) }
-    cfg.build(w.image, w.tables, f, w.stops, cfg.Hints.new())
+    let g = if w.jumps.get_view(f.addr) is .Some(j) { cfg.build(w.image, w.tables, f, w.stops, j.hints) } else { cfg.build(w.image, w.tables, f, w.stops, cfg.Hints.new()) }
+    w.check_run_ons(mut g)
+    g
 }
 
 /// The function at `addr`, if it still has to be analyzed and nothing has been done about that.
@@ -492,7 +516,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         round += 1
         let g = w.graph(f, j)
         let survey = w.survey(g)
-        for b in g.blocks { if j.misses_cases(b) { survey.is_partial = true } }
+        if !is_followed(g, j) { survey.is_partial = true }
         let unknown = [to for to in survey.callees if w.unstudied(to) is .Some(_)]
         if unknown.len() > 0 { return .Waits(unknown) }
         let first = translate(w, g, [], Outgoing.new(), j, survey)
@@ -570,17 +594,33 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         if l.sets_rounding && l.f.computes_floats() { problems.push("this changes how numbers are rounded, which a compiler does not keep in order with the calculations") }
         for b in unnamed { problems.push("what the switch at the end of block 0x${elf.hex(l.f.blocks[b].addr)} depends on was not found") }
         for at in l.lost_arguments { problems.push("what the call at 0x${elf.hex(at)} passes on the stack was not found") }
+        for c in l.f.calls { if w.may_report(l.f, c) { problems.push("the call at 0x${elf.hex(c.addr)} ends the program if this is `error` of the C library") } }
+        let runs_on = false
+        for b in g.blocks {
+            if !(b.exit is .Stop) || b.is_open || b.count() == 0 { continue }
+            if b.last_call(w.tables) is .Some(to) && w.comes_back(to) {
+                runs_on = true
+                problems.push("the call at the end, before 0x${elf.hex(b.after())}, comes back, and what the code does then is not known")
+            }
+        }
         for at in l.lost_stack { problems.push("the stack pointer moves in a way that was not understood at 0x${elf.hex(at)}") }
         for b in g.blocks {
             if b.count() == 0 { continue }
             let at = elf.hex(b.last_addr())
-            if b.exit is .Table(_) && j.guessed_tables.contains(b.last_addr()) { problems.push("the number of cases of the switch at 0x$at is a guess") }
-            if !strays(g, b) { continue }
+            let is_call = if b.words.len() > 0 { b.words[b.words.len() - 1].flow() is .Call(_) }
+                else if b.narrow.len() > 0 { b.narrow[b.narrow.len() - 1].flow() is .Call { .. } }
+                else if b.risc.len() > 0 { b.risc[b.risc.len() - 1].after_call }
+                else { w.tables.name(b.insns[b.insns.len() - 1].name) == "call" }
             match b.exit {
-                .Table(_) => problems.push("the switch at 0x$at has cases in code that was not found")
-                .Jump(_) => problems.push("the jump at 0x$at goes to code that was not found")
-                // A call at the end most likely does not come back.
-                _ => if !w.ends_in_call(b) { problems.push("the code at 0x$at runs past the end of the function") }
+                .Table(targets) => {
+                    if j.guessed_tables.contains(b.last_addr()) { problems.push("the number of cases of the switch at 0x$at is a guess") }
+                    let lost = false
+                    for to in targets { if to != NO_CODE && !g.index.contains(to) { lost = true } }
+                    if lost { problems.push("the switch at 0x$at has cases in code that was not found") }
+                }
+                .Next(to) if !g.index.contains(to) && !is_call => problems.push("the code at 0x$at runs past the end of the function")
+                .Jump(to) if !g.index.contains(to) => problems.push("the jump at 0x$at goes to code that was not found")
+                _ => ()
             }
         }
         for b in l.f.blocks { if b.end is .Unknown(_) { problems.push("the jump at the end of block 0x${elf.hex(b.addr)} has unknown targets") } }
@@ -617,7 +657,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         }
         return .Done(Lifted {
             f: l.f, slots, kept, float_lead, leaves, may_leave: l.leaves(.Maybe, true).0, ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, popped, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, flagged, moved, variadic, is_addressed, problems,
-            survey, callees, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, hands_over: l.hands_over,
+            survey, callees, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, hands_over: l.hands_over, is_open: leaves_lifted(g, j) || runs_on, switches_stack: l.switches_stack(),
         })
     }
 }
