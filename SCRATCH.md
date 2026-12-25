@@ -87,6 +87,7 @@ tools/instructions.py > i.c && tools/roundtrip.py --partial target/bloodcomp i.c
 tools/libm.py target/bloodcomp                                  # the math library, bit by bit
 tools/rebuild.py target/bloodcomp /usr/bin/xxd -o /tmp/xxd --run 'xxd /etc/hostname'
 tools/check_helpers.py                                        # each helper compiles without the others
+tools/check_types.py OLD NEW [PROGRAM...]                     # types against debug information: fails if numbers become pointers
 ```
 
 For ARM32 hard-float tests use `gcc-arm-linux-gnueabihf` and `qemu-arm`.
@@ -294,9 +295,22 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `lift/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
   caller that nobody knows.
-- What one caller passes says nothing about the others. A parameter only becomes a structure of the C library if all
-  analyzed callers agree, and a `bool` if `World.sees_callers` holds and all pass 0 or 1. Calls to itself do not
-  count.
+- What one caller passes says nothing about the others, and neither does what it does with a result. A parameter only
+  becomes a structure of the C library if all analyzed callers agree, and a result only if the function itself shows
+  it. What one caller finds out stays with its call (`HERE` in `emit/prototypes`). Calls to itself do not count.
+- `emit/prototypes` keeps what a pointer leads to apart for each field, because a structure can have both a `FILE *`
+  and a `wchar_t *`. Constants only count where nothing else shows a type (`weak`): compilers store and compare
+  several small fields at once.
+- Facts about pointers also go through memory, from a field to all that is stored there or read from it. That is only
+  safe together with `emit/numbers`, because a field can hold a number at other times (Lua's `TValue`, SQLite's `Mem`).
+  It follows what the code calculates with, against and along the way that a value takes. What is a number for the
+  function itself is one for its callers, too. What some caller passes, or what is in memory at times, only means
+  that memory says nothing there. What memory shows fills gaps, and never overrules what the code does itself.
+- In unoptimized code, a parameter and its copies have a part of the uses each. So the first form decides what the
+  parameter leads to (`Prototypes.is_mixed`), and a copy whose uses do not agree hands no type on.
+- A parameter is a `bool` if `World.sees_callers` holds and all pass 0 or 1, or if the function only asks whether it
+  is zero (`is_only_tested`): C turns what a caller passes into 0 or 1, and nothing else would make a difference.
+  `x & 1` asks for one bit, so that stays a number. The harness has to call such functions as C does (`as_c_calls`).
 - Objects on the stack only become variables of their own if nothing that gets their address reaches past the end.
   Whatever a callee, a loop or an unknown function may reach stays in one array. So do an array and an address past
   its end that the code counts down from, and objects whose distance from each other the code uses as a number.
