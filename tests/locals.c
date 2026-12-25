@@ -141,6 +141,11 @@ int fixed_parts(int v, int n) {
     return (memcmp(x, y, 4) == 0) + (memcmp(x + 40, y + 40, 8) > 0) * 2 + (memcmp(x + 48, y + 48, 7) < 0) * 4 + (memcmp(x + 56, y + 56, 2) <= 0) * 8;
 }
 
+// The check of `std::string::append`: a number that is the distance of two pointers on one path.
+APART char *fill_some(char *p, int n) { for (int i = 0; i < (n & 31); i++) *p++ = i; return p; }
+//@ i64 checks_length i64 i32
+int64_t checks_length(int64_t size, int n) { char room[64]; if (n & 1) size = fill_some(room, n) - room; return size + 0x8000000000000003ull < 2 ? -1 : size; }
+
 // One value of a thousand steps, each of which needs the one before.
 #define FOUR(x) x x x x
 //@ u32 long_hash u8*

@@ -313,6 +313,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   functions that call each other in circles would convince each other.
 - ARM64 units need `-fsigned-char -ffp-contract=off`, which their first lines say, too.
 - Nodes that nothing needs become 0, so nothing may find them by their old content (`Func.forget`).
+- Code adds numbers near the ends of the 64-bit range to addresses, for example to check a length. The offset of a `.Frame`
+  always is a place that can be on the stack (`ir.is_near`): `Func.frame` makes a sum of any other, and whoever adds up
+  constants along the way to a place leaves it out if the total is not near.
 - Walks over expressions have to visit each node once. They are graphs, and grow exponentially when
   read as trees. They are also deep: a hash is one chain of operations over all that it reads. `emit/plan` gives a value
   with `DEEPEST` operations around it a variable, but a row of `&&` and `||` stays one expression however long it is,
