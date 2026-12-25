@@ -537,7 +537,7 @@ KEEP double hands_on_later(double a, long k) { if (k == 3) return 0; return by_w
 KEEP float hands_on_float(float a) { seen_number += 1; return by_float(a) + 1; }
 KEEP double hands_on_twice(double a, double b) { if (a > 3) return b; return hands_on_two(a, b) * 2; }
 KEEP double picks_number(int c) { return by_one(c ? 1.5 : 2.5); }
-//@ f64 numbers_handed_on i16 i16
-KEEP double numbers_handed_on(short a, short b) { return hands_on(a * 0.5) + hands_on_two(b, 0.25) + swaps_two(a, b) + hands_on_later(a, b); }
-//@ f64 numbers_handed_on_again i16 i16
-KEEP double numbers_handed_on_again(short a, short b) { return hands_on_float(b * 0.5f) + hands_on_twice(b, a) + picks_number(a & 1); }
+//@ f64 numbers_handed_on f64 f64
+KEEP double numbers_handed_on(double a, double b) { return hands_on(a * 0.5) + hands_on_two(b, 0.25) + swaps_two(a, b) + hands_on_later(a, b > 1 ? 3 : 4); }
+//@ f64 numbers_handed_on_again f64 f64
+KEEP double numbers_handed_on_again(double a, double b) { return hands_on_float((float)b * 0.5f) + hands_on_twice(b, a) + picks_number(a > 1); }
