@@ -131,3 +131,12 @@ int either_and_both(int a, int b) { int r = a && b, q = a > 5 || b < 3; if (a &&
 int leaves_early(int *p, int n, int x) { int r = -1, i; for (i = 0; i < n; i++) { if (p[i] & 1) continue; if ((p[i] & 6) == (x & 6)) goto out; if (i > 9) break; r += p[i] & 15; } r = -r; out: return r * 16 + i; }
 //@ i32 two_ends i32 i32
 int two_ends(int a, int b) { int n = 0; do { a >>= 1; if (!(a & 3)) return n * 2; n++; } while (n < 20 && a != (b & 7)); return n + 100; }
+
+// Parts of an array have uses of their own, and a loop goes through all of it.
+//@ i32 fixed_parts i32 i32
+int fixed_parts(int v, int n) {
+    unsigned char x[64], y[64];
+    for (int i = 0; i < 64; i++) { x[i] = (unsigned char)(v * i); y[i] = (unsigned char)(v + 3 * i); }
+    for (int i = 0; i < (n & 63); i++) y[i] = x[i];
+    return (memcmp(x, y, 4) == 0) + (memcmp(x + 40, y + 40, 8) > 0) * 2 + (memcmp(x + 48, y + 48, 7) < 0) * 4 + (memcmp(x + 56, y + 56, 2) <= 0) * 8;
+}
