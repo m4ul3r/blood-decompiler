@@ -1,0 +1,284 @@
+/// Takes back jumps past statements that would change nothing.
+///
+/// Where a path has shown that `n` is 0, a compiler lets it jump past `n = 0;`, and past tests whose outcome it
+/// knows (jump threading). The source has no jump there: the path just goes on, and does the same again.
+namespace emit
+
+/// The most statements that such a jump leads past.
+priv const MOST_PASSED: u64 = 8
+
+/// The numbers that variables are known to hold.
+priv struct Known { about: Vec<u32>, numbers: Map<u32, u64> }
+
+/// Lets each jump out of an `if` past the next few statements end right after the `if` instead, if it is known there
+/// that these only assign what their variables hold already. `counts` has the jumps to each label.
+pub fn Builder.unthread(mut b: Builder, move list: Vec<Tree>, counts: Map<u32, u64>) -> Vec<Tree> {
+    let out: Vec<Tree> = Vec.with_capacity(list.len())
+    for t in move list {
+        match move t {
+            .If { cond, yes, no } => out.push(.If { cond, yes: b.unthread(move yes, counts), no: b.unthread(move no, counts) })
+            .Loop { check, cond, index, guard, init, step, body } => {
+                out.push(.Loop { check, cond, index, guard, init, step, body: b.unthread(move body, counts) })
+            }
+            .Switch { value, arms } => {
+                let made: Vec<Arm> = []
+                for a in move arms {
+                    let Arm { values, is_default, body } = move a
+                    made.push(Arm { values, is_default, body: b.unthread(move body, counts) })
+                }
+                out.push(.Switch { value, arms: made })
+            }
+            .Label(to) => {
+                if counts.contains(to) { b.end_after_if(to, mut out) }
+                out.push(.Label(to))
+            }
+            other => out.push(other)
+        }
+    }
+    out
+}
+
+/// The label `to` follows `list`. Looks for the last `if` with jumps to it.
+priv fn Builder.end_after_if(mut b: Builder, to: u32, mut list: Vec<Tree>) {
+    let at = list.len()
+    loop {
+        if at == 0 || list.len() - at > MOST_PASSED { return }
+        at -= 1
+        match list[at] {
+            .If { yes, no, .. } => if leads_to(yes, to) || leads_to(no, to) {
+                // With code in between that something else jumps to, it would still be a jump.
+                if b.branch_cost(yes, no, to, 0) > MOST_ADDED { return }
+                break
+            }
+            .Assign { .. } | .Move { .. } | .Pin => ()
+            _ => return
+        }
+    }
+    let rest: Vec<Tree> = Vec.with_capacity(list.len() - at - 1)
+    for i in (at + 1)..list.len() { rest.push(std.mem.replace(mut list[i], Tree.Break)) }
+    list.truncate(at + 1)
+    let known = Known { about: [], numbers: Map.new() }
+    if !rest.is_empty() && b.gather(rest, mut known.about) {
+        let .Some(.If { cond, yes, no }) = (try list.pop()).ok() else { return }
+        let landing = b.next_label
+        let whole: Vec<Tree> = [.If { cond, yes, no }]
+        b.gather_sources(whole, mut known.about)
+        if b.reroute(mut whole, to, landing, rest, mut known) {
+            b.next_label += 1
+            list.append_move(move whole)
+            list.push(.Label(landing))
+        } else { list.append_move(move whole) }
+    }
+    list.append_move(move rest)
+}
+
+/// Adds the variables that `rest` reads or assigns to `about`. Returns whether it only assigns and tests some.
+priv fn Builder.gather(b: Builder, rest: Vec<Tree>, mut about: Vec<u32>) -> bool {
+    for t in rest {
+        match t {
+            .Assign { to, value } => {
+                about.push(to)
+                for r in b.expression_reads(value) { about.push(b.plan.variable[r]) }
+            }
+            .Move { to, from } => { about.push(to); about.push(from) }
+            .If { cond, yes, no } => {
+                for r in b.plan.reads_of_use(b.f, cond) { about.push(b.plan.variable[r]) }
+                // What a side does that is never taken makes no difference.
+                let _ = b.gather(yes, mut about)
+                let _ = b.gather(no, mut about)
+            }
+            .Pin => ()
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Adds what the assignments in `list` to variables in `about` read.
+priv fn Builder.gather_sources(b: Builder, list: Vec<Tree>, mut about: Vec<u32>) {
+    for t in list {
+        match t {
+            .Assign { to, value } if about.contains(to) => for r in b.expression_reads(value) {
+                if !about.contains(b.plan.variable[r]) { about.push(b.plan.variable[r]) }
+            }
+            .If { yes, no, .. } => { b.gather_sources(yes, mut about); b.gather_sources(no, mut about) }
+            _ => ()
+        }
+    }
+}
+
+/// Lets the jumps to `to` in `list` lead to `landing` if `rest`, which follows that, then changes nothing. Returns
+/// whether there are any. `known` is what holds before `list`, and afterwards what holds where it ends.
+priv fn Builder.reroute(mut b: Builder, mut list: Vec<Tree>, to: u32, landing: u32, rest: Vec<Tree>, mut known: Known) -> bool {
+    let found = false
+    let i: u64 = 0
+    while i < list.len() {
+        match list[i] {
+            .Goto(dest) => if dest == to {
+                let after = Known { about: known.about.clone(), numbers: known.numbers.clone() }
+                if b.follow(rest, mut after) && same_numbers(known, after) {
+                    list[i] = .Goto(landing)
+                    found = true
+                    // What `rest` assigns in any case was only assigned for the jump.
+                    while i > 0 && list[i - 1] is .Assign { to: variable, value }
+                        && (b.f.as_const(value).is_some() || !b.defines(variable, value)) && b.sets_first(rest, variable) {
+                        let _ = try list.remove(i - 1)
+                        i -= 1
+                    }
+                }
+            }
+            .If { yes, no, .. } => {
+                if !leads_to(yes, to) && !leads_to(no, to) { forget(list[i], mut known); i += 1; continue }
+                let .If { cond, yes: left, no: right } = std.mem.replace(mut list[i], Tree.Break) else { return found }
+                let other = Known { about: known.about.clone(), numbers: known.numbers.clone() }
+                b.learn(cond, true, mut known)
+                b.learn(cond, false, mut other)
+                if b.reroute(mut left, to, landing, rest, mut known) { found = true }
+                if b.reroute(mut right, to, landing, rest, mut other) { found = true }
+                if jumps(left) { known.numbers = other.numbers } else if !jumps(right) { keep_common(mut known, other) }
+                list[i] = .If { cond, yes: left, no: right }
+            }
+            .Assign { to: variable, value } => {
+                if !(b.plan.reads_local.contains(value) && b.plan.variable[value] == variable) {
+                    let number = b.number_of(value, known, b.defines(variable, value))
+                    known.note(variable, number)
+                }
+            }
+            .Label(_) => known.numbers.clear()
+            _ => forget(list[i], mut known)
+        }
+        i += 1
+    }
+    found
+}
+
+/// Whether assigning `value` to `variable` computes it, rather than copying another variable.
+priv fn Builder.defines(b: Builder, variable: u32, value: u32) -> bool {
+    if !b.plan.is_named(value) { return true }
+    let op = b.f.node(value).op
+    b.plan.variable[b.f.resolve(value)] == variable && op != .Phi && op != .Input
+}
+
+priv fn Known.note(mut known: Known, variable: u32, number: Option<u64>) {
+    if number is .Some(n) && known.about.contains(variable) { known.numbers.insert(variable, n) } else { let _ = known.numbers.remove(variable) }
+}
+
+/// Whether what `after` knows is what `before` did.
+priv fn same_numbers(before: Known, after: Known) -> bool {
+    for v in after.about { if before.numbers.get_cloned(v) != after.numbers.get_cloned(v) { return false } }
+    true
+}
+
+priv fn keep_common(mut known: Known, other: Known) {
+    for v in known.about { if known.numbers.get_cloned(v) != other.numbers.get_cloned(v) { let _ = known.numbers.remove(v) } }
+}
+
+/// Runs `list` with the numbers in `known`. Returns whether they are enough to say all that it does.
+priv fn Builder.follow(b: Builder, list: Vec<Tree>, mut known: Known) -> bool {
+    for t in list {
+        match t {
+            .Assign { to, value } => {
+                if b.plan.reads_local.contains(value) { return false }
+                let .Some(n) = b.number_of(value, known, b.defines(to, value)) else { return false }
+                known.numbers.insert(to, n)
+            }
+            .Move { to, from } => {
+                let .Some(n) = known.numbers.get_cloned(from) else { return false }
+                known.numbers.insert(to, n)
+            }
+            .If { cond, yes, no } => {
+                let .Some(n) = b.number_of(cond, known, false) else { return false }
+                if !b.follow(if n != 0 { yes } else { no }, mut known) { return false }
+            }
+            .Pin => ()
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Whether `list` always assigns `variable`, and does not read it before.
+priv fn Builder.sets_first(b: Builder, list: Vec<Tree>, variable: u32) -> bool {
+    for t in list {
+        match t {
+            .Assign { to, value } => {
+                for r in b.expression_reads(value) { if b.plan.variable[r] == variable { return false } }
+                if to == variable { return true }
+            }
+            .If { cond, yes, no } => {
+                // Another way out of here would leave the variable as it is.
+                for r in b.plan.reads_of_use(b.f, cond) { if b.plan.variable[r] == variable { return false } }
+                let about: Vec<u32> = []
+                if !(b.gather(yes, mut about) && b.gather(no, mut about) && !about.contains(variable)) && !(jumps(yes) && no.is_empty()) { return false }
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+/// The number that the expression for `id` has. With `whole`, that is the one that computes `id`, and otherwise its
+/// variable if it has one.
+priv fn Builder.number_of(b: Builder, id: u32, known: Known, whole: bool) -> Option<u64> {
+    let at = b.f.resolve(id)
+    let n = b.f.nodes[at]
+    if n.op == .Const { return .Some(n.imm) }
+    if !whole && b.plan.is_named(at) {
+        let v = b.plan.variable[at]
+        return if b.plan.variables[v].bits == n.bits { known.numbers.get_cloned(v) } else { .None }
+    }
+    if n.op == .LogicalNot || n.op == .Zext || n.op == .Trunc || n.op == .Sext {
+        let x = b.number_of(n.a, known, false)?
+        return .Some(match n.op {
+            .LogicalNot => 1 - x
+            .Sext => ir.signed(x, b.f.node(n.a).bits).to_u64() & ir.mask(n.bits)
+            _ => x & ir.mask(n.bits)
+        })
+    }
+    if !n.op.is_comparison() && n.op != .Add && n.op != .LogicalAnd && n.op != .LogicalOr || n.c != ir.NONE { return .None }
+    let x = b.number_of(n.a, known, false)?
+    let y = b.number_of(n.b, known, false)?
+    if n.op == .LogicalAnd { return .Some(x & y) }
+    if n.op == .LogicalOr { return .Some(x | y) }
+    ir.fold(n.op, if n.op.is_comparison() { b.f.node(n.a).bits } else { n.bits }, x, y)
+}
+
+/// Adds what is known where `cond` turned out to be `holds`.
+priv fn Builder.learn(b: Builder, cond: u32, holds: bool, mut known: Known) {
+    let at = b.f.resolve(cond)
+    let n = b.f.nodes[at]
+    if b.plan.is_named(at) {
+        if n.bits == 1 && b.plan.variables[b.plan.variable[at]].bits == 1 { known.note(b.plan.variable[at], .Some(if holds { 1 } else { 0 })) }
+        return
+    }
+    match n.op {
+        .LogicalNot => b.learn(n.a, !holds, mut known)
+        .LogicalAnd | .LogicalOr => if (n.op == .LogicalAnd) == holds { b.learn(n.a, holds, mut known); b.learn(n.b, holds, mut known) }
+        .Eq | .Ne => {
+            let .Some(k) = b.f.as_const(n.b) else { return }
+            let id = b.f.resolve(n.a)
+            if (n.op == .Eq) != holds || !b.plan.is_named(id) || b.plan.reads_local.contains(id) { return }
+            let v = b.plan.variable[id]
+            if b.plan.variables[v].bits == b.f.nodes[id].bits { known.note(v, .Some(k)) }
+        }
+        _ => ()
+    }
+}
+
+/// Drops what is known about the variables that `t` can assign.
+priv fn forget(t: Tree, mut known: Known) {
+    match t {
+        .Assign { to, .. } | .Second { to, .. } | .Move { to, .. } => { let _ = known.numbers.remove(to) }
+        .If { yes, no, .. } => { for s in yes { forget(s, mut known) }; for s in no { forget(s, mut known) } }
+        .Loop { init, step, body, guard, .. } => {
+            if guard is .Some((to, _)) { let _ = known.numbers.remove(to) }
+            for s in init { forget(s, mut known) }
+            for s in step { forget(s, mut known) }
+            for s in body { forget(s, mut known) }
+        }
+        .Switch { arms, .. } => for a in arms { for s in a.body { forget(s, mut known) } }
+        // Something else can lead here.
+        .Label(_) => known.numbers.clear()
+        _ => ()
+    }
+}

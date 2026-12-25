@@ -4,7 +4,7 @@
 usage: syscalls.py KERNEL_HEADERS > abi/syscalls.blood
 
 KERNEL_HEADERS is a directory such as /usr/src/linux-headers-6.8.0-155. This also needs the headers of the
-cross compiler for 32-bit ARM.
+cross compiler for 32-bit ARM, and those of the C library for i386.
 """
 import re
 import sys
@@ -34,6 +34,14 @@ KNOWN_ARM32 = {
     "fallocate": 6, "_llseek": 5, "mmap2": 6, "fanotify_mark": 6, "lookup_dcookie": 4, "stat64": 2, "lstat64": 2, "fstat64": 2, "fstatat64": 4, "statfs64": 3,
     "fstatfs64": 3, "fcntl64": 3, "sigreturn": 0, "sigsuspend": 3, "sigaction": 3, "ugetrlimit": 2, "_newselect": 5, "send": 4, "recv": 4, "nice": 1,
     "bdflush": 2, "cacheflush": 3, "set_tls": 1, "get_tls": 0, "breakpoint": 0, "usr26": 0, "usr32": 0, "pciconfig_iobase": 3, "pciconfig_read": 5, "pciconfig_write": 5,
+}
+# On i386 it takes two of them as well, but any two. Some of the first system calls get their arguments in memory, and the
+# last line has those that the kernel never had.
+KNOWN_I386 = {
+    "pread64": 5, "pwrite64": 5, "truncate64": 3, "ftruncate64": 3, "readahead": 4, "fadvise64": 5, "fadvise64_64": 6, "sync_file_range": 6,
+    "mmap": 1, "select": 1, "umount": 1, "waitpid": 3, "oldstat": 2, "oldfstat": 2, "oldlstat": 2, "stime": 1, "signal": 2, "sgetmask": 0, "ssetmask": 1,
+    "oldolduname": 1, "olduname": 1, "readdir": 3, "socketcall": 2, "ipc": 6, "vm86old": 1, "vm86": 2,
+    "break": 0, "stty": 0, "gtty": 0, "ftime": 0, "prof": 0, "lock": 0, "mpx": 0, "ulimit": 0, "profil": 0, "idle": 0,
 }
 
 
@@ -72,10 +80,14 @@ for k, name in enumerate(("breakpoint", "cacheflush", "usr26", "usr32", "set_tls
     print(f"{0xf0001 + k} {name} {KNOWN_ARM32[name]}")
 print('''"#
 
+priv const SYSCALLS_I386: str = r#"''')
+print(table("/usr/include/x86_64-linux-gnu/asm/unistd_32.h", KNOWN | KNOWN_ARM32 | KNOWN_I386, skipped=None))
+print('''"#
+
 /// The name of system call `number`, and how many arguments it takes. Each machine has its own numbers.
 pub fn Convention.syscall(c: Convention, number: u64) -> Option<(str, u64)> {
     let start = "$number "
-    let table: view str = if c.is_narrow() { SYSCALLS_ARM32 } else if c.registers == 32 { SYSCALLS_ARM64 } else { SYSCALLS_X86 }
+    let table: view str = if c.style == .Cdecl { SYSCALLS_I386 } else if c.is_narrow() { SYSCALLS_ARM32 } else if c.registers == 32 { SYSCALLS_ARM64 } else { SYSCALLS_X86 }
     for line in table.lines() {
         if !line.starts_with(start) { continue }
         let words = line.split(" ")
