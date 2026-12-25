@@ -87,6 +87,7 @@ tools/instructions.py > i.c && tools/roundtrip.py --partial target/bloodcomp i.c
 tools/libm.py target/bloodcomp                                  # the math library, bit by bit
 tools/rebuild.py target/bloodcomp /usr/bin/xxd -o /tmp/xxd --run 'xxd /etc/hostname'
 tools/check_helpers.py                                        # each helper compiles without the others
+tools/check_types.py OLD NEW [PROGRAM...]                     # types against debug information: fails if numbers become pointers
 ```
 
 For ARM32 hard-float tests use `gcc-arm-linux-gnueabihf` and `qemu-arm`.
@@ -300,6 +301,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - `emit/prototypes` keeps what a pointer leads to apart for each field, because a structure can have both a `FILE *`
   and a `wchar_t *`. Constants only count where nothing else shows a type (`weak`): compilers store and compare
   several small fields at once.
+- Facts about pointers also go through memory, from a field to all that is stored there or read from it. That is only
+  safe together with `emit/numbers`, because a field can hold a number at other times (Lua's `TValue`, SQLite's `Mem`).
+  It follows what the code calculates with, against and along the way that a value takes. What is a number for the
+  function itself is one for its callers, too. What some caller passes, or what is in memory at times, only means
+  that memory says nothing there. What memory shows fills gaps, and never overrules what the code does itself.
+- In unoptimized code, a parameter and its copies have a part of the uses each. So the first form decides what the
+  parameter leads to (`Prototypes.is_mixed`), and a copy whose uses do not agree hands no type on.
 - A parameter is a `bool` if `World.sees_callers` holds and all pass 0 or 1, or if the function only asks whether it
   is zero (`is_only_tested`): C turns what a caller passes into 0 or 1, and nothing else would make a difference.
   `x & 1` asks for one bit, so that stays a number. The harness has to call such functions as C does (`as_c_calls`).
