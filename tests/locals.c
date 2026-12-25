@@ -166,3 +166,23 @@ int down_to_start(int a, int b) { int x[4] = {a, b, 3, a ^ b}; int *p = x + 4, s
 int back_by_index(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 3; p[-(a & 3)] = b * 3; p -= b & 3; *p += 9; return x[0] + x[1] * 2 + x[2] * 3 + x[3] * 5; }
 //@ i32 back_in_structure i32 i32
 int back_in_structure(int a, int b) { struct { int a, b, c; } s = {a, b, 7}; int *p = &s.b; *p = a * 3; p--; *p = b * 5; return s.a + s.b * 3 + s.c * 5; }
+
+// How far down a pointer goes in a loop. Not every comparison is its limit, and a step can go past it.
+//@ i32 ge_stop i32 i32
+int ge_stop(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 4; while (p >= x + 1) *--p += 7; return x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7; }
+//@ i32 post_stop i32 i32
+int post_stop(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 3, s = 0; while (p-- > x + 1) s = s * 3 + *p; *p += 5; return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7; }
+//@ i32 two_step i32 i32
+int two_step(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}; int *p = x + 6, s = 0; while (p > x + 1) { p -= 2; s = s * 3 + *p; *p += 5; } return s + x[0] + x[1] * 3 + x[2] * 5 + x[4]; }
+//@ i32 two_step_ge i32 i32
+int two_step_ge(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}; int *p = x + 6, s = 0; while (p >= x + 2) { p -= 2; s = s * 3 + *p; *p += 5; } return s + x[0] + x[1] * 3 + x[2] * 5 + x[4]; }
+//@ i32 var_step i32 i32
+int var_step(int a, int b) { int x[8] = {a, b, 3, 4, a ^ b, 6, 7, 8}; int k = (b & 1) + 1; int *p = x + 8, s = 0; while (p > x + 1) { p -= k; s = s * 3 + *p; *p += s; } return s + x[0] + x[2] * 3 + x[6] * 5; }
+//@ i32 do_down_mid i32 i32
+int do_down_mid(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 3, s = 0; do { p--; s = s * 3 + *p; *p = s; } while (p >= x + 1); return s + x[0] + x[1] * 3; }
+//@ i32 mid_test i32 i32
+int mid_test(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 4, s = 0; for (int i = 0; i < 4; i++) { --p; if (p == x + 2) s += 5; *p += i; } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7; }
+//@ i32 counted_down i32 i32
+int counted_down(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 3, n = 4, s = 0; while (n-- > 0) { if (p == &x[1]) s ^= 9; s = s * 3 + *p--; } return s + x[0] + x[2]; }
+//@ i32 sentinel i32 i32
+int sentinel(int a, int b) { int x[5] = {0, a | 1, b | 1, 4, 5}; int *p = x + 4, s = 0; while (*p) { if (p > x + 3) s++; s = s * 3 + *p; *p-- += 2; } return s + x[1] + x[2] * 3 + x[0]; }
