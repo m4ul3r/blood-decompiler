@@ -28,6 +28,7 @@ pub fn counts_from_below(f: ir.Func, address: u32) -> bool {
         let n = f.nodes[id]
         match n.op {
             .Add | .Sub | .Mul | .Shl | .Zext | .Sext | .Trunc => { work.push(n.a); work.push(n.b) }
+            .Neg | .Not => return true
             .Phi => for raw in f.phis[n.imm].args {
                 let arg = f.node(raw)
                 if arg.op == .Neg || (arg.op == .Const && ir.signed(arg.imm, arg.bits) < 0) { return true }
@@ -125,6 +126,9 @@ priv fn is_kept(c: abi.Convention, v: ir.Node) -> bool {
     v.op == .Canary || (v.op == .Input && (c.is_preserved(v.imm) || (v.imm >= XMM_LOW.to_u64() && c.preserves_half(v.imm - XMM_LOW.to_u64()))))
 }
 
+/// Whether `v` is the address that the function returns to, as it came in a register.
+priv fn is_return_address(c: abi.Convention, v: ir.Node) -> bool { v.op == .Input && c.link() is .Some(link) && v.imm == link.to_u64() }
+
 priv fn stack_uses(c: abi.Convention, f: ir.Func) -> Uses {
     let live = f.live()
     let u = Uses { accesses: [], reached: [(r.at, r.size) for r in stack_reach(f, live) if !r.is_direct], escapes: [], saved: Set.new(), unsaved: Set.new() }
@@ -133,11 +137,17 @@ priv fn stack_uses(c: abi.Convention, f: ir.Func) -> Uses {
     // Where something is read that matters.
     let read: Set<i64> = Set.new()
     for i in 0..f.nodes.len() { if live[i] && f.nodes[i].op == .Load && frame_offset(f, f.nodes[i].a) is .Some(at) { read.insert(at) } }
+    // What the function loads and does not use, as when it puts back registers for its caller, and where it stores the
+    // caller's frame pointer.
+    let put_back: Set<i64> = Set.new()
+    let frame_pointers: Set<i64> = Set.new()
     // Functions with arrays of variable length keep the stack pointer on the stack, to go back there.
     // Unless some pointer leads to it, that does not let the address out of sight.
     let has_arrays = false
     for c in f.calls { if c.callee is .Helper(at) && f.asms[at] == "__builtin_alloca" { has_arrays = true } }
     let unread: Vec<(i64, i64)> = []
+    // Where the return address is stored.
+    let links: Vec<i64> = []
     // `(base, sum)` for each stack address with something added to it.
     let sums: Vec<(i64, u32)> = []
     for b in 0..f.blocks.len() {
@@ -146,7 +156,8 @@ priv fn stack_uses(c: abi.Convention, f: ir.Func) -> Uses {
             match s {
                 .Load(id) => {
                     let n = f.node(id)
-                    if live[f.resolve(id)] && frame_offset(f, n.a) is .Some(at) { u.accesses.push((at, n.bits.to_u64() / 8)) }
+                    let .Some(at) = frame_offset(f, n.a) else { continue }
+                    if live[f.resolve(id)] { u.accesses.push((at, n.bits.to_u64() / 8)) } else { put_back.insert(at) }
                 }
                 .Store { addr, value } => {
                     let place = frame_offset(f, addr)
@@ -154,6 +165,8 @@ priv fn stack_uses(c: abi.Convention, f: ir.Func) -> Uses {
                     if place is .Some(at) {
                         let v = f.node(value)
                         u.accesses.push((at, v.bits.to_u64() / 8))
+                        if is_return_address(c, v) { links.push(at); continue }
+                        if v.op == .Input && c.style == .Aapcs64 && v.imm == 29 { frame_pointers.insert(at); continue }
                         if is_kept(c, v) { u.saved.insert(at) } else { u.unsaved.insert(at) }
                     }
                 }
@@ -189,9 +202,25 @@ priv fn stack_uses(c: abi.Convention, f: ir.Func) -> Uses {
         }
     }
     let down = walked_down(f, live)
-    for id in whole { if frame_offset(f, id) is .Some(at) { u.escapes.push(Escape { offset: at, both_ways: down.contains(at) }) } }
+    let given: Set<i64> = Set.new()
+    for id in whole { if frame_offset(f, id) is .Some(at) { given.insert(at); u.escapes.push(Escape { offset: at, both_ways: down.contains(at) }) } }
     for (at, sum) in sums { u.escapes.push(Escape { offset: at, both_ways: counts_from_below(f, sum) }) }
     for at in lowered(f, live) { u.escapes.push(Escape { offset: at, both_ways: false }) }
+    // The function keeps the address to return to for itself if it loads it again without use. One that never returns saves
+    // it, too, next to the frame pointer, but has no use for that. Anywhere else, both are values like others, and also if
+    // somebody gets the address of the two, such as code that walks up the stack.
+    let word = c.bytes().to_i64()
+    let walls = [at for at in u.saved.items() if !u.unsaved.contains(at)]
+    for at in links {
+        let before = at - word
+        let is_pair = frame_pointers.contains(before)
+        let is_shown = is_pair && (given.contains(at) || given.contains(before))
+        let is_saved = !is_shown && (put_back.contains(at) || (is_pair && !is_exposed(u.escapes, walls, at, word)))
+        if is_saved && c.is_preserved((c.link() ?? 0).to_u64()) { u.saved.insert(at); continue }
+        u.unsaved.insert(at)
+        if is_pair { u.unsaved.insert(before) }
+    }
+    for at in frame_pointers.items_view() { if !u.unsaved.contains(at) { u.saved.insert(at) } }
     loop {
         let hidden: Vec<(i64, i64)> = []
         let before = u.escapes.len()
@@ -257,8 +286,8 @@ priv fn find_slots(w: World, f: ir.Func, known: Vec<Slot>, private: Set<i64>) ->
             i += 1
         }
         for s in known { if s.offset < end && start < s.offset + s.size.to_i64() { covered = false } }
-        // The return address belongs to the caller.
-        if !covered || widest > 8 || (start < c.stack_start && end > 0) { continue }
+        // The return address belongs to the caller, but not the room for arguments in registers.
+        if !covered || widest > 8 || (start < c.stack_start && end > 0 && !c.in_home(start, end)) { continue }
         let saved = walls.contains(start)
         let is_free = is_out_of_reach(u.escapes, private, start, widest.to_i64()) || !is_exposed(u.escapes, walls, start, widest.to_i64())
         if !saved && (!is_free || is_reached(u.reached, start, widest.to_i64())) { continue }
