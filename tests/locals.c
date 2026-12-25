@@ -158,6 +158,8 @@ APART uint64_t with_number(int i, uint64_t number) { return (uint64_t)(i & 15) +
 int far_writes(int i, int v) { volatile uint8_t b[16]; b[0] = v; b[5] = v + 1; b[15] = v + 2; b[with_number(i, 1ull << 62) - (1ull << 62)] = v + 9; return b[0] + b[5] * 2 + b[15] * 4; }
 //@ i32 lowest_writes i32 i32
 int lowest_writes(int i, int v) { volatile uint8_t b[16]; b[0] = v; b[5] = v + 1; b[15] = v + 2; b[with_number(i, 1ull << 63) - (1ull << 63)] = v + 9; return b[0] + b[5] * 2 + b[15] * 4; }
+//@ i32 lowest_reads i32 i32
+int lowest_reads(int i, int v) { uint8_t b[16], c[16]; for (int j = 0; j < 16; j++) { b[j] = j * v; c[j] = j ^ v; } uint64_t k = with_number(i & 14, 1ull << 63); return b[k - (1ull << 63)] + c[k - (1ull << 63) + 1 - (i & 1)] * 3; }
 //@ i32 far_reads i32 i32
 int far_reads(int i, int v) { char b[16]; fill_some(b, 16); b[v & 15] = v; return b[with_number(i, 1ull << 62) - (1ull << 62)]; }
 
