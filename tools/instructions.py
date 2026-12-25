@@ -211,8 +211,8 @@ REGISTERS = {
 # The flags that an instruction leaves undefined. A shift by one place defines the overflow flag as well.
 UNDEFINED = [
     (r"^(lock_)?(and|or|xor|test|add|sub|adc|sbb|cmp|inc|dec|neg|xadd|cmpxchg|popcnt)$", ""), (r"^(rol|ror|rcl|rcr)_1$", ""), (r"^(rol|ror|rcl|rcr)", "o"),
-    (r"^(shl|shr|sar|shld|shrd)_1$", ""), (r"^(shl|shr|sar|shld|shrd)", "o"), (r"^i?mul$", "zsp"), (r"^i?div$", "zcsop"),
-    (r"^bs[fr]$", "csop"), (r"^(lock_)?bt", "sop"), (r"^[lt]zcnt$", "sop"), (r"^(andn|blsr|blsi|blsmsk|bzhi)(_memory)?$", "p"), (r"^bextr(_memory)?$", "sp"), (r"", ""),
+    (r"^(shl|shr)_(any|width)$", "co"), (r"^(shl|shr|sar|shld|shrd)_1$", ""), (r"^(shl|shr|sar|shld|shrd)", "o"), (r"^i?mul$", "zsp"), (r"^i?div(_two_words)?$", "zcsop"),
+    (r"^bs[fr](_any)?$", "csop"), (r"^(lock_)?bt", "sop"), (r"^[lt]zcnt$", "sop"), (r"^(andn|blsr|blsi|blsmsk|bzhi)(_memory)?$", "p"), (r"^bextr(_memory)?$", "sp"), (r"", ""),
 ]
 # See `--undefined`.
 STORES_UNDEFINED = "--undefined" in sys.argv
@@ -255,16 +255,23 @@ def integers():
             yield name, integer(name, size, [], f"{name} {a}", ["r8"])
         for name in ["mul", "imul"]:
             yield name, integer(name, size, [], f"{name} {b}", ["rax", "rdx"])
-        # Divisions that cannot overflow.
+        # Divisions that cannot overflow. In the second kind, the dividend has two words: the remainder of another
+        # division is less than the divisor, and what `imul` leaves is a product of it.
         wide = {1: "movzx ax, al", 2: "xor edx, edx", 4: "xor edx, edx", 8: "xor edx, edx"}[size]
         long = {1: "cbw", 2: "cwd", 4: "cdq", 8: "cqo"}[size]
         yield "div", integer("div", size, [wide, f"or {b}, 1"], f"div {b}", ["rax", "rdx"])
         yield "idiv", integer("idiv", size, [f"and {b}, 0x7f", f"or {b}, 1", long], f"idiv {b}", ["rax", "rdx"])
+        upper, result = ("ah", "al") if size == 1 else ({2: "dx", 4: "edx", 8: "rdx"}[size], {2: "ax", 4: "eax", 8: "rax"}[size])
+        yield "div", integer("div_two_words", size, [f"or {b}, 1", f"mov {result}, {c}", f"mov {upper}, 0", f"div {b}", f"mov {result}, {a}"], f"div {b}", ["rax", "rdx"])
+        yield "idiv", integer("idiv_two_words", size, [f"or {b}, 1", f"mov {result}, {c}", f"imul {b}"], f"idiv {b}", ["rax", "rdx"])
         for name in ["rol", "ror", "rcl", "rcr", "shl", "shr", "sar"]:
-            for n in sorted({1, 3, 7, size * 8 - 1}):
+            for n in sorted({0, 1, 3, 7, size * 8 - 1}):
                 yield name, integer(f"{name}_{n}", size, [], f"{name} {a}, {n}", ["r8"])
             # Some flags are undefined after a shift by more places than there are.
             yield name, integer(f"{name}_cl", size, [f"and ecx, {size * 8 - 1}"], f"{name} {a}, cl", ["r8"])
+            # The processor takes five bits of the number, or six, whatever the width is.
+            yield name, integer(f"{name}_any", size, [], f"{name} {a}, cl", ["r8"])
+            yield name, integer(f"{name}_width", size, [], f"{name} {a}, {size * 8}", ["r8"])
         for condition in ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"]:
             if size > 1:
                 yield "cmov", integer(f"cmov{condition}", size, ["mov r11, r10"], f"cmov{condition} {a}, {b}", ["r8"])
@@ -282,8 +289,12 @@ def integers():
             yield name, integer(name, size, [], f"{name} {a}, {b}", ["r8"])
             yield name, integer(f"{name}_number", size, [], f"{name} {a}, 9", ["r8"])
             yield name, integer(f"{name}_memory", size, [f"and {b}, 63"], f"{name} {memory}, {b}", [])
+            # The bit can lie in another word, also in one before the address.
+            yield name, integer(f"{name}_far", size, ["add rsi, 64", f"and {b}, 1023", f"sub {b}, 512"], f"{name} {memory}, {b}", [])
         for name in ["bsf", "bsr"]:
             yield name, integer(name, size, [f"or {b}, 64"], f"{name} {a}, {b}", ["r8"])
+            # Of zero, which half of the numbers are here. Processors then leave the register as it was, and compilers rely on it.
+            yield name, integer(f"{name}_any", size, ["test r10b, 1", "mov r11d, 0", f"cmove {b}, {'r11' if size == 8 else 'r11d' if size == 4 else 'r11w'}", "mov r11, rcx"], f"{name} {a}, {b}", ["r8"])
         for name in ["tzcnt", "lzcnt", "popcnt"]:
             yield name, integer(name, size, [], f"{name} {a}, {b}", ["r8"])
         yield "movbe", integer("movbe", size, [], f"movbe {a}, {memory}", ["r8"])
@@ -322,6 +333,11 @@ def integers():
             for prefix in prefixes:
                 text = f"{prefix}{name}{letter}\\n\\tmov r8, rdi\\n\\tmov rdi, r10"
                 yield name, integer(f"{prefix.strip()}{name}", size, setup, text, ["rcx", "rsi", "r8", "rax"], distances)
+                if name == "movs" and prefix:
+                    # Onto itself: each step reads what an earlier one has written.
+                    yield name, integer("rep_movs_near", size, [*setup, "lea rdi, [rsi + 3]"], text, ["rcx", "rsi", "r8", "rax"], distances)
+                if name in ("movs", "stos"):
+                    yield name, integer(f"{prefix.strip()}{name}_down", size, [*setup, "add rsi, 64", "add rdi, 64"], f"std\\n\\t{prefix}{name}{letter}\\n\\tcld\\n\\tmov r8, rdi\\n\\tmov rdi, r10", ["rcx", "rsi", "r8", "rax"], distances)
 
 
 def main():
