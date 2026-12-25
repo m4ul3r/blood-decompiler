@@ -283,7 +283,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Copies of one jump share a `switch` if they read the same entries of one table through the same registers,
   whatever the size of the table (`Hints.copies`). They do so once a round of lifting shows nothing new: before, some of
   the ways to a jump are missing, and its range is too small. Without that, an interpreter with a jump at the end of each
-  instruction has a `switch` of all instructions in each of them.
+  instruction has a `switch` of all instructions in each of them. A shared jump that has lost its index, or reads two tables
+  then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump.
 - i386: `call` of the next instruction with a `pop` right behind it sets the register and leaves the stack alone,
   since nothing keeps what is below the stack pointer. The base of the global tables that position-independent
   code stores on the stack is private like a control word of the x87 unit (`Lifter.private`), so it stays a

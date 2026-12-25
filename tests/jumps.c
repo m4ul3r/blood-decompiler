@@ -171,6 +171,27 @@ last: return sum * 9;
 done: return sum;
 }
 
+// Clang computes the address of the entry first and ends with `jmp [reg]`, so those of different ways would meet at one
+// jump for both.
+//@ i32 two_tables i32 u8*
+KEEP i32 two_tables(i32 i, const u8 *code) {
+    static const void *const first[4] = { &&a0, &&a1, &&a2, &&a3 };
+    static const void *const second[4] = { &&b0, &&b1, &&b2, &&b3 };
+    i32 sum = 0, left = 20;
+    u32 k = i & 3, m;
+enter: sum += 3; goto *first[k];
+a0: sum += 1; if (!--left) return sum; k = *code++ & 3; goto enter;
+a1: sum ^= 100; m = *code++ & 3; goto up;
+a2: sum += 1000; m = *code++ & 3; goto down;
+a3: return sum * 9;
+up: sum++; goto *second[m];
+down: sum--; goto *second[m];
+b0: if (!--left) return sum; k = *code++ & 3; goto enter;
+b1: sum ^= 9; if (!--left) return sum; k = *code++ & 3; goto enter;
+b2: sum *= 5; m = *code++ & 3; if (!--left) return sum; goto up;
+b3: sum ^= 77; if (!--left) return sum; k = *code++ & 3; goto enter;
+}
+
 // Some rare cases, which GCC moves into a part of its own. The first of them comes after other code there.
 static volatile i32 warnings;
 static __attribute__((noinline, cold)) void note_rare(i32 k) { warnings += k; }
