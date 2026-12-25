@@ -1,0 +1,103 @@
+namespace elf
+
+/// nlist names use the Darwin assembler prefix. Remove exactly one underscore,
+/// preserving the leading underscores of C identifiers and C++ mangled names.
+priv fn mach_name(strings: [u8], rows: [u8], at: u64) -> str fails { Unsupported } {
+    let start = std.bytes.load_u32_le(rows, at + binfmt.NLIST64_STRX_OFF).to_u64()
+    if start == 0 { return "" }
+    if start >= strings.len() { fail Unsupported { reason: "Mach-O symbol name outside the string table" } }
+    let end = std.bytes.find_byte(strings, start, strings.len(), 0)
+    if end == strings.len() { fail Unsupported { reason: "unterminated Mach-O symbol name" } }
+    if strings[start] == '_' { start += 1 }
+    std.text.from_utf8_lossy(strings[start..end])
+}
+
+/// Local section anchors emitted by the ARM64 assembler can share the address
+/// of the first real function or variable in the section.
+priv fn mach_anchor(name: str) -> bool {
+    if !name.starts_with("ltmp") || name.len() == 4 { return false }
+    for i in 4..name.len() { if name.byte(i) < '0' || name.byte(i) > '9' { return false } }
+    true
+}
+
+/// Non-lazy, lazy and lazy-dylib pointers, and the stubs that use them.
+priv fn mach_indirect(kind: u32) -> bool {
+    kind == 6 || kind == 7 || kind == 16 || kind == S_SYMBOL_STUBS
+}
+
+priv fn mach_imports(bytes: [u8], file: binfmt.Mach64File, rows: [u8], strings: [u8], indices: [u8], mut imports: Vec<Import>) fails { Unsupported } {
+    let by_symbol: Map<u64, u64> = Map.new()
+    let ordinal: u64 = 0
+    for seg in file.segments {
+        for i in 0..seg.nsects.to_u64() {
+            let s = file.sections[ordinal]
+            ordinal += 1
+            let kind = s.flags & 0xff
+            if !mach_indirect(kind) || s.size == 0 { continue }
+            // binfmt checked the entire section_64 but doesn't expose reserved1
+            // (first indirect symbol) and reserved2 (bytes per stub).
+            let at = seg.command_offset + 72 + i * binfmt.SECTION64_LEN
+            let first = std.bytes.load_u32_le(bytes, at + 68).to_u64()
+            let stub = kind == S_SYMBOL_STUBS
+            let width = if stub { std.bytes.load_u32_le(bytes, at + 72).to_u64() } else { 8u64 }
+            if width == 0 || s.size % width != 0 || first + s.size / width > indices.len() / 4 {
+                fail Unsupported { reason: "invalid Mach-O indirect symbol section" }
+            }
+            for j in 0..s.size / width {
+                let index = std.bytes.load_u32_le(indices, (first + j) * 4).to_u64()
+                // INDIRECT_SYMBOL_LOCAL or INDIRECT_SYMBOL_ABS, not an nlist index.
+                if (index & 0xc000_0000) != 0 { continue }
+                let row = index * binfmt.NLIST64_LEN
+                if row >= rows.len() { fail Unsupported { reason: "Mach-O indirect symbol outside the symbol table" } }
+                let tag = rows[row + binfmt.NLIST64_TYPE_OFF]
+                if (tag & binfmt.N_STAB) != 0 || (tag & binfmt.N_TYPE) != binfmt.N_UNDF { continue }
+                let addr = s.addr + j * width
+                if by_symbol.get_cloned(index) is .Some(k) {
+                    if stub && imports[k].stub == 0 { imports[k].stub = addr; continue }
+                    if !stub && imports[k].slot == 0 { imports[k].slot = addr; continue }
+                }
+                let name = mach_name(strings, rows, row)?
+                if name.is_empty() { continue }
+                by_symbol.insert(index, imports.len())
+                imports.push(Import { name, slot: if stub { 0 } else { addr }, stub: if stub { addr } else { 0 } })
+            }
+        }
+    }
+}
+
+priv fn mach_symbols(bytes: [u8], file: binfmt.Mach64File, sections: Vec<Section>, mut symbols: Vec<Symbol>, mut imports: Vec<Import>) fails { Unsupported } {
+    let slice = bytes[file.slice_offset..file.slice_offset + file.slice_size]
+    let .Some(table) = file.symtab else {
+        if file.dysymtab is .Some(d) && d.nindirectsyms != 0 { fail Unsupported { reason: "Mach-O indirect symbols without a symbol table" } }
+        return
+    }
+    let .Some(rows) = binfmt.span(slice, table.symoff.to_u64(), table.nsyms.to_u64() * binfmt.NLIST64_LEN) else {
+        fail Unsupported { reason: "Mach-O symbol table outside the slice" }
+    }
+    let .Some(strings) = binfmt.span(slice, table.stroff.to_u64(), table.strsize.to_u64()) else {
+        fail Unsupported { reason: "Mach-O string table outside the slice" }
+    }
+    for i in 0..table.nsyms.to_u64() {
+        let at = i * binfmt.NLIST64_LEN
+        let tag = rows[at + binfmt.NLIST64_TYPE_OFF]
+        if (tag & binfmt.N_STAB) != 0 || (tag & binfmt.N_TYPE) != binfmt.N_SECT { continue }
+        let ordinal = rows[at + 5].to_u64()
+        if ordinal == 0 || ordinal > sections.len() { fail Unsupported { reason: "invalid Mach-O symbol section index" } }
+        let section: view Section = sections[ordinal - 1]
+        let addr = std.bytes.load_u64_le(rows, at + 8)
+        // The linker also emits header and end markers, not function starts.
+        if addr < section.addr || addr - section.addr >= section.size || section.name.starts_with(".plt") { continue }
+        if !section.executable && !section.holds_variables { continue }
+        let name = mach_name(strings, rows, at)?
+        if name.is_empty() || ((tag & binfmt.N_EXT) == 0 && mach_anchor(name)) { continue }
+        let is_exported = (tag & (binfmt.N_EXT | binfmt.N_PEXT)) == binfmt.N_EXT
+        let kind: SymbolKind = if section.executable { .Function } else { .Object }
+        symbols.push(Symbol { name, addr, size: 0, kind, is_exported })
+    }
+    if file.dysymtab is .Some(d) && d.nindirectsyms != 0 {
+        let .Some(indices) = binfmt.span(slice, d.indirectsymoff.to_u64(), d.nindirectsyms.to_u64() * 4) else {
+            fail Unsupported { reason: "Mach-O indirect symbols outside the slice" }
+        }
+        mach_imports(bytes, file, rows, strings, indices, mut imports)?
+    }
+}

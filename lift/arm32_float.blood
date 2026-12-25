@@ -1,0 +1,276 @@
+/// What the floating-point instructions of 32-bit ARM do, as IR.
+///
+/// `d0` to `d15` consist of two `s` registers each. Where a function only uses the halves of one, those are
+/// variables of their own. Everywhere else, the variable is the whole register.
+namespace lift
+
+/// Whether the halves of `d` register `n` are two variables.
+pub fn Lifter.is_split(l: Lifter, n: u32) -> bool { n < 16 && (l.halves >> n) & 1 != 0 }
+
+/// The registers of which a function only uses halves, a bit for each.
+priv fn split_registers(w: World, g: cfg.Graph, survey: Survey) -> u32 {
+    let halves: u32 = 0
+    let whole: u32 = 0
+    for b in g.blocks { for i in b.narrow { let (h, d) = i.halves_used(); halves |= h; whole |= d } }
+    // A function can also return what another one leaves in `d0` without looking at it.
+    if survey.is_open { whole |= 1 }
+    for to in survey.callees { if w.signature(to) is .Some(s) && (s.result == .Double || s.result == .Extended) { whole |= (1u32 << s.number_count()) - 1 } }
+    if w.declared.get_view(g.entry) is .Some(s) && s.result == .Double { whole |= (1u32 << s.number_count()) - 1 }
+    halves & ~whole & 0xffff
+}
+
+/// Register `d<n>` with 64 bits.
+pub fn Lifter.d(mut l: Lifter, n: u32) -> u32 {
+    let low = l.read(XMM_LOW + n)
+    if !l.is_split(n) { return low }
+    let high = l.read(XMM_HIGH + n)
+    l.wide(low, high)
+}
+
+pub fn Lifter.set_d(mut l: Lifter, n: u32, value: u32) {
+    if !l.is_split(n) { l.write(XMM_LOW + n, value); return }
+    let low = l.f.trunc(32, value)
+    let high = l.f.trunc(32, l.shifted(64, value, 1, 32))
+    l.write(XMM_LOW + n, low)
+    l.write(XMM_HIGH + n, high)
+}
+
+/// Register `s<n>` with 32 bits.
+pub fn Lifter.s(mut l: Lifter, n: u32) -> u32 {
+    if l.is_split(n / 2) { return l.read((if n % 2 == 0 { XMM_LOW } else { XMM_HIGH }) + n / 2) }
+    let whole = l.read(XMM_LOW + n / 2)
+    let part = if n % 2 == 0 { whole } else { l.shifted(64, whole, 1, 32) }
+    l.f.trunc(32, part)
+}
+
+pub fn Lifter.set_s(mut l: Lifter, n: u32, value: u32) {
+    if l.is_split(n / 2) { l.write((if n % 2 == 0 { XMM_LOW } else { XMM_HIGH }) + n / 2, value); return }
+    let old = l.read(XMM_LOW + n / 2)
+    let whole = l.f.insert(old, value, (n % 2 * 32).to_u64())
+    l.write(XMM_LOW + n / 2, whole)
+}
+
+/// The operands of an instruction, which are all as wide.
+priv fn Lifter.float_n(mut l: Lifter, w: u32, bits: u8) -> u32 { if bits == 64 { l.d(arm32.double_n(w)) } else { l.s(arm32.single_n(w)) } }
+priv fn Lifter.float_m(mut l: Lifter, w: u32, bits: u8) -> u32 { if bits == 64 { l.d(arm32.double_m(w)) } else { l.s(arm32.single_m(w)) } }
+priv fn Lifter.float_d(mut l: Lifter, w: u32, bits: u8) -> u32 { if bits == 64 { l.d(arm32.double_d(w)) } else { l.s(arm32.single_d(w)) } }
+priv fn Lifter.set_float_d(mut l: Lifter, w: u32, bits: u8, value: u32) { if bits == 64 { l.set_d(arm32.double_d(w), value) } else { l.set_s(arm32.single_d(w), value) } }
+
+/// How an instruction rounds that has the way in its name, in the numbers of `ir.Op.Fround`: to the nearest
+/// number with halves away from zero or to the even one, up, and down.
+priv const ROUNDINGS_ARM32: [u64; 4] = [5, 0, 2, 1]
+
+/// Instructions with one operand: moves, conversions, square roots and comparisons.
+priv fn Lifter.arm32_float_two(mut l: Lifter, i: arm32.Insn, bits: u8) -> bool {
+    let w = i.word
+    let is_upper = i.bit(7)
+    let op = i.bits(16, 4)
+    match op {
+        0 | 1 | 6 => {
+            let a = l.float_m(w, bits)
+            let r = match (op, is_upper) {
+                (0, false) => a
+                (0, true) => l.f.un(.Fabs, bits, a)
+                (1, false) => l.f.un(.Fneg, bits, a)
+                (1, true) => l.f.un(.Fsqrt, bits, a)
+                (_, true) => l.f.round(a, 3)
+                _ => l.f.round(a, 4)
+            }
+            l.set_float_d(w, bits, r)
+        }
+        7 => {
+            let a = l.float_m(w, bits)
+            if !is_upper { let r = l.f.round(a, 4); l.set_float_d(w, bits, r); return true }
+            let other: u8 = if bits == 64 { 32 } else { 64 }
+            let r = l.f.un(.FloatCast, other, a)
+            l.set_float_d(w, other, r)
+        }
+        // `vcmp` and `vcmpe` only differ in what they do about numbers that are none.
+        4 | 5 => {
+            let a = l.float_d(w, bits)
+            let b = if op == 5 { l.f.constant(bits, 0) } else { l.float_m(w, bits) }
+            let flags = l.f.flags_float_arm(a, b)
+            l.write(FLOAT_FLAGS, flags)
+        }
+        8 => {
+            let a = l.s(arm32.single_m(w))
+            let r = l.f.convert(.IntToFloat, bits, a, !is_upper)
+            l.set_float_d(w, bits, r)
+        }
+        12 | 13 => {
+            let a = l.float_m(w, bits)
+            // `vcvtr` rounds as the program has set.
+            if !is_upper { a = l.f.round(a, 4) }
+            let r = l.f.convert(.FloatToInt, 32, a, op == 12)
+            l.set_s(arm32.single_d(w), r)
+        }
+        // Halves have no model yet.
+        2 | 3 | 9 => return false
+        _ => {
+            // Fixed point, with so many bits after the point.
+            let size: u32 = if is_upper { 32 } else { 16 }
+            let after = size - arm32.single_m(w)
+            let is_unsigned = op & 1 != 0
+            if op < 12 {
+                let raw = l.s(arm32.single_d(w))
+                let part = if size == 16 { l.f.trunc(16, raw) } else { raw }
+                let wide = if size == 32 { part } else if is_unsigned { l.f.zext(32, part) } else { l.f.sext(32, part) }
+                let number = l.f.convert(.IntToFloat, bits, wide, is_unsigned)
+                let r = if after == 0 { number } else { let scale = l.arm64_power(bits, -after.to_i64()); l.f.bin(.Fmul, bits, number, scale) }
+                l.set_float_d(w, bits, r)
+                return true
+            }
+            let a = l.float_d(w, bits)
+            if after != 0 { let scale = l.arm64_power(bits, after.to_i64()); a = l.f.bin(.Fmul, bits, a, scale) }
+            let r = l.f.convert(.FloatToInt, 32, a, is_unsigned)
+            if size == 16 { r = l.arm32_saturated(r, 16, is_unsigned) }
+            // The rest of a `d` register gets the sign.
+            let whole = if bits == 32 { r } else if is_unsigned { l.f.zext(64, r) } else { l.f.sext(64, r) }
+            l.set_float_d(w, bits, whole)
+        }
+    }
+    true
+}
+
+/// `vldr` and `vstr`.
+priv fn Lifter.arm32_float_access(mut l: Lifter, w: World, i: arm32.Insn) {
+    let is_double = i.bits(8, 4) == 11
+    let bits: u8 = if is_double { 64 } else { 32 }
+    let start = if i.rn() == arm32.PC { l.f.address(32, i.pc() & ~3u64) } else { l.r(i, i.rn()) }
+    let by = l.f.constant(32, (i.bits(0, 8) * 4).to_u64())
+    let at = l.f.bin(if i.bit(23) { .Add } else { .Sub }, 32, start, by)
+    l.arm32_move_float(w, i, at, if is_double { arm32.double_d(i.word) } else { arm32.single_d(i.word) }, bits)
+}
+
+/// Moves one `s` or `d` register from or to memory.
+priv fn Lifter.arm32_move_float(mut l: Lifter, w: World, i: arm32.Insn, at: u32, n: u32, bits: u8) {
+    if i.bit(20) {
+        let value = l.read_memory(w, at, bits)
+        if bits == 64 { l.set_d(n, value) } else { l.set_s(n, value) }
+    } else {
+        let value = if bits == 64 { l.d(n) } else { l.s(n) }
+        // A VSTR of the return register is width evidence even when the
+        // caller does not use it in a floating-point calculation.
+        if n == 0 && i.class == .FloatLoadStore && w.convention.float_count > 0 && !w.is_exact {
+            let source = l.f.node(value)
+            if source.op == .Trunc { source = l.f.node(source.a) }
+            if source.op == .CallExtra && ir.extra_of(source) == .Float {
+                let call = source.call_index()
+                let old = l.f.calls[call].stored_float
+                if old == 0 || bits > old { l.f.calls[call].stored_float = bits }
+            }
+        }
+        l.store(at, value)
+    }
+}
+
+/// `vldm`, `vstm`, `vpush` and `vpop`.
+priv fn Lifter.arm32_float_multiple(mut l: Lifter, w: World, i: arm32.Insn) {
+    let is_double = i.bits(8, 4) == 11
+    let bits: u8 = if is_double { 64 } else { 32 }
+    let first = if is_double { arm32.double_d(i.word) } else { arm32.single_d(i.word) }
+    let count = if is_double { i.bits(1, 7) } else { i.bits(0, 8) }
+    let base = l.r(i, i.rn())
+    let size = l.f.constant(32, (i.bits(0, 8) * 4).to_u64())
+    let is_added = i.bit(23)
+    let moved = l.arm32_moved(base, size, !is_added)
+    let lowest = if is_added { base } else { moved }
+    if i.bit(21) && !i.bit(20) { l.set_r(i.rn(), moved) }
+    for k in 0..count {
+        let at = l.f.bin(.Add, 32, lowest, l.f.constant(32, k.to_u64() * (bits / 8).to_u64()))
+        l.arm32_move_float(w, i, at, first + k, bits)
+    }
+    if i.bit(21) && i.bit(20) { l.set_r(i.rn(), moved) }
+}
+
+/// Lifts a floating-point instruction. Returns false if it has no model here.
+pub fn Lifter.arm32_float(mut l: Lifter, w: World, i: arm32.Insn) -> bool {
+    let word = i.word
+    let kind = i.bits(8, 4)
+    let bits: u8 = if kind == 11 { 64 } else { 32 }
+    // Numbers with 16 bits.
+    if kind == 9 && (match i.class { .FloatLoadStore | .FloatCore | .FloatImmediate | .FloatThree | .FloatTwo | .FloatSelect | .FloatMinMax | .FloatRound => true, _ => false }) { return false }
+    match i.class {
+        .FloatLoadStore => l.arm32_float_access(w, i)
+        .FloatMultiple => l.arm32_float_multiple(w, i)
+        .FloatPair => {
+            let first = i.bits(12, 4).to_u8()
+            let second = i.rn()
+            if bits == 64 {
+                let n = arm32.double_m(word)
+                if i.bit(20) { let v = l.d(n); l.set_wide(first, second, v) } else { let v = l.wide(l.r(i, first), l.r(i, second)); l.set_d(n, v) }
+            } else {
+                let n = arm32.single_m(word)
+                if i.bit(20) {
+                    let a = l.s(n)
+                    let b = l.s(n + 1)
+                    l.set_r(first, a)
+                    l.set_r(second, b)
+                } else {
+                    let a = l.r(i, first)
+                    let b = l.r(i, second)
+                    l.set_s(n, a)
+                    l.set_s(n + 1, b)
+                }
+            }
+        }
+        .FloatCore => {
+            let t = i.bits(12, 4).to_u8()
+            let n = arm32.single_n(word)
+            if i.bit(20) { let v = l.s(n); l.set_r(t, v) } else { let v = l.r(i, t); l.set_s(n, v) }
+        }
+        .FloatStatus => {
+            if i.bits(16, 4) != 1 { return false }
+            let t = i.bits(12, 4).to_u8()
+            // Most of the time, this only fetches the flags of a comparison.
+            if i.bit(20) && t == arm32.PC { let flags = l.read(FLOAT_FLAGS); l.write(FLAGS, flags); return true }
+            if i.bit(20) { let v = l.call_helper("read_fpscr", []); l.set_r(t, l.f.trunc(32, v)) } else { let v = l.f.zext(64, l.r(i, t)); let _ = l.call_helper("write_fpscr", [v]); l.sets_rounding = true }
+        }
+        .FloatImmediate => {
+            let value = l.f.constant(bits, arm64_small_number((i.bits(16, 4) * 16 + i.bits(0, 4)).to_u64(), bits))
+            l.set_float_d(word, bits, value)
+        }
+        .FloatThree => {
+            let a = l.float_n(word, bits)
+            let b = l.float_m(word, bits)
+            let is_second = i.bit(6)
+            let op = i.bits(20, 4) & 11
+            let r = match op {
+                0 | 1 => {
+                    // Rounded after the product, and again after the sum.
+                    let c = l.float_d(word, bits)
+                    let product = l.f.bin(.Fmul, bits, a, b)
+                    if is_second { product = l.f.un(.Fneg, bits, product) }
+                    if op == 1 { c = l.f.un(.Fneg, bits, c) }
+                    l.f.bin(.Fadd, bits, c, product)
+                }
+                2 => { let product = l.f.bin(.Fmul, bits, a, b); if is_second { l.f.un(.Fneg, bits, product) } else { product } }
+                3 => l.f.bin(if is_second { .Fsub } else { .Fadd }, bits, a, b)
+                8 => l.f.bin(.Fdiv, bits, a, b)
+                _ => {
+                    // Rounded once. Bit 0 is for the sign of the sum, and the one that names the second form for
+                    // that of the product.
+                    let c = l.float_d(word, bits)
+                    let signs: u64 = if op == 9 { if is_second { 3 } else { 2 } } else if is_second { 1 } else { 0 }
+                    l.f.fma(bits, a, b, c, signs)
+                }
+            }
+            l.set_float_d(word, bits, r)
+        }
+        .FloatTwo => return l.arm32_float_two(i, bits)
+        .FloatSelect => {
+            let a = l.float_n(word, bits)
+            let b = l.float_m(word, bits)
+            let flags = l.read(FLAGS)
+            let holds = l.f.condition(cfg.CONDITIONS_ARM64[[0u32, 6, 10, 12][i.bits(20, 2)]], flags)
+            l.set_float_d(word, bits, l.f.select(holds, a, b))
+        }
+        .FloatRound => {
+            let a = l.float_m(word, bits)
+            let r = l.f.round(a, ROUNDINGS_ARM32[i.bits(16, 2)])
+            if i.bit(18) { let n = l.f.convert(.FloatToInt, 32, r, !i.bit(7)); l.set_s(arm32.single_d(word), n) } else { l.set_float_d(word, bits, r) }
+        }
+        _ => return false
+    }
+    true
+}

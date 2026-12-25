@@ -32,17 +32,19 @@ priv fn library_reach(w: lift.World, f: ir.Func, call: ir.Call, to: u64, k: u64)
     let position: u64 = 0
     let left = k + 1
     while left > 0 { if !sig.params[position].is_float() { left -= 1 }; position += 1 }
+    // The table has the sizes of a machine where a `long` has 64 bits.
+    let is_other = w.convention.style == .Windows || w.convention.is_narrow()
     for (at, pointee) in w.pointees_at(to) {
         if at != position { continue }
         match pointee {
             .Structure(number) => {
                 let (structure, size) = abi.structure(number)
                 // This stands for several others.
-                return if size == 0 || structure == "struct sockaddr" { ANYWHERE } else { size }
+                return if size == 0 || is_other || structure == "struct sockaddr" { ANYWHERE } else { size }
             }
-            .Text | .Pointer => return 8
+            .Text | .Pointer => return w.convention.bytes()
             .Signed(8) | .Unsigned(8) => ()
-            .Signed(bits) | .Unsigned(bits) | .Floating(bits) => return bits.to_u64() / 8
+            .Signed(bits) | .Unsigned(bits) | .Floating(bits) => return if bits == 64 && is_other { ANYWHERE } else { bits.to_u64() / 8 }
         }
     }
     // The size of memory comes after its address.
@@ -62,7 +64,7 @@ priv fn library_reach(w: lift.World, f: ir.Func, call: ir.Call, to: u64, k: u64)
 /// How many bytes from the address in integer argument `k` of `call` the callee looks at.
 priv fn Prototypes.argument_reach(p: Prototypes, w: lift.World, f: ir.Func, call: ir.Call, k: u64) -> u64 {
     let .Direct(to) = call.callee else { return ANYWHERE }
-    if w.found.contains(to) { p.reach.get_cloned(port_of(to, k)) ?? ANYWHERE } else { library_reach(w, f, call, to, k) }
+    if w.found.contains(to) { p.reach.get_cloned(port_of(to, argument_port(w, to, k))) ?? ANYWHERE } else { library_reach(w, f, call, to, k) }
 }
 
 /// Finds out how far functions look from the addresses on the stack that they are given.
@@ -73,7 +75,7 @@ fn Prototypes.find_reach(mut p: Prototypes, w: lift.World) {
         for call in f.calls {
             let .Direct(to) = call.callee else { continue }
             if call.node == ir.NONE || !w.found.contains(to) { continue }
-            for k in 0..call.args.len() { if f.node(call.args[k]).op == .Frame { work.push(port_of(to, k)) } }
+            for k in 0..call.args.len() { if f.node(call.args[k]).op == .Frame { work.push(port_of(to, argument_port(w, to, k))) } }
         }
     }
     let known: Map<Port, Reach> = Map.new()
@@ -142,7 +144,7 @@ priv fn reach_of(w: lift.World, lifted: lift.Lifted, port: Port) -> Reach {
             if call.callee is .Pointer(target) && f.resolve(target) == id { out.most = ANYWHERE; return out }
             for k in 0..call.args.len() {
                 if f.resolve(call.args[k]) != id { continue }
-                if call.callee is .Direct(to) && w.found.contains(to) { out.passes.push((port_of(to, k), distance)); continue }
+                if call.callee is .Direct(to) && w.found.contains(to) { out.passes.push((port_of(to, argument_port(w, to, k)), distance)); continue }
                 let end = if call.callee is .Direct(to) { library_reach(w, f, call, to, k) } else { ANYWHERE }
                 if end > MOST { out.most = ANYWHERE; return out }
                 if distance + end > out.most { out.most = distance + end }
@@ -170,7 +172,7 @@ priv fn uses_of_stack(w: lift.World, f: ir.Func, plan: Plan, hints: Prototypes) 
         for k in 0..call.args.len() {
             let a = f.node(call.args[k])
             if a.op != .Frame { continue }
-            let declared = if call.callee is .Direct(to) { hints.pointee(to, k) } else { Option<Type>.None }
+            let declared = if call.callee is .Direct(to) { hints.pointee(to, argument_port(w, to, k)) } else { Option<Type>.None }
             out.push(Use { at: a.imm.to_i64(), reach: hints.argument_reach(w, f, call, k), declared })
         }
         if n.a != ir.NONE { note.push((n.a, ANYWHERE)) }
@@ -194,25 +196,67 @@ priv fn uses_of_stack(w: lift.World, f: ir.Func, plan: Plan, hints: Prototypes) 
     out
 }
 
-/// The addresses on the stack that pointers are compared with, each with where such a pointer may come from.
+/// Which addresses on the stack belong together: the first of each pair is where a pointer starts or goes down to,
+/// and the second is what it is compared with, or came down from. So are all of those whose distance from each other
+/// the code may use.
 priv fn walks(f: ir.Func, plan: Plan) -> Vec<(i64, i64)> {
     let out: Vec<(i64, i64)> = []
+    let is_place = counts_from_stack(f, plan)
+    let numbers: Vec<i64> = []
     for i in 0..plan.live.len() {
         let n = f.nodes[i]
-        if !plan.live[i] || !n.op.is_comparison() || f.resolve(i.to_u32()) != i.to_u32() { continue }
-        for (stop, pointer) in [(n.a, n.b), (n.b, n.a)] {
-            if f.node(stop).op != .Frame { continue }
-            let work: Vec<u32> = [f.resolve(pointer)]
-            let seen: Set<u32> = Set.new()
-            while (try work.pop()).ok() is .Some(id) {
-                if !seen.insert(id) { continue }
-                let m = f.nodes[id]
-                match m.op {
-                    .Frame => out.push((m.imm.to_i64(), f.node(stop).imm.to_i64()))
-                    .Phi | .Select | .Add | .Sub => for a in f.operands(id) { work.push(f.resolve(a)) }
-                    _ => ()
-                }
+        if !plan.live[i] || f.resolve(i.to_u32()) != i.to_u32() { continue }
+        if n.op.is_comparison() {
+            for (stop, pointer) in [(n.a, n.b), (n.b, n.a)] {
+                if f.node(stop).op != .Frame || !is_place[f.resolve(pointer)] { continue }
+                for from in frames_behind(f, pointer) { out.push((from, f.node(stop).imm.to_i64())) }
             }
+        }
+        // The compiler has already added up all of this where it goes on from a single address.
+        if n.op == .Add && f.as_const(n.b) is .Some(k) && ir.signed(k, n.bits) < 0 && is_place[f.resolve(n.a)] && (f.node(n.a).op == .Phi || f.node(n.a).op == .Select) {
+            for from in frames_behind(f, n.a) { out.push((from + ir.signed(k, n.bits), from)) }
+        }
+        if n.op == .Sub && f.as_const(n.b).is_none() && is_place[f.resolve(n.a)] && is_place[f.resolve(n.b)] {
+            for id in [n.a, n.b] { for at in frames_behind(f, id) { numbers.push(at) } }
+        }
+        if n.op == .Trunc || n.op == .Neg || n.op == .Not || n.op == .Mul {
+            for id in [n.a, n.b] { if id != ir.NONE && is_place[f.resolve(id)] { for at in frames_behind(f, id) { numbers.push(at) } } }
+        }
+    }
+    if numbers.len() > 1 {
+        numbers.sort()
+        if numbers[0] < numbers[numbers.len() - 1] { out.push((numbers[0], numbers[numbers.len() - 1])) }
+    }
+    out
+}
+
+/// Which values may be addresses on the stack, or are counted from one.
+priv fn counts_from_stack(f: ir.Func, plan: Plan) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    let users = f.users(plan.live)
+    let work: Vec<u32> = []
+    for i in 0..plan.live.len() { if plan.live[i] && f.nodes[i].op == .Frame { out[i] = true; work.push(i.to_u32()) } }
+    while (try work.pop()).ok() is .Some(at) {
+        for u in users[at] {
+            if u == ir.NONE || out[u] { continue }
+            match f.nodes[u].op { .Phi | .Select | .Add | .Sub => { out[u] = true; work.push(u) }, _ => () }
+        }
+    }
+    out
+}
+
+/// The addresses on the stack that `id` may be, or may be counted from.
+priv fn frames_behind(f: ir.Func, id: u32) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let work: Vec<u32> = [f.resolve(id)]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Frame => out.push(n.imm.to_i64())
+            .Phi | .Select | .Add | .Sub => for a in f.operands(at) { work.push(f.resolve(a)) }
+            _ => ()
         }
     }
     out
@@ -238,7 +282,8 @@ pub fn arrange_objects(w: lift.World, f: ir.Func, plan: Plan, hints: Prototypes,
             } else if inside != 0 { is_mixed[k] = true }
         }
     }
-    // Up to where a loop over each object goes. Compilers may compare with an address well past its end.
+    // Up to where a loop over each object goes, or where something steps down into it from. Compilers may compare with
+    // an address well past its end.
     let stops: Vec<i64> = Vec.filled(count, std.i64.MIN)
     for (from, to) in walks(f, plan) {
         for k in 0..count { if from >= objects[k].offset && from < objects[k].offset + objects[k].size.to_i64() && to > stops[k] { stops[k] = to } }

@@ -1,0 +1,135 @@
+/// TPI and IPI have independent index spaces. Index only complete records, so a
+/// bad string or numeric leaf can never borrow bytes from the following record.
+namespace pdb
+
+priv struct CvIndex { first: u64, offsets: Vec<u64> }
+
+priv fn cv_word(bytes: [u8], at: u64) -> u64 { std.bytes.load_u32_le(bytes, at).to_u64() }
+priv fn cv_half(bytes: [u8], at: u64) -> u64 { std.bytes.load_u16_le(bytes, at).to_u64() }
+
+priv fn cv_index(bytes: [u8]) -> CvIndex fails { Invalid } {
+    if bytes.len() == 0 { return CvIndex { first: 0x1000, offsets: [] } }
+    if bytes.len() < 56 { fail Invalid { reason: "truncated PDB type stream header" } }
+    let start = cv_word(bytes, 4)
+    let first = cv_word(bytes, 8)
+    let last = cv_word(bytes, 12)
+    let size = cv_word(bytes, 16)
+    if start < 56 || start > bytes.len() || size > bytes.len() - start || first < 0x1000 || last < first || last > 0x8000_0000 || last - first > size / 4 {
+        fail Invalid { reason: "invalid PDB type stream bounds" }
+    }
+    let offsets: Vec<u64> = []
+    let at = start
+    let end = start + size
+    while at < end {
+        if end - at < 4 || offsets.len() == last - first { fail Invalid { reason: "unexpected PDB type record" } }
+        let length = 2 + cv_half(bytes, at)
+        if length < 4 || length % 4 != 0 || length > end - at { fail Invalid { reason: "invalid PDB type record length" } }
+        offsets.push(at)
+        at += length
+    }
+    if offsets.len() != last - first { fail Invalid { reason: "missing PDB type records" } }
+    CvIndex { first, offsets }
+}
+
+/// The result starts with the leaf kind. Offsets are relative to the stream header.
+priv fn cv_leaf(bytes: [u8], index: CvIndex, id: u64) -> Option<[u8]> {
+    if id < index.first { return .None }
+    let start = index.offsets.get_cloned(id - index.first)?
+    let at = start + 2
+    .Some(bytes[at..at + cv_half(bytes, start)])
+}
+
+/// Sizes and offsets are nonnegative; signed numeric leaves can encode them too.
+priv fn cv_number(bytes: [u8], mut at: u64) -> Option<u64> {
+    if at + 2 > bytes.len() { return .None }
+    let code = cv_half(bytes, at)
+    at += 2
+    if code < 0x8000 { return .Some(code) }
+    let width: u64 = match code {
+        0x8000 => 1
+        0x8001 | 0x8002 => 2
+        0x8003 | 0x8004 => 4
+        0x8009 | 0x800a => 8
+        _ => return .None
+    }
+    if width > bytes.len() - at { return .None }
+    let n: u64 = 0
+    for k in 0..width { n |= bytes[at + k].to_u64() << (8 * k) }
+    at += width
+    if n > 0xffff_ffff || ((code == 0x8000 || code & 1 != 0) && bytes[at - 1] >= 128) { return .None }
+    .Some(n)
+}
+
+priv fn cv_string(bytes: [u8], mut at: u64) -> Option<str> {
+    if at >= bytes.len() { return .None }
+    let end = std.bytes.find_byte(bytes, at, bytes.len(), 0)
+    if end == bytes.len() { return .None }
+    let text = (try std.text.from_utf8_slice(bytes[at..end])).ok()?
+    at = end + 1
+    .Some(text)
+}
+
+/// The two-byte length word precedes this slice. LF_PADn counts itself.
+priv fn cv_align(bytes: [u8], mut at: u64) -> bool {
+    let n = (6 - at % 4) % 4
+    if at + n > bytes.len() { return false }
+    for i in 0..n { if bytes[at + i].to_u64() != 0xf0 + n - i { return false } }
+    at += n
+    true
+}
+
+priv fn cv_identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { continue }
+        if i == 0 || b < '0' || b > '9' { return false }
+    }
+    match name {
+        "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do" | "double" | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline" | "int" | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof" | "static" | "struct" | "switch" | "typedef" | "union" | "unsigned" | "void" | "volatile" | "while" => false
+        "_Alignas" | "_Alignof" | "_Atomic" | "_Bool" | "_Complex" | "_Generic" | "_Imaginary" | "_Noreturn" | "_Static_assert" | "_Thread_local" => false
+        _ => true
+    }
+}
+
+priv struct CvTag { name: str, unique: str, size: u64, list: u64, count: u64, forward: bool }
+
+priv fn cv_tag(leaf: [u8]) -> Option<CvTag> {
+    if leaf.len() < 18 || (cv_half(leaf, 0) != 0x1505 && cv_half(leaf, 0) != 0x1504) { return .None }
+    let count = cv_half(leaf, 2)
+    let flags = cv_half(leaf, 4)
+    let list = cv_word(leaf, 6)
+    let forward = flags & 0x80 != 0
+    let at: u64 = 18
+    let size = cv_number(leaf, mut at)?
+    let name = cv_string(leaf, mut at)?
+    if !cv_identifier(name) || (!forward && size == 0) { return .None }
+    let unique = if flags & 0x200 != 0 { cv_string(leaf, mut at)? } else { "" }
+    if !cv_align(leaf, mut at) || at != leaf.len() { return .None }
+    .Some(CvTag { name, unique, size, list, count, forward })
+}
+
+priv fn cv_primitive(code: u64) -> Option<dwarf.Type> {
+    // Windows uses LLP64. In particular, T_LONG and T_INT4 have distinct spellings.
+    let (kind, size, name): (dwarf.Kind, u64, str) = match code {
+        0x03 => (dwarf.Kind.Void, 0u64, "void")
+        0x10 | 0x68 => (dwarf.Kind.Int, 1, "signed char")
+        0x20 | 0x69 | 0x7c => (dwarf.Kind.Uint, 1, "unsigned char")
+        0x70 => (dwarf.Kind.Int, 1, "char")
+        0x11 | 0x72 => (dwarf.Kind.Int, 2, "short")
+        0x21 | 0x71 | 0x73 | 0x7a => (dwarf.Kind.Uint, 2, "unsigned short")
+        0x74 => (dwarf.Kind.Int, 4, "int")
+        0x75 | 0x7b => (dwarf.Kind.Uint, 4, "unsigned int")
+        0x08 | 0x12 => (dwarf.Kind.Int, 4, "long")
+        0x22 => (dwarf.Kind.Uint, 4, "unsigned long")
+        0x13 | 0x76 => (dwarf.Kind.Int, 8, "long long")
+        0x23 | 0x77 => (dwarf.Kind.Uint, 8, "unsigned long long")
+        0x14 | 0x78 => (dwarf.Kind.Int, 16, "__int128")
+        0x24 | 0x79 => (dwarf.Kind.Uint, 16, "unsigned __int128")
+        0x30 => (dwarf.Kind.Uint, 1, "_Bool")
+        0x40 => (dwarf.Kind.Float, 4, "float")
+        0x41 => (dwarf.Kind.Float, 8, "double")
+        _ => return .None
+    }
+    .Some(dwarf.Type { kind, size, name, record: 0 })
+}

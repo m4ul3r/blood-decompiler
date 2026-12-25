@@ -1,0 +1,126 @@
+/// MSF 7.0. The superblock points to one block of directory block numbers. The
+/// directory in turn gives the size and ordered block list of every logical stream.
+namespace pdb
+
+@derive(Copy)
+priv struct MsfStream {
+    size: u64
+    list: u64     // offset of the first block number in the directory
+    linear: u64   // bytes available without gathering discontiguous blocks
+}
+
+priv struct Msf {
+    block: u64
+    directory: Vec<u8>
+    streams: Vec<MsfStream>
+}
+
+priv fn msf_word(bytes: [u8], at: u64) -> u64 { std.bytes.load_u32_le(bytes, at).to_u64() }
+
+/// Reject aliases, including aliases with metadata and both periodic free page maps.
+/// In particular a short file cannot expand to arbitrarily many repeated blocks.
+priv fn msf_claim(mut used: Vec<bool>, block: u64, page: u64) fails { Invalid } {
+    if page == 0 || page >= used.len() || page % block == 1 || page % block == 2 || used[page] {
+        fail Invalid { reason: "invalid or overlapping MSF block" }
+    }
+    used[page] = true
+}
+
+priv fn msf_directory(bytes: [u8]) -> Msf fails { Invalid } {
+    let magic = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
+    if bytes.len() < 56 { fail Invalid { reason: "truncated MSF superblock" } }
+    for i in 0..32u64 {
+        if bytes[i] != magic[i] { fail Invalid { reason: "expected an MSF 7.0 PDB" } }
+    }
+    let block = msf_word(bytes, 32)
+    let free = msf_word(bytes, 36)
+    let count = msf_word(bytes, 40)
+    let size = msf_word(bytes, 44)
+    let map = msf_word(bytes, 52)
+    if block < 512 || block > 32768 || block & (block - 1) != 0 || count * block != bytes.len() || (free != 1 && free != 2) {
+        fail Invalid { reason: "invalid MSF block size, count or free page map" }
+    }
+    let pages = (size + block - 1) / block
+    if size < 4 || size % 4 != 0 || pages > block / 4 || pages > count {
+        fail Invalid { reason: "invalid MSF directory size" }
+    }
+    let used: Vec<bool> = Vec.filled(count, false)
+    msf_claim(mut used, block, map)?
+    let joined = std.bytes.Bytes.with_capacity(size)
+    for i in 0..pages {
+        let page = msf_word(bytes, map * block + i * 4)
+        msf_claim(mut used, block, page)?
+        let at = page * block
+        joined.push_bytes(bytes[at..at + std.num.min(block, size - i * block)])
+    }
+    let directory = joined.into_vec()
+    let n = msf_word(directory, 0)
+    let list = 4 + n * 4
+    if n < 4 || n > 65536 || list > size { fail Invalid { reason: "invalid PDB stream count" } }
+    let streams: Vec<MsfStream> = Vec.with_capacity(n)
+    for i in 0..n {
+        let length = msf_word(directory, 4 + i * 4)
+        if length == 0xffff_ffff { length = 0 } // absent stream, consumes no blocks
+        let blocks = (length + block - 1) / block
+        if blocks > (size - list) / 4 { fail Invalid { reason: "truncated MSF stream block list" } }
+        let linear: u64 = 0
+        let previous: u64 = 0
+        for j in 0..blocks {
+            let page = msf_word(directory, list + j * 4)
+            msf_claim(mut used, block, page)?
+            if j == 0 || (linear == j * block && page == previous + 1) { linear += block }
+            previous = page
+        }
+        streams.push(MsfStream { size: length, list, linear })
+        list += blocks * 4
+    }
+    if list != size { fail Invalid { reason: "unexpected trailing MSF block numbers" } }
+    Msf { block, directory, streams }
+}
+
+/// Only gather the requested prefix. A module can have much more line data than symbols.
+priv fn msf_gather(bytes: [u8], msf: Msf, stream: MsfStream, size: u64, mut out: std.bytes.Bytes) {
+    let list = stream.list
+    while out.len() < size {
+        let at = msf_word(msf.directory, list) * msf.block
+        out.push_bytes(bytes[at..at + std.num.min(msf.block, size - out.len())])
+        list += 4
+    }
+}
+
+/// Callers have checked the prefix against the declared stream size. Borrow an
+/// uninterrupted prefix directly and reuse scratch space across fragmented modules.
+priv fn msf_prefix(bytes: [u8], msf: Msf, stream: MsfStream, size: u64, mut scratch: std.bytes.Bytes) -> [u8] {
+    if size == 0 { return bytes[..0] }
+    if size <= stream.linear {
+        let at = msf_word(msf.directory, stream.list) * msf.block
+        return bytes[at..at + size]
+    }
+    scratch.clear()
+    msf_gather(bytes, msf, stream, size, mut scratch)
+    scratch.view_of()
+}
+
+priv fn msf_types(bytes: [u8], msf: Msf, index: u64) -> Vec<u8> {
+    if index >= msf.streams.len() { return [] }
+    let stream = msf.streams[index]
+    let out = std.bytes.Bytes.with_capacity(stream.size)
+    msf_gather(bytes, msf, stream, stream.size, mut out)
+    out.into_vec()
+}
+
+/// The GUID in stream 1 is stored in the same mixed-endian byte order as in RSDS.
+/// Check the complete identity before interpreting any symbol or type stream.
+pub fn parse(bytes: [u8], identity: Identity, sections: Vec<Section>) -> Data fails { Invalid } {
+    let msf = msf_directory(bytes)?
+    let info = msf.streams[1]
+    if info.size < 28 { fail Invalid { reason: "missing PDB information or GUID" } }
+    let at = msf_word(msf.directory, info.list) * msf.block
+    if msf_word(bytes, at) < 20000404 { fail Invalid { reason: "unsupported pre-RSDS PDB version" } }
+    for i in 0..16u64 {
+        if bytes[at + 12 + i] != identity.guid[i] { fail Invalid { reason: "PDB GUID does not match PE CodeView identity" } }
+    }
+    if std.bytes.load_u32_le(bytes, at + 8) != identity.age { fail Invalid { reason: "PDB age does not match PE CodeView identity" } }
+    let symbols = dbi_symbols(bytes, msf, sections)?
+    Data { tpi: msf_types(bytes, msf, 2), ipi: msf_types(bytes, msf, 4), symbols }
+}

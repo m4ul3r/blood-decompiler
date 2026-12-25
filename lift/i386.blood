@@ -1,0 +1,157 @@
+/// Legacy x86 uses the same register numbers and integer operations as long
+/// mode, but addresses, flags' inputs, and the stack all start at 32 bits.
+namespace lift
+
+/// Effective offset before adding a segment base. An address override wraps
+/// the entire sum modulo 2^16, including the displacement, even for LEA.
+fn Lifter.i386_address(mut l: Lifter, i: x86.Insn, m: x86.Mem) -> u32 {
+    if i.absolute(m) is .Some(at) {
+        return if at >= l.fixed.0 && at < l.fixed.1 { l.f.address(32, at) } else { l.f.constant(32, at) }
+    }
+    let sum = if m.base == x86.NO_REG { ir.NONE } else { l.read(m.base.to_u32()) }
+    if m.index != x86.NO_REG {
+        let index = l.read(m.index.to_u32())
+        if m.scale != 1 {
+            let scale = l.f.constant(32, m.scale.to_u64())
+            index = l.f.bin(.Mul, 32, index, scale)
+        }
+        sum = if sum == ir.NONE { index } else { l.f.bin(.Add, 32, sum, index) }
+    }
+    if m.disp != 0 || sum == ir.NONE {
+        let away = m.disp.to_u64() & 0xffff_ffff
+        let fixed = !m.addr16 && m.seg == x86.SEG_NONE && away >= l.fixed.0 && away < l.fixed.1
+        let disp = if fixed { l.f.address(32, away) } else { l.f.constant(32, away) }
+        sum = if sum == ir.NONE { disp } else { l.f.bin(.Add, 32, sum, disp) }
+    }
+    if !m.addr16 { return sum }
+    let low = l.f.trunc(16, sum)
+    l.f.zext(32, low)
+}
+
+/// GCC's get-PC thunk is `mov reg, [esp]; ret`, optionally behind ENDBR32.
+/// Check the code rather than relying on symbols, which may have been stripped.
+priv fn i386_thunk(bytes: [u8]) -> Option<u32> {
+    let at: u64 = if bytes.len() >= 4 && std.bytes.load_u32_le(bytes, 0) == 0xfb1e_0ff3 { 4 } else { 0 }
+    if bytes.len() < at + 4 || bytes[at] != 0x8b || (bytes[at + 1] & 0xc7) != 4 || bytes[at + 2] != 0x24 { return .None }
+    let reg = (bytes[at + 1] >> 3) & 7
+    if reg == x86.RSP { return .None }
+    at += 3
+    if bytes[at] == 0xf3 { at += 1 }
+    if at < bytes.len() && bytes[at] == 0xc3 { .Some(reg.to_u32()) } else { .None }
+}
+
+/// A call to the next instruction is a push, not a call boundary. The
+/// subsequent pop or stack load sees the same relocatable address as a thunk.
+priv fn Lifter.i386_call(mut l: Lifter, w: World, i: x86.Insn) {
+    if i.operands[0] is .Target(to) {
+        if to == (i.end() & 0xffff_ffff) {
+            let pc = l.f.address(i.size * 8, to)
+            l.push_stack(pc)
+            return
+        }
+        if i.size == 4 && w.image.bytes_at(to) is .Some(bytes) && i386_thunk(bytes) is .Some(reg) {
+            let pc = l.f.address(32, i.end())
+            l.write(reg, pc)
+            return
+        }
+    }
+    // A 16-bit return address is not an ordinary cdecl call frame.
+    if i.size != 4 { l.unmodelled(w, i); return }
+    let _ = l.call(w, i, false)
+}
+
+/// ENTER with no enclosing frames, as used in place of the usual three
+/// instructions. The size of the local area is unsigned, not a signed imm16.
+priv fn Lifter.i386_enter(mut l: Lifter, i: x86.Insn) -> bool {
+    let .Imm { value, .. } = i.operands[0] else { return false }
+    let .Imm { value: level, .. } = i.operands[1] else { return false }
+    if level & 31 != 0 { return false }
+    let bp = x86.Reg { class: .Gpr, num: x86.RBP, size: i.size }
+    let old = l.reg(bp)
+    l.push_stack(old)
+    let frame = l.read(x86.RSP.to_u32())
+    let low = l.f.trunc(i.size * 8, frame)
+    l.set_reg(bp, low)
+    let size = l.f.constant(32, value.to_u64() & 0xffff)
+    let top = l.f.bin(.Sub, 32, frame, size)
+    l.write(x86.RSP.to_u32(), top)
+    true
+}
+
+/// PUSHA saves the original stack pointer. POPA skips that slot altogether.
+priv fn Lifter.i386_all(mut l: Lifter, size: u8, push: bool) {
+    if push {
+        let original = l.reg(x86.Reg { class: .Gpr, num: x86.RSP, size })
+        for r in 0..8u8 {
+            let v = if r == x86.RSP { original } else { l.reg(x86.Reg { class: .Gpr, num: r, size }) }
+            l.push_stack(v)
+        }
+    } else {
+        for k in 0..8u8 {
+            let num = 7 - k
+            if num == x86.RSP {
+                let sp = l.read(x86.RSP.to_u32())
+                let bytes = l.f.constant(32, size.to_u64())
+                let next = l.f.bin(.Add, 32, sp, bytes)
+                l.write(x86.RSP.to_u32(), next)
+            } else {
+                let value = l.pop_stack(size * 8)
+                l.set_reg(x86.Reg { class: .Gpr, num, size }, value)
+            }
+        }
+    }
+}
+
+/// String helpers assume a flat address space and full-width index registers.
+priv fn i386_flat_string(i: x86.Insn) -> bool {
+    if i.addr16 || i.stray_seg == x86.SEG_FS || i.stray_seg == x86.SEG_GS { return false }
+    for o in i.operands { if o is .Mem(m) && (m.seg == x86.SEG_FS || m.seg == x86.SEG_GS) { return false } }
+    true
+}
+
+fn Lifter.i386_insn(mut l: Lifter, w: World, i: x86.Insn) {
+    let name: view str = w.tables.name(i.name)
+    l.begin_instruction()
+    l.i386_any(w, i, name)
+    l.end_x86(i, name, w.is_exact)
+}
+
+priv fn Lifter.i386_any(mut l: Lifter, w: World, i: x86.Insn, name: str) {
+    if i.evex.is_some() { l.unmodelled(w, i); return }
+    if i.lock || (name == "xchg" && i.operands[0] is .Mem(_)) {
+        if !l.atomic(w, i, name) { l.unmodelled(w, i) }
+        return
+    }
+    match name {
+        "call" => { l.i386_call(w, i); return }
+        "enter" => { if !l.i386_enter(i) { l.unmodelled(w, i) }; return }
+        "pusha" | "popa" => { l.i386_all(i.size, name == "pusha"); return }
+        // Segment selectors and the full EFLAGS image have no IR value. Keep
+        // the instruction visible, but don't lose the stack slots around it.
+        "pushf" | "popf" | "push" | "pop" if i.count == 0 || (i.operands[0] is .Reg(r) && r.class == .Segment) => {
+            l.unmodelled(w, i)
+            if name == "pushf" || name == "push" {
+                let unknown = l.f.undef(i.size * 8)
+                l.push_stack(unknown)
+            } else {
+                let _ = l.pop_stack(i.size * 8)
+            }
+            return
+        }
+        "movs" | "stos" | "lods" | "scas" | "cmps" | "xlat" => if !i386_flat_string(i) { l.unmodelled(w, i); return }
+        // These helpers use long-mode system registers or the x86-64 syscall ABI.
+        "syscall" | "rdtsc" | "rdtscp" | "rdfsbase" | "rdgsbase" | "wrfsbase" | "wrgsbase" => { l.unmodelled(w, i); return }
+        _ => ()
+    }
+    let moves_stack = i386_whole(i.operands[0]) == .Some(x86.RSP) && i.count == 2 && name != "cmp" && name != "test"
+    let before = if moves_stack { l.read(x86.RSP.to_u32()) } else { ir.NONE }
+    if moves_stack && name == "and" && l.align_stack(i, before) { return }
+    if l.integer(w, i, name) {
+        if moves_stack { l.grow_stack(before, i.addr) }
+        return
+    }
+    // VSIB has a vector, not a general register, as its index.
+    for o in i.operands { if o is .Mem(m) && m.vector_index != 0 { l.unmodelled(w, i); return } }
+    if l.vector(w, i, name) || l.x87(w, i, name) || l.special(w, i, name) { return }
+    l.unmodelled(w, i)
+}

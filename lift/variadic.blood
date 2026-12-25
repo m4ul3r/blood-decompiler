@@ -20,29 +20,66 @@ priv const NOWHERE: i64 = std.i64.MIN / 2
 /// Stands for one that has no place because all of its registers belong to named parameters.
 priv const EMPTY: i64 = NOWHERE + 1
 
-/// The lowest place from `from` on, up to the last argument on the stack, whose address the function does
-/// more with than load or store what is right there.
+/// The lowest place at `from` or above, among the arguments on the stack, whose address the function does more
+/// with than load or store at a few places counted from there.
 priv fn open_end(c: abi.Convention, f: ir.Func, from: i64) -> Option<i64> {
-    let used: Vec<u32> = []
     let live = f.needed(true, false, false)
-    for i in 0..f.nodes.len() {
-        // An address that is only compared with can be where an array of the function ends.
-        if !live[i] || f.forward[i] != i.to_u32() || f.nodes[i].op == .Load || f.nodes[i].op.is_comparison() { continue }
-        for a in f.operands(i.to_u32()) { used.push(a) }
-    }
+    let users = f.users(live)
+    let stored: Set<u32> = Set.new()
     let reachable = f.reachable()
     for b in 0..f.blocks.len() {
         if !reachable[b] { continue }
-        for s in f.blocks[b].stmts { if s is .Store { value, .. } { used.push(value) } }
+        for s in f.blocks[b].stmts { if s is .Store { value, .. } { stored.insert(f.resolve(value)) } }
     }
     let out = Option<i64>.None
-    for id in used {
-        let n = f.node(id)
-        if n.op != .Frame || n.imm.to_i64() < from || n.imm.to_i64() > (MOST_ON_STACK * c.bytes()).to_i64() { continue }
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if !live[i] || f.forward[i] != i.to_u32() || n.op != .Frame || n.imm.to_i64() < from || n.imm.to_i64() > (MOST_ON_STACK * c.bytes()).to_i64() { continue }
         if out is .Some(at) && at <= n.imm.to_i64() { continue }
-        out = .Some(n.imm.to_i64())
+        if goes_on(f, users, stored, i.to_u32()) { out = .Some(n.imm.to_i64()) }
     }
     out
+}
+
+/// Whether the address `id` gets out of sight or moves on in a loop, so that nothing says where it ends up.
+priv fn goes_on(f: ir.Func, users: Vec<Vec<u32>>, stored: Set<u32>, id: u32) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        if stored.contains(at) { return true }
+        for u in users[at] {
+            if u == ir.NONE { continue }
+            let n = f.nodes[u]
+            match n.op {
+                .Load => ()
+                // An address that is only compared with can be where an array of the function ends.
+                _ if n.op.is_comparison() => ()
+                .Phi => { if moves_on(f, users, u) { return true }; work.push(u) }
+                .Select if f.resolve(n.a) != at => work.push(u)
+                .Add if f.as_const(n.b) is .Some(_) => work.push(u)
+                _ => return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether the phi node `id` comes back to itself with something added.
+priv fn moves_on(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
+    let work: Vec<(u32, bool)> = [(id, false)]
+    let seen: Set<(u32, bool)> = Set.new()
+    while (try work.pop()).ok() is .Some((at, has_moved)) {
+        for u in users[at] {
+            if u == ir.NONE { continue }
+            let op = f.nodes[u].op
+            let moves = op == .Add || op == .Sub
+            if !moves && op != .Phi && op != .Select { continue }
+            if u == id && has_moved { return true }
+            if seen.insert((u, has_moved || moves)) { work.push((u, has_moved || moves)) }
+        }
+    }
+    false
 }
 
 /// Recognizes a function with variable arguments. It saves the argument registers that it has no
@@ -50,7 +87,9 @@ priv fn open_end(c: abi.Convention, f: ir.Func, from: i64) -> Option<i64> {
 ///
 /// One that takes such an address without saving registers has six named parameters, or gets a
 /// structure by value. Either way, only its callers know how much there is.
-priv fn find_variadic(c: abi.Convention, f: ir.Func) -> Option<Variadic> {
+priv fn find_variadic(c: abi.Convention, slots: Vec<Slot>, f: ir.Func) -> Option<Variadic> {
+    if c.style == .Aapcs32 { return find_variadic_arm32(c, slots, f) }
+    if c.is_narrow() || c.style == .Windows { return .None }
     // Where `rdi`'s place would be, going by each register that is stored.
     let bases: Vec<(i64, u64)> = []
     // The same going by the vector registers. On x86 they follow the others, on ARM they have a place of
@@ -73,8 +112,7 @@ priv fn find_variadic(c: abi.Convention, f: ir.Func) -> Option<Variadic> {
         }
     }
     let live = f.live()
-    // Every register reaches the returns, so passing `xmm0` on to there means nothing yet.
-    let used = f.needed(true, false, true)
+    let used = needed_as_words(f)
     let counts_vectors = false
     let floats: u64 = 0
     let users = f.users(live)
@@ -83,11 +121,8 @@ priv fn find_variadic(c: abi.Convention, f: ir.Func) -> Option<Variadic> {
         let n = f.nodes[i]
         if n.op == .Input && c.vector_count is .Some(r) && n.imm == r.to_u64() { counts_vectors = true }
         if n.op == .Input && n.imm >= XMM_LOW.to_u64() && n.imm < XMM_LOW.to_u64() + c.float_count {
-            // Computing with it makes it a parameter with a name. Calls may only seem to take it.
-            for u in users[i] {
-                if u == ir.NONE || f.nodes[u].op == .Call || (f.nodes[u].op == .Phi && !used[u]) { continue }
-                if n.imm - XMM_LOW.to_u64() >= floats { floats = n.imm - XMM_LOW.to_u64() + 1 }
-            }
+            // Computing with it makes it a parameter with a name.
+            if n.imm - XMM_LOW.to_u64() >= floats && calculates_with(f, users, used, i.to_u32()) { floats = n.imm - XMM_LOW.to_u64() + 1 }
         }
         if n.op == .Phi { for a in f.phis[n.imm].args { let v = f.node(a); if v.op == .Frame && v.imm.to_i64() >= c.stack_start && v.imm.to_i64() < first { first = v.imm.to_i64() } } }
     }
@@ -109,6 +144,180 @@ priv fn find_variadic(c: abi.Convention, f: ir.Func) -> Option<Variadic> {
         if count == c.float_count - lowest && takes_stack && (counts_vectors || before == 0) { return .Some(Variadic { ints: c.int_count, floats: lowest, on_stack: c.stack_index(first) ?? 0, area: if before > 0 { base } else { EMPTY }, vectors: base + before.to_i64() }) }
     }
     .Some(Variadic { ints: c.int_count, floats, on_stack: c.stack_index(open_end(c, f, c.stack_start)?) ?? 0, area: NOWHERE, vectors: NOWHERE })
+}
+
+/// What the function needs for more than the numbers in its returns. Every register reaches those, so that means nothing
+/// yet.
+priv fn needed_as_words(f: ir.Func) -> Vec<bool> {
+    let words: Vec<u32> = []
+    for b in f.blocks { if b.end is .Return { value, high, .. } { words.push(value); words.push(high) } }
+    f.needed_for(words)
+}
+
+/// Whether the function does more with `id` than to pass it on to its returns. Calls may only seem to take it.
+fn calculates_with(f: ir.Func, users: Vec<Vec<u32>>, used: Vec<bool>, id: u32) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        for u in users[at] {
+            if u == ir.NONE { continue }
+            match f.nodes[u].op {
+                .Call => ()
+                .Phi | .Pair | .Insert | .Trunc | .Zext if !used[u] => work.push(u)
+                _ => return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether the function calculates with a register for numbers that it has not set.
+priv fn takes_numbers(f: ir.Func) -> bool {
+    let live = f.live()
+    let used = needed_as_words(f)
+    let users = f.users(live)
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if !live[i] || f.forward[i] != i.to_u32() || n.op != .Input || n.imm < XMM_LOW.to_u64() || n.imm >= X87.to_u64() { continue }
+        if calculates_with(f, users, used, i.to_u32()) { return true }
+    }
+    false
+}
+
+/// The same for 32-bit ARM, where the registers without a name are saved right below the arguments on the stack.
+/// A list is just the address of the next one, so nothing has to be put back. In C, such a function saves the
+/// registers by itself. Numbers do not get registers of their own then.
+///
+/// A structure that arrives in several registers and on the stack looks the same, also to the callers.
+priv fn find_variadic_arm32(c: abi.Convention, slots: Vec<Slot>, f: ir.Func) -> Option<Variadic> {
+    if takes_numbers(f) { return .None }
+    let bytes = c.bytes().to_i64()
+    let area = 0 - c.int_count.to_i64() * bytes
+    let saved: Vec<bool> = Vec.filled(c.int_count, false)
+    // The highest place there that holds something else, which is a variable of the function.
+    let own = area - 1
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            let .Store { addr, value } = s else { continue }
+            if c.saved_register(f, addr, value) is .Some(k) { saved[k] = true } else if frame_offset(f, addr) is .Some(at) && at < 0 && at > own { own = at }
+        }
+    }
+    let lowest = c.int_count
+    while lowest > 0 && saved[lowest - 1] { lowest -= 1 }
+    let first = open_end(c, f, area + lowest.to_i64() * bytes)?
+    if first % bytes != 0 || first <= own { return .None }
+    // That can also be the end of a local array that a loop walks down from.
+    for e in stack_uses(c, f).escapes { if e.offset == first && e.both_ways { return .None } }
+    let ints = ((first - area) / bytes).to_u64()
+    // A structure can start in the first register, too, but there is no function without a named parameter.
+    if ints == 0 { return .None }
+    if ints < c.int_count { return .Some(Variadic { ints, floats: 0, on_stack: 0, area, vectors: NOWHERE }) }
+    let area = if has_last_named(c, slots, f, first) { EMPTY } else { NOWHERE }
+    .Some(Variadic { ints: c.int_count, floats: 0, on_stack: ints - c.int_count, area, vectors: NOWHERE })
+}
+
+/// Whether the function uses the parameter right before `first`, a place among the arguments on the stack. After the
+/// last parameter with a name, the others start.
+priv fn has_last_named(c: abi.Convention, slots: Vec<Slot>, f: ir.Func, first: i64) -> bool {
+    let live = f.needed(true, false, false)
+    let last = first - c.bytes().to_i64()
+    for i in 0..f.nodes.len() {
+        if !live[i] || f.forward[i] != i.to_u32() { continue }
+        let n = f.nodes[i]
+        if last < 0 {
+            if n.op == .Input && n.imm == c.ints[c.int_count - 1].to_u64() { return true }
+        } else if n.op == .Load {
+            if frame_offset(f, n.a) == .Some(last) { return true }
+        } else if n.op == .Input && n.imm >= SLOTS.to_u64() && n.imm < SLOTS.to_u64() + slots.len() && slots[n.imm - SLOTS.to_u64()].offset == last { return true }
+    }
+    false
+}
+
+/// A wrapper can forward a format and a contiguous AAPCS32 va_list to a
+/// formatter whose name has been stripped. A bare register save is not enough.
+priv fn forwards_rest(c: abi.Convention, f: ir.Func, v: Variadic) -> bool {
+    if c.style != .Aapcs32 || v.area == NOWHERE || v.ints == 0 || v.ints >= c.int_count || v.floats != 0 || v.on_stack != 0 { return false }
+    let last = c.ints[v.ints - 1].to_u64()
+    let start = v.area + (v.ints * c.bytes()).to_i64()
+    for call in f.calls {
+        if !(call.callee is .Direct(_)) { continue }
+        for k in 1..call.args.len() {
+            if !f.is_frame(call.args[k], start) { continue }
+            let n = f.node(call.args[k - 1])
+            if n.op == .Input && n.imm == last { return true }
+        }
+    }
+    false
+}
+
+/// Declared library formats are authoritative. For unnamed forwarders only
+/// use a read-only literal with actual conversions, never an arbitrary tag.
+pub fn World.format_kinds(w: World, s: abi.Signature, f: ir.Func, args: Vec<u32>) -> Option<Vec<abi.Kind>> {
+    let index = if s.format != 0 { s.format.to_u64() } else if s.forwards_rest { s.params.len() } else { return .None }
+    if index == 0 || index > args.len() { return .None }
+    let at = f.as_fixed(args[index - 1])?
+    let text = w.text_at(at)?
+    let kinds = abi.format_arguments(text, s.scans, w.convention.word)?
+    if s.format == 0 && kinds.is_empty() { return .None }
+    .Some(kinds)
+}
+
+/// Which argument register a store puts where a function with variable arguments saves it.
+priv fn abi.Convention.saved_register(c: abi.Convention, f: ir.Func, addr: u32, value: u32) -> Option<u64> {
+    let v = f.node(value)
+    if v.op != .Input || v.bits != c.word { return .None }
+    let k = c.int_index(v.imm)?
+    if f.is_frame(addr, ((k * c.bytes()).to_i64() - (c.int_count * c.bytes()).to_i64())) { .Some(k) } else { .None }
+}
+
+/// AAPCS32 can push a run ending in r3 before initializing a cursor in a
+/// local. A push alone might just reserve stack space, and is not evidence.
+priv fn arm_cursor(g: cfg.Graph, f: ir.Func) -> Option<i64> {
+    let entry = g.index.get_cloned(g.entry)?
+    let first = g.blocks[entry].narrow.get_cloned(0)?
+    if first.class != .Multiple || first.is_conditional() { return .None }
+    let m = first.transfer()
+    if m.is_load || m.rn != arm32.SP || !m.writes_back || m.is_added || !m.is_before { return .None }
+    if m.registers != 15 && m.registers != 14 && m.registers != 12 && m.registers != 8 { return .None }
+    let lowest = m.registers.trailing_zeros().to_i64() * 4 - 16
+    for s in f.blocks[entry + 1].stmts {
+        let .Store { addr, value } = s else { continue }
+        if f.node(addr).op != .Frame || f.node(addr).imm.to_i64() >= lowest || f.node(value).op != .Frame { continue }
+        let start = f.node(value).imm.to_i64()
+        if start >= lowest && start > -16 && start < 0 && start % 4 == 0 { return .Some(start) }
+    }
+    .None
+}
+
+/// Recover a promoted list only if the cursor escaped to a real call and
+/// every register it covers was used exclusively for its matching spill.
+priv fn forwarded_list(c: abi.Convention, f: ir.Func, start: i64) -> Option<Variadic> {
+    let live = f.live()
+    let forwarded = false
+    for call in f.calls {
+        if call.node == ir.NONE || !live[call.node] { continue }
+        for raw in call.args { if f.is_frame(raw, start) { forwarded = true; break } }
+        if forwarded { break }
+    }
+    if !forwarded { return .None }
+    let users = f.users(live)
+    let .Jump(entry) = f.blocks[0].end else { return .None }
+    let saved: u64 = 0
+    for s in f.blocks[entry].stmts {
+        let .Store { addr, value } = s else { continue }
+        if f.node(addr).op != .Frame { continue }
+        let offset = f.node(addr).imm.to_i64()
+        if offset < start || offset >= 0 { continue }
+        let index = c.saved_register(f, addr, value)?
+        if users[f.resolve(value)].len() != 1 { return .None }
+        saved |= 1u64 << index
+    }
+    let ints = ((start + 16) / 4).to_u64()
+    if saved != ((15u64 << ints) & 15) { return .None }
+    .Some(Variadic { ints, floats: 0, on_stack: 0, area: -16, vectors: NOWHERE })
 }
 
 /// The `va_list` that statement `at` of block `b` helps to fill in, and all statements that do. This one
@@ -172,6 +381,15 @@ priv fn list_arm64(f: ir.Func, mut v: Variadic, b: u64, at: u64) -> Option<(i64,
 /// Puts `va_start` back where the function fills in a `va_list`, and drops the code that saved the
 /// registers if nothing else reads it.
 priv fn restore_va_start(c: abi.Convention, mut f: ir.Func, mut v: Variadic) {
+    if c.is_narrow() {
+        if v.area == NOWHERE { return }
+        for b in 0..f.blocks.len() {
+            let kept = [s for s in f.blocks[b].stmts if !(s is .Store { addr, value } && c.saved_register(f, addr, value) is .Some(k) && k >= v.ints)]
+            f.blocks[b].stmts = kept
+        }
+        f.settle()
+        return
+    }
     let found = false
     for b in 0..f.blocks.len() {
         let at: u64 = 0
@@ -424,10 +642,17 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
 /// Whether a call may use or change words on the stack that its caller has put there.
 priv fn World.may_take_words(w: World, callee: ir.Callee) -> bool {
     match callee {
-        .Direct(to) => !(w.signature(to) is .Some(s) && !s.open && s.format == 0 && s.params.len() <= w.convention.int_count)
+        .Direct(to) => !(w.signature(to) is .Some(s) && !s.open && s.format == 0 && w.convention.fits_registers(s))
         .Pointer(_) => true
         .Helper(_) => false
     }
+}
+
+/// Whether all parameters come in registers, even if none of them takes one that is only for numbers.
+priv fn abi.Convention.fits_registers(c: abi.Convention, s: abi.Signature) -> bool {
+    let words: u64 = 0
+    for p in s.params { if c.bits(p) > c.word { words += words % 2 + 2 } else { words += 1 } }
+    words <= c.int_count
 }
 
 /// Adds to `out` what some path to a block has written for the call there. Paths that only differ in

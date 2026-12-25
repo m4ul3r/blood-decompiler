@@ -1,113 +1,252 @@
-/// A local view of a pointer, not a guess at the size of its referent. In
-/// particular, ordinary arithmetic on the pointer must still count bytes.
+/// Record types recovered from source or from fixed, compatible memory accesses. The latter
+/// describe only the observed prefix. In particular, gaps are not evidence for any field type.
 namespace emit
 
-pub struct Records {
-    layouts: Map<u64, Map<i64, Type>>
-    /// Only an unchanged parameter can have a view initialized on entry.
-    parameters: Set<u64>
+pub enum RecordLayout { Source(u64), Observed(dwarf.Record), ArrayPointer }
+
+priv fn named_type(spelling: str, name: str) -> str {
+    if (try spelling.find("(*)")).ok() is .Some(at) { return "${spelling[..at]}(*$name)${spelling[at + 3..]}" }
+    if (try spelling.find("[")).ok() is .Some(at) { return "${spelling[..at]} $name${spelling[at..]}" }
+    if spelling.ends_with("*") { "$spelling$name" } else { "$spelling $name" }
 }
 
-pub fn Records.new() -> Records { Records { layouts: Map.new(), parameters: Set.new() } }
+pub fn source_header(source: dwarf.Function) -> str {
+    header_named(source, source.name)
+}
 
-/// Keep all the evidence for a base together: one indexed, overlapping or
-/// conflicting use rules out the entire layout. Repeated reads and writes of
-/// the same member are common. An untyped store doesn't erase a typed load.
-priv fn layout(mut accesses: Vec<Access>) -> Option<Map<i64, Type>> {
+priv fn header_named(source: dwarf.Function, name: str) -> str {
+    let params = [named_type(arg.type_.name, arg.name) for arg in source.params]
+    if source.variadic { params.push("...") }
+    let list = if params.is_empty() { "void" } else { std.text.join(params, ", ") }
+    "${named_type(source.result.name, name)}($list)"
+}
+
+priv fn record_definition(r: dwarf.Record, origin: str) -> str {
+    let text = if origin.is_empty() { "// Inferred: at least ${r.size} bytes observed.\n" } else { "// $origin: ${r.size} bytes.\n" }
+    // The program can have the same bytes in other types, too, and need not align them.
+    text.push(if r.inferred { "struct __attribute__((packed, may_alias)) ${r.name} {\n" } else { "struct ${r.name} {\n" })
+    let end: u64 = 0
+    for f in r.fields {
+        if f.offset < end { continue }
+        if f.offset > end { text.push("    uint8_t gap_${elf.hex(end)}[${f.offset - end}];\n") }
+        text.push("    ${named_type(f.type_.name, f.name)}; // +0x${elf.hex(f.offset)}\n")
+        end = f.offset + f.type_.size
+    }
+    if end < r.size { text.push("    uint8_t gap_${elf.hex(end)}[${r.size - end}];\n") }
+    text.push("};\n\n")
+    text
+}
+
+priv fn collect_record(info: dwarf.Info, id: u64, mut seen: Set<str>, mut items: Vec<(str, str)>, depth: u64) {
+    if id == 0 || depth > 32 { return }
+    let .Some(r) = info.records.get_view(id) else { return }
+    if !seen.insert(r.name.clone()) { return }
+    for f in r.fields {
+        if f.type_.kind == .Record || f.type_.kind == .Other { collect_record(info, f.type_.record, mut seen, mut items, depth + 1) }
+    }
+    items.push((r.name.clone(), record_definition(r, if r.inferred { "" } else { info.provenance() })))
+    for f in r.fields {
+        if f.type_.kind == .Pointer { collect_record(info, f.type_.record, mut seen, mut items, depth + 1) }
+    }
+}
+
+priv fn related(info: dwarf.Info, source: dwarf.Function, mut seen: Set<str>, mut items: Vec<(str, str)>) {
+    collect_record(info, source.result.record, mut seen, mut items, 0)
+    for arg in source.params { collect_record(info, arg.type_.record, mut seen, mut items, 0) }
+}
+
+pub fn source_records(info: dwarf.Info, source: dwarf.Function, mut seen: Set<str>, mut out: std.bytes.Bytes) {
+    let items: Vec<(str, str)> = []
+    related(info, source, mut seen, mut items)
+    for (_, text) in items { out.push_str(text) }
+}
+
+pub fn all_records(info: dwarf.Info, mut seen: Set<str>, mut out: std.bytes.Bytes) {
+    let ids = info.records.keys()
+    ids.sort_by { a, b => a.cmp(b) }
+    let items: Vec<(str, str)> = []
+    for id in ids { collect_record(info, id, mut seen, mut items, 0) }
+    for (_, text) in items { out.push_str(text) }
+}
+
+/// The record at the address in a variable, going by all that one function does with it.
+priv fn observed_layout(mut accesses: Vec<Access>, addr: u64, variable: u64) -> Option<dwarf.Record> {
+    record_from(mut accesses, "record_${elf.hex(addr)}_$variable")
+}
+
+/// Treats repeated accesses to one place as one. Widths that clash there, an index, or places that overlap rule out a
+/// record, and so do elements of one width and kind, which an array can have as well.
+priv fn record_from(mut accesses: Vec<Access>, move tag: str) -> Option<dwarf.Record> {
     if accesses.len() < 2 { return .None }
-    let mixed = false
+    let width = accesses[0].bits
+    let is_mixed = false
+    let has_link = false
     let family: Sort = .Void
-    for a in accesses {
-        if a.scale != 0 || a.offset < 0 || a.offset > std.i64.MAX - a.bits.to_i64() / 8 { return .None }
-        if a.bits != 8 && a.bits != 16 && a.bits != 32 && a.bits != 64 { return .None }
-        if a.bits != accesses[0].bits { mixed = true }
-        if a.sort == .Void { continue }
-        let here = if a.sort == .Uint { Sort.Int } else { a.sort }
-        if family != .Void && here != family { mixed = true }
+    for a in mut accesses {
+        if a.recursive { a.sort = .Pointer; has_link = true }
+        if a.bits != width { is_mixed = true }
+        let here: Sort = if a.sort == .Uint { .Int } else { a.sort }
+        if here == .Void { continue }
+        if family != .Void && here != family { is_mixed = true }
         family = here
     }
-    // Neither gaps nor a change of signedness distinguish fields from an array.
-    if !mixed { return .None }
     accesses.sort_by { a, b => a.offset.cmp(b.offset) }
-    let fields: Map<i64, Type> = Map.new()
-    let end: i64 = 0
-    let i: u64 = 0
-    while i < accesses.len() {
-        let a = accesses[i]
-        if a.offset < end { return .None }
-        end = a.offset + a.bits.to_i64() / 8
-        let sort = a.sort
-        i += 1
-        while i < accesses.len() && accesses[i].offset == a.offset {
-            let b = accesses[i]
-            if b.bits != a.bits { return .None }
-            if sort == .Void || (sort == .Text && b.sort == .Pointer) { sort = b.sort }
-            if b.sort != .Void && b.sort != sort && !(b.sort == .Text && sort == .Pointer) { return .None }
-            i += 1
+    let fields: Vec<dwarf.Field> = []
+    let end: u64 = 0
+    let k: u64 = 0
+    while k < accesses.len() {
+        let a = accesses[k]
+        if a.offset < 0 || a.offset > 65535 || a.scale != 0 || (a.bits != 8 && a.bits != 16 && a.bits != 32 && a.bits != 64) { return .None }
+        let offset = a.offset.to_u64()
+        let size = a.bits.to_u64() / 8
+        if offset < end { return .None }
+        k += 1
+        while k < accesses.len() && accesses[k].offset == a.offset {
+            let b = accesses[k]
+            if b.scale != 0 || b.bits != a.bits { return .None }
+            if b.recursive { a.recursive = true }
+            if a.sort == .Void || (a.sort == .Text && b.sort == .Pointer) { a.sort = b.sort }
+            // A store does not say what it stores, and a pointer can lead to text.
+            if b.sort != .Void && a.sort != b.sort && !(a.sort == .Pointer && b.sort == .Text) { return .None }
+            k += 1
         }
-        let t = match sort {
-            .Float if a.bits == 32 || a.bits == 64 => float_type(a.bits)
-            .Pointer if a.bits == 64 => pointer_to(.Void, 0)
-            .Text if a.bits == 64 => pointer_to(.Int, 8)
-            .Uint => uint_type(a.bits)
-            .Int => int_type(a.bits)
-            .Void => if a.bits == 8 { uint_type(8) } else { int_type(a.bits) }
-            _ => return .None
+        let kind: dwarf.Kind = match a.sort { .Float => .Float, .Pointer | .Text => .Pointer, .Uint => .Uint, .Void if a.bits == 8 => .Uint, _ => .Int }
+        if (kind == .Float && a.bits < 32) || (kind == .Pointer && a.bits < 32) { return .None }
+        let name = match kind {
+            .Pointer if a.recursive => "struct $tag *"
+            .Pointer => if a.sort == .Text { "char *" } else { "void *" }
+            .Float => float_type(a.bits).name()
+            .Uint => uint_type(a.bits).name()
+            // Some machines have a `char` without a sign.
+            _ => if a.bits == 8 { "int8_t" } else { int_type(a.bits).name() }
         }
-        fields.insert(a.offset, t)
+        fields.push(dwarf.Field { offset, name: "field_${elf.hex(offset)}", type_: dwarf.Type { name, kind, size, record: 0 } })
+        end = offset + size
     }
-    .Some(fields)
+    if !is_mixed && !(has_link && fields.len() > 1) { return .None }
+    .Some(dwarf.Record { name: tag, size: end, fields, inferred: true })
 }
 
-/// A word loaded from a field may itself be dereferenced, directly or
-/// through a variable. Keep its type opaque: the pointee may vary by use.
-priv fn pointer_field(f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, id: u32) -> bool {
+/// Whether the word that `id` stands for is the address of something, going by what this function does with it.
+priv fn is_address(f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, id: u32) -> bool {
     if plan.is_named(id) { return plan.variable[id] != ir.NONE && types[plan.variable[id]].sort == .Pointer }
-    // A constant written to many locations can have a long list of users.
+    // A constant that is written to many places can have a long list of users.
     if f.nodes[id].op != .Load { return false }
-    for u in users[id] {
-        if u != ir.NONE && f.nodes[u].op == .Load { return true }
-    }
+    for u in users[id] { if u != ir.NONE && f.nodes[u].op == .Load { return true } }
     false
 }
 
-pub fn Inference.records(mut inf: Inference, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>) -> Records {
-    let records = Records.new()
+/// The records that variables point to, by variable.
+fn Inference.records(mut inf: Inference, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>) -> Map<u64, RecordLayout> {
+    let out: Map<u64, RecordLayout> = Map.new()
     for v in 0..types.len() {
         if types[v].sort != .Pointer || inf.evidence[v].text || inf.evidence[v].accesses.len() < 2 { continue }
         for a in mut inf.evidence[v].accesses {
-            if a.sort == .Void && a.bits == 64 && a.bits == f.word && pointer_field(f, plan, users, types, a.value) { a.sort = .Pointer }
+            if a.sort == .Void && a.bits == f.word && is_address(f, plan, users, types, a.value) { a.sort = .Pointer }
         }
-        if layout(mut inf.evidence[v].accesses) is .Some(fields) { records.layouts.insert(v, fields) }
+        if observed_layout(mut inf.evidence[v].accesses, f.blocks[0].addr, v) is .Some(r) { out.insert(v, .Observed(r)) }
     }
-    records
+    out
 }
 
-/// The tag stays inside the function so the definition can be extracted by
-/// itself. The base need not be aligned, and may alias another argument.
-pub fn Records.declare(r: Records, v: u64, name: str, t: Type, mut head: Lines) {
-    let .Some(fields) = r.layouts.get_view(v) else { return }
-    let parameter = r.parameters.contains(v)
-    let tag = if parameter { "" } else { " record_$v" }
-    head.line("struct __attribute__((packed, may_alias))$tag {")
-    head.depth += 1
-    let end: i64 = 0
-    fields.for_each { offset, t =>
-        if offset > end { head.line("uint8_t pad_$end[${offset - end}];") }
-        // Unlike a string, a signed byte here must sign-extend even on
-        // targets where plain char is unsigned.
-        if t == int_type(8) { head.line("int8_t field_$offset;") } else { head.line("${t.declare("field_$offset")};") }
-        end = offset + t.bits.to_i64() / 8
+/// An aggregate or an array member is not interchangeable with a scalar load of the same size.
+priv fn member_at(r: dwarf.Record, offset: u64, t: Type, base: str) -> Option<Expr> {
+    for f in r.fields {
+        if f.offset != offset || f.type_.size * 8 != t.bits.to_u64() { continue }
+        let field = match f.type_.kind {
+            .Int => int_type(t.bits)
+            .Uint => uint_type(t.bits)
+            .Float => float_type(t.bits)
+            .Pointer => if f.type_.name == "char *" { pointer_to(t.bits, .Int, 8) } else { pointer_to(t.bits, .Void, 0) }
+            _ => continue
+        }
+        if (field.sort == .Float) != (t.sort == .Float) { continue }
+        return .Some(plain("$base->${f.name}", field, NAME))
     }
-    head.depth -= 1
-    head.line(if parameter { "} *fields_$name = ${if t.of == .Void { "" } else { "(void *)" }}$name;" } else { "};" })
+    .None
 }
 
-pub fn Records.member(r: Records, v: u64, base: Expr, offset: i64, bits: u8) -> Option<Expr> {
-    let .Some(fields) = r.layouts.get_view(v) else { return .None }
-    let .Some(t) = fields.get_cloned(offset) else { return .None }
-    if t.bits != bits { return .None }
-    // Taking a snapshot of a moving pointer would read the wrong iteration.
-    let target = if r.parameters.contains(v) { "fields_${base.text}" } else { "((struct record_$v *)${base.at(UNARY)})" }
-    .Some(plain("$target->field_$offset", t, NAME))
+/// The field that variable `v` points to, `offset` bytes from its start.
+fn Printer.member(mut p: Printer, w: lift.World, v: u32, offset: u64, t: Type) -> Option<Expr> {
+    let field = match p.layouts.get_view(v.to_u64())? {
+        .Source(id) => {
+            let r = w.debug.records.get_view(id)?
+            member_at(r, offset, t, p.member_base(r.name, v))
+        }
+        .ArrayPointer => .None
+        .Observed(r) => member_at(r, offset, t, p.member_base(r.name, v))
+    }
+    if field.is_some() { p.note_use(v) }
+    field
+}
+
+/// The record that variable `v` is declared as a pointer to. In a fragment, the name of one would mean nothing
+/// outside the block, and what the C library says goes first.
+fn Printer.shown_record(p: Printer, v: u64) -> Option<str> {
+    if p.fragments || p.types[v].of == .Named { return .None }
+    match p.layouts.get_view(v)? {
+        .Source(id) => .Some(p.records.get_view(id)?.name.clone())
+        .Observed(r) => .Some(r.name.clone())
+        .ArrayPointer => .None
+    }
+}
+
+fn Printer.declaration(p: Printer, v: u64) -> str {
+    if p.shown_record(v) is .Some(tag) { "struct $tag *${p.names[v]}" } else { p.types[v].declare(p.names[v]) }
+}
+
+/// Pass a record pointer as itself, not a byte-arithmetic cast, when both sides agree.
+fn Printer.record_name(mut p: Printer, id: u32, record: u64) -> Option<str> {
+    let at = p.f.resolve(id)
+    if !p.plan.is_named(at) { return .None }
+    let v = p.plan.variable[at].to_u64()
+    if !(p.layouts.get_view(v) is .Some(.Source(r)) && r == record) { return .None }
+    p.used[v] = true
+    .Some(p.names[v].clone())
+}
+
+priv fn aggregate_definitions(w: lift.World, at: u64, mut seen: Set<str>, mut items: Vec<(str, str)>) {
+    let .Some(agg) = w.aggregates.get_view(at) else { return }
+    if !agg.inferred { related(w.debug, agg.source, mut seen, mut items) }
+    for r in agg.records { if seen.insert(r.name.clone()) { items.push((r.name.clone(), record_definition(r, ""))) } }
+}
+
+fn Printer.definitions(p: Printer, w: lift.World) -> Vec<(str, str)> {
+    let items: Vec<(str, str)> = []
+    if p.is_exact { return items }
+    let seen: Set<str> = Set.new()
+    if w.debug.functions.get_view(p.f.blocks[0].addr) is .Some(source) { related(w.debug, source, mut seen, mut items) }
+    let pc = p.f.blocks[0].addr
+    aggregate_definitions(w, pc, mut seen, mut items)
+    if w.record_at.get_cloned((pc, RETURN_PORT)) is .Some(id) { collect_record(w.debug, id, mut seen, mut items, 0) }
+    for call in p.f.calls {
+        if call.node == ir.NONE { continue }
+        let .Direct(to) = call.callee else { continue }
+        aggregate_definitions(w, to, mut seen, mut items)
+        if w.record_at.get_cloned((to, RETURN_PORT)) is .Some(id) { collect_record(w.debug, id, mut seen, mut items, 0) }
+    }
+    for v in 0..p.names.len() {
+        if p.layouts.get_view(v) is .Some(.Source(id)) { collect_record(w.debug, id, mut seen, mut items, 0) }
+        if p.layouts.get_view(v) is .Some(.Observed(r)) && seen.insert(r.name.clone()) { items.push((r.name.clone(), record_definition(r, ""))) }
+    }
+    items
+}
+
+test "record inference keeps byte offsets and gaps, but rejects arrays, indexing and unions" {
+    let id = Access { offset: 0, scale: 0, sort: .Int, bits: 32 }
+    let tag = Access { offset: 4, bits: 16, ..id }
+    let link = Access { offset: 16, bits: 64, sort: .Pointer, ..id }
+    let mixed: Vec<Access> = [link, id, tag, id]
+    let .Some(r) = observed_layout(mut mixed, 0x100, 2) else { assert false; return }
+    assert r.fields.len() == 3 && r.size == 24
+    assert record_definition(r, "").contains("gap_6[10]")
+    assert record_definition(r, "").contains("void *field_10;")
+    assert member_at(r, 4, int_type(16), "p") is .Some(e) && e.text == "p->field_4"
+    assert member_at(r, 4, int_type(32), "p").is_none()
+    let array: Vec<Access> = [id, Access { offset: 4, ..id }]
+    let indexed: Vec<Access> = [id, Access { scale: 4, ..tag }]
+    let overlap: Vec<Access> = [id, Access { offset: 2, ..tag }]
+    assert observed_layout(mut array, 0, 0).is_none()
+    assert observed_layout(mut indexed, 0, 0).is_none()
+    assert observed_layout(mut overlap, 0, 0).is_none()
 }

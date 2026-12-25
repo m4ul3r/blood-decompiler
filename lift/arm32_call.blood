@@ -1,0 +1,215 @@
+/// Lifts 32-bit ARM instructions one by one, calls among them.
+namespace lift
+
+/// Lifts one instruction that does not end its block.
+pub fn Lifter.arm32_insn(mut l: Lifter, w: World, i: arm32.Insn) {
+    l.begin_instruction()
+    if i.flow() is .Call { .. } || i.flow() is .CallRegister { let _ = l.arm32_call(w, i, false); return }
+    let moves_stack = (i.written() >> SP_ARM32) & 1 != 0
+    let before = if moves_stack { l.read(SP_ARM32) } else { ir.NONE }
+    if i.is_conditional() {
+        // Everything that it writes stays as it was if the condition does not hold. Two instructions with
+        // opposite conditions choose by the same value, so that nothing older remains.
+        let flags = l.read(FLAGS)
+        let holds = l.f.condition(cfg.CONDITIONS_ARM64[i.condition & 14], flags)
+        l.guard = (holds, i.condition & 1 != 0)
+    }
+    let is_known = l.arm32_integer(w, i) || l.arm32_memory(w, i) || l.arm32_float(w, i) || l.arm32_vector(w, i) || l.arm32_system(w, i)
+    l.guard = (ir.NONE, false)
+    if !is_known { l.arm32_unmodelled(i) }
+    if moves_stack { l.grow_stack(before, i.addr) }
+    l.end_instruction()
+}
+
+/// What the variable holds after an instruction with a condition that writes `value` to it.
+pub fn Lifter.guarded(mut l: Lifter, variable: u32, value: u32) -> u32 {
+    let old = l.read_in(l.block, variable)
+    let (holds, is_opposite) = l.guard
+    if is_opposite { l.f.select(holds, old, value) } else { l.f.select(holds, value, old) }
+}
+
+/// The last instruction of a block, which goes somewhere. It can load other registers along the way, as `pop`
+/// does. What it puts in `pc` stays in `l.target`.
+pub fn Lifter.arm32_jump(mut l: Lifter, w: World, i: arm32.Insn) {
+    l.target = ir.NONE
+    match i.class {
+        .LoadStoreImmediate | .LoadStoreRegister | .LoadLiteral | .Multiple => {
+            let moves_stack = (i.written() >> SP_ARM32) & 1 != 0
+            let before = if moves_stack { l.read(SP_ARM32) } else { ir.NONE }
+            if !l.arm32_memory(w, i) { l.arm32_unmodelled(i) }
+            if moves_stack { l.grow_stack(before, i.addr) }
+        }
+        .BranchExchange => l.target = l.r(i, i.exchange_register())
+        .TableBranch => {
+            // Twice the entry of a table that the code goes on behind, counted from there.
+            let is_half = i.bit(4)
+            let table = l.r(i, i.rn())
+            let index = l.r(i, i.rm())
+            let scaled = if is_half { l.f.bin(.Mul, 32, index, l.f.constant(32, 2)) } else { index }
+            let entry = l.f.load(l.f.bin(.Add, 32, table, scaled), if is_half { 16 } else { 8 })
+            l.push(.Load(entry))
+            let twice = l.f.bin(.Mul, 32, l.f.zext(32, entry), l.f.constant(32, 2))
+            l.target = l.f.bin(.Add, 32, twice, l.f.address(32, i.pc()))
+        }
+        .DataImmediate | .DataRegister | .DataShifted => {
+            let d = i.data()
+            let (b, _) = l.arm32_operand(i, d.operand, false)
+            l.target = match d.op { .Mov => b, .Add => l.f.bin(.Add, 32, l.r(i, d.rn), b), .Sub => l.f.bin(.Sub, 32, l.r(i, d.rn), b), _ => l.f.undef(32) }
+        }
+        _ => ()
+    }
+}
+
+/// Who the call or jump `i` goes to.
+pub fn Lifter.arm32_callee(mut l: Lifter, w: World, i: arm32.Insn) -> ir.Callee {
+    if i.target() is .Some(to) && (i.class == .BranchLink || i.class == .Branch) { return .Direct(w.image.target_of(to)) }
+    let target = if i.class == .BranchLinkExchange { l.r(i, i.exchange_register()) } else { l.target }
+    if target == ir.NONE { target = l.f.undef(32) }
+    if l.f.as_fixed(target) is .Some(raw) {
+        // The lowest bit says which instruction set it has.
+        let to = if w.image.is_code(raw & ~1u64) { raw & ~1u64 } else { raw }
+        if w.is_function(to) { return .Direct(w.image.target_of(to)) }
+    }
+    if l.f.node(target).op == .Weak { return .Direct(l.f.node(target).imm) }
+    .Pointer(target)
+}
+
+/// Lifts a call. `tail` is true for a jump to another function.
+pub fn Lifter.arm32_call(mut l: Lifter, w: World, i: arm32.Insn, tail: bool) -> u32 {
+    let callee = l.arm32_callee(w, i)
+    if !tail && callee is .Direct(to) && w.name_of(to) is .Some(name) && name == "__aeabi_read_tp" {
+        // It only changes `r0`.
+        let base = l.f.input(FS_BASE, 32)
+        l.write(0, base)
+        return base
+    }
+    l.call_to(w, i.addr, callee, tail)
+}
+
+/// Keeps an instruction this program has no model for as text, and forgets what it may write.
+priv fn Lifter.arm32_unmodelled(mut l: Lifter, i: arm32.Insn) {
+    let text = l.f.asms.len().to_u32()
+    let shown = std.bytes.Bytes.new()
+    arm32.push_insn(i, mut shown)
+    l.f.asms.push(std.bytes.Bytes.into_str(move shown) ?? "")
+    l.push(.Asm(text))
+    let general = i.written()
+    let vectors = i.written_vectors()
+    for r in 0..32u32 {
+        if r < 15 && (general >> r) & 1 != 0 { let gone = l.f.undef(32); l.write(r, gone) }
+        if (vectors >> r) & 1 != 0 {
+            let low = l.f.undef(l.bits_of(XMM_LOW + r))
+            l.write(XMM_LOW + r, low)
+            if l.is_split(r) { let high = l.f.undef(32); l.write(XMM_HIGH + r, high) }
+        }
+    }
+    let gone = l.f.undef(8)
+    l.write(FLAGS, gone)
+}
+
+/// `svc`: the number is in `r7`, and the result in `r0`. The kernel keeps all other registers. Older programs
+/// have the number in the instruction, from 0x900000 on.
+priv fn Lifter.arm32_system_call(mut l: Lifter, i: arm32.Insn) -> bool {
+    let is_call = if !i.is_thumb { i.bits(24, 4) == 15 } else { i.size == 2 && i.bits(8, 8) == 0xdf }
+    if !is_call { return false }
+    let own = if i.is_thumb { i.bits(0, 8) } else { i.bits(0, 24) }
+    let number = if own >= 0x90_0000 { l.f.constant(32, (own - 0x90_0000).to_u64()) } else if own == 0 { l.read(7) } else { return false }
+    let known = if l.f.as_const(number) is .Some(n) { l.convention.syscall(n) } else { Option<(str, u64)>.None }
+    let count: u64 = if known is .Some((name, takes)) {
+        let what = if abi.syscall_selector(name) is .Some(k) { l.f.as_const(l.read(k.to_u32())) } else { Option<u64>.None }
+        abi.syscall_uses(name, takes, what)
+    } else { 7 }
+    let args: Vec<u32> = [number]
+    for k in 0..count {
+        let v = l.read(k.to_u32())
+        let n = l.f.node(v)
+        if known is .None && (n.op == .Undef || n.op == .CallExtra) { break }
+        args.push(v)
+    }
+    let result = l.call_helper("raw_syscall${args.len() - 1}", args)
+    l.set_r(0, l.f.trunc(32, result))
+    if known is .Some((name, _)) && (name == "clone" || name == "clone3" || name == "vfork" || name == "rt_sigreturn" || name == "sigreturn") {
+        l.notes.push("the system call $name goes on with another stack, which C has no way to say")
+    }
+    true
+}
+
+/// Keep Cortex-M interrupt state changes ordered with memory and one another.
+/// These encodings have a different meaning on A-profile processors.
+priv fn Lifter.m_profile(mut l: Lifter, i: arm32.Insn) -> bool {
+    match i.class {
+        .Exception if i.size == 2 && i.bits(8, 8) == 0xdf => {
+            // M-profile SVC carries an immediate, not a Linux syscall number
+            // in r7. Keep only the argument registers prepared for this trap.
+            let args: Vec<u32> = [l.f.constant(32, i.bits(0, 8).to_u64())]
+            for r in 0..4u32 {
+                if !l.unread[r] { break }
+                args.push(l.read(r))
+            }
+            let result = l.call_helper("cortex_m_svc${args.len() - 1}", args)
+            l.set_r(0, l.f.trunc(32, result))
+        }
+        .ChangeState if i.size == 2 => {
+            let flags = i.bits(0, 3)
+            if flags == 0 || flags & 4 != 0 { return false }
+            let action = if i.bit(4) { "disable" } else { "enable" }
+            if flags & 2 != 0 { let _ = l.call_helper("__${action}_irq", []) }
+            if flags & 1 != 0 { let _ = l.call_helper("__${action}_fault_irq", []) }
+        }
+        .StatusRead | .StatusWrite => {
+            let number = i.bits(0, 8)
+            let name = arm32.special_name(number)
+            if name == "<unknown>" || i.bit(20) { return false }
+            if i.class == .StatusRead {
+                let result = l.call_helper("__get_$name", [])
+                l.set_r(i.rd(), l.f.trunc(32, result))
+            } else {
+                // Writing flags or the active stack pointer requires more than a call.
+                if number < 10 || number == 0x98 { return false }
+                let value = l.r(i, i.rn())
+                let _ = l.call_helper("__set_$name", [value])
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// System calls, and registers of the processor and of coprocessors.
+priv fn Lifter.arm32_system(mut l: Lifter, w: World, i: arm32.Insn) -> bool {
+    if w.image.microcontroller && i.is_thumb && !w.is_exact && l.m_profile(i) { return true }
+    match i.class {
+        .Exception => !w.image.microcontroller && l.arm32_system_call(i)
+        .CoprocessorMove => {
+            // `mrc p15, 0, rt, c13, c0, 3`: where the variables of the thread are.
+            if (i.word & 0x0fff_0fff) == 0x0e1d_0f70 { let base = l.f.input(FS_BASE, 32); l.set_r(i.bits(12, 4).to_u8(), base); return true }
+            // The barriers of ARMv6.
+            if (i.word & 0x0fff_0fff) == 0x0e07_0fba || (i.word & 0x0fff_0fff) == 0x0e07_0f9a || (i.word & 0x0fff_0fff) == 0x0e07_0f95 { let _ = l.call_helper("__sync_synchronize", []); return true }
+            false
+        }
+        _ => false
+    }
+}
+
+test "Cortex-M masking saves and restores the original interrupt state" {
+    let b = ir.Block { addr: 0x1000, stmts: [], end: .Stop, preds: [] }
+    let l = Lifter.new([b], [], [[UNKNOWN; 32]], abi.AAPCS32)
+    assert l.m_profile(arm32.decode_thumb(0xf3ef_8310, 0x1000, 0))
+    assert l.m_profile(arm32.decode_thumb(0xb672, 0x1004, 0))
+    assert l.m_profile(arm32.decode_thumb(0xf383_8810, 0x1006, 0))
+    assert l.f.asms == ["__get_PRIMASK", "__disable_irq", "__set_PRIMASK"]
+    let restored = l.f.node(l.f.calls[2].args[0])
+    assert restored.op == .Trunc && restored.a == l.f.calls[0].node
+    assert !l.m_profile(arm32.decode_thumb(0xf383_8800, 0x100a, 0))
+}
+
+test "Cortex-M SVC preserves its immediate and prepared argument without inventing a Linux r7 input" {
+    let b = ir.Block { addr: 0x1000, stmts: [], end: .Stop, preds: [] }
+    let l = Lifter.new([b], [], [[UNKNOWN; 32]], abi.AAPCS32)
+    let arg = l.f.constant(32, 2)
+    l.set_r(0, arg)
+    assert l.m_profile(arm32.decode_thumb(0xdf05, 0x1000, 0))
+    assert l.f.asms == ["cortex_m_svc1"]
+    assert l.f.is_const(l.f.calls[0].args[0], 5) && l.f.calls[0].args[1] == arg
+    assert !l.m_profile(arm32.decode_thumb(0xde05, 0x1002, 0))
+}

@@ -1,0 +1,283 @@
+/// C signatures and layouts from embedded DWARF. Keep references to records as
+/// offsets, not nested types: two units may define different structs with the same
+/// name, and a pointer may lead straight back to its enclosing struct.
+namespace dwarf
+
+pub struct Info {
+    pub from_pdb: bool = false
+    pub functions: Map<u64, Function>
+    pub records: Map<u64, Record>
+    /// Locationless C prototypes by import name. Names of individual arguments
+    /// can be absent in a declaration; their types and positions are still known.
+    pub declarations: Map<str, Function>
+}
+pub struct Function { pub name: str, pub result: Type, pub params: Vec<Param>, pub variadic: bool }
+@derive(Copy, Eq)
+pub enum EntryPlace { Default, Omitted, Register(u32), Vector(u32) }
+pub struct Param { pub name: str, pub type_: Type, pub entry: EntryPlace = .Default }
+pub struct Record { pub name: str, pub size: u64, pub fields: Vec<Field>, pub inferred: bool = false }
+pub struct Field { pub name: str, pub offset: u64, pub type_: Type }
+@derive(Eq)
+pub struct Type {
+    pub kind: Kind
+    pub size: u64
+    pub name: str
+    pub record: u64
+    /// Fixed arrays carry their element's class and alignment independently of total size.
+    pub element: Option<(Kind, u64)> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Void, Int, Uint, Float, Pointer, Record, Other }
+
+pub fn Info.provenance(info: Info) -> str { if info.from_pdb { "PDB" } else { "DWARF" } }
+
+priv fn section(image: elf.Image, name: str) -> [u8] {
+    for s in image.debug_sections {
+        if s.name == name && s.in_file && s.offset <= image.bytes.len() && s.size <= image.bytes.len() - s.offset {
+            return image.bytes[s.offset..s.offset + s.size]
+        }
+    }
+    image.bytes[0..0]
+}
+
+/// Read only functions with a concrete low PC in this image's code. In particular,
+/// don't assign a declaration or an abstract inline instance a location by name.
+pub fn read(image: elf.Image) -> Info {
+    let s = Sections {
+        info: section(image, ".debug_info"), abbrev: section(image, ".debug_abbrev"),
+        strings: section(image, ".debug_str"), offsets: section(image, ".debug_str_offsets"),
+        addresses: section(image, ".debug_addr"), line_strings: section(image, ".debug_line_str"),
+        big: image.big_endian,
+    }
+    decode(s, image.machine == .Arm32) { pc => image.is_code(pc) }
+}
+
+priv fn identifier(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { continue }
+        if i == 0 || b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn primitive(e: Entry) -> Option<Type> {
+    // GCC and Clang spell the same C type in different orders. Don't just use
+    // width: long and long long can have identical size and encoding.
+    let kind: Kind = match e.encoding {
+        0x05 | 0x06 => .Int
+        0x02 | 0x07 | 0x08 => .Uint
+        0x04 => .Float
+        _ => return .None
+    }
+    let name = match e.name {
+        "_Bool" | "bool" if e.encoding == 2 && e.size == 1 => "_Bool"
+        "char" if (e.encoding == 6 || e.encoding == 8) && e.size == 1 => "char"
+        "signed char" if kind == .Int && e.size == 1 => "signed char"
+        "unsigned char" if kind == .Uint && e.size == 1 => "unsigned char"
+        "short int" | "short" if kind == .Int && e.size == 2 => "short"
+        "short unsigned int" | "unsigned short int" | "unsigned short" if kind == .Uint && e.size == 2 => "unsigned short"
+        "int" | "signed int" if kind == .Int && e.size == 4 => "int"
+        "unsigned" | "unsigned int" if kind == .Uint && e.size == 4 => "unsigned int"
+        "long int" | "long" if kind == .Int && (e.size == 4 || e.size == 8) => "long"
+        "long unsigned int" | "unsigned long int" | "unsigned long" if kind == .Uint && (e.size == 4 || e.size == 8) => "unsigned long"
+        "long long int" | "long long" if kind == .Int && e.size == 8 => "long long"
+        "long long unsigned int" | "unsigned long long int" | "unsigned long long" if kind == .Uint && e.size == 8 => "unsigned long long"
+        "__int128" if kind == .Int && e.size == 16 => "__int128"
+        "__int128 unsigned" | "unsigned __int128" if kind == .Uint && e.size == 16 => "unsigned __int128"
+        "float" if kind == .Float && e.size == 4 => "float"
+        "double" if kind == .Float && e.size == 8 => "double"
+        "long double" if kind == .Float && (e.size == 8 || e.size == 12 || e.size == 16) => "long double"
+        _ => return .None
+    }
+    .Some(Type { kind, size: e.size, name, record: 0 })
+}
+
+priv fn Unit.record_name(u: Unit, e: Entry) -> Option<view str> {
+    if e.declaration || e.size == 0 || e.size > 0xffff_ffff { return .None }
+    if identifier(e.name) { return .Some(e.name) }
+    // typedef struct { ... } Name; has no DW_AT_name on the structure itself.
+    let alias = u.aliases.get_cloned(e.id)?
+    if identifier(u.entries[alias].name) { return .Some(u.entries[alias].name) }
+    .None
+}
+
+/// Resolve the spelling without descending into a record's fields. The walk is
+/// bounded even for a cycle of typedefs, qualifiers or pointer DIEs.
+priv fn Unit.resolve(u: Unit, target: u64, field: bool) -> Option<Type> {
+    let id = target
+    let pointers: u64 = 0
+    let constant: u64 = 0
+    let t = Type { kind: .Void, size: 0, name: "void", record: 0 }
+    for depth in 0..64 {
+        if id == 0 { break }
+        if depth == 63 { return .None }
+        let index = u.indices.get_cloned(id)?
+        let e = u.entries[index]
+        match e.tag {
+            0x01 if field && pointers == 1 => {
+                let array = u.array_field(index)?
+                let at = (try array.name.find("[")).ok()?
+                return .Some(Type { kind: .Pointer, name: "${array.name[..at]} (*)${array.name[at..]}", size: u.address_size, record: 0 })
+            }
+            0x04 if identifier(e.name) && (e.size == 1 || e.size == 2 || e.size == 4 || e.size == 8) => {
+                let unsigned = if u.indices.get_cloned(e.target) is .Some(base) { u.entries[base].encoding == 7 } else { e.encoding == 7 }
+                t = Type { kind: if unsigned { .Uint } else { .Int }, name: "enum ${e.name}", size: e.size, record: 0 }
+                break
+            }
+            0x01 if field && pointers == 0 => return u.array_field(index)
+            0x0f => {
+                if e.size != 0 && e.size != u.address_size { return .None }
+                pointers += 1
+            }
+            0x26 => constant |= 1u64 << pointers
+            0x16 | 0x35 | 0x37 | 0x47 => () // typedef, volatile, restrict, atomic
+            0x24 => { t = primitive(e)?; break }
+            0x13 => {
+                if e.declaration && pointers > 0 && identifier(e.name) {
+                    t.name = "struct ${e.name}"
+                    break
+                }
+                let name = u.record_name(e)?
+                t = Type { kind: .Record, size: e.size, name: "struct $name", record: e.id }
+                break
+            }
+            0x3b if e.name == "void" => break
+            _ => return .None
+        }
+        id = e.target
+    }
+    if pointers > 0 {
+        t.kind = .Pointer
+        t.size = u.address_size
+        if constant & (1u64 << pointers) != 0 { t.name = "const ${t.name}" }
+        t.name.push(" ")
+        for k in 0..pointers {
+            t.name.push("*")
+            if k + 1 < pointers && constant & (1u64 << (pointers - k - 1)) != 0 { t.name.push(" const ") }
+        }
+        if pointers > 1 { t.record = 0 }
+    }
+    .Some(t)
+}
+
+priv fn Unit.record(u: Unit, i: u64) -> Option<Record> {
+    let e = u.entries[i]
+    let name = u.record_name(e)?
+    let fields: Vec<Field> = []
+    let child = i + 1
+    while child < e.next {
+        let member = u.entries[child]
+        child = member.next
+        if member.tag != 0x0d || member.bit_field || member.offset >= e.size || !identifier(member.name) { continue }
+        let .Some(type_) = u.resolve(member.target, true) else { continue }
+        if type_.size == 0 || type_.size > e.size - member.offset { continue }
+        fields.push(Field { name: member.name.clone(), offset: member.offset, type_ })
+    }
+    .Some(Record { name: name.to_owned(), size: e.size, fields })
+}
+
+/// Concrete instances can have only a location. The abstract DIE holds the
+/// signature, including parameters optimized away from this particular instance.
+priv fn Unit.source(u: Unit, i: u64) -> Option<u64> {
+    let index = i
+    for _ in 0..16 {
+        let e = u.entries[index]
+        if e.tag != u.entries[i].tag { return .None }
+        if e.origin == 0 { return .Some(index) }
+        index = u.indices.get_cloned(e.origin)?
+    }
+    .None
+}
+
+priv fn Unit.signature(u: Unit, i: u64, mut work: u64) -> Option<Function> {
+    let source = u.source(i)?
+    let e = u.entries[source]
+    if !identifier(e.name) { return .None }
+    let result = u.resolve(e.target, false)?
+    let params: Vec<Param> = []
+    let variadic = false
+    let child = source + 1
+    while child < e.next {
+        // Shared abstract definitions can be revisited by many concrete DIEs.
+        if work < 16 { return .None }
+        work -= 16
+        let index = child
+        child = u.entries[index].next
+        match u.entries[index].tag {
+            0x05 => {
+                let p = u.entries[u.source(index)?]
+                if variadic || (!identifier(p.name) && !(u.entries[i].declaration && p.name.is_empty())) { return .None }
+                let type_ = u.resolve(p.target, true)?
+                if type_.kind == .Void { return .None }
+                params.push(Param { name: p.name.clone(), type_ })
+            }
+            0x18 => {
+                if variadic || params.is_empty() { return .None }
+                variadic = true
+            }
+            _ => ()
+        }
+    }
+    .Some(Function { name: e.name.clone(), result, params, variadic })
+}
+
+priv fn same_prototype(a: Function, b: Function) -> bool {
+    if a.result != b.result || a.variadic != b.variadic || a.params.len() != b.params.len() { return false }
+    for i in 0..a.params.len() {
+        if a.params[i].type_ != b.params[i].type_ { return false }
+    }
+    true
+}
+
+fn Unit.collect(u: Unit, thumb: bool, is_code: u64 -> bool, mut out: Info, mut conflicts: Set<str>, mut work: u64) {
+    for i in 0..u.entries.len() {
+        let e = u.entries[i]
+        if e.tag == 0x13 && u.record(i) is .Some(record) { out.records.insert(e.id, record) }
+        if e.tag != 0x2e { continue }
+        if e.declaration {
+            // `f()` is not `f(void)`. Require an explicit prototype even when
+            // there are no formal DIEs. A linkage override isn't a plain C name.
+            if !e.prototyped || e.has_location || e.has_linkage_name || e.origin != 0 || conflicts.contains(e.name) { continue }
+            let .Some(f) = u.signature(i, mut work) else { continue }
+            if out.declarations.get_view(e.name) is .Some(old) {
+                if same_prototype(old, f) { continue }
+            } else {
+                out.declarations.insert(e.name.clone(), f)
+                continue
+            }
+            let _ = out.declarations.remove(e.name)
+            let _ = conflicts.insert(e.name.clone())
+            continue
+        }
+        let pc = if thumb { e.pc & ~1u64 } else { e.pc }
+        if pc == 0 || !is_code(pc) || out.functions.contains(pc) { continue }
+        if u.signature(i, mut work) is .Some(f) { out.functions.insert(pc, f) }
+    }
+}
+
+/// DWARF lists C subranges from outermost to innermost. A missing bound
+/// describes no fixed storage we can name (not even a one-element array).
+priv fn Unit.array_field(u: Unit, index: u64) -> Option<Type> {
+    let array = u.entries[index]
+    if array.unusual_array { return .None }
+    let t = u.resolve(array.target, false)?
+    if t.kind != .Int && t.kind != .Uint && t.kind != .Float && t.kind != .Record { return .None }
+    t.element = .Some((t.kind, t.size))
+    let child = index + 1
+    let dimensions: u64 = 0
+    while child < array.next {
+        let bound = u.entries[child]
+        if bound.tag != 0x21 || bound.unusual_array || bound.extent == 0 || dimensions == 16 { return .None }
+        if t.size > 0xffff_ffff / bound.extent { return .None }
+        t.size *= bound.extent
+        t.name.push("[${bound.extent}]")
+        dimensions += 1
+        child = bound.next
+    }
+    if dimensions == 0 || (array.size != 0 && array.size != t.size) { return .None }
+    t.kind = .Other
+    .Some(t)
+}

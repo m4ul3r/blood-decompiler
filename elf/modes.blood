@@ -1,0 +1,1073 @@
+/// Tells code from data in 32-bit ARM files, and the two instruction sets apart.
+///
+/// Files with symbols say it themselves: `$a`, `$t` and `$d` mark where A32, T32 and data begin. After
+/// `strip`, this has to follow the code. The places it starts from say which set they use, because the
+/// lowest bit of an address stands for T32, and so does the kind of call. What a function reads from
+/// close by is data. What remains between the parts found that way gets the set for which it makes sense.
+namespace elf
+
+/// What the bytes at an address are.
+@derive(Copy, Eq)
+pub enum Mode { Unknown, Arm, Thumb, Data }
+
+/// What the symbols say about modes: `modes` has the marks, and `starts` the functions.
+priv struct Marks { modes: Vec<(u64, Mode)>, starts: Vec<(u64, Mode)> }
+
+/// Takes in a symbol if it is a mark, and returns whether it is.
+priv fn take_mark(mut m: Marks, name: str, addr: u64) -> bool {
+    let text: [u8] = name
+    if text.len() < 2 || text[0] != '$' || (text.len() > 2 && text[2] != '.') { return false }
+    let mode: Mode = match text[1] { 'a' => .Arm, 't' => .Thumb, 'd' => .Data, _ => return false }
+    m.modes.push((addr, mode))
+    true
+}
+
+priv const DT_INIT: u32 = 12
+priv const DT_FINI: u32 = 13
+
+/// Notes the two functions that the dynamic table names for the start and the end of a program. In many
+/// files they are the only code in A32.
+priv fn note_hooks(mut m: Marks, bytes: [u8], elf: binfmt.Elf64File) {
+    for p in elf.phdrs {
+        if p.p_type != binfmt.PT_DYNAMIC || !fits(bytes, p.p_offset, p.p_filesz) { continue }
+        for n in 0..p.p_filesz / 8 {
+            let tag = std.bytes.load_u32_le(bytes, p.p_offset + n * 8)
+            if tag == 0 { break }
+            let value = wide(bytes, p.p_offset + n * 8 + 4)
+            if tag == DT_INIT || tag == DT_FINI { m.starts.push((value & ~1u64, if value & 1 != 0 { .Thumb } else { .Arm })) }
+        }
+    }
+}
+
+/// First mode change strictly after an address.
+priv fn Image.next_mode(image: Image, addr: u64) -> u64 {
+    let low: u64 = 0
+    let high = image.modes.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if image.modes[middle].0 <= addr { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// What is at `addr`. Everything outside of code is `.Unknown`, and so is what this could not find out.
+pub fn Image.mode_at(image: Image, addr: u64) -> Mode {
+    let low = image.next_mode(addr)
+    if low == 0 { .Unknown } else { image.modes[low - 1].1 }
+}
+
+/// `value` without the bit that marks an address of T32 code, if it is one.
+pub fn Image.code_address(image: Image, value: u64) -> u64 { if image.machine == .Arm32 && value & 1 != 0 && image.mode_at(value - 1) == .Thumb { value - 1 } else { value } }
+
+/// Where the bytes with the mode of `addr` end.
+pub fn Image.mode_end(image: Image, addr: u64) -> u64 {
+    let low = image.next_mode(addr)
+    if low < image.modes.len() { image.modes[low].0 } else { image.section_end(addr) }
+}
+
+/// Explicit Thumb starts can refine an estimated range, never split a sized symbol or
+/// turn data, the second half of a wide instruction, or an IT slot into an entry.
+pub fn Image.seed_thumb(mut image: Image, move requested: Vec<u64>) {
+    if image.machine != .Arm32 || requested.is_empty() { return }
+    requested.sort()
+    let added: Vec<u64> = []
+    let at: u64 = 0
+    let it: u8 = 0
+    for raw in requested {
+        let addr = raw & ~1u64
+        let next = image.next_mode(addr)
+        if next == 0 || image.modes[next - 1].1 != .Thumb || !image.is_code(addr) || image.in_plt(addr) { continue }
+        let start = image.modes[next - 1].0
+        if image.function_at(addr) is .Some(f) {
+            if f.addr == addr || !f.estimated { continue }
+            if f.addr > start { start = f.addr }
+        }
+        if start > at { at = start; it = 0 }
+        if at > addr || (added.len() > 0 && added[added.len() - 1] == addr) { continue }
+        let end = if next < image.modes.len() { image.modes[next].0 } else { image.section_end(addr) }
+        let .Some(code) = image.bytes_at(start) else { continue }
+        while at <= addr {
+            let .Some(i) = arm32.decode(code, at - start, at, true, it) else { break }
+            if i.end() > end || i.class == .Unknown { break }
+            if at == addr && it == 0 && !is_filler(i) { added.push(addr) }
+            at = i.end()
+            it = i.next_it()
+        }
+    }
+    if !added.is_empty() { image.add_functions(added) }
+}
+
+/// Whether `addr` is in a section with code. Segments with code often hold other sections, too.
+pub fn Image.in_code(image: Image, addr: u64) -> bool {
+    for s in image.sections { if s.executable && addr >= s.addr && addr - s.addr < s.size { return true } }
+    false
+}
+
+/// Which instruction sets a file uses, as far as its attributes tell.
+@derive(Copy)
+priv struct Attributes {
+    uses_arm: bool
+    uses_thumb: bool
+    /// T32 has its long instructions, which came later than the short ones.
+    has_long: bool
+    /// Functions take numbers in registers of the floating-point unit.
+    passes_floats: bool
+    microcontroller: bool = false
+}
+
+priv const SHT_ARM_ATTRIBUTES: u32 = 0x7000_0003
+priv const TAG_CPU_NAME: u64 = 5
+priv const TAG_PROFILE: u64 = 7
+priv const TAG_ARM_USE: u64 = 8
+priv const TAG_THUMB_USE: u64 = 9
+priv const TAG_VFP_ARGS: u64 = 28
+
+/// Reads a number of variable length at `at`, and moves on behind it.
+priv fn take_number(bytes: [u8], mut at: u64) -> u64 {
+    let out: u64 = 0
+    let shift: u64 = 0
+    while at < bytes.len() {
+        let next = bytes[at].to_u64()
+        at += 1
+        if shift < 63 { out |= (next & 127) << shift }
+        shift += 7
+        if next < 128 { break }
+    }
+    out
+}
+
+/// Reads `.ARM.attributes`, which `strip` leaves in place. Without it, both sets are possible.
+priv fn attributes_of(bytes: [u8], elf: binfmt.Elf64File) -> Attributes {
+    for s in elf.shdrs {
+        if s.sh_type != SHT_ARM_ATTRIBUTES || !fits(bytes, s.sh_offset, s.sh_size) { continue }
+        let all = bytes[s.sh_offset..s.sh_offset + s.sh_size]
+        // The version, a length, the name `aeabi`, then the tag for the whole file with its length.
+        if all.len() < 16 || all[0] != 'A' || all[5..11] != b"aeabi\0" || all[11] != 1 { continue }
+        let end = 11 + std.bytes.load_u32_le(all, 12).to_u64()
+        if end > all.len() { end = all.len() }
+        let out = Attributes { uses_arm: false, uses_thumb: false, has_long: false, passes_floats: false }
+        let is_embedded = false
+        let at: u64 = 16
+        while at < end {
+            let tag = take_number(all, mut at)
+            if tag == 4 || tag == TAG_CPU_NAME || (tag > 32 && tag % 2 == 1) {
+                while at < end && all[at] != 0 { at += 1 }
+                at += 1
+                continue
+            }
+            let value = take_number(all, mut at)
+            match tag {
+                // The dedicated v6-M, v6S-M, v7E-M and v8-M architecture tags
+                // can appear without an explicit profile.
+                6 => is_embedded = value == 11 || value == 12 || value == 13 || value == 16 || value == 17 || value == 21
+                TAG_PROFILE => is_embedded = value == 'M'
+                TAG_ARM_USE => out.uses_arm = value != 0
+                TAG_VFP_ARGS => out.passes_floats = value == 1
+                TAG_THUMB_USE => { out.uses_thumb = value != 0; out.has_long = value > 1 }
+                32 => { while at < end && all[at] != 0 { at += 1 }; at += 1 }
+                _ => ()
+            }
+        }
+        // Processors of the M profile have nothing but T32.
+        if is_embedded { return Attributes { uses_arm: false, uses_thumb: true, microcontroller: true, has_long: out.has_long, passes_floats: out.passes_floats } }
+        if out.uses_arm || out.uses_thumb { return out }
+    }
+    Attributes { uses_arm: true, uses_thumb: true, has_long: true, passes_floats: false }
+}
+
+/// The code of one section, with what is known about each of its halfwords.
+priv struct Area {
+    addr: u64
+    offset: u64
+    size: u64
+    /// The mode in the lower two bits, and `BEGINS` where an instruction starts.
+    marks: Vec<u8>
+}
+
+priv const BEGINS: u8 = 4
+/// Mark the first halfword of a direct jump and the final halfword of a non-fallthrough.
+/// Looking backwards by decoding arbitrary halfwords would mistake immediates for returns.
+priv const DIRECT_JUMP: u8 = 8
+priv const ENDS_FLOW: u8 = 16
+
+priv fn Mode.code(mode: Mode) -> u8 { match mode { .Unknown => 0, .Arm => 1, .Thumb => 2, .Data => 3 } }
+priv fn mode_of(mark: u8) -> Mode { match mark & 3 { 0 => .Unknown, 1 => .Arm, 2 => .Thumb, _ => .Data } }
+
+priv fn Area.mark_at(a: Area, addr: u64) -> u8 { a.marks[(addr - a.addr) / 2] }
+
+/// Marks what is still unknown in `addr..addr + size`.
+priv fn Area.fill(mut a: Area, addr: u64, size: u64, mode: Mode) {
+    let first = (addr - a.addr) / 2
+    for k in first..first + (size + 1) / 2 { if k < a.marks.len() && a.marks[k] & 3 == 0 { a.marks[k] = mode.code() } }
+}
+
+/// The state of the search.
+priv struct Search {
+    attributes: Attributes
+    is_mostly_thumb: bool
+    areas: Vec<Area>
+    /// Code to follow, with its instruction set: `true` for T32.
+    work: Vec<(u64, bool)>
+    /// The same for what comes after calls. Not every call returns, and then something else follows.
+    /// That may be a constant, which is known to be one once the rest of the function is done.
+    later: Vec<(u64, bool)>
+    /// Functions, with their instruction set.
+    starts: Map<u64, bool>
+    /// Code that nothing seemed to lead to when it was found, and whether something other than the end
+    /// of other code comes before it, such as constants.
+    lone: Vec<(u64, bool)>
+    /// Data in the code that something takes the address of.
+    data: Set<u64>
+    /// Places that may be functions, because something has their address, and whether that is certain to
+    /// be an address.
+    candidates: Vec<(u64, bool, bool)>
+    /// Jumps, from where and to where.
+    jumps: Vec<(u64, u64)>
+    calls: Vec<(u64, u64)> = []
+}
+
+priv fn Search.area_of(s: Search, addr: u64) -> Option<u64> {
+    for k in 0..s.areas.len() { if addr >= s.areas[k].addr && addr - s.areas[k].addr < s.areas[k].size { return .Some(k) } }
+    .None
+}
+
+priv fn Search.mark_at(s: Search, addr: u64) -> Mode { if s.area_of(addr) is .Some(k) { mode_of(s.areas[k].mark_at(addr)) } else { .Unknown } }
+
+/// Finds the mode of all code in `image`, and the functions that nothing lists.
+priv fn find_modes(mut image: Image, move marks: Marks, attributes: Attributes) {
+    marks.modes.sort_by { a, b => a.0.cmp(b.0) }
+    let s = Search { attributes, is_mostly_thumb: false, areas: [], work: [], later: [], starts: Map.new(), lone: [], data: Set.new(), candidates: [], jumps: [] }
+    for part in image.sections {
+        if !part.executable || !part.in_file || part.size < 2 { continue }
+        let area = Area { addr: part.addr, offset: part.offset, size: part.size & ~1u64, marks: Vec.filled<u8>(part.size / 2, 0) }
+        apply_marks(mut area, marks.modes)
+        s.areas.push(area)
+    }
+    for (addr, mode) in marks.starts { if s.area_of(addr) is .Some(_) { s.begin(addr, mode == .Thumb) } }
+    s.follow(image)
+    // Programs without a dynamic table still have the two sections with that code.
+    for part in image.sections {
+        if part.name != ".init" && part.name != ".fini" || s.mark_at(part.addr) != .Unknown { continue }
+        if s.choose(image, part.addr, std.u64.MAX, .Middle) is .Some(is_thumb) { s.begin(part.addr, is_thumb); s.follow(image) }
+    }
+    let known = exidx_starts(image)
+    s.collect_pointers(image)
+    s.compare_sets(image)
+    s.settle_starts(image, known)
+    if attributes.microcontroller { for area in mut s.areas { area.mark_strings(image) } }
+    s.compare_sets(image)
+    s.settle_gaps(image)
+    let listed: Set<u64> = Set.new()
+    for f in image.functions { listed.insert(f.addr) }
+    for addr in known { if s.mark_at(addr) == .Arm || s.mark_at(addr) == .Thumb { s.starts.insert(addr, s.mark_at(addr) == .Thumb) } }
+    s.settle_lone(image)
+    s.add_jump_targets(image)
+    image.modes = s.ranges()
+    image.add_functions([addr for addr in s.starts.keys() if !listed.contains(addr) && !image.in_plt(addr)])
+    for (at, to) in s.jumps { if s.starts.contains(to) { s.calls.push((at, to)) } }
+    image.transfers = s.calls
+    // Now that it is known where the code is, addresses do not have to say it.
+    for slot in image.relocations.pointers.keys() {
+        let to = image.relocations.pointers.get_cloned(slot) ?? 0
+        if image.code_address(to) != to { image.relocations.pointers.insert(slot, to - 1) }
+    }
+}
+
+/// Writes the marks from the symbol table into a section.
+priv fn apply_marks(mut a: Area, modes: Vec<(u64, Mode)>) {
+    let low: u64 = 0
+    let high = modes.len()
+    while low < high { let middle = (low + high) / 2; if modes[middle].0 < a.addr { low = middle + 1 } else { high = middle } }
+    for k in low..modes.len() {
+        let (addr, mode) = modes[k]
+        if addr >= a.addr + a.size { break }
+        let end = if k + 1 < modes.len() && modes[k + 1].0 < a.addr + a.size { modes[k + 1].0 } else { a.addr + a.size }
+        for n in (addr - a.addr) / 2..(end - a.addr + 1) / 2 { if n < a.marks.len() { a.marks[n] = mode.code() } }
+    }
+}
+
+/// Notes a function that is certain to be one.
+priv fn Search.begin(mut s: Search, addr: u64, is_thumb: bool) {
+    if !is_thumb && addr % 4 != 0 { return }
+    if s.starts.contains(addr) { return }
+    s.starts.insert(addr, is_thumb)
+    s.work.push((addr, is_thumb))
+}
+
+/// Follows everything that waits.
+priv fn Search.follow(mut s: Search, image: Image) {
+    loop {
+        if (try s.work.pop()).ok() is .Some((addr, is_thumb)) { s.walk(image, addr, is_thumb); continue }
+        if (try s.later.pop()).ok() is .Some((addr, is_thumb)) {
+            if s.goes_on(image, addr, is_thumb) { s.walk(image, addr, is_thumb) }
+            continue
+        }
+        break
+    }
+}
+
+/// Whether what follows a call looks like code for a few instructions. If not, `settle_gaps` has a
+/// closer look at it.
+priv fn Search.goes_on(s: Search, image: Image, start: u64, is_thumb: bool) -> bool {
+    let .Some(k) = s.area_of(start) else { return false }
+    let a: view Area = s.areas[k]
+    let code = image.bytes[a.offset..a.offset + a.size]
+    let at = start
+    for _ in 0..8 {
+        if at - a.addr >= a.size || a.mark_at(at) & 3 != 0 { return true }
+        let .Some(i) = arm32.decode(code, at - a.addr, at, is_thumb, 0) else { return false }
+        if doubt_of(i, s.attributes.has_long) > 0 || (!is_thumb && at == start && i.is_conditional() && i.flow() is .Next) { return false }
+        match i.flow() { .Next | .Branch { .. } | .CallRegister => (), _ => return true }
+        at = i.end()
+    }
+    true
+}
+
+/// The register that `i` compares with a constant, and how many values up to the constant there are.
+priv fn compared_with(i: arm32.Insn) -> Option<(u8, u64)> {
+    if i.class != .DataImmediate || i.data().op != .Cmp { return .None }
+    if i.data().operand is .Immediate { value: most, .. } { .Some((i.data().rn, most.to_u64() + 1)) } else { .None }
+}
+
+/// What a register holds, as far as the constants in the code tell.
+@derive(Copy)
+priv struct Values { known: [u64; 16], is_known: u32 }
+
+priv fn Values.get(v: Values, r: u8) -> Option<u64> { if (v.is_known >> r.to_u32()) & 1 != 0 { .Some(v.known[r]) } else { .None } }
+
+/// Notes that `i` runs, which leaves `value` in a register or an unknown one.
+priv fn Values.note(mut v: Values, i: arm32.Insn, value: Option<(u8, u64)>) {
+    v.is_known &= ~i.written()
+    if value is .Some((r, known)) && r != arm32.PC && !i.is_conditional() {
+        v.known[r] = known
+        v.is_known |= 1u32 << r.to_u32()
+    }
+}
+
+/// The value that an instruction puts in a register, if only constants go into it.
+priv fn value_of(image: Image, i: arm32.Insn, v: Values) -> Option<(u8, u64)> {
+    match i.class {
+        .LoadLiteral => {
+            let a = i.access()
+            if a.size != 4 { return .None }
+            let word = image.bytes_at(i.target()?)?
+            if word.len() < 4 { return .None }
+            .Some((a.rt, std.bytes.load_u32_le(word, 0).to_u64()))
+        }
+        .MoveWide => {
+            let value = i.wide_value().to_u64()
+            .Some((i.rd(), if i.is_upper() { (v.get(i.rd())? & 0xffff) | (value << 16) } else { value }))
+        }
+        .DataImmediate | .DataRegister | .WideAdd => {
+            let d = i.data()
+            if d.op != .Add && d.op != .Sub { return .None }
+            // Sums with a constant round `pc` down to a whole word. Sums with a register do not.
+            let base = if d.rn != arm32.PC { v.get(d.rn)? } else if d.operand is .Immediate { .. } { i.pc() & ~3u64 } else { i.pc() }
+            let other: u64 = match d.operand {
+                .Immediate { value, .. } => value.to_u64()
+                .Register { rm, amount: 0, .. } => if rm == arm32.PC { i.pc() } else { v.get(rm)? }
+                _ => return .None
+            }
+            .Some((d.rd, (if d.op == .Add { base + other } else { base.wrapping_sub(other) }) & 0xffff_ffff))
+        }
+        .LoadStoreRegister | .LoadStoreImmediate => {
+            // Only what the loader puts there is certain to be a constant.
+            let a = i.access()
+            if !a.is_load || a.size != 4 || !a.is_indexed || a.is_subtracted || a.writes_back { return .None }
+            let other: u64 = match a.offset {
+                .Immediate { value, .. } => value.to_u64()
+                .Register { rm, amount: 0, .. } => v.get(rm)?
+                _ => return .None
+            }
+            .Some((a.rt, image.relocations.pointers.get_cloned((v.get(a.rn)? + other) & 0xffff_ffff)?))
+        }
+        _ => .None
+    }
+}
+
+/// Names the function that the program starts with `main`, if nothing else does: the startup code hands
+/// its address to the C library.
+pub fn Image.name_main_arm32(mut image: Image) {
+    if image.function_named("main") is .Some(_) { return }
+    let mode = image.mode_at(image.entry)
+    if mode != .Arm && mode != .Thumb { return }
+    let .Some(code) = image.bytes_at(image.entry) else { return }
+    let v = Values { known: [0; 16], is_known: 0 }
+    let at: u64 = 0
+    for _ in 0..32 {
+        let .Some(i) = arm32.decode(code, at, image.entry + at, mode == .Thumb, 0) else { return }
+        match i.flow() {
+            .Next => ()
+            .Call { to, .. } => {
+                if image.symbol_at(to) is .Some(s) && !s.name.starts_with("__libc_start_main") && !s.name.starts_with("__uClibc_") { return }
+                let .Some(first) = v.get(0) else { return }
+                for n in 0..image.functions.len() { if image.functions[n].addr == first & ~1u64 { image.functions[n].name = "main" } }
+                return
+            }
+            _ => return
+        }
+        let value = value_of(image, i, v)
+        v.is_known &= ~i.written()
+        if value is .Some((r, known)) && !i.is_conditional() { v.known[r] = known; v.is_known |= 1u32 << r.to_u32() }
+        at += i.size.to_u64()
+    }
+}
+
+/// Follows the code at `start` up to where it ends, and notes what it leads to.
+priv fn Search.walk(mut s: Search, image: Image, start: u64, is_thumb: bool) {
+    let .Some(k) = s.area_of(start) else { return }
+    let code = image.bytes[s.areas[k].offset..s.areas[k].offset + s.areas[k].size]
+    let base = s.areas[k].addr
+    let mode: Mode = if is_thumb { .Thumb } else { .Arm }
+    let v = Values { known: [0; 16], is_known: 0 }
+    // The last comparison with a constant, which limits the index into a table: the register, and how
+    // many values it can have.
+    let limit: (u8, u64) = (arm32.PC, 0)
+    let follows_filler = false
+    let at = start
+    let it: u8 = 0
+    loop {
+        if at < base || at - base >= code.len() { return }
+        let mark = s.areas[k].mark_at(at)
+        if mark & BEGINS != 0 || (mark & 3 != 0 && mode_of(mark) != mode) { return }
+        // Another function starts here, with other instructions. Then the call before does not return.
+        if at != start && s.starts.get_cloned(at) is .Some(other) && other != is_thumb { return }
+        let .Some(i) = arm32.decode(code, at - base, at, is_thumb, it) else { return }
+        if i.class == .Unknown { return }
+        if i.size == 4 && mode_of(s.areas[k].mark_at(at + 2)) != .Unknown && mode_of(s.areas[k].mark_at(at + 2)) != mode { return }
+        s.areas[k].fill(at, i.size.to_u64(), mode)
+        s.areas[k].marks[(at - base) / 2] = mode.code() | BEGINS
+        let flow = i.flow()
+        if is_thumb && !i.is_conditional() && (flow is .Return || flow is .Jump(_)) {
+            if flow is .Jump(_) { s.areas[k].marks[(at - base) / 2] |= DIRECT_JUMP }
+            s.areas[k].marks[(i.end() - base) / 2 - 1] |= ENDS_FLOW
+        }
+        // A call that does not return can be the last thing in a function. What fills up the space
+        // after it then leads to the next one.
+        if follows_filler && is_save_of_return(i) { s.lone.push((at, true)) }
+        follows_filler = is_filler(i)
+        s.note_data(image, i)
+        let value = value_of(image, i, v)
+        if flow is .JumpRegister { s.follow_table(image, i, v, limit) }
+        if compared_with(i) is .Some(found) { limit = found }
+        v.note(i, value)
+        if value is .Some((r, known)) && r != arm32.PC && !i.is_conditional() { s.note_address(image, i, known) }
+        match flow {
+            .Next => ()
+            .Jump(to) => { s.jumps.push((at, to)); s.work.push((to, is_thumb)); return }
+            .Branch { to, .. } => { s.jumps.push((at, to)); s.work.push((to, is_thumb)) }
+            .Call { to, is_thumb: other } => {
+                s.calls.push((at, to))
+                if s.area_of(to) is .Some(_) { s.begin(to, other) }
+                s.later.push((i.end(), is_thumb))
+                // Inside of an `it` block, the call may be left out, and then the code goes on.
+                if !i.is_conditional() { return }
+            }
+            .CallRegister => { s.later.push((i.end(), is_thumb)); if !i.is_conditional() { return } }
+            .JumpRegister | .Return | .Stop => if !i.is_conditional() { return }
+        }
+        it = i.next_it()
+        at = i.end()
+    }
+}
+
+/// Marks what an instruction reads from a constant address as data.
+priv fn Search.note_data(mut s: Search, image: Image, i: arm32.Insn) {
+    let size: u64 = match i.class {
+        .LoadLiteral => i.access().size.to_u64()
+        .FloatLoadStore => match i.bits(8, 4) { 9 => 2, 10 => 4, _ => 8 }
+        _ => return
+    }
+    let .Some(to) = i.target() else { return }
+    let .Some(k) = s.area_of(to) else { return }
+    if i.class != .LoadLiteral || size < 4 { s.data.insert(to) }
+    s.areas[k].fill(to & ~1u64, size, .Data)
+    // In a file for a fixed place, the constant can be the address of a function.
+    if size == 4 && image.fixed.1 != 0 && image.bytes_at(to) is .Some(word) && word.len() >= 4 { s.note_pointer(std.bytes.load_u32_le(word, 0).to_u64(), false) }
+}
+
+/// Notes the address of something in the code, which may be a function. T32 functions have the lowest
+/// bit set.
+priv fn Search.note_pointer(mut s: Search, value: u64, is_address: bool) {
+    if s.area_of(value) is .None { return }
+    if value & 1 != 0 { s.candidates.push((value - 1, true, is_address)) } else if value % 4 == 0 { s.candidates.push((value, false, false)) }
+}
+
+/// Notes an address that code puts together.
+priv fn Search.note_address(mut s: Search, image: Image, i: arm32.Insn, value: u64) {
+    if i.class == .LoadLiteral || (i.class == .MoveWide && !i.is_upper()) || s.area_of(value) is .None { return }
+    if value & 1 == 0 { s.data.insert(value) }
+    s.note_pointer(value, true)
+}
+
+/// The table with the targets of a jump, which is data in the middle of code.
+priv struct Table { start: u64, end: u64, targets: Vec<u64> }
+
+/// The table that the jump `i` takes its target from. Compilers lay the code out so that the table ends
+/// where the lowest target begins. That shows the end, even without `compared`, the register and the
+/// number of values that the code before allowed.
+priv fn Search.table_of(s: Search, image: Image, i: arm32.Insn, v: Values, compared: (u8, u64)) -> Option<Table> {
+    let limit = if compared.0 == i.rm() { compared.1 } else { 0 }
+    if i.class == .TableBranch {
+        return if i.rn() == arm32.PC { .Some(s.distances(image, i.end(), if i.bit(4) { 2 } else { 1 }, limit)) } else { .None }
+    }
+    if i.class == .LoadStoreRegister {
+        // The table has addresses. It comes after the instruction, or where a register points.
+        let a = i.access()
+        let start: Option<u64> = if a.rn == arm32.PC { .Some(i.pc()) } else { v.get(a.rn) }
+        return if start is .Some(at) && a.is_indexed { .Some(s.addresses(image, at, i.is_thumb, limit)) } else { .None }
+    }
+    if !i.is_branch_table() { return .None }
+    let table = Table { start: i.pc(), end: i.pc(), targets: [] }
+    for n in 0..(if limit == 0 { 1024 } else { limit }) {
+        let at = i.pc() + n * 4
+        let .Some(word) = image.bytes_at(at) else { break }
+        let .Some(next) = arm32.decode(word, 0, at, false, 0) else { break }
+        if limit == 0 && next.class != .Branch { break }
+        table.targets.push(at)
+    }
+    .Some(table)
+}
+
+/// A table with the distances from its own start, counted in halfwords.
+priv fn Search.distances(s: Search, image: Image, start: u64, width: u64, limit: u64) -> Table {
+    let table = Table { start, end: start, targets: [] }
+    let .Some(code) = image.bytes_at(start) else { return table }
+    let lowest = std.u64.MAX
+    let at: u64 = 0
+    while at + width <= code.len() && start + at < lowest && (limit == 0 || at < limit * width) {
+        let distance = if width == 1 { code[at].to_u64() } else { std.bytes.load_u16_le(code, at).to_u64() }
+        let to = start + distance * 2
+        if to < start + at + width || s.area_of(to) is .None { break }
+        table.targets.push(to)
+        if to < lowest { lowest = to }
+        at += width
+    }
+    // The rest of the last halfword is there to fill it up.
+    table.end = start + at + at % 2
+    table
+}
+
+/// A table with whole addresses.
+priv fn Search.addresses(s: Search, image: Image, start: u64, is_thumb: bool, limit: u64) -> Table {
+    let table = Table { start, end: start, targets: [] }
+    if s.area_of(start) is .None { return table }
+    let .Some(code) = image.bytes_at(start) else { return table }
+    let lowest = std.u64.MAX
+    let at: u64 = 0
+    while at + 4 <= code.len() && start + at < lowest && (limit == 0 || at < limit * 4) {
+        let to = std.bytes.load_u32_le(code, at).to_u64()
+        // In a library, the loader writes the addresses.
+        if image.relocations.pointers.get_cloned(start + at) is .Some(known) { to = known }
+        if s.area_of(to) is .None || (to & 1 != 0) != is_thumb { break }
+        to &= ~1u64
+        table.targets.push(to)
+        if to > start && to < lowest { lowest = to }
+        at += 4
+    }
+    table.end = start + at
+    table
+}
+
+priv fn Search.follow_table(mut s: Search, image: Image, i: arm32.Insn, v: Values, compared: (u8, u64)) {
+    let .Some(table) = s.table_of(image, i, v, compared) else { return }
+    if s.area_of(table.start) is .Some(k) { s.areas[k].fill(table.start, table.end - table.start, .Data) }
+    for to in table.targets { s.work.push((to, i.is_thumb)) }
+}
+
+/// How much code there is in A32 and in T32, in halfwords. Linkers write `.plt` in A32 in any case.
+priv fn Search.sizes(s: Search, image: Image) -> (u64, u64) {
+    let arm: u64 = 0
+    let thumb: u64 = 0
+    for a in s.areas {
+        if image.in_plt(a.addr) { continue }
+        for mark in a.marks { if mark & 3 == 1 { arm += 1 } else if mark & 3 == 2 { thumb += 1 } }
+    }
+    (arm, thumb)
+}
+
+
+
+/// Leaves out one instruction set if the code that is certain hardly has any of it. Few files mix the
+/// two, except in their stubs.
+priv fn Search.compare_sets(mut s: Search, image: Image) {
+    let (arm, thumb) = s.sizes(image)
+    s.is_mostly_thumb = thumb > arm
+    if arm > 1000 && thumb * 200 < arm { s.attributes.uses_thumb = false }
+    if thumb > 1000 && arm * 200 < thumb { s.attributes.uses_arm = false }
+}
+
+/// A run of adjacent, terminated strings can share a single executable
+/// section with code. Do not feed text (or its odd addresses) to the Thumb
+/// prologue search. Section mappings and reached instructions take priority.
+priv fn Area.mark_strings(mut a: Area, image: Image) {
+    let bytes = image.bytes[a.offset..a.offset + a.size]
+    let start: u64 = 0
+    let first: u64 = 0
+    let marked: u64 = 0
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c >= 32 && c < 127 || c == 9 || c == 10 || c == 13 { continue }
+        if c != 0 || i - start < 4 {
+            first = i + 1
+        } else if start != first && i - first >= 20 {
+            // Only mark complete halfwords. Extend a confirmed run once
+            // per string instead of rescanning from its beginning.
+            let low = std.num.max((first + 1) & ~1u64, marked)
+            let end = (i + 1) & ~1u64
+            a.fill(a.addr + low, end - low, .Data)
+            marked = end
+        }
+        start = i + 1
+    }
+}
+
+test "adjacent embedded strings are data but neither nearby code nor a single short run is reclassified" {
+    let bytes = b"\x70\x47\x00\x00one long string\x00another string\x00end!\x00\xff\xfftest\x00\x00\x70\x47"
+    let seg = Segment { addr: 0x1000, size: bytes.len(), file_size: bytes.len(), offset: 0, writable: false, executable: true }
+    let im = foreign_image(.Elf, .Arm32, bytes.to_vec(), 0x1001, true, [seg], [], [], [])?
+    let size = bytes.len() & ~1u64
+    let area = Area { addr: 0x1000, size, offset: 0, marks: Vec.filled(size / 2, 0u8) }
+    area.marks[2] = Mode.Thumb.code() | BEGINS
+    area.mark_strings(im)
+    assert mode_of(area.mark_at(0x1008)) == .Data && mode_of(area.mark_at(0x1022)) == .Data
+    assert area.mark_at(0x1004) == (Mode.Thumb.code() | BEGINS)
+    assert area.mark_at(0x1000) == 0 && area.mark_at(0x1028) == 0
+}
+
+/// Collects the addresses of code that the data has.
+priv fn Search.collect_pointers(mut s: Search, image: Image) {
+    image.relocations.pointers.for_each { _, to => s.note_pointer(to, true) }
+    // Without relocations, any word can be one.
+    if image.fixed.1 == 0 { return }
+    for part in image.sections {
+        if part.executable || !part.in_file { continue }
+        for n in 0..part.size / 4 { s.note_pointer(std.bytes.load_u32_le(image.bytes, part.offset + n * 4).to_u64(), false) }
+    }
+}
+
+/// Decides the instruction set of functions that are known by address only. Pointers tell it for most.
+priv fn Search.settle_starts(mut s: Search, image: Image, known: Vec<u64>) {
+    let is_known: Set<u64> = Set.new()
+    for addr in known { is_known.insert(addr) }
+    for (addr, is_thumb, is_address) in std.mem.take(mut s.candidates) {
+        if s.mark_at(addr) != .Unknown { continue }
+        // Even numbers are more often something else, so there the code has to agree.
+        let is_certain = is_address || is_known.contains(addr)
+        if (is_thumb && is_known.contains(addr)) || s.is_function(image, addr, is_thumb, std.u64.MAX, if is_certain { .Low } else { .High }) { s.begin(addr, is_thumb); s.follow(image) }
+    }
+    for k in 0..known.len() {
+        let addr = known[k]
+        if s.mark_at(addr) != .Unknown { continue }
+        let end = if k + 1 < known.len() && known[k + 1] > addr { known[k + 1] } else { std.u64.MAX }
+        if s.choose(image, addr, end, .Low) is .Some(is_thumb) { s.begin(addr, is_thumb); s.follow(image) }
+    }
+}
+
+/// The instruction set in which the code at `addr` makes sense. If both do, it is the usual one.
+priv fn Search.choose(s: Search, image: Image, addr: u64, end: u64, care: Care) -> Option<bool> {
+    let is_arm = s.attributes.uses_arm && addr % 4 == 0 && s.is_function(image, addr, false, end, care)
+    if is_arm && !s.is_mostly_thumb { return .Some(false) }
+    // Code never has an even number for the address of a T32 function.
+    if s.attributes.uses_thumb && !s.data.contains(addr) && s.is_function(image, addr, true, end, care) { return .Some(true) }
+    if is_arm { .Some(false) } else { .None }
+}
+
+/// How much an instruction speaks against its bytes being code, for those that compilers seldom write
+/// but that data often looks like: 0 for nothing, up to `NEVER`.
+priv fn doubt_of(i: arm32.Insn, has_long: bool) -> u64 {
+    if i.is_thumb && i.size == 4 && !has_long && i.class != .BranchLink && i.class != .Barrier && i.class != .StatusRead && i.class != .StatusWrite { return NEVER }
+    match i.class {
+        .Unknown | .Swap | .CoprocessorData | .LegacyFloat | .SetEndian | .StoreReturnState | .TestTarget | .StatusImmediate => NEVER
+        .CoprocessorLoadStore | .LegacyFloatLoadStore | .CoprocessorPair | .ReturnException => if i.is_thumb { NEVER } else { 4 }
+        .Exception => if i.is_thumb && i.size == 2 && i.word >> 8 == 0xba { NEVER } else if i.word & 0xff == 0 || i.word & 0xff == 0xff { 0 } else { 1 }
+        .DataRegister => {
+            if i.is_thumb && i.word == 0 { return NEVER }
+            // Where there is a long form, compilers do not write a move that sets the flags in this way.
+            if i.is_thumb && i.size == 2 { return if i.word < 0x40 && has_long { 2 } else { 0 } }
+            let d = i.data()
+            if d.op.is_test() && d.rd != 0 && !i.is_thumb { NEVER } else { 0 }
+        }
+        .DataShifted => { let d = i.data(); if !i.is_thumb && (d.rd == arm32.PC || d.rn == arm32.PC && !d.op.is_move()) { NEVER } else { 0 } }
+        .Multiple => {
+            let m = i.transfer()
+            if m.is_special { return 2 }
+            if i.is_thumb && i.size == 4 && m.registers & (m.registers - 1) == 0 { return NEVER }
+            if (m.registers >> 13) & 1 != 0 && i.is_thumb { return NEVER }
+            0
+        }
+        _ => 0
+    }
+}
+
+priv const NEVER: u64 = 1000
+
+/// How sure `Search.is_function` has to be.
+@derive(Copy, Eq)
+priv enum Care {
+    /// Something says that there is code.
+    Low
+    /// Something says that there is code, but not for certain.
+    Middle
+    /// There may as well be data.
+    High
+}
+
+/// Whether the bytes at `addr` are code that leads to a proper end. This only looks, and does not mark
+/// anything.
+priv fn Search.is_function(s: Search, image: Image, addr: u64, is_thumb: bool, end: u64, care: Care) -> bool {
+    let .Some(area) = s.area_of(addr) else { return false }
+    let a: view Area = s.areas[area]
+    if !is_thumb && addr % 4 != 0 { return false }
+    let code = image.bytes[a.offset..a.offset + a.size]
+    let mode: Mode = if is_thumb { .Thumb } else { .Arm }
+    if care == .High && is_text(code, addr - a.addr) { return false }
+    if is_thumb && care != .Low && s.has_addresses(image, addr) { return false }
+    let at = addr
+    let it: u8 = 0
+    // Where branches lead to that go forward, and the furthest one. The code goes on at least up to there.
+    let furthest = addr
+    let ahead: Vec<u64> = []
+    let count: u64 = 0
+    let conditional: u64 = 0
+    let doubts: u64 = 0
+    let has_push = false
+    // What came before may be a call that does not return.
+    let is_after_call = false
+    // The constants that this code reads itself. No instruction can be there.
+    let pool: Vec<u64> = []
+    let compared: (u8, u64) = (arm32.PC, 0)
+    let v = Values { known: [0; 16], is_known: 0 }
+    loop {
+        let mark = if at < a.addr + a.size { a.mark_at(at) } else { Mode.Data.code() }
+        if pool.len() > 0 && pool.contains(at & ~3u64) { mark = Mode.Data.code() }
+        if mark & 3 != 0 || at >= end {
+            if count == 0 { return false }
+            // Constants in the middle of a function have a branch around them.
+            if mode_of(mark) == .Data && furthest > at && at < a.addr + a.size { at += 2; it = 0; continue }
+            if mode_of(mark) == .Data { return is_after_call }
+            // Running into code that is known is fine, but not into the middle of an instruction.
+            return at >= end || (mark & BEGINS != 0 && mode_of(mark) == mode) || is_after_call
+        }
+        let .Some(i) = arm32.decode(code, at - a.addr, at, is_thumb, it) else { return false }
+        // Zeros after a call fill up the space up to the next function.
+        if i.word == 0 && is_after_call && furthest <= at { return true }
+        doubts += doubt_of(i, s.attributes.has_long)
+        count += 1
+        if i.is_conditional() { conditional += 1 }
+        // Numbers are often small, and then look like A32 with a condition.
+        if !is_thumb && (conditional * 3 > count * 2 + 4 || (count == 1 && conditional == 1)) { return false }
+        if is_doubtful(doubts, count, care) { return false }
+        if i.class == .LoadLiteral || i.class == .FloatLoadStore {
+            if i.target() is .Some(to) {
+                if s.mark_at(to) == .Arm || s.mark_at(to) == .Thumb { return false }
+                pool.push(to)
+                // One that takes two words, or not more than one that the code does not reach.
+                if i.class == .FloatLoadStore || i.access().size == 8 { pool.push(to + 4) }
+            }
+        }
+        let is_end = false
+        // A system call may end the program, or return from a signal.
+        let is_call = i.class == .Exception
+        match i.flow() {
+            .Next => ()
+            .CallRegister => is_call = true
+            .Jump(to) | .Branch { to, .. } => {
+                let known = s.mark_at(to)
+                if s.area_of(to) is .None || known == .Data || (known != .Unknown && known != mode) { return false }
+                let is_near = to >= addr && to <= at || to > at && to < at + 0x1000 && to < end
+                if to > at && is_near { ahead.push(to); if to > furthest { furthest = to } }
+                if care == .High && !is_near && !(known == mode && (count > 3 || s.starts.contains(to))) { doubts += 1 }
+                if i.flow() is .Jump(_) { is_end = true }
+            }
+            .Call { to, is_thumb: other } => {
+                let known = s.mark_at(to)
+                if s.area_of(to) is .None || known == .Data || (known != .Unknown && known != (if other { .Thumb } else { .Arm })) { return false }
+                is_call = true
+            }
+            .Return => {
+                is_end = !i.is_conditional()
+                // What takes `pc` from the stack has put it there before.
+                if care == .High && i.class == .Multiple && !has_push { doubts += 2 }
+            }
+            .JumpRegister | .Stop => {
+                is_end = !i.is_conditional()
+                if s.table_of(image, i, v, compared) is .Some(found) {
+                    for to in found.targets { ahead.push(to); if to > furthest { furthest = to } }
+                } else if care == .High && is_end && count < 3 && i.class != .BranchExchange { return false }
+            }
+        }
+        if compared_with(i) is .Some(found) { compared = found }
+        v.note(i, value_of(image, i, v))
+        if i.class == .Multiple && !i.transfer().is_load && i.transfer().rn == arm32.SP { has_push = true }
+        is_after_call = is_call || (is_after_call && is_filler(i))
+        it = i.next_it()
+        at = i.end()
+        if is_end {
+            if at > furthest { return !is_doubtful(doubts, count, care) }
+            // Only a branch leads further, and constants may come before its target.
+            at = nearest(ahead, at)
+            it = 0
+        }
+        if count > 20_000 { return false }
+    }
+}
+
+/// Whether there are constants at `at` that are the addresses of variables or of devices.
+priv fn Search.has_addresses(s: Search, image: Image, at: u64) -> bool {
+    if at % 4 != 0 || !image.is_program { return false }
+    let .Some(bytes) = image.bytes_at(at) else { return false }
+    if bytes.len() < 8 { return false }
+    let first = wide(bytes, 0)
+    let second = wide(bytes, 4)
+    let is_first_device = !s.attributes.uses_arm && is_device(first)
+    if is_first_device && first % 4 == 0 { return true }
+    let is_second_device = !s.attributes.uses_arm && is_device(second)
+    // One alone can also be two instructions.
+    (is_first_device || image.segment_at(first) is .Some(_)) && (is_second_device || image.segment_at(second) is .Some(_))
+}
+
+/// Whether the devices of a microcontroller are usually at `addr`.
+priv fn is_device(addr: u64) -> bool { addr >= 0x4000_0000 && addr < 0x4010_0000 || addr >= 0x5000_0000 && addr < 0x5006_1000 }
+
+/// Whether there is text at `at`: four characters or more, up to a zero or for eight bytes.
+priv fn is_text(bytes: [u8], at: u64) -> bool {
+    for k in 0..8u64 {
+        if at + k >= bytes.len() { return false }
+        let c = bytes[at + k]
+        if c == 0 { return k >= 4 }
+        if (c < 32 || c > 126) && c != '\n' { return false }
+    }
+    true
+}
+
+/// Whether there is too much that speaks against `count` instructions being code.
+priv fn is_doubtful(doubts: u64, count: u64, care: Care) -> bool { doubts >= NEVER || (care == .High && (doubts > 0 && count < 4 || doubts * 8 > count + 8)) }
+
+/// The lowest of `places` that is not before `at`.
+priv fn nearest(places: [u64], at: u64) -> u64 {
+    let found = std.u64.MAX
+    for place in places { if place >= at && place < found { found = place } }
+    found
+}
+
+/// Whether the instruction does nothing, and may be there to fill up space.
+priv fn is_filler(i: arm32.Insn) -> bool {
+    if !i.is_thumb { return i.word == 0xe1a0_0000 || i.word == 0xe320_f000 }
+    i.word == 0xbf00 || i.word == 0x46c0 || i.word == 0xf3af_8000
+}
+
+/// Decides about everything that no other code leads to: functions that nobody calls, code behind
+/// calls that were taken for ones that do not return, and constants.
+priv fn Search.settle_gaps(mut s: Search, image: Image) {
+    // What is found in one place helps to understand another. So this begins with what is certain, and
+    // only settles in the end what is data.
+    s.search_arm(image)
+    for _ in 0..4 { if !s.search_gaps(image, .High, false) { break } }
+    for _ in 0..4 { if !s.search_gaps(image, .Middle, false) { break } }
+    let _ = s.search_gaps(image, .Middle, true)
+}
+
+/// Goes through the unknown bytes with only A32, if nearly all code uses that so far. Nearly every
+/// halfword means something in T32, so A32 code that has to wait could get mistaken for it.
+priv fn Search.search_arm(mut s: Search, image: Image) {
+    let before = s.attributes
+    let (arm, thumb) = s.sizes(image)
+    if arm <= thumb * 8 { return }
+    s.attributes.uses_thumb = false
+    let _ = s.search_gaps(image, .High, false)
+    s.attributes = before
+    s.compare_sets(image)
+}
+
+/// Goes through the unknown bytes once, and returns whether there was more code. `care` is for what
+/// follows other code. With `is_last`, all that does not look like code becomes data.
+priv fn Search.search_gaps(mut s: Search, image: Image, care: Care, is_last: bool) -> bool {
+    let has_found = false
+    for k in 0..s.areas.len() {
+        let at = s.areas[k].addr
+        let end = at + s.areas[k].size
+        // The mode of the code that came last, and whether something else followed it.
+        let last: Mode = .Unknown
+        let is_apart = false
+        let has_padding = false
+        while at < end {
+            let mark = s.areas[k].mark_at(at)
+            if mark & 3 != 0 {
+                is_apart = mode_of(mark) == .Data
+                if !is_apart { last = mode_of(mark) }
+                has_padding = false
+                at += 2
+                continue
+            }
+            let size = s.fill_padding(image, k, at, last, is_apart)
+            if size > 0 { has_padding = true; at += size; continue }
+            // After data, it takes more to believe that there is code.
+            if s.find_code(image, at, last, is_apart, if is_apart { .High } else { care }) {
+                s.lone.push((at, is_apart || has_padding))
+                has_found = true
+                continue
+            }
+            size = 4 - at % 4
+            if is_last { s.areas[k].fill(at, size, .Data) }
+            is_apart = true
+            at += size
+        }
+    }
+    has_found
+}
+
+/// Marks zeros and instructions that do nothing, which fill up the space between functions. Returns
+/// their size, or 0 if there is something else.
+priv fn Search.fill_padding(mut s: Search, image: Image, k: u64, at: u64, last: Mode, is_apart: bool) -> u64 {
+    let code = image.bytes[s.areas[k].offset + (at - s.areas[k].addr)..s.areas[k].offset + s.areas[k].size]
+    let half = if code.len() >= 2 { std.bytes.load_u16_le(code, 0) } else { 0 }
+    let word = if code.len() >= 4 { std.bytes.load_u32_le(code, 0) } else { 0 }
+    let size: u64 = if last == .Arm && at % 4 == 0 {
+        if word == 0 && code.len() >= 4 || word == 0xe1a0_0000 || word == 0xe320_f000 { 4 } else { 0 }
+    } else if last == .Thumb && word == 0x8000_f3af { 4 } else if last != .Arm && half == 0 || last == .Thumb && (half == 0xbf00 || half == 0x46c0) { 2 } else { 0 }
+    if size > 0 { s.areas[k].fill(at, size, if last == .Unknown || (half == 0 && word == 0 && is_apart) { .Data } else { last }) }
+    size
+}
+
+/// Follows the code at `at`, if there is some.
+priv fn Search.find_code(mut s: Search, image: Image, at: u64, last: Mode, is_apart: bool, care: Care) -> bool {
+    // Code goes on in the mode it had.
+    let is_thumb = if last == .Thumb && !s.data.contains(at) && s.is_function(image, at, true, std.u64.MAX, care) { true } else if s.choose(image, at, std.u64.MAX, care) is .Some(found) { found } else { return false }
+    if is_apart { s.starts.insert(at, is_thumb) }
+    s.work.push((at, is_thumb))
+    s.follow(image)
+    s.mark_at(at) != .Unknown
+}
+
+/// Decides which of the code in `lone` begins a function. By now it can turn out that some of it is a
+/// part of another one.
+priv fn Search.settle_lone(mut s: Search, image: Image) {
+    let targets: Set<u64> = Set.new()
+    for (_, to) in s.jumps { targets.insert(to) }
+    for (addr, has_gap) in s.lone {
+        let is_thumb = s.mark_at(addr) == .Thumb
+        if saves_return(image, addr, is_thumb) || (has_gap && !targets.contains(addr)) { s.starts.insert(addr, is_thumb) } else { let _ = s.starts.remove(addr) }
+    }
+}
+
+/// Whether the instruction at `addr` puts the return address on the stack.
+priv fn saves_return(image: Image, addr: u64, is_thumb: bool) -> bool {
+    let .Some(code) = image.bytes_at(addr) else { return false }
+    if arm32.decode(code, 0, addr, is_thumb, 0) is .Some(i) { is_save_of_return(i) } else { false }
+}
+
+priv fn is_save_of_return(i: arm32.Insn) -> bool {
+    if i.class == .LoadStoreImmediate { return !i.access().is_load && i.access().rt == arm32.LR && i.access().rn == arm32.SP && i.access().writes_back }
+    i.class == .Multiple && !i.transfer().is_load && i.transfer().rn == arm32.SP && (i.transfer().registers >> arm32.LR.to_u32()) & 1 != 0
+}
+
+/// A leaf need not save lr. An unconditional tail jump from a different function can
+/// identify it when the previous routine ends immediately before it, possibly with NOPs.
+priv fn Search.thumb_tail(s: Search, image: Image, from: u64, to: u64) -> bool {
+    if from <= to || !s.has_mark(from, DIRECT_JUMP) || !s.has_mark(to, BEGINS) { return false }
+    if s.mark_at(from) != .Thumb { return false }
+    let .Some(k) = s.area_of(to) else { return false }
+    let a: view Area = s.areas[k]
+    let at = to
+    while at >= a.addr + 2 {
+        at -= 2
+        let mark = a.mark_at(at)
+        if mode_of(mark) != .Thumb { return false }
+        if mark & ENDS_FLOW != 0 { return true }
+        let offset = a.offset + (at - a.addr)
+        let half = std.bytes.load_u16_le(image.bytes, offset)
+        if half == 0xbf00 || half == 0x46c0 { continue }
+        if half == 0x8000 && at >= a.addr + 2 && std.bytes.load_u16_le(image.bytes, offset - 2) == 0xf3af { at -= 2; continue }
+        return false
+    }
+    false
+}
+
+priv fn Search.has_mark(s: Search, addr: u64, bit: u8) -> bool {
+    s.area_of(addr) is .Some(k) && s.areas[k].mark_at(addr) & bit != 0
+}
+
+/// Walk targets from high to low. A newly discovered wrapper is itself a boundary
+/// for branches back into earlier code. All incoming edges to one target must be
+/// considered together: even a single local predecessor can explain a loop header.
+priv fn Search.add_jump_targets(mut s: Search, image: Image) {
+    let starts = s.starts.keys()
+    starts.sort()
+    s.jumps.sort_by { a, b => b.1.cmp(a.1) }
+    let next = std.u64.MAX
+    let k: u64 = 0
+    while k < s.jumps.len() {
+        let first = k
+        let to = s.jumps[k].1
+        while k < s.jumps.len() && s.jumps[k].1 == to { k += 1 }
+        if s.starts.contains(to) { continue }
+        let mode = s.mark_at(to)
+        if mode != .Arm && mode != .Thumb { continue }
+        if image.function_at(to) is .Some(f) && f.addr != to && !f.estimated { continue }
+        let index = index_before(starts, to)
+        let low = if index > 0 { starts[index - 1] } else { 0 }
+        if index < starts.len() && starts[index] < next { next = starts[index] }
+        let local = false
+        let outside = false
+        let tail = false
+        for j in first..k {
+            let from = s.jumps[j].0
+            if from >= low && from < next { local = true; continue }
+            outside = true
+            if mode == .Thumb && !tail && !local { tail = s.thumb_tail(image, from, to) }
+        }
+        if !outside { continue }
+        let thumb = mode == .Thumb
+        if to < 2 || s.mark_at(to - 2) != mode || saves_return(image, to, thumb) || (tail && !local) {
+            s.starts.insert(to, thumb)
+            next = to
+        }
+    }
+}
+
+/// How many of the sorted addresses are at or below `addr`.
+priv fn index_before(starts: Vec<u64>, addr: u64) -> u64 {
+    let low: u64 = 0
+    let high = starts.len()
+    while low < high { let middle = (low + high) / 2; if starts[middle] <= addr { low = middle + 1 } else { high = middle } }
+    low
+}
+
+/// The modes as sorted ranges.
+priv fn Search.ranges(s: Search) -> Vec<(u64, Mode)> {
+    let out: Vec<(u64, Mode)> = []
+    let order = [k for k in 0..s.areas.len()]
+    order.sort_by { a, b => s.areas[a].addr.cmp(s.areas[b].addr) }
+    for k in order {
+        let a: view Area = s.areas[k]
+        let last: u8 = 255
+        for n in 0..a.marks.len() {
+            let mode = a.marks[n] & 3
+            if mode == last { continue }
+            last = mode
+            out.push((a.addr + n * 2, mode_of(mode)))
+        }
+        out.push((a.addr + a.size, .Unknown))
+    }
+    out
+}
+
+/// Where a function ends without the instructions and zeros that fill up the space behind it.
+priv fn without_padding(image: Image, start: u64, end: u64) -> u64 {
+    let out = end
+    while out > start + 2 && image.mode_at(out - 2) != .Data && image.bytes_at(out - 2) is .Some(code) && code.len() >= 2 {
+        let half = std.bytes.load_u16_le(code, 0)
+        if half == 0xe320 || half == 0xe1a0 {
+            // The long forms of doing nothing in A32.
+            if image.mode_at(out - 2) != .Arm || out < start + 8 || image.bytes_at(out - 4) is .None { break }
+            let word = if image.bytes_at(out - 4) is .Some(whole) { std.bytes.load_u32_le(whole, 0) } else { 0 }
+            if word != 0xe320_f000 && word != 0xe1a0_0000 { break }
+            out -= 4
+            continue
+        }
+        if half != 0 && !(image.mode_at(out - 2) == .Thumb && (half == 0xbf00 || half == 0x46c0)) { break }
+        out -= 2
+    }
+    out
+}
