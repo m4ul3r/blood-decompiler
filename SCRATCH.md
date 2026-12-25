@@ -3,7 +3,7 @@
 A disassembler and decompiler for ELF, PE and Mach-O files, written in Blood. The original
 round-trip targets are x86-64 and ARM64 ELF. Whole programs, among them Python 3.12, git, Perl, OpenSSL
 and Vim, were decompiled to C, compiled again, and then did what the originals do. For ARM64, that
-goes for Bash, Perl, OpenSSL, SQLite and 85 more.
+goes for 42 of 45 programs of Ubuntu 24.04, with a few commands each, and for 44 of 59 of Debian 12.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -21,14 +21,14 @@ target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug
 target/bloodcomp ir FILE NAME...             # the form in between, for debugging
 ```
 
-`funcs` and named `decompile`, `fragments`, `disasm` and `ir` queries reuse a disk cache
+`funcs` and named `decompile`, `fragments`, `signatures`, `structs`, `disasm` and `ir` queries reuse a disk cache
 when `/proc/self/exe` is available. It keeps the x86-64 and ARM64 discovery scan per
 image, and answers per command and ordered list of roots: adding a caller can change a
 callee's signature. Changing the input bytes or rebuilding the tool invalidates those
-entries. Whole-file exports and `unit` bypass it, and so do PE files that may use a PDB. Use `bloodcomp --no-cache COMMAND FILE ...`
-to skip reads and writes, or set `BLOODCOMP_CACHE_DIR` to an absolute directory (default
-`$XDG_CACHE_HOME` or `~/.cache`). The private `bloodcomp/` subdirectory can contain
-decompiled text. It is safe to remove.
+entries. Whole-file exports and `unit` bypass it, and so do commands that look for a PDB, for every PE file.
+Use `bloodcomp --no-cache COMMAND FILE ...` to skip reads and writes, or set
+`BLOODCOMP_CACHE_DIR` to an absolute directory (default `$XDG_CACHE_HOME` or `~/.cache`).
+The private `bloodcomp/` subdirectory can contain decompiled text. It is safe to remove.
 
 The reader accepts linked ELF on x86-64, i386, ARM64, ARM32 (ARM and Thumb) and MIPS32
 (both byte orders), PE32/PE32+ and Mach-O, including supported slices of universal files.
@@ -70,7 +70,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `loops.c` and `locals.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
+| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
 
 ## Checks
@@ -84,6 +84,7 @@ tools/roundtrip.py --readable target/bloodcomp tests/*.c        # the same for `
 tools/roundtrip.py --random 150 --seed 1 target/bloodcomp       # the same on generated functions
 tools/roundtrip.py --interfaces 200 --seed 1 target/bloodcomp   # functions that hand each other small structures
 tools/instructions.py > i.c && tools/roundtrip.py --partial target/bloodcomp i.c   # every vector instruction (--integer: the others)
+tools/instructions.py --integer --undefined > i.c && tools/roundtrip.py target/bloodcomp i.c   # also the flags that the manual leaves undefined: none may be WRONG
 tools/libm.py target/bloodcomp                                  # the math library, bit by bit
 tools/rebuild.py target/bloodcomp /usr/bin/xxd -o /tmp/xxd --run 'xxd /etc/hostname'
 tools/check_helpers.py                                        # each helper compiles without the others
@@ -112,16 +113,80 @@ advice. They run on a machine of our own, in a sandbox that `ci/setup-runner.sh`
 workflow run for a fork without reading its changes: it would run on that machine.
 
 `roundtrip.py` tells "partial" (the output admits a gap) from "WRONG" (it looks complete and is
-not). Only the second kind is a bug to chase. `--builds` takes other compilers and options, for
-example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
+not). Only the second kind is a bug to chase. A gap excuses nothing in the functions that are called: if the
+function is right with the original ones, it counts as WRONG. Functions that could not be compared are left out,
+with their names. `--seed` stands for other generated functions and for other inputs of all functions. `--builds`
+takes other compilers and options, for example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
 Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no model.
+
+What these do not cover: `--random` makes functions of integers and one array, without calls, floating point,
+structures, `while` or an early `return`. Two buffers can be equal but never overlap, and a count `n` is 24 at most.
+What the decompiler prints is only compiled with `gcc -O1`. `tests/builtins.c` has the copies and comparisons that
+compilers write out in place of a call, since all originals are built with `-fno-builtin`.
 
 For the arguments of calls on Cortex-M, with `arm-none-eabi-gcc`, Clang and `qemu-arm`:
 
 ```sh
 tools/thumb_calls.py target/bloodcomp --verbose                 # generated functions: count arguments, run both versions
 tools/thumb_calls.py OLD NEW --seed 2 --callers               # fails if a function got worse. Also with --plain
+tools/thumb_calls.py --strict --builds 'gcc -O2' -- TOOL       # fails if any function is not right, as in GitHub's checks
 ```
+
+## The climb
+
+The loop that improves the decompiler climbs one number: how many functions come out clean. `tools/climb.py` counts
+them in programs that we compile ourselves, with their debug information as the truth. It needs no benchmark, so it
+runs anywhere, and what it measures cannot be learned by heart.
+
+```sh
+tools/climb.py target/bloodcomp                    # builds tests/*.c with gcc, clang and aarch64-linux-gnu-gcc at -O0 and -O2
+tools/climb.py target/bloodcomp --base OLD --tests --programs DIR --sources ROOT   # also the pairs NAME and NAME.dbg in DIR
+./autoresearch.sh                                  # build, `blood test`, then the count as lines `METRIC name=value`
+```
+
+A function is clean if its text in `fragments FILE` passes on four axes:
+
+1. Behavior: `roundtrip.py --readable` compiles it again and gets the same results. A function that the round trip
+   cannot call has no say here.
+2. Signature: as many parameters as the source has, a result exactly if the source has one, and no type among them
+   that `tools/check_types.py` calls `wrong`. A `vague` one passes.
+3. Shape: no more `goto` than its source has, with those of the functions that were inlined into it. `--graphs` asks
+   for the graph of the source instead, with DecBench's parser.
+4. Nothing admitted: no `UNMODELLED`, no `// Note:`, no `unknown_` input.
+
+Functions with structures by value or variable arguments, and copies that the compiler made of a function with other
+parameters (`.isra`, `.constprop`, `.part`), have no signature to compare with and are counted apart. `climb.py` has
+no comparison of types of its own: it imports `check_types.py` for how to read a type from debug information and for
+the verdict on each parameter and result.
+
+Below the count, `climb.py` lists the functions that fail one axis only, by cause, the largest group first with three
+examples. With `--base OLD` it measures both binaries, and the exit status is 1 if a gate fails: a function is WRONG
+that was not, a result that the source has is dropped that was not, a file fails or takes more than three times as
+long, fewer functions are clean, or more numbers became pointers than the other way round (the rule of
+`check_types.py`). `--json FILE` has everything about each function. `CLIMB_BASE`,
+`CLIMB_PROGRAMS`, `CLIMB_SOURCES` and `CLIMB_PYTHON` (one with pyelftools) say the same to `autoresearch.sh`.
+
+The loop:
+
+1. Measure, and keep the binary as the base.
+2. Take the largest group of functions that is one step from clean, and read its examples.
+3. Find the general cause in the decompiler, not in the example.
+4. Fix it, with a test that fails without the fix.
+5. Measure again with `--base`. Keep the change only if the gates hold and the count rises.
+
+DecBench stays the check from outside and is not the goal: its development set before and after a change, the
+holdout set once per pull request. A change that raises the count here and lowers a score there needs an
+explanation before it is merged.
+
+A goal to paste after `/autoresearch` or `/goal`:
+
+> Raise `METRIC clean` of `./autoresearch.sh`, with `CLIMB_BASE` set to a build of the commit you start from. In each
+> round, take the largest group under "one step from clean" that you have not tried, read its examples with
+> `target/bloodcomp fragments FILE NAME`, find the general cause in the decompiler and fix it with a test that fails
+> without the fix. Keep the change only if `./autoresearch.sh` exits with 0 and `clean` is higher than before;
+> otherwise undo it and write down why. Never treat a file, a name or an address specially, never remove a note, a
+> parameter or a result without proof in the code, and never change `tools/climb.py`, `tools/roundtrip.py` or a test
+> to pass. Stop after three groups in a row that gave nothing, and report the causes that are left.
 
 ## DecBench
 
@@ -160,9 +225,9 @@ tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
 
 ## Comparing stripped files
 
-Use a separate directory in `target/` per sample. Keep the original as `full` and use `strip --strip-all
--o stripped full` there (the target's `strip` for other architectures). With `pyelftools`, the two
-headless Python APIs, `GHIDRA_INSTALL_DIR` and a build of the revision under test:
+This takes ELF files only. Use a separate directory in `target/` per sample. Keep the original as `full` and
+use `strip --strip-all -o stripped full` there. Other architectures need their own `strip` and `objdump`. With
+`pyelftools`, the two headless Python APIs, `GHIDRA_INSTALL_DIR` and a build of the revision under test:
 
 ```sh
 for tool in bloodcomp ghidra binja; do
@@ -172,7 +237,8 @@ python3 tools/compare/score.py target/bin/* > target/results.csv
 ```
 
 The CSV compares `.text` entries against sized function symbols and instruction boundaries against
-`objdump`. An unmatched start is not necessarily spurious. Signature and text comparisons use only
+`objdump`. An instruction only counts for a tool that found it to be code, which for `bloodcomp` means that it
+lies in a function. An unmatched start is not necessarily spurious. Signature and text comparisons use only
 functions all three rendered. Warnings are tool-specific; neither short output nor a clean listing
 proves correct behavior. For timing and peak memory, run one input per process.
 
@@ -181,6 +247,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - The output must never be silently wrong. What has no model prints as `UNMODELLED("...")`, which
   stops the program, and what cannot be traced as `UNDEFINED` or a `// Note:`. Arguments and results
   too many are harmless, missing ones are not.
+- A flag has a value only if the processor's manual defines it after the instruction. The parity after `andn`, `blsr`,
+  `blsi`, `blsmsk` and `bzhi`, sign and parity after `bextr`, `bsf`, `bsr`, `tzcnt` and `lzcnt`, and everything but
+  carry and zero after `bt` and its relatives are not traced, even where one processor sets them in a known way:
+  another one does not.
 - `decompile` is for reading and may guess that data is text. `unit` is exact: it keeps data byte for
   byte, in assembly, with labels, and leaves in `rax` what the original does.
 - `unit` declares everything it reads through pointers `volatile` and keeps loads in their order
@@ -213,7 +283,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - To take something else for a function cuts the one around it in two, which is worse than to miss one. For
   `cfg/discover`, only calls, the startup code and what the file says are certain. Any other address is judged by what
   the code does with it, or with the table that holds it (`cfg/follow`). If it jumps there, or takes the length of the
-  code from there on, this is a label. If it puts the address somewhere out of sight, the code from the last start
+  code from there on, this is a label. If it reads what is there before it calls anything, and neither code nor
+  data can give the address to code that calls it, this is a table. If it puts the address somewhere out of sight, the code from the last start
   before the address up to the next one decides: this is a label if that code also jumps through a register. An address
   at an odd place between two functions at multiples of 16 only counts if a function gets it or it is called, and in an
   image at a fixed place not if only a table holds it. On ARM64 nothing is followed, so all addresses there are out of
@@ -316,6 +387,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - What one caller passes says nothing about the others, and neither does what it does with a result. A parameter only
   becomes a structure of the C library if all analyzed callers agree, and a result only if the function itself shows
   it. What one caller finds out stays with its call (`HERE` in `emit/prototypes`). Calls to itself do not count.
+- `decompile` declares no globals, so where `g_x` stands alone, that is its value, and its address is `&g_x`, also for an
+  array. Sums start from `&g_x[0]` or `(uint8_t *)&g_x`, since `&g_x + 1` is behind the whole array. Only tables whose
+  definition it prints keep their name. `fragments` and `unit` have declarations and need none of this.
 - `emit/prototypes` keeps what a pointer leads to apart for each field, because a structure can have both a `FILE *`
   and a `wchar_t *`. Constants only count where nothing else shows a type (`weak`): compilers store and compare
   several small fields at once.
@@ -339,6 +413,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   version. Expected ones: `minus_quotient` and `quotient_times`, because GCC turns `-(x / y)` into `x / -y`, which
   overflows for the smallest `x`, and on ARM64 functions that return their first argument, because they look as if
   they returned nothing (`gives_back`). On ARM32, use sources with fixed-width types.
+- A function in that check calls and reads a second copy of the original library (`Twin` in `roundtrip.py`), so that
+  a failure blames one function and both versions change variables of their own. What the library does not export
+  and what only has an address (`g_8c78`) is reached through pointers that a generated file fills in when the copy
+  is loaded. Helpers come from the first lines of a unit, except `thread_offset`, which that file has as well.
+  `unknown_` inputs are zero, as `UNDEFINED` is in a unit.
 - On 32-bit machines the caller extends small arguments, so C drops the conversion of a parameter declared as a `char`.
   `ir/tidy` therefore only makes one smaller than 32 bits if the code converts nothing, or saved it at that width.
 
@@ -349,26 +428,41 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - `_Complex long double` results (two x87 values), and structures by value with more than 16 bytes
   that callers copy with AVX (they print a note).
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
-  `cpy`/`set`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
+  `cpy`/`set`, `crc32`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
-- Stripped x86-64 and ARM64 files without `.eh_frame`: about one in twelve functions is not found. Nothing refers to
-  most of those, and they have no filler before them or come behind a jump through a register. For others, a jump leads
-  there from code that `tails` does not get to, as in a `switch`. On ARM64, some are next to a jump through a register,
-  where they look like labels. Go's table of functions (`.gopclntab`) is not read. Parts that GCC moved away are not
-  found, either: a jump there looks like a call of `g_2400()`.
+- 32-bit ARM: no model for NEON, `crc32` and the instructions for AES and SHA.
+- x86 has no model for these, either:
+  - vectors: SM3, SM4, GFNI, AVX-VNNI in all variants, AVX-IFMA, AVX-NE-CONVERT and `maskmovdqu`.
+  - whole numbers: `pushf`, `popf`, `enter`, `cmpxchg8b`, `rep lods`, and `std` with all string instructions that go down
+    after it.
+  - x87: `fxam` of an empty register, `fincstp`, `fdecstp` and `fninit`.
+  - what systems use: `in`, `out`, `cli`, `sti`, `int` with a number, `iretq`, `lgdt`, `rdmsr`, `wrmsr`, `xsave`,
+    `fxsave`, control and debug registers. On i386 also `rdtsc` and system calls (`int 0x80`, `sysenter`).
+- Stripped files without `.eh_frame`: some functions are not found, and how many depends on the program. In twelve
+  programs of Debian 12, it was 7.5 % for ARM64, from 0.3 % in Bash to 22 % in `sed`, and 4.5 % for i386, up to 13 % in
+  `gpgv`. On x86-64, it was 3 % in Tcl and 14 % in Python 3.13. Nothing refers to most of those, and they have no
+  filler before them or come behind a jump through a register. For others, a jump leads there from code that `tails`
+  does not get to, as in a `switch`. On ARM64, some are next to a jump through a register, where they look like labels.
+  Go's table of functions (`.gopclntab`) is not read. Parts that GCC moved away are not found, either: a jump there
+  looks like a call of `g_2400()`.
 - Some labels in hand-written assembly may still count as functions. In `libdav1d`, 19 starts are left that nothing
   explains yet, apart from a few that are called through a register.
 - Cortex-M calls can miss arguments on the stack, without a note, in two cases. With `-Oz`, Clang moves code that
   stores them into functions of its own (`OUTLINED_FUNCTION_1`). And where the code also uses the address of
   that place, as to check how deep the stack is, the first of them can look like a local variable.
 - No separate dSYM, split DWARF, legacy PDB or OMAP address translation. Public symbols
-  without a type supply names, not prototypes. Unresolved source types and bit-fields can
+  and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
 - i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
+- On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
+  `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
+  pointer, the stack pointer is taken to be where cdecl leaves it. If that is wrong, it does not show.
 - C++ exceptions: landing pads are not connected to the code that throws.
 - Statically linked programs do not rebuild: calls of the functions that their startup code picks (`memcpy` and others
   with several versions) go through `.plt` entries that the unit does not define.
+- Programs linked against musl do not rebuild, either: without symbols, their startup code counts as a function, so the
+  unit defines `_start` a second time.
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
 - Large functions keep many `goto`s: where a store or call is shared by exits from nested loops or
@@ -386,5 +480,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   are rebuilt, most of all those without optimization.
 - A structure for a call that `rep movs` copies has a note if the number of words comes from memory, as with GCC at `-Os`
   and Clang at `-O0`.
+- `fragments` does not declare the helpers for vectors, x87 and most other instructions (`.Packed` and `.Helper`
+  in `emit/expr`), so as C they return an `int`. `roundtrip.py --readable` declares them and counts the functions:
+  about 210 of 3,800 on x86-64 and 190 of 3,500 on ARM64. It leaves out functions that need a helper which the unit of
+  the same library does not use (`early_rem_u32`).
 - `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
   no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
