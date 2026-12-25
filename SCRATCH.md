@@ -66,7 +66,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `pdb/` | Native MSF 7, procedure and public symbols, CodeView types and field lists |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `switches` (tests that were a `switch`), `memory`, `alias` and `clobber` (which writes each load can see) |
-| `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM (`tools/prototypes.py`) |
+| `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM and i386 (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
@@ -441,6 +441,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
 - i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
+- On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. A format that only
+  shows once the whole function is lifted has the function lifted again, since it says how many words each argument has.
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
   pointer, the stack pointer is taken to be where cdecl leaves it. If that is wrong, it does not show.
