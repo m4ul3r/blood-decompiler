@@ -39,6 +39,22 @@ long sums_apart(long *p, long a, int c) {
     return r + ((unsigned char)(first * 5 + a - p[1]) > 100) + (short)(p[0] * 5 + a - p[1]);
 }
 
+// The test of a loop cuts a sum from before it, and the loop changes what that was made of: a parameter, or memory.
+//@ u32 cut_in_loop u32 u32 u8*
+unsigned cut_in_loop(unsigned seed, unsigned key, unsigned char *p) {
+    unsigned sum = seed * 5 + key * 3 + 7, c; int i = 300;
+    *(unsigned *)(p + 16) = sum;
+    do { seed = seed * 1103515245 + 12345; c = p[seed >> 28]; p[seed >> 28] = c ^ i; i--; } while (i != (unsigned char)sum);
+    return c;
+}
+//@ i32 cut_of_memory i64 i64 u8*
+int cut_of_memory(long x, long y, unsigned char *p) {
+    long whole = p[0] * y + x * 3; int n = 0, s = 0;
+    *(long *)(p + 16) = whole;
+    do { p[n & 15] += 9; s += p[(n + 1) & 15]; n++; } while (n < 3 || ((signed char)whole > s && n < 40));
+    return n;
+}
+
 // Arguments that the declaration of the callee cuts or widens.
 APART int takes_small(short a, unsigned char b, int c) { return a * 3 + b - c; }
 //@ i32 cut_arguments i64 i64 i64

@@ -487,11 +487,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   loop back to its start and counts what walks along an array, `lift/endings` finds results that are only left
   over, `emit/arguments` finds parameters that are only an `int` or a `bool`, and `emit/objects` splits the stack
   into variables. All of this is off if `World.is_exact`.
-- Readable output writes a cast only where C would compute something else. Arithmetic below `int` keeps the bits above
+- Readable output leaves out casts that C makes unnecessary. Arithmetic below `int` keeps the bits above
   its type until a store, a comparison or a wider use cuts them (`Expr.over`), and an argument is not cast to the type
   that the declaration of the callee or of a helper converts it to. `ir.Func.reuse_wide` makes the low bits of a sum a
   cast of the whole sum where the function computes that anyway. It runs last, because building such a node again
-  narrows it again. `unit` keeps every cast. `tests/casts.c` has the shapes.
+  narrows it again, unless `recall` has found it. `emit/tree` builds the test of a loop again after the plan is made, so it
+  checks that the new one needs nothing else (`Builder.made_of`). `unit` keeps every cast. `tests/casts.c` has the shapes.
 - Only a format of the C library says that `%d` reads an `int` (`emit/arguments` cuts those arguments). A function of the
   program may read a word there, and C leaves the upper half of the register open for an `int`, so its arguments stay
   as wide as the code made them (`wide_rest` in `tests/casts.c`).
