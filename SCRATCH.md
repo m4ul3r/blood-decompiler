@@ -338,11 +338,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On i386, MIPS32 and Windows x64, all arguments are in a row as well (`Convention.is_in_a_row`), but the address of one
   can also be that of a parameter, as in `f(int a, int b) { g(&b); }`, and on i386 no prologue tells them apart. It counts
   as a list if the function goes through it in a loop or stores the address, if callers pass more words than it uses by
-  themselves, or if it saves registers that it has no other use for (`find_variadic_in_a_row`).
+  themselves, if it saves registers that it has no other use for (`find_variadic_in_a_row`), or if a callee wants a list
+  there: the last argument of `vfprintf` and its relatives, by name, or a parameter that goes on to one (`Signature.list`).
+- Clang can count such a list from the last parameter with a name, as `&n + i * 4` with `i` from 1. `count_from_zero` moves
+  the index before anything looks for the start of the list. The address alone would belong to the wrong argument.
 - On Windows x64, the words on the stack that a call gets belong to its callee, which may write to them. No compiler relies on
   them afterwards: GCC 13 and Clang 14, 16, 17 and 18 store each word again for the next call, also the same one, in all 224 builds
   of a test for just that, and so does Microsoft's in 1,405 calls of Python 3.12 and SQLite. So what a call got is no
   argument of the next one (`Lifter.is_left_for`). A word that the block stored before a call that takes none still counts.
+- What `pop` takes off the stack on i386 is gone (`Lifter.forget`). `call next; next: pop %ebx` would otherwise leave the address
+  of the code where the next call looks for its arguments.
 - Clang does not set the register of a parameter that the callee does not look at. So a leftover there does not end what
   the callers show (`World.note_arguments`), if they set a later one.
 - Where a function hands on its last named argument together with that list, the former counts as a format, but only if the
