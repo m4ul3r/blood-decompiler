@@ -299,6 +299,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
   as a vector, so units declare such functions with `pcs("aapcs")` and `vector_size(16)`.
 - What a call leaves in a register that holds no result is unknown. Where ways through the function meet, it
   only counts if an instruction has moved it: a path that needs it otherwise does not exist.
+- A call does leave a register alone that the convention lets it change, if the callee is a function of the image
+  and every way through it returns with what the register held (`Lifted.kept`). GCC relies on that between the
+  functions of one file (`-fipa-ra`), so the caller's value lives on, in `unit` as a C variable. It holds across
+  the functions that the callee calls because they were lifted with the same rule, and for one that is still being
+  analyzed if no instruction that it can reach writes the register (`World.untouched`). It never holds across an
+  import or a pointer. It does not hold for a callee of which some code was not lifted or has no model, because that
+  code can write anything and return (`lifted_whole`): a jump with unknown targets, a table that seems to be longer than
+  what was read (`Jumps.short_tables`), tables that did not settle, everything that makes a function open
+  (`leaves_lifted`), and an instruction without a model on a way that goes on. The same goes for a call, a system call or a trap at the end of a function
+  (`cfg.Block.is_unsure`), without a note: most of them do not come back. The call itself leaves nothing in the link register,
+  and one through a stub of the linker leaves nothing in `x16` and `x17`, or in `r12` on 32-bit ARM, which the stub
+  may write. `tests/kept.c` has the round trips.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
   into the same function, and a note says so. The width of a byte, a shift and a mask limit the index, but are no
   check: compilers leave out entries for values that do not occur. If a table has no entry for the lowest of those that are left, it
@@ -575,6 +587,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   unit defines `_start` a second time.
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
+- A caller still counts on the registers that a callee seems to leave alone in these cases: a table without
+  a check whose next entry leads neither into the function nor to the start of another one; any table of whole addresses
+  without a check, since a table of pointers to functions can follow it; a table entry
+  that leads exactly to the end of the function, which is taken for a case that cannot happen; a function of the image
+  that another library replaces when the program is loaded; and a `setjmp` in the image that returns twice.
 - Large functions keep many `goto`s: where a store or call is shared by exits from nested loops or
   switches, removing the jump would need a copy of it or a flag. `emit/tails` only copies up to four plain
   statements. Of the jumps in the optimized trusted programs, half lead to code with another label or a loop in
