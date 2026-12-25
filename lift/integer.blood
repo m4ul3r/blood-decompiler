@@ -964,11 +964,9 @@ pub fn Lifter.grow_stack(mut l: Lifter, before: u32, addr: u64) {
     if l.f.spilled(now) is .Some(top) && l.f.node(top).op == .Frame { l.write(l.convention.stack_pointer, top); return }
     let size = l.f.bin(.Sub, l.convention.word, before, now)
     if l.f.reaches(size, now) || l.f.mentions_frame(size) { l.lost_stack.push(addr); return }
-    // Another block that uses the same address can run without this one, so it is not that of an array made here.
-    if l.is_used_elsewhere(now) { l.lost_stack.push(addr); return }
     let array = l.typed_helper("__builtin_alloca", [size], l.convention.word)
     l.arrays.push(array)
-    l.moves_up(now)
+    if !l.moves_up(now) { l.lost_stack.push(addr) }
     // Copies of the new stack pointer are pointers to the array. Another path may make room for its
     // own array of the same size, at the same address.
     l.grown.push((l.f.resolve(now), array, addr))
@@ -976,35 +974,32 @@ pub fn Lifter.grow_stack(mut l: Lifter, before: u32, addr: u64) {
     l.rename(from, array)
 }
 
-/// Whether a block other than this one uses the address `from`.
-priv fn Lifter.is_used_elsewhere(l: Lifter, from: u32) -> bool {
+/// The code can use the address of an array before it moves the stack pointer there. Moves the call
+/// that was just added for the array in front of whatever uses the address `from`. Returns false if
+/// that is in another block.
+priv fn Lifter.moves_up(mut l: Lifter, from: u32) -> bool {
     let users = l.f.dependents(from)
     for b in 0..l.f.blocks.len() {
-        if b == l.block { continue }
-        for s in l.f.blocks[b].stmts { if l.f.mentions(s, users) { return true } }
-    }
-    false
-}
-
-/// The code can use the address of an array before it moves the stack pointer there. Moves the call that was just added
-/// for the array in front of whatever uses the address `from`.
-priv fn Lifter.moves_up(mut l: Lifter, from: u32) {
-    let users = l.f.dependents(from)
-    let b = l.block
-    let last = l.f.blocks[b].stmts.len() - 1
-    for at in 0..last {
-        if !l.f.mentions(l.f.blocks[b].stmts[at], users) { continue }
+        let first = Option<u64>.None
+        for k in 0..l.f.blocks[b].stmts.len() {
+            if l.f.mentions(l.f.blocks[b].stmts[k], users) { first = .Some(k); break }
+        }
+        let Some(at) = first else { continue }
+        if b != l.block { return false }
+        let last = l.f.blocks[b].stmts.len() - 1
+        if at >= last { continue }
         let call = l.f.blocks[b].stmts[last]
         for k in 0..last - at { l.f.blocks[b].stmts[last - k] = l.f.blocks[b].stmts[last - k - 1] }
         l.f.blocks[b].stmts[at] = call
-        return
     }
+    true
 }
 
 /// Whether `s` uses one of the `values`.
 priv fn ir.Func.mentions(f: ir.Func, s: ir.Stmt, values: Vec<bool>) -> bool {
     match s {
-        .Load(at) => values[f.resolve(f.node(at).a)]
+        // Something else can have taken the place of the load by now.
+        .Load(at) => f.forward[at] == at && f.nodes[at].op == .Load && values[f.resolve(f.nodes[at].a)]
         .Store { addr, value } => values[f.resolve(addr)] || values[f.resolve(value)]
         .Call(at) => f.reads_any(f.resolve(at), values)
         .Asm(_) => false
@@ -1041,9 +1036,60 @@ priv fn Lifter.is_top(l: Lifter, id: u32) -> bool {
 pub fn Lifter.settle(mut l: Lifter) {
     let count: Map<u32, u64> = Map.new()
     for (from, _, _) in l.grown { count.insert(from, (count.get_cloned(from) ?? 0) + 1) }
-    for (from, array, _) in l.grown.clone() { if count.get_cloned(from) == .Some(1) { l.f.replace(from, array) } }
+    for (from, array, _) in l.grown.clone() { if count.get_cloned(from) == .Some(1) && l.f.is_behind(array, from) { l.f.replace(from, array) } }
     l.f.settle()
     if l.f.settle_loads() { l.f.settle() }
+}
+
+/// Whether every way to something that uses the value `from` goes through the block with the call `array`. The same address
+/// can also belong to code that runs without the array.
+fn ir.Func.is_behind(f: ir.Func, array: u32, from: u32) -> bool {
+    let own = ir.NONE
+    for b in 0..f.blocks.len() { for s in f.blocks[b].stmts { if s is .Call(id) && f.resolve(id) == f.resolve(array) { own = b.to_u32() } } }
+    if own == ir.NONE { return false }
+    // The blocks that run without it.
+    let others: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let work: Vec<u32> = if own == 0 { [] } else { [0] }
+    while (try work.pop()).ok() is .Some(b) {
+        if others[b] || b == own { continue }
+        others[b] = true
+        for to in f.blocks[b].end.targets() { work.push(to) }
+    }
+    // Where paths meet, a value counts where it comes from.
+    let users = f.computed_from(from)
+    for b in 0..f.blocks.len() {
+        if !others[b] { continue }
+        for s in f.blocks[b].stmts { if f.mentions(s, users) { return false } }
+        let needed: Vec<u32> = match f.blocks[b].end {
+            .Branch { cond, .. } => [cond]
+            .Switch { value, .. } => [value]
+            .Return { value, float, high, rest } => [value, float, high, rest]
+            .Unknown(to) => [to]
+            _ => []
+        }
+        for id in needed { if id != ir.NONE && users[f.resolve(id)] { return false } }
+    }
+    for i in 0..f.phis.len() {
+        if !f.phi_is_current(i) { continue }
+        let preds: view Vec<u32> = f.blocks[f.phis[i].block].preds
+        for k in 0..f.phis[i].args.len() { if others[preds[k]] && users[f.resolve(f.phis[i].args[k])] { return false } }
+    }
+    true
+}
+
+/// Marks `id` and every value that is computed from it without one from another path.
+priv fn ir.Func.computed_from(f: ir.Func, id: u32) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    out[f.resolve(id)] = true
+    loop {
+        let changed = false
+        for i in 0..f.nodes.len() {
+            if out[i] || f.nodes[i].op == .Phi || f.forward[i] != i.to_u32() || !f.reads_any(i.to_u32(), out) { continue }
+            out[i] = true
+            changed = true
+        }
+        if !changed { return out }
+    }
 }
 
 /// Makes plain loads of those by `load32_if` and its relatives whose condition turned out to be constant.
