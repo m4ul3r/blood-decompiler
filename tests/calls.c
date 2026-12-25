@@ -334,6 +334,13 @@ struct __attribute__((packed)) entry { u8 kind; const char *name; };
 static const struct entry entries[] = { { 1, "first" }, { 2, "second" }, { 3, "third" }, { 9, "other" } };
 //@ i32 unaligned_names i32
 KEEP int unaligned_names(int k) { const struct entry *e = &entries[(u32)k % 4]; return e->kind * 1000 + e->name[1] + (int)strlen(e->name); }
+// Arrays at multiples of 64, by declaration and by rounding an address. The callee looks at the lowest bits.
+static KEEP u64 low_bits(const u64 *p) { return ((u64)p & 63) * 1000 + p[0] + p[7] * 10; }
+//@ u64 aligned_array u64*
+KEEP u64 aligned_array(const u64 *p) { __attribute__((aligned(64))) u64 own[8]; for (int i = 0; i < 8; i++) own[i] = p[i] ^ i; return low_bits(own); }
+//@ u64 rounded_array u64*
+KEEP u64 rounded_array(const u64 *p) { char room[128]; u64 *own = (u64 *)(((u64)room + 63) & ~63ul); for (int i = 0; i < 8; i++) own[i] = p[i] + i; return low_bits(own); }
+
 // A division of 128 bits puts `__udivti3` or `__divti3` of the compiler's library into the file, which must not call itself.
 //@ u64 divides_wide u64 u64 u64 u64
 KEEP u64 divides_wide(u64 a, u64 b, u64 c, u64 d) { unsigned __int128 v = (unsigned __int128)a << 64 | b, by = (unsigned __int128)(c & 3) << 64 | d | 1; return (u64)(v / by) ^ (u64)(v % by); }
