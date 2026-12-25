@@ -62,7 +62,196 @@ priv fn how_it_ends(t: x86.Tables, code: [u8], size: u64, addr: u64) -> End {
 
 /// How many bytes the function that `i` calls takes off the stack.
 fn World.removed_by(w: World, i: x86.Insn) -> i64 {
+    if i.removes > 0 { return i.removes.to_i64() }
     if w.removed.is_empty() { return 0 }
     let .Target(to) = i.operands[0] else { return 0 }
     w.removed.get_cloned(to) ?? (w.removed.get_cloned(w.image.target_of(to)) ?? 0)
+}
+
+/// Whether the function at `addr` takes its first argument off the stack, and only that. On systems other than Windows,
+/// this is what the convention has for the address of a structure to return.
+pub fn World.takes_place(w: World, addr: u64) -> bool {
+    if w.removed.is_empty() || w.image.format == .Pe { return false }
+    (w.removed.get_cloned(addr) ?? 0) == 4 && !(w.signature(addr) is .Some(s) && s.registers != 0)
+}
+
+/// What an instruction calls: nothing that matters here, a function that others can call as well, or one that nothing is
+/// known about.
+@derive(Copy, Eq)
+priv enum Behind { Nothing, Public, Unknown }
+
+/// Finds the calls in `g` of functions that take the address for a structure off the stack, where nothing is known about
+/// the function: it is reached through a pointer, or is one of another file.
+///
+/// Compilers have the stack pointer at a multiple of 16 for each call, and where it was when the function returns. If that
+/// only comes out right with four bytes less on the stack after the call, the function took those.
+fn World.find_removed(w: World, mut g: cfg.Graph) {
+    if w.image.machine != .I386 || w.image.format == .Pe { return }
+    let calls: Vec<(u64, u64)> = []
+    for b in 0..g.blocks.len() {
+        for k in 0..g.blocks[b].insns.len() { if w.behind(g.blocks[b].insns[k]) == .Unknown { calls.push((b, k)) } }
+    }
+    if calls.is_empty() { return }
+    let .Some(first) = g.index.get_cloned(g.entry) else { return }
+    // One way to each block is enough, and what is found on it counts for all that comes later. Ways that meet only agree
+    // on the stack pointer once all of this is known.
+    let start: [i64; 32] = [UNKNOWN; 32]
+    start[x86.RSP] = 0
+    let reached: Vec<bool> = Vec.filled(g.blocks.len(), false)
+    reached[first] = true
+    let work: Vec<(u64, [i64; 32])> = [(first.to_u64(), start)]
+    let is_found = false
+    while (try work.pop()).ok() is .Some((b, before)) {
+        let state = before
+        for k in 0..g.blocks[b].insns.len() {
+            if w.behind(g.blocks[b].insns[k]) == .Unknown {
+                match w.leaves_less(g, b, k, state) {
+                    .Some(is_less) => if is_less { g.blocks[b].insns[k].removes = 4; is_found = true }
+                    .None => g.blocks[b].insns[k].may_remove = true
+                }
+            }
+            step_i386(w.tables, g.blocks[b].insns[k], mut state, w.removed_by(g.blocks[b].insns[k]))
+        }
+        for to in g.blocks[b].exit.targets() {
+            if g.index.get_cloned(to) is .Some(next) && !reached[next] { reached[next] = true; work.push((next.to_u64(), state)) }
+        }
+    }
+    if is_found && !w.is_balanced(g) { for (b, k) in calls { g.blocks[b].insns[k].removes = 0; g.blocks[b].insns[k].may_remove = true } }
+}
+
+/// `.Nothing` also stands for calls that say nothing about the stack: a compiler that knows all callers of a function need not
+/// have the stack pointer at a multiple of 16 for it.
+priv fn World.behind(w: World, i: x86.Insn) -> Behind {
+    let name: view str = w.tables.name(i.name)
+    if name != "call" || i.size != 4 || is_system_call(w, i, name) { return .Nothing }
+    let .Target(to) = i.operands[0] else { return .Unknown }
+    if to == (i.end() & 0xffff_ffff) { return .Nothing }
+    let at = w.image.target_of(to)
+    if w.removed.contains(at) || w.removed.contains(to) { return .Public }
+    if w.image.extern_at(at) is .None { return if w.outside.contains(at) { .Public } else { .Nothing } }
+    if w.signature(at) is .Some(_) { .Public } else { .Unknown }
+}
+
+/// Whether `sp`, counted from where the function found the stack pointer, is a multiple of 16.
+priv fn is_even_stack(sp: i64) -> bool { (sp + abi.CDECL.alignment.1.to_i64()) & 15 == 0 }
+
+/// Whether call `k` of block `at`, before which the registers are at `state`, leaves four bytes less on the stack than
+/// others do, or `.None` if nothing tells. This goes by what comes next on some way from there: another call, the end of
+/// the function, or that it raises the stack pointer and then drops the whole frame.
+priv fn World.leaves_less(w: World, g: cfg.Graph, at: u64, k: u64, state: [i64; 32]) -> Option<bool> {
+    if state[x86.RSP] == UNKNOWN { return .None }
+    let is_even = is_even_stack(state[x86.RSP])
+    let seen: Set<u64> = Set.new()
+    let (kept, less) = (state, state)
+    step_i386(w.tables, g.blocks[at].insns[k], mut kept, 0)
+    step_i386(w.tables, g.blocks[at].insns[k], mut less, 4)
+    let work: Vec<(u64, u64, [i64; 32], [i64; 32])> = [(at, k + 1, kept, less)]
+    let dropped = Option<bool>.None
+    while (try work.pop()).ok() is .Some((b, from, one, other)) {
+        let is_over = false
+        for m in from..g.blocks[b].insns.len() {
+            let i = g.blocks[b].insns[m]
+            let leaves = w.tables.name(i.name) == "ret" || (m + 1 == g.blocks[b].insns.len() && (g.blocks[b].exit is .Tail(_) || g.blocks[b].exit is .Indirect))
+            if leaves { return if other[x86.RSP] == 0 { .Some(true) } else if one[x86.RSP] == 0 { .Some(false) } else { .None } }
+            // Where the program ends, compilers no longer care.
+            let behind = if g.blocks[b].exit is .Stop { Behind.Nothing } else { w.behind(i) }
+            if behind != .Nothing && is_even { return only_one(is_even_stack(one[x86.RSP]), is_even_stack(other[x86.RSP])) }
+            if behind == .Unknown { is_over = true; break }
+            let last = (one[x86.RSP], other[x86.RSP])
+            let removed = w.removed_by(i)
+            step_i386(w.tables, i, mut one, removed)
+            step_i386(w.tables, i, mut other, removed)
+            if one[x86.RSP] == UNKNOWN || one[x86.RSP] == other[x86.RSP] {
+                // It has the stack pointer from elsewhere again.
+                if is_even && last.0 != kept[x86.RSP] && dropped.is_none() { dropped = only_one(is_even_stack(last.0), is_even_stack(last.1)) }
+                is_over = true
+                break
+            }
+        }
+        if is_over { continue }
+        for to in g.blocks[b].exit.targets() {
+            if g.index.get_cloned(to) is .Some(next) && seen.insert(next.to_u64()) { work.push((next.to_u64(), 0, one, other)) }
+        }
+    }
+    dropped
+}
+
+/// Which of two things holds, if only one of them does: `.Some(true)` is the second one.
+priv fn only_one(first: bool, second: bool) -> Option<bool> { if first == second { .None } else { .Some(second) } }
+
+/// Whether each call and each return in `g` finds the stack pointer where compilers have it. Code that goes by other rules
+/// can look right in one place by accident.
+priv fn World.is_balanced(w: World, g: cfg.Graph) -> bool {
+    let states = frame_offsets(w, g)
+    for b in 0..g.blocks.len() {
+        let state = states[b + 1]
+        for i in g.blocks[b].insns {
+            let sp = state[x86.RSP]
+            if sp != UNKNOWN && ((!(g.blocks[b].exit is .Stop) && w.behind(i) != .Nothing && !is_even_stack(sp)) || (w.tables.name(i.name) == "ret" && sp != 0)) { return false }
+            step_i386(w.tables, i, mut state, w.removed_by(i))
+        }
+    }
+    true
+}
+
+/// How large the structure is that the function returns at the address in its first parameter, which it takes off the stack.
+/// 0 if that is not certain: every use of the address has to say which bytes it is for. A function that reads something
+/// there before it returns could mean what is there already.
+fn World.filled_place(w: World, lifted: Lifted) -> u64 {
+    let f: view ir.Func = lifted.f
+    let first = ir.NONE
+    for k in 0..lifted.slots.len() { if lifted.slots[k].offset == w.convention.stack_start { first = SLOTS + k.to_u32() } }
+    if first == ir.NONE || lifted.registers != 0 { return 0 }
+    let live = f.live()
+    let reachable = f.reachable()
+    let size: u64 = 0
+    for id in 0..f.nodes.len() {
+        if !live[id] || f.resolve(id.to_u32()) != id.to_u32() { continue }
+        let n = f.nodes[id]
+        match n.op {
+            .Call => {
+                let call: view ir.Call = f.calls[n.imm]
+                for value in call.floats { if f.distance_from(value, first).is_some() { return 0 } }
+                for k in 0..call.args.len() {
+                    let .Some(at) = f.distance_from(call.args[k], first) else { continue }
+                    let count = if k == 0 { w.filled_by(f, call) } else { 0 }
+                    if count == 0 { return 0 }
+                    size = std.num.max(size, at + count)
+                }
+                if call.callee is .Pointer(to) && f.distance_from(to, first).is_some() { return 0 }
+            }
+            .Phi => for a in f.phis[n.imm].args { if f.distance_from(a, first).is_some() { return 0 } }
+            .Input | .Const => ()
+            // The parameter itself is in memory for something.
+            .Frame => if n.imm.to_i64() >= w.convention.stack_start && n.imm.to_i64() < w.convention.stack_start + 4 { return 0 }
+            // A sum can be another place in the structure, and then its own uses count.
+            _ => if f.distance_from(id.to_u32(), first).is_none() { for a in [n.a, n.b, n.c] { if a != ir.NONE && f.distance_from(a, first).is_some() { return 0 } } }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            let .Store { addr, value } = s else { continue }
+            if f.distance_from(value, first).is_some() { return 0 }
+            if f.distance_from(addr, first) is .Some(at) { size = std.num.max(size, at + f.node(value).bits.to_u64() / 8) }
+        }
+        if f.blocks[b].end is .Return { value, .. } && (value == ir.NONE || f.distance_from(value, first) != .Some(0)) { return 0 }
+    }
+    size
+}
+
+/// How many bytes `call` fills at the address that is its first argument, or 0 if that is not certain.
+priv fn World.filled_by(w: World, f: ir.Func, call: ir.Call) -> u64 {
+    match call.callee {
+        .Direct(to) => {
+            if w.signature(to) is .Some(s) && s.place > 0 { return s.place }
+            let name = w.label(to)
+            if (name == "memcpy" || name == "memset" || name == "memmove") && call.args.len() == 3 { f.as_const(call.args[2]) ?? 0 } else { 0 }
+        }
+        .Helper(at) => {
+            let width: u64 = match f.asms[at] { "rep_movs8" | "rep_stos8" => 1, "rep_movs16" | "rep_stos16" => 2, "rep_movs32" | "rep_stos32" => 4, _ => return 0 }
+            if call.args.len() == 3 { (f.as_const(call.args[2]) ?? 0) * width } else { 0 }
+        }
+        .Pointer(_) => 0
+    }
 }

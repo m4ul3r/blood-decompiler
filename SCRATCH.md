@@ -567,7 +567,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   shows once the whole function is lifted has the function lifted again, since it says how many words each argument has.
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
-  pointer, the stack pointer is taken to be where cdecl leaves it. If that is wrong, it does not show.
+  pointer, the code around the call tells whether four bytes are gone: the stack pointer is a multiple of 16 before the
+  next call, and back where it was at the end (`World.find_removed`). If nothing tells, it is taken to be where cdecl
+  leaves it, and a call that passes an address on the stack first is made safe for both. `stdcall` and `fastcall`
+  functions with more than one word on the stack are plain C functions in the output, which leave it there.
+- `ret 4` outside of Windows means that the function returns a structure (`World.takes_place`). A unit keeps the address
+  as the first parameter of the C function, gives other files an entry in assembly that ends with `ret 4`
+  (`TAKES_PLACE`), and calls what is not in the unit through `popping_call`. `fragments` show the structure as the result
+  if every use of the address says which bytes it is for (`World.filled_place`). Otherwise the function has a note, and
+  its callers use `popping_call`, too. The first 32 words are all that the entry of a function with variable arguments
+  hands on behind those with a name.
 - C++ exceptions: landing pads are not connected to the code that throws.
 - In a program that is linked statically, `error(1, ...)` of the C library counts as a call that returns, with a note:
   its code only ends the program for some arguments. A call of a weak function that the program does not have (`call 0`)
