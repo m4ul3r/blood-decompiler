@@ -433,6 +433,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
 - i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
+- On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
+  `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
+  pointer, the stack pointer is taken to be where cdecl leaves it. If that is wrong, it does not show.
 - C++ exceptions: landing pads are not connected to the code that throws.
 - Statically linked programs do not rebuild: calls of the functions that their startup code picks (`memcpy` and others
   with several versions) go through `.plt` entries that the unit does not define.
