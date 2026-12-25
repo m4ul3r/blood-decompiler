@@ -273,6 +273,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   of a unit, `strcmp`, `strchr` and `sprintf` are folded the same way, so the flag is not just for `strlen`.
   With the flag, Clang no longer knows that `setjmp` returns twice, so the declarations of such functions say it
   (`RETURNS_TWICE` in `emit/expr`).
+- Where the stack pointer is rounded down to more than its usual alignment, the array `frame` gets that alignment, and
+  each place in it stays a fixed one. Any other address that code rounds that far is computed when the program runs
+  (`Lifter.rounded_place`), because it can be anywhere in an array of the function. The trackers in `lift/*frame` have
+  the same rule, and `frame` then starts at the lowest place that the stack pointer has.
 - Units include no library headers, because programs define functions with the names those declare.
 - `fragments` starts with the definitions of the helpers that its functions use, the same as in a unit
   (`helper_definitions` in `emit/unit`). Two kinds need the whole file and are only declared, with what they compute:
