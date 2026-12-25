@@ -562,7 +562,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   would move every argument that C code outside of the file passes. A parameter needs an instruction that reads the
   register by itself. If it only meets other values where paths come together, that is a variable that one path leaves
   unset, which compiled code is full of. Functions with a variable number of arguments, or with structures that debug
-  information describes, and vector registers get a note instead (`Lifted.unset`).
+  information describes, and vector registers get a note instead (`Lifted.unset`). A stub that gives all arguments
+  there can be to a system call with an unknown number reads some of them for nothing (`abi.Extra.is_spare`): a caller
+  that has not set those passes `UNDEFINED`. Otherwise 800 functions of glibc for 32-bit ARM would have a parameter
+  `in_r6`.
 - On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in the
   libraries of Windows, a `long double` is a `double` (`Image.has_short_doubles`). A format that only
   shows once the whole function is lifted has the function lifted again, since it says how many words each argument has.
