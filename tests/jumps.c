@@ -262,3 +262,35 @@ static __attribute__((noinline)) i32 checked_last(u8 tag, u32 k, i32 a) {
 }
 //@ i32 tables_in_a_row u32 u32 i32
 KEEP i32 tables_in_a_row(u32 tag, u32 k, i32 a) { return checked_first(tag % 7 + 5, k % 10, a) ^ checked_last(tag % 7 + 5, k % 9, a); }
+
+// Two tables without a check. The first ends where the second starts, and nothing else shows that.
+static __attribute__((noinline)) i32 unchecked_twice(u8 first, u8 second, i32 a) {
+    switch (first) {
+    case 0: a ^= 77; break;
+    case 1: a -= 9; break;
+    case 2: a = a * 5 + 1; break;
+    case 3: a /= 7; break;
+    case 4: a = ~a; break;
+    case 5: a &= 1000; break;
+    case 6: a |= 257; break;
+    case 7: a >>= 2; break;
+    default: __builtin_unreachable();
+    }
+    warnings++;
+    switch (second) {
+    case 0: a &= 1000; break;
+    case 1: a |= 257; break;
+    case 2: a /= 7; break;
+    case 3: a -= 9; break;
+    case 4: a *= 3; break;
+    case 5: a += 5; break;
+    case 6: a = ~a; break;
+    case 7: a = -a; break;
+    case 8: a %= 11; break;
+    default: __builtin_unreachable();
+    }
+    warnings++;
+    return a;
+}
+//@ i32 two_without_a_check u32 u32 i32
+KEEP i32 two_without_a_check(u32 k, u32 m, i32 a) { return unchecked_twice(k % 8, m % 9, a); }
