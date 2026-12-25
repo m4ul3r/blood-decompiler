@@ -212,8 +212,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   functions of one file (`-fipa-ra`), so the caller's value lives on, in `unit` as a C variable. It holds across
   the functions that the callee calls because they were lifted with the same rule, and for one that is still being
   analyzed if no instruction that it can reach writes the register (`World.untouched`). It never holds across an
-  import or a pointer, or for a callee that goes on in code which was not lifted, like behind a jump with unknown
-  targets: that code can write anything and return. `tests/kept.c` has the round trips.
+  import or a pointer. It does not hold for a callee of which some code was not lifted or has no model, because that
+  code can write anything and return (`lifted_whole`): a jump with unknown targets, a case of a `switch` in code that
+  was not found, a table that a check right before the jump shows to be longer than what was read, bytes that are
+  no instruction, a branch or a last instruction that leads out of the function (`cfg.Graph.runs_off`), jump tables
+  that did not settle, and an instruction without a model on a way that goes on. Behind a call at the end of a
+  function this has no note: most such calls do not come back. A call through a stub of the linker leaves nothing
+  in `x16` and `x17`, or in `r12` on 32-bit ARM, which the stub may write. `tests/kept.c` has the round trips.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
   into the same function, and a note says so.
 - To take something else for a function cuts the one around it in two, which is worse than to miss one. For
@@ -346,6 +351,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   with several versions) go through `.plt` entries that the unit does not define.
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
+- A caller still counts on the registers that a callee seems to leave alone in these cases: a jump table without a
+  check that ends where an entry starts another function; a table entry that leads exactly to the end of the function,
+  which is taken for a case that cannot happen; MIPS code that runs past the end of its function; a function of the
+  image that another library replaces when the program is loaded; and a `setjmp` in the image that returns twice.
 - Large functions keep many `goto`s: where a store or call is shared by exits from nested loops or
   switches, removing the jump would need a copy of it or a flag.
 - A part of a result does not show if it is an argument that the function leaves where it was, or that it also reads
