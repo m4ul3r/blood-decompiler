@@ -391,6 +391,8 @@ class Native:
     """Builds for this machine, and calls the functions from here."""
 
     flags = FLAGS
+    # What its files say about the machine: how wide addresses are, and its number.
+    machine = (64, 62)
 
     def compiler(self, name):
         return [name]
@@ -461,9 +463,10 @@ def unpack_result(kind, word):
 class Arm:
     """Call trusted test libraries with the target ABI in a QEMU user process."""
 
-    def __init__(self, triple, emulator):
+    def __init__(self, triple, emulator, machine):
         self.triple = triple
         self.emulator = emulator
+        self.machine = machine
 
     # A unit has `char` for numbers with a sign, which it is not on ARM otherwise. Without the last flag
     # GCC would fuse additions and multiplications that the original keeps apart.
@@ -608,6 +611,15 @@ def compare_outside(target, source, libraries, specs, trials, dropped):
     return target.compare((source, True), *paths, specs, trials, {})
 
 
+def compile_original(target, command, path, build):
+    """Stops if the result is for another machine, since nothing here could call it."""
+    subprocess.run(command, check=True)
+    with open(path, "rb") as made:
+        head = made.read(20)
+    if (32 * head[4], int.from_bytes(head[18:20], "little")) != target.machine:
+        sys.exit(f"`{build}` makes code for another machine than --arch says. There is no check for 32-bit x86.")
+
+
 def check_build(target, tool, source, specs, outside, build, trials, work, show_partial, tool_is_source):
     """Returns how many functions ended up in each class, and what went wrong with the bad ones."""
     tally, failures = collections.Counter(), []
@@ -622,7 +634,7 @@ def check_build(target, tool, source, specs, outside, build, trials, work, show_
         rebuilder = "clang" if compiler == "gcc" else "gcc"
         flags.append("-ffp-contract=off")
     command = [*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source, *libraries]
-    subprocess.run(command, check=True)
+    compile_original(target, command, original_path, build)
     try:
         unit = replacement(tool, source) if tool_is_source else decompile(tool, original_path)
         texts = {name: with_notes(unit.splitlines(), *span) for name, span in split_functions(unit).items()}
@@ -757,7 +769,7 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
     original_path = os.path.join(work, f"{tag}.so")
     compiler, *flags = build.split()
     command = [*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source]
-    subprocess.run(command, check=True)
+    compile_original(target, command, original_path, build)
     outcomes = {}
     twin, helpers = Twin(original_path, os.path.join(work, f"{tag}-twin.so")), None
     for spec in specs:
@@ -824,8 +836,8 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
 
 TARGETS = {
     "x86-64": Native,
-    "arm32": lambda: Arm("arm-linux-gnueabihf", "qemu-arm"),
-    "arm64": lambda: Arm("aarch64-linux-gnu", "qemu-aarch64"),
+    "arm32": lambda: Arm("arm-linux-gnueabihf", "qemu-arm", (32, 40)),
+    "arm64": lambda: Arm("aarch64-linux-gnu", "qemu-aarch64", (64, 183)),
 }
 
 
@@ -910,4 +922,6 @@ def main():
     sys.exit(1 if total["WRONG"] else 0)
 
 
-main()
+# Not in the processes of the pool: from Python 3.14 on, these load this file again.
+if __name__ == "__main__":
+    main()
