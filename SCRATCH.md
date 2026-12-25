@@ -69,6 +69,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
+| `lift/mips*` | The same for MIPS32: `mips` (delay slots), `_integer`, `_memory` (also `lwl` with `lwr`), `_float` (coprocessor 1), `_frame`. Arguments under O32 are in `arm32_arguments` (`Taken.leads`) |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
 | `tests/` | C functions for the round trip. `loops.c` and `locals.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `arm64_*.c` what only ARM64 has |
 | `tools/` | The checks below |
@@ -96,6 +97,13 @@ types in the `//@` descriptions: `long` is 32 bits on ARM32.
 
 ```sh
 tools/roundtrip.py --arch arm32 --builds 'gcc -O2 -mthumb,gcc -O2 -marm' target/bloodcomp tests/arm32.c
+```
+
+For MIPS32 with O32 and hard float, in either byte order, with `gcc-mips-linux-gnu`, `gcc-mipsel-linux-gnu` and
+`qemu-mips`, `qemu-mipsel`. No other check runs these, so do it after any change to `mips/` or `lift/mips*`:
+
+```sh
+tools/roundtrip.py --arch mips --builds 'gcc -O0,gcc -O2' target/bloodcomp tests/mips.c     # also --arch mipsel
 ```
 
 For ARM64, these need `gcc-aarch64-linux-gnu`, Clang and `qemu-aarch64`:
@@ -234,6 +242,19 @@ proves correct behavior. For timing and peak memory, run one input per process.
   counts as a whole one if a function made both halves or uses both, not if it passes them on:
   functions that call each other in circles would convince each other.
 - ARM64 units need `-fsigned-char -ffp-contract=off`, which their first lines say, too.
+- Coprocessor 1 of MIPS32 has 32 registers of 32 bits under O32. A number of 64 bits is in an even one and the
+  next, so the pair is one variable, as a `d` register of 32-bit ARM is (`Lifter.d`, `Lifter.s`). That also fits code
+  for any size of register (`-mfpxx`), which reaches the upper half with `mthc1` or through memory. Code for
+  registers of 64 bits (`-mfp64`, as `.MIPS.abiflags` says) uses the odd ones on their own, and has no model.
+- Under O32 the first two arguments are in `$f12` and `$f14` if they are numbers, and stand for the words that they
+  would take in `a0` to `a3`. So a signature lists them first, and the general registers count from the word after
+  them (`Taken.leads`, `number_places`). A call without a prototype cannot pass both `$f12` and `a0`: what the block
+  has set decides, then what the function computed, then what it was called with (`o32_guess_numbers`). If a block
+  sets `$f12` and the callee is not known to take it, a note says so. Programs without `.MIPS.abiflags` count as
+  made for general registers only: the instructions are lifted all the same, but no call passes a number.
+- `lwl` and `lwr`, or `swl` and `swr`, are one word at any address. The second can be anywhere later in the block if
+  nothing in between uses the register or changes memory (`mips_partner`). `unit` reads and writes four bytes there,
+  because a C compiler takes the address of a word for a multiple of four. Output for reading shows the word.
 - Nodes that nothing needs become 0, so nothing may find them by their old content (`Func.forget`).
 - Walks over expressions have to visit each node once. They are graphs, and grow exponentially when
   read as trees.
@@ -334,6 +355,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
 - i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
+- MIPS32: no model for integers of 64 bits in coprocessor 1 (`trunc.l`, `cvt.d.l`), its control register (`cfc1`,
+  `ctc1`), `recip`, `rsqrt`, `luxc1`, `suxc1`, pairs of singles and MSA. A half of `lwl` and `lwr` whose other half is
+  in another block, or behind a store that may be the same memory, has none either. `decompile` and `fragments`
+  show `*(uint32_t *)` for such a word, which a compiler for MIPS would load with `lw`. Code without optimization
+  keeps its first arguments in the four words above its stack pointer. If it takes the address of one, the output
+  reaches them through `__builtin_frame_address`, where the compiler of the output has something else.
 - C++ exceptions: landing pads are not connected to the code that throws.
 - Statically linked programs do not rebuild: calls of the functions that their startup code picks (`memcpy` and others
   with several versions) go through `.plt` entries that the unit does not define.
