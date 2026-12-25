@@ -45,3 +45,11 @@ KEEP long any_call(unsigned char k, long a) { static const short numbers[] = { 2
 KEEP long counters(int k) { unsigned long a, b, f, id; __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(a)); for (volatile int i = 0; i < 100; i++) { } __asm__ volatile("isb\n\tmrs %0, cntvct_el0\n\tmrs %1, cntfrq_el0\n\tmrs %2, dczid_el0" : "=r"(b), "=r"(f), "=r"(id)); return (b >= a) + (f > 0) * 2L + (id < 32) * 4 + k; }
 //@ i64 rounding i32 u8
 KEEP long rounding(int x, unsigned char k) { unsigned long old, now; __asm__ volatile("mrs %0, fpcr" : "=r"(old)); __asm__ volatile("msr fpcr, %0" : : "r"((old & ~0xc00000ul) | (k & 3ul) << 22)); __asm__ volatile("mrs %0, fpcr" : "=r"(now)); __asm__ volatile("msr fpcr, %0" : : "r"(old)); return x * 4L + (now >> 22 & 3); }
+// Code that walks up the stack reads the return address from where a function keeps it, or from a copy.
+struct record { long frame, back, out; };
+static KEEP void reads_record(struct record *r, void *back, int k) { r->out = (r->back == (long)back) + k * 2L; }
+static KEEP long has_way_back(const long *r, void *back) { return r[1] == (long)back; }
+//@ i64 makes_record i32
+KEEP long makes_record(int k) { struct record r; __asm__ volatile("stp x29, x30, [%0]" : : "r"(&r) : "memory"); reads_record(&r, __builtin_return_address(0), k); return r.out; }
+//@ i64 shows_frame i32
+KEEP long shows_frame(int k) { return has_way_back(__builtin_frame_address(0), __builtin_return_address(0)) * 5 + k; }
