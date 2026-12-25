@@ -255,6 +255,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - `-fno-builtin` is there because of a defect of GCC (13.3 and 16.2): it takes a string whose address was kept in an
   `int64_t s28[1]` for one inside that array, so `strlen` gives at most 7. Without the `volatile` in the declarations
   of a unit, `strcmp`, `strchr` and `sprintf` are folded the same way, so the flag is not just for `strlen`.
+  With the flag, Clang no longer knows that `setjmp` returns twice, so the declarations of such functions say it
+  (`RETURNS_TWICE` in `emit/expr`).
 - Units include no library headers, because programs define functions with the names those declare.
 - `fragments` starts with the definitions of the helpers that its functions use, the same as in a unit
   (`helper_definitions` in `emit/unit`). Two kinds need the whole file and are only declared, with what they compute:
