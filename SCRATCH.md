@@ -40,7 +40,7 @@ evidence of a record. These are reading aids, not a promise of recompilation on 
 
 On PE files, `funcs`, `disasm`, `signatures`, `structs`, `ir` and `decompile` look for
 the CodeView file name and then `IMAGE.pdb` alongside `IMAGE.exe` or `IMAGE.dll`. The
-build machine's directories are ignored. The GUID and age must match. A bad automatic
+build machine's directories are ignored. The GUID and the age of the DBI stream must match. A bad automatic
 match warns and falls back to normal analysis; an explicit `--pdb PATH` fails instead.
 `--no-pdb` disables the search. No symbol server or Windows installation is needed.
 
