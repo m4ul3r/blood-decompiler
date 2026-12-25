@@ -402,6 +402,7 @@ pub fn prepare(w: lift.World, move fun: elf.Function, move lifted: lift.Lifted, 
     if hints.narrow_result(fun.addr) is .Some(t) { narrow_returns(mut lifted.f, t.bits) }
     hints.shorten(w, fun.addr, mut lifted)
     if !w.is_exact { lifted.f.find_switches() }
+    if !w.is_exact && !is_plain { lifted.f.restore_labels() }
     lifted.f.tidy()
     hints.mark_truths(w, fun.addr, mut lifted)
     if !w.is_exact && lifted.f.narrow_flags() { lifted.f.settle() }
@@ -422,6 +423,8 @@ pub fn prepare(w: lift.World, move fun: elf.Function, move lifted: lift.Lifted, 
     }
     Prepared { fun, lifted, signature, flow, plan, types, layouts, params, globals }
 }
+
+priv fn is_number_register(variable: u64) -> bool { variable >= lift.XMM_LOW.to_u64() && variable < lift.X87.to_u64() }
 
 /// The parameter of the source that parameter `i` of the function at `addr` is. The compiler can have removed others.
 priv fn source_parameter(w: lift.World, addr: u64, i: u64) -> Option<view dwarf.Param> {
@@ -448,7 +451,7 @@ priv fn use_source_types(w: lift.World, addr: u64, s: abi.Signature, params: Vec
 /// Use one binding for the definition and its declarations in sibling
 /// fragments. Unused parameters still occupy their ABI positions.
 priv fn parameter_variables(w: lift.World, addr: u64, lifted: lift.Lifted, plan: Plan, s: abi.Signature) -> Vec<u64> {
-    let c = w.convention
+    let c = w.convention_of(addr)
     let vars = Vec.filled(s.params.len(), ir.NONE.to_u64())
     let places = lift.arm32_number_places(s.params)
     let is_located = w.locations.contains(addr)
@@ -464,7 +467,8 @@ priv fn parameter_variables(w: lift.World, addr: u64, lifted: lift.Lifted, plan:
                 let n = lifted.f.nodes[id]
                 if n.op != .Input || plan.variable[id] != v.to_u32() { continue }
                 let at = if is_located { w.entry_argument(addr, lifted.slots, n.imm) } else { parameter_index(c, places, lifted.slots, n.imm) }
-                if at == .Some(position) { vars[i] = v }
+                // On Windows, a number and a word at the same position are in different registers, and the parameter is one of them.
+                if at == .Some(position) && (c.style != .Windows || vars[i] == ir.NONE.to_u64() || is_number_register(n.imm) == k.is_float()) { vars[i] = v }
             }
         }
     }
@@ -519,7 +523,7 @@ pub fn print(w: lift.World, move ready: Prepared, known: Map<u64, Global>, hints
     let lift.Lifted { f, slots, deepest, alignment, problems, .. } = move lifted
     f.recall()
     let uses_threads = uses_thread_data(w, f, plan)
-    let convention = w.convention
+    let convention = w.convention_of(fun.addr)
     let lowest = deepest - convention.red_zone
     let on_stack: u64 = 0
     for k in signature.params { if !k.is_float() { on_stack += 1 } }
@@ -535,11 +539,12 @@ pub fn print(w: lift.World, move ready: Prepared, known: Map<u64, Global>, hints
     // On 32-bit ARM and MIPS, a structure can be partly in registers. The function puts those right below the arguments on the
     // stack, and its pointers go on from there. In C, that takes a copy of the arguments behind the local variables.
     let frame_end = if runs_over && convention.splits_structures() && !signature.open { convention.stack_start + (convention.bytes() * stack_words).to_i64() } else { 0i64 }
-    // Parameters whose address is needed are there.
+    // Parameters whose address is needed are there. A list begins after those with a name.
     let home: (i64, i64) = (0, 0)
-    if !signature.open { for r in lift.stack_reach(f, plan.live) { if convention.in_home(r.at, r.at + r.size.to_i64()) { home = (convention.stack_start - convention.home().to_i64(), convention.stack_start) } } }
+    let home_end = if signature.open { std.num.min(rest_from, convention.stack_start) } else { convention.stack_start }
+    for r in lift.stack_reach(f, plan.live) { if convention.in_home(r.at, r.at + r.size.to_i64()) && r.at < home_end { home = (convention.stack_start - convention.home().to_i64(), home_end) } }
     let objects = stack_objects(f, plan, slots, outside, if signature.open && rest_from < 0 { rest_from } else { frame_end }, home)
-    let floor = if outside.len() > 0 || frame_end > 0 || reaches_below(f, plan) { Option.Some(lowest) } else { Option<i64>.None }
+    let floor = if outside.len() > 0 || frame_end > 0 || reaches_below(f, plan, convention) { Option.Some(lowest) } else { Option<i64>.None }
     let is_masked = masks_stack(f, plan.live)
     // Pointers that go on from the local variables to the arguments need both in one array.
     let is_split = !is_exact && floor is .None && !is_masked && !meets_arguments && alignment <= 16
@@ -564,7 +569,7 @@ pub fn print(w: lift.World, move ready: Prepared, known: Map<u64, Global>, hints
     if w.numbers_used(fun.addr) > shown { p.note("a caller also uses what this leaves in ${input_name(convention, [], lift.XMM_LOW + shown)}, which is not shown") }
     let ints: u64 = 0
     for k in signature.params { if !k.is_float() { ints += 1 } }
-    p.name_variables(tree, slots, ints, signature.params.len() - ints)
+    p.name_variables(tree, slots, params, ints, signature.params.len() - ints)
     let result = hints.result(fun.addr, convention.word, result_type(signature, convention.word))
     // A void function already returns at its closing brace. Early exits
     // inside conditionals and loops remain explicit.
@@ -658,7 +663,16 @@ priv fn Printer.thread_block(mut p: Printer) -> str {
     text
 }
 
-priv fn Printer.name_variables(mut p: Printer, tree: Vec<Tree>, slots: Vec<lift.Slot>, ints: u64, floats: u64) {
+/// Whether parameter `k` of a Windows function is in the other one of the two registers for its position than `variable`.
+priv fn Printer.is_beside(p: Printer, params: Vec<u64>, k: u64, variable: u64) -> bool {
+    if p.convention.style != .Windows || k >= p.convention.int_count || k >= params.len() || params[k] == ir.NONE.to_u64() { return false }
+    for id in p.plan.variables[params[k]].members {
+        if p.f.nodes[id].op == .Input && p.plan.variable[id] == params[k].to_u32() && is_number_register(p.f.nodes[id].imm) == is_number_register(variable) { return false }
+    }
+    true
+}
+
+priv fn Printer.name_variables(mut p: Printer, tree: Vec<Tree>, slots: Vec<lift.Slot>, params: Vec<u64>, ints: u64, floats: u64) {
     let count = p.plan.variables.len()
     p.used = Vec.filled(count, false)
     for _ in 0..count { p.names.push("") }
@@ -682,7 +696,7 @@ priv fn Printer.name_variables(mut p: Printer, tree: Vec<Tree>, slots: Vec<lift.
                 let word = plain("float128_word(q${k + 1}, $at)", int_type(64), NAME)
                 p.starts.push((v, if p.types[v] == word.type_ { word.text } else if p.types[v].sort == .Float { p.reinterpret(word, p.types[v]).text } else { word.cast(p.types[v]).text }))
                 "q${k + 1}_${if at == 0 { "low" } else { "high" }}"
-            } else if parameter_index(p.convention, p.places, slots, variable) is .Some(k) {
+            } else if parameter_index(p.convention, p.places, slots, variable) is .Some(k) && !p.is_beside(params, k, variable) {
                 if k >= FIRST_NUMBER { "x${k - FIRST_NUMBER + 1}" } else { "a${k + 1}" }
             } else if p.place > 0 && p.convention.result_place is .Some(r) && variable == r.to_u64() {
                 p.starts.push((v, "(${p.types[v].name()})${if p.is_exact { "placed.at" } else { "&result" }}"))
@@ -717,7 +731,7 @@ priv fn Printer.own_structure(p: Printer, result: Type) -> str { if p.place > 0 
 priv fn Printer.declare_references(p: Printer, w: lift.World, name: str, result: Type, mut head: Lines) {
     let pair = p.wholes.contains(PAIR)
     p.externs.for_each { _, line => if line.starts_with("extern struct pair ") { pair = true } }
-    if pair && result != PAIR { head.line("struct pair { int64_t low, high; };") }
+    if pair && result != PAIR && !p.helpers.contains("pair") { head.line("struct pair { int64_t low, high; };") }
     // The structure that the function returns itself has to be known before it.
     let own = p.own_structure(result)
     let names = ["$h" for h in p.helpers.items_view() if h != own && definition(h).len() > 0]
