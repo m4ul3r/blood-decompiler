@@ -508,7 +508,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   with up to three numbers its code is the same for both.
 - `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. On ARM, so are
   `return a` and `return` for the first argument. Such a function only returns nothing if there are callers and none
-  of them looks. Dropping a result is worse than showing one too many.
+  of them looks. Dropping a result is worse than showing one too many. Where output for reading does not know all
+  callers of a function that never writes that register, it shows no result, and a note says that the first argument
+  may be one (`World.may_give_back`).
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `lift/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
@@ -538,10 +540,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Records and other pointer types spread across calls in two steps: `emit/propagate` finds out which parameters and
   results are the same record, and `emit/prototypes` everything else. In a declaration, a structure of the C library
   goes before a record, and that before an element type.
-- `roundtrip.py --readable` tests these guesses, one function at a time. Compare the failures with those of the last
-  version. Expected ones: `minus_quotient` and `quotient_times`, because GCC turns `-(x / y)` into `x / -y`, which
-  overflows for the smallest `x`, and on ARM64 functions that return their first argument, because they look as if
-  they returned nothing (`gives_back`). On ARM32, use sources with fixed-width types.
+- `roundtrip.py --readable` tests these guesses, one function at a time. None is expected to come out WRONG, on
+  x86-64 or ARM64. On ARM64, functions that return their first argument look as if they returned nothing
+  (`gives_back`): they are partial, because of the note. On ARM32, use sources with fixed-width types.
+- Where the output declares a result with fewer bits than the original has, the round trip takes those bits as the
+  output declares them, and the original's value has to be what a caller makes of them by widening, with a sign or
+  without (`widened` in `roundtrip.py` and `arm_runner.c`). `int f()` and `uint64_t f() { return (uint32_t)x; }` are
+  the same instructions, so output for reading shows the first, and only callers can tell (`wide_result`). A result
+  that needs all 64 bits and is shown with 32 is still WRONG: `tests/wide_cut.sh` stands for a decompiler that does that.
+- Even with `-fwrapv`, GCC turns `-(a / (b + 1))` into `a / ~b`, which traps for the smallest `a`. It does that where
+  it can negate the divisor for free, not for a name. So a signed quotient next to a minus, a sum or a product is cast
+  to an unsigned type: always in `unit`, and in output for reading unless the divisor is a variable, a load, a call
+  or a constant (`Printer.is_unsafe_to_negate`).
 - A function in that check calls and reads a second copy of the original library (`Twin` in `roundtrip.py`), so that
   a failure blames one function and both versions change variables of their own. What the library does not export
   and what only has an address (`g_8c78`) is reached through pointers that a generated file fills in when the copy
@@ -626,9 +636,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   statements. Of the jumps in the optimized trusted programs, half lead to code with another label or a loop in
   it, one in eight to a few statements at the end of a branch or a loop body, and one in forty goes backwards or
   into a loop: there the compiler copied the test of a loop, and that copy would have to be found.
-- A part of a result does not show if it is an argument that the function leaves where it was, or that it also reads
-  itself, unless something in the file uses it. `roundtrip.py --interfaces` finds one such function in about 500 on
-  x86-64 and ARM64 and in about 3,000 on ARM32, all among those that only another library calls.
+- A part of a result does not show if it is an argument that the function leaves where it was, unless something in the
+  file uses it. On ARM64, a `double` that stays in `d0` through a call shows as two `float`s if the function also set
+  `s1` for that call. On x86-64, a number that was set for a call which does not take it wins over the second word that
+  the call returns. `roundtrip.py --interfaces 200` finds one such function each with `--seed 2` on ARM64 and with
+  `--seed 3` on x86-64, and none with `--seed 1`. On ARM32 it was one in about 3,000, among those that only another
+  library calls.
 - On ARM32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, if nothing in the function shows
   that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`). On Cortex-M, that
   also happens to what `__aeabi_ldivmod` and similar helpers return.

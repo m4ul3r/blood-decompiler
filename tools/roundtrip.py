@@ -354,10 +354,23 @@ def describe_end(name, number):
     return f"{name}: {'did not finish' if number in (signal.SIGALRM, signal.SIGPROF) else 'crashed with ' + signal.Signals(number).name}"
 
 
+def widened(value, wanted, declared, result):
+    """What a caller makes of `value` when the output declares its result as `declared`, with fewer bits than the
+    `result` of the original: it widens them. The instructions do not show whether with a sign (`int f()` and
+    `uint64_t f() { return (uint32_t)x; }` are the same code), so this takes the way that gives `wanted`, if
+    one does. An original that has more in its upper bits than that still differs."""
+    bits, everything = 8 * ctypes.sizeof(SCALARS[declared]), (1 << 8 * ctypes.sizeof(SCALARS[result])) - 1
+    low = value & ((1 << bits) - 1)
+    with_sign = (low - (1 << bits) if low >> (bits - 1) else low) & everything
+    return SCALARS[result](with_sign if with_sign == wanted & everything else low).value
+
+
 def compare(original, rebuilt, spec, inputs, skip, progress):
     """Runs in a child process, because a wrong function may crash or never end. `progress` tells the
-    parent which trial is running, which of the two versions, and how many calls there were."""
+    parent which trial is running, which of the two versions, and how many calls there were. A result `u64/i32`
+    is one that the output declares with fewer bits than the original has: see `widened`."""
     name, result, kinds = spec
+    result, _, declared = result.partition("/")
     ours, theirs = getattr(rebuilt, name), getattr(original, name)
     calls = struct.unpack_from("iBi", progress)[2]
     for k, args in enumerate(inputs):
@@ -367,7 +380,9 @@ def compare(original, rebuilt, spec, inputs, skip, progress):
         want = call(theirs, result, kinds, args)
         struct.pack_into("iBi", progress, 0, k, 2, calls + 2)
         calls += 2
-        got = call(ours, result, kinds, args)
+        got = call(ours, declared or result, kinds, args)
+        if declared:
+            got = (widened(got[0], want[0], declared, result), got[1])
         if want != got:
             return describe_difference(name, args, want[0], got[0], want[1] == got[1])
     return ""
@@ -464,8 +479,10 @@ def pack_kind(kind):
     if kind == "str" or kind.endswith("*"):
         size = 128 if kind == "str" else COUNT * 4 * ctypes.sizeof(SCALARS[kind[:-1]])
         return struct.pack("<cBH", b"b", 0, size)
+    # See `compare`: a result that the output declares with fewer bits says how many.
+    kind, _, declared = kind.partition("/")
     letter, bits = element_layout(kind)
-    return struct.pack("<cBH", letter.encode(), bits, 0)
+    return struct.pack("<cBH", letter.encode(), bits, element_layout(declared)[1] if declared else 0)
 
 
 def pack_argument(kind, value):
@@ -571,6 +588,7 @@ class Arm:
         rng = trials.random(name)
         for _ in range(int(details[0]) + 1):
             args = make_args(rng, kinds)
+        result = result.partition("/")[0]
         return describe_difference(name, args, unpack_result(result, details[1]), unpack_result(result, details[2]), details[3] == "0")
 
 
@@ -911,7 +929,11 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
         elif built.returncode:
             message = f"{spec[0]} does not compile: {built.stderr[:300]}"
         else:
-            message = target.compare_one(original_path, path + ".so", spec, trials)
+            # Where the output declares 32 bits and the original has 64, the others must be what a caller makes of
+            # the 32: see `widened`. For results that are smaller, `as_c_calls` has written that caller.
+            declared = {"int32_t": "i32", "uint32_t": "u32"}.get(header.split()[0]) if header and spec[1] in ("i64", "u64") else None
+            result = f"{spec[1]}/{declared}" if declared else spec[1]
+            message = target.compare_one(original_path, path + ".so", (spec[0], result, spec[2]), trials)
         if not message:
             tally["same"] += 1
         elif message == NOTHING:
