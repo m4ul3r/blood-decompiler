@@ -1,0 +1,150 @@
+// Tables of addresses, and divisions of two words by one, for tools/roundtrip.py: see roundtrip.c for what the
+// `//@` lines mean. Every type has a fixed width, so this file also suits `--arch i386`, where a `long` and
+// an address have 32 bits.
+#include <stdint.h>
+
+// A table of functions. The loader fills in each entry, which is as wide as an address.
+int32_t adds(int32_t a, int32_t b) { return a + b; }
+int32_t subtracts(int32_t a, int32_t b) { return a - b; }
+int32_t multiplies(int32_t a, int32_t b) { return a * b; }
+int32_t keeps_first(int32_t a, int32_t b) { return a; }
+static int32_t (*const operations[])(int32_t, int32_t) = { adds, subtracts, multiplies, keeps_first };
+//@ i32 picks_function i32 i32 u8
+int32_t picks_function(int32_t a, int32_t b, uint8_t k) { return operations[k & 3](a, b); }
+
+// Addresses of text, and of rows of numbers that differ in length.
+static const char *const words[] = { "none", "single", "pair", "several", "many" };
+//@ text picks_word u8
+const char *picks_word(uint8_t k) { return words[k % 5]; }
+static const int32_t evens[] = { 2, 4, 6, 8 }, odds[] = { 1, 3, 5, 7, 9, 11 }, squares[] = { 1, 4, 9 };
+static const int32_t *const rows[] = { evens, odds, squares };
+static const uint8_t lengths[] = { 4, 6, 3 };
+//@ i32 picks_row u8 u8
+int32_t picks_row(uint8_t r, uint8_t k) { return rows[r % 3][k % lengths[r % 3]]; }
+
+// Addresses between numbers of other sizes.
+struct entry { uint8_t tag; const char *name; int32_t (*apply)(int32_t, int32_t); uint16_t weight; };
+static const struct entry entries[] = { { 'a', "adds", adds, 3 }, { 's', "subtracts", subtracts, 5 }, { 'm', "multiplies", multiplies, 7 } };
+//@ i32 picks_entry i32 i32 u8
+int32_t picks_entry(int32_t a, int32_t b, uint8_t k) { const struct entry *e = &entries[k % 3]; return e->apply(a, b) * e->weight + e->tag + e->name[k & 3]; }
+
+// Records in writable data that point to each other, and that other files could change.
+struct link { int32_t value; struct link *next; };
+struct link last_link = { 30, 0 }, middle_link = { 20, &last_link }, first_link = { 10, &middle_link };
+//@ i32 follows_links i32
+int32_t follows_links(int32_t k) { int32_t sum = 0; for (struct link *l = &first_link; l; l = l->next) sum = sum * k + l->value; return sum; }
+
+// With 32 bits, a compiler takes the division of 64 from its library (`__udivdi3`, `__umoddi3`, `__divdi3`, `__moddi3`).
+// Those functions become part of the file. They divide two words by one, with a quotient that fits into a word.
+//@ u64 divides_unsigned u64 u64
+uint64_t divides_unsigned(uint64_t a, uint64_t b) { return b ? a / b : a; }
+//@ u64 remains_unsigned u64 u64
+uint64_t remains_unsigned(uint64_t a, uint64_t b) { return b ? a % b : a; }
+//@ u64 divides_by_word u64 u32
+uint64_t divides_by_word(uint64_t a, uint32_t b) { return b ? a / b + a % b : a; }
+//@ i64 divides_signed i64 i64
+int64_t divides_signed(int64_t a, int64_t b) { return b == 0 || b == -1 ? -a : a / b; }
+//@ i64 remains_signed i64 i64
+int64_t remains_signed(int64_t a, int64_t b) { return b == 0 || b == -1 ? a : a % b; }
+//@ i64 divides_signed_by_word i64 i32
+int64_t divides_signed_by_word(int64_t a, int32_t b) { return b == 0 || b == -1 ? -a : a / b * 3 - a % b; }
+
+// The instruction itself, as code written in assembly has it: a product of two words divided by a third. The
+// callers see to it that the quotient fits. Other machines do the same in C.
+static inline uint32_t unsigned_ratio(uint32_t a, uint32_t b, uint32_t d, uint32_t *rest) {
+    uint64_t product = (uint64_t)a * b;
+#if defined(__i386__) || defined(__x86_64__)
+    uint32_t low = product, high = product >> 32;
+    __asm__("divl %2" : "+a"(low), "+d"(high) : "r"(d) : "cc");
+    *rest = high;
+    return low;
+#else
+    *rest = product % d;
+    return product / d;
+#endif
+}
+static inline int32_t signed_ratio(int32_t a, int32_t b, int32_t d, int32_t *rest) {
+    int64_t product = (int64_t)a * b;
+#if defined(__i386__) || defined(__x86_64__)
+    uint32_t low = product, high = product >> 32;
+    __asm__("idivl %2" : "+a"(low), "+d"(high) : "r"(d) : "cc");
+    *rest = high;
+    return low;
+#else
+    *rest = product % d;
+    return product / d;
+#endif
+}
+// The same for words of 16 bits, which compilers leave alone as well.
+static inline uint16_t short_ratio(uint16_t a, uint16_t b, uint16_t d, uint16_t *rest) {
+    uint32_t product = (uint32_t)a * b;
+#if defined(__i386__) || defined(__x86_64__)
+    uint16_t low = product, high = product >> 16;
+    __asm__("divw %2" : "+a"(low), "+d"(high) : "r"(d) : "cc");
+    *rest = high;
+    return low;
+#else
+    *rest = product % d;
+    return product / d;
+#endif
+}
+static inline int16_t signed_short_ratio(int16_t a, int16_t b, int16_t d, int16_t *rest) {
+    int32_t product = (int32_t)a * b;
+#if defined(__i386__) || defined(__x86_64__)
+    uint16_t low = product, high = product >> 16;
+    __asm__("idivw %2" : "+a"(low), "+d"(high) : "r"(d) : "cc");
+    *rest = high;
+    return low;
+#else
+    *rest = product % d;
+    return product / d;
+#endif
+}
+//@ u16 scales_short u16 u16 u16
+uint16_t scales_short(uint16_t a, uint16_t b, uint16_t d) { uint16_t rest, q = short_ratio(a, b & 0x7fff, d | 0x8000, &rest); return q ^ rest * 3; }
+//@ i16 scales_signed_short i16 i16 i16
+int16_t scales_signed_short(int16_t a, int16_t b, int16_t d) {
+    int16_t rest, by = (d & 0x3fff) + 0x4000;
+    int16_t q = signed_short_ratio(a, b >> 2, d < 0 ? -by : by, &rest);
+    return q ^ rest * 3;
+}
+//@ u32 scales_unsigned u32 u32 u32
+uint32_t scales_unsigned(uint32_t a, uint32_t b, uint32_t d) { uint32_t rest, q = unsigned_ratio(a, b & 0x7fffffff, d | 0x80000000, &rest); return q ^ rest * 3; }
+//@ i32 scales_signed i32 i32 i32
+int32_t scales_signed(int32_t a, int32_t b, int32_t d) {
+    int32_t rest, by = (d & 0x3fffffff) + 0x40000000;
+    int32_t q = signed_ratio(a, b >> 2, d < 0 ? -by : by, &rest);
+    return q ^ rest * 3;
+}
+
+//@only x86-64
+#ifdef __x86_64__
+// The same with 128 bits: `__udivti3`, `__umodti3`, `__divti3` and `__modti3` divide two words of 64 bits by one.
+//@ u64 divides_wide u64 u64 u64 u64
+uint64_t divides_wide(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    unsigned __int128 x = (unsigned __int128)a << 64 | b, y = (unsigned __int128)(c & 0xffff) << 64 | d | 1;
+    return (uint64_t)(x / y) ^ (uint64_t)(x % y) ^ (uint64_t)(x % y >> 64);
+}
+//@ i64 divides_wide_signed i64 u64 i64
+int64_t divides_wide_signed(int64_t a, uint64_t b, int64_t d) {
+    __int128 x = (__int128)((unsigned __int128)(uint64_t)a << 64 | b), y = d == 0 || d == -1 ? 3 : d;
+    return (int64_t)(x / y) ^ (int64_t)(x / y >> 64) ^ (int64_t)(x % y);
+}
+//@ i64 scales_wide i64 i64 i64
+int64_t scales_wide(int64_t a, int64_t b, int64_t d) {
+    __int128 product = (__int128)a * (b >> 2);
+    uint64_t low = product, high = product >> 64;
+    int64_t by = (d & 0x3fffffffffffffff) + 0x4000000000000000;
+    if (d < 0) by = -by;
+    __asm__("idivq %2" : "+a"(low), "+d"(high) : "r"(by) : "cc");
+    return low ^ high * 3;
+}
+//@ u64 scales_wide_unsigned u64 u64 u64
+uint64_t scales_wide_unsigned(uint64_t a, uint64_t b, uint64_t d) {
+    unsigned __int128 product = (unsigned __int128)a * (b >> 1);
+    uint64_t low = product, high = product >> 64;
+    d |= 0x8000000000000000;
+    __asm__("divq %2" : "+a"(low), "+d"(high) : "r"(d) : "cc");
+    return low ^ high * 3;
+}
+#endif
