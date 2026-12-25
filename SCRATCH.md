@@ -44,7 +44,8 @@ build machine's directories are ignored. The GUID and the age of the DBI stream 
 match warns and falls back to normal analysis; an explicit `--pdb PATH` fails instead.
 `--no-pdb` disables the search. No symbol server or Windows installation is needed.
 A parameter gets a name from the PDB only if its register or its type shows which one it is: Microsoft's compiler lists
-those that nothing uses last. Otherwise it keeps its number.
+those that nothing uses last. Otherwise it keeps its number. Clang lists them in the order of the source, so there the
+position is enough.
 
 The reader follows unchanged pointers across direct calls and returns. Compatible field
 observations can therefore give a wrapper and its callees one shared record. Passing the
