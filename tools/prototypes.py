@@ -239,13 +239,17 @@ def names_in_files(machine, names, defines, includes, d):
     subprocess.run([*machine.gcc, "-fno-pic", "-w", "-c", "-o", f"{d}/n.o", f"{d}/n.c"], check=True)
     lines = subprocess.run([machine.readelf, "-rW", f"{d}/n.o"], capture_output=True, text=True, check=True).stdout.splitlines()
     symbols = [line.split()[-1] for line in lines if machine.relocation + " " in line]
-    return {n: s for n, s in zip(names, symbols, strict=True) if n != s}
+    # A function that the header defines itself has no name there, only the section that it is in.
+    return {n: s for n, s in zip(names, symbols, strict=True) if n != s and not s.startswith(".")}
 
 
 def different(machine, wide, includes, d):
     """The functions of `machine` whose signature is not `narrow` of the one that they have in `wide`."""
     names = sorted(n for n in wide if n not in OVERLOADED and n not in UNDECLARED and not n.startswith("__isoc"))
     found = signatures_narrow(machine, names, DEFINES, includes, d)
+    # Some are only declared for programs that check the size of what they write to.
+    checked = [n for n in names if n.endswith("_chk") and n not in found]
+    found.update(signatures_narrow(machine, checked, "#define _FORTIFY_SOURCE 3\n" + DEFINES, includes, d))
     # Programs that count seconds in 64 bits use other functions, which the headers give the same names.
     large = DEFINES + "#define _FILE_OFFSET_BITS 64\n#define _TIME_BITS 64\n"
     later = signatures_narrow(machine, names, large, includes, d)
