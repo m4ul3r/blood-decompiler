@@ -334,6 +334,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   The stack protector's check leaves a zero for nobody.
 - `unit` returns more than callers in the file ask for where the code may have put it there, since other files can ask
   for it. `decompile` does so only for functions without callers.
+- A number that a call left is a result unless the code wrote the register again. If every way to a return puts a word in
+  the other register after that call, and looks at it, either can be the result. Where a caller that nobody knows could
+  ask (`World.may_be_asked`), `unit` returns both on x86-64. C cannot do that elsewhere, so there the number gets a note.
+- Being an argument of a call shows little about what the call before it left in that register. It says nothing about a
+  number unless a prototype asks for one (`World.is_given_number`), and a word that only a call to an unknown function
+  may find (`World.may_find`) is a result only as far as nothing shows that a number is.
 - Records inferred from accesses are `packed` and `may_alias`: other pointers can reach the same bytes as another type.
 - C has no pointer that runs from a register argument into those on the stack, although a structure can be split that
   way on 32-bit ARM. Such functions copy both into one array `frame`.
