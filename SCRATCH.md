@@ -378,6 +378,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Code adds numbers near the ends of the 64-bit range to addresses, for example to check a length. The offset of a `.Frame`
   always is a place that can be on the stack (`ir.is_near`): `Func.frame` makes a sum of any other, and whoever adds up
   constants along the way to a place leaves it out if the total is not near.
+- `Func.optional` gives each block its own node for an instruction that not every processor has. One node for two blocks
+  would get a variable in front of the test that asks for the processor.
 - Walks over expressions have to visit each node once. They are graphs, and grow exponentially when
   read as trees. They are also deep: a hash is one chain of operations over all that it reads. `emit/plan` gives a value
   with `DEEPEST` operations around it a variable, but a row of `&&` and `||` stays one expression however long it is,
