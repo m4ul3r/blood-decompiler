@@ -454,7 +454,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
 - i386 uses cdecl, Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models.
-- On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. A format that only
+- On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in the
+  libraries of Windows, a `long double` is a `double` (`Image.has_short_doubles`). A format that only
   shows once the whole function is lifted has the function lifted again, since it says how many words each argument has.
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
