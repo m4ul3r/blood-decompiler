@@ -314,7 +314,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - ARM64 units need `-fsigned-char -ffp-contract=off`, which their first lines say, too.
 - Nodes that nothing needs become 0, so nothing may find them by their old content (`Func.forget`).
 - Walks over expressions have to visit each node once. They are graphs, and grow exponentially when
-  read as trees.
+  read as trees. They are also deep: a hash is one chain of operations over all that it reads. `emit/plan` gives a value
+  with `DEEPEST` operations around it a variable, but a row of `&&` and `||` stays one expression however long it is,
+  because what its tests load or call has no other place. `Printer.tests` writes it without calling itself.
 - Instructions are recognized by their name, except those with an EVEX prefix: masks, rounding and
   512 bits do not show in the name, so `Lifter.insn` turns them away first. AVX-512 is decoded but
   has no model, because neither this CPU nor QEMU can run it to check one.

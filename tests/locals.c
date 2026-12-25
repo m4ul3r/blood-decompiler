@@ -140,3 +140,8 @@ int fixed_parts(int v, int n) {
     for (int i = 0; i < (n & 63); i++) y[i] = x[i];
     return (memcmp(x, y, 4) == 0) + (memcmp(x + 40, y + 40, 8) > 0) * 2 + (memcmp(x + 48, y + 48, 7) < 0) * 4 + (memcmp(x + 56, y + 56, 2) <= 0) * 8;
 }
+
+// One value of a thousand steps, each of which needs the one before.
+#define FOUR(x) x x x x
+//@ u32 long_hash u8*
+uint32_t long_hash(const uint8_t *p) { uint32_t h = 2166136261u; int k = 0; FOUR(FOUR(FOUR(FOUR(FOUR(h = (h ^ p[k & 15]) * 16777619u; k++;))))) return h; }
