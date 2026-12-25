@@ -417,8 +417,21 @@ proves correct behavior. For timing and peak memory, run one input per process.
   functions that call each other in circles would convince each other.
 - ARM64 units need `-fsigned-char -ffp-contract=off`, which their first lines say, too.
 - Nodes that nothing needs become 0, so nothing may find them by their old content (`Func.forget`).
+- Code adds numbers near the ends of the 64-bit range to addresses, for example to check a length. The offset of a `.Frame`
+  always is a place that can be on the stack (`ir.is_near`): `Func.frame_after` makes a sum of any other, and whoever adds up
+  constants along the way to a place leaves it out if the total is not near. An index can lead back from such a sum
+  (`buf[k - (1 << 62)]`), to an object that the number may have the way to in it. So everything on the stack is in reach of it,
+  and the local variables stay one array (`Func.leads_away`).
+- `Func.optional` gives each block its own node for an instruction that not every processor has. One node for two blocks
+  would get a variable in front of the test that asks for the processor.
 - Walks over expressions have to visit each node once. They are graphs, and grow exponentially when
-  read as trees.
+  read as trees. They are also deep: a hash is one chain of operations over all that it reads. `emit/plan` gives a value
+  with `DEEPEST` operations around it a variable, but a row of `&&` and `||` stays one expression however long it is,
+  because what its tests load or call has no other place. `Printer.tests` writes it without calling itself.
+- How deep code is inside of other code grows with the length of a function, too: each early `return` puts the rest
+  into one more `if` until `Builder.shape` is done, and thousands of blocks are nothing special for a generated lexer. So
+  `Builder.place`, `shape`, `Printer.statements` and `World.meaningful_bits` have lists of what is left to do instead of
+  calling themselves. What does call itself goes only as deep as the C that comes out.
 - Instructions are recognized by their name, except those with an EVEX prefix: masks, rounding and
   512 bits do not show in the name, so `Lifter.insn` turns them away first. AVX-512 is decoded but
   has no model, because neither this CPU nor QEMU can run it to check one.

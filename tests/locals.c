@@ -146,3 +146,22 @@ int fixed_parts(int v, int n) {
 // The address to return to is a value here, although the function also has to keep it for itself.
 //@ i64 knows_its_caller i64
 long knows_its_caller(long v) { struct request r; r.given = v; r.caller = __builtin_return_address(0); answer(&r); return r.answer; }
+
+// The check of `std::string::append`: a number that is the distance of two pointers on one path.
+APART char *fill_some(char *p, int n) { for (int i = 0; i < (n & 31); i++) *p++ = i; return p; }
+//@ i64 checks_length i64 i32
+int64_t checks_length(int64_t size, int n) { char room[64]; if (n & 1) size = fill_some(room, n) - room; return size + 0x8000000000000003ull < 2 ? -1 : size; }
+
+// An index with a large number in it: 1 << 62, and the lowest number of 64 bits, which is its own opposite.
+APART uint64_t with_number(int i, uint64_t number) { return (uint64_t)(i & 15) + number; }
+//@ i32 far_writes i32 i32
+int far_writes(int i, int v) { volatile uint8_t b[16]; b[0] = v; b[5] = v + 1; b[15] = v + 2; b[with_number(i, 1ull << 62) - (1ull << 62)] = v + 9; return b[0] + b[5] * 2 + b[15] * 4; }
+//@ i32 lowest_writes i32 i32
+int lowest_writes(int i, int v) { volatile uint8_t b[16]; b[0] = v; b[5] = v + 1; b[15] = v + 2; b[with_number(i, 1ull << 63) - (1ull << 63)] = v + 9; return b[0] + b[5] * 2 + b[15] * 4; }
+//@ i32 far_reads i32 i32
+int far_reads(int i, int v) { char b[16]; fill_some(b, 16); b[v & 15] = v; return b[with_number(i, 1ull << 62) - (1ull << 62)]; }
+
+// One value of a thousand steps, each of which needs the one before.
+#define FOUR(x) x x x x
+//@ u32 long_hash u8*
+uint32_t long_hash(const uint8_t *p) { uint32_t h = 2166136261u; int k = 0; FOUR(FOUR(FOUR(FOUR(FOUR(h = (h ^ p[k & 15]) * 16777619u; k++;))))) return h; }
