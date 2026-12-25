@@ -26,3 +26,25 @@ __asm__(".text\n.type sum_s,@function\nsum_s:\n1: add (%rdi),%r11\n add $8,%rdi\
 i64 sum_from(const i64 *p, i64 n, i64 start);
 //@ i64 on_top_of i64* i64 i64
 KEEP i64 on_top_of(const i64 *p, i64 n, i64 start) { return sum_from(p, n, start * 3) ^ n; }
+
+// Here, `r10` only has a use where two paths meet. A caller shows that this is no variable that one of them leaves unset.
+__asm__(".text\n.type join_j,@function\njoin_j:\n test %rsi,%rsi\n je 1f\n mov %rsi,%r10\n1: lea (%r10,%rdi),%rax\n ret\n.size join_j,.-join_j\n"
+        ".globl join_with\n.type join_with,@function\njoin_with:\n mov $77,%r10d\n jmp join_j\n.size join_with,.-join_with\n");
+i64 join_with(i64 a, i64 b);
+//@ i64 by_join i64 i64
+KEEP i64 by_join(i64 a, i64 b) { return join_with(a, b & 1) + join_with(b, 0) * 3; }
+
+// It stores registers of its callers, like `setjmp` and garbage collectors. What `scan` returns does not depend on them.
+__asm__(".text\n.globl save_regs\n.type save_regs,@function\nsave_regs:\n mov %rbx,(%rdi)\n mov %rbp,8(%rdi)\n mov %r12,16(%rdi)\n mov %r13,24(%rdi)\n mov %r14,32(%rdi)\n mov %r15,40(%rdi)\n ret\n.size save_regs,.-save_regs\n");
+void save_regs(i64 *);
+static KEEP i64 scan(i64 n) { i64 r[7]; r[6] = n * 3; save_regs(r); return r[6] + 1; }
+//@ i64 above_scan i64
+KEEP i64 above_scan(i64 n) { return n > 5 ? scan(n) * 2 : n; }
+
+// The functions of GCC inside of others find the variables of those through `r10`. Clang has none.
+//@ i64 sum_with i64* i64 i64
+#ifdef __clang__
+KEEP i64 sum_with(i64 *p, i64 n, i64 k) { i64 t = 0; for (i64 i = 0; i < (n & 15); i++) t += p[i] * k; return t; }
+#else
+KEEP i64 sum_with(i64 *p, i64 n, i64 k) { i64 t = 0; KEEP void add(i64 v) { t += v * k; } for (i64 i = 0; i < (n & 15); i++) add(p[i]); return t; }
+#endif

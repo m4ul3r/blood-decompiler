@@ -596,17 +596,21 @@ proves correct behavior. For timing and peak memory, run one input per process.
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models. If the header of a file names one of
   the first two, a message says so. Symbols tell which functions these are. Others without a size that
   lead to instructions which MIPS32 does not have get a note and do not go on in other functions (`Image.other_code`).
-- Assembly hands values to its own functions in registers that the convention has no argument for: `al` in GMP, `rbx` in
-  OpenSSL, `ip` and `r4` to `r6` in the stub for system calls in glibc's Thumb code. `lift/extra_registers.blood` finds
-  them by the same rules as the arguments in registers on i386. They come behind all other parameters (`Signature.extra`,
+- Code hands values to functions of its own file in registers that the convention has no argument for: assembly (`al` in
+  GMP, `rbx` in OpenSSL, `ip` and `r4` to `r6` in the stub for system calls in glibc's Thumb code) and GCC, whose nested
+  functions find the variables around them through `r10`, `x18` or `ip`. `lift/extra_registers.blood` finds them by the
+  same rules as the arguments in registers on i386. They come behind all other parameters (`Signature.extra`,
   `Call.extra`) and keep names like `in_rax`: these conventions have registers of their own, and in front of those they
   would move every argument that C code outside of the file passes. A parameter needs an instruction that reads the
   register by itself. If it only meets other values where paths come together, that is a variable that one path leaves
-  unset, which compiled code is full of. Functions with a variable number of arguments, or with structures that debug
-  information describes, and vector registers get a note instead (`Lifted.unset`). A stub that gives all arguments
-  there can be to a system call with an unknown number reads some of them for nothing (`abi.Extra.is_spare`): a caller
-  that has not set those passes `UNDEFINED`. Otherwise 800 functions of glibc for 32-bit ARM would have a parameter
-  `in_r6`.
+  unset, which compiled code is full of, unless a caller has set the register right before the call (`World.handed`).
+  Functions with a variable number of arguments, or with structures that debug information describes, and vector
+  registers get a note instead (`Lifted.unset`), and so do calls in a fragment, which reach the original function.
+- A function that only hands on what it found in such a register does not take it, or one function that stores all
+  registers (`setjmp`, `getcontext`, a garbage collector) would give parameters to everyone who leads to it, up to
+  `main`. It passes `UNDEFINED` (`World.settle_extra`). That goes for registers that a callee has to restore, and for
+  system calls: a stub that does not know the number passes as many arguments as there can be (`abi.Extra.is_spare`),
+  and one with a known number can have an argument that only matters for some of its uses (`reboot`).
 - On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in the
   libraries of Windows, a `long double` is a `double` (`Image.has_short_doubles`). A format that only
   shows once the whole function is lifted has the function lifted again, since it says how many words each argument has.
