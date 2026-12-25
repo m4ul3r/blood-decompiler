@@ -299,6 +299,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   as a vector, so units declare such functions with `pcs("aapcs")` and `vector_size(16)`.
 - What a call leaves in a register that holds no result is unknown. Where ways through the function meet, it
   only counts if an instruction has moved it: a path that needs it otherwise does not exist.
+- A branch shows what a choice with the same condition gave, also one with the opposite condition (`Lifter.past_branch`).
+  Code for 32-bit ARM often has instructions that only run if a condition holds right before the branch on it. Otherwise,
+  what was in the register before seems to reach a return where it never does, and a function without a result shows one.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
   into the same function, and a note says so. The width of a byte, a shift and a mask limit the index, but are no
   check: compilers leave out entries for values that do not occur. If a table has no entry for the lowest of those that are left, it
@@ -467,7 +470,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   with up to three numbers its code is the same for both.
 - `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. On ARM, so are
   `return a` and `return` for the first argument. Such a function only returns nothing if there are callers and none
-  of them looks. Dropping a result is worse than showing one too many.
+  of them looks. Dropping a result is worse than showing one too many. The same goes for numbers (`leaves_no_number`),
+  where the code can also contradict itself: no function returns a `float` on one path and a `double` on another.
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `lift/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
