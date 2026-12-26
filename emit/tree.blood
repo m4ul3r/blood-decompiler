@@ -47,6 +47,42 @@ pub struct Arm { pub values: Vec<u64>, pub is_default: bool, pub body: Vec<Tree>
 @derive(Copy, Eq)
 priv enum Frame { Loop { header: u32, follow: u32 }, Switch { follow: u32 } }
 
+/// The statements while their blocks are being placed. What is inside of a statement comes after its start instead of being a
+/// part of it: in `if (a) return 1; if (b) return 2; ...`, each `if` is inside of the one before until `shape` is done.
+priv enum Piece {
+    One(Tree)
+    If(u32)
+    Else
+    EndIf
+    Loop(u32)
+    EndLoop
+    Switch(u32)
+    /// Also ends the case before.
+    Case { values: Vec<u64>, is_default: bool }
+    EndSwitch
+}
+
+/// Something that is left to do while blocks are being placed.
+priv enum Task {
+    /// See `Builder.region`.
+    Region(u32, u32)
+    /// See `Builder.edge`.
+    Edge { from: u32, to: u32, next: u32 }
+    Put(Piece)
+    /// The block goes where it is placed next.
+    Release(u32)
+    EndLoop
+    /// See `Builder.switch_case`.
+    Case(u64)
+    /// Drops the default case that starts here if it does nothing. No value in the code leads there.
+    EndDefault(u64)
+    /// See `Builder.end_switch`.
+    EndSwitch { start: u64, otherwise: u32, next: u32, after: Vec<u32>, split: u64 }
+}
+
+/// A switch at the end of `block`, with the values that lead to each of its targets.
+priv struct Dispatch { block: u32, otherwise: u32, targets: Vec<(u32, Vec<u64>)>, order: Vec<u64> }
+
 pub struct Builder {
     pub f: ir.Func
     pub plan: Plan
@@ -59,6 +95,10 @@ pub struct Builder {
     /// Blocks that only return, which are repeated instead of jumped to.
     priv returns: Vec<bool>
     priv frames: Vec<Frame>
+    /// What is left to place, the next one last.
+    priv tasks: Vec<Task>
+    /// The switches whose cases are being placed.
+    priv switches: Vec<Dispatch>
     /// Still outstanding references to each label, including ones in outer scopes.
     priv pending: Map<u32, u64>
     /// Labels whose only operation is returning a value already available there.
@@ -74,20 +114,20 @@ pub fn build(move f: ir.Func, move plan: Plan, move flow: Flow) -> (Builder, Vec
     let count = f.blocks.len()
     let b = Builder {
         f, plan, flow, held: Vec.filled(count, false), placed: Vec.filled(count, false),
-        opened: Vec.filled(count, false), returns: [], frames: [],
+        opened: Vec.filled(count, false), returns: [], frames: [], tasks: [], switches: [],
         pending: Map.new(), tails: Map.new(), brought: Set.new(), next_label: count.to_u32(),
     }
     for k in 0..count { b.returns.push(b.only_returns(k.to_u32())) }
-    let out: Vec<Tree> = []
-    b.region(0, ir.NONE, mut out)
+    let out: Vec<Piece> = []
+    b.place(0, ir.NONE, mut out)
     // The dominator tree places every reachable block, so this only catches this file's mistakes:
     // code must never go missing.
     for k in 0..count {
-        if b.flow.rank[k] != ir.NONE && !b.placed[k] && !b.returns[k] { b.region(k.to_u32(), ir.NONE, mut out) }
+        if b.flow.rank[k] != ir.NONE && !b.placed[k] && !b.returns[k] { b.place(k.to_u32(), ir.NONE, mut out) }
     }
-    find_gotos(out, true, mut b.pending)
+    for p in out { if p is .One(.Goto(to)) { b.pending.insert(to, (b.pending.get_cloned(to) ?? 0) + 1) } }
     // Without optimization, what paths share in the code they share in the source.
-    if !b.pending.is_empty() && !b.f.marks_jumps { b.return_labels(out, .None) }
+    if !b.pending.is_empty() && !b.f.marks_jumps { b.return_labels(out) }
     let shaped = b.shape(move out)
     // Optimized code has jumps that its source does not have. Exact output stays as it is.
     if !b.f.is_plain && !b.f.marks_jumps && !b.f.keeps_order { shaped = b.untangle(move shaped) }
@@ -138,8 +178,27 @@ priv fn Builder.merges(b: Builder, block: u32) -> Vec<u32> {
 }
 
 /// Places `block` and everything it dominates. Control that falls off the end reaches `next`.
-priv fn Builder.region(mut b: Builder, block: u32, next: u32, mut out: Vec<Tree>) {
-    out.push(.Label(block))
+///
+/// Code that goes on after one test after the other is as deep in the dominator tree as it is long. So nothing here calls
+/// itself for the blocks below: `tasks` has what is left to do.
+priv fn Builder.place(mut b: Builder, block: u32, next: u32, mut out: Vec<Piece>) {
+    b.tasks.push(.Region(block, next))
+    while (try b.tasks.pop()).ok() is .Some(task) {
+        match move task {
+            .Region(at, below) => b.region(at, below, mut out)
+            .Edge { from, to, next: below } => b.edge(from, to, below, mut out)
+            .Put(piece) => out.push(piece)
+            .Release(at) => b.held[at] = false
+            .EndLoop => { b.frames.truncate(b.frames.len() - 1); out.push(.EndLoop) }
+            .Case(i) => b.switch_case(i, mut out)
+            .EndDefault(from) => if out.len() == from + 2 && out[from + 1] is .One(.Break) { out.truncate(from) }
+            .EndSwitch { start, otherwise, next: below, after, split } => b.end_switch(start, otherwise, below, after, split, mut out)
+        }
+    }
+}
+
+priv fn Builder.region(mut b: Builder, block: u32, next: u32, mut out: Vec<Piece>) {
+    out.push(.One(.Label(block)))
     b.placed[block] = true
     let index = b.flow.loop_at[block]
     if index == ir.NONE || b.opened[block] { b.sequence(block, next, mut out); return }
@@ -159,15 +218,10 @@ priv fn Builder.region(mut b: Builder, block: u32, next: u32, mut out: Vec<Tree>
     for m in after { b.held[m] = true }
     if !after.is_empty() { follow = after[0] }
     b.frames.push(.Loop { header: block, follow })
-    let body: Vec<Tree> = []
-    b.sequence(block, block, mut body)
-    b.frames.truncate(b.frames.len() - 1)
-    out.push(.Loop { check: .Forever, cond: ir.NONE, index, guard: .None, init: [], step: [], body })
-    for i in 0..after.len() {
-        let m = after[i]
-        b.held[m] = false
-        b.region(m, if i + 1 < after.len() { after[i + 1] } else { next }, mut out)
-    }
+    out.push(.Loop(index))
+    b.place_later(after, next, true)
+    b.tasks.push(.EndLoop)
+    b.sequence(block, block, mut out)
 }
 
 /// Which block to put after a loop: the exit that most looks like the rest of the function.
@@ -199,27 +253,35 @@ priv fn Builder.loop_follow(b: Builder, index: u32, next: u32) -> u32 {
 }
 
 /// A block's statements and how it ends, then the blocks where its branches meet again.
-priv fn Builder.sequence(mut b: Builder, block: u32, next: u32, mut out: Vec<Tree>) {
+priv fn Builder.sequence(mut b: Builder, block: u32, next: u32, mut out: Vec<Piece>) {
     b.statements(block, mut out)
     let merges = b.merges(block)
     if b.f.blocks[block].end is .Switch { .. } {
         b.switch_statement(block, next, merges, mut out)
         return
     }
+    b.place_later(merges, next, false)
     b.finish(block, if merges.len() > 0 { merges[0] } else { next }, mut out)
-    for k in 0..merges.len() {
-        let after = if k + 1 < merges.len() { merges[k + 1] } else { next }
-        b.region(merges[k], after, mut out)
+}
+
+/// Has `blocks` placed one after the other, with `next` after the last one. If they are `held`, each is until it is its turn.
+priv fn Builder.place_later(mut b: Builder, blocks: [u32], next: u32, held: bool) {
+    let after = next
+    for k in 0..blocks.len() {
+        let block = blocks[blocks.len() - 1 - k]
+        b.tasks.push(.Region(block, after))
+        if held { b.tasks.push(.Release(block)) }
+        after = block
     }
 }
 
-priv fn Builder.compute_before(b: Builder, block: u32, index: u32, mut out: Vec<Tree>) {
+priv fn Builder.compute_before(b: Builder, block: u32, index: u32, mut out: Vec<Piece>) {
     if b.plan.before.get_cloned(Point { block, index }) is .Some(list) {
-        for id in list { out.push(.Assign { to: b.plan.variable[id], value: id }) }
+        for id in list { out.push(.One(.Assign { to: b.plan.variable[id], value: id })) }
     }
 }
 
-priv fn Builder.statements(mut b: Builder, block: u32, mut out: Vec<Tree>) {
+priv fn Builder.statements(mut b: Builder, block: u32, mut out: Vec<Piece>) {
     let count = b.f.blocks[block].stmts.len()
     for i in 0..count {
         b.compute_before(block, i.to_u32(), mut out)
@@ -229,26 +291,26 @@ priv fn Builder.statements(mut b: Builder, block: u32, mut out: Vec<Tree>) {
                 if !b.plan.live[id] || !b.plan.is_named(id) || b.plan.reads_local.contains(id) || b.plan.steps.contains(id) { continue }
                 // Something is stored in the variable before the value is used.
                 let local = local_at(b.f, b.f.nodes[id].a)
-                out.push(.Assign { to: b.plan.variable[id], value: if local == ir.NONE { id } else { local } })
+                out.push(.One(.Assign { to: b.plan.variable[id], value: if local == ir.NONE { id } else { local } }))
             }
             .Call(raw) => {
                 let id = b.f.resolve(raw)
                 // A call's text goes where its first live result does; any other result is taken from
                 // its register afterwards.
                 let written = !b.plan.is_named(id) && !b.is_unused(id)
-                if b.plan.is_named(id) && b.plan.has_uses[id] { out.push(.Assign { to: b.plan.variable[id], value: id }); written = true }
+                if b.plan.is_named(id) && b.plan.has_uses[id] { out.push(.One(.Assign { to: b.plan.variable[id], value: id })); written = true }
                 for k in b.plan.extras_of(id) {
-                    out.push(if written { .Second { to: b.plan.variable[k], value: k } } else { .Assign { to: b.plan.variable[k], value: k } })
+                    out.push(.One(if written { .Second { to: b.plan.variable[k], value: k } } else { .Assign { to: b.plan.variable[k], value: k } }))
                     written = true
                 }
-                if !written { out.push(.Eval(id)) }
+                if !written { out.push(.One(.Eval(id))) }
             }
             .Store { addr, value } => {
                 let local = local_at(b.f, addr)
-                if local == ir.NONE { out.push(.Store { addr: b.f.resolve(addr), value: b.f.resolve(value) }) }
-                else if !b.plan.is_stored.contains(Point { block, index: i.to_u32() }) { out.push(.Assign { to: b.plan.variable[local], value: b.f.resolve(value) }) }
+                if local == ir.NONE { out.push(.One(.Store { addr: b.f.resolve(addr), value: b.f.resolve(value) })) }
+                else if !b.plan.is_stored.contains(Point { block, index: i.to_u32() }) { out.push(.One(.Assign { to: b.plan.variable[local], value: b.f.resolve(value) })) }
             }
-            .Asm(text) => out.push(.Asm(text))
+            .Asm(text) => out.push(.One(.Asm(text)))
         }
     }
     b.compute_before(block, count.to_u32(), mut out)
@@ -288,7 +350,7 @@ pub fn Builder.opposite(mut b: Builder, cond: u32) -> u32 {
 ///
 /// They happen at once, so an assignment waits until nothing else needs its variable's old value.
 /// If they all wait on each other, one value goes through a temporary.
-priv fn Builder.copies(mut b: Builder, from: u32, to: u32, mut out: Vec<Tree>) {
+priv fn Builder.copies(mut b: Builder, from: u32, to: u32, mut out: Vec<Piece>) {
     let waiting: Vec<(u32, u32, u32)> = []
     for (phi, arg) in b.f.incoming(from, to) {
         let node = b.f.phis[phi].node
@@ -316,12 +378,12 @@ priv fn Builder.copies(mut b: Builder, from: u32, to: u32, mut out: Vec<Tree>) {
             let (target, arg, _) = waiting[first]
             let temporary = b.plan.variables.len().to_u32()
             b.plan.variables.push(Variable { members: [arg], bits: b.f.nodes[arg].bits })
-            out.push(.Assign { to: temporary, value: arg })
+            out.push(.One(.Assign { to: temporary, value: arg }))
             waiting[first] = (target, arg, temporary)
             continue
         }
         let (target, arg, temporary) = waiting[chosen]
-        out.push(if temporary != ir.NONE { .Move { to: target, from: temporary } } else { .Assign { to: target, value: arg } })
+        out.push(.One(if temporary != ir.NONE { .Move { to: target, from: temporary } } else { .Assign { to: target, value: arg } }))
         let _ = try waiting.remove(chosen)
     }
 }
@@ -361,25 +423,25 @@ priv fn Builder.brought_result(mut b: Builder, id: u32, from: u32, block: u32) -
 }
 
 /// Goes from one block to another: places the target here, falls through to it, or jumps.
-priv fn Builder.edge(mut b: Builder, from: u32, to: u32, next: u32, mut out: Vec<Tree>) {
+priv fn Builder.edge(mut b: Builder, from: u32, to: u32, next: u32, mut out: Vec<Piece>) {
     if b.returns[to] {
         let .Return { value, float, .. } = b.f.blocks[to].end else { return }
         let whole = if float == ir.NONE { b.f.resolve(value) } else if value == ir.NONE { b.f.resolve(float) } else { ir.NONE }
-        if b.brought_result(whole, from, to) is .Some(own) { out.push(.Return(own)); return }
+        if b.brought_result(whole, from, to) is .Some(own) { out.push(.One(.Return(own))); return }
         // An expression that contains merged values reads their variables.
         let is_expression = false
         for raw in [value, float] { let id = b.f.resolve(raw); if id != ir.NONE && !b.plan.is_named(id) && !b.f.nodes[id].is_fixed() { is_expression = true } }
         if is_expression { b.copies(from, to, mut out) }
         let id = b.returned(if is_expression { ir.NONE } else { from }, to)
-        out.push(.Return(id))
+        out.push(.One(.Return(id)))
         return
     }
     b.copies(from, to, mut out)
     if b.flow.idom[to] == from && b.flow.forward[to] == 1 && !b.held[to] && !b.placed[to] {
-        b.region(to, next, mut out)
+        b.tasks.push(.Region(to, next))
         return
     }
-    if to != next { out.push(b.jump(to)) }
+    if to != next { out.push(.One(b.jump(to))) }
 }
 
 /// Whether `block` stands for a jump in the source.
@@ -409,15 +471,15 @@ priv fn Builder.jump(b: Builder, to: u32) -> Tree {
     .Goto(to)
 }
 
-priv fn Builder.finish(mut b: Builder, block: u32, next: u32, mut out: Vec<Tree>) {
+priv fn Builder.finish(mut b: Builder, block: u32, next: u32, mut out: Vec<Piece>) {
     match b.f.blocks[block].end {
         .Jump(to) => {
             let target = to
             if !b.is_jump(block) || b.flow.idom[target] == block && !b.held[target] { b.edge(block, target, next, mut out); return }
-            if b.returns[target] { out.push(.Pin); b.edge(block, target, next, mut out); return }
+            if b.returns[target] { out.push(.One(.Pin)); b.edge(block, target, next, mut out); return }
             b.copies(block, target, mut out)
-            out.push(.Pin)
-            out.push(if b.is_plain_end(target) { .Return(ir.NONE) } else { b.jump(target) })
+            out.push(.One(.Pin))
+            out.push(.One(if b.is_plain_end(target) { .Return(ir.NONE) } else { b.jump(target) }))
         }
         .Branch { cond, yes, no } => {
             let c = b.f.resolve(cond)
@@ -428,24 +490,24 @@ priv fn Builder.finish(mut b: Builder, block: u32, next: u32, mut out: Vec<Tree>
                 let _ = std.mem.swap(mut first, mut second)
                 c = b.opposite(c)
             }
-            let left: Vec<Tree> = []
-            let right: Vec<Tree> = []
-            b.edge(block, first, next, mut left)
-            b.edge(block, second, next, mut right)
-            out.push(.If { cond: c, yes: left, no: right })
+            out.push(.If(c))
+            b.tasks.push(.Put(.EndIf))
+            b.tasks.push(.Edge { from: block, to: second, next })
+            b.tasks.push(.Put(.Else))
+            b.edge(block, first, next, mut out)
         }
-        .Return { .. } => { let id = b.returned(ir.NONE, block); out.push(.Return(id)) }
-        .Unknown(target) => out.push(.Unresolved(b.f.resolve(target)))
+        .Return { .. } => { let id = b.returned(ir.NONE, block); out.push(.One(.Return(id))) }
+        .Unknown(target) => out.push(.One(.Unresolved(b.f.resolve(target))))
         .Stop => {
             if out.is_empty() { return }
             let last = out.len() - 1
-            if out[last] is .Eval(id) { out[last] = .NoReturn(id) } else if out[last] is .Asm(text) { out[last] = .Trap(text) }
+            if out[last] is .One(.Eval(id)) { out[last] = .One(.NoReturn(id)) } else if out[last] is .One(.Asm(text)) { out[last] = .One(.Trap(text)) }
         }
         .Switch { .. } => ()
     }
 }
 
-priv fn Builder.switch_statement(mut b: Builder, block: u32, next: u32, merges: Vec<u32>, mut out: Vec<Tree>) {
+priv fn Builder.switch_statement(mut b: Builder, block: u32, next: u32, merges: Vec<u32>, mut out: Vec<Piece>) {
     let .Switch { value, cases, default } = b.f.blocks[block].end else { return }
     let tested = b.f.resolve(value)
     let otherwise = default
@@ -480,89 +542,116 @@ priv fn Builder.switch_statement(mut b: Builder, block: u32, next: u32, merges: 
     }
     for m in after { b.held[m] = true }
     b.frames.push(.Switch { follow: if !after.is_empty() { after[split] } else { next } })
-    let arms: Vec<Arm> = []
     let order = b.case_order(block, targets, merges)
-    for i in 0..targets.len() {
-        let t = if order.is_empty() { i } else { order[i] }
-        let to = targets[t].0
-        let body: Vec<Tree> = []
-        let mine = b.flow.idom[to] == block && !b.held[to] && !b.placed[to] && !b.returns[to]
-        if mine {
-            b.copies(block, to, mut body)
-            // A case may run into the next one if entering that one needs no assignments.
-            let below = if i + 1 == targets.len() { ir.NONE } else if order.is_empty() { targets[i + 1].0 } else { targets[order[i + 1]].0 }
-            let falls = below != ir.NONE && b.flow.idom[below] == block && !b.held[below] && !b.placed[below]
-                && !b.returns[below] && b.enters_freely(block, below)
-            b.region(to, if falls { below } else { ir.NONE }, mut body)
-        } else {
-            b.edge(block, to, ir.NONE, mut body)
-        }
-        let is_default = to == otherwise
-        if is_default && targets[t].1.len() == 0 && body.len() == 1 && body[0] is .Break { continue }
-        arms.push(Arm { values: std.mem.take(mut targets[t].1), is_default, body })
-    }
+    out.push(.Switch(tested))
+    b.tasks.push(.EndSwitch { start: out.len(), otherwise, next, after: after.clone(), split })
     // The earlier tails are only reachable by branch, never by dispatch.
     // Place them before the closing brace so a break skips them. Like the
     // other cases, they must still jump to any non-adjacent successor.
     if split > 0 {
-        let tail: Vec<Tree> = []
-        for i in 0..split {
-            b.held[after[i]] = false
-            b.region(after[i], after[i + 1], mut tail)
+        for k in 0..split {
+            let i = split - 1 - k
+            b.tasks.push(.Region(after[i], after[i + 1]))
+            b.tasks.push(.Release(after[i]))
         }
-        arms.push(Arm { values: [], is_default: false, body: tail })
+        b.tasks.push(.Put(.Case { values: [], is_default: false }))
     }
+    for i in 0..targets.len() { b.tasks.push(.Case(targets.len() - 1 - i)) }
+    b.switches.push(Dispatch { block, otherwise, targets, order })
+}
+
+/// Starts case `i` of the innermost switch.
+priv fn Builder.switch_case(mut b: Builder, i: u64, mut out: Vec<Piece>) {
+    let s = b.switches.len() - 1
+    let block = b.switches[s].block
+    let count = b.switches[s].targets.len()
+    let t = if b.switches[s].order.is_empty() { i } else { b.switches[s].order[i] }
+    let to = b.switches[s].targets[t].0
+    // A case may run into the next one if entering that one needs no assignments.
+    let below = if i + 1 == count { ir.NONE } else if b.switches[s].order.is_empty() { b.switches[s].targets[i + 1].0 } else { b.switches[s].targets[b.switches[s].order[i + 1]].0 }
+    let values = std.mem.take(mut b.switches[s].targets[t].1)
+    let is_default = to == b.switches[s].otherwise
+    if is_default && values.is_empty() { b.tasks.push(.EndDefault(out.len())) }
+    out.push(.Case { values, is_default })
+    if b.flow.idom[to] == block && !b.held[to] && !b.placed[to] && !b.returns[to] {
+        b.copies(block, to, mut out)
+        let falls = below != ir.NONE && b.flow.idom[below] == block && !b.held[below] && !b.placed[below]
+            && !b.returns[below] && b.enters_freely(block, below)
+        b.tasks.push(.Region(to, if falls { below } else { ir.NONE }))
+    } else {
+        b.edge(block, to, ir.NONE, mut out)
+    }
+}
+
+/// Ends the innermost switch, which starts at `start`, and goes on with the blocks after it.
+priv fn Builder.end_switch(mut b: Builder, start: u64, otherwise: u32, next: u32, after: Vec<u32>, split: u64, mut out: Vec<Piece>) {
+    let _ = try b.switches.pop()
     b.frames.truncate(b.frames.len() - 1)
     // At a loop latch, finishing the switch is the same as continuing the
     // loop. This frees `break` for cases sharing a different exit.
     let exit = if after.is_empty() && otherwise != ir.NONE && !b.frames.is_empty()
         && b.frames[b.frames.len() - 1] is .Loop { header, .. } && header == next {
-        b.switch_escape(mut arms)
+        b.switch_escape(mut out, start)
     } else { ir.NONE }
-    out.push(.Switch { value: tested, arms })
-    if exit != ir.NONE { out.push(b.jump(exit)) }
+    out.push(.EndSwitch)
+    if exit != ir.NONE { out.push(.One(b.jump(exit))) }
     for m in after { b.held[m] = false }
-    for k in split..after.len() {
-        let below = if k + 1 < after.len() { after[k + 1] } else { next }
-        b.region(after[k], below, mut out)
-    }
+    b.place_later(after[split..after.len()], next, false)
 }
 
-priv fn Builder.switch_escape(b: Builder, mut arms: Vec<Arm>) -> u32 {
-    // Do not redirect the implicit default or a fallthrough at the end.
-    if arms.is_empty() || !jumps(arms[arms.len() - 1].body) { return ir.NONE }
+/// Has the cases of the switch that starts at `start` and ends with `out` leave it with `break` for the place outside that most of
+/// them go to, if they never get to its end otherwise. Returns that place.
+priv fn Builder.switch_escape(b: Builder, mut out: Vec<Piece>, start: u64) -> u32 {
     let counts: Map<u32, u64> = Map.new()
     let has_default = false
-    for a in arms {
-        if a.is_default { has_default = true }
-        find_gotos(a.body, false, mut counts)
+    // The pieces that are in no other loop or switch: `break` means something else there.
+    let own: Vec<u64> = []
+    let others: u64 = 0
+    // Whether the first path of each `if` around a piece jumps, and whether what was last does.
+    let first: Vec<bool> = []
+    let leaves = false
+    for i in start..out.len() {
+        match out[i] {
+            .One(t) => {
+                leaves = t.is_jump()
+                if others > 0 { continue }
+                own.push(i)
+                if t is .Goto(to) { counts.insert(to, (counts.get_cloned(to) ?? 0) + 1) }
+            }
+            .If(_) => { first.push(false); leaves = false }
+            .Else => { let last = first.len() - 1; first[last] = leaves; leaves = false }
+            .EndIf => leaves = ((try first.pop()).ok() ?? false) && leaves
+            .Loop(_) | .Switch(_) => { others += 1; leaves = false }
+            .EndLoop | .EndSwitch => { others -= 1; leaves = false }
+            .Case { is_default, .. } => { if others == 0 && is_default { has_default = true }; leaves = false }
+        }
     }
-    if !has_default { return ir.NONE }
+    // Do not redirect the implicit default or a fallthrough at the end.
+    if !leaves || !has_default { return ir.NONE }
     let best = ir.NONE
     let most: u64 = 1
     counts.for_each { to, n =>
         if b.held[to] && n > most { best = to; most = n }
     }
-    if best != ir.NONE {
-        for a in mut arms { let _ = bind_breaks(mut a.body, best, true) }
+    if best == ir.NONE { return best }
+    for i in own {
+        if out[i] is .One(.Goto(to)) && to == best { out[i] = .One(.Break) } else if out[i] is .One(.Break) { out[i] = .One(.Continue) }
     }
     best
 }
 
 /// Only if-statements inherit the current break target. In particular, a
 /// jump from a nested switch to the outer loop's end must stay a jump.
-priv fn bind_breaks(mut list: Vec<Tree>, to: u32, repeat: bool) -> u64 {
+priv fn bind_breaks(mut list: Vec<Tree>, to: u32) -> u64 {
     let removed: u64 = 0
     for i in 0..list.len() {
         if list[i] is .Goto(dest) && dest == to {
             list[i] = .Break
             removed += 1
-        } else if repeat && list[i] is .Break {
-            list[i] = .Continue
         } else if list[i] is .If { .. } {
             let .If { cond, yes, no } = std.mem.replace(mut list[i], Tree.Break) else { continue }
-            removed += bind_breaks(mut yes, to, repeat)
-            removed += bind_breaks(mut no, to, repeat)
+            removed += bind_breaks(mut yes, to)
+            removed += bind_breaks(mut no, to)
             list[i] = .If { cond, yes, no }
         }
     }
@@ -819,12 +908,33 @@ priv fn Builder.enters_when(mut b: Builder, index: u32, cond: u32) -> Option<u32
         at_top.insert(next, node)
         for (other, first) in firsts { if other == phi { at_entry.insert(next, first) } }
     }
+    let known = b.made_of(cond, index, at_top)
     let Some(top) = b.substitute(index, cond, mut at_top) else { return .None }
+    // Building it again can take a value apart that has a variable. The loop may have changed what that was computed from.
+    let needed = b.made_of(top, ir.NONE, Map.new())
+    for x in needed.items_view() { if !known.contains(x) { return .None } }
     let sizes: Map<u32, u64> = Map.new()
     if b.text_size(top, mut sizes) > LONGEST_TEST { return .None }
     let Some(entry) = b.substitute(index, cond, mut at_entry) else { return .None }
     if b.f.is_const(entry, 1) || b.is_known(entry, outside, header) { return .Some(top) }
     .None
+}
+
+/// The values that the expression for `id` needs: those with a variable, loads and calls. For the test at the end of loop
+/// `index`, that is what it needs at the start of a round: what the loop computes counts as what it is made of, and
+/// `at_top` has the values for the next round and what they are at its start.
+priv fn Builder.made_of(b: Builder, id: u32, index: u32, at_top: Map<u32, u32>) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [id]
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = b.f.resolve(raw)
+        if !seen.insert(at) { continue }
+        if at_top.get_cloned(at) is .Some(phi) { out.insert(phi); continue }
+        let is_own = index != ir.NONE && b.plan.place.get_cloned(at) is .Some(block) && b.flow.has(index.to_u64(), block)
+        if !b.f.nodes[at].op.is_pure() || (b.plan.is_named(at) && !is_own) { out.insert(at) } else { work.append_move(b.f.operands(at)) }
+    }
+    out
 }
 
 /// The most operations in a test that moves to the start of its loop. It is written without the
@@ -851,7 +961,7 @@ priv fn Builder.substitute(mut b: Builder, index: u32, id: u32, mut with: Map<u3
     match n.op {
         .Const | .Address | .Input | .Frame | .Canary | .Weak => return .Some(at)
         .Phi => return if b.flow.has(index.to_u64(), b.f.phis[n.imm].block) { .None } else { .Some(at) }
-        .Load | .Call | .CallExtra | .Undef => {
+        .Load | .Call | .CallExtra | .Undef | .Unknown => {
             // Fine if it was computed before the loop.
             for block in 0..b.f.blocks.len() {
                 if !b.flow.has(index.to_u64(), block.to_u32()) { continue }
@@ -916,42 +1026,39 @@ priv fn Builder.implies(b: Builder, fact: u32, cond: u32) -> bool {
     false
 }
 
+/// Whether control goes somewhere else after this statement, which has no others in it.
+priv fn Tree.is_jump(t: Tree) -> bool {
+    match t { .Return(_) | .NoReturn(_) | .Trap(_) | .Break | .Continue | .Goto(_) | .Unresolved(_) => true, _ => false }
+}
+
 /// Whether control never runs past the end of `list`.
 priv fn jumps(list: Vec<Tree>) -> bool {
     if list.len() == 0 { return false }
     match list[list.len() - 1] {
-        .Return(_) | .NoReturn(_) | .Trap(_) | .Break | .Continue | .Goto(_) | .Unresolved(_) => true
         .If { yes, no, .. } => jumps(yes) && jumps(no)
-        _ => false
+        last => last.is_jump()
     }
 }
 
 /// Consecutive labels and the end of either arm of an if inherit the same
 /// continuation. A loop or case boundary does not. Never copy an effect
 /// here: anything more than a name or a literal stays at the shared label.
-priv fn Builder.return_labels(mut b: Builder, list: Vec<Tree>, next: Option<u32>) {
-    let terminal = next
-    for i in 0..list.len() {
-        match list[list.len() - 1 - i] {
-            .Return(id) => {
-                terminal = if b.is_repeatable(id) { .Some(id) } else { .None }
-            }
-            .Label(to) => {
+priv fn Builder.return_labels(mut b: Builder, pieces: Vec<Piece>) {
+    let terminal = Option<u32>.None
+    // What follows each `if` around a piece.
+    let after: Vec<Option<u32>> = []
+    for i in 0..pieces.len() {
+        match pieces[pieces.len() - 1 - i] {
+            .One(.Return(id)) => terminal = if b.is_repeatable(id) { .Some(id) } else { .None }
+            .One(.Label(to)) => {
                 if terminal is .Some(id) && b.pending.contains(to) {
                     b.tails.insert(to, id)
                     b.pending.remove(to)
                 }
             }
-            .If { yes, no, .. } => {
-                b.return_labels(yes, terminal)
-                b.return_labels(no, terminal)
-                terminal = .None
-            }
-            .Loop { body, .. } => { b.return_labels(body, .None); terminal = .None }
-            .Switch { arms, .. } => {
-                for a in arms { b.return_labels(a.body, .None) }
-                terminal = .None
-            }
+            .EndIf => after.push(terminal)
+            .Else => terminal = after[after.len() - 1]
+            .If(_) => { let _ = try after.pop(); terminal = .None }
             _ => terminal = .None
         }
     }
@@ -966,14 +1073,17 @@ priv fn Builder.merge_exit(mut b: Builder, exit: Tree) {
     if exit is .Goto(to) { b.consume(to) }
 }
 
-/// Simplifies `if` statements and loops throughout `list`.
-priv fn Builder.shape(mut b: Builder, move list: Vec<Tree>) -> Vec<Tree> {
+/// The statements that `pieces` stand for, with simpler `if` statements and loops.
+priv fn Builder.shape(mut b: Builder, move pieces: Vec<Piece>) -> Vec<Tree> {
     let out: Vec<Tree> = []
-    for t in move list {
-        match move t {
-            .If { cond, yes, no } => {
-                let yes = b.shape(move yes)
-                let no = b.shape(move no)
+    let around: Vec<Around> = []
+    for p in move pieces {
+        match move p {
+            .If(id) | .Loop(id) | .Switch(id) => around.push(Around { id, before: std.mem.take(mut out), yes: [], arms: [] })
+            .Else => { let last = around.len() - 1; around[last].yes = std.mem.take(mut out) }
+            .EndIf => {
+                let Some(Around { id: cond, before, yes, .. }) = (try around.pop()).ok() else { continue }
+                let no = std.mem.replace(mut out, before)
                 // A compiler can copy a loop's latch into both arms of a branch. Compare the
                 // variables after coalescing, not the SSA names from the different paths.
                 if !yes.is_empty() && !no.is_empty() && b.shared_exit(yes[yes.len() - 1], no[no.len() - 1]) {
@@ -986,30 +1096,50 @@ priv fn Builder.shape(mut b: Builder, move list: Vec<Tree>) -> Vec<Tree> {
                     b.push_if(cond, move yes, move no, mut out)
                 }
             }
-            .Loop { index, body, .. } => {
-                let body = b.shape(move body)
+            .EndLoop => {
+                let Some(Around { id: index, before, .. }) = (try around.pop()).ok() else { continue }
+                let body = std.mem.replace(mut out, before)
                 b.push_loop(index, move body, mut out)
             }
-            .Switch { value, arms } => {
-                let made: Vec<Arm> = []
-                for a in move arms {
-                    let Arm { values, is_default, body } = move a
-                    made.push(Arm { values, is_default, body: b.shape(move body) })
-                }
-                out.push(.Switch { value, arms: made })
+            .Case { values, is_default } => {
+                let last = around.len() - 1
+                around[last].end_arm(std.mem.take(mut out))
+                around[last].arms.push(Arm { values, is_default, body: [] })
+            }
+            .EndSwitch => {
+                let Some(statement) = (try around.pop()).ok() else { continue }
+                statement.end_arm(std.mem.take(mut out))
+                let Around { id: value, before, arms, .. } = move statement
+                out = before
+                out.push(.Switch { value, arms })
                 share_switch_exit(mut out, .None)
             }
-            .Label(to) => if b.pending.contains(to) {
-                b.close_join(to, mut out)
-                if b.pending.contains(to) { out.push(.Label(to)) }
+            .One(t) => match move t {
+                .Label(to) => if b.pending.contains(to) {
+                    b.close_join(to, mut out)
+                    if b.pending.contains(to) { out.push(.Label(to)) }
+                }
+                .Goto(to) => if b.tails.get_cloned(to) is .Some(id) { out.push(.Return(id)) } else { out.push(.Goto(to)) }
+                .Return(id) => if !jumps(out) { share_switch_exit(mut out, .Some(id)); out.push(.Return(id)) }
+                other => out.push(other)
             }
-            .Goto(to) => if b.tails.get_cloned(to) is .Some(id) { out.push(.Return(id)) } else { out.push(.Goto(to)) }
-            .Return(id) => if !jumps(out) { share_switch_exit(mut out, .Some(id)); out.push(.Return(id)) }
-            other => out.push(other)
         }
     }
     out
 }
+
+/// A statement that `shape` is in, and what it has of it so far.
+priv struct Around {
+    /// The condition, the loop or the value that a switch tests.
+    id: u32
+    /// The statements before it.
+    before: Vec<Tree>
+    yes: Vec<Tree>
+    arms: Vec<Arm>
+}
+
+/// `body` is what the newest case has in it.
+priv fn Around.end_arm(mut a: Around, move body: Vec<Tree>) { if !a.arms.is_empty() { let last = a.arms.len() - 1; a.arms[last].body = body } }
 
 /// If every `return` in the switch at the end of `list` is the same one, it can come after the switch
 /// just once. `next` is the return that follows already. Without one, nothing may reach the end of the
@@ -1093,7 +1223,7 @@ priv fn Builder.close_join(mut b: Builder, to: u32, mut out: Vec<Tree>) {
         }
         if at + 1 == out.len() && out[at] is .Loop { .. } {
             let .Loop { check, cond, index, guard, init, step, body } = std.mem.replace(mut out[at], Tree.Break) else { return }
-            let count = bind_breaks(mut body, to, false)
+            let count = bind_breaks(mut body, to)
             for _ in 0..count { b.consume(to) }
             out[at] = .Loop { check, cond, index, guard, init, step, body }
             continue
@@ -1205,7 +1335,7 @@ pub fn Builder.push_if(mut b: Builder, test_node: u32, move left: Vec<Tree>, mov
     // A branch that leaves needs no `else`, and the shorter one reads best up front.
     let leaves = jumps(yes)
     let stops = !yes.is_empty() && yes[yes.len() - 1] is .NoReturn(_)
-    let is_better = if b.f.is_plain { no.len() > 0 && no[0] is .Pin && !(yes.len() > 0 && yes[0] is .Pin) } else { !stops && jumps(no) && (no[no.len() - 1] is .NoReturn(_) || size_of(no) < size_of(yes)) }
+    let is_better = if b.f.is_plain { no.len() > 0 && no[0] is .Pin && !(yes.len() > 0 && yes[0] is .Pin) } else { !stops && jumps(no) && (no[no.len() - 1] is .NoReturn(_) || is_shorter(no, yes)) }
     if jumps(no) && (!leaves || is_better) {
         let _ = std.mem.swap(mut yes, mut no)
         cond = b.opposite(cond)
@@ -1248,28 +1378,31 @@ priv fn Builder.observable_test(b: Builder, id: u32) -> bool {
     false
 }
 
-priv fn size_of(list: Vec<Tree>) -> u64 {
+/// Whether `x` has fewer statements than `y`. This looks at no more of the longer one than it has to: in a long row of tests, that one is
+/// all the rest of the function each time.
+priv fn is_shorter(x: Vec<Tree>, y: Vec<Tree>) -> bool {
+    let most: u64 = 16
+    loop {
+        let a = size_of(x, most)
+        let b = size_of(y, most)
+        if a < most || b < most { return a < b }
+        most *= 4
+    }
+}
+
+/// How many statements there are, or some number from `most` on if there are that many.
+priv fn size_of(list: Vec<Tree>, most: u64) -> u64 {
     let total: u64 = 0
     for t in list {
+        if total >= most { break }
+        let left = most - total
         total += match t {
             .Label(_) | .Pin => 0
-            .If { yes, no, .. } => 1 + size_of(yes) + size_of(no)
-            .Loop { body, .. } => 1 + size_of(body)
-            .Switch { arms, .. } => { let n: u64 = 1; for a in arms { n += size_of(a.body) }; n }
+            .If { yes, no, .. } => 1 + size_of(yes, left) + size_of(no, left)
+            .Loop { body, .. } => 1 + size_of(body, left)
+            .Switch { arms, .. } => { let n: u64 = 1; for a in arms { if n < left { n += size_of(a.body, left - n) } }; n }
             _ => 1
         }
     }
     total
-}
-
-priv fn find_gotos(list: Vec<Tree>, nested: bool, mut out: Map<u32, u64>) {
-    for t in list {
-        match t {
-            .Goto(to) => { out.insert(to, (out.get_cloned(to) ?? 0) + 1) }
-            .If { yes, no, .. } => { find_gotos(yes, nested, mut out); find_gotos(no, nested, mut out) }
-            .Loop { body, .. } if nested => find_gotos(body, true, mut out)
-            .Switch { arms, .. } if nested => for a in arms { find_gotos(a.body, true, mut out) }
-            _ => ()
-        }
-    }
 }
