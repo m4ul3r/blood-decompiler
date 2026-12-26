@@ -175,10 +175,11 @@ priv fn Lifter.stored_on_entry(l: Lifter) -> (u64, u64) {
         let seen: Set<u32> = Set.new()
         let held: u64 = 0
         while (try work.pop()).ok() is .Some(raw) {
-            let id = l.f.resolve(raw)
+            // A loop can seem to start again behind a call that never returns. When the other way in carries a
+            // stack address, dropping a trivial phi discards the incoming register. The store still saves it.
+            let id = if l.f.nodes[raw].op == .Phi { raw } else { l.f.resolve(raw) }
             let n = l.f.nodes[id]
             if n.op == .Input && n.imm < 64 { held |= 1u64 << n.imm }
-            // Behind a call that never returns, in a loop, the register seems to have what the last round left there.
             if n.op == .Phi && seen.insert(id) { for a in l.f.phis[n.imm].args { work.push(a) } }
         }
         held &= l.convention.preserved
@@ -189,18 +190,97 @@ priv fn Lifter.stored_on_entry(l: Lifter) -> (u64, u64) {
     out
 }
 
-/// What the function that a call goes to does not give back. See `abi.Signature.clobbered`.
-priv fn World.clobbered_by(w: World, c: ir.Call) -> u64 { if c.callee is .Direct(to) && w.found.get_view(to) is .Some(s) { s.clobbered } else { 0 } }
+/// The preserved registers changed by the calls of a block. On the first walk, only go on where
+/// the code shows that those calls can return.
+priv fn Lifter.past_calls(l: Lifter, w: World, b: u32, block: cfg.Block, certain: bool) -> Option<u64> {
+    // An error path can fall through into another block or straight into a return. Work after a
+    // call in the same block shows there is a continuation, even if the call is through a pointer.
+    let count = block.count()
+    let last = if block.exit is .Next(_) | .Guarded { .. } { block.last_addr() }
+        else if count < 2 { block.start }
+        else if block.words.len() > 0 { block.words[count - 2].addr }
+        else { block.insns[count - 2].addr }
+    let written: u64 = 0
+    for s in l.f.blocks[b].stmts {
+        let .Call(id) = s else { continue }
+        let call: view ir.Call = l.f.calls[l.f.node(id).call_index()]
+        // A callee known to leave such a result has a returning path of its own. Recursion
+        // can take the function's other way back.
+        if call.clobbered != 0 { written |= call.clobbered; continue }
+        if !certain || call.addr < last || call.is_quiet || call.callee is .Helper(_) { continue }
+        // A tail jump hands the register on as it is. There is no fallthrough to doubt.
+        if call.addr == block.last_addr() && block.exit is .Tail(_) | .Indirect { continue }
+        let .Direct(to) = call.callee else { return .None }
+        if to == l.f.blocks[0].addr || w.table_signature(to).is_some() { continue }
+        // One way back is enough. A write barrier, for example, need not call out on every path.
+        let .Some(done) = w.finished.get_view(to) else { return .None }
+        if done.lifted.is_open || !w.returns(done.lifted) { return .None }
+    }
+    .Some(written)
+}
+
+/// If a certain path keeps a register, an apparent return behind an unknown call is weak evidence
+/// against it: the call can be an error handler. But if *every* return is behind such a call, the
+/// call is no evidence that the function keeps the register either.
+priv fn Lifter.changed_on_return(l: Lifter, w: World, g: cfg.Graph, j: Jumps, suspect: u64) -> u64 {
+    if !l.f.calls.is_empty() && l.returning_paths(w, g, j, suspect, true) is .Some(changed) { return changed }
+    if j.guessed_tables.is_empty() { suspect } else { l.returning_paths(w, g, j, suspect, false) ?? 0 }
+}
+
+/// Which registers a way back to the caller changes, or `None` if no such path was found.
+priv fn Lifter.returning_paths(l: Lifter, w: World, g: cfg.Graph, j: Jumps, suspect: u64, certain: bool) -> Option<u64> {
+    // A table whose length is a guess can reach well into the next function. Its local cases
+    // still count: for a switch on a tag there need not be a range check at all.
+    let size = if !j.guessed_tables.is_empty() && w.image.function_at(g.entry) is .Some(f) { f.size } else { std.u64.MAX }
+    // Only general registers have bits here. MAX means that no path has reached this block yet.
+    let before = Vec.filled(l.f.blocks.len(), std.u64.MAX)
+    before[0] = 0
+    let work: Vec<u32> = [0]
+    let out = Option<u64>.None
+    while (try work.pop()).ok() is .Some(b) {
+        let changed = before[b]
+        if b != 0 {
+            let block: view cfg.Block = g.blocks[b - 1]
+            if size != std.u64.MAX && block.start.wrapping_sub(g.entry) >= size { continue }
+            let .Some(written) = l.past_calls(w, b, block, certain) else { continue }
+            for i in block.words { written |= i.written().to_u64() }
+            for i in block.insns { written |= written_registers(w.tables, i) }
+            written &= suspect
+            // A different path may only write the register to restore it.
+            for r in 0..l.convention.registers {
+                let bit = 1u64 << r
+                if written & bit == 0 { continue }
+                changed &= ~bit
+                if l.leaves_in(b, r) is .Some(id) && l.is_changed(r, false, [id]) { changed |= bit }
+            }
+        }
+        if l.f.blocks[b].end is .Return { .. } {
+            out = .Some((out ?? 0) | changed)
+            if out == .Some(suspect) { break }
+        }
+        for to in l.f.blocks[b].end.targets() {
+            if before[to] == std.u64.MAX { before[to] = 0 }
+            else if changed & ~before[to] == 0 { continue }
+            before[to] |= changed
+            work.push(to)
+        }
+    }
+    out
+}
 
 /// Does a return leave a new value in `r`? Look at the surviving returns, not every write (or even every
 /// original exit). A reload from a stack slot that could not be promoted may be a restore as well. If the function `keeps` what
 /// the register held somewhere else, any reload may be: a switch to another context saves the registers in a structure and loads
 /// those of the other one, so for its caller they are as they were.
-priv fn Lifter.changes_preserved(l: Lifter, w: World, r: u32, keeps: bool) -> bool {
+priv fn Lifter.changes_preserved(l: Lifter, r: u32, keeps: bool) -> bool {
     let work: Vec<u32> = []
     for b in 0..l.f.blocks.len() {
         if l.f.blocks[b].end is .Return { .. } && l.leaves_in(b.to_u32(), r) is .Some(id) { work.push(id) }
     }
+    l.is_changed(r, keeps, move work)
+}
+
+priv fn Lifter.is_changed(l: Lifter, r: u32, keeps: bool, move work: Vec<u32>) -> bool {
     let seen: Set<u32> = Set.new()
     while (try work.pop()).ok() is .Some(raw) {
         let id = l.f.resolve(raw)
@@ -213,7 +293,7 @@ priv fn Lifter.changes_preserved(l: Lifter, w: World, r: u32, keeps: bool) -> bo
             .Load if keeps || l.f.node(n.a).op == .Frame || l.popped.contains(id) => ()
             // Another preserved register that a callee has changed counts, too. Otherwise the answer for functions that call each
             // other goes back and forth.
-            .Undef | .Unknown => if n.left_by() is .Some((left, call)) && left < l.convention.registers && (w.clobbered_by(l.f.calls[call]) >> left) & 1 != 0 { return true }
+            .Undef | .Unknown => if n.left_by() is .Some((left, call)) && left < l.convention.registers && (l.f.calls[call].clobbered >> left) & 1 != 0 { return true }
             _ => return true
         }
     }
@@ -222,24 +302,29 @@ priv fn Lifter.changes_preserved(l: Lifter, w: World, r: u32, keeps: bool) -> bo
 
 /// Assembly can hand back a result in a register that C callers expect to survive a call. The link
 /// register is different: `bl` itself sets it, and its value after a call is already unknown.
-priv fn Lifter.note_clobbers(l: Lifter, w: World, kept: Vec<u32>, mut problems: Vec<diagnostic.Problem>) -> u64 {
+priv fn Lifter.note_clobbers(l: Lifter, w: World, g: cfg.Graph, j: Jumps, kept: Vec<u32>, mut problems: Vec<diagnostic.Problem>) -> u64 {
     let c = l.convention
     let written = l.survey.written
     // What a callee does not give back, this one does not either.
-    for k in l.f.calls { written |= w.clobbered_by(k) }
+    for k in l.f.calls { written |= k.clobbered }
     let candidates = c.preserved & written
     if c.is_narrow() || candidates == 0 || l.exits.is_empty() { return 0 }
     let changed: u64 = 0
     let stored = Option<(u64, u64)>.None
     for r in 0..c.registers {
         let bit = 1u64 << r
-        if candidates & bit == 0 || c.link() == .Some(r) || kept.contains(r) || !l.changes_preserved(w, r, false) { continue }
+        if candidates & bit == 0 || c.link() == .Some(r) || kept.contains(r) || !l.changes_preserved(r, false) { continue }
         let (saved, elsewhere) = stored ?? l.stored_on_entry()
         stored = .Some((saved, elsewhere))
         // What saves a register knows the convention. A path that seems to return without the reload goes through a call that
         // nobody knows to never return.
-        if saved & bit != 0 || (elsewhere & bit != 0 && !l.changes_preserved(w, r, true)) { continue }
+        if saved & bit != 0 || (elsewhere & bit != 0 && !l.changes_preserved(r, true)) { continue }
         changed |= bit
+    }
+    if changed == 0 { return 0 }
+    changed = l.changed_on_return(w, g, j, changed)
+    for r in 0..c.registers {
+        if (changed >> r) & 1 == 0 { continue }
         let name = if c.style == .Aapcs64 { "x$r" } else { x86.gpr_name(r.to_u8(), 8) }
         problems.push(diagnostic.at(.AmbiguousResult, l.f.blocks[0].addr, "this can return without restoring $name, a preserved register; any result in $name is not shown"))
     }
@@ -1120,7 +1205,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         }
         // Keep warnings about overwritten registers before turning a foreign `ret` into a jump.
         let kept = if is_whole { kept_registers(l) } else { [] }
-        let clobbered = if is_whole && !w.is_go { l.note_clobbers(w, kept, mut problems) } else { 0 }
+        let clobbered = if is_whole && !w.is_go { l.note_clobbers(w, g, j, kept, mut problems) } else { 0 }
         // One that has kept the place of its own stack comes back like any other function.
         let resumes = l.switches_stack(true) && l.resumes(g)
         // The record supplies the registers that callers rely on, too, as it did when it was filled.
