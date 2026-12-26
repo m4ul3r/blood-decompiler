@@ -162,11 +162,15 @@ int32_t uses_mixer(int32_t x, int32_t y, uint8_t k) {
 //@ i32 loops_makers i32 u8
 int32_t loops_makers(int32_t x, uint8_t n) { int32_t sum = 0; for (int32_t k = 0; k < (n & 15); k++) { struct words w = makers[k & 1](x, sum); sum = adder(sum, w.a ^ w.c); } return sum; }
 
-// One word that a function of another kind takes off the stack.
+// One word that a function of another kind takes off the stack, and functions whose source chooses the registers.
 #ifdef __i386__
 #define TAKES_ALL __attribute__((stdcall))
+#define FIRST_TWO __attribute__((fastcall))
+#define FIRST_THREE __attribute__((regparm(3)))
 #else
 #define TAKES_ALL
+#define FIRST_TWO
+#define FIRST_THREE
 #endif
 APART TAKES_ALL int32_t triples(int32_t x) { return x * 3 + 1; }
 //@ i32 uses_triples i32
@@ -264,3 +268,9 @@ static __attribute__((noinline)) int32_t hands_on_two(int32_t a, int32_t b) { re
 static __attribute__((noinline)) int32_t hands_on_twice(int32_t a, int32_t b) { return adds_up(3, 9, b, b) + adds_up(1, a) + a; }
 //@ i32 pushes_registers i32 i32
 int32_t pushes_registers(int32_t a, int32_t b) { return hands_on_two(b, a) - hands_on_two(a, 7) + hands_on_twice(a + 1, b) - hands_on_twice(b, 3); }
+
+// The same in functions that others can call, where the source has chosen the registers.
+__attribute__((noinline)) FIRST_TWO int32_t hands_on_fast(int32_t a, int32_t b, int32_t c) { return adds_up(3, a, b, c) + 1; }
+__attribute__((noinline)) FIRST_THREE int32_t hands_on_last(int32_t a, int32_t b, int32_t c) { return adds_up(2, c, b) + adds_up(1, 4); }
+//@ i32 uses_chosen_registers i32 i32
+int32_t uses_chosen_registers(int32_t a, int32_t b) { return hands_on_fast(a, b + 1, 9) - hands_on_last(b, a, b + 2); }
