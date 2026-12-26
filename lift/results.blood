@@ -43,10 +43,9 @@ fn World.decide_result(w: World, lifted: Lifted, place: u64) -> Shape {
     } else if !kind.is_float() && w.float_results.get_cloned(entry) is .Some(float) { kind = float }
     if kind == .Int && !w.convention.is_narrow() {
         let is_wide = w.wide_results.contains(entry)
-        let keep_upper = w.is_exact || (w.image.machine == .X86 && (is_wide || !w.callers.contains(entry)) && int.chooses_low_word(lifted.f))
+        let keep_upper = w.is_exact || (int.cuts_calculation && (is_wide || !w.callers.contains(entry)))
         let (can_be_set, is_own) = if keep_upper || is_wide { lifted.f.upper_result(entry) } else { (false, false) }
-        // Writing `eax` clears the upper half of `rax`, and some caller relies on that. It may also be
-        // outside of this file.
+        // Writing `eax` or `w0` clears the upper half, and some caller may rely on that, even outside this file.
         if is_own { kind = .Long } else if keep_upper && !can_be_set && w.label(entry) != "main" { kind = .Ulong } else if is_wide { kind = .Uint }
     }
     let pair = w.has_second(lifted, kind)
@@ -852,29 +851,7 @@ priv fn World.are_single(w: World, f: ir.Func, values: Vec<Vec<u32>>, from: u64,
     if is_shown { .Some(true) } else { .None }
 }
 
-/// One path returns the low word of a wide calculation, another computes with just that word. An `int` return
-/// lets the compiler omit the truncation on the first path and return the original upper bits instead of zeros.
-/// `values` has the alternatives without their casts, whether they met at a select, a phi or separate returns.
-priv fn Candidate.chooses_low_word(c: Candidate, f: ir.Func) -> bool {
-    if c.values.len() < 2 { return false }
-    for id in c.values {
-        let n = f.nodes[id]
-        if n.bits != 32 { continue }
-        for k in 0..2 {
-            let arg = if k == 0 { n.a } else { n.b }
-            if arg == ir.NONE { continue }
-            let cut = f.node(arg)
-            if cut.op != .Trunc || cut.bits != 32 { continue }
-            let at = f.resolve(cut.a)
-            let wide = f.nodes[at]
-            if wide.bits != 64 || !(is_calculation(wide.op) || wide.op == .Sar || wide.op == .Shr || wide.op == .Shl) { continue }
-            if c.values.contains(at) && f.possible_bits(at, 6) >> 32 != 0 { return true }
-        }
-    }
-    false
-}
-
-/// Whether the upper half of `rax` can have anything but zeros when the function at `entry` returns, and whether it
+/// Whether the upper half of the result register can have anything but zeros when the function at `entry` returns, and whether it
 /// put that there itself. What it returns from calls to itself says nothing.
 priv fn ir.Func.upper_result(f: ir.Func, entry: u64) -> (bool, bool) {
     let work: Vec<u32> = []
@@ -1038,6 +1015,8 @@ priv struct Candidate {
     ends_empty: bool
     /// What the function returns if it gives back its first argument, which can be in the same register.
     own: abi.Kind
+    /// A leaf with stores tests a scalar argument that reaches every return intact.
+    keeps_scalar: bool = false
     /// Nothing but the return depends on some value, or on any value. Constants are shared, so
     /// their other uses do not count against them.
     any_dedicated: bool
@@ -1050,6 +1029,9 @@ priv struct Candidate {
     computed: bool
     /// A call returned one of the values, and this function has no use for it.
     passed_on: bool
+    /// Some path returns just the low word of a wide calculation. An `int` return would let the compiler
+    /// omit the truncation and leave the original high bits in the result register.
+    cuts_calculation: bool = false
     /// The values that reach the returns, without their widening, and those of them that fit.
     found: Vec<u32>
     values: Vec<u32>
@@ -1085,7 +1067,9 @@ priv fn World.result_kind(w: World, lifted: Lifted, has_callers: bool, int: Cand
     // A function can return its first argument by leaving it alone. Whether that is meant does not show, so output
     // that has to compile says it, unless there can be a number in the other register. One that has another use as well
     // can still be the result, but not if a second word comes after the argument.
-    let given: abi.Kind = if w.is_exact && is_shared && int.kind == .Void && (lifted.used > 0 || !has_callers) { int.own } else { .Void }
+    let given: abi.Kind = if w.is_exact && is_shared && int.kind == .Void && (lifted.used > 0 || !has_callers) { int.own }
+        else if int.keeps_scalar && !has_callers { w.convention.word_kind() }
+        else { .Void }
     let goes_on = lifted.leaves[SECOND_WORD] && !float.any_dedicated && !lifted.leaves[FIRST_NUMBER]
     if given != .Void && (!has_number || goes_on || w.leaves_vector_constant(lifted.f)) { return given }
     if !has_number { return if int_fits { int.kind } else { .Void } }
@@ -1306,6 +1290,10 @@ priv fn World.candidate(w: World, lifted: Lifted, from: Carrier) -> Candidate {
         let is_open = is_float && (f.is_const(at, 0) || (is_given && kind == .Double && !w.is_exact))
         if is_open { fits_any = true } else if kind.bits() > c.kind.bits() { c.kind = kind }
         c.values.push(at)
+        if from == .Int && f.nodes[inner].op == .Trunc && f.nodes[inner].bits == 32 && f.nodes[at].bits == 64 &&
+            (is_calculation(op) || op == .Sar || op == .Shr || op == .Shl) && f.possible_bits(at, 6) >> 32 != 0 {
+            c.cuts_calculation = true
+        }
         if is_float && (f.possible_bits(id, 6) >> 32) != 0 { has_upper = true }
         let is_fixed = f.nodes[at].is_fixed()
         // Something that only fills a part of the register is there for that part. What the function looks at again is
@@ -1323,7 +1311,11 @@ priv fn World.candidate(w: World, lifted: Lifted, from: Carrier) -> Candidate {
     }
     // The first argument may be in the same register. If some path returns that, the result is as wide.
     if returned != ir.NONE && from == .Int {
-        c.own = if is_cut_everywhere(f, returned) { .Int } else { w.convention.word_kind() }
+        if users.len() == 0 { users = f.users(f.live()) }
+        c.own = if is_cut_everywhere(f, returned, users[returned]) { .Int } else { w.convention.word_kind() }
+        if lifted.spares_x0 && c.kind == .Void && !c.is_lost && !lifted.ends_empty {
+            c.keeps_scalar = keeps_tested_word(f, returned, users[returned])
+        }
         if c.kind == .Int { c.kind = c.own }
     }
     if fits_any && c.kind == .Void { c.kind = .Double }
@@ -1351,12 +1343,39 @@ fn World.is_unknown_number(w: World, f: ir.Func, index: u64, mut numbers: Option
     numbers is .Some(found) && found.contains(index)
 }
 
+/// An outside caller can take all of x0 even when the leaf only tests w0. For a fragment preserve
+/// that word if it survives every path and the code tests it as a scalar. Don't turn an untouched
+/// destination pointer (even one checked against null) or a bare `ret` into a result.
+priv fn keeps_tested_word(f: ir.Func, id: u32, users: Vec<u32>) -> bool {
+    let scalar = false
+    for u in users {
+        if u == ir.NONE { continue }
+        let n = f.nodes[u]
+        if n.op.is_comparison() { continue }
+        if n.op == .Trunc || (n.op == .And && f.as_const(n.b) is .Some(mask) && mask <= 0xffff_ffff) { scalar = true }
+        else { return false }
+    }
+    if !scalar { return false }
+    let tested = false
+    let stores = false
+    for b in f.blocks {
+        if b.end is .Return { value, .. } && (value == ir.NONE || f.resolve(value) != id) { return false }
+        if !tested && b.end is .Branch { cond, .. } && f.parts_of(cond).contains(id) { tested = true }
+        for s in b.stmts {
+            if s is .Store { addr, .. } {
+                if f.resolve(addr) == id { return false }
+                stores = true
+            }
+        }
+    }
+    tested && stores
+}
+
 /// Whether everything but the returns only looks at the lower half of `id`, and something does.
-priv fn is_cut_everywhere(f: ir.Func, id: u32) -> bool {
+priv fn is_cut_everywhere(f: ir.Func, id: u32, users: Vec<u32>) -> bool {
     for b in f.blocks { for s in b.stmts { if s is .Store { value, .. } && f.resolve(value) == id { return false } } }
-    let users = f.users(f.live())
     let is_used = false
-    for u in users[id] {
+    for u in users {
         if u == ir.NONE { continue }
         if f.nodes[u].op == .Phi { continue }
         if f.nodes[u].op != .Trunc { return false }
