@@ -479,8 +479,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - C passes a `float` as a `double` if there is no prototype. So a call with a `float` for a function that nothing is known about
   goes through a pointer whose type says so.
 - Code for MIPS that can be anywhere calls everything through a register, so whether a call comes back only shows once it is lifted. Then the function is
-  lifted again with `Hints.endings`. Without optimization, the global pointer is loaded from the stack before each use. Nothing but the function itself
-  may change that place, so all loads find it (`Lifter.restore_global_pointer`).
+  lifted again with `Hints.endings`. A `switch` whose cases show up after that can set the pointer to something else, so each round checks them
+  (`drop_endings`). Behind a call, the global pointer counts as unchanged (`Lifter.mips_invoke`): GCC puts the calls that never come back
+  in a row, and without it each would only have a name once the one before it ends its block. Without optimization, the
+  global pointer is loaded from the stack before each use. Nothing but the function itself may change that place, so
+  all loads find it (`Lifter.restore_global_pointer`).
 - Under O32 a result is in `v0` or in `$f0`, never in both. Clang leaves the global pointer or an unused zero in `v0`, so
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
 - What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would

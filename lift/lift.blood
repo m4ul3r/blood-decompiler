@@ -342,7 +342,7 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
         .Return => l.return_end()
         .Tail(to) => {
             let _ = l.call_to(w, b.last_addr(), .Direct(w.image.target_of(to)), true)
-            l.return_end()
+            if w.image.machine == .Mips32 && cfg.never_returns(w.image, w.stops, to) { .Stop } else { l.return_end() }
         }
         .Indirect => {
             if j.returns.contains(b.last_addr()) { return l.return_end() }
@@ -351,7 +351,8 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
                 if l.goes_back(callee, mips.RA) { return l.return_end() }
                 if j.pointer_tails.contains(b.last_addr()) || !(callee is .Pointer(_)) {
                     let _ = l.call_to(w, b.last_addr(), callee, true)
-                    return l.return_end()
+                    let stops_here = j.hints.endings.contains(b.last_addr()) || (callee is .Direct(to) && cfg.never_returns(w.image, w.stops, to))
+                    return if stops_here { .Stop } else { l.return_end() }
                 }
                 return .Unknown(l.target)
             }
@@ -523,10 +524,49 @@ priv fn World.called_by(w: World, f: ir.Func) -> Vec<u64> {
     out
 }
 
-/// Notes the calls through a register that never come back. Returns whether there are any new ones.
-priv fn World.find_endings(w: World, f: ir.Func, mut j: Jumps) -> bool {
+/// The calls in `f` that go to a function which never returns, although the graph `g` does not know that by itself. On
+/// MIPS, only the registers tell for most of them.
+priv fn World.endings(w: World, g: cfg.Graph, f: ir.Func, hints: cfg.Hints) -> Set<u64> {
+    let ends: Set<u64> = Set.new()
+    // One jump can stand for several calls, if a block was copied. All of them have to end there.
+    let others: Vec<u64> = []
+    let reachable = f.reachable()
+    for b in 1..f.blocks.len() {
+        if !reachable[b] { continue }
+        let block: view ir.Block = f.blocks[b]
+        for k in 0..block.stmts.len() {
+            let .Call(id) = block.stmts[k] else { continue }
+            let c: view ir.Call = f.calls[f.node(id).imm]
+            if !(c.callee is .Direct(to) && cfg.never_returns(w.image, w.stops, to)) { others.push(c.addr); continue }
+            let is_last = k + 1 == block.stmts.len() && (block.end is .Stop || g.blocks[b - 1].exit is .Guarded { next: 0, .. })
+            if !is_last || hints.endings.contains(c.addr) { let _ = ends.insert(c.addr) }
+        }
+    }
+    for at in others { let _ = ends.remove(at) }
+    ends
+}
+
+/// Takes back the endings that are calls of something else by now, and returns whether there were any. More of the code
+/// can have shown up since they were found, such as the cases of a `switch` that sets the pointer. What `known` has is
+/// still one. Nothing else has to be looked at: control can only get behind an ending if it does not hold for the
+/// code before it.
+priv fn drop_endings(f: ir.Func, known: Set<u64>, mut j: Jumps) -> bool {
+    if j.hints.endings.is_empty() { return false }
     let changed = false
-    for c in f.calls { if c.callee is .Direct(to) && cfg.never_returns(w.image, w.stops, to) && j.hints.endings.insert(c.addr) { changed = true } }
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            if s is .Call(id) && !known.contains(f.calls[f.node(id).imm].addr) && j.hints.endings.remove(f.calls[f.node(id).imm].addr) { changed = true }
+        }
+    }
+    changed
+}
+
+/// Adds to the endings, and returns whether any of them are new.
+priv fn Jumps.end_at(mut j: Jumps, ends: Set<u64>) -> bool {
+    let changed = false
+    for at in ends.items_view() { if j.hints.endings.insert(at) { changed = true } }
     changed
 }
 
@@ -562,7 +602,8 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let more = [to for to in w.called_by(first.f) if w.unstudied(to) is .Some(_)]
         if more.len() > 0 { return .Waits(more) }
         first.settle(w)
-        if w.image.machine == .Mips32 && w.find_endings(first.f, mut j) { continue }
+        let ends = if w.image.machine == .Mips32 { w.endings(g, first.f, j.hints) } else { Set.new<u64>() }
+        if round < MOST_ROUNDS_OF_JUMPS && j.end_at(ends) { continue }
         if !as_written && thread_branches(mut g, first.f) {
             first = translate(w, g, [], Outgoing.new(), j, survey)
             first.settle(w)
@@ -601,8 +642,11 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             for s in more { slots.push(s) }
             rounds += 1
         }
-        // The global pointer that a call goes by can have been on the stack until now.
-        if w.image.machine == .Mips32 && w.find_endings(l.f, mut j) { continue }
+        if w.image.machine == .Mips32 {
+            // The global pointer that a call goes by can have been on the stack until now.
+            for at in w.endings(g, l.f, j.hints).items_view() { let _ = ends.insert(at) }
+            if round < MOST_ROUNDS_OF_JUMPS && j.end_at(ends) { continue }
+        }
         if lists.len() > 0 && rounds_arguments(w.convention, l.f) {
             slots.retain { s => !lists.contains(s.offset) }
             l = translate_settled(w, g, slots, outgoing, j, survey)
@@ -642,6 +686,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         // If the address to return to was saved before a loop, that only shows once all of the loop is known.
         let link = w.convention.link() ?? ir.NONE
         for call in l.f.calls { if l.goes_back(call.callee, link) && j.returns.insert(call.addr) { changed = true } }
+        if drop_endings(l.f, ends, mut j) { changed = true }
         if changed && round < MOST_ROUNDS_OF_JUMPS { continue }
         l.forget_at_extra_cases(g, j)
         let trimmed = trim_guesses(w, mut l.f, w.shown_parameters(f.addr), w.pairs.contains(f.addr))
