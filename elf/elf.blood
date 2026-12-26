@@ -70,6 +70,8 @@ pub struct Image {
     pub machine: Machine
     pub format: Format
     pub big_endian: bool
+    /// Hand the maps parsed for section recovery or discovery to the next phase.
+    pub decoder: Option<x86.Tables> = .None
     pub microcontroller: bool = false
     /// The other instruction set that some of the code is in, if the file says that there is one. See `other_code`.
     pub other_code: str = ""
@@ -80,6 +82,8 @@ pub struct Image {
     pub pdb_link: Option<PdbLink> = .None
     /// The variable whose value guards the stack in Windows programs, or 0 if the file does not say.
     pub cookie: u64 = 0
+    /// A Windows program for the C library of Cygwin or MSYS2, where a `long` has 64 bits as on other systems.
+    pub has_wide_long: bool = false
     /// Direct transfers seen during discovery. Keep the instruction address until function
     /// bounds have settled; selected-function recovery can then include its callers.
     pub transfers: Vec<(u64, u64)> = []
@@ -182,6 +186,18 @@ fn refuse_nowhere(segments: Vec<Segment>) fails { Unsupported } {
     }
 }
 
+priv fn opcode_maps(machine: Machine) -> x86.Tables {
+    match machine {
+        .X86 => x86.Tables.new()
+        .I386 => x86.Tables.i386()
+        .Arm32 | .Arm64 | .Mips32 => x86.Tables.empty()
+    }
+}
+
+pub fn Image.take_tables(mut image: Image) -> x86.Tables {
+    image.decoder.take() ?? opcode_maps(image.machine)
+}
+
 /// Reads a linked image. The file header, not the filename, selects the reader.
 pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     if bytes.len() >= 2 && std.bytes.load_u16_le(bytes, 0) == binfmt.PE_DOS_MAGIC { return parse_pe(move bytes)? }
@@ -206,9 +222,12 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     if big_endian && machine != .Mips32 { fail Unsupported { reason: "only MIPS32 supports big-endian ELF" } }
     if elf.ehdr.e_type == binfmt.ET_REL { fail Unsupported { reason: "relocatable object files are not supported, link it first" } }
     let made = Option<Outline>.None
+    let decoder: Option<x86.Tables> = .None
     if !describes_code(machine, bytes, elf) {
-        let o = outline(machine, bytes, elf)
-        elf.shdrs = o.headers.clone()
+        let tables = opcode_maps(machine)
+        let o = outline(machine, bytes, elf, tables)
+        decoder = .Some(tables)
+        elf.shdrs = std.mem.take(mut o.headers)
         made = .Some(o)
     }
     let segments: Vec<Segment> = []
@@ -268,7 +287,8 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     let known: Map<str, u64> = Map.new()
     for s in elf.shdrs {
         // Tables that the loader does not see are left over from linking, and were applied then.
-        if s.sh_type == SHT_RELA || (is_narrow && s.sh_type == SHT_REL && (s.sh_flags & SHF_ALLOC) != 0) { relocations.read(machine, bytes, elf, s, mut known) }
+        if s.sh_flags & SHF_ALLOC == 0 { continue }
+        if s.sh_type == SHT_RELA || (is_narrow && s.sh_type == SHT_REL) { relocations.read(machine, bytes, elf, s, mut known) }
         if s.sh_type == SHT_RELR { relocations.read_packed(machine, bytes, segments, s) }
     }
     relocations.sort_copied()
@@ -284,8 +304,8 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     let code = code_ranges(segments, sections)
     let is_fixed = has_fixed_place(machine, elf.ehdr.e_type, relocations, code)
     let image = Image {
-        format: .Elf, big_endian, global_pointer: 0, debug_sections,
-        machine, entry, fixed: if is_fixed { fixed_range(segments, sections, machine == .Arm32) } else { (0, 0) }, modes: [], microcontroller: machine == .Arm32 && attributes.microcontroller, passes_floats: attributes.passes_floats || (machine == .Arm32 && elf.ehdr.e_flags & EF_ARM_HARD_FLOAT != 0), code, thread_data, is_program, segments, sections, symbols: [], indirect, by_addr: Map.new(), functions: [], relocations, sites: [], chains: [], pushes: [], stubs: Map.new(), relro, bytes,
+        format: .Elf, big_endian, global_pointer: 0, debug_sections, decoder,
+        machine, entry, fixed: if is_fixed { fixed_range([s for s in segments if elf.ehdr.e_type != ET_EXEC || !s.is_template()], sections, machine == .Arm32) } else { (0, 0) }, modes: [], microcontroller: machine == .Arm32 && attributes.microcontroller, passes_floats: attributes.passes_floats || (machine == .Arm32 && elf.ehdr.e_flags & EF_ARM_HARD_FLOAT != 0), code, thread_data, is_program, segments, sections, symbols: [], indirect, by_addr: Map.new(), functions: [], relocations, sites: [], chains: [], pushes: [], stubs: Map.new(), relro, bytes,
     }
     if made is .Some(o) { image.find_linkage(o.tags, symbols) }
     match machine {
@@ -523,6 +543,10 @@ priv fn has_fixed_place(machine: Machine, kind: u16, relocations: Relocations, c
     false
 }
 
+/// Linux links the variables that each processor has its own copy of at zero, apart from the rest of the kernel. Code
+/// counts from where a copy is, so nothing is at these addresses.
+priv fn Segment.is_template(s: Segment) -> bool { s.addr == 0 && s.writable && !s.executable }
+
 /// See `Image.fixed`. If `is_known`, the image is linked at a fixed place even if that is near zero.
 priv fn fixed_range(segments: Vec<Segment>, sections: Vec<Section>, is_known: bool) -> (u64, u64) {
     let low = std.u64.MAX
@@ -531,7 +555,7 @@ priv fn fixed_range(segments: Vec<Segment>, sections: Vec<Section>, is_known: bo
     if (low < 0x10000 && !is_known) || low >= high { return (0, 0) }
     // The tables for the loader come first, at addresses that programs also use as numbers.
     let first = high
-    for s in sections { if (s.executable || s.holds_variables) && s.addr < first { first = s.addr } }
+    for s in sections { if (s.executable || s.holds_variables) && s.addr >= low && s.addr < first { first = s.addr } }
     (if first < high { first } else { low }, high)
 }
 
@@ -615,12 +639,17 @@ fn Image.find_functions(mut image: Image) {
     let seen: Set<u64> = Set.new()
     let guarded: Vec<Guarded> = []
     let ranges = unwind_ranges(image, mut guarded)
-    let described: Set<u64> = Set.new()
-    for f in ranges { described.insert(f.addr) }
+    let described: Map<u64, u64> = Map.new()
+    for f in ranges { described.insert(f.addr, f.size) }
     for i in 0..image.symbols.len() {
         let s = image.symbols[i]
         if s.kind != .Function || !image.is_code(s.addr) { continue }
-        if !seen.insert(s.addr) { continue }
+        if !seen.insert(s.addr) {
+            // Aliases are adjacent and one may have the size that another lacks.
+            let last = found.len() - 1
+            if found[last].size == 0 { found[last].size = s.size }
+            continue
+        }
         let best = image.by_addr.get_cloned(s.addr) ?? i
         let name = image.symbols[best].name.clone()
         let is_part = name.contains(".cold")
@@ -638,7 +667,15 @@ fn Image.find_functions(mut image: Image) {
     }
     found.sort_by { a, b => a.addr.cmp(b.addr) }
     // No function goes on behind its section, although a damaged file or assembly can say so.
-    for i in 0..found.len() { found[i].size = std.num.min(found[i].size, image.section_end(found[i].addr) - found[i].addr) }
+    for i in 0..found.len() {
+        let addr = found[i].addr
+        let room = image.section_end(addr) - addr
+        if found[i].size != 0 { found[i].size = std.num.min(found[i].size, room); continue }
+        // A symbol can give just the name. Prefer the unwind range to guessing, unless it runs into other code.
+        if described.get_cloned(addr) is .Some(size) && size <= room && (i + 1 == found.len() || size <= found[i + 1].addr - addr) {
+            found[i].size = size
+        }
+    }
     // The rest of the functions in ARM code are only known once the code is told apart from the data.
     if image.machine == .Arm32 { image.functions = found; return }
     for i in 0..found.len() {
