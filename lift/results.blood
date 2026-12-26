@@ -1024,6 +1024,9 @@ priv struct Candidate {
     /// Some value was computed only to be returned. Compilers drop code without a purpose, so
     /// this says more than a constant or a copy.
     made: bool
+    /// The register has a `float` on one path and a `double` on another, so one of them is no result. This only counts
+    /// widths that the function itself shows.
+    is_mixed: bool
     /// Floating-point arithmetic made one of the values. Copying memory and clearing it also go
     /// through `xmm0`.
     computed: bool
@@ -1118,16 +1121,55 @@ priv fn World.leaves_vector_constant(w: World, f: ir.Func) -> bool {
 /// Whether `id` is what was in the first vector register on entry.
 priv fn ir.Func.is_first_number(f: ir.Func, id: u32) -> bool { f.node(id).op == .Input && f.node(id).imm == XMM_LOW.to_u64() }
 
-/// Whether the function puts something in `rdx` that only a second result can explain.
+/// Whether the function puts something in the second word register that only a result can explain.
 ///
 /// This is for functions that nothing here calls. Otherwise the callers know better.
 priv fn World.leaves_pair(w: World, lifted: Lifted) -> bool {
     let high = w.candidate(lifted, .High)
     if high.kind == .Void || high.missing { return false }
     if lifted.leaves[SECOND_WORD] { return true }
-    if !high.made || !high.all_dedicated { return false }
+    if !high.made || !high.all_dedicated {
+        // Big-endian O32 puts the low word in v1. A carry into v0 is part of the result, even when
+        // the loop header reads both words again before it decides whether to return them.
+        return w.convention.style == .O32Big && lifted.f.returns_with_carry()
+    }
     for v in high.values { if lifted.flagged.contains(v) { return false } }
     true
+}
+
+/// Match the two words on the same path, including the initial and updated values of a sum in a loop.
+/// A store of the low word, for instance, already explains why it was calculated.
+priv fn ir.Func.returns_with_carry(f: ir.Func) -> bool {
+    let effects: Vec<bool> = []
+    for b in f.blocks {
+        let .Return { value, high, .. } = b.end else { continue }
+        for (upper, lower) in f.together(value, high) {
+            let top = f.nodes[upper]
+            let low = f.nodes[lower]
+            if top.op == .Const && low.op == .Const { continue }
+            // Addition moves a constant to the outside, as in (hi + carry) - 1.
+            if top.op == .Add && f.node(top.b).op == .Const { top = f.node(top.a) }
+            if top.op != .Add && top.op != .Sub { return false }
+            if !f.carries_from(top.op, top.b, lower) && !(top.op == .Add && f.carries_from(top.op, top.a, lower)) { return false }
+            // Adding the carry back into the sum itself is a one-word checksum.
+            if f.resolve(top.a) == lower || f.resolve(top.b) == lower { return false }
+            if effects.is_empty() { effects = f.needed_for([]) }
+            if effects[lower] || effects[upper] { return false }
+        }
+    }
+    !effects.is_empty()
+}
+
+/// `sltu` checks for a wrapped sum (sum < addend) or difference (minuend < difference).
+priv fn ir.Func.carries_from(f: ir.Func, op: ir.Op, bit: u32, lower: u32) -> bool {
+    let extended = f.node(bit)
+    if extended.op != .Zext { return false }
+    let less = f.node(extended.a)
+    let low = f.nodes[lower]
+    if op == .Sub && low.op == .Neg { return less.op == .Ne && f.is_const(less.b, 0) && f.resolve(less.a) == f.resolve(low.a) }
+    if less.op != .Ult { return false }
+    if op == .Sub { return low.op == .Sub && f.resolve(less.a) == f.resolve(low.a) && f.resolve(less.b) == lower }
+    low.op == .Add && f.resolve(less.a) == lower && (f.resolve(less.b) == f.resolve(low.a) || f.resolve(less.b) == f.resolve(low.b))
 }
 
 /// Whether the function takes, compares or computes floating-point numbers. With variable arguments, it saves
@@ -1195,7 +1237,21 @@ priv fn is_calculation(op: ir.Op) -> bool {
     match op { .Add | .Sub | .Mul | .Udiv | .Sdiv | .Urem | .Srem | .MulHighU | .MulHighS | .Neg => true, _ => false }
 }
 
+/// Whether what is only left over is told from results by who wants it and by what other paths return. Not on 32-bit ARM yet:
+/// `r0` is also the first argument there, so many words seem to be wanted that nobody means, and beat a number for good.
+fn tells_leftovers(c: abi.Convention) -> bool { c.style != .Aapcs32 }
+
 priv fn World.candidate(w: World, lifted: Lifted, from: Carrier) -> Candidate {
+    // A second word is there on every way out, and what is known about such a function shows whether it has one.
+    let dead = if w.is_exact || from == .High { Map.new() } else { w.dead_returns(lifted.f) }
+    let c = w.candidate_beside(lifted, from, dead)
+    // Such a jump only says nothing next to a value that is there for the return. What had another use, or was handed on, can be
+    // left over, and then the jump is one more way out on which something has to be there.
+    if dead.len() == 0 || c.any_dedicated { c } else { w.candidate_beside(lifted, from, Map.new()) }
+}
+
+/// The same without the returns in `dead`. See `World.dead_returns`.
+priv fn World.candidate_beside(w: World, lifted: Lifted, from: Carrier, dead: Map<u64, u64>) -> Candidate {
     let f: view ir.Func = lifted.f
     let is_float = from == .Float
     let register = match from { .Int => FIRST_WORD, .High => SECOND_WORD, .Float => FIRST_NUMBER }
@@ -1207,6 +1263,8 @@ priv fn World.candidate(w: World, lifted: Lifted, from: Carrier) -> Candidate {
     let has_rest = !w.wants_four(f.blocks[0].addr)
     for b in 0..f.blocks.len() {
         if !reachable[b] { continue }
+        // What such a function would return says nothing, except that this one returns no number if it is a word.
+        if dead.get_cloned(b) is .Some(to) && !(is_float && w.signature(to) is .Some(s) && s.result != .Void && !s.result.is_float()) { continue }
         let .Return { value, float, high, rest } = f.blocks[b].end else { continue }
         work.push(match from { .Int => value, .Float => float, .High => high })
         if from != .Int { others.push(value) }
@@ -1215,12 +1273,14 @@ priv fn World.candidate(w: World, lifted: Lifted, from: Carrier) -> Candidate {
         if has_rest { let r = f.rest_of(rest); others.push(r.second); others.push(r.third); others.push(r.fourth) }
     }
     let elsewhere = f.needed_for(others)
-    let c = Candidate { kind: .Void, missing: false, is_lost: false, is_unset: false, handed_on: [], ends_empty: false, own: .Void, any_dedicated: false, all_dedicated: true, made: false, computed: false, passed_on: false, values: [], found: [] }
+    let c = Candidate { kind: .Void, missing: false, is_lost: false, is_unset: false, handed_on: [], ends_empty: false, own: .Void, any_dedicated: false, all_dedicated: true, made: false, is_mixed: false, computed: false, passed_on: false, values: [], found: [] }
     let seen: Set<u32> = Set.new()
     let numbers = Option<Set<u64>>.None
     let returned = ir.NONE
     let fits_any = false
     let has_upper = false
+    let has_single = false
+    let has_double = false
     let own = from.variable(w.convention)
     let given = w.own_convention(lifted)
     let is_shared = given.int_index(own) is .Some(_)
@@ -1289,9 +1349,10 @@ priv fn World.candidate(w: World, lifted: Lifted, from: Carrier) -> Candidate {
                 .Against => if !lifted.leaves[FIRST_NUMBER] { c.missing = true; continue }
             }
         }
-        // Zero is the same in every width, and nothing shows how wide an argument is that was not cut. So these only
-        // count if there is nothing else.
-        let is_open = is_float && (f.is_const(at, 0) || (is_given && kind == .Double && !w.is_exact))
+        // Zero is the same in every width, and nothing shows how wide an argument is that was not cut, or what an unknown
+        // function returns. So these only count if there is nothing else.
+        let is_open = is_float && (f.is_const(at, 0) || (!w.is_exact && kind == .Double && (is_given || (tells_leftovers(w.convention) && w.is_from_unknown(f, at)))))
+        if is_float && !is_open && (op == .Load || op == .Const || f.nodes[at].makes_number()) { if kind == .Float { has_single = true } else { has_double = true } }
         if is_open { fits_any = true } else if kind.bits() > c.kind.bits() { c.kind = kind }
         c.values.push(at)
         if check_cut && !c.cuts_word && f.nodes[inner].op == .Trunc && f.nodes[inner].bits == 32 {
@@ -1342,9 +1403,18 @@ priv fn World.candidate(w: World, lifted: Lifted, from: Carrier) -> Candidate {
         if c.kind == .Int { c.kind = c.own }
     }
     if fits_any && c.kind == .Void { c.kind = .Double }
+    c.is_mixed = has_single && has_double && tells_leftovers(w.convention)
     // Calculating with small numbers leaves the upper half of the register alone, but callers can show that it matters.
     if has_upper && c.kind == .Float && w.float_results.get_cloned(f.blocks[0].addr) == .Some(.Double) { c.kind = .Double }
     c
+}
+
+/// Whether a call left `id`, and nothing is known about the function that it went to.
+priv fn World.is_from_unknown(w: World, f: ir.Func, id: u32) -> bool {
+    let n = f.nodes[id]
+    if n.op != .CallExtra { return false }
+    let callee: view ir.Callee = f.calls[n.call_index()].callee
+    w.shape_of(f, callee).is_none() && !(callee is .Direct(to) && w.is_number_import(to))
 }
 
 /// Whether nothing is known about the function that call `index` goes to, but this one calculates with a number that it

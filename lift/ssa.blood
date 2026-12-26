@@ -95,6 +95,14 @@ pub struct Lifter {
     pub compared_tops: Vec<(u32, u64)>
     /// For each of them: the address as the code computed it, the array, and the instruction.
     pub grown: Vec<(u32, u32, u64)>
+    /// Lowest fixed address written below rsp before the program made room for it.
+    below_stack: i64 = 0
+    /// x86-64 arrays that start below the fixed frame, and where their upper ends are in that frame.
+    array_ends: Vec<(u32, i64)> = []
+    /// Accesses waiting for a loop header: stand-in, frame address, stack pointer, bytes and instruction.
+    pending_places: Vec<(u32, u32, u32, u8, u64)> = []
+    /// Comparisons that can bound a downward walk from such an end, and whether the left side was rsp.
+    array_tests: Vec<(u32, u32, u64, bool)> = []
     /// What the stack pointer was set to where loops that are not complete yet decide what that is,
     /// with the instruction.
     pub open_tops: Vec<(u32, u64)>
@@ -136,6 +144,8 @@ pub struct Lifter {
     /// Whether the instruction that wrote the register for results last also set the flags as they are now, and whether
     /// something has looked at those. `or eax, esi; setne dl` has no use for `eax` itself.
     sets_both: bool = false
+    /// On 64-bit Windows, what was put in the registers for numbers: the block, how many calls came before, and the value.
+    number_writes: Vec<(u32, u64, u32)> = []
     pub tests_result: bool = false
     /// The registers of i386 code that hold what an instruction was there for, a bit for each. See `Lifter.note_target`.
     targets: u32 = 0
@@ -185,9 +195,9 @@ pub struct Lifter {
     pub kept_pointers: Map<u32, bool> = Map.new()
     pub trusts_loops: bool = true
     /// For MIPS, the registers that have the global pointer at this point of the block, and not the address of something
-    /// that happens to be there, as a bit for each. Then the addresses where the function stores one of them.
+    /// that happens to be there, as a bit for each. Then the block, address and value of each store from one of them.
     pointer_copies: u32 = 0
-    pointer_places: Vec<u32> = []
+    pointer_places: Vec<(u32, u32, u32)> = []
     /// Within a cdecl block, distinguish fresh arguments from the previous call's stack area.
     called_here: bool = false
     rewritten: Vec<i64> = []
@@ -217,6 +227,8 @@ pub struct Lifter {
     pub sets_rounding: bool
     /// It ends by jumping to an unknown function, with all argument registers in use.
     pub hands_over: bool
+    /// At the last jump to another function, everything is as this one found it. See `Lifter.is_as_given`.
+    jumps_as_given: bool = false
     /// `Lifter.words_at` found one word that is there to align the stack, or an argument.
     lone_push: bool = false
     /// What is in a register that can hold this part of a result, where the function calls one that is not known well enough
@@ -257,6 +269,24 @@ pub struct Lifter {
     pub untouched: Map<u64, Vec<u32>>
     /// What this block pushed where the stack pointer has no fixed offset, with the address of each.
     pub pushed: Vec<(u32, u32)>
+    /// i386: this block has called something, and where registers from the start went on the stack since. Code that asks for its own
+    /// address keeps the compiler from joining what moves the stack pointer before and after that, so each place comes with how
+    /// often that has happened.
+    has_called: bool = false
+    put: Map<i64, u32> = Map.new()
+    own_calls: u32 = 0
+    /// This block has moved the stack pointer by some number since the last call of any kind, the function does that with 4 or 8, and the
+    /// pushes after which it still reads the register. Then the places where a register from the start went for more than to move
+    /// the stack pointer. See `Lifter.note_meant`.
+    made_room: bool = false
+    moves_by_number: bool = false
+    live_pushes: Set<u64> = Set.new()
+    meant: Set<i64> = Set.new()
+    /// Some push was not taken for an argument, which more about the function could change.
+    has_doubt: bool = false
+    /// Those among the places that came from a register which calls leave alone. Once nobody needs that any more, it can also be pushed for
+    /// nothing.
+    from_kept: Set<i64> = Set.new()
     /// Which of `rax` and `xmm0` each block wrote last.
     pub last_result: Vec<Wrote>
     /// What each block does with the registers that a result can be in. See `FIRST_WORD`.
@@ -299,6 +329,9 @@ pub struct Lifter {
     pub popped: Set<u32>
     /// The registers that belong to the caller and that the function has put on its stack as it found them.
     saves: Set<u64> = Set.new()
+    /// Where it stores something that is, or on some path may be, what a register held on entry, and that value. See
+    /// `Lifter.stored_on_entry`.
+    pub stored: Vec<(u32, u32)> = []
     /// What an instruction left in the lower half of a vector register because all 64 bits matter there, although only
     /// the first 32 may look like a number.
     pub wide_numbers: Set<u32> = Set.new()
@@ -387,17 +420,30 @@ pub fn Lifter.read(mut l: Lifter, variable: u32) -> u32 {
     if l.reads_itself && l.held_over.len() > 0 { l.find_again(variable) }
     l.note_access(variable, .Read)
     let value = l.read_in(block, variable)
-    if l.guard.0 == ir.NONE { value } else { l.chosen(value) }
+    // It is for an instruction that only runs if a condition holds.
+    let (condition, is_opposite) = l.guard
+    if condition == ir.NONE { value } else { l.chosen(value, condition, !is_opposite) }
 }
 
-/// What `value` is for an instruction that only runs if a condition holds: the same one may have chosen it.
-priv fn Lifter.chosen(l: Lifter, value: u32) -> u32 {
-    let (condition, is_opposite) = l.guard
-    let c = l.f.node(condition)
-    let (asked, takes_other) = if c.op == .LogicalNot { (c.a, !is_opposite) } else { (condition, is_opposite) }
+/// What `value` is on the way from one block to another.
+priv fn Lifter.past_branch(mut l: Lifter, value: u32, from: u32, to: u32) -> u32 {
+    let .Branch { cond, yes, no } = l.f.blocks[from].end else { return value }
+    if yes == no || !tells_leftovers(l.convention) { value } else { l.chosen(value, cond, to == yes) }
+}
+
+/// What `value` is where `condition` holds, or where it does not. The same condition may have chosen it.
+priv fn Lifter.chosen(mut l: Lifter, value: u32, condition: u32, holds: bool) -> u32 {
     let n = l.f.node(value)
-    if n.op != .Select || l.f.resolve(n.a) != l.f.resolve(asked) { return value }
-    l.f.resolve(if takes_other { n.c } else { n.b })
+    // Writing half a register clears the other half.
+    if n.op == .Zext {
+        let whole = l.f.resolve(n.a)
+        let part = l.chosen(whole, condition, holds)
+        return if part == whole { value } else { l.f.zext(n.bits, part) }
+    }
+    if n.op != .Select { return value }
+    let asked = l.f.resolve(n.a)
+    let is_first = if asked == l.f.resolve(condition) { holds } else if asked == l.f.negate(condition) { !holds } else { return value }
+    l.f.resolve(if is_first { n.b } else { n.c })
 }
 
 /// Notes for the calls before that the function still has a value in an argument register that it had set. Only looks as far as
@@ -424,11 +470,15 @@ pub fn Lifter.write(mut l: Lifter, variable: u32, given: u32) {
     let before = l.origin
     l.note_access(variable, .Write)
     // Compilers do not leave the stack protector's cookie in a register, and the zero in its place is not for anyone.
-    if l.f.is_const(value, 0) && l.leaves_in(l.block, variable) is .Some(old) && l.f.node(old).op == .Canary { l.written = [false; 6] }
+    if l.f.is_const(value, 0) && l.leaves_in(l.block, variable) is .Some(old) && l.f.node(old).op == .Canary {
+        l.written = [false; 6]
+        if l.convention.style == .Cdecl && variable < X87 { l.unread[variable] = false }
+    }
     l.note_origin(variable, value, before)
     if variable == FLAGS { l.sets_flags = true } else if variable != l.convention.high && l.is_second(value) { l.moved.insert(value) }
     if variable == l.convention.stack_pointer && l.f.node(value).op == .Frame && l.f.node(value).imm.to_i64() < l.deepest { l.deepest = l.f.node(value).imm.to_i64() }
     if variable == XMM_LOW { l.last_result[l.block] = .Float }
+    if l.convention.style == .Windows && variable >= XMM_LOW && variable < XMM_LOW + l.convention.vectors { l.number_writes.push((l.block, l.f.calls.len(), value)) }
     l.defs[l.block.to_u64() * l.width + variable.to_u64()] = value
 }
 
@@ -451,7 +501,8 @@ pub fn Lifter.read_in(mut l: Lifter, block: u32, variable: u32) -> u32 {
         l.f.phi(block, variable, bits)
     } else if l.f.blocks[block].preds.len() == 1 {
         let from = l.f.blocks[block].preds[0]
-        l.read_in(from, variable)
+        let value = l.read_in(from, variable)
+        l.past_branch(value, from, block)
     } else {
         let index = l.f.phis.len()
         let phi = l.f.phi(block, variable, bits)
@@ -481,7 +532,8 @@ priv fn Lifter.fill_phi(mut l: Lifter, index: u64) {
     let variable = l.f.phis[index].variable
     for p in 0..l.f.blocks[block].preds.len() {
         let from = l.f.blocks[block].preds[p]
-        let arg = l.read_in(from, variable)
+        let value = l.read_in(from, variable)
+        let arg = l.past_branch(value, from, block)
         l.f.phis[index].args.push(arg)
     }
     // Trivial-phi elimination treats all undefined values as equal. Two pushes on
@@ -577,7 +629,16 @@ pub fn Lifter.load(mut l: Lifter, addr: u32, bits: u8) -> u32 {
 pub fn Lifter.store(mut l: Lifter, addr: u32, value: u32) {
     let bits = l.f.node(value).bits
     let stored = l.f.node(value)
-    if stored.op == .Input && l.f.node(addr).op == .Frame && is_kept(l.convention, stored) { l.saves.insert(stored.imm) }
+    let place = l.f.node(addr)
+    if place.op == .Frame {
+        if stored.op == .Input && is_kept(l.convention, stored) { l.saves.insert(stored.imm) }
+        let offset = place.imm.to_i64()
+        if offset < l.below_stack && (l.convention.style == .SystemV || l.convention.style == .Windows)
+            && l.leaves_in(l.block, l.convention.stack_pointer) is .Some(sp) && l.f.node(sp).op == .Frame && offset < l.f.node(sp).imm.to_i64() {
+            l.below_stack = offset
+        }
+    }
+    if (stored.op == .Input || stored.op == .Phi) && !l.convention.is_narrow() { l.stored.push((addr, value)) }
     if l.idle.len() > 0 && l.f.node(addr).op == .Frame && l.idle.contains(l.f.node(addr).imm.to_i64()) { l.refilled.insert(l.f.node(addr).imm.to_i64()) }
     if l.called_here || l.pushed.len() > 0 {
         if l.place_of(addr) is .Some(at) {
