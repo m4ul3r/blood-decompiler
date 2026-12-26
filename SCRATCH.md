@@ -941,9 +941,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the thread is (`errno` inside a C library, or in a static program). A half of `lwl` and `lwr` whose other half is
   in another block, or behind a store that may be the same memory, has none either. `decompile` and `fragments`
   show `*(uint32_t *)` for such a word, which a compiler for MIPS would load with `lw`, and say so.
-- On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in the
-  libraries of Windows, a `long double` is a `double` (`Image.has_short_doubles`). A format that only
-  shows once the whole function is lifted has the function lifted again, since it says how many words each argument has.
+- On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in
+  the Microsoft C runtime, a `long double` is a `double`. On 64-bit Windows, MinGW's own `printf` family instead takes
+  the address of an extended-precision copy for `%Lf`. A format that only shows once the whole function is lifted has
+  the function lifted again, since it says how many words each argument has.
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
   pointer, the code around the call tells whether four bytes are gone: the stack pointer is a multiple of 16 before the
