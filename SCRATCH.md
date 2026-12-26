@@ -399,6 +399,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Slots can stand for every field of a `va_list`, so that only saved registers and the stores that fill in the list are
   left of a function with variable arguments. `partial_save` (x86-64, also where Clang stores both offsets at once) and
   `saved_rest` (ARM64) recognize it by those.
+  On x86-64, only a function with variable arguments tests `al` before it stores vector registers. That test shows them also if
+  nothing is left of the list (`skips_numbers`), and the output stores the registers without it, since C has no name for `al`. If the
+  function saves only those, the area begins below them, on the other side of the stack cookie (`saved_numbers`).
+- A `long double` in a list is at a multiple of 16. If the list is gone, the rounded address of an argument on the stack is all that shows
+  which one it is, and `settle_rounded` puts in the place that it always has. On ARM64, those of 128 bits still come out wrong.
 - That code shows a result by what it leaves: an instruction that writes a register which nothing reads again on the way
   to a return is there for the caller (`lift/trails`). A copy counts, too, if the code could have read the register that
   it came from, and so does a sign extension to 64 bits when only the lower half is read. What was put in a register
