@@ -23,6 +23,9 @@ priv fn word_at(p: Port, offset: i64) -> Port {
 @derive(Copy, Eq)
 priv enum Pointer {
     Opaque, Field(u8), Element(Type), Mixed
+    /// A cell already used for different things before tracing through memory.
+    /// It can hold a byte buffer, but cannot vouch for any wider element.
+    Storage
     /// A structure of the C library.
     Named(Type)
     /// Several of those.
@@ -94,6 +97,11 @@ priv fn meet(a: Pointer, b: Pointer) -> Pointer {
     // Whoever wrote the header knew better than anyone who looks at single words.
     if a is .Named(_) { return if b is .Named(_) { .Unclear } else { a } }
     if b is .Named(_) { return b }
+    if a == .Storage || b == .Storage {
+        let other = if a == .Storage { b } else { a }
+        if other is .Element(t) && t.of_bits == 8 { return other }
+        return if other == .Field(8) { .Storage } else { .Mixed }
+    }
     // A displaced access by itself does not establish an array element.
     // It can, however, rule one out when the observed widths disagree.
     if a is .Field(bits) && b is .Element(t) && t.of_bits == bits { return b }
@@ -118,12 +126,17 @@ priv fn Prototypes.fitting(mut p: Prototypes, port: Port, fact: Pointer) -> Poin
     if p.known.get_cloned(port) is .Some(.Named(_)) { .Unclear } else { .Opaque }
 }
 
-priv fn Prototypes.observe(mut p: Prototypes, port: Port, move fact: Pointer) -> bool {
+priv fn Prototypes.observe(mut p: Prototypes, port: Port, fact: Pointer) -> bool { p.observe_from(port, fact, false) }
+
+priv fn Prototypes.observe_from(mut p: Prototypes, port: Port, move fact: Pointer, through_memory: bool) -> bool {
     if p.numbers.contains(port) || port.field is .Some(_) && p.mixed.contains(port) { return false }
     let value = p.fitting(port, fact)
     fact = value
     if p.known.get_cloned(port) is .Some(old) {
         value = meet(old, fact)
+        // A word at offset zero in one copy and a displaced word in another
+        // can just be two record members. Neither shows an array stride.
+        if through_memory && value is .Element(t) && t.of_bits > 8 && (old is .Field(_) || fact is .Field(_)) { value = .Mixed }
         if value == old { return false }
     } else if port.field is .Some(offset) { p.fields.push_entry(Port { field: .None, ..port }, offset) }
     p.known.insert(port, value)
@@ -210,7 +223,10 @@ priv fn Prototypes.pointee_at(p: Prototypes, port: Port) -> Option<Type> {
 }
 
 /// Whether the function at `addr` finds several things of different sizes where integer parameter `index` points to.
-pub fn Prototypes.is_mixed(p: Prototypes, addr: u64, index: u64) -> bool { p.known.get_cloned(port_of(addr, index)) == .Some(.Mixed) && !p.fixed.contains(addr) }
+pub fn Prototypes.is_mixed(p: Prototypes, addr: u64, index: u64) -> bool {
+    let fact = p.known.get_cloned(port_of(addr, index)) ?? .Opaque
+    (fact == .Mixed || fact == .Storage) && !p.fixed.contains(addr)
+}
 
 /// What the word at `offset` on the stack of the function at `addr` points to, as far as it is known.
 pub fn Prototypes.on_stack(p: Prototypes, addr: u64, offset: i64) -> Option<Type> { p.pointee_at(word_at(port_of(addr, STACK), offset)) }
@@ -715,6 +731,9 @@ priv fn Prototypes.spread(mut p: Prototypes, links: Map<Port, Vec<Port>>, back: 
     let filled: Set<Port> = Set.new()
     while (try work.pop()).ok() is .Some(from) {
         let .Some(fact) = p.known.get_cloned(from) else { continue }
+        // Reuse of the source cell is not a conflict between the actual
+        // widths reaching this value. A conflict found on this pass stays mixed.
+        if through_memory && fact == .Mixed && from.field.is_some() && !filled.contains(from) { fact = .Storage }
         let reached: Vec<Port> = []
         if back.get_cloned(from) is .Some(to) && !(fact is .Named(_)) { reached.push(to) }
         if links.get_view(from) is .Some(targets) {
@@ -726,7 +745,7 @@ priv fn Prototypes.spread(mut p: Prototypes, links: Map<Port, Vec<Port>>, back: 
         }
         for to in reached {
             if through_memory && (p.mixed.contains(to) || (!filled.contains(to) && (p.known.get_cloned(to) ?? .Opaque) != .Opaque)) { continue }
-            if !p.observe(to, fact) { continue }
+            if !p.observe_from(to, fact, through_memory) { continue }
             if through_memory { let _ = filled.insert(to) }
             work.push(to)
         }
@@ -971,7 +990,12 @@ test "equally weak facts from memory meet in either order, without replacing loc
     let (loaded, known, next) = (port_of(20, 0), port_of(30, 0), port_of(40, 0))
     let up: Map<Port, Vec<Port>> = Map.new()
     for field in [first, second] { up.insert(field, [loaded, known]) }
-    up.insert(loaded, [next])
+    // Spilling a conflict found during this pass must not turn it into
+    // evidence from a reused cell that can accept bytes again.
+    let spill = word_at(port_of(50, STACK), -8)
+    up.insert(loaded, [next, spill])
+    up.insert(spill, [port_of(60, 0)])
+    up.push_entry(first, port_of(60, 0))
     for order in [[first, second], [second, first]] {
         let p = Prototypes.new()
         p.observe(known, words)
@@ -979,8 +1003,38 @@ test "equally weak facts from memory meet in either order, without replacing loc
         for field in order { p.observe(field, if field == first { bytes } else { words }) }
         p.spread(up, Map.new(), false)
         p.spread(up, Map.new(), true)
-        assert p.is_mixed(20, 0) && p.is_mixed(40, 0)
+        assert p.is_mixed(20, 0) && p.is_mixed(40, 0) && p.is_mixed(60, 0)
         assert p.pointee(30, 0) == .Some(pointer_to(64, .Int, 32))
+    }
+}
+
+test "spilled results distinguish reused cells, text and record fields in either order" {
+    let (result, first, second) = (port_of(10, RETURN_PORT), port_of(500, HERE), port_of(600, HERE))
+    let (left, right) = (word_at(port_of(20, STACK), -8), word_at(port_of(30, 0), 8))
+    let up: Map<Port, Vec<Port>> = Map.new()
+    let back: Map<Port, Port> = Map.new()
+    up.insert(left, [first])
+    up.insert(right, [second])
+    up.insert(result, [first, second])
+    for here in [first, second] { back.insert(here, result) }
+    for word in [32u8, 64u8] {
+        let text = pointer_to(word, .Int, 8)
+        let opaque = pointer_to(word, .Void, 0)
+        let wide = Pointer.Element(pointer_to(word, .Int, word))
+        for (a, b, expected) in [
+            (Pointer.Mixed, Pointer.Element(text), text),
+            (Pointer.Mixed, Pointer.Element(pointer_to(word, .Int, 32)), opaque),
+            (Pointer.Field(word), wide, opaque),
+            (Pointer.Element(text), wide, opaque),
+        ] {
+            for order in [[left, right], [right, left]] {
+                let p = Prototypes { word, ..Prototypes.new() }
+                for cell in order { p.observe(cell, if cell == left { a } else { b }) }
+                p.spread(up, back, false)
+                p.spread(up, back, true)
+                assert p.result(10, word, int_type(word)) == expected
+            }
+        }
     }
 }
 
