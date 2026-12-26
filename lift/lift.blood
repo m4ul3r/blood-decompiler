@@ -100,6 +100,8 @@ pub struct Lifted {
     models: Vec<u64>
     /// See `World.held_back`.
     holds_back: bool = false
+    /// See `World.passes_on`.
+    passes_on: Option<PassedOn> = .None
     /// Functions of whose result it returns both words. `World.study` fills this in.
     hands_on: Set<u64> = Set.new()
     /// Some return leaves something in the upper half of `ymm0`. Code that is done with vectors of 32 bytes clears it.
@@ -699,8 +701,9 @@ priv const MOST_ROUNDS_OF_JUMPS: u64 = 24
 fn World.graph(w: World, f: elf.Function, j: Jumps) -> cfg.Graph {
     let g = cfg.build(w.image, w.tables, f, w.stops, j.hints, w.failed)
     skip_probes(w.tables, mut g)
+    if w.image.machine == .X86 { split_fill_entries(w.tables, mut g) }
     skip_probes_arm64(mut g)
-    w.find_removed(mut g)
+    w.settle_calls(mut g)
     w.check_run_ons(mut g)
     g
 }
@@ -716,7 +719,7 @@ priv fn World.check_run_ons(w: World, mut g: cfg.Graph) {
 /// The graph of a function other than the one that is being lifted, as far as it is known.
 pub fn World.graph_of(w: World, f: elf.Function) -> cfg.Graph {
     let g = if w.jumps.get_view(f.addr) is .Some(j) { cfg.build(w.image, w.tables, f, w.stops, j.hints, w.failed) } else { cfg.build(w.image, w.tables, f, w.stops, cfg.Hints.new(), w.failed) }
-    w.find_removed(mut g)
+    w.settle_calls(mut g)
     w.check_run_ons(mut g)
     g
 }
@@ -768,7 +771,7 @@ fn is_only_jump(g: cfg.Graph) -> bool { g.blocks.len() == 1 && (g.blocks[0].exit
 priv fn World.unknown_imports(w: World, f: ir.Func) -> Vec<u64> {
     let out: Vec<u64> = []
     let seen: Set<u64> = Set.new()
-    for c in f.calls { if c.callee is .Direct(to) && w.image.extern_at(to).is_some() && w.signature(to) is .None && seen.insert(to) { out.push(to) } }
+    for c in f.calls { if c.callee is .Direct(at) { let to = w.stands_for(at); if w.image.extern_at(to).is_some() && w.signature(to) is .None && seen.insert(to) { out.push(to) } } }
     out
 }
 
@@ -867,9 +870,13 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         // For i386, every argument of a call goes on the stack and comes from there again.
         let has_reloads = w.image.machine != .I386 && reloads(first.f)
         let way: Keeping = if as_written { .Memory } else if has_reloads { .Both } else { .Registers }
-        let slots = find_slots(w, first.f, [], first.private, stack_uses(w.convention, first.f, way))
+        let uses = stack_uses(w.convention, first.f, way)
+        let results_at_sp = restore_stack_results(mut first, uses)
+        if !results_at_sp.is_empty() { uses = stack_uses(w.convention, first.f, way) }
+        let slots = find_slots(w, first.f, [], first.private, move uses)
         let given = if w.callers.contains(f.addr) { w.shown_parameters(f.addr) } else { 0 }
         let outgoing = outgoing_arguments(w, mut first, given)
+        outgoing.results_at_sp = results_at_sp
         let is_plain = as_written || (!w.is_exact && !uses_parameters(w.convention, first.f) && !first.jumps_by_variable())
         let is_reloading = is_plain && has_reloads
         let habits = if as_written { find_habits(w, g, first.f) } else { Habits {} }
@@ -1007,6 +1014,12 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             let at = g.blocks[b - 1].last_addr()
             problems.push(diagnostic.at(.UnresolvedJump, at, "what the switch at the end of block 0x${elf.hex(l.f.blocks[b].addr)} depends on was not found"))
         }
+        let passes_on = if is_only_jump(g) && l.jumps_as_given { w.passes_on(l.f) } else { Option<PassedOn>.None }
+        if passes_on is .Some(p) && !w.shows_all(l.f) {
+            trimmed.unseen = []
+            let next = w.label(p.next)
+            problems.push(diagnostic.at(.Arguments, g.blocks[0].last_addr(), "all that this does is jump to `$next`, which also gets whatever else this was called with, on the stack or in registers, and all that it returns goes back to the caller"))
+        }
         for (at, k, is_known) in trimmed.unseen {
             let why = if is_known { "it has what the first function in this place takes, and another one can come later" } else { "nothing shows what the callee takes" }
             problems.push(diagnostic.at(.Arguments, at, "the call at 0x${elf.hex(at)} may pass more: $why, and parameter ${k + 1} of this function is still in its register"))
@@ -1046,6 +1059,13 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
                 problems.push(diagnostic.at(.IncompleteAnalysis, b.last_addr(), "it is not known whether control reaches the end of the function", false))
             }
         }
+        for c in l.f.calls {
+            let .Pointer(to) = c.callee else { continue }
+            let n = l.f.node(to)
+            if n.op == .Load && l.f.as_fixed(n.a) is .Some(slot) && w.image.relocations.threads.get_view(slot) is .Some(s) && !s.is_pair {
+                problems.push(diagnostic.at(.IncompleteAnalysis, c.addr, "the call at 0x${elf.hex(c.addr)} asks how far a variable of threads is from the thread pointer, but does not look like that"))
+            }
+        }
         for at in l.lost_stack { problems.push(diagnostic.at(.Stack, at, "the stack pointer moves in a way that was not understood at 0x${elf.hex(at)}")) }
         for k in 0..g.blocks.len() {
             let b: view cfg.Block = g.blocks[k]
@@ -1072,14 +1092,19 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
                 _ => ()
             }
         }
+        // Keep warnings about overwritten registers before turning a foreign `ret` into a jump.
+        let kept = if is_whole { kept_registers(l) } else { [] }
+        let clobbered = if is_whole && !w.is_go { l.note_clobbers(w, kept, mut problems) } else { 0 }
+        // One that has kept the place of its own stack comes back like any other function.
+        let resumes = l.switches_stack() && l.resumes(g)
+        // The record supplies the registers that callers rely on, too, as it did when it was filled.
+        if resumes { clobbered = 0 }
+        if !is_whole || resumes { survey.is_partial = true; kept.clear() }
         for k in 0..g.blocks.len() {
             if l.f.blocks[k + 1].end is .Unknown(_) {
                 problems.push(diagnostic.at(.UnresolvedJump, g.blocks[k].last_addr(), "the jump at the end of block 0x${elf.hex(g.blocks[k].start)} has unknown targets"))
             }
         }
-        if !is_whole { survey.is_partial = true }
-        let kept = if is_whole { kept_registers(l) } else { [] }
-        let clobbered = if is_whole && !w.is_go { l.note_clobbers(w, kept, mut problems) } else { 0 }
         let float_lead = l.float_lead()
         if is_plain && !as_written { is_plain = loops_on_stack(l.f) ?? is_reloading }
         let before_list = if variadic is .Some(v) { v.ints } else { 0 }
@@ -1129,8 +1154,8 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let done = Lifted {
             cut_inputs: l.cut_inputs,
             f: l.f, unmodelled, slots, kept, float_lead, leaves, may_leave: l.leaves(.Maybe, true).0, ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, popped, saves: l.saves, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, rounds_address: l.rounds_address, flagged, moved, variadic, before_list, reads_list, is_addressed, problems,
-            survey, callees, imports, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, drops_numbers: trimmed.drops_numbers, hands_over: l.hands_over, open_jumps: l.open_jumps, left: l.left, is_open: leaves_lifted(g) || runs_on, switches_stack: l.switches_stack(), registers: 0, relied_on: l.relied_on, models: w.models_of(l.f), holds_back: trimmed.holds_back,
-            is_wide, spares_x0, resumes: l.resumes(), clobbered,
+            survey, callees, imports, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, drops_numbers: trimmed.drops_numbers, hands_over: l.hands_over, open_jumps: l.open_jumps, left: l.left, is_open: leaves_lifted(g) || runs_on, switches_stack: !resumes && l.switches_stack(), registers: 0, relied_on: l.relied_on, models: w.models_of(l.f), holds_back: trimmed.holds_back, passes_on,
+            is_wide, spares_x0, resumes, clobbered,
         }
         let has_return = w.returns(done)
         let (note, at) = match w.ending_inside(g, j, done.switches_stack, has_return) {

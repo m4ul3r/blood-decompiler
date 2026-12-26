@@ -1120,8 +1120,14 @@ fn World.starts_with(w: World, f: ir.Func, callee: ir.Callee) -> Option<u64> {
     if w.image.extern_at(to).is_none() && w.image.is_code(to) && w.image.function_at(to) is .Some(g) && g.addr == to && !w.stops.contains(to) { .Some(to) } else { .None }
 }
 
-/// How many words and how many numbers a call through a pointer passes at least, as far as `World.starts_with` shows that.
+/// How many words and how many numbers a call passes at least that has no signature. Through a pointer, that is as far as
+/// `World.starts_with` shows it. For a function that only jumps to an import, it is what its callers show.
 fn World.least_arguments(w: World, f: ir.Func, callee: ir.Callee) -> (u64, u64) {
+    if callee is .Direct(to) && w.stands_for(to) != to && w.own_signature(to) is .Some(s) {
+        let numbers: u64 = 0
+        for kind in s.params { if kind.is_float() { numbers += 1 } }
+        return (s.params.len() - numbers, numbers)
+    }
     let .Some(at) = w.starts_with(f, callee) else { return (0, 0) }
     let .Some(s) = w.signature(at) else { return (0, 0) }
     // Registers of its own, or places that words and numbers share.
@@ -1573,7 +1579,7 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
     let at: u64 = 0
     for c in 0..f.calls.len() {
         let passes_all = at < guesses.len() && guesses[at].0 == c && w.passes_all(f, g, f.calls[c], is_jump)
-        let is_outside = f.calls[c].callee is .Direct(to) && w.is_foreign(to) && !(w.signature(to) is .Some(s) && !s.open)
+        let is_outside = f.calls[c].callee is .Direct(to) && w.is_foreign(w.stands_for(to)) && !(w.signature(to) is .Some(s) && !s.open)
         let is_import = is_outside && f.calls[c].callee is .Direct(to) && w.signature(to).is_none()
         while at < guesses.len() && guesses[at].0 == c {
             let (_, k, arg, input) = guesses[at]
@@ -1793,11 +1799,76 @@ pub fn Lifter.call_to(mut l: Lifter, w: World, addr: u64, target: ir.Callee, tai
     node
 }
 
+/// The loads whose value only goes to another place on the stack.
+priv fn only_copied(f: ir.Func) -> Set<u32> {
+    let stores: Map<u32, u64> = Map.new()
+    for b in f.blocks {
+        for s in b.stmts { if s is .Store { addr, value } && frame_offset(f, addr) is .Some(_) { let id = f.resolve(value); stores.insert(id, (stores.get_cloned(id) ?? 0) + 1) } }
+    }
+    // Clang also copies both fields at once with ldr q0; str q0. The provisional
+    // result in d0 and the packed upper half are not independent uses of the copy.
+    let users = f.users(f.needed(true, true, false))
+    for b in f.blocks {
+        if b.end is .Return { float, .. } && float != ir.NONE {
+            let id = f.resolve(float)
+            if stores.get_cloned(id) is .Some(count) { stores.insert(id, count + 1) }
+        }
+    }
+    let out: Set<u32> = Set.new()
+    for id in stores.keys() { if f.nodes[id].op == .Load && users[id].len() == (stores.get_cloned(id) ?? 0) { out.insert(id) } }
+    out
+}
+
+/// A number stored through x8 at sp may initialize the first field of a result. If the caller
+/// then reads a different word of its frame that it never wrote, the call must supply it.
+/// Restore the address before promoting slots and remember the decision for later lifts.
+priv fn restore_stack_results(mut l: Lifter, uses: Uses) -> Set<u64> {
+    let found: Set<u64> = Set.new()
+    if l.possible_places.is_empty() { return found }
+    // Include saves and locals from other blocks, not just stores made for this call.
+    let written: Set<i64> = Set.new()
+    for b in l.f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            let .Some(at) = frame_offset(l.f, addr) else { continue }
+            let last = at + l.f.node(value).bits.to_i64() / 8 - 1
+            for word in (at >> 3)..=(last >> 3) { written.insert(word) }
+        }
+    }
+    let copies = only_copied(l.f)
+    for b in l.f.blocks {
+        let pending = ir.NONE
+        for s in b.stmts {
+            match s {
+                .Call(id) => pending = if l.possible_places.contains(l.f.node(id).imm) { id } else { ir.NONE }
+                .Asm(_) => pending = ir.NONE
+                .Load(id) if pending != ir.NONE => {
+                    let .Some(at) = frame_offset(l.f, l.f.node(id).a) else { continue }
+                    // A copy of a whole structure also takes the fields that the function has not set.
+                    if at >= 0 || written.contains(at >> 3) || copies.contains(l.f.resolve(id)) { continue }
+                    // Another call could have filled an address-taken local, including a previous result.
+                    let size = l.f.node(id).bits.to_i64() / 8
+                    if is_exposed(uses.escapes, [], at, size) || is_reached(uses.reached, at, size) { continue }
+                    let index = l.f.node(pending).imm
+                    let .Some(place) = l.possible_places.get_cloned(index) else { continue }
+                    if at <= l.f.node(place).imm.to_i64() { continue }
+                    l.f.nodes[pending].a = place
+                    found.insert(l.f.calls[index].addr)
+                    pending = ir.NONE
+                }
+                _ => ()
+            }
+        }
+    }
+    found
+}
+
 priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, tail: bool) -> u32 {
     let c = l.convention
     let known = l.known_calls.get_cloned(addr)
     if target is .Pointer(_) && known.is_none() { let _ = l.unnamed_calls.insert(addr) }
     l.leave_control()
+    if tail { l.jumps_as_given = l.is_as_given(w, target) }
     let callee = if target is .Pointer(_) && known is .Some(k) { ir.Callee.Direct(k.callee) } else if target is .Direct(to) { l.behind_jump(w, to) } else { target }
     if !w.is_exact && c.style == .Aapcs32 && callee is .Direct(to) && w.name_of(to) is .Some(name) {
         if abi.long_division(name) is .Some(signed) && l.arm_divmod(signed) is .Some(q) { return q }
@@ -1915,9 +1986,19 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     // Where the callee is unknown, the address of a structure shows in that nothing else has a use for it.
     let place = ir.NONE
     if c.result_place is .Some(r) {
-        // Without optimization, it is also kept elsewhere. Saying where the result goes does no harm to a call
-        // that has another one.
-        let is_new = l.unread[r] || (w.is_exact && l.has_place && l.f.node(l.read_in(l.block, r)).op == .Frame)
+        // Without optimization, the caller can also save the address elsewhere. But Clang uses x8 as a
+        // copy of sp to store the first number after v0..v7. Letting that address escape as a result
+        // would hide the store from outgoing_arguments on the first lift.
+        let is_new = l.unread[r]
+        if !is_new && w.is_exact && l.has_place {
+            let at = l.read_in(l.block, r)
+            let is_argument = l.stored_number_at_place && call.certain_floats >= c.float_count && l.f.resolve(at) == l.f.resolve(sp)
+            is_new = l.f.node(at).op == .Frame
+            if is_new && is_argument && signature.is_none() && !(callee is .Direct(to) && w.busy.contains(to)) {
+                is_new = l.outgoing.results_at_sp.contains(addr)
+                if !is_new && l.outgoing.written.is_empty() { l.possible_places.insert(l.f.calls.len(), at) }
+            }
+        }
         let is_wanted = if signature is .Some(s) { s.place > 0 } else { is_new && !(callee is .Direct(to) && w.busy.contains(to)) }
         if is_wanted { place = l.read(r) }
     }
@@ -1955,7 +2036,7 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     l.f.calls.push(call)
     l.before_calls.push(before)
     l.push(.Call(node))
-    let kept: Vec<u32> = if callee is .Direct(to) && w.checks_cookie(to) { unwritten(c, 1u64 << x86.RCX.to_u64()) } else if callee is .Direct(to) { w.kept.get_cloned(to) ?? (if w.busy.contains(to) { l.untouched_by(w, to) } else { [] }) } else { [] }
+    let kept: Vec<u32> = if callee is .Direct(to) && w.checks_cookie(to) { unwritten(c, 1u64 << x86.RCX.to_u64()) } else if callee is .Direct(to) && w.keeps_all_numbers(to) { unwritten(c, (1u64 << c.result) | (1u64 << c.high) | (1u64 << x86.RCX.to_u64())) } else if callee is .Direct(to) { w.kept.get_cloned(to) ?? (if w.busy.contains(to) { l.untouched_by(w, to) } else { [] }) } else { [] }
     let from_prototype = signature is .Some(_) && callee is .Direct(to) && w.is_foreign(to)
     // An identity aggregate can leave both result registers physically unchanged. Still
     // name each part as a result of this one source call; don't drop or repeat that call.
@@ -1994,7 +2075,7 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
             l.write(r, word)
         }
     }
-    l.height = 0
+    if !(callee is .Direct(to) && w.keeps_all_numbers(to)) { l.height = 0 }
     let is_extended = result == .Extended && l.convention.extended == 80
     let left = l.left_on_stack(addr)
     l.f.calls[index].extended = std.num.max(left, if !is_extended { 0i64 } else if signature is .Some(s) && s.pair { 2 } else { 1 }).to_u8()
