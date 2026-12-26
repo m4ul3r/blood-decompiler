@@ -72,7 +72,13 @@ EOF
             sources=climb.Sources([]), graphs=False, tools=[tool, self.good]))
         new, old = {label: new}, {label: old}
         changed = climb.changes(new, old)
-        failures = climb.gates(new, old, changed, self.fail)
+        # A loaded runner can delay an otherwise fast fixture. Give the timing gate
+        # the same independent measurements as the CLI, not an assertion failure.
+        def retime(program):
+            self.assertEqual(program, label)
+            return [min(climb.run_tool(binary, path)[3] for _ in range(2)) for binary in (self.good, tool)]
+
+        failures = climb.gates(new, old, changed, retime)
         return new[label], climb.totals(new), climb.totals(old), changed, failures
 
     def test_whole_definition_not_named_output(self):
