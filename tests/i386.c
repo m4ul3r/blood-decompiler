@@ -1,6 +1,7 @@
 // Tables of addresses, and divisions of two words by one, for tools/roundtrip.py: see roundtrip.c for what the
 // `//@` lines mean. Every type has a fixed width, so this file also suits `--arch i386`, where a `long` and
 // an address have 32 bits.
+#include <stdarg.h>
 #include <stdint.h>
 
 // A table of functions. The loader fills in each entry, which is as wide as an address.
@@ -248,3 +249,18 @@ APART int32_t follows(int32_t x) { return x + 1; }
 int32_t (*volatile follower)(int32_t) = follows;
 //@ i32 mixes_kinds i32 i32
 int32_t mixes_kinds(int32_t x, int32_t y) { struct words w = makers[0](x, y); int32_t r = follower(w.a); w = makers[1](r, w.b); return adder(w.a, w.c) + follower(w.b); }
+
+// Compilers pass the parameters of a function that only this file calls in registers. All that these do with some of them is to push them
+// for a function with any number of arguments.
+static __attribute__((noinline)) int32_t adds_up(int32_t n, ...) {
+    va_list l;
+    int32_t sum = n;
+    va_start(l, n);
+    while (n-- > 0) sum = sum * 3 + va_arg(l, int32_t);
+    va_end(l);
+    return sum;
+}
+static __attribute__((noinline)) int32_t hands_on_two(int32_t a, int32_t b) { return adds_up(2, a, b) * 5; }
+static __attribute__((noinline)) int32_t hands_on_twice(int32_t a, int32_t b) { return adds_up(3, 9, b, b) + adds_up(1, a) + a; }
+//@ i32 pushes_registers i32 i32
+int32_t pushes_registers(int32_t a, int32_t b) { return hands_on_two(b, a) - hands_on_two(a, 7) + hands_on_twice(a + 1, b) - hands_on_twice(b, 3); }
