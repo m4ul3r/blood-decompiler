@@ -11,6 +11,9 @@ not excuse what the function calls, and a function that nothing could be compare
 
 With `--arch arm32` or `--arch arm64`, cross compilers build the two libraries, and arm_runner.c calls
 them under qemu-arm (hard float) or qemu-aarch64. `--arch i386` does the same with `-m32`, without an emulator.
+For MIPS32 O32 use `--arch mips` (big endian) or `--arch mipsel` (little endian). Both run `//@only mips`
+tests, including comparisons of integer overflow exceptions and the memory written before them. Install
+qemu-user, gcc-{mips,mipsel}-linux-gnu and libc6-dev-{mips,mipsel}-cross; add Clang for clang builds.
 `--readable` checks the output for reading instead of
 the one for compiling, one function at a time: what a function calls or reads is a second copy of the original.
 """
@@ -68,7 +71,7 @@ def read_specs(source, arch):
             result, name, *args = line[3:].split()
             if result == "only":
                 only = name
-            elif only == arch:
+            elif only == arch or (only == "mips" and arch == "mipsel"):
                 (outside if is_outside else specs).append((name, result, args))
             else:
                 elsewhere.append(name)
@@ -313,7 +316,7 @@ def number(rng, kind):
     return value - (1 << bits) if kind[0] == "i" and value >> (bits - 1) else value
 
 
-def make_args(rng, kinds):
+def make_args(rng, kinds, order="="):
     """Values for one call. Buffers come back as bytes so that each version gets its own copy."""
     out = []
     for kind in kinds:
@@ -336,7 +339,7 @@ def make_args(rng, kinds):
             if rng.random() < 0.3:
                 values.sort()
             code = {"i8": "b", "u8": "B", "i16": "h", "u16": "H", "i32": "i", "u32": "I", "i64": "q", "u64": "Q", "f32": "f", "f64": "d", "e32": "f", "e64": "d"}[element]
-            out.append(struct.pack(f"{len(values)}{code}", *values))
+            out.append(struct.pack(f"{order}{len(values)}{code}", *values))
         else:
             out.append(number(rng, kind))
     return out
@@ -479,35 +482,39 @@ def element_layout(kind):
     return ("f" if kind[0] == "f" else "s" if kind[0] == "i" else "i"), ctypes.sizeof(SCALARS[kind]) * 8
 
 
-def pack_kind(kind):
+def pack_kind(kind, order):
     if kind == "str" or kind.endswith("*"):
         size = 128 if kind == "str" else COUNT * 4 * ctypes.sizeof(SCALARS[kind[:-1]])
-        return struct.pack("<cBH", b"b", 0, size)
+        return struct.pack(order + "cBH", b"b", 0, size)
     letter, bits = element_layout(kind)
-    return struct.pack("<cBH", letter.encode(), bits, 0)
+    return struct.pack(order + "cBH", letter.encode(), bits, 0)
 
 
-def pack_argument(kind, value):
+def pack_argument(kind, value, order):
     if isinstance(value, bytes):
         return value
     letter, bits = element_layout(kind)
     if letter == "f":
-        return struct.pack("<f4x" if bits == 32 else "<d", value)
-    return struct.pack("<Q", value & ((1 << bits) - 1))
+        if bits == 64:
+            return struct.pack(order + "d", value)
+        return struct.pack(order + ("f4x" if order == "<" else "4xf"), value)
+    return struct.pack(order + "Q", value & ((1 << bits) - 1))
 
 
-def pack_function(spec, trials):
+def pack_function(spec, trials, order):
     """A function and the arguments of all its calls: a `struct function` for arm_runner.c."""
     name, result, kinds = spec
     rng = trials.random(name)
-    head = b"".join(map(pack_kind, [result, *kinds])) + name.encode() + b"\0"
+    head = b"".join(pack_kind(kind, order) for kind in [result, *kinds]) + name.encode() + b"\0"
     head += b"\0" * (-len(head) % 8)
-    calls = b"".join(pack_argument(kind, value) for _ in range(trials.count) for kind, value in zip(kinds, make_args(rng, kinds)))
-    return struct.pack("<IHH", 8 + len(head) + len(calls), len(kinds), len(name) + 1) + head + calls
+    calls = b"".join(pack_argument(kind, value, order) for _ in range(trials.count) for kind, value in zip(kinds, make_args(rng, kinds, order)))
+    return struct.pack(order + "IHH", 8 + len(head) + len(calls), len(kinds), len(name) + 1) + head + calls
 
 
 def unpack_result(kind, word):
     """A result as arm_runner.c prints it, in the form that `call` returns."""
+    if word == "SIGFPE":
+        return word
     if word[0] == '"':
         return bytes.fromhex(word[1:])
     if kind in ("void", "text"):
@@ -521,6 +528,8 @@ def unpack_result(kind, word):
 
 class Arm:
     """Call trusted test libraries with the target ABI in a QEMU user process."""
+
+    order = "<"
 
     def __init__(self, triple, emulator, machine):
         self.triple = triple
@@ -552,8 +561,8 @@ class Arm:
             calls = os.path.join(work, f"{os.path.basename(path)[:-2]}{'_outside' if is_outside else ''}.calls")
             self.calls[path, is_outside] = calls
             with open(calls, "wb") as out:
-                out.write(struct.pack("<II", len(listed), trials.count))
-                out.writelines(pool.map(pack_function, listed, [trials] * len(listed), chunksize=4))
+                out.write(struct.pack(self.order + "II", len(listed), trials.count))
+                out.writelines(pool.map(pack_function, listed, [trials] * len(listed), [self.order] * len(listed), chunksize=4))
 
     def compare(self, key, original_path, rebuilt_path, specs, trials, dropped):
         lines = self.run(self.calls[key], original_path, rebuilt_path)
@@ -562,7 +571,7 @@ class Arm:
 
     def compare_one(self, original_path, rebuilt_path, spec, trials):
         with open(rebuilt_path + ".calls", "wb") as out:
-            out.write(struct.pack("<II", 1, trials.count) + pack_function(spec, trials))
+            out.write(struct.pack(self.order + "II", 1, trials.count) + pack_function(spec, trials, self.order))
         try:
             return self.explain(spec, self.run(out.name, original_path, rebuilt_path).get(spec[0]), trials)
         except Unusable as problem:
@@ -590,8 +599,26 @@ class Arm:
             return describe_end(name, int(details[0])) if details[0] != "0" else f"{name}: left the process"
         rng = trials.random(name)
         for _ in range(int(details[0]) + 1):
-            args = make_args(rng, kinds)
+            args = make_args(rng, kinds, self.order)
         return describe_difference(name, args, unpack_result(result, details[1]), unpack_result(result, details[2]), details[3] == "0")
+
+
+class Mips(Arm):
+    """Classic MIPS32 hard-float O32. The ELF machine number is the same for both byte orders."""
+
+    def __init__(self, arch):
+        super().__init__(arch + "-linux-gnu", "qemu-" + arch, (32, 8))
+        self.order = ">" if arch == "mips" else "<"
+
+    def compiler(self, name):
+        return [*super().compiler(name), "-mabi=32"]
+
+    def prepare(self, pool, work, specs, trials):
+        # Also find the target loader in a relocated cross toolchain.
+        loader = subprocess.check_output([*self.compiler("gcc"), "-print-file-name=ld.so.1"], text=True).strip()
+        if os.path.isabs(loader):
+            self.launch[-1] = os.path.dirname(os.path.dirname(os.path.realpath(loader)))
+        super().prepare(pool, work, specs, trials)
 
 
 class I386(Arm):
@@ -730,7 +757,8 @@ def compile_original(target, command, path, build):
     subprocess.run(command, check=True)
     with open(path, "rb") as made:
         head = made.read(20)
-    if (32 * head[4], int.from_bytes(head[18:20], "little")) != target.machine:
+    big = isinstance(target, Mips) and target.order == ">"
+    if head[5] != (2 if big else 1) or (32 * head[4], int.from_bytes(head[18:20], "big" if big else "little")) != target.machine:
         sys.exit(f"`{build}` makes code for another machine than --arch says.")
 
 
@@ -993,6 +1021,8 @@ TARGETS = {
     "arm32": lambda: Arm("arm-linux-gnueabihf", "qemu-arm", (32, 40)),
     "arm64": lambda: Arm("aarch64-linux-gnu", "qemu-aarch64", (64, 183)),
     "i386": I386,
+    "mips": lambda: Mips("mips"),
+    "mipsel": lambda: Mips("mipsel"),
 }
 
 
