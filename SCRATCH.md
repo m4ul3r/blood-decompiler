@@ -497,6 +497,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   for one that never returns ends each of its callers at the call, without a note. A function that takes the stack
   pointer from memory elsewhere on every way out does not return to its caller either (`Lifter.switches_stack`), as
   `longjmp`, unless it keeps the place of its own stack, as a switch between threads does, or takes its way back along.
+- One word on the stack, right where the stack pointer is, only counts as padding if a `push` put it there. After a `mov`, it
+  is an argument if all registers are in use for the call. If not, there is a note, since Clang stores a parameter that
+  nothing needs in the same place at `-O0`, with the same code.
 - On Windows, the linker puts `jmp [slot]` next to the code for an import that was not declared as one (`pe_stubs`). Compilers
   end functions like that, too: with a prefix on x86-64, but not on i386, where a symbol of another name keeps the function.
 - The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
