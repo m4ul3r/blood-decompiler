@@ -473,6 +473,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   describe, `elf/outline` makes some up from the segments and the dynamic table, before anything else reads the file. What
   the relocations show, `.got` and `.plt`, it adds after those. Nothing else has to know. The names of sections are what
   readers go by, so what is made up has the usual ones.
+- In a linked Linux image for x86-64 or ARM64, `__bug_table` says which `ud2` or `brk #0x800` only warn.
+  `do_warn()` runs the instruction and the code goes on. `elf/warnings` checks every entry, with or without file
+  and line, with relative or absolute addresses. Without other signs of a kernel there is a note. A broken or
+  ambiguous table leaves traps in place with a note, and does not prove that callers end there.
 - A function never returns only if every way through its lifted code provably ends: in a call of something that never
   returns, in a jump to one, in an instruction that stops (`hlt`, `ud2`, `brk`, and for x86-64 the system calls `exit`, `exit_group` and
   `rt_sigreturn`), or in a loop without a way out (`lift.returns`, `World.stops`). A way out through code that was not
@@ -635,6 +639,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   what it gets. An analysis that goes through statements for the uses of a value has to look there as well.
   `x86.reads_first` has the instructions that read what they write. If such an instruction reads an address on the stack, its result can be that address, so
   what it leads to stays in memory (`Lifter.let_out`).
+- On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
+  `cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
+  Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
+  Dropping the address instead is a return, or a jump to what was pushed just before. A plain `jmp` through an argument
+  register still calls a parameter unless a symbol names the register's thunk. Only a `ret` named `__x86_return_thunk`
+  counts as a return at a jump to an otherwise empty function.
 - A call into a function's own middle can be the way that the function returns: with `-mfunction-return=thunk-inline`, or
   in code that switches stacks. It can also be a call or jump through a pointer (`-mindirect-branch=thunk-inline`), or only ask for
   the address behind it. `lift/inside` follows such code with the return addresses that are on the stack. A caller loses
