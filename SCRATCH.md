@@ -130,6 +130,13 @@ with their names. `--seed` stands for other generated functions and for other in
 takes other compilers and options, for example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
 Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no model.
 
+A function whose text returns nothing, or only a part, is WRONG even if the result is still in its register: every
+rebuilt function overwrites the registers for results at its end, and then loads what its own type says
+(`tools/forget_registers.c`). A line `//@lost NAME ARCH BUILDS` in a test source names a function that is known to lose its
+result in the builds that match. That is no failure as long as everything else is right, and it becomes one as soon as the
+result is there, so that the line goes away with the fault. `--readable` counts such a function as WRONG. A structure that comes back in
+memory is not covered: what the original wrote there can still be on the stack.
+
 What these do not cover: `--random` makes functions of integers and one array, without calls, floating point,
 structures, `while` or an early `return`. Two buffers can be equal but never overlap, and a count `n` is 24 at most.
 What the decompiler prints is only compiled with `gcc -O1`. `tests/builtins.c` has the copies and comparisons that
@@ -759,8 +766,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   it, one in eight to a few statements at the end of a branch or a loop body, and one in forty goes backwards or
   into a loop: there the compiler copied the test of a loop, and that copy would have to be found.
 - A part of a result does not show if it is an argument that the function leaves where it was, or that it also reads
-  itself, unless something in the file uses it. `roundtrip.py --interfaces` finds one such function in about 500 on
-  x86-64 and ARM64 and in about 3,000 on ARM32, all among those that only another library calls.
+  itself, unless something in the file uses it. `roundtrip.py --interfaces` finds LOSTRATE, all among those that only another library calls.
 - On ARM32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, if nothing in the function shows
   that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`). On Cortex-M, that
   also happens to what `__aeabi_ldivmod` and similar helpers return.
