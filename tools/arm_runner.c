@@ -1,7 +1,7 @@
 // Calls trusted original and rebuilt functions with identical inputs under
 // qemu-arm (AAPCS32 hard float), qemu-aarch64, qemu-mips or qemu-mipsel, or on i386, for tools/roundtrip.py.
 //
-//   arm_runner DESCRIPTION ORIGINAL.so REBUILT.so
+//   arm_runner DESCRIPTION ORIGINAL.so REBUILT.so [NAME KIND]...
 //
 // The description starts with `struct heading`. For each function follow a `struct function`, the kinds
 // of its result and arguments, its name, and the arguments of all trials. Everything is padded to
@@ -12,6 +12,9 @@
 //   NAME CALLS SKIPPED ended SIGNAL                      the rebuilt version crashed, did not finish, or
 //                                                        left the process, which is signal 0
 //   NAME 0 0 missing VERSION                             a library lacks the function
+//
+// After the libraries come functions whose rebuilt version returns a narrower number than the original, and
+// what: "s8", "i8", "s16" or "i16", see `struct kind`.
 //
 // SKIPPED counts the trials that had to be left out because the original itself crashed or did not
 // finish.
@@ -232,8 +235,9 @@ static size_t place_arguments(const struct function *f, const uint8_t *values, u
 }
 
 // Calls one version. A string that the result points to is copied right here, so that a wrong pointer
-// counts as a crash of this version, and `text` stays empty for other results.
-static uint64_t call(void *function, const struct function *f, const struct registers *r, size_t memory, char **text, int *trapped) {
+// counts as a crash of this version, and `text` stays empty for other results. A function that says it
+// returns something narrower, `shown`, leaves the rest of the register open, so a caller in C extends it.
+static uint64_t call(void *function, const struct function *f, struct kind shown, const struct registers *r, size_t memory, char **text, int *trapped) {
     struct kind result = f->kinds[0];
     uint64_t value;
     memcpy(arena, fresh, memory);
@@ -269,6 +273,10 @@ static uint64_t call(void *function, const struct function *f, const struct regi
         if (value && !(*text = strdup((const char *)(uintptr_t)value))) fail("no memory for a string");
         return value != 0;
     }
+    if (shown.bits) {
+        uint64_t sign = shown.class == 's' ? 1ull << (shown.bits - 1) : 0;
+        value = ((value & ((1ull << shown.bits) - 1)) ^ sign) - sign;
+    }
     return result.bits < 64 ? value & ((1ull << result.bits) - 1) : value;
 }
 
@@ -284,7 +292,7 @@ static void print_result(uint64_t value, const char *text, int trapped) {
 }
 
 // Runs in a process of its own, because a wrong function may crash, never end, or damage memory.
-static void compare(const struct function *f, void *original, void *rebuilt, uint32_t trials, const uint8_t *skip) {
+static void compare(const struct function *f, struct kind shown, void *original, void *rebuilt, uint32_t trials, const uint8_t *skip) {
     struct registers registers;
     const uint8_t *values = first_trial(f);
 #ifdef __mips__
@@ -297,10 +305,10 @@ static void compare(const struct function *f, void *original, void *rebuilt, uin
         int wanted_trap, trap;
         progress->trial = k;
         progress->version = ORIGINAL;
-        uint64_t wanted = call(original, f, &registers, memory, &wanted_text, &wanted_trap);
+        uint64_t wanted = call(original, f, (struct kind){0}, &registers, memory, &wanted_text, &wanted_trap);
         memcpy(wanted_memory, arena, memory);
         progress->version = REBUILT;
-        uint64_t got = call(rebuilt, f, &registers, memory, &text, &trap);
+        uint64_t got = call(rebuilt, f, shown, &registers, memory, &text, &trap);
         int other_memory = memcmp(wanted_memory, arena, memory) != 0;
         if (wanted_trap != trap || wanted != got || other_memory || (text && strcmp(wanted_text, text) != 0)) {
             begin_line(f, "differs");
@@ -324,7 +332,7 @@ static void limit_time(void) {
 
 // Each process starts from the libraries as they were loaded. If the original crashes, all trials run
 // again without that one: the compiler broke it for these arguments, so there is nothing to compare.
-static void check(const struct function *f, void *original, void *rebuilt, uint32_t trials, uint8_t *skip) {
+static void check(const struct function *f, struct kind shown, void *original, void *rebuilt, uint32_t trials, uint8_t *skip) {
     memset(skip, 0, trials);
     progress->calls = progress->skipped = 0;
     for (;;) {
@@ -336,7 +344,7 @@ static void check(const struct function *f, void *original, void *rebuilt, uint3
             // Incomplete functions crash on purpose, so the system need not write that down.
             prctl(PR_SET_DUMPABLE, 0);
             limit_time();
-            compare(f, original, rebuilt, trials, skip);
+            compare(f, shown, original, rebuilt, trials, skip);
             fflush(report);
             progress->version = DONE;
             _exit(0);
@@ -354,7 +362,8 @@ static void check(const struct function *f, void *original, void *rebuilt, uint3
 }
 
 static void *load(const char *path, const char *version) {
-    void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    // As in Native.load, a fragment's own dependencies precede the runner's libc.
+    void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
     if (library) return library;
     fprintf(stderr, "the %s library does not load: %s\n", version, dlerror());
     exit(2);
@@ -367,8 +376,15 @@ static void *find(void *library, const char *path, const char *name) {
     return found && dladdr(found, &info) && strcmp(info.dli_fname, path) == 0 ? found : 0;
 }
 
+// What the rebuilt version of a function returns, if the command line says that this is narrower.
+static struct kind shown_kind(const char *name, char **words) {
+    for (; words[0] && words[1]; words += 2)
+        if (strcmp(name, words[0]) == 0) return (struct kind){ .class = words[1][0], .bits = atoi(words[1] + 1) };
+    return (struct kind){0};
+}
+
 int main(int count, char **words) {
-    if (count != 4) fail("usage: arm_runner DESCRIPTION ORIGINAL REBUILT");
+    if (count < 4 || count % 2) fail("usage: arm_runner DESCRIPTION ORIGINAL REBUILT [NAME KIND]...");
     // Functions may print. That must not end up between the results.
     report = fdopen(dup(1), "w");
     if (!report || !freopen("/dev/null", "w", stdout)) fail("cannot set up the output");
@@ -389,7 +405,7 @@ int main(int count, char **words) {
         if (at + sizeof *f > size || at + f->size > size) fail("the description ends too early");
         check_function(f, heading->trials);
         void *theirs = find(original, words[2], function_name(f)), *ours = find(rebuilt, words[3], function_name(f));
-        if (theirs && ours) check(f, theirs, ours, heading->trials, skip);
+        if (theirs && ours) check(f, shown_kind(function_name(f), words + 4), theirs, ours, heading->trials, skip);
         else fprintf(report, "%s 0 0 missing %s\n", function_name(f), theirs ? "rebuilt" : "original");
         fflush(report);
         at += f->size;

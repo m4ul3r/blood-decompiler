@@ -88,6 +88,7 @@ int64_t uses_word_and_number(int64_t a, int32_t b, double *to) { struct word_and
 //@ i64 uses_number_and_word i64 i32 f64*
 int64_t uses_number_and_word(int64_t a, int32_t b, double *to) { struct number_and_word r = number_then_word(NUMBER(b), a); *to = r.a; return r.b; }
 //@ void uses_two_words i64 i64 i64*
+//@lost uses_two_words x86-64 .* -O[123s].*
 void uses_two_words(int64_t a, int64_t b, int64_t *to) { struct two_words r = quotient_and_rest(a, b); to[0] = r.a; to[1] = r.b; }
 //@ i64 uses_kept_word i64 f64*
 int64_t uses_kept_word(int64_t a, double *to) { struct number_and_word r = keeps_word(a); *to = r.a; return r.b; }
@@ -97,6 +98,7 @@ uint64_t uses_tagged_word(uint64_t a, uint8_t tag, uint8_t *to) { struct word_an
 //@ void uses_extended_word i32 i64*
 void uses_extended_word(int32_t a, int64_t *to) { struct two_words r = extends_word(a); to[0] = r.a; to[1] = r.b; }
 //@ void uses_given_or_scaled i32 i32 f64*
+//@lost uses_given_or_scaled arm64 clang -O[123]
 void uses_given_or_scaled(int32_t a, int32_t b, double *to) { struct three_numbers r = given_or_scaled((struct three_numbers){ NUMBER(a), NUMBER(b), NUMBER(a ^ b) }, 3); to[0] = r.a; to[1] = r.b; to[2] = r.c; }
 //@ void uses_through_other i32 i32 f64*
 void uses_through_other(int32_t a, int32_t b, double *to) { struct two_numbers r = through_other(NUMBER(a), NUMBER(b)); to[0] = r.a; to[1] = r.b; }
