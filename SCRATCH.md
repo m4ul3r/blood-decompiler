@@ -74,7 +74,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `inside` (calls into a function's own middle, on x86); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records`, `alike` and `propagate` (structures, which values of a function lead to the same one, and which functions share them), `aggregates` (structures by value on ARM32), `tables` (addresses that are more than those of texts), `texts` (parameters that are texts up to the zero), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `noreturn.c` functions of the program that are called `err` or `error`, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
+| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `stackargs.c` what calls pass on the stack, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `noreturn.c` functions of the program that are called `err` or `error`, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
 | `tools/` | The checks below |
 
 ## Checks
@@ -666,6 +666,19 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `unknown_` inputs are zero, as `UNDEFINED` is in a unit.
 - On 32-bit machines the caller extends small arguments, so C drops the conversion of a parameter declared as a `char`.
   `ir/tidy` therefore only makes one smaller than 32 bits if the code converts nothing, or saved it at that width.
+- A number that a function does not touch before it calls through a pointer is an argument if a caller has put one in that
+  register: `World.given_numbers`, as `given` for integers. What a function of the program seems to return is no evidence,
+  since one wrong `double` result would then give a parameter to every function down the chain. Nor is a number that the
+  function uses for anything else, since it only is left in the register then: `sqlite3_bind_double` saves its number over a call
+  that does not take it, and from there, it went to `sqlite3_mutex_enter` and 1,300 other functions.
+- Words on the stack while registers for integers are free belong to a `long double` or to a structure that is too large
+  for registers. Such a structure has any number of words: an odd last one is passed along with a zero, and what
+  `rep movs` copied there counts in pieces of any size (`Lifter.guess_arguments`).
+- On ARM64, GCC keeps the words for calls at the start of an array of variable size, where the stack pointer is, and
+  the array itself begins behind them. `stack_place` knows that start, `ir.Func.room_above` how far the room goes: the
+  least distance at which the function uses an address for more than to load or store there.
+- A frame that is too large for one instruction comes from a number in a register (`mov x13, #4816`, `sub sp, sp, x13`).
+  `lift/arm64_frame` follows such numbers within a block, so that the stack pointer is known in loops as well.
 
 ## Known gaps
 
@@ -802,3 +815,5 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that it has not written when it calls through a pointer, because it could have that many. A function that shows a
   result in `xmm0` which the source does not have takes that register as a parameter, and so do its callers. And GCC for
   ARM64 can save only the registers that a `va_arg` may read, which `saved_rest` does not recognize.
+- A function that goes through a structure on its stack with an index that does not start at zero (Clang: `lea
+  rdx,[rsp+8]`, then `[rdx+rcx*8-32]` with `rcx` from 4) reads a local array past its end instead, without a note.

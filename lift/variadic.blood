@@ -823,13 +823,16 @@ priv const BELOW_ARRAYS: i64 = 1 << 32
 /// A number for the place on the stack at address `id`: its offset from the entry stack pointer, or
 /// one that stands for the distance below some array of variable length. Which array does not
 /// matter, because there is nothing but arguments below any of them.
+///
+/// On ARM64, the stack pointer stays at the start of such an array, and the arguments are the first thing in it:
+/// see `ir.Func.room_above`. So a short distance above the start is a place as well.
 pub fn stack_place(c: abi.Convention, f: ir.Func, arrays: Set<u32>, id: u32) -> Option<i64> {
     if id == ir.NONE { return .None }
     let n = f.node(id)
     if n.op == .Frame { return .Some(n.imm.to_i64()) }
     let (base, below) = f.below_top(id, c.stack_pointer)
-    if below >= 0 || below < -4096 || !(arrays.contains(base) || f.is_meeting(base, c.stack_pointer)) { return .None }
-    .Some(2 * BELOW_ARRAYS + below)
+    if below < -4096 || !(arrays.contains(base) || f.is_meeting(base, c.stack_pointer)) { return .None }
+    if below < 0 || (c.style == .Aapcs64 && below <= MOST_ROOM_ABOVE.to_i64()) { .Some(2 * BELOW_ARRAYS + below) } else { .None }
 }
 
 /// Where paths meet at `id`, a call can already have some of its arguments. If that is as much on each path, this is how far
@@ -1129,6 +1132,10 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
     // A pointer that walks down from somewhere above does not come this far.
     let escapes: Vec<Escape> = []
     for e in u.escapes { escapes.push(Escape { both_ways: false, ..e }) }
+    // Whether the function makes sure that the memory of an array is there.
+    let probes_arrays = c.style == .Aapcs64 && arrays.len() > 0 && l.f.probes_steps()
+    // Where the arrays themselves begin, behind the room for arguments.
+    let above = 2 * BELOW_ARRAYS + (if c.style == .Aapcs64 && arrays.len() > 0 { l.f.room_above().to_i64() } else { 0 })
     for k in 0..l.f.calls.len() {
         let ints = l.f.calls[k].certain
         let floats = l.f.calls[k].certain_floats
@@ -1168,9 +1175,12 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
         // Where the stores since the last call are in `list`.
         let since: u64 = 0
         let kept = if c.word == 32 { kept_places(c, f, arrays, b) } else { Map.new() }
+        // The array that the last statement made. Storing a zero at its start only makes sure that the memory is
+        // there.
+        let fresh = ir.NONE
         for index in 0..b.stmts.len() {
             match b.stmts[index] {
-                .Load(id) if !probes.contains(f.resolve(id)) && !popped.contains(f.resolve(id)) && !touched.contains(f.resolve(id)) => if stack_place(c, f, arrays, f.node(id).a) is .Some(at) {
+                .Load(id) if !probes.contains(f.resolve(id)) && !popped.contains(f.resolve(id)) && !touched.contains(f.resolve(id)) => if stack_place(c, f, arrays, f.node(id).a) is .Some(at) && at < above {
                     let size = f.node(id).bits.to_i64() / 8
                     list.push((at, size, true))
                     loads.push((at, size))
@@ -1180,7 +1190,8 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
                     for k in since..list.len() { if list[k].0 == at && !list[k].2 { undone.insert((block, k)) } }
                     waiting.retain { x => x.0 != at }
                 }
-                .Store { addr, value } if !probes.contains(f.resolve(value)) => if (if kept.contains(index) { kept.get_cloned(index) } else { stack_place(c, f, arrays, addr) }) is .Some(at) {
+                .Store { addr, value } if !probes.contains(f.resolve(value)) => if (if kept.contains(index) { kept.get_cloned(index) } else { stack_place(c, f, arrays, addr) }) is .Some(at) && at < above {
+                    if f.resolve(addr) == fresh && f.as_const(value) == .Some(0) { fresh = ir.NONE; if probes_arrays { continue } }
                     // Only the push itself: the same value may be stored there again for a call.
                     if spare.remove((block, at, f.resolve(value))) { continue }
                     if is_kept(c, f.node(value)) && !u.unsaved.contains(at) { saves.insert((block, list.len())) } else {
@@ -1192,9 +1203,11 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
                 }
                 .Call(id) => {
                     since = list.len()
-                    if !c.is_in_a_row() { continue }
                     let call: view ir.Call = f.calls[f.node(id).imm]
-                    for (at, size) in waiting { found.push((call.addr, block, at)); out.written.insert((call.addr, at), size) }
+                    fresh = if call.callee is .Helper(name) && f.asms[name] == "__builtin_alloca" { f.resolve(id) } else { ir.NONE }
+                    for (at, size) in waiting { out.written.insert((call.addr, at), size) }
+                    if !c.is_in_a_row() { if w.may_take_words(call.callee) { waiting.clear() }; continue }
+                    for (at, _) in waiting { found.push((call.addr, block, at)) }
                     if is_early { early.push((block, f.node(id).imm)) }
                     if c.style == .Windows {
                         let (start, most) = w.most_taken(call, starts)
@@ -1257,6 +1270,19 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
         while at < most && (left.contains(at) || out.written.contains((call.addr, at))) { left.remove(at); at += c.bytes().to_i64() }
     }
     out
+}
+
+/// Whether something stores a zero 1024 bytes above a place that it computes, as code does that walks down the stack in steps to
+/// make sure that the memory is there.
+priv fn ir.Func.probes_steps(f: ir.Func) -> bool {
+    for b in f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            let n = f.node(addr)
+            if f.as_const(value) == .Some(0) && n.op == .Add && f.as_const(n.b) == .Some(1024) { return true }
+        }
+    }
+    false
 }
 
 /// Whether a call may use or change words on the stack that its caller has put there.
