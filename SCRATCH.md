@@ -596,9 +596,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   in code that switches stacks. It can also be a call or jump through a pointer (`-mindirect-branch=thunk-inline`), or only ask for
   the address behind it. `lift/inside` follows such code with the return addresses that are on the stack. A caller loses
   the code behind a call that is wrongly taken to never return, so where the way gets lost, a function without a return
-  returns, with a note. In one that has a return, a way that gets lost only counts if nothing behind the call leads out of
-  the function: most of these places are ordinary functions, and many write through a pointer, which could always hit the
-  address on the stack. In both cases the code stays as it is, and callers trust no register of the function.
+  returns, with a note. In one that has a return, most of these places are ordinary functions, so there it only counts if
+  nothing behind the call leads out of the function, or if the place returns with a stack pointer that nobody knows. The
+  code stays as it is, and callers trust no register of the function. In a file that does not say how long functions are,
+  the place looks like the start of the next one, so what counts is which piece has the call. One thing can still go wrong,
+  with a note too many: the place calls a function that never returns, and that one is analyzed first because it leads back.
 - Of SVE and SME, ARM64 decodes what works on general registers alone (`arm64.Class.Scalable`: `cntd`,
   `rdvl`, `addvl`, `smstart`, `smstop`, `ldr` and `str` of `za`), because code without vectors has those
   too, as the unwinder in libgcc. They have no model, so each prints as `UNMODELLED` where it is.
