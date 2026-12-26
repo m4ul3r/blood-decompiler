@@ -41,6 +41,7 @@ COUNT = 24
 # What is said about a function if every trial had to be skipped.
 NOTHING = "nothing to compare with, since the original crashed or did not finish every time"
 PR_SET_DUMPABLE = 4
+NEITHER, ORIGINAL, REBUILT, DONE = range(4)
 # How long all trials of one function may take: on the processor, and on the clock.
 SECONDS, REAL_SECONDS = 10, 600
 # The original arithmetic wraps, addresses are just numbers, and memory has no types.
@@ -371,9 +372,9 @@ def compare(original, rebuilt, spec, inputs, skip, progress):
     for k, args in enumerate(inputs):
         if k in skip:
             continue
-        struct.pack_into("iBi", progress, 0, k, 1, calls + 1)
+        struct.pack_into("iBi", progress, 0, k, ORIGINAL, calls + 1)
         want = call(theirs, result, kinds, args)
-        struct.pack_into("iBi", progress, 0, k, 2, calls + 2)
+        struct.pack_into("iBi", progress, 0, k, REBUILT, calls + 2)
         calls += 2
         got = call(ours, result, kinds, args)
         if want != got:
@@ -383,19 +384,23 @@ def compare(original, rebuilt, spec, inputs, skip, progress):
 
 def isolated(original, rebuilt, spec, trials):
     """What is wrong with a function, or "", and how many calls and skipped trials there were."""
-    progress, skip, rng = mmap.mmap(-1, 12), set(), trials.random(spec[0])
+    skip, rng = set(), trials.random(spec[0])
     inputs = [make_args(rng, spec[2]) for _ in range(trials.count)]
-    while True:
-        message, k = attempt(original, rebuilt, spec, inputs, skip, progress)
-        if k is not None:
+    with mmap.mmap(-1, struct.calcsize("iBi")) as progress:
+        while len(skip) < trials.count:
+            message, k = attempt(original, rebuilt, spec, inputs, skip, progress)
+            if k is None:
+                break
             skip.add(k)
-            continue
-        calls = struct.unpack_from("iBi", progress)[2]
-        return (NOTHING if len(skip) == trials.count else message), calls, len(skip)
+        else:
+            message = NOTHING
+        return message, struct.unpack_from("iBi", progress)[2], len(skip)
 
 
 def attempt(original, rebuilt, spec, inputs, skip, progress):
     """What is wrong, and the trial that has to be skipped if the original does not survive one."""
+    # Reset the active trial after a retry, keeping the cumulative call count.
+    struct.pack_into("iB", progress, 0, 0, NEITHER)
     read, write = os.pipe()
     child = os.fork()
     if child == 0:
@@ -411,20 +416,25 @@ def attempt(original, rebuilt, spec, inputs, skip, progress):
             message = compare(original, rebuilt, spec, inputs, skip, progress)
         except BaseException as error:
             message = f"raised {type(error).__name__}: {error}"
-        finally:
+        try:
             os.write(write, message.encode(errors="replace")[:2000])
+            # An empty pipe and exit status zero can also mean the function called exit(0).
+            struct.pack_into("iB", progress, 0, 0, DONE)
+        finally:
             os._exit(1 if message else 0)
     os.close(write)
     message = os.read(read, 4000).decode(errors="replace")
     os.close(read)
     _, status = os.waitpid(child, 0)
+    k, version, _ = struct.unpack_from("iBi", progress)
+    if version == ORIGINAL:
+        # The compiler can break the original for these arguments. GCC turns `-(x / (y + 1))` into
+        # `x / ~y`, for example, which can overflow.
+        return "", k
     if os.WIFSIGNALED(status):
-        k, version, _ = struct.unpack_from("iBi", progress)
-        if version == 1:
-            # The compiler broke the original for these arguments. GCC turns `-(x / (y + 1))` into
-            # `x / ~y`, for example, which can overflow.
-            return "", k
         return describe_end(spec[0], os.WTERMSIG(status)), None
+    if version != DONE:
+        return f"{spec[0]}: left the process (exit {os.WEXITSTATUS(status)})", None
     return message, None
 
 
