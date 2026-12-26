@@ -1106,6 +1106,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `roundtrip.py --interfaces 200 --seed 1` makes, that is wrong for 52 on x86-64, 48 on ARM64 and 18 on ARM32, all among
   those that only another library calls. What is left over in another register can also look like such a part. One known
   case has a caller in the file: `pass_145` (ARM64, seed 2, GCC -O1), whose caller uses all of a `double` that shows as two `float`s.
+- On ARM64, `x8 = sp` can be a temporary for the ninth number or the address of a result: a read of another
+  unwritten field in the same block counts for a result, but a copy to the stack does not, and a read after
+  another call, in another block, of just the first field, or of a word also written later can still be missed.
 - On i386, `decompile` and `fragments` show a result of 64 bits if something goes to `edx` right before a return, or if
   callers use what is there (`World.has_second`). The first does not count if a return certainly finds nothing there, or
   what a function leaves for which that is known. Callers are only wrong if no return finds anything, since a word of a
