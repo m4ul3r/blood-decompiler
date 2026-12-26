@@ -468,6 +468,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   describe, `elf/outline` makes some up from the segments and the dynamic table, before anything else reads the file. What
   the relocations show, `.got` and `.plt`, it adds after those. Nothing else has to know. The names of sections are what
   readers go by, so what is made up has the usual ones.
+- In a linked Linux image for x86-64 or ARM64, `__bug_table` says which `ud2` or `brk #0x800` only warn.
+  `do_warn()` runs the instruction and the code goes on. `elf/warnings` checks every entry, with or without file
+  and line, with relative or absolute addresses. Without other signs of a kernel there is a note. A broken or
+  ambiguous table leaves traps in place with a note, and does not prove that callers end there.
 - A function never returns only if every way through its lifted code provably ends: in a call of something that never
   returns, in a jump to one, in an instruction that stops (`hlt`, `ud2`, `brk`, and for x86-64 the system calls `exit`, `exit_group` and
   `rt_sigreturn`), or in a loop without a way out (`lift.returns`, `World.stops`). A way out through code that was not
