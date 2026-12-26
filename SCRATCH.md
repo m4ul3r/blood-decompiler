@@ -789,7 +789,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   function that has made a number itself. It does not settle that a function has a word: on ARM, what a call leaves in
   `r0` is also where the next one finds its first argument (`World.shown_words`).
 - On 32-bit ARM, `s0` is half of `d0`. What an unknown call left there only is a `float` if that call certainly got a
-  number, or if another path returns one, and never if the function itself puts a word into `r0` for the return.
+  number, or if another path returns one, and never next to the result of a later call (`Func.is_behind_call`).
+- A number that is only handed on is as wide as what callers want of the function that does so. The register alone says
+  64 bits, and one such claim makes a `double` of every `float` further down (`World.note_results`).
 - `xor eax,eax` before the return can be `return 0`, but compilers also clear the registers that were in use if they are
   asked to (`-fzero-call-used-regs=used`). Next to a number that a call left, nothing in the function tells the two apart.
   Next to a value that is there for nothing but the return, a jump to a function that never returns says nothing about
