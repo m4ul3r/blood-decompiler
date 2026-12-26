@@ -85,7 +85,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `lift/mips*` | The same for MIPS32: `mips` (delay slots), `_integer`, `_memory` (also `lwl` with `lwr`), `_float` (coprocessor 1), `_frame`. Arguments under O32 are in `arm32_arguments` (`Taken.leads`) |
 | `supervise.blood` | Commands for a whole file run in a second process. If a function ends it, others leave that one out: `World.failed`, exit status 3. `BLOODCOMP_FAIL=NAME:HOW` has a function fail on purpose (`trap`, `recursion` or `memory`, or `print`: a trap while it is printed) |
-| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records`, `alike` and `propagate` (structures, which values of a function lead to the same one, and which functions share them), `aggregates` (structures by value on ARM32), `tables` (addresses that are more than those of texts), `texts` (parameters that are texts up to the zero), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
+| `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records`, `alike`, `propagate` and `connect` (structures, which values of a function lead to the same one, which functions and fields share them, and what gets different ones), `aggregates` (structures by value on ARM32), `tables` (addresses that are more than those of texts), `texts` (parameters that are texts up to the zero), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
 | `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `stackargs.c` what calls pass on the stack, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `complex.c` complex results with callers that the decompiler does not get to see, `noreturn.c` functions of the program that are called `err` or `error`, `x87.c` what calls and returns leave on the x87 register stack, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
 | `tools/` | The checks below |
 
@@ -773,14 +773,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Values of one function lead to the same record if a variable that the function follows can be any of them, or if one is a
   link of the other: loaded from a field that leads to the same type again, or stored there. A variable for two
   parameters does not count, because compilers merge the ends of unrelated paths. What only that connects may never
-  cost a record: it is left out where the fields do not fit together (`Shapes.bind_likely`).
+  cost a record: it is left out where the fields do not fit together (`Shapes.connect`).
+- A wrong record is worse than none. So a function that shows only one place of what it gets connects nothing, but takes
+  the record of what it gets if that is one: it may free anything, or look at a mark that all kinds of things have. If
+  it also gets what has no port, like the address of a variable, it can be for a counter, and takes none. A
+  field adds nothing to the record of a parameter, and says nothing if it goes to parameters with different records:
+  the types of a union often start with the same fields (`Shapes.connect_fields`).
 - Records and other pointer types spread across calls in two steps: `emit/propagate` finds out which parameters and
   results are the same record, and `emit/prototypes` everything else. In a declaration, a structure of the C library
   goes before a record, and that before an element type.
 - `roundtrip.py --readable` tests these guesses, one function at a time. Compare the failures with those of the last
-  version. Expected ones: `minus_quotient` and `quotient_times`, because GCC turns `-(x / y)` into `x / -y`, which
-  overflows for the smallest `x`, and on ARM64 functions that return their first argument, because they look as if
-  they returned nothing (`gives_back`). On ARM32, use sources with fixed-width types.
+  version. Expected ones: on ARM64, functions that return their first argument, because they look as if they returned
+  nothing (`gives_back`). On ARM32, use sources with fixed-width types.
 - A function in that check calls and reads a second copy of the original library (`Twin` in `roundtrip.py`), so that
   a failure blames one function and both versions change variables of their own. What the library does not export
   and what only has an address (`g_8c78`) is reached through pointers that a generated file fills in when the copy
