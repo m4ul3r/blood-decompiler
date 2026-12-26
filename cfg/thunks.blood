@@ -1,0 +1,111 @@
+/// Compilers and kernels hide indirect jumps from the processor: they put the target where the address to return to is, and
+/// return. Calls and jumps to that code say what it does here, not where it is.
+namespace cfg
+
+/// The instruction that `i` stands for if it leads through such code, and `i` otherwise. This goes by the code, since many
+/// programs have no names, and it is what the instruction does in any case:
+///
+/// - `call X` is `jmp reg` if there is `mov [rsp], reg; ret` at X, and `ret` for `lea rsp, [rsp + 8]; ret`.
+/// - `call T` and `jmp T` are `call reg` and `jmp reg` if there is `jmp reg` at T, or a call that stands for it.
+/// - `jmp T` is `ret` if there is a call at T that stands for it, or if T is the function through which a kernel returns. Any
+///   other one that only returns is empty, and a call of it can stay.
+fn through_thunk(im: elf.Image, t: x86.Tables, i: x86.Insn, failed: Map<u64, str>) -> x86.Insn {
+    // A return right after a push goes to what was pushed, not to the caller. Keep the address of the push:
+    // an operand relative to the instruction pointer counts from its end.
+    if t.name(i.name) == "push" && (i.operands[0] is .Mem(_) || i.operands[0] is .Reg(_)) && i.size != 2 {
+        let .Some(next) = im.bytes_at(i.end()) else { return i }
+        if next[0] != 0xe8 && next[0] != 0xe9 && next[0] != 0xeb { return i }
+        let .Some(after) = (try x86.decode(t, next, 0, i.end())).ok() else { return i }
+        if redirect(im, t, after, failed) is .Return { return x86.Insn { name: t.id_of("jmp") ?? i.name, ..i } }
+        return i
+    }
+    if !(i.operands[0] is .Target(_)) { return i }
+    match redirect(im, t, i, failed) {
+        .Jump(r) => stand_in(t, i, 0xe0, r)
+        .Call(r) => stand_in(t, i, 0xd0, r)
+        .Return => in_place_of(t, i, b"\xc3")
+        .None => i
+    }
+}
+
+priv fn redirect(im: elf.Image, t: x86.Tables, i: x86.Insn, failed: Map<u64, str>) -> Hidden {
+    let .Target(to) = i.operands[0] else { return .None }
+    let name: view str = t.name(i.name)
+    // A failed function has to stay a call of that function: it may hand on numbers, and the caller needs its note.
+    if (name != "call" && name != "jmp") || (t.is_i386 && i.size == 2) || failed.contains(to) { return .None }
+    let .Some(code) = im.bytes_at(to) else { return .None }
+    if name == "call" {
+        let hidden = hidden_at(im, t, to, code)
+        if !(hidden is .None) { return hidden }
+    }
+    let found = target_of(im, t, to, code, failed)
+    if name == "jmp" { return found }
+    if found is .Jump(r) { .Call(r) } else { .None }
+}
+
+/// What code does that a call hides: jump to the address in a register, or return.
+@derive(Copy)
+priv enum Hidden { Jump(u8), Call(u8), Return, None }
+
+/// What the code at `at` does if it starts with a jump through a register, or with a call that stands for one or for `ret`.
+priv fn target_of(im: elf.Image, t: x86.Tables, at: u64, code: [u8], failed: Map<u64, str>) -> Hidden {
+    let first = code[0]
+    if first == 0xc3 { return if im.symbol_at(at) is .Some(s) && s.name == "__x86_return_thunk" { .Return } else { .None } }
+    if first != 0xff && first != 0x41 && first != 0xe8 { return .None }
+    let .Some(i) = (try x86.decode(t, code, 0, at)).ok() else { return .None }
+    if first == 0xe8 {
+        let .Target(to) = i.operands[0] else { return .None }
+        if !im.is_code(to) || failed.contains(to) { return .None }
+        let .Some(behind) = im.bytes_at(to) else { return .None }
+        return hidden_at(im, t, to, behind)
+    }
+    // A function that jumps to one of its parameters calls it, and its callers pass that along with the others.
+    let .Reg(r) = i.operands[0] else { return .None }
+    if t.name(i.name) != "jmp" || r.class != .Gpr || r.num == x86.RSP { return .None }
+    if is_for_arguments(r.num, t.is_i386) && !(im.symbol_at(at) is .Some(s) && s.name == "__x86_indirect_thunk_${r.name()}") { return .None }
+    .Jump(r.num)
+}
+
+priv fn is_for_arguments(r: u8, i386: bool) -> bool {
+    if i386 { r == x86.RAX || r == x86.RDX || r == x86.RCX }
+    else { r == x86.RDI || r == x86.RSI || r == x86.RDX || r == x86.RCX || r == x86.R8 || r == x86.R9 }
+}
+
+/// What a call of `at` does if the code there replaces the address to return to with a register, or drops it, and returns.
+priv fn hidden_at(im: elf.Image, t: x86.Tables, at: u64, code: [u8]) -> Hidden {
+    // `mov`, `lea` and `add`, with or without a prefix.
+    if code.len() < 2 { return .None }
+    let first = if code[0] & 0xf0 == 0x40 && !t.is_i386 { code[1] } else { code[0] }
+    if first != 0x89 && first != 0x8d && first != 0x83 { return .None }
+    let .Some(i) = (try x86.decode(t, code, 0, at)).ok() else { return .None }
+    let word: i64 = if t.is_i386 { 4 } else { 8 }
+    let name: view str = t.name(i.name)
+    let found: Hidden = if name == "mov" && i.operands[0] is .Mem(m) && is_top(m, 0) && i.operands[1] is .Reg(r) && r.class == .Gpr && r.num != x86.RSP && r.size.to_i64() == word { .Jump(r.num) }
+        else if name == "lea" && is_stack_pointer(i.operands[0], word) && i.operands[1] is .Mem(m) && is_top(m, word) { .Return }
+        else if name == "add" && is_stack_pointer(i.operands[0], word) && i.operands[1] is .Imm { value, .. } && value == word { .Return }
+        else { return .None }
+    let next = i.end()
+    let .Some(end) = im.bytes_at(next) else { return .None }
+    if end[0] == 0xc3 { return found }
+    // A kernel can also return through a function.
+    if end[0] != 0xe9 && end[0] != 0xeb { return .None }
+    let .Some(last) = (try x86.decode(t, end, 0, next)).ok() else { return .None }
+    if last.operands[0] is .Target(to) && im.is_code(to) && im.bytes_at(to) is .Some(code) && code[0] == 0xc3 { found } else { .None }
+}
+
+priv fn is_top(m: x86.Mem, disp: i64) -> bool { m.base == x86.RSP && m.index == x86.NO_REG && m.seg == x86.SEG_NONE && m.disp == disp }
+
+priv fn is_stack_pointer(o: x86.Operand, size: i64) -> bool { o is .Reg(r) && r.class == .Gpr && r.num == x86.RSP && r.size.to_i64() == size }
+
+/// `call` or `jmp` through register `r` in the place of `i`: `kind` is the second byte of the instruction for `rax`.
+priv fn stand_in(t: x86.Tables, i: x86.Insn, kind: u8, r: u8) -> x86.Insn {
+    let code: [u8; 3] = if r < 8 { [0xff, kind + r, 0x90] } else { [0x41, 0xff, kind + (r - 8)] }
+    in_place_of(t, i, code[..])
+}
+
+/// The instruction that `code` starts with, as long as `i` and in its place.
+priv fn in_place_of(t: x86.Tables, i: x86.Insn, code: [u8]) -> x86.Insn {
+    let .Some(new) = (try x86.decode(t, code, 0, i.addr)).ok() else { return i }
+    new.len = i.len
+    new
+}
