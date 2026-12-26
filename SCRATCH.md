@@ -307,8 +307,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   or compares the address with another one or subtracts them. An index that only picks single bytes, and a
   comparison of two addresses that the function has itself, count in that function alone: many loops read a text that way,
   and in `git` one of them would take `"refs/heads/"` from all others.
-  Not seen yet: what a function does with an address that it gets (`sum("word", (char *)g_2008)`, where the second one is
-  the end of the first), one byte at a fixed place behind the text, and the size that a call names (`memcpy(x, "A", 160)`).
+  When a call passes two distinct fixed addresses in the same text, up to and including its terminating zero,
+  the caller keeps both addresses. A callee can walk from one to the other. An argument that a library function
+  reads only as a string can still be a literal: the linker can share the ends of independent strings.
+  Not seen yet: a start chosen by `?:`, a range passed in a structure, one byte at a fixed place behind the text,
+  and the size that a call names (`memcpy(x, "A", 160)`).
 - An argument of one letter or none is a literal only if the callee reads a text there: a library function or a format says
   so, or a function of the file hands it to one of these, or gets a longer text in another call (`emit/texts`). That
   function must not do anything else with the address: no store, no return, no index, no loop over the bytes, no
@@ -825,6 +828,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   function uses for anything else, since it only is left in the register then: `sqlite3_bind_double` saves its number over a call
   that does not take it, and from there, it went to `sqlite3_mutex_enter` and 1,300 other functions.
   Nor are those that a function saves for its variable arguments (`numbers_before_list`): they are for whoever goes through the list.
+- Compilers leave out an offset of a `va_list` that nothing reads, and save only the registers that can be read. If those are only
+  the ones for numbers, there are 48 bytes between the start of the area and the first of them on x86-64: the saves look like
+  variables that nobody reads, and have to stay in memory (`saves_only_numbers`).
+- A register that is saved whole at its place in the area has no name, even if the list starts after it: then the code already took
+  that number (`Variadic.is_consumed`), and the list is not what `va_start` writes.
 - On ARM64, a number that is handed on has 128 bits if the function saved all of the register and put it back for the call, or if a
   caller has both halves of one number there (`World.wide_numbers`). That both halves are what the function was given shows
   nothing: where paths meet, that is so for every register that nobody touched, and 1,700 functions of SQLite got a `_Float128`.
