@@ -83,7 +83,7 @@ test "MIPS truncated return cannot borrow a delay slot from unmapped memory" {
     let .Some(w) = mips_fixture(words, false) else { assert false; return }
     let g = w.graph_of(w.image.functions[0])
     assert g.blocks[0].exit is .Stop
-    assert g.problems[0].contains("delay slot at 0x1004")
+    assert g.problems[0] == diagnostic.at(.UnsupportedInstruction, 0x1004, "missing or unsupported MIPS delay slot at 0x1004")
 }
 
 test "MIPS unsigned comparisons sign-extend their immediate and shifts mask the count" {
@@ -94,12 +94,301 @@ test "MIPS unsigned comparisons sign-extend their immediate and shifts mask the 
     assert l.f.blocks[1].end is .Return { value, .. } && l.f.as_const(value) == .Some(8)
 }
 
+test "MIPS signed arithmetic traps at both limits even in a return slot writing zero" {
+    // t0 = INT32_MIN, t1 = -1, t2 = INT32_MAX, t3 = 1. A result discarded by $zero leaves v0 alone.
+    let cases: Vec<(u32, u64)> = [
+        (0x014b_1020, 0x8000_0000), // add v0,t2,t3
+        (0x0109_1020, 0x7fff_ffff), // add v0,t0,t1
+        (0x2142_0001, 0x8000_0000), // addi v0,t2,1
+        (0x2102_ffff, 0x7fff_ffff), // addi v0,t0,-1
+        (0x010b_1022, 0x7fff_ffff), // sub v0,t0,t3
+        (0x0008_1022, 0x8000_0000), // sub v0,zero,t0
+    ]
+    for big in [false, true] {
+        for (word, wrapped) in cases {
+            for discard in [false, true] {
+                let (dest, unsigned) = if word >> 26 == 8 { (2u32 << 16, 1u32 << 26) } else { (2u32 << 11, 1u32) }
+                let slot = if discard { word & ~dest } else { word }
+                for trapping in [false, true] {
+                    let words: Vec<u32> = [0x3c08_8000, 0x2409_ffff, 0x250a_ffff, 0x240b_0001, 0x2402_0007, 0x03e0_0008, if trapping { slot } else { slot | unsigned }]
+                    let .Some(w) = mips_fixture(words, big) else { assert false; return }
+                    let l = mips_translate(w)
+                    if trapping {
+                        assert l.f.calls.len() == 1 && l.f.calls[0].callee is .Helper(h) && l.f.asms[h] == "mips_trap_if_overflow"
+                        assert l.f.is_const(l.f.calls[0].args[0], 1)
+                    } else {
+                        assert l.f.calls.is_empty()
+                        assert l.f.blocks[1].end is .Return { value, .. } && l.f.is_const(value, if discard { 7 } else { wrapped })
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "MIPS signed arithmetic that reaches a limit without overflowing returns normally" {
+    // lui t0,0x8000; li t1,1; add v0,t0,t1; addi v0,v0,-1; jr ra; sub v0,v0,t0
+    for big in [false, true] {
+        let .Some(w) = mips_fixture([0x3c08_8000, 0x2409_0001, 0x0109_1020, 0x2042_ffff, 0x03e0_0008, 0x0048_1022], big) else { assert false; return }
+        let l = mips_translate(w)
+        assert l.f.calls.is_empty()
+        assert l.f.blocks[1].end is .Return { value, .. } && l.f.is_const(value, 0)
+    }
+}
+
+test "a frame made with addi has no overflow checks" {
+    // addi sp,sp,-16; sw a0,8(sp); lw v0,8(sp); jr ra; addi sp,sp,16
+    for big in [false, true] {
+        let .Some(w) = mips_fixture([0x23bd_fff0, 0xafa4_0008, 0x8fa2_0008, 0x03e0_0008, 0x23bd_0010], big) else { assert false; return }
+        let jumps = Jumps.new()
+        let .Done(lifted) = w.lift(w.image.functions[0], mut jumps, false) else { assert false; return }
+        assert lifted.f.calls.is_empty()
+        assert lifted.f.blocks[1].end is .Return { value, .. } && lifted.f.node(value).op == .Input
+    }
+}
+
+test "MIPS overflow checks survive lifting between stores when the result is unused" {
+    // sw a1,0(a0); add zero,a1,a2; jr ra; sw a2,4(a0)
+    for big in [false, true] {
+        let .Some(w) = mips_fixture([0xac85_0000, 0x00a6_0020, 0x03e0_0008, 0xac86_0004], big) else { assert false; return }
+        let jumps = Jumps.new()
+        let .Done(lifted) = w.lift(w.image.functions[0], mut jumps, false) else { assert false; return }
+        let b = lifted.f.blocks[1]
+        assert b.stmts[0] is .Store { .. } && b.stmts[1] is .Call(_) && b.stmts[2] is .Store { .. }
+        assert lifted.f.calls[0].callee is .Helper(h) && lifted.f.asms[h] == "mips_trap_if_overflow"
+        assert lifted.f.as_const(lifted.f.calls[0].args[0]).is_none()
+    }
+}
+
 test "MIPS unknown instruction in a return slot is not silently discarded" {
     let words: Vec<u32> = [0x03e0_0008, 0x7fff_ffff]
     let .Some(w) = mips_fixture(words, true) else { assert false; return }
     let l = mips_translate(w)
     assert l.f.blocks[1].stmts[0] is .Asm(text) && l.f.asms[text].contains("0x7fffffff")
-    assert l.notes[0].contains("0x1004")
+    assert l.notes[0].category == .UnsupportedInstruction && l.notes[0].addr == 0x1004 && l.notes[0].detail.contains("0x1004")
+}
+
+/// The only function of a file for O32 with hard float, as `unit` lifts it if that `is_exact`, and its signature.
+priv fn mips_only(words: [u32], big: bool, is_exact: bool) -> Option<(Lifted, abi.Signature)> needs { std.tasks.Tasks } {
+    let code = std.bytes.Bytes.new()
+    for word in words { if big { code.push_u32_be(word) } else { code.push_u32_le(word) } }
+    let size = code.len()
+    let seg = elf.Segment { addr: 0x1000, size, file_size: size, offset: 0, writable: false, executable: true }
+    let text = elf.Section { name: ".text", addr: 0x1000, size, offset: 0, executable: true, in_file: true, holds_variables: false }
+    let symbols: Vec<elf.Symbol> = [elf.Symbol { name: "only", addr: 0x1000, size, kind: .Function, is_exported: true }]
+    let image = (try elf.foreign_image(.Elf, .Mips32, std.bytes.Bytes.into_vec(move code), 0x1000, true, [seg], [text], move symbols, [])).ok()?
+    image.big_endian = big
+    image.passes_floats = true
+    let w = World.new(move image)
+    w.is_exact = is_exact
+    w.learn([0x1000])
+    w.take_finished(0x1000)
+}
+
+/// What the function returns in `$f0`, on the first way through it.
+priv fn mips_returned(lifted: Lifted) -> u32 {
+    for b in lifted.f.blocks { if b.end is .Return { float, .. } && float != ir.NONE { return float } }
+    ir.NONE
+}
+
+priv fn mips_number(lifted: Lifted) -> ir.Node { lifted.f.node(mips_returned(lifted)) }
+
+/// Whether `id` is what the function was called with in the variable `variable`.
+priv fn mips_given(lifted: Lifted, id: u32, variable: u32) -> bool {
+    let n = lifted.f.node(id)
+    let inner = if n.op == .Trunc || n.op == .Zext { lifted.f.node(n.a) } else { n }
+    inner.op == .Input && inner.imm == variable.to_u64()
+}
+
+/// How many nodes with `op` the function needs.
+priv fn mips_count(lifted: Lifted, op: ir.Op) -> u64 {
+    let live = lifted.f.live()
+    let count: u64 = 0
+    for i in 0..lifted.f.nodes.len() { if live[i] && lifted.f.nodes[i].op == op && lifted.f.resolve(i.to_u32()) == i.to_u32() { count += 1 } }
+    count
+}
+
+test "O32 has the first numbers in $$f12 and $$f14 and a result in $$f0, in either byte order" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for big in [false, true] {
+            // jr ra; madd.d $f0,$f12,$f12,$f14: the product is rounded before the sum
+            let .Some((sum, s)) = mips_only([0x03e0_0008, 0x4d8e_6021], big, true) else { assert false; return }
+            assert s.result == .Double && s.params == [.Double, .Double]
+            let n = mips_number(sum)
+            assert n.op == .Fadd && n.bits == 64 && sum.f.node(n.a).op == .Fmul && mips_given(sum, n.b, XMM_LOW + 6)
+            assert mips_given(sum, sum.f.node(n.a).a, XMM_LOW + 6) && mips_given(sum, sum.f.node(n.a).b, XMM_LOW + 7)
+            // mtc1 a2,$f0; cvt.d.w $f0,$f0; jr ra; div.d $f0,$f12,$f0: the word comes after the two that the number stands for
+            let .Some((ratio, s)) = mips_only([0x4486_0000, 0x4680_0021, 0x03e0_0008, 0x4620_6003], big, true) else { assert false; return }
+            assert s.result == .Double && s.params == [.Double, .Int]
+            let n = mips_number(ratio)
+            assert n.op == .Fdiv && mips_given(ratio, n.a, XMM_LOW + 6) && ratio.f.node(n.b).op == .IntToFloat && mips_given(ratio, ratio.f.node(n.b).a, 6)
+            // mtc1 a2,$f0; c.lt.s $f12,$f14; bc1f 0x1018; cvt.s.w $f0,$f0; jr ra; add.s $f0,$f12,$f0; jr ra; sub.s $f0,$f14,$f0
+            let .Some((either, s)) = mips_only([0x4486_0000, 0x460e_603c, 0x4500_0003, 0x4680_0020, 0x03e0_0008, 0x4600_6000, 0x03e0_0008, 0x4600_7001], big, true) else { assert false; return }
+            assert s.result == .Float && s.params == [.Float, .Float, .Int]
+            assert mips_count(either, .Flt) == 1 && mips_count(either, .Fadd) == 1 && mips_count(either, .Fsub) == 1 && mips_count(either, .Funordered) == 0
+        }
+    }
+}
+
+test "a number after a word is in general registers, with its halves in the order of the bytes" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // mtc1 a0,$f0; mtc1 a3,$f2; cvt.d.w $f0,$f0; mthc1 a2,$f2; jr ra; mul.d $f0,$f0,$f2
+        let .Some((product, s)) = mips_only([0x4484_0000, 0x4487_1000, 0x4680_0021, 0x44e6_1000, 0x03e0_0008, 0x4622_0002], true, true) else { assert false; return }
+        assert s.result == .Double && s.params == [.Int, .Int, .Int, .Int]
+        let n = mips_number(product)
+        let whole = product.f.node(n.b)
+        assert n.op == .Fmul && product.f.node(n.a).op == .IntToFloat && whole.op == .Insert && whole.imm == 32 && mips_given(product, whole.a, 7) && mips_given(product, whole.b, 6)
+        // mfc1 a3,$f12; mfhc1 a2,$f12; mtc1 a3,$f0; jr ra; mthc1 a2,$f0: through general registers and back, it is the same number
+        let .Some((same, s)) = mips_only([0x4407_6000, 0x4466_6000, 0x4487_0000, 0x03e0_0008, 0x44e6_0000], true, true) else { assert false; return }
+        assert s.result == .Double && s.params == [.Double] && mips_given(same, mips_returned(same), XMM_LOW + 6)
+    }
+}
+
+test "comparisons of coprocessor 1 set a bit that a branch or a conditional move reads" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // c.COND.d $f12,$f14; li v0,1; jr ra; movf v0,zero,$fcc0: for eq, ueq, olt, ult, ole, ule and un
+        for (how, ordered, with_none) in [(2u32, ir.Op.Feq, false), (3, .Feq, true), (4, .Flt, false), (5, .Flt, true), (6, .Fle, false), (7, .Fle, true), (1, .Funordered, true)] {
+            let .Some((asked, s)) = mips_only([0x462e_6030 | how, 0x2402_0001, 0x03e0_0008, 0x0000_1001], false, true) else { assert false; return }
+            assert !s.result.is_float() && s.params == [.Double, .Double]
+            assert mips_count(asked, ordered) == 1 && (mips_count(asked, .Funordered) == 1) == with_none
+        }
+        // c.lt.d $fcc5,$f12,$f14; li v0,1; jr ra; movf v0,zero,$fcc0: another bit, of which nothing is known
+        let .Some((other, _)) = mips_only([0x462e_653c, 0x2402_0001, 0x03e0_0008, 0x0000_1001], false, true) else { assert false; return }
+        assert mips_count(other, .Flt) == 0
+    }
+}
+
+test "conversions to a word round as their names say, and cvt.w as the program has set" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // trunc.w.d $f0,$f12; jr ra; mfc1 v0,$f0. Then round.w.d, ceil.w.d, floor.w.d and cvt.w.d in its place.
+        for (word, mode) in [(0x4620_600du32, 3u64), (0x4620_600c, 0), (0x4620_600e, 2), (0x4620_600f, 1), (0x4620_6024, 4)] {
+            let .Some((whole, s)) = mips_only([word, 0x03e0_0008, 0x4402_0000], true, true) else { assert false; return }
+            assert !s.result.is_float() && s.params == [.Double] && mips_count(whole, .FloatToInt) == 1
+            assert mips_count(whole, .Fround) == (if mode == 3 { 0 } else { 1 })
+            let live = whole.f.live()
+            for i in 0..whole.f.nodes.len() { if live[i] && whole.f.nodes[i].op == .Fround { assert whole.f.nodes[i].imm == mode } }
+        }
+        // mtc1 a0,$f0; jr ra; cvt.s.w $f0,$f0. And cvt.d.s $f0,$f12; cvt.s.d $f0,$f12.
+        let .Some((single, s)) = mips_only([0x4484_0000, 0x03e0_0008, 0x4680_0020], true, true) else { assert false; return }
+        assert s.result == .Float && s.params == [.Int] && mips_count(single, .IntToFloat) == 1
+        let .Some((wider, s)) = mips_only([0x03e0_0008, 0x4600_6021], true, true) else { assert false; return }
+        assert s.result == .Double && s.params == [.Float] && mips_count(wider, .FloatCast) == 1
+        let .Some((narrower, s)) = mips_only([0x03e0_0008, 0x4620_6020], true, true) else { assert false; return }
+        assert s.result == .Float && s.params == [.Double] && mips_count(narrower, .FloatCast) == 1
+    }
+}
+
+test "numbers in memory: with a fixed distance, with an index, and stored" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // lw v0,0(a0); ldc1 $f2,8(a0); mtc1 v0,$f0; cvt.d.w $f0,$f0; jr ra; add.d $f0,$f0,$f2
+        let .Some((field, s)) = mips_only([0x8c82_0000, 0xd482_0008, 0x4482_0000, 0x4680_0021, 0x03e0_0008, 0x4622_0000], false, true) else { assert false; return }
+        let n = mips_number(field)
+        assert s.result == .Double && s.params == [.Int] && n.op == .Fadd && field.f.node(n.b).op == .Load && field.f.node(n.b).bits == 64
+        // jr ra; ldxc1 $f0,a1(a0). And lwxc1.
+        let .Some((indexed, s)) = mips_only([0x03e0_0008, 0x4c85_0001], false, true) else { assert false; return }
+        let n = mips_number(indexed)
+        assert s.result == .Double && s.params == [.Int, .Int] && n.op == .Load && n.bits == 64 && indexed.f.node(n.a).op == .Add
+        let .Some((short, s)) = mips_only([0x03e0_0008, 0x4c85_0000], false, true) else { assert false; return }
+        assert s.result == .Float && mips_count(short, .Load) == 1
+        // jr ra; sdc1 $f12,0(a2). And swc1 $f12,0(a1), which is the word after a number of 32 bits.
+        let .Some((stored, s)) = mips_only([0x03e0_0008, 0xf4cc_0000], false, true) else { assert false; return }
+        assert s.params == [.Double, .Int] && stored.f.blocks[1].stmts[0] is .Store { value, .. } && mips_given(stored, value, XMM_LOW + 6) && stored.f.node(value).bits == 64
+        let .Some((half, s)) = mips_only([0x03e0_0008, 0xe4ac_0000], false, true) else { assert false; return }
+        assert s.params == [.Float, .Int] && half.f.blocks[1].stmts[0] is .Store { value, .. } && half.f.node(value).bits == 32
+    }
+}
+
+priv fn mips_float_fixture(words: [u32], big: bool) -> Option<World> {
+    let im = mips_image(words, big)?
+    im.passes_floats = true
+    .Some(World.new(move im))
+}
+
+test "coprocessor 1 without a model keeps the name of the instruction, and what it writes is unknown" {
+    // jr ra; then cfc1 v0,$31, add.d $f1,$f12,$f14 with an odd register for 64 bits, trunc.l.d $f0,$f12, recip.d $f0,$f12
+    for (word, text) in [(0x4442_f800u32, "cfc1\tv0,$$31"), (0x462e_6040, "add.d\t$$f1,$$f12,$$f14"), (0x4620_6009, "trunc.l.d\t$$f0,$$f12"), (0x4620_6015, "recip.d\t$$f0,$$f12")] {
+        let .Some(w) = mips_float_fixture([0x03e0_0008, word], false) else { assert false; return }
+        let l = mips_translate(w)
+        assert l.f.blocks[1].stmts[0] is .Asm(shown) && l.f.asms[shown] == text
+        assert l.notes[0].detail.contains("0x1004")
+        if word != 0x4442_f800 { assert l.f.node(l.read_in(1, XMM_LOW)).op == .Undef }
+    }
+    // jr ra; add.d $f0,$f12,$f14 in a program for registers of 64 bits
+    let .Some(w) = mips_float_fixture([0x03e0_0008, 0x462e_6000], false) else { assert false; return }
+    w.image.passes_floats = false
+    let l = mips_translate(w)
+    assert l.f.blocks[1].stmts[0] is .Asm(shown) && l.f.asms[shown] == "add.d\t$$f0,$$f12,$$f14"
+}
+
+test "a call under O32 takes a number from $$f12 only as its first argument" {
+    // jal 0x1010; li a2,41; jr ra; nop; jr ra; nop: the callee has a number and a word
+    let .Some(w) = mips_float_fixture([0x0c00_0404, 0x2406_0029, 0x03e0_0008, 0, 0x03e0_0008, 0], false) else { assert false; return }
+    w.found.insert(0x1010, abi.Signature { result: .Double, params: [.Double, .Int], format: 0, scans: false, open: false, beyond: false, ignored: 0, pair: false, place: 0 })
+    let l = mips_translate(w)
+    let call: view ir.Call = l.f.calls[0]
+    assert call.floats.len() == 1 && l.f.node(call.floats[0]).op == .Input && l.f.node(call.floats[0]).imm == (XMM_LOW + 6).to_u64()
+    assert call.args.len() == 1 && l.f.as_const(call.args[0]) == .Some(41)
+    // The same callee with a word first: the number is in a2 and a3.
+    w.found.insert(0x1010, abi.Signature { result: .Double, params: [.Int, .Double], format: 0, scans: false, open: false, beyond: false, ignored: 0, pair: false, place: 0 })
+    let l = mips_translate(w)
+    assert l.f.calls[0].floats.len() == 1 && l.f.node(l.f.calls[0].floats[0]).op == .Insert && l.f.calls[0].args.len() == 1
+    // mov.d $f12,$f14; jalr v0; li a2,7; jr ra; nop: nothing is known about the callee, and this block has set $f12
+    let .Some(w) = mips_float_fixture([0x4620_7306, 0x0040_f809, 0x2406_0007, 0x03e0_0008, 0], false) else { assert false; return }
+    let l = mips_translate(w)
+    assert l.f.calls[0].floats.len() == 1 && l.f.calls[0].certain_floats == 1 && l.f.calls[0].certain == 1 && l.f.as_const(l.f.calls[0].args[0]) == .Some(7)
+    // li a0,1; jalr v0; li a1,2; jr ra; nop: it has set a0, so what is in $f12 is not for the callee
+    let .Some(w) = mips_float_fixture([0x2404_0001, 0x0040_f809, 0x2405_0002, 0x03e0_0008, 0], false) else { assert false; return }
+    let l = mips_translate(w)
+    assert l.f.calls[0].floats.len() == 0 && l.f.calls[0].args.len() >= 2 && l.f.as_const(l.f.calls[0].args[0]) == .Some(1)
+}
+
+test "what an instruction without a model reads is a parameter" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // addiu a1,a1,8; lwl v0,0(a1); jr ra; nop: half a word at the second argument
+        let .Some((half, s)) = mips_only([0x24a5_0008, 0x88a2_0000, 0x03e0_0008, 0], true, false) else { assert false; return }
+        assert half.problems.len() == 1 && s.params == [.Int, .Int]
+        // jr ra; trunc.l.d $f0,$f12
+        let .Some((_, s)) = mips_only([0x03e0_0008, 0x4620_6009], true, false) else { assert false; return }
+        assert s.params == [.Double]
+    }
+}
+
+test "of two results under O32, the one that was written last counts" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for is_exact in [false, true] {
+            // li v0,0; ldc1 $f0,0(a0); jr ra; nop: Clang makes such a zero without optimization
+            let .Some((_, s)) = mips_only([0x2402_0000, 0xd480_0000, 0x03e0_0008, 0], true, is_exact) else { assert false; return }
+            assert s.result == .Double && s.params == [.Int]
+            // ldc1 $f0,0(a0); li v0,1; jr ra; nop
+            let .Some((_, s)) = mips_only([0xd480_0000, 0x2402_0001, 0x03e0_0008, 0], true, is_exact) else { assert false; return }
+            assert !s.result.is_float() && s.result != .Void
+            // add.d $f0,$f12,$f12; sdc1 $f0,0(a2); jr ra; lw v0,4(a2): the number has been stored, and nothing looks at the word
+            let .Some((_, s)) = mips_only([0x462c_6000, 0xf4c0_0000, 0x03e0_0008, 0x8cc2_0004], true, is_exact) else { assert false; return }
+            assert !s.result.is_float() && s.result != .Void
+        }
+    }
+}
+
+test "lwl and lwr at any distance are one word for reading, and four bytes where the output has to compile" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // lwl v1,1(a0); lwl v0,7(a0); lwr v1,4(a0); lwr v0,10(a0); jr ra; addu v0,v1,v0
+        let words: Vec<u32> = [0x8883_0001, 0x8882_0007, 0x9883_0004, 0x9882_000a, 0x03e0_0008, 0x0062_1021]
+        let .Some((read, _)) = mips_only(words, true, false) else { assert false; return }
+        assert read.problems.len() == 1 && read.problems[0].detail == "some words here are at addresses that need not be multiples of four" && mips_count(read, .Load) == 2
+        let .Some((exact, _)) = mips_only(words, true, true) else { assert false; return }
+        assert exact.problems.is_empty() && mips_count(exact, .Load) == 8
+        for b in exact.f.blocks { for s in b.stmts { assert s is .Load(id) && exact.f.node(id).bits == 8 } }
+        // With the other byte order, the same instructions do not make a word.
+        let .Some((other, _)) = mips_only(words, false, true) else { assert false; return }
+        assert other.problems.len() == 4 && other.problems[0].detail.contains("lwl\tv1,1(a0)")
+        // swl a1,1(a0); swr a1,4(a0); jr ra; nop
+        let .Some((store, _)) = mips_only([0xa885_0001, 0xb885_0004, 0x03e0_0008, 0], true, true) else { assert false; return }
+        assert store.problems.is_empty() && store.f.blocks[1].stmts.len() == 4
+        for s in store.f.blocks[1].stmts { assert s is .Store { value, .. } && store.f.node(value).bits == 8 }
+        // lwl v0,3(a0); jr ra; nop: half a word has no model
+        let .Some((half, _)) = mips_only([0x8882_0003, 0x03e0_0008, 0], false, true) else { assert false; return }
+        assert half.problems.len() == 1 && half.f.blocks[1].stmts[0] is .Asm(_)
+    }
 }
 
 /// `words` with the address of the first one in a table right behind them, as an image whose global pointer is `pointer`.
@@ -167,7 +456,10 @@ test "MIPS code that is none does not lead into other functions, if the file has
             let is_doubtful = unknown && other == "MIPS16"
             assert (g.blocks[g.index.get(0x1018)?].exit is .Tail(_)) == is_doubtful
             // It ends before 0x1010 then, although the code there does not.
-            let notes: Vec<str> = if is_doubtful { ["the code at 0x100c runs past the end of the function", "some code in this file is MIPS16, which is not supported, and this may be a part of that"] } else { [] }
+            let notes: Vec<diagnostic.Problem> = if is_doubtful { [
+                diagnostic.at(.IncompleteAnalysis, 0x100c, "the code at 0x100c runs past the end of the function"),
+                diagnostic.at(.UnsupportedInstruction, 0x1000, "some code in this file is MIPS16, which is not supported, and this may be a part of that"),
+            ] } else { [] }
             assert g.problems == notes
         }
     }
@@ -216,7 +508,7 @@ test "a function in MIPS16 code is not read as MIPS32, and says what it is" {
     assert im.transfers.is_empty()
     let w = World.new(move im)
     let g = w.graph_of(w.image.functions[0])
-    assert g.problems == ["this is MIPS16 code, which is not supported"] && g.blocks.len() == 1
+    assert g.problems == [diagnostic.at(.UnsupportedInstruction, 0x1009, "this is MIPS16 code, which is not supported")] && g.blocks.len() == 1
     // Nothing says that it does not come back.
     assert g.blocks[0].is_open
 }

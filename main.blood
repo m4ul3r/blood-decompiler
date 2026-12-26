@@ -8,6 +8,7 @@ usage: bloodcomp [--no-cache] COMMAND FILE [--pdb PATH | --no-pdb] [FUNCTION...]
   sweep FILE                 the same without names and bytes, for comparing tools
   modes FILE                 where A32 code, T32 code and data begin in 32-bit ARM files
   decompile FILE [NAME...]   print selected functions as C, or every function
+  diagnostics FILE [NAME...] report decompilation issues as JSON Lines, one per issue
   fragments FILE [NAME...]   print isolated C definitions with exact entry addresses
   signatures FILE [NAME...]  print source or inferred function prototypes
   structs FILE [NAME...]     print source or inferred record layouts
@@ -16,23 +17,25 @@ usage: bloodcomp [--no-cache] COMMAND FILE [--pdb PATH | --no-pdb] [FUNCTION...]
 NAME is a function's name or an address such as 0x401136.
 Named queries and function discovery are cached under BLOODCOMP_CACHE_DIR/bloodcomp
 (default: the user's cache directory). --no-cache skips cache reads and writes.
+The exit status is 3 if some functions of a whole file could not be decompiled: the output says which.
 PE files use a matching local PDB beside the image by default.
 Fragments use machine inputs, not debug types; numeric selectors must be function starts.
 """
 
-priv fn load(path: str, move bytes: Vec<u8>, requested: Option<str>, automatic: bool, cache: Option<AnalysisCache>) -> (elf.Image, Option<dwarf.Info>) needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+priv fn load(path: str, move bytes: Vec<u8>, symbols: Symbols, cache: Option<AnalysisCache>) -> (elf.Image, Option<dwarf.Info>) needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
     let im = try { elf.Image.parse(move bytes)? } catch {
         elf.Unsupported { reason } => { std.sys.Stdio.eprintln("bloodcomp: $path: $reason"); fail Exit { code: 1 } }
     }
-    let external = load_symbols(mut im, path, requested, automatic)?
+    let external = load_symbols(mut im, path, symbols)?
     match im.machine {
         .X86 | .I386 => {
-            let t = if im.machine == .I386 { x86.Tables.i386() } else { x86.Tables.new() }
+            let t = im.take_tables()
             let found = discovered(cache, { => cfg.discover(im, t) })
             im.add_functions(found.starts)
             im.transfers = found.transfers
             cfg.find_picked(mut im, t)
             if im.format == .Elf { cfg.name_main(mut im, t) }
+            im.decoder = .Some(t)
         }
         .Arm64 => {
             let found = discovered(cache, { => cfg.discover_arm64(im) })
@@ -62,49 +65,50 @@ priv fn list_functions(im: elf.Image, mut out: std.bytes.Bytes) {
     }
 }
 
-/// The function a user means by a name or an address.
-priv fn find_function(im: elf.Image, name: str) -> elf.Function needs { std.sys.Stdio } fails { Exit } {
-    let found = if name.starts_with("0x") {
-        let .Some(addr) = (try std.num.parse_u64_radix(name[2..], 16)).ok() else {
-            std.sys.Stdio.eprintln("bloodcomp: invalid address $name")
-            fail Exit { code: 1 }
-        }
-        im.function_at(im.code_address(addr))
-    } else {
-        im.function_named(name)
+/// Numeric selectors refer to a containing function except in fragments, where
+/// the entry has to match exactly. Keep diagnostics in the user's spelling.
+priv fn find_function(im: elf.Image, selector: Selector) -> view elf.Function from im needs { std.sys.Stdio } fails { Exit } {
+    let name: view str = selector.text
+    let found = if selector.address is .Some(addr) { im.function_at(im.code_address(addr)) } else { im.function_named(name) }
+    if found is .Some(f) { return f }
+    for s in im.symbols {
+        if s.name == name && im.function_at(s.addr) is .Some(f) && f.addr == s.addr { return f }
     }
-    if found is .Some(f) { return f.to_owned() }
-    // It can have several names.
-    for s in im.symbols { if s.name == name && im.function_at(s.addr) is .Some(f) && f.addr == s.addr { return f.to_owned() } }
-    for i in im.indirect { if i.name == name && im.function_at(i.resolver) is .Some(f) { return f.to_owned() } }
+    for i in im.indirect {
+        if i.name == name && im.function_at(i.resolver) is .Some(f) { return f }
+    }
     std.sys.Stdio.eprintln("bloodcomp: no function called $name")
     fail Exit { code: 1 }
 }
 
-/// The functions named on the command line, or all of them.
-priv fn pick_functions(im: elf.Image, args: Vec<str>) -> Vec<elf.Function> needs { std.sys.Stdio } fails { Exit } {
-    let out: Vec<elf.Function> = []
+priv struct Delivery {
+    notice: str = ""
+    streamed: bool = false
+    missing_entry: bool = false
+}
+
+/// A mixed fragment request still produces useful output. Don't cache it:
+/// a hit would otherwise suppress the missing selectors on stderr.
+priv fn pick_functions(im: elf.Image, request: Options, mut delivery: Delivery) -> Vec<elf.Function> needs { std.sys.Stdio } fails { Exit } {
+    if request.selectors.is_empty() { return [f.clone() for f in im.functions if !f.is_part] }
+    let out: Vec<elf.Function> = Vec.with_capacity(request.selectors.len())
     let selected: Set<u64> = Set.new()
-    for name in args.view_of()[2..] {
-        if args[0] == "fragments" && name.starts_with("0x") {
-            let .Some(raw) = (try std.num.parse_u64_radix(name[2..], 16)).ok() else {
-                std.sys.Stdio.eprintln("bloodcomp: invalid address $name")
-                fail Exit { code: 1 }
-            }
+    let fragments = request.command == .Fragments
+    for selector in request.selectors {
+        if fragments && selector.address is .Some(raw) {
             let at = im.code_address(raw)
-            if !(im.function_at(at) is .Some(f) && f.addr == at) {
-                std.sys.Stdio.eprintln("bloodcomp: no entry at $name")
-                continue
+            if im.function_at(at) is .Some(f) && f.addr == at {
+                if selected.insert(at) { out.push(f.to_owned()) }
+            } else {
+                std.sys.Stdio.eprintln("bloodcomp: no entry at ${selector.text}")
+                delivery.missing_entry = true
             }
+            continue
         }
-        let f = find_function(im, name)?
-        if args[0] != "fragments" || selected.insert(f.addr) { out.push(f) }
+        let f = find_function(im, selector)?
+        if !fragments || selected.insert(f.addr) { out.push(f.to_owned()) }
     }
-    if args.len() > 2 && out.is_empty() { fail Exit { code: 1 } }
-    if args.len() > 2 { return out }
-    for f in im.functions {
-        if !f.is_part { out.push(f.clone()) }
-    }
+    if out.is_empty() { fail Exit { code: 1 } }
     out
 }
 
@@ -142,12 +146,12 @@ priv fn push_sections_arm32(im: elf.Image, has_names: bool, mut out: std.bytes.B
     for s in im.sections { if s.executable && s.in_file { push_code_arm32(im, im.bytes[s.offset..s.offset + s.size], s.addr, has_names, mut out) } }
 }
 
-priv fn sweep(im: elf.Image, mut out: std.bytes.Bytes) {
+priv fn sweep(move im: elf.Image, mut out: std.bytes.Bytes) {
     if im.machine == .Arm32 {
         push_sections_arm32(im, false, mut out)
         return
     }
-    let t = if im.machine == .I386 { x86.Tables.i386() } else { x86.Tables.new() }
+    let t = im.take_tables()
     for s in im.sections {
         if !s.executable || !s.in_file { continue }
         let code = im.bytes[s.offset..s.offset + s.size]
@@ -186,38 +190,70 @@ priv fn sweep_words(code: [u8], addr: u64, mut out: std.bytes.Bytes) {
 priv const PART: u64 = 1024
 
 /// A function on its way through the last steps.
-priv struct Printing {
-    fun: elf.Function
-    lifted: Option<(lift.Lifted, abi.Signature)>
-    ready: Option<emit.Prepared>
-    made: Option<emit.Output>
+priv enum Printing {
+    Pending { fun: elf.Function, lifted: lift.Lifted, signature: abi.Signature }
+    Prepared(emit.Prepared)
+    Printed(emit.Output)
+    /// Somebody has temporarily taken ownership of the previous stage.
+    Taken
 }
 
-/// Prints `functions`, which have all been analyzed.
-priv fn print_all(mut w: lift.World, functions: [elf.Function], mut hints: emit.Prototypes) -> Vec<emit.Output> needs { std.tasks.Tasks } {
-    let jobs: Vec<Printing> = []
-    for f in functions { jobs.push(Printing { fun: f.clone(), lifted: w.take_finished(f.addr), ready: .None, made: .None }) }
-    std.tasks.par_for_chunks_mut(mut jobs, 1, { _, mut job =>
-        if job[0].lifted.take() is .Some((lifted, signature)) { job[0].ready = .Some(emit.prepare(w, job[0].fun.clone(), move lifted, move signature, hints)) }
-    })
-    // Functions that share a variable have to agree on its type, and callers with the function they call.
+/// Which function the next step is about, if there is one.
+priv fn Printing.addr(job: Printing) -> Option<u64> {
+    match job { .Pending { fun, .. } => .Some(fun.addr), .Prepared(ready) => .Some(ready.addr()), _ => .None }
+}
+
+priv fn Printing.prepare(mut job: Printing, w: lift.World, hints: emit.Prototypes) needs { lift.Progress } {
+    if !(job is .Pending { .. }) { return }
+    let .Pending { fun, lifted, signature } = std.mem.replace(mut job, Printing.Taken) else { assert false; return }
+    let addr = fun.addr
+    lift.Progress.begin(addr)
+    job = .Prepared(emit.prepare(w, move fun, move lifted, move signature, hints))
+    lift.Progress.end(addr)
+}
+
+/// Functions that share a variable have to agree on its type: `known` has it, unless each has its own output.
+priv fn Printing.print(mut job: Printing, w: lift.World, known: Map<u64, emit.Global>, hints: emit.Prototypes) needs { lift.Progress } {
+    if !(job is .Prepared(_)) { return }
+    let .Prepared(ready) = std.mem.replace(mut job, Printing.Taken) else { assert false; return }
+    let addr = ready.addr()
+    lift.Progress.begin(addr)
+    if w.provoked is .Some((at, how)) && how == "print" { assert at != addr }
+    let own = std.mem.take(mut ready.globals)
+    job = .Printed(emit.print(w, move ready, if w.is_exact || w.fragments { known } else { own }, hints))
+    lift.Progress.end(addr)
+}
+
+/// Prints `functions`, several at a time.
+priv fn print_all(mut w: lift.World, functions: [elf.Function], mut hints: emit.Prototypes) -> Vec<emit.Output> needs { std.tasks.Tasks, lift.Progress } {
+    let jobs: Vec<Printing> = Vec.with_capacity(functions.len())
+    for f in functions {
+        if w.failed.get_cloned(f.addr) is .Some(reason) { jobs.push(.Printed(emit.failed_output(w, f.addr, reason))); continue }
+        if w.take_finished(f.addr) is .Some((lifted, signature)) {
+            jobs.push(.Pending { fun: f.clone(), lifted, signature })
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut jobs, 1, { _, mut job => if job[0].addr() is .Some(addr) && !w.suspects.contains(addr) { job[0].prepare(w, hints) } })
+    // The others come one at a time. What is done has nothing left to take.
+    for job in mut jobs { job.prepare(w, hints) }
+    // A batch must agree on globals and declarations before printing any caller.
     let known: Map<u64, emit.Global> = Map.new()
     if w.is_exact || w.fragments {
-        for j in jobs {
-            if j.ready is .Some(ready) {
+        for job in jobs {
+            if job is .Prepared(ready) {
                 emit.absorb_globals(mut known, ready.globals)
                 hints.remember(ready)
             }
         }
     }
-    std.tasks.par_for_chunks_mut(mut jobs, 1, { _, mut job =>
-        if job[0].ready.take() is .Some(ready) {
-            let own = std.mem.take(mut ready.globals)
-            job[0].made = .Some(emit.print(w, move ready, if w.is_exact || w.fragments { known } else { own }, hints))
-        }
-    })
-    let out: Vec<emit.Output> = []
-    for j in move jobs { if j.made is .Some(made) { out.push(made) } }
+    std.tasks.par_for_chunks_mut(mut jobs, 1, { _, mut job => if job[0].addr() is .Some(addr) && !w.suspects.contains(addr) { job[0].print(w, known, hints) } })
+    for job in mut jobs { job.print(w, known, hints) }
+    let out: Vec<emit.Output> = Vec.with_capacity(jobs.len())
+    for job in move jobs {
+        let .Printed(made) = move job else { assert false; continue }
+        out.push(made)
+    }
+    emit.fit_failed(w, mut out)
     out
 }
 
@@ -236,9 +272,7 @@ priv fn context(w: lift.World, targets: Vec<elf.Function>) -> Vec<u64> {
     for (site, dest) in w.image.transfers {
         let to = w.code_behind(w.image.target_of(dest))
         if !(w.image.function_at(to) is .Some(f) && f.addr == to) { continue }
-        let callers = edges.remove(to) ?? []
-        callers.push(site)
-        edges.insert(to, callers)
+        edges.push_entry(to, site)
     }
     let work = wanted.items()
     while (try work.pop()).ok() is .Some(to) {
@@ -254,102 +288,136 @@ priv fn context(w: lift.World, targets: Vec<elf.Function>) -> Vec<u64> {
 }
 
 /// Leaves in `notice` what the reader of the output should know about the file.
-priv fn run(move raw: Vec<str>, mut out: std.bytes.Bytes, mut notice: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { Exit } {
-    let Options { args, path, automatic, uses_cache } = options(move raw)?
-    if args.len() < 2 {
-        std.sys.Stdio.eprintln(USAGE)
-        fail Exit { code: 2 }
+priv fn run(move raw: Vec<str>, mut out: std.bytes.Bytes, mut notice: str, trouble: Trouble) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { Exit } {
+    let request = options(move raw)?
+    let file: view str = request.file
+    let bytes = try { std.sys.Fs.read(file)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bloodcomp: cannot read $file: $kind")
+            fail Exit { code: 1 }
+        }
     }
-    // Whole-program exports can dwarf the binary. Keep the cache for interactive use.
-    let interactive = match args[0] {
-        "funcs" => true
-        "modes" | "unit" | "sweep" => false
-        "disasm" | "decompile" | "fragments" | "signatures" | "structs" | "ir" => args.len() > 2
-        _ => { std.sys.Stdio.eprintln(USAGE); fail Exit { code: 2 } }
+    if elf.other_code(bytes) is .Some(name) {
+        std.sys.Stdio.eprintln("bloodcomp: $file: some of the code is $name, which is not supported: without symbols, it is read as MIPS32 and comes out wrong")
     }
-    if args[0] == "fragments" && path.is_some() {
-        std.sys.Stdio.eprintln("bloodcomp: fragments does not use debug symbols; use decompile with --pdb")
-        fail Exit { code: 2 }
+    // PDB contents influence the answer but aren't part of the image key.
+    let complete = match request.symbols {
+        .Explicit(_) => false
+        .Disabled => true
+        .Automatic => !std.bytes.starts_with(bytes, "MZ")
     }
-    let uses_pdb = match args[0] { "fragments" | "unit" | "modes" | "sweep" => false, _ => automatic }
-    let bytes = try { std.sys.Fs.read(args[1])? } catch {
-        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("bloodcomp: cannot read ${args[1]}: $kind"); fail Exit { code: 1 } }
-    }
-    if elf.other_code(bytes) is .Some(name) { std.sys.Stdio.eprintln("bloodcomp: ${args[1]}: some of the code is $name, which is not supported: without symbols, it is read as MIPS32 and comes out wrong") }
-    // What a PDB says goes into the answer, but the key only has the bytes of the program.
-    let is_complete = path.is_none() && !(uses_pdb && std.bytes.starts_with(bytes, "MZ"))
-    let cache: Option<AnalysisCache> = if uses_cache && interactive && is_complete { AnalysisCache.open(bytes) } else { .None }
-    let answer = if cache is .Some(c) { Option.Some(c.query(args)) } else { Option<Entry>.None }
+    let cache: Option<AnalysisCache> = if request.uses_cache && complete { AnalysisCache.open(bytes) } else { .None }
+    let answer = if cache is .Some(c) { Option.Some(answer_for(c, request.command, request.selectors)) } else { Option<Entry>.None }
     if answer is .Some(entry) && entry.read() is .Some(hit) {
         let end = std.bytes.find_byte(hit, 0, hit.len(), 0)
-        notice = "bloodcomp: ${args[1]}: ${std.text.from_utf8_lossy(hit.view_of()[..end])}"
-        if end == 0 { notice = "" }
-        out.push_bytes(hit.view_of()[end + 1..])
-        return
+        if end < hit.len() {
+            if end != 0 { notice = "bloodcomp: $file: ${std.text.from_utf8_lossy(hit.view_of()[..end])}" }
+            out.push_bytes(hit.view_of()[end + 1..])
+            return
+        }
     }
-    let (im, external) = load(args[1], move bytes, path, uses_pdb, cache)?
-    let found = ""
-    render(args, move im, move external, mut out, mut found)?
-    if !found.is_empty() { notice = "bloodcomp: ${args[1]}: $found" }
-    if answer is .Some(entry) {
+    let (im, external) = load(file, move bytes, request.symbols, cache)?
+    // What is written already would come twice if another worker had to start again.
+    let delivery = Delivery { streamed: answer.is_none() && !trouble.is_worker }
+    render(request, move im, move external, mut out, mut delivery, trouble)?
+    if !delivery.notice.is_empty() { notice = "bloodcomp: $file: ${delivery.notice}" }
+    if !delivery.missing_entry && trouble.failed.is_empty() && answer is .Some(entry) {
         // The notice belongs to the answer, and has no NUL itself.
-        let kept = std.bytes.Bytes.with_capacity(found.len() + 1 + out.len())
-        kept.push_str(found)
+        let size = delivery.notice.len() + 1 + out.len()
+        if size > SLOT_BYTES { return }
+        let kept = std.bytes.Bytes.with_capacity(size)
+        kept.push_str(delivery.notice)
         kept.push_byte(0)
         kept.push_bytes(out)
         entry.save(kept)
     }
 }
 
+/// Commit one batch exactly once, including on a closed pipe or a real write error.
+priv fn flush_batch(mut out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { Exit } {
+    let sent = try std.sys.Stdio.write_out_or_broken_pipe(out)
+    out.clear()
+    match sent {
+        .Ok(more) => more
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bloodcomp: cannot write the output: ${e.kind}")
+            fail Exit { code: 1 }
+        }
+    }
+}
 
-priv fn render(args: Vec<str>, move im: elf.Image, move external: Option<dwarf.Info>, mut out: std.bytes.Bytes, mut notice: str) needs { std.sys.Stdio, std.tasks.Tasks } fails { Exit } {
-    let fragments = args[0] == "fragments"
-    match args[0] {
-        "funcs" => list_functions(im, mut out)
-        "modes" => for (addr, mode) in im.modes {
+/// Hex strings preserve every address bit even for JSON readers with only doubles.
+priv fn push_diagnostics(made: emit.Output, mut out: std.bytes.Bytes) {
+    for p in made.problems {
+        out.push_str("{\"function\":")
+        std.json.push_str_with(mut out, made.name, std.json.PutStrOptions {})
+        out.push_str(",\"entry\":\"0x${elf.hex(made.addr)}\",\"address\":\"0x${elf.hex(p.addr)}\",\"category\":\"${p.category.code()}\",\"detail\":")
+        std.json.push_str_with(mut out, p.detail, std.json.PutStrOptions {})
+        out.push_str("}\n")
+    }
+}
+
+priv fn render(request: Options, move im: elf.Image, move external: Option<dwarf.Info>, mut out: std.bytes.Bytes, mut delivery: Delivery, trouble: Trouble) needs { std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { Exit } {
+    let command = request.command
+    let fragments = command == .Fragments
+    let whole = request.selectors.is_empty()
+    match command {
+        .Funcs => list_functions(im, mut out)
+        .Modes => for (addr, mode) in im.modes {
             out.push_hex(addr, 0, .Lower)
             out.push_str(match mode { .Unknown => "\tnone\n", .Arm => "\tarm\n", .Thumb => "\tthumb\n", .Data => "\tdata\n" })
         }
-        "sweep" => sweep(im, mut out)
-        "disasm" => {
+        .Sweep => sweep(move im, mut out)
+        .Disasm => {
             if im.machine == .Arm32 {
-                for name in args.view_of()[2..] {
-                    let f = find_function(im, name)?
+                for selector in request.selectors {
+                    let f = find_function(im, selector)?
                     let .Some(rest) = im.bytes_at(f.addr) else { continue }
                     push_code_arm32(im, rest[..if f.size < rest.len() { f.size } else { rest.len() }], f.addr, true, mut out)
                 }
-                if args.len() == 2 { push_sections_arm32(im, true, mut out) }
+                if whole { push_sections_arm32(im, true, mut out) }
                 return
             }
             let w = lift.World.new(move im)
-            for name in args.view_of()[2..] {
-                let f = find_function(w.image, name)?
+            for selector in request.selectors {
+                let f = find_function(w.image, selector)?
                 emit.push_listing(w, f.addr, f.addr + f.size, mut out)
             }
-            if args.len() > 2 { return }
+            if !whole { return }
             for s in w.image.sections {
                 if !s.executable || !s.in_file { continue }
                 out.push_str("\nsection ${s.name}:\n")
                 emit.push_listing(w, s.addr, s.addr + s.size, mut out)
             }
         }
-        "decompile" | "fragments" | "signatures" | "structs" | "unit" => {
+        .Decompile | .Diagnostics | .Fragments | .Signatures | .Structs | .Unit => {
             if fragments && im.machine == .Arm32 {
                 let entries: Vec<u64> = []
-                for name in args.view_of()[2..] {
-                    if name.starts_with("0x") && (try std.num.parse_u64_radix(name[2..], 16)).ok() is .Some(at) { entries.push(at) }
+                for selector in request.selectors {
+                    if selector.address is .Some(at) { entries.push(at) }
                 }
                 im.seed_thumb(move entries)
             }
             let w = lift.World.new(move im)
             w.reserve(emit.reserved_names())
             w.fragments = fragments
-            if !fragments && args[0] != "unit" { w.use_debug(move external); notice = w.debug.notice() }
-            let targets = pick_functions(w.image, args)?
-            w.is_exact = args[0] == "unit"
+            w.leave_out(trouble.failed)
+            w.suspects = trouble.suspects.clone()
+            let colon = trouble.provoked.find(":") ?? 0
+            if colon > 0 && w.image.function_named(trouble.provoked[..colon]) is .Some(f) { w.provoked = .Some((f.addr, "${trouble.provoked[colon + 1..]}")) }
+            if !fragments && command != .Unit {
+                w.use_debug(move external)
+                delivery.notice = w.debug.notice()
+            }
+            for addr in w.failed.keys() {
+                if !delivery.notice.is_empty() { delivery.notice.push("\nbloodcomp: ${request.file}: ") }
+                delivery.notice.push("${w.label(addr)} at 0x${elf.hex(addr)} could not be decompiled: ${w.failed.get_cloned(addr) ?? ""}")
+            }
+            let targets = pick_functions(w.image, request, mut delivery)?
+            w.is_exact = command == .Unit
             // The compiler that builds a unit adds its own code to start `main`, and to call what runs before and
             // after it.
-            if w.is_exact && args.len() == 2 {
+            if w.is_exact && whole {
                 let entry = if w.image.function_named("main") is .Some(_) { w.image.entry } else { 0 }
                 targets.retain { f => f.addr != entry }
                 for s in w.image.sections { if s.name == ".init" || s.name == ".fini" { targets.retain { f => f.addr < s.addr || f.addr >= s.addr + s.size } } }
@@ -357,33 +425,37 @@ priv fn render(args: Vec<str>, move im: elf.Image, move external: Option<dwarf.I
             // Source declarations are useful even when some instruction, or the calling
             // convention of a by-value aggregate, isn't understood by the lifter.
             let records: Set<str> = Set.new()
-            if args[0] == "signatures" || args[0] == "structs" {
+            if command is .Signatures | .Structs {
                 let rest: Vec<elf.Function> = []
                 for f in move targets {
                     if w.debug.functions.get_view(f.addr) is .Some(source) {
-                        if args[0] == "signatures" { out.push_str("${emit.source_header(source)}; // ${w.debug.provenance()}\n") }
+                        if command == .Signatures { out.push_str("${emit.source_header(source)}; // ${w.debug.provenance()}\n") }
                         else { emit.source_records(w.debug, source, mut records, mut out) }
                     } else { rest.push(f) }
                 }
                 targets = rest
-                if args[0] == "structs" && args.len() == 2 { emit.all_records(w.debug, mut records, mut out) }
+                if command == .Structs && whole { emit.all_records(w.debug, mut records, mut out) }
                 if targets.is_empty() { return }
             }
-            let roots = if !w.is_exact && args.len() > 2 { context(w, targets) } else { [f.addr for f in targets] }
+            let roots = if !w.is_exact && !whole { context(w, targets) } else { [f.addr for f in targets] }
             w.image.transfers = []
-            w.learn(roots)
-            w.finish_all(targets)
+            w.learn_watched(roots)
+            w.finish_all_watched(targets)
             if !w.is_exact {
                 w.find_quiet()
                 if w.convention.style == .Aapcs32 { w.infer_aggregates() }
             }
-            if args.len() > 2 && w.image.format == .Elf {
+            if !whole && w.image.format == .Elf {
                 let doubt = w.slots_in_doubt(targets)
-                if !doubt.is_empty() { notice = if notice.is_empty() { doubt } else { "$notice; $doubt" } }
+                if !doubt.is_empty() {
+                    if !delivery.notice.is_empty() { delivery.notice.push("; ") }
+                    delivery.notice.push(doubt)
+                }
             }
             let hints = emit.prototypes(mut w)
             if w.is_exact {
-                out.push_str(emit.unit(w, print_all(mut w, targets, mut hints), args.len() == 2))
+                for f in targets { w.printed.insert(f.addr) }
+                out.push_str(emit.unit(w, print_all(mut w, targets, mut hints), whole))
                 return
             }
             if fragments {
@@ -402,24 +474,26 @@ priv fn render(args: Vec<str>, move im: elf.Image, move external: Option<dwarf.I
                 let done = print_all(mut w, targets.view_of()[part * batch..end], mut hints)
                 if fragments { out.push_str(emit.fragment_helpers(w, done)); out.push_str(emit.declare_structures(done)) }
                 for made in done {
-                    if args[0] == "signatures" { out.push_str("${made.header}; // inferred\n"); continue }
+                    if command == .Diagnostics { push_diagnostics(made, mut out); continue }
+                    if command == .Signatures { out.push_str("${made.header}; // ${if made.failure is .Some(reason) { "not known, ${reason}" } else { "inferred" }}\n"); continue }
                     for (tag, definition) in made.layouts {
                         if records.insert(tag.clone()) { out.push_str(definition) }
                     }
-                    if args[0] == "structs" { continue }
+                    if command == .Structs { continue }
                     if !is_first { out.push_byte('\n') }
                     is_first = false
                     if fragments { out.push_str("// Function: ${made.name} @ 0x${elf.hex(made.addr)}\n") }
                     else { out.push_str(emit.tables(w, made, mut shown)) }
                     out.push_str(made.text)
                 }
+                if delivery.streamed && end < targets.len() && !flush_batch(mut out)? { return }
             }
         }
-        "ir" => {
+        .Ir => {
             let w = lift.World.new(move im)
             if external.is_some() { w.use_debug(move external) }
-            for name in args.view_of()[2..] {
-                let f = find_function(w.image, name)?
+            for selector in request.selectors {
+                let f = find_function(w.image, selector)?.to_owned()
                 w.learn([f.addr])
                 w.finish_all([f.clone()])
                 w.find_quiet()
@@ -435,21 +509,35 @@ priv fn render(args: Vec<str>, move im: elf.Image, move external: Option<dwarf.I
                     let s = lifted.slots[k]
                     out.push_str("v${lift.SLOTS + k.to_u32()}: ${s.size} bytes at sp${s.offset}${if s.saved { ", saved" } else { "" }}\n")
                 }
-                for p in lifted.problems { out.push_str("! $p\n") }
+                diagnostic.push_notes(lifted.problems, mut out, "! ", "\n")
             }
         }
-        _ => { std.sys.Stdio.eprintln(USAGE); fail Exit { code: 2 } }
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let .Ok(pipe) = try std.sys.ignore_sigpipe_scoped() else {
+        std.sys.Stdio.eprintln("bloodcomp: cannot set up pipe handling")
+        return 1
+    }
+    defer std.sys.SigpipeGuard.restore(move pipe)
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == WORKER { return provide { std.tasks.Tasks = std.tasks.PoolTasks } { work(args.view_of()[1..]) } }
+    let is_whole = try {
+        let request = options(args.clone())?
+        request.selectors.is_empty() && request.command is .Decompile | .Diagnostics | .Fragments | .Signatures | .Structs | .Unit && can_be_read_again(request.file)
+    } catch { Exit { code } => return code }
+    if is_whole && supervise(args) is .Some(code) { return code }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } { answer(move args, Trouble.none()) }
+}
+
+/// Prints what the command `args` asks for, and returns the exit status.
+priv fn answer(move args: Vec<str>, trouble: Trouble) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, lift.Progress } {
     let out = std.bytes.Bytes.new()
     let notice = ""
-    let code = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        try { run(std.os.args(), mut out, mut notice)?; 0u8 } catch { Exit { code } => code }
-    }
+    let code = try { run(move args, mut out, mut notice, trouble)?; if trouble.failed.is_empty() { 0u8 } else { INCOMPLETE } } catch { Exit { code } => code }
     let status = write_result(out, code)
-    // The output comes first: this ends the program if nobody reads standard error any more.
+    // Keep the advisory message after the output.
     if !notice.is_empty() { std.sys.Stdio.eprintln(notice) }
     status
 }
