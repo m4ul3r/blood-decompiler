@@ -150,6 +150,13 @@ takes other compilers and options, for example `'gcc -O3 -march=znver3'`. `tools
 Four failures are expected there: `jnl`, `scalbl`, `dsqrtl` and `fsqrtl` use x87 in ways that have no model. They have to stop, not to give another number.
 It calls the functions that take a `_Complex long double` through a small C program, since Python cannot.
 
+A function whose text returns nothing, or only a part, is WRONG even if the result is still in its register: every
+rebuilt function overwrites the registers for results at its end, and then loads what its own type says
+(`tools/forget_registers.c`). A line `//@lost NAME ARCH BUILDS` in a test source names a function that is known to lose its
+result in the builds that match. That is no failure as long as everything else is right, and it becomes one as soon as the
+result is there, so that the line goes away with the fault. `--readable` counts such a function as WRONG. A structure that comes back in
+memory is not covered: what the original wrote there can still be on the stack.
+
 What these do not cover: `--random` makes functions of integers and one array, without calls, floating point,
 structures, `while` or an early `return`. Two buffers can be equal but never overlap, and a count `n` is 24 at most.
 What the decompiler prints is only compiled with `gcc -O1`. `tests/builtins.c` has the copies and comparisons that
@@ -971,10 +978,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   it, one in eight to a few statements at the end of a branch or a loop body, and one in forty goes backwards or
   into a loop: there the compiler copied the test of a loop, and that copy would have to be found.
 - A part of a result does not show if it is an argument that the function leaves where it was, or a value that it also uses
-  itself, unless something in the file uses that part. What is left over in another register can then look like the part.
-  With seeds 1 to 4, `roundtrip.py --interfaces 300` finds 7 functions with a wrong result in 1,200 on x86-64, 2 on ARM64
-  and 1 on ARM32, and eight of these ten have this cause. Only another library calls them, except for `pass_145` (ARM64,
-  seed 2, GCC -O1): its caller in the file uses all of a `double` that shows as two `float`s.
+  itself, unless something in the file uses that part. Of the 200 functions in 10 builds that
+  `roundtrip.py --interfaces 200 --seed 1` makes, that is wrong for 52 on x86-64, 48 on ARM64 and 18 on ARM32, all among
+  those that only another library calls. What is left over in another register can also look like such a part. One known
+  case has a caller in the file: `pass_145` (ARM64, seed 2, GCC -O1), whose caller uses all of a `double` that shows as two `float`s.
 - On i386, `decompile` and `fragments` show a result of 64 bits if something goes to `edx` right before a return, or if
   callers use what is there (`World.has_second`). The first does not count if a return certainly finds nothing there, or
   what a function leaves for which that is known. Callers are only wrong if no return finds anything, since a word of a
