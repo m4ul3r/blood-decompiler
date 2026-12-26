@@ -552,7 +552,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - A number that a function does not touch before it calls through a pointer is an argument if a caller has put one in that
   register: `World.given_numbers`, as `given` for integers. What a function of the program seems to return is no evidence,
   since one wrong `double` result would then give a parameter to every function down the chain. Nor is a number that the
-  function stores first in output for reading, because it only is left in the register (`dumpNumber` in Lua at `-O0`).
+  function uses for anything else, since it only is left in the register then: `sqlite3_bind_double` saves its number over a call
+  that does not take it, and from there, it went to `sqlite3_mutex_enter` and 1,300 other functions.
 - Words on the stack while registers for integers are free belong to a `long double` or to a structure that is too large
   for registers. Such a structure has any number of words: an odd last one is passed along with a zero, and what
   `rep movs` copied there counts in pieces of any size (`Lifter.guess_arguments`).
