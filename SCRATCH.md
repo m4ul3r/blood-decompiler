@@ -486,7 +486,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   is an address if it is at such a place (`Relocations.in_code`), and the offset of a variable of threads is a load from the
   place itself, which prints as `thread_offset`. Whatever else the loader changes there is noted (`other_changes`).
 - i386: `call` of the next instruction with a `pop` right behind it sets the register and leaves the stack alone,
-  since nothing keeps what is below the stack pointer. The base of the global tables that position-independent
+  since nothing keeps what is below the stack pointer. It asks for an address only if the code behind it takes that off the
+  stack again, or if no function is known to start there: compilers for size also put a function right behind the call of it
+  (`x86.Insn.asks_address`, `takes_address` in `cfg/discover`). The base of the global tables that position-independent
   code stores on the stack is private like a control word of the x87 unit (`Lifter.private`), so it stays a
   variable above an array whose address is passed on.
 - The loader needs no section headers, so if there are none, or the file says that there is code outside of what they
@@ -992,7 +994,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   them shows as two parameters, and which register came first in the source is a guess: `eax`, `edx`, `ecx`, or `ecx`,
   `edx` if there is nothing in `eax`. What a function finds in `eax` and only gives back on some way, as in
   `y < 0 ? x : 1`, is a parameter if a caller puts something there for nothing but the call, with an instruction that writes no other
-  register, and nothing but calls in the file leads to the function (`World.given_back`). Without that, it shows as `in_eax`. A register that is only pushed to move the stack pointer can still look like a
+  register, and nothing but calls in the file leads to the function (`World.given_back`). Without that, it shows as `in_eax`. Whether a push of such a register is an argument of a call that
+  nobody knows the parameters of, or only moves the stack pointer, is up to the code around it (`Lifter.hands_on_register`): what else moves the
+  stack pointer, whether the register is read again, what lies above, what the function and its callers do with the register, and
+  how many places a text among the arguments has. If the same register is there twice and nothing settles it, the call gets a note. A register that is only pushed to move the stack pointer can still look like a
   parameter, most of all before a call with any number of arguments and no format. In SQLite with GCC at `-Os`, that
   happens to 12 of 1,970 functions. Their callers pass something for it that means nothing. Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models. If the header of a file names one of
