@@ -29,6 +29,10 @@ entries. Whole-file exports and `unit` bypass it, and so do commands that look f
 Use `bloodcomp --no-cache COMMAND FILE ...` to skip reads and writes, or set
 `BLOODCOMP_CACHE_DIR` to an absolute directory (default `$XDG_CACHE_HOME` or `~/.cache`).
 The private `bloodcomp/` subdirectory can contain decompiled text. It is safe to remove.
+A fragment query with both matched and unmatched addresses still prints the matched functions.
+Its answer is not cached, so each invocation reports every missing address. `ir` requires a selector.
+Uncached `decompile` output is written in batches. A unit or a set of fragments needs its shared
+declarations before the first definition can be written.
 
 The reader accepts linked ELF on x86-64, i386, ARM64, ARM32 (ARM and Thumb) and MIPS32
 (both byte orders), PE32/PE32+ and Mach-O, including supported slices of universal files.
@@ -655,7 +659,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
   pointer, the stack pointer is taken to be where cdecl leaves it. If that is wrong, it does not show.
-- C++ exceptions: landing pads are not connected to the code that throws.
+- For x86-64 and ARM64, a `unit` can route a guarded call through an assembly stub to its landing pad
+  when the image supplies a recognized handler table. This is not general C++ exception support:
+  without a recognized table there is no such edge, and isolated fragments do not include those stubs.
 - In a program that is linked statically, `error(1, ...)` of the C library counts as a call that returns, with a note:
   its code only ends the program for some arguments. A call of a weak function that the program does not have (`call 0`)
   counts as an
