@@ -345,6 +345,19 @@ priv fn load_usage(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> Sort {
     if unsigned > signed { .Uint } else if signed > 0 { .Int } else { .Void }
 }
 
+/// Look at uses of the original value, not the wider word the helper returns.
+priv fn atomic_sort(f: ir.Func, users: Vec<Vec<u32>>, call: ir.Call) -> Sort {
+    if call.atomic_bits == 128 { return .Pair }
+    let value = call.node
+    if call.atomic_bits < f.nodes[value].bits {
+        for u in users[value] {
+            if u != ir.NONE && f.nodes[u].op == .Trunc && f.nodes[u].bits == call.atomic_bits { value = u; break }
+        }
+    }
+    // No use (a store or discarded result) must not override another access's sign.
+    load_usage(f, users, value)
+}
+
 priv struct Inference { evidence: Vec<Evidence> }
 
 priv fn Inference.at(mut inf: Inference, plan: Plan, id: u32) -> Option<u32> {
@@ -355,18 +368,18 @@ priv fn Inference.vote(mut inf: Inference, plan: Plan, id: u32, is_signed: bool)
     if inf.at(plan, id) is .Some(v) { if is_signed { inf.evidence[v].signed += 1 } else { inf.evidence[v].unsigned += 1 } }
 }
 
-priv fn Inference.access(mut inf: Inference, f: ir.Func, plan: Plan, alike: Alike, addr: u32, value: u32, sort: Sort) {
+priv fn Inference.access(mut inf: Inference, f: ir.Func, plan: Plan, alike: Alike, addr: u32, bits: u8, value: u32, sort: Sort) {
     let place = split_address(f, plan, addr)
     if place.base == ir.NONE || plan.roles[place.base] == .Index { return }
     if inf.at(plan, place.base) is .Some(v) {
         // A load that feeds the same base when a loop goes around is a link.
         let recursive = false
         let base = f.nodes[place.base]
-        if f.nodes[value].op == .Load && f.nodes[value].bits == f.word && base.op == .Phi && place.index == ir.NONE {
+        if f.nodes[value].op == .Load && bits == f.word && base.op == .Phi && place.index == ir.NONE {
             for arg in f.phis[base.imm].args { if f.resolve(arg) == value { recursive = true } }
         }
-        let is_link = alike.parents.len() > 0 && f.nodes[value].bits == f.word && place.index == ir.NONE && alike.root(value) == alike.root(place.base)
-        inf.evidence[v].accesses.push(Access { bits: f.nodes[value].bits, sort, value, offset: place.offset, scale: if place.index == ir.NONE { 0 } else { place.scale }, recursive, is_link })
+        let is_link = alike.parents.len() > 0 && bits == f.word && place.index == ir.NONE && alike.root(value) == alike.root(place.base)
+        inf.evidence[v].accesses.push(Access { bits, sort, value, offset: place.offset, scale: if place.index == ir.NONE { 0 } else { place.scale }, recursive, is_link })
     }
 }
 
@@ -397,9 +410,38 @@ priv fn comes_as_text(f: ir.Func, w: lift.World, hints: Prototypes, id: u32) -> 
     n.op == .Call && f.calls[n.imm].callee is .Direct(to) && (hints.pointee(to, RETURN_PORT) == .Some(pointer_to(f.word, .Int, 8)) || (w.signature(to) is .Some(s) && s.result == .Text))
 }
 
+/// A load may precede its call. Read each format once for both the load and the argument types.
+priv fn Inference.calls(mut inf: Inference, f: ir.Func, plan: Plan, w: lift.World, hints: Prototypes) -> Set<(u32, u32)> {
+    let texts: Set<(u32, u32)> = Set.new()
+    for call in f.calls {
+        if call.node == ir.NONE || !plan.live[call.node] { continue }
+        let .Direct(to) = call.callee else { continue }
+        let sig = w.signature(to)
+        let extra = if !w.is_exact && sig is .Some(s) { w.format_kinds(s, f, call) ?? [] } else { [] }
+        let position: u64 = 0
+        for k in 0..call.args.len() {
+            let arg = f.resolve(call.args[k])
+            let kind = next_word(sig, extra, mut position)
+            if kind is .Some(t) { inf.kind(plan, arg, t) }
+            if w.is_exact { continue }
+            let pointee = hints.pointee(to, argument_port(w, to, k))
+            if sig.is_some() { inf.declare(plan, arg, pointee) }
+            if f.nodes[arg].op != .Load || plan.is_named(arg) { continue }
+            // For trailing arguments a known format takes priority over any inferred pointee.
+            let from_format = kind.is_some() && sig is .Some(s) && position > s.params.len()
+            if if !from_format && pointee is .Some(t) { t.is_text() } else { kind == .Some(.Text) } { texts.insert((call.node, arg)) }
+        }
+        if sig is .Some(s) {
+            inf.kind(plan, call.node, s.result)
+            if !w.is_exact { inf.declare(plan, call.node, hints.pointee(to, RETURN_PORT)) }
+        }
+    }
+    texts
+}
+
 /// Whether what `id` loads is the address of text, going by what happens to it: some function takes it as
 /// that, or it only leads to bytes.
-priv fn is_used_as_text(f: ir.Func, plan: Plan, w: lift.World, hints: Prototypes, users: Vec<Vec<u32>>, id: u32) -> bool {
+priv fn is_used_as_text(f: ir.Func, plan: Plan, texts: Set<(u32, u32)>, users: Vec<Vec<u32>>, id: u32) -> bool {
     // The variable that it has tells that more easily.
     if plan.is_named(id) { return false }
     let bytes = false
@@ -407,9 +449,7 @@ priv fn is_used_as_text(f: ir.Func, plan: Plan, w: lift.World, hints: Prototypes
         if u == ir.NONE { continue }
         let n = f.nodes[u]
         if n.op == .Load { if n.bits != 8 { return false }; bytes = true; continue }
-        if n.op != .Call { continue }
-        let call: view ir.Call = f.calls[n.imm]
-        for k in 0..call.args.len() { if f.resolve(call.args[k]) == id && hints.takes_text(w, f, call, k) { return true } }
+        if n.op == .Call && texts.contains((u, id)) { return true }
     }
     bytes
 }
@@ -435,6 +475,7 @@ priv fn element_of(accesses: Vec<Access>) -> (Sort, u8) {
     for a in accesses {
         if a.sort == .Text { sort = .Text } else if a.sort == .Float { sort = .Float } else if a.sort != .Void && sort != .Float && sort != .Text { sort = if sort == .Int { .Int } else { a.sort } }
     }
+    if sort == .Pair { return (.Void, 0) }
     (if sort == .Void { .Int } else { sort }, accesses[0].bits)
 }
 
@@ -445,6 +486,7 @@ priv fn infer_types(lifted: lift.Lifted, plan: Plan, w: lift.World, hints: Proto
     for _ in plan.variables { inf.evidence.push(Evidence { signed: 0, unsigned: 0, floating: false, pointer: false, text: false, declared: .None, clashes: false, accesses: [] }) }
     let users = f.users(plan.live)
     let alike = if w.is_exact { Alike { parents: [] } } else { find_alike(f, plan.live, direct_ports(w, f, lifted.slots, plan.live)) }
+    let texts = inf.calls(f, plan, w, hints)
     // What the tests showed that a `switch` stands for now.
     let selecting: Map<u32, Sort> = Map.new()
     for b in f.blocks {
@@ -470,25 +512,13 @@ priv fn infer_types(lifted: lift.Lifted, plan: Plan, w: lift.World, hints: Proto
                 if device_base(w, f, a).is_some() { continue }
                 let sort = sort_of_value(f, plan, users, id)
                 if sort == .Void { sort = selecting.get_cloned(id) ?? .Void }
-                if sort == .Void && !w.is_exact && n.bits == f.word && is_used_as_text(f, plan, w, hints, users, id) { sort = .Text }
-                inf.access(f, plan, alike, a, id, sort)
+                if sort == .Void && !w.is_exact && n.bits == f.word && is_used_as_text(f, plan, texts, users, id) { sort = .Text }
+                inf.access(f, plan, alike, a, n.bits, id, sort)
             }
             .Call => {
-                if f.calls[n.imm].callee is .Direct(to) && w.signature(to) is .Some(s) {
-                    let ints: u64 = 0
-                    for k in s.params {
-                        if k.is_float() { continue }
-                        if ints < f.calls[n.imm].args.len() { let arg = f.resolve(f.calls[n.imm].args[ints]); inf.kind(plan, arg, k) }
-                        ints += 1
-                    }
-                    inf.kind(plan, id, s.result)
-                    if !w.is_exact {
-                        let call: view ir.Call = f.calls[n.imm]
-                        for k in ints..call.args.len() { if extra_kind(w, f, call, k) is .Some(kind) { inf.kind(plan, f.resolve(call.args[k]), kind) } }
-                        for k in 0..call.args.len() { inf.declare(plan, f.resolve(call.args[k]), hints.pointee(to, argument_port(w, to, k))) }
-                        inf.declare(plan, id, hints.pointee(to, RETURN_PORT))
-                    }
-                }
+                let call: view ir.Call = f.calls[n.imm]
+                if call.atomic_bits == 0 || device_base(w, f, call.args[0]).is_some() { continue }
+                inf.access(f, plan, alike, call.args[0], call.atomic_bits, id, atomic_sort(f, users, call))
             }
             _ => ()
         }
@@ -499,7 +529,7 @@ priv fn infer_types(lifted: lift.Lifted, plan: Plan, w: lift.World, hints: Proto
                 if device_base(w, f, addr).is_some() { continue }
                 let v = f.resolve(value)
                 let sort: Sort = if plan.floating[v] { .Float } else if !w.is_exact && f.nodes[v].bits == f.word && comes_as_text(f, w, hints, v) { .Text } else { .Void }
-                inf.access(f, plan, alike, addr, v, sort)
+                inf.access(f, plan, alike, addr, f.nodes[v].bits, v, sort)
             }
         }
     }

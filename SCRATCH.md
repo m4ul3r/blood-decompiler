@@ -16,6 +16,7 @@ target/bloodcomp signatures FILE [NAME...]   # DWARF, PDB or inferred prototypes
 target/bloodcomp decompile FILE --pdb PATH [NAME...]  # use a matching local Windows PDB
 target/bloodcomp structs FILE [NAME...]      # record definitions and field offsets
 target/bloodcomp decompile FILE [NAME...]    # for reading, including named fields
+target/bloodcomp diagnostics FILE [NAME...]  # one JSON object per issue, no C output
 target/bloodcomp fragments FILE [NAME...]    # individual C definitions and entry addresses
 target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug-type guesses
 target/bloodcomp ir FILE NAME...             # the form in between, for debugging
@@ -23,12 +24,21 @@ target/bloodcomp ir FILE NAME...             # the form in between, for debuggin
 
 `funcs` and named `decompile`, `fragments`, `signatures`, `structs`, `disasm` and `ir` queries reuse a disk cache
 when `/proc/self/exe` is available. It keeps the x86-64 and ARM64 discovery scan per
-image, and answers per command and ordered list of roots: adding a caller can change a
-callee's signature. Changing the input bytes or rebuilding the tool invalidates those
+image, and answers per command and ordered list of names: asking for a caller as well can change a
+callee's signature, because then all that the caller leads to counts, too. Changing the input bytes or rebuilding the tool invalidates those
 entries. Whole-file exports and `unit` bypass it, and so do commands that look for a PDB, for every PE file.
 Use `bloodcomp --no-cache COMMAND FILE ...` to skip reads and writes, or set
 `BLOODCOMP_CACHE_DIR` to an absolute directory (default `$XDG_CACHE_HOME` or `~/.cache`).
 The private `bloodcomp/` subdirectory can contain decompiled text. It is safe to remove.
+
+`diagnostics` uses the same analysis as `decompile`. Each line gives `function`, `entry`, `address`,
+`category` and `detail`. Addresses are hexadecimal strings. Use `category` rather than parsing the
+explanation. An empty listing means there were no reported problems, not proof of equivalence.
+
+A fragment query with both matched and unmatched addresses still prints the matched functions.
+Its answer is not cached, so each invocation reports every missing address. `ir` requires a selector.
+Uncached `decompile` output is written in batches. A unit or a set of fragments needs its shared
+declarations before the first definition can be written.
 
 The reader accepts linked ELF on x86-64, i386, ARM64, ARM32 (ARM and Thumb) and MIPS32
 (both byte orders), PE32/PE32+ and Mach-O, including supported slices of universal files.
@@ -391,15 +401,17 @@ proves correct behavior. For timing and peak memory, run one input per process.
   starts where entries begin to lead into the function. An entry in the middle of another function counts if the code there
   goes on in this one (`pieces_of`: a rare case that GCC moved away, in a stripped file), or if that is so for another entry in
   the same function. It also counts if a later entry is ours; then the note stays, since more cases do less harm than missing ones. The start of a function speaks for no entry before it.
-  The table ends with the last entry that counts, and has the note if some are left. With any limit, an
+  A table that GCC can have moved starts with the first entry that leads into the function (`first_label`), unless there is a table of functions, or
+  memory that changes, before that. The table ends with the last entry that counts, and has the note if some are left. With any limit, an
   entry of a table of distances may also lead to the start of another function, which the case calls (GCC moves a call
   of `abort` there). A table whose first entry that is not empty is a function belongs to a call, also if that is
   this one, unless some entry leads into the middle of this one. One table ends where another starts, if that
   start is certain (`first_index`): with a check, on x86-64 where the distances count from the table itself, on ARM64 if the
-  code has its address, and in Clang's code for i386
-  (`is_from_clang`), where the instruction that loads the entry has it. In GCC's, an index without a check can count from in
+  code has its address, and in Clang's code for x86
+  (`is_from_clang`: the file names no other compiler, or the function has something that GCC never writes), where the instruction that loads the entry has it. In GCC's, an index of 32 bits that was made smaller before it got 64 has that, too. Any other one without a check can count from in
   front of the first entry, and the table in front of it gets its cases, too (`extra_cases`). On the way to those, what a register
-  had at the start counts as unknown, or it would look like a parameter. If a target of the last round is none any
+  had at the start counts as unknown, or it would look like a parameter, unless something else needs it and it is one anyway. If the other table seems to start in front of the
+  right one (`covered_tables`), no case but the first is certain. Then it counts as unknown only if parameters are on the stack as well. If a target of the last round is none any
   more, no jump keeps what it looked like with that code around it (`pointer_tails`). No range counts that is wider than 65,536, and neither
   does half a word: that is only the width of a type. A store between the check and a reload of the index only counts if
   `ir/alias` says that it can reach the place.
@@ -526,6 +538,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`World.is_number_import`). Not on x86-64, where both can come back.
 - C passes a `float` as a `double` if there is no prototype. So a call with a `float` for a function that nothing is known about
   goes through a pointer whose type says so.
+- Code for MIPS that can be anywhere calls everything through a register, so whether a call comes back only shows once it is lifted. Then the function is
+  lifted again with `Hints.endings`. A `switch` whose cases show up after that can set the pointer to something else, so each round checks them
+  (`drop_endings`). Behind a call, the global pointer counts as unchanged (`Lifter.mips_invoke`): GCC puts the calls that never come back
+  in a row, and without it each would only have a name once the one before it ends its block. Without optimization, the
+  global pointer is loaded from the stack before each use. Nothing but the function itself may change that place, so
+  all loads find it (`Lifter.restore_global_pointer`).
 - Under O32 a result is in `v0` or in `$f0`, never in both. Clang leaves the global pointer or an unused zero in `v0`, so
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
 - What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
@@ -712,6 +730,19 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `lift/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
   caller that nobody knows.
+- A query by name analyzes the function with all that it leads to, as `unit` does, its callers (`World.find_callers`),
+  and what else those call, but not what that leads to in turn: from a few callers, this is most of a large program. So
+  the types that a caller has from further away are missing in the answer, and `decompile FILE` can show more. It can
+  also show less, where it finds uses of a record that do not fit together.
+- Callers and what else they call are witnesses (`World.witnesses`): nothing prints them, and what the signature of a
+  witness leaves out is no evidence. If it calls something that nobody analyzed, it may take more than it shows, keep
+  more registers or never return (`World.is_partial`). So a call of it can have further arguments. Wherever the answer
+  would depend on what is not known there, the witness is analyzed with all that it leads to after all, since neither
+  "yes" nor "no" would be safe. It may take the result of the function in question, its second word or its upper half
+  from the register where that has left it (`World.open_results`), or lose a register whose content would otherwise be a
+  further parameter (`World.open_limits`). On i386, the former is so for any call, since a compiler can choose `eax` and
+  `edx` for arguments, and nothing guesses that. A value that was moved into an argument register is there for the call,
+  with all bits that were moved. A witness that a function in question turns out to call is analyzed like that, too.
 - What one caller passes says nothing about the others, and neither does what it does with a result. A parameter only
   becomes a structure of the C library if all analyzed callers agree, and a result only if the function itself shows
   it. What one caller finds out stays with its call (`HERE` in `emit/prototypes`). Calls to itself do not count.
@@ -865,7 +896,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   if every use of the address says which bytes it is for (`World.filled_place`). Otherwise the function has a note, and
   its callers use `popping_call`, too. The first 32 words are all that the entry of a function with variable arguments
   hands on behind those with a name.
-- C++ exceptions: landing pads are not connected to the code that throws.
+- For x86-64 and ARM64, a `unit` can route a guarded call through an assembly stub to its landing pad
+  when the image supplies a recognized handler table. This is not general C++ exception support:
+  without a recognized table there is no such edge, and isolated fragments do not include those stubs.
 - In a program that is linked statically, `error(1, ...)` of the C library counts as a call that returns, with a note:
   its code only ends the program for some arguments. A call of a weak function that the program does not have (`call 0`)
   counts as an
@@ -897,6 +930,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - A part of a result does not show if it is an argument that the function leaves where it was, or that it also reads
   itself, unless something in the file uses it. `roundtrip.py --interfaces` finds one such function in about 500 on
   x86-64 and ARM64 and in about 3,000 on ARM32, all among those that only another library calls.
+- On i386, `decompile` and `fragments` show a result of 64 bits if something goes to `edx` right before a return, or if
+  callers use what is there (`World.has_second`). The first does not count if a return certainly finds nothing there, or
+  what a function leaves for which that is known. Callers are only wrong if no return finds anything, since a word of a
+  structure can be left unset on some ways. What the code shows goes on to all that hand the result on
+  (`World.shows_second`). What a caller says only counts for the function that it calls, since callers can be wrong: they
+  push any register to align the stack. In one libc, one such guess about the function that sets `errno` turned about 100
+  system calls into 64 bits. An address in the image is no upper half, but callers can still say that it is the second
+  word of a structure. Where nothing shows, the upper half is lost, and there is no note: in a loop that goes on with the
+  number, and for calls through a pointer, each without a caller in the file. A function that returns nothing or an `int`,
+  but ends with a calculation of 64 bits or a call that returns as many, has the same code as if it returned all of it,
+  and shows 64 bits. So does a cleared `edx` with `-fzero-call-used-regs`, if fewer than two returns in the file clear
+  `ecx`, too.
 - On ARM32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, if nothing in the function shows
   that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`). On Cortex-M, that
   also happens to what `__aeabi_ldivmod` and similar helpers return.
