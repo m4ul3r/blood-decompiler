@@ -467,7 +467,7 @@ def own_programs(work, pool):
         # Readable comparisons generate calls one function at a time. Only the runner is shared.
         target.prepare(pool, folder, {}, trials)
         for source in sources:
-            specs, outside, elsewhere = roundtrip.read_specs(source, machine)
+            specs, outside, elsewhere, _ = roundtrip.read_specs(source, machine)
             if elsewhere and not (specs or outside):
                 continue
             for build in there:

@@ -8,6 +8,8 @@ arguments. Results and buffers have to match.
 A function whose output still contains UNMODELLED or UNDEFINED says itself that it is incomplete,
 so it counts as "partial". A "WRONG" function looks complete and is not: those are the bugs. A gap does
 not excuse what the function calls, and a function that nothing could be compared of is left out by name.
+A result that the text of a function does not return is WRONG too, although it may still be in its register:
+see forget_registers.c.
 
 With `--arch arm32` or `--arch arm64`, cross compilers build the two libraries, and arm_runner.c calls
 them under qemu-arm (hard float) or qemu-aarch64. `--arch i386` does the same with `-m32`, without an emulator.
@@ -65,8 +67,9 @@ def errors_in(text):
 def read_specs(source, arch):
     """The functions to test, those of them that belong in a library of their own (see `Interfaces`), and the
     names of those that exist on another architecture only. A line `//@only x86-64` or `//@outside` speaks for
-    all functions after it."""
-    specs, outside, elsewhere, only, is_outside = [], [], [], arch, False
+    all functions after it. Last come the lines `//@lost NAME ARCH BUILDS`: a function whose decompiled version is
+    known to lose its result, or a part of it, in the builds that match this regular expression."""
+    specs, outside, elsewhere, lost, only, is_outside = [], [], [], [], arch, False
     with open(source) as lines:
         for line in lines:
             if line.strip() == "//@outside":
@@ -75,11 +78,14 @@ def read_specs(source, arch):
                 result, name, *args = line[3:].split()
                 if result == "only":
                     only = name
+                elif result == "lost":
+                    if args[0] == arch:
+                        lost.append((name, " ".join(args[1:])))
                 elif only == arch or (only == "mips" and arch == "mipsel"):
                     (outside if is_outside else specs).append((name, result, args))
                 else:
                     elsewhere.append(name)
-    return specs, outside, elsewhere
+    return specs, outside, elsewhere, lost
 
 
 class Generator:
@@ -349,12 +355,24 @@ def make_args(rng, kinds, order="="):
     return out
 
 
-def call(function, result, kinds, args):
-    function.restype = SCALARS[result]
+def shown_kind(header, wanted):
+    """The kind of the result that a function with this `header` returns, if it is narrower than the one `wanted`, or
+    None. It leaves the rest of the register open, so a caller in C extends it."""
+    narrow = re.match(r"(?:__attribute__\(\(.*?\)\) )?(?:static )?(bool|char|u?int(?:8|16)_t) \w+\(", header)
+    if not narrow or wanted[0] not in "iu":
+        return None
+    kind = {"bool": "u8", "char": "i8"}.get(narrow[1], narrow[1].replace("uint", "u").replace("int", "i").removesuffix("_t"))
+    return kind if int(kind[1:]) < int(wanted[1:]) else None
+
+
+def call(function, result, kinds, args, shown=None):
+    function.restype = SCALARS[shown or result]
     function.argtypes = [ctypes.c_void_p if isinstance(a, bytes) else SCALARS[k] for k, a in zip(kinds, args)]
     # Page-sized slack on both sides, so that an off-by-one read shows up as a difference.
     buffers = [ctypes.create_string_buffer(b"\x5a" * 64 + a + b"\xa5" * 64, len(a) + 128) if isinstance(a, bytes) else a for a in args]
     value = function(*[ctypes.addressof(b) + 64 if isinstance(a, bytes) else b for a, b in zip(args, buffers)])
+    if shown:
+        value = SCALARS[result](value).value
     if isinstance(value, float):
         # A function can negate its "not a number" and then has two of them.
         value = struct.pack("d", math.nan if value != value else value)
@@ -371,7 +389,7 @@ def describe_end(name, number):
     return f"{name}: {'did not finish' if number in (signal.SIGALRM, signal.SIGPROF) else 'crashed with ' + signal.Signals(number).name}"
 
 
-def compare(original, rebuilt, spec, inputs, skip, progress):
+def compare(original, rebuilt, spec, shown, inputs, skip, progress):
     """Runs in a child process, because a wrong function may crash or never end. `progress` tells the
     parent which trial is running, which of the two versions, and how many calls there were."""
     name, result, kinds = spec
@@ -384,19 +402,19 @@ def compare(original, rebuilt, spec, inputs, skip, progress):
         want = call(theirs, result, kinds, args)
         struct.pack_into("iBi", progress, 0, k, REBUILT, calls + 2)
         calls += 2
-        got = call(ours, result, kinds, args)
+        got = call(ours, result, kinds, args, shown)
         if want != got:
             return describe_difference(name, args, want[0], got[0], want[1] == got[1])
     return ""
 
 
-def isolated(original, rebuilt, spec, trials):
-    """What is wrong with a function, or "", and how many calls and skipped trials there were."""
+def isolated(original, rebuilt, spec, shown, trials):
+    """What is wrong with a function, or "", and how many calls and skipped trials there were. For `shown`, see `shown_kind`."""
     skip, rng = set(), trials.random(spec[0])
     inputs = [make_args(rng, spec[2]) for _ in range(trials.count)]
     with mmap.mmap(-1, struct.calcsize("iBi")) as progress:
         while len(skip) < trials.count:
-            message, k = attempt(original, rebuilt, spec, inputs, skip, progress)
+            message, k = attempt(original, rebuilt, spec, shown, inputs, skip, progress)
             if k is None:
                 break
             skip.add(k)
@@ -405,7 +423,7 @@ def isolated(original, rebuilt, spec, trials):
         return message, struct.unpack_from("iBi", progress)[2], len(skip)
 
 
-def attempt(original, rebuilt, spec, inputs, skip, progress):
+def attempt(original, rebuilt, spec, shown, inputs, skip, progress):
     """What is wrong, and the trial that has to be skipped if the original does not survive one."""
     # Reset the active trial after a retry, keeping the cumulative call count.
     struct.pack_into("iB", progress, 0, 0, NEITHER)
@@ -421,7 +439,7 @@ def attempt(original, rebuilt, spec, inputs, skip, progress):
         signal.alarm(REAL_SECONDS)
         # Whatever happens, the child ends here. It would go on as another worker of the pool otherwise.
         try:
-            message = compare(original, rebuilt, spec, inputs, skip, progress)
+            message = compare(original, rebuilt, spec, shown, inputs, skip, progress)
         except BaseException as error:
             message = f"raised {type(error).__name__}: {error}"
         try:
@@ -450,7 +468,25 @@ class Unusable(Exception):
     """Says why there is nothing to compare with for a whole build."""
 
 
-class Native:
+class Target:
+    """What the machines have in common."""
+
+    def prepare(self, pool, work, specs, trials):
+        """Compiles what every rebuilt library gets. It ends each function."""
+        self.hooks = os.path.join(work, "forget_registers.o")
+        source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forget_registers.c")
+        subprocess.run([*self.compiler("gcc"), "-O1", "-fPIC", "-fno-stack-protector", "-c", "-o", self.hooks, source], check=True)
+
+    def rebuilder(self, name="gcc", forgets=True):
+        """The compiler for decompiled code, with its options. If it `forgets`, what a function does not return by its
+        own type is overwritten at its end. A lost result would still be in its register otherwise, and pass for one that
+        is there. Nothing but that may come after it: GCC would calculate a result there without -fno-tree-ter, and the
+        check of the stack leaves a zero in the register for words."""
+        forget = [self.hooks, "-finstrument-functions", "-fno-stack-protector", *(["-fno-tree-ter"] if name == "gcc" else [])]
+        return [*self.compiler(name), "-O1", *self.flags, *(forget if forgets else [])]
+
+
+class Native(Target):
     """Builds for this machine, and calls the functions from here."""
 
     flags = FLAGS
@@ -461,22 +497,41 @@ class Native:
     def compiler(self, name):
         return [name]
 
-    def prepare(self, pool, work, specs, trials):
-        pass
+    @staticmethod
+    def load(path):
+        # Look in this library's dependencies before the host process. In particular,
+        # calls from a fragment must reach its twin even when libc exports the same name.
+        return ctypes.CDLL(path, mode=os.RTLD_LOCAL | os.RTLD_DEEPBIND)
 
-    def compare(self, source, original_path, rebuilt_path, specs, trials, dropped):
-        """What is wrong with each function, or "", and counts for the summary."""
-        original = ctypes.CDLL(original_path)
+    def missing(self, original, rebuilt, name):
+        """What to say if one of the two libraries does not define the function itself. A lookup also finds it in the
+        libraries that it was linked with, and the twin of the original is one of those. As `find` in arm_runner.c."""
+        for library, version in ((original, "original"), (rebuilt, "rebuilt")):
+            # The first of four words is the file that has the address.
+            info = (ctypes.c_char_p * 4)()
+            found = getattr(library, name, None)
+            if not found or not ctypes.CDLL(None).dladdr(found, info) or os.fsdecode(info[0]) != library._name:
+                return f"{name}: the {version} library lacks it"
+        return ""
+
+    def compare(self, source, original_path, rebuilt_path, specs, shown, trials, dropped):
+        """What is wrong with each function, or "", and counts for the summary. `shown` has what `shown_kind` says, by name."""
+        original = self.load(original_path)
         try:
-            rebuilt = ctypes.CDLL(rebuilt_path)
+            rebuilt = self.load(rebuilt_path)
         except OSError as problem:
             raise Unusable(f"the rebuilt library does not load: {problem}")
-        found = {spec[0]: isolated(original, rebuilt, spec, trials) for spec in specs if spec[0] not in dropped}
+        found = {}
+        for spec in specs:
+            if spec[0] not in dropped:
+                lacks = self.missing(original, rebuilt, spec[0])
+                found[spec[0]] = (lacks, 0, 0) if lacks else isolated(original, rebuilt, spec, shown.get(spec[0]), trials)
         counts = {"calls": sum(calls for _, calls, _ in found.values()), "skipped": sum(skipped for _, _, skipped in found.values())}
         return {name: message for name, (message, _, _) in found.items()}, counts
 
-    def compare_one(self, original_path, rebuilt_path, spec, trials):
-        return isolated(ctypes.CDLL(original_path), ctypes.CDLL(rebuilt_path), spec, trials)[0]
+    def compare_one(self, original_path, rebuilt_path, spec, shown, trials):
+        original, rebuilt = self.load(original_path), self.load(rebuilt_path)
+        return self.missing(original, rebuilt, spec[0]) or isolated(original, rebuilt, spec, shown, trials)[0]
 
 
 def element_layout(kind):
@@ -537,7 +592,7 @@ def unpack_result(kind, word):
     return SCALARS[kind].from_buffer_copy(raw).value
 
 
-class Arm:
+class Arm(Target):
     """Call trusted test libraries with the target ABI in a QEMU user process."""
 
     order = "<"
@@ -564,6 +619,7 @@ class Arm:
 
     def prepare(self, pool, work, specs, trials):
         """Builds the runner, and writes the calls for each source once, since all builds make the same."""
+        super().prepare(pool, work, specs, trials)
         self.runner = os.path.join(work, "arm_runner")
         source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "arm_runner.c")
         # Decompiled code may use functions of the mathematical library without asking for that.
@@ -576,22 +632,23 @@ class Arm:
                 out.write(struct.pack(self.order + "II", len(listed), trials.count))
                 out.writelines(pool.map(pack_function, listed, [trials] * len(listed), [self.order] * len(listed), [self.edges] * len(listed), chunksize=4))
 
-    def compare(self, key, original_path, rebuilt_path, specs, trials, dropped):
-        lines = self.run(self.calls[key], original_path, rebuilt_path)
+    def compare(self, key, original_path, rebuilt_path, specs, shown, trials, dropped):
+        lines = self.run(self.calls[key], original_path, rebuilt_path, shown)
         counts = {"calls": sum(int(rest[0]) for rest in lines.values()), "skipped": sum(int(rest[1]) for rest in lines.values())}
         return {spec[0]: self.explain(spec, lines.get(spec[0]), trials) for spec in specs if spec[0] not in dropped}, counts
 
-    def compare_one(self, original_path, rebuilt_path, spec, trials):
+    def compare_one(self, original_path, rebuilt_path, spec, shown, trials):
         with open(rebuilt_path + ".calls", "wb") as out:
             out.write(struct.pack(self.order + "II", 1, trials.count) + pack_function(spec, trials, self.order, self.edges))
         try:
-            return self.explain(spec, self.run(out.name, original_path, rebuilt_path).get(spec[0]), trials)
+            return self.explain(spec, self.run(out.name, original_path, rebuilt_path, {spec[0]: shown}).get(spec[0]), trials)
         except Unusable as problem:
             return f"{spec[0]}: {problem}"
 
-    def run(self, calls, original_path, rebuilt_path):
+    def run(self, calls, original_path, rebuilt_path, shown):
         """What the runner says about each function, by name."""
-        command = [*self.launch, self.runner, calls, original_path, rebuilt_path]
+        narrow = [word for name, kind in shown.items() if kind for word in (name, "{}{}".format(*element_layout(kind)))]
+        command = [*self.launch, self.runner, calls, original_path, rebuilt_path, *narrow]
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         if done.returncode != 0:
             said = [line for line in done.stderr.splitlines() if not line.startswith("qemu: uncaught target signal")]
@@ -721,16 +778,14 @@ def replacement(folder, source):
     return Path(path if os.path.exists(path) else source).read_text()
 
 
-def compare_outside(target, source, libraries, specs, trials, dropped):
-    """The same for functions that only another library calls. That one is not decompiled, but made for each of
-    the two `libraries`."""
-    if dropped:
-        raise Unusable(" ".join(next(iter(dropped.items()))))
+def outside_libraries(target, source, libraries):
+    """What has the functions that only another library calls. It is not decompiled, but made for each of the two
+    `libraries`."""
     paths = []
     for library in libraries:
         paths.append(library[:-3] + "_outside.so")
         subprocess.run([*target.compiler("gcc"), "-O1", "-fwrapv", "-shared", "-fPIC", "-w", "-DOUTSIDE", "-o", paths[-1], source, os.path.abspath(library)], check=True)
-    return target.compare((source, True), *paths, specs, trials, {})
+    return paths
 
 
 def admits(text):
@@ -748,7 +803,7 @@ def reached(texts, names):
     return seen - set(names)
 
 
-def works_alone(target, compiler, unit, names, spec, original_path, path, trials):
+def works_alone(target, compiler, unit, names, spec, shown, original_path, path, trials):
     """Whether a function does what the original did if all that it calls is original code. `names` are the parts of
     the unit that count as the function."""
     lines = unit.splitlines()
@@ -757,14 +812,14 @@ def works_alone(target, compiler, unit, names, spec, original_path, path, trials
             lines[first:last + 1] = [lines[first].removeprefix("static ").removesuffix(" {") + ";"]
     Path(path + ".c").write_text("\n".join([*lines, ""]))
     twin = Twin(original_path, path + "-twin.so")
-    rebuild = [*compiler, "-O1", *target.flags, *STRICT, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
+    rebuild = [*compiler, *STRICT, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
     built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
     missing = set(re.findall(r"undefined reference to `(\w+)'", built.stderr))
     found = {name: place for name in missing if (place := twin.find(name))}
     if missing and len(found) == len(missing):
         Path(path + ".twin.c").write_text(twin.pointers(found, [], False))
         built = subprocess.run([*rebuild, *(f"-D{name}=(*original_{name})" for name in found), "-D_GNU_SOURCE", path + ".twin.c", "-Wl,--no-as-needed", twin.path, "-lm"], capture_output=True, text=True)
-    return built.returncode == 0 and not target.compare_one(original_path, path + ".so", spec, trials)
+    return built.returncode == 0 and not target.compare_one(original_path, path + ".so", spec, shown, trials)
 
 
 def compile_original(target, command, path, build):
@@ -777,7 +832,7 @@ def compile_original(target, command, path, build):
         sys.exit(f"`{build}` makes code for another machine than --arch says.")
 
 
-def check_build(target, tool, source, specs, outside, build, trials, work, show_partial, tool_is_source):
+def check_build(target, tool, source, specs, outside, lost, build, trials, work, show_partial, tool_is_source):
     """Returns how many functions ended up in each class, and what went wrong with the bad ones."""
     tally, failures = collections.Counter(), []
     label = f"[{build}, {os.path.basename(source)}]"
@@ -794,14 +849,27 @@ def check_build(target, tool, source, specs, outside, build, trials, work, show_
     compile_original(target, command, original_path, build)
     try:
         unit = replacement(tool, source) if tool_is_source else decompile(tool, original_path)
-        texts = {name: with_notes(unit.splitlines(), *span) for name, span in split_functions(unit).items()}
-        dropped = compile_unit([*target.compiler(rebuilder), "-O1", *target.flags], unit, unit_path, rebuilt_path, libraries)
-        messages, counts = target.compare((source, False), original_path, rebuilt_path, specs, trials, dropped)
+        lines, spans = unit.splitlines(), split_functions(unit)
+        texts = {name: with_notes(lines, *span) for name, span in spans.items()}
+        shown = {name: shown_kind(lines[spans[name][0]], result) for name, result, _ in specs if name in spans}
+        dropped = compile_unit(target.rebuilder(rebuilder), unit, unit_path, rebuilt_path, libraries)
+        messages, counts = target.compare((source, False), original_path, rebuilt_path, specs, shown, trials, dropped)
         tally.update(counts)
         if outside:
-            more, counts = compare_outside(target, source, (original_path, rebuilt_path), outside, trials, dropped)
+            if dropped:
+                raise Unusable(" ".join(next(iter(dropped.items()))))
+            more, counts = target.compare((source, True), *outside_libraries(target, source, (original_path, rebuilt_path)), outside, {}, trials, {})
             messages.update(more)
             tally.update(counts)
+        # Functions that are known to lose their result are excused if nothing else is wrong.
+        lost = {name for name, builds in lost if re.fullmatch(builds, build)}
+        excused, wrong = set(), [spec for spec in [*specs, *outside] if spec[0] in lost and messages.get(spec[0])]
+        if wrong:
+            kept_path = f"{rebuilt_path[:-3]}_kept.so"
+            compile_unit(target.rebuilder(rebuilder, forgets=False), unit, unit_path[:-2] + "_kept.c", kept_path, libraries)
+            pair = original_path, kept_path
+            outside_pair = outside_libraries(target, source, pair) if any(spec in outside for spec in wrong) else pair
+            excused = {spec[0] for spec in wrong if not target.compare_one(*(outside_pair if spec in outside else pair), spec, shown.get(spec[0]), trials)}
     except Unusable as problem:
         outcomes = {spec[0]: ("WRONG", str(problem)) for spec in [*specs, *outside]}
         return collections.Counter(WRONG=len(outcomes)), [f"{label} {problem}"], dict(build=build, source=source, command=command, functions=outcomes)
@@ -816,7 +884,7 @@ def check_build(target, tool, source, specs, outside, build, trials, work, show_
             # That excuses nothing in the functions that it calls.
             callees = reached(texts, own)
             if callees and not any(admits(texts[name]) for name in callees) and works_alone(
-                    target, target.compiler(rebuilder), unit, own, spec, original_path, f"{rebuilt_path[:-3]}-{spec[0]}", trials):
+                    target, target.rebuilder(rebuilder), unit, own, spec, shown.get(spec[0]), original_path, f"{rebuilt_path[:-3]}-{spec[0]}", trials):
                 partial, message = False, f"{message}. One of these is wrong: {', '.join(sorted(callees))}"
         if not message:
             tally["same"] += 1
@@ -827,27 +895,27 @@ def check_build(target, tool, source, specs, outside, build, trials, work, show_
             tally["partial"] += 1
             if show_partial:
                 failures.append(f"{label} partial: {message}")
+        elif spec[0] in excused:
+            tally["lost"] += 1
+            if show_partial:
+                failures.append(f"{label} known to lose its result: {message}")
         else:
             tally["WRONG"] += 1
             failures.append(f"{label} {message}")
         outcomes[spec[0]] = (next(iter(tally - before)), message)
+        if spec[0] in lost and outcomes[spec[0]][0] in ("same", "partial"):
+            tally["found"] += 1
+            failures.append(f"{label} no longer loses its result: {spec[0]}. Its line //@lost can go, or name fewer builds")
     return tally, failures, dict(build=build, source=source, command=command, functions=outcomes)
 
 
-def as_c_calls(header, wanted):
+def as_c_calls(header):
     """A function that calls the one with this `header` as C does, and what to compile with, if that makes a difference:
-    what a caller passes for a `bool` becomes 0 or 1, and compilers rely on it. This script calls with any value. And a
-    result that is smaller than the one `wanted` leaves the rest of the register open."""
+    what a caller passes for a `bool` becomes 0 or 1, and compilers rely on it. This script calls with any value."""
     match = re.match(r"(.*?)(\w+)\((.*)\) \{$", header)
-    if not match or "..." in header:
+    if not match or "..." in header or not re.search(r"\bbool a\d+", match[3]):
         return "", []
     result, name, params = match.groups()
-    bits = {"bool": 8, "char": 8, "uint8_t": 8, "int8_t": 8, "uint16_t": 16, "int16_t": 16}.get(result.strip(), 64)
-    is_narrow = wanted[0] in "iu" and int(wanted[1:]) > bits
-    if not is_narrow and not re.search(r"\bbool a\d+", params):
-        return "", []
-    if is_narrow:
-        result = f"int{wanted[1:]}_t "
     given, passed = re.sub(r"\bbool (a\d+)", r"uint8_t \1", params), ", ".join(re.findall(r"\ba\d+\b", params))
     return f"\n#undef {name}\n{result}{name}({given}) {{ {'' if result == 'void ' else 'return '}{name}_shown({passed}); }}\n", [f"-D{name}={name}_shown"]
 
@@ -972,12 +1040,12 @@ def compare_readable(target, tool, original_path, specs, trials, prefix, label, 
         definition = text[shown.start():] if shown else text
         header = next((line for line in definition.splitlines() if not line.startswith("//")), "")
         rename = [f"-D{shown[1]}={spec[0]}"] if shown and shown[1] != spec[0] else []
-        caller, renames = ("", []) if rename else as_c_calls(header, spec[1])
+        caller, renames = ("", []) if rename else as_c_calls(header)
         rename += renames
         with open(path + ".c", "w") as out:
             out.write(text)
             out.write(caller)
-        rebuild = [*target.compiler("gcc"), "-O1", *target.flags, *STRICT, *rename, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
+        rebuild = [*target.rebuilder(), *STRICT, *rename, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
         built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
         missing, bare = sorted(set(re.findall(r"undefined reference to `(\w+)'", built.stderr))), []
         if missing and failure is None:
@@ -1006,7 +1074,7 @@ def compare_readable(target, tool, original_path, specs, trials, prefix, label, 
         elif built.returncode:
             message = f"{spec[0]} does not compile: {errors_in(built.stderr)[:300]}"
         else:
-            message = target.compare_one(original_path, path + ".so", spec, trials)
+            message = target.compare_one(original_path, path + ".so", spec, shown_kind(header, spec[1]), trials)
             # Count matches and observed mismatches, not skipped trials or runner errors.
             if message == "" or message.startswith((spec[0] + "(", spec[0] + ": crashed with ", spec[0] + ": did not finish", spec[0] + ": left the process")):
                 compared.add(spec[0])
@@ -1079,9 +1147,9 @@ def main():
             with open(path, "w") as out:
                 out.write(Interfaces(options.seed * 1000003 + first).file(first, min(first + 50, options.interfaces)))
             options.sources.append(path)
-        specs = {}
+        specs, lost = {}, {}
         for source in options.sources:
-            found, outside, elsewhere = read_specs(source, "mips" if options.arch == "mipsel" else options.arch)
+            found, outside, elsewhere, lost[source] = read_specs(source, "mips" if options.arch == "mipsel" else options.arch)
             if elsewhere:
                 print(f"{source}: skipped, not for {options.arch}: {', '.join(elsewhere)}")
             # A source with nothing but such functions does not even compile.
@@ -1096,7 +1164,7 @@ def main():
                     continue
                 listed = specs[source, False]
                 check = (check_readable, target, options.tool, source, listed, build, trials, work, options.partial) if options.readable else (
-                    check_build, target, options.tool, source, listed, specs[source, True], build, trials, work, options.partial, options.tool_is_source)
+                    check_build, target, options.tool, source, listed, specs[source, True], lost[source], build, trials, work, options.partial, options.tool_is_source)
                 jobs.append((build, pool.submit(*check)))
         for build in builds:
             tally = collections.Counter()
@@ -1110,6 +1178,8 @@ def main():
     print(f"{'total':10}  {total['same']:4} same  {total['partial']:4} partial  {total['WRONG']:4} WRONG")
     if total["apart"]:
         print(f"{total['apart']} functions were left out: they need what neither the original nor a unit has, or the original always crashed")
+    if total["lost"]:
+        print(f"{total['lost']} functions lose their result or a part of it, as the lines //@lost in the sources say")
     if total["bare"]:
         print(f"{total['bare']} functions call helpers that they do not declare. Those were declared for them here")
     if total["calls"]:
@@ -1120,7 +1190,7 @@ def main():
     if options.report:
         with open(options.report, "w") as out:
             json.dump(report, out)
-    sys.exit(1 if total["WRONG"] else 0)
+    sys.exit(1 if total["WRONG"] or total["found"] else 0)
 
 
 # Not in the processes of the pool: from Python 3.14 on, these load this file again.
