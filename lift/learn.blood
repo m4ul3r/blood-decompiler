@@ -160,6 +160,15 @@ priv fn World.lift_once_more(w: World, f: elf.Function) -> (Jumps, Result<Finish
     }
 }
 
+/// The same, unless it has to come alone.
+priv fn World.lift_watched(w: World, f: elf.Function) -> Option<(Jumps, Result<Finished, Vec<u64>>)> needs { Progress } {
+    if w.suspects.contains(f.addr) { return .None }
+    Progress.begin(f.addr)
+    let result = w.lift_once_more(f)
+    Progress.end(f.addr)
+    .Some(result)
+}
+
 /// The function `f` with its variables left in memory, for the output. `signature` is what was found out about it before.
 pub fn World.lift_as_written(w: World, f: elf.Function, signature: abi.Signature) -> Option<Lifted> {
     let j = w.jumps.get_cloned(f.addr) ?? Jumps.new()
@@ -216,14 +225,15 @@ test "a function under O32 keeps the order of its parameters when it turns out t
 ///
 /// Among functions that call each other in circles, some may still change after `settle` has given up on
 /// them. Their callers are lifted again then.
-pub fn World.finish_all(mut w: World, functions: Vec<elf.Function>) needs { std.tasks.Tasks } {
+pub fn World.finish_all_watched(mut w: World, functions: Vec<elf.Function>) needs { std.tasks.Tasks, Progress } {
     loop {
-        let rest = [k for k in 0..functions.len() if !w.is_current(functions[k].addr)]
+        let rest = [k for k in 0..functions.len() if !w.is_current(functions[k].addr) && !w.failed.contains(functions[k].addr)]
         if rest.len() == 0 { return }
-        let made = std.tasks.par_map_dynamic(rest.view_of(), 1, { k =>
-            let (j, last) = w.lift_once_more(functions[k])
-            (functions[k].addr, j, last)
-        })
+        let addrs = [functions[k].addr for k in rest]
+        let watched = std.tasks.par_map_dynamic(rest.view_of(), 1, { k => w.lift_watched(functions[k]) })
+        let done = also_alone(addrs, move watched, { k => w.lift_once_more(functions[rest[k]]) })
+        let made: Vec<(u64, Jumps, Result<Finished, Vec<u64>>)> = []
+        for (j, last) in move done { made.push((addrs[made.len()], j, last)) }
         let new: Vec<u64> = []
         for (addr, j, result) in move made {
             w.jumps.insert(addr, j)
@@ -248,9 +258,12 @@ pub fn World.finish_all(mut w: World, functions: Vec<elf.Function>) needs { std.
                 .Err(callees) => for to in callees { new.push(to) }
             }
         }
-        if new.len() > 0 { w.learn(new) }
+        if new.len() > 0 { w.learn_watched(new) }
     }
 }
+
+/// The same for a caller that does not have to know when something goes wrong.
+pub fn World.finish_all(mut w: World, functions: Vec<elf.Function>) needs { std.tasks.Tasks } { provide { Unwatched } { w.finish_all_watched(functions) } }
 
 /// The function at `addr` as its last analysis left it, and its signature.
 pub fn World.take_finished(mut w: World, addr: u64) -> Option<(Lifted, abi.Signature)> {
@@ -273,8 +286,24 @@ pub fn World.mark_stale(mut w: World, addr: u64) {
     if (w.found.contains(addr) || w.running.contains(addr)) && w.stale_set.insert(addr) { w.stale.push(addr) }
 }
 
+/// Ends the program with a stack overflow (`recursion`), without memory (`memory`), or with a trap. Real functions that do that
+/// get fixed, and then nobody can see any more what happens to the others.
+priv fn fail_on_purpose(how: str) {
+    let is_done = match how { "recursion" => endless(1) > 0, "memory" => hungry() > 0, _ => false }
+    assert is_done
+}
+
+priv fn endless(n: u64) -> u64 { let here: [u64; 32] = [n; 32]; endless(n + 1) + here[n % 32] }
+
+priv fn hungry() -> u64 {
+    let all: Vec<Vec<u64>> = []
+    for k in 0..std.u64.MAX { all.push(Vec.filled(1 << 17, k)) }
+    all.len()
+}
+
 /// Analyzes the function at `addr` with what is known so far.
 pub fn World.study(w: World, addr: u64) -> Report {
+    if w.provoked is .Some((at, how)) && at == addr && how != "print" { fail_on_purpose(how) }
     let jumps = w.jumps.get_cloned(addr) ?? Jumps.new()
     let f = if w.image.function_at(addr) is .Some(known) { known.to_owned() } else { elf.Function { name: "", addr, size: 0, is_part: false } }
     let lifted = match w.lift(f, mut jumps, false) {
@@ -631,6 +660,7 @@ priv fn World.is_used_here(w: World, f: ir.Func, users: Vec<Vec<u32>>, returned:
 priv fn only_makes_room(f: ir.Func) -> Set<u32> {
     let out: Set<u32> = Set.new()
     let real: Set<u32> = Set.new()
+    for id in f.consumed { real.insert(f.resolve(id)) }
     for b in f.blocks {
         // The words that nothing has read yet, with their places.
         let open: Vec<(i64, u32)> = []
@@ -769,7 +799,7 @@ priv fn World.can_be_pair(w: World, lifted: Lifted) -> bool {
             .CallExtra if ir.extra_of(n) == .High => match f.calls[n.call_index()].callee {
                 .Direct(to) => {
                     if w.pairs.contains(to) || (w.signature(to) is .Some(s) && s.pair) { return true }
-                    if w.single.contains(to) || w.image.extern_at(to) is .Some(_) { is_open = false }
+                    if w.single.contains(to) || w.is_foreign(to) { is_open = false }
                 }
                 _ => ()
             }
@@ -819,6 +849,9 @@ priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec
     if lifted.used > own { own = lifted.used }
     let users = f.users(f.live())
     let own_numbers = w.given_numbers.get_cloned(addr) ?? 0
+    // Those after the ones with a name belong to its list.
+    let named = if lifted.variadic is .Some(v) && v.area != NOWHERE { v.floats } else { w.convention.float_count }
+    if own_numbers > named { own_numbers = named }
     // A number that the function computes with, stores, or saves for a later call is still in its register at the first call, but
     // only left over there.
     let numbers_given: Map<u64, u32> = Map.new()
@@ -839,11 +872,12 @@ priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec
         for k in set..c.written { if (own >> k) & 1 != 0 { set = k + 1 } }
         if set < c.registers.len() { notes.push(.Limit { to, count: set }) }
         if shown > 0 { notes.push(.Given { to, count: shown }) }
-        if c.passed_floats > own_numbers { is_starved = true }
+        let passed_floats = std.num.min(c.passed_floats, named)
+        if passed_floats > own_numbers { is_starved = true }
         let passed: u64 = 0
         // Nobody shows what a function without known callers is given, as in `trim_guesses`.
-        let is_likely = w.is_exact && c.passed_floats > own_numbers && !w.callers.contains(addr) && uses_number_of(f, users, c.node)
-        while passed < (if is_likely { c.passed_floats } else { std.num.min(c.passed_floats, own_numbers) }) && is_only_for(f, users, numbers_given.get_cloned(XMM_LOW.to_u64() + passed) ?? ir.NONE, c.node) { passed += 1 }
+        let is_likely = w.is_exact && passed_floats > own_numbers && !w.callers.contains(addr) && uses_number_of(f, users, c.node)
+        while passed < (if is_likely { passed_floats } else { std.num.min(passed_floats, own_numbers) }) && is_only_for(f, users, numbers_given.get_cloned(XMM_LOW.to_u64() + passed) ?? ir.NONE, c.node) { passed += 1 }
         let numbers = std.num.max(c.written_floats, passed)
         // The result of the last call is for this one if nothing else uses it.
         if numbers == 0 && c.left_float != ir.NONE && users[f.resolve(c.left_float)].is_empty() { numbers = 1 }
@@ -857,7 +891,7 @@ priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec
 /// A caller that uses `rax` is right about that. Registers for floating-point numbers can also be
 /// read just because something is passed on that was never set.
 priv fn World.note_import(mut w: World, to: u64, kind: abi.Kind, pair: bool) {
-    if w.image.extern_at(to) is .None || w.signature(to) is .Some(_) { return }
+    if !w.is_foreign(to) || w.signature(to) is .Some(_) { return }
     let s = w.imports.get_cloned(to) ?? NO_IMPORT
     // Nobody takes something from the register stack of the x87 unit that is not there, but passing on what is in
     // `rax` shows little.
@@ -915,7 +949,7 @@ fn World.is_number_import(w: World, to: u64) -> bool {
 /// Notes that a caller calculates with a number of the given `kind` that the function at `to` returns, or with the
 /// second one. On x86-64, there can be a word next to the first.
 priv fn World.note_import_number(mut w: World, to: u64, kind: abi.Kind, is_second: bool) {
-    if w.image.extern_at(to) is .None || w.signature(to) is .Some(_) { return }
+    if !w.is_foreign(to) || w.signature(to) is .Some(_) { return }
     let s = w.imports.get_cloned(to) ?? NO_IMPORT
     if is_second && (s.result == .Void || s.result.is_float()) { s.result = .Double; s.pair = true }
     if !is_second && w.convention.style == .SystemV && kind.bits() <= 64 {

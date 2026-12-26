@@ -17,6 +17,7 @@ usage: bloodcomp [--no-cache] COMMAND FILE [--pdb PATH | --no-pdb] [FUNCTION...]
 NAME is a function's name or an address such as 0x401136.
 Named queries and function discovery are cached under BLOODCOMP_CACHE_DIR/bloodcomp
 (default: the user's cache directory). --no-cache skips cache reads and writes.
+The exit status is 3 if some functions of a whole file could not be decompiled: the output says which.
 PE files use a matching local PDB beside the image by default.
 Fragments use machine inputs, not debug types; numeric selectors must be function starts.
 """
@@ -193,21 +194,48 @@ priv enum Printing {
     Pending { fun: elf.Function, lifted: lift.Lifted, signature: abi.Signature }
     Prepared(emit.Prepared)
     Printed(emit.Output)
-    /// A worker has temporarily taken ownership of the previous stage.
+    /// Somebody has temporarily taken ownership of the previous stage.
     Taken
 }
 
-priv fn print_all(mut w: lift.World, functions: [elf.Function], mut hints: emit.Prototypes) -> Vec<emit.Output> needs { std.tasks.Tasks } {
+/// Which function the next step is about, if there is one.
+priv fn Printing.addr(job: Printing) -> Option<u64> {
+    match job { .Pending { fun, .. } => .Some(fun.addr), .Prepared(ready) => .Some(ready.addr()), _ => .None }
+}
+
+priv fn Printing.prepare(mut job: Printing, w: lift.World, hints: emit.Prototypes) needs { lift.Progress } {
+    if !(job is .Pending { .. }) { return }
+    let .Pending { fun, lifted, signature } = std.mem.replace(mut job, Printing.Taken) else { assert false; return }
+    let addr = fun.addr
+    lift.Progress.begin(addr)
+    job = .Prepared(emit.prepare(w, move fun, move lifted, move signature, hints))
+    lift.Progress.end(addr)
+}
+
+/// Functions that share a variable have to agree on its type: `known` has it, unless each has its own output.
+priv fn Printing.print(mut job: Printing, w: lift.World, known: Map<u64, emit.Global>, hints: emit.Prototypes) needs { lift.Progress } {
+    if !(job is .Prepared(_)) { return }
+    let .Prepared(ready) = std.mem.replace(mut job, Printing.Taken) else { assert false; return }
+    let addr = ready.addr()
+    lift.Progress.begin(addr)
+    if w.provoked is .Some((at, how)) && how == "print" { assert at != addr }
+    let own = std.mem.take(mut ready.globals)
+    job = .Printed(emit.print(w, move ready, if w.is_exact || w.fragments { known } else { own }, hints))
+    lift.Progress.end(addr)
+}
+
+/// Prints `functions`, several at a time.
+priv fn print_all(mut w: lift.World, functions: [elf.Function], mut hints: emit.Prototypes) -> Vec<emit.Output> needs { std.tasks.Tasks, lift.Progress } {
     let jobs: Vec<Printing> = Vec.with_capacity(functions.len())
     for f in functions {
+        if w.failed.get_cloned(f.addr) is .Some(reason) { jobs.push(.Printed(emit.failed_output(w, f.addr, reason))); continue }
         if w.take_finished(f.addr) is .Some((lifted, signature)) {
             jobs.push(.Pending { fun: f.clone(), lifted, signature })
         }
     }
-    std.tasks.par_for_chunks_mut(mut jobs, 1, { _, mut job =>
-        let .Pending { fun, lifted, signature } = std.mem.replace(mut job[0], Printing.Taken) else { assert false; return }
-        job[0] = .Prepared(emit.prepare(w, move fun, move lifted, move signature, hints))
-    })
+    std.tasks.par_for_chunks_mut(mut jobs, 1, { _, mut job => if job[0].addr() is .Some(addr) && !w.suspects.contains(addr) { job[0].prepare(w, hints) } })
+    // The others come one at a time. What is done has nothing left to take.
+    for job in mut jobs { job.prepare(w, hints) }
     // A batch must agree on globals and declarations before printing any caller.
     let known: Map<u64, emit.Global> = Map.new()
     if w.is_exact || w.fragments {
@@ -218,16 +246,14 @@ priv fn print_all(mut w: lift.World, functions: [elf.Function], mut hints: emit.
             }
         }
     }
-    std.tasks.par_for_chunks_mut(mut jobs, 1, { _, mut job =>
-        let .Prepared(ready) = std.mem.replace(mut job[0], Printing.Taken) else { assert false; return }
-        let own = std.mem.take(mut ready.globals)
-        job[0] = .Printed(emit.print(w, move ready, if w.is_exact || w.fragments { known } else { own }, hints))
-    })
+    std.tasks.par_for_chunks_mut(mut jobs, 1, { _, mut job => if job[0].addr() is .Some(addr) && !w.suspects.contains(addr) { job[0].print(w, known, hints) } })
+    for job in mut jobs { job.print(w, known, hints) }
     let out: Vec<emit.Output> = Vec.with_capacity(jobs.len())
     for job in move jobs {
         let .Printed(made) = move job else { assert false; continue }
         out.push(made)
     }
+    emit.fit_failed(w, mut out)
     out
 }
 
@@ -262,7 +288,7 @@ priv fn context(w: lift.World, targets: Vec<elf.Function>) -> Vec<u64> {
 }
 
 /// Leaves in `notice` what the reader of the output should know about the file.
-priv fn run(move raw: Vec<str>, mut out: std.bytes.Bytes, mut notice: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { Exit } {
+priv fn run(move raw: Vec<str>, mut out: std.bytes.Bytes, mut notice: str, trouble: Trouble) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { Exit } {
     let request = options(move raw)?
     let file: view str = request.file
     let bytes = try { std.sys.Fs.read(file)? } catch {
@@ -291,10 +317,11 @@ priv fn run(move raw: Vec<str>, mut out: std.bytes.Bytes, mut notice: str) needs
         }
     }
     let (im, external) = load(file, move bytes, request.symbols, cache)?
-    let delivery = Delivery { streamed: answer.is_none() }
-    render(request, move im, move external, mut out, mut delivery)?
+    // What is written already would come twice if another worker had to start again.
+    let delivery = Delivery { streamed: answer.is_none() && !trouble.is_worker }
+    render(request, move im, move external, mut out, mut delivery, trouble)?
     if !delivery.notice.is_empty() { notice = "bloodcomp: $file: ${delivery.notice}" }
-    if !delivery.missing_entry && answer is .Some(entry) {
+    if !delivery.missing_entry && trouble.failed.is_empty() && answer is .Some(entry) {
         // The notice belongs to the answer, and has no NUL itself.
         let size = delivery.notice.len() + 1 + out.len()
         if size > SLOT_BYTES { return }
@@ -330,7 +357,7 @@ priv fn push_diagnostics(made: emit.Output, mut out: std.bytes.Bytes) {
     }
 }
 
-priv fn render(request: Options, move im: elf.Image, move external: Option<dwarf.Info>, mut out: std.bytes.Bytes, mut delivery: Delivery) needs { std.sys.Stdio, std.tasks.Tasks } fails { Exit } {
+priv fn render(request: Options, move im: elf.Image, move external: Option<dwarf.Info>, mut out: std.bytes.Bytes, mut delivery: Delivery, trouble: Trouble) needs { std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { Exit } {
     let command = request.command
     let fragments = command == .Fragments
     let whole = request.selectors.is_empty()
@@ -374,9 +401,17 @@ priv fn render(request: Options, move im: elf.Image, move external: Option<dwarf
             let w = lift.World.new(move im)
             w.reserve(emit.reserved_names())
             w.fragments = fragments
+            w.leave_out(trouble.failed)
+            w.suspects = trouble.suspects.clone()
+            let colon = trouble.provoked.find(":") ?? 0
+            if colon > 0 && w.image.function_named(trouble.provoked[..colon]) is .Some(f) { w.provoked = .Some((f.addr, "${trouble.provoked[colon + 1..]}")) }
             if !fragments && command != .Unit {
                 w.use_debug(move external)
                 delivery.notice = w.debug.notice()
+            }
+            for addr in w.failed.keys() {
+                if !delivery.notice.is_empty() { delivery.notice.push("\nbloodcomp: ${request.file}: ") }
+                delivery.notice.push("${w.label(addr)} at 0x${elf.hex(addr)} could not be decompiled: ${w.failed.get_cloned(addr) ?? ""}")
             }
             let targets = pick_functions(w.image, request, mut delivery)?
             w.is_exact = command == .Unit
@@ -404,8 +439,8 @@ priv fn render(request: Options, move im: elf.Image, move external: Option<dwarf
             }
             let roots = if !w.is_exact && !whole { context(w, targets) } else { [f.addr for f in targets] }
             w.image.transfers = []
-            w.learn(roots)
-            w.finish_all(targets)
+            w.learn_watched(roots)
+            w.finish_all_watched(targets)
             if !w.is_exact {
                 w.find_quiet()
                 if w.convention.style == .Aapcs32 { w.infer_aggregates() }
@@ -440,7 +475,7 @@ priv fn render(request: Options, move im: elf.Image, move external: Option<dwarf
                 if fragments { out.push_str(emit.fragment_helpers(w, done)); out.push_str(emit.declare_structures(done)) }
                 for made in done {
                     if command == .Diagnostics { push_diagnostics(made, mut out); continue }
-                    if command == .Signatures { out.push_str("${made.header}; // inferred\n"); continue }
+                    if command == .Signatures { out.push_str("${made.header}; // ${if made.failure is .Some(reason) { "not known, ${reason}" } else { "inferred" }}\n"); continue }
                     for (tag, definition) in made.layouts {
                         if records.insert(tag.clone()) { out.push_str(definition) }
                     }
@@ -486,11 +521,21 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Proc
         return 1
     }
     defer std.sys.SigpipeGuard.restore(move pipe)
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == WORKER { return provide { std.tasks.Tasks = std.tasks.PoolTasks } { work(args.view_of()[1..]) } }
+    let is_whole = try {
+        let request = options(args.clone())?
+        request.selectors.is_empty() && request.command is .Decompile | .Diagnostics | .Fragments | .Signatures | .Structs | .Unit && can_be_read_again(request.file)
+    } catch { Exit { code } => return code }
+    if is_whole && supervise(args) is .Some(code) { return code }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } { answer(move args, Trouble.none()) }
+}
+
+/// Prints what the command `args` asks for, and returns the exit status.
+priv fn answer(move args: Vec<str>, trouble: Trouble) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, lift.Progress } {
     let out = std.bytes.Bytes.new()
     let notice = ""
-    let code = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        try { run(std.os.args(), mut out, mut notice)?; 0u8 } catch { Exit { code } => code }
-    }
+    let code = try { run(move args, mut out, mut notice, trouble)?; if trouble.failed.is_empty() { 0u8 } else { INCOMPLETE } } catch { Exit { code } => code }
     let status = write_result(out, code)
     // Keep the advisory message after the output.
     if !notice.is_empty() { std.sys.Stdio.eprintln(notice) }
