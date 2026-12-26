@@ -72,8 +72,8 @@ pub struct Lifted {
     /// It hands out the address of an argument, and how much callers pass shows what is there.
     is_addressed: bool
     pub problems: Vec<diagnostic.Problem>
-    /// Checks and calls to revisit once the result is known. See `World.adjacent_default`.
-    adjacent_defaults: Vec<(u64, u32)>
+    /// Checks, calls and incoming edge counts to revisit once the result is known. See `World.adjacent_default`.
+    adjacent_defaults: Vec<(u64, u32, u64)>
     /// It can come back to its caller from a place in its own middle that it calls. See `World.ending_inside`.
     returns_inside: bool = false
     survey: Survey
@@ -102,10 +102,13 @@ pub struct Lifted {
     models: Vec<u64>
     /// See `World.held_back`.
     holds_back: bool = false
+    holds_numbers: bool = false
     /// See `World.passes_on`.
     passes_on: Option<PassedOn> = .None
     /// Functions of whose result it returns both words. `World.study` fills this in.
     hands_on: Set<u64> = Set.new()
+    /// Functions whose first and second word some return gives back as they are, before that shows as a result.
+    wholes: Vec<u64> = []
     /// Some return leaves something in the upper half of `ymm0`. Code that is done with vectors of 32 bytes clears it.
     is_wide: bool
 }
@@ -172,10 +175,11 @@ priv fn Lifter.stored_on_entry(l: Lifter) -> (u64, u64) {
         let seen: Set<u32> = Set.new()
         let held: u64 = 0
         while (try work.pop()).ok() is .Some(raw) {
-            let id = l.f.resolve(raw)
+            // A loop can seem to start again behind a call that never returns. When the other way in carries a
+            // stack address, dropping a trivial phi discards the incoming register. The store still saves it.
+            let id = if l.f.nodes[raw].op == .Phi { raw } else { l.f.resolve(raw) }
             let n = l.f.nodes[id]
             if n.op == .Input && n.imm < 64 { held |= 1u64 << n.imm }
-            // Behind a call that never returns, in a loop, the register seems to have what the last round left there.
             if n.op == .Phi && seen.insert(id) { for a in l.f.phis[n.imm].args { work.push(a) } }
         }
         held &= l.convention.preserved
@@ -186,18 +190,63 @@ priv fn Lifter.stored_on_entry(l: Lifter) -> (u64, u64) {
     out
 }
 
-/// What the function that a call goes to does not give back. See `abi.Signature.clobbered`.
-priv fn World.clobbered_by(w: World, c: ir.Call) -> u64 { if c.callee is .Direct(to) && w.found.get_view(to) is .Some(s) { s.clobbered } else { 0 } }
+/// Which of the suspect registers a path to a return actually changes. Without a table whose length is a guess, all of them:
+/// even if the call before a return might never come back, nothing in the function saves the register.
+priv fn Lifter.changed_on_return(l: Lifter, w: World, g: cfg.Graph, j: Jumps, suspect: u64) -> u64 {
+    if j.guessed_tables.is_empty() { return suspect }
+    // A table whose length is a guess can reach well into the next function. Its local cases
+    // still count: for a switch on a tag there need not be a range check at all.
+    let size = if w.image.function_at(g.entry) is .Some(f) { f.size } else { std.u64.MAX }
+    // Only general registers have bits here. MAX means that no path has reached this block yet.
+    let before = Vec.filled(l.f.blocks.len(), std.u64.MAX)
+    before[0] = 0
+    let work: Vec<u32> = [0]
+    let out: u64 = 0
+    while (try work.pop()).ok() is .Some(b) {
+        let changed = before[b]
+        if b != 0 {
+            let block: view cfg.Block = g.blocks[b - 1]
+            if size != std.u64.MAX && block.start.wrapping_sub(g.entry) >= size { continue }
+            let written: u64 = 0
+            for s in l.f.blocks[b].stmts { if s is .Call(id) { written |= l.f.calls[l.f.node(id).call_index()].clobbered } }
+            for i in block.words { written |= i.written().to_u64() }
+            for i in block.insns { written |= written_registers(w.tables, i) }
+            written &= suspect
+            // A different path may only write the register to restore it.
+            for r in 0..l.convention.registers {
+                let bit = 1u64 << r
+                if written & bit == 0 { continue }
+                changed &= ~bit
+                if l.leaves_in(b, r) is .Some(id) && l.is_changed(r, false, [id]) { changed |= bit }
+            }
+        }
+        if l.f.blocks[b].end is .Return { .. } {
+            out |= changed
+            if out == suspect { break }
+        }
+        for to in l.f.blocks[b].end.targets() {
+            if before[to] == std.u64.MAX { before[to] = 0 }
+            else if changed & ~before[to] == 0 { continue }
+            before[to] |= changed
+            work.push(to)
+        }
+    }
+    out
+}
 
 /// Does a return leave a new value in `r`? Look at the surviving returns, not every write (or even every
 /// original exit). A reload from a stack slot that could not be promoted may be a restore as well. If the function `keeps` what
 /// the register held somewhere else, any reload may be: a switch to another context saves the registers in a structure and loads
 /// those of the other one, so for its caller they are as they were.
-priv fn Lifter.changes_preserved(l: Lifter, w: World, r: u32, keeps: bool) -> bool {
+priv fn Lifter.changes_preserved(l: Lifter, r: u32, keeps: bool) -> bool {
     let work: Vec<u32> = []
     for b in 0..l.f.blocks.len() {
         if l.f.blocks[b].end is .Return { .. } && l.leaves_in(b.to_u32(), r) is .Some(id) { work.push(id) }
     }
+    l.is_changed(r, keeps, move work)
+}
+
+priv fn Lifter.is_changed(l: Lifter, r: u32, keeps: bool, move work: Vec<u32>) -> bool {
     let seen: Set<u32> = Set.new()
     while (try work.pop()).ok() is .Some(raw) {
         let id = l.f.resolve(raw)
@@ -210,7 +259,7 @@ priv fn Lifter.changes_preserved(l: Lifter, w: World, r: u32, keeps: bool) -> bo
             .Load if keeps || l.f.node(n.a).op == .Frame || l.popped.contains(id) => ()
             // Another preserved register that a callee has changed counts, too. Otherwise the answer for functions that call each
             // other goes back and forth.
-            .Undef | .Unknown => if n.left_by() is .Some((left, call)) && left < l.convention.registers && (w.clobbered_by(l.f.calls[call]) >> left) & 1 != 0 { return true }
+            .Undef | .Unknown => if n.left_by() is .Some((left, call)) && left < l.convention.registers && (l.f.calls[call].clobbered >> left) & 1 != 0 { return true }
             _ => return true
         }
     }
@@ -219,24 +268,29 @@ priv fn Lifter.changes_preserved(l: Lifter, w: World, r: u32, keeps: bool) -> bo
 
 /// Assembly can hand back a result in a register that C callers expect to survive a call. The link
 /// register is different: `bl` itself sets it, and its value after a call is already unknown.
-priv fn Lifter.note_clobbers(l: Lifter, w: World, kept: Vec<u32>, mut problems: Vec<diagnostic.Problem>) -> u64 {
+priv fn Lifter.note_clobbers(l: Lifter, w: World, g: cfg.Graph, j: Jumps, kept: Vec<u32>, mut problems: Vec<diagnostic.Problem>) -> u64 {
     let c = l.convention
     let written = l.survey.written
     // What a callee does not give back, this one does not either.
-    for k in l.f.calls { written |= w.clobbered_by(k) }
+    for k in l.f.calls { written |= k.clobbered }
     let candidates = c.preserved & written
     if c.is_narrow() || candidates == 0 || l.exits.is_empty() { return 0 }
     let changed: u64 = 0
     let stored = Option<(u64, u64)>.None
     for r in 0..c.registers {
         let bit = 1u64 << r
-        if candidates & bit == 0 || c.link() == .Some(r) || kept.contains(r) || !l.changes_preserved(w, r, false) { continue }
+        if candidates & bit == 0 || c.link() == .Some(r) || kept.contains(r) || !l.changes_preserved(r, false) { continue }
         let (saved, elsewhere) = stored ?? l.stored_on_entry()
         stored = .Some((saved, elsewhere))
         // What saves a register knows the convention. A path that seems to return without the reload goes through a call that
         // nobody knows to never return.
-        if saved & bit != 0 || (elsewhere & bit != 0 && !l.changes_preserved(w, r, true)) { continue }
+        if saved & bit != 0 || (elsewhere & bit != 0 && !l.changes_preserved(r, true)) { continue }
         changed |= bit
+    }
+    if changed == 0 { return 0 }
+    changed = l.changed_on_return(w, g, j, changed)
+    for r in 0..c.registers {
+        if (changed >> r) & 1 == 0 { continue }
         let name = if c.style == .Aapcs64 { "x$r" } else { x86.gpr_name(r.to_u8(), 8) }
         problems.push(diagnostic.at(.AmbiguousResult, l.f.blocks[0].addr, "this can return without restoring $name, a preserved register; any result in $name is not shown"))
     }
@@ -499,7 +553,7 @@ priv fn translate_settled(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Ou
     l.settle(w)
     if w.stack_guard != 0 && l.f.find_stack_guards(w.stack_guard) { l.settle(w) }
     if w.image.machine == .Mips32 && l.restore_global_pointer(w) { l.settle(w) }
-    if w.convention.style == .Aapcs32 { start_at_objects(mut l.f) } else { counts.start(w.convention, mut l.f) }
+    if w.convention.style == .Aapcs32 { start_at_objects(mut l.f) } else { start_at_objects(mut l.f, true); counts.start(w.convention, mut l.f) }
     l
 }
 
@@ -707,6 +761,7 @@ fn World.graph(w: World, f: elf.Function, j: Jumps) -> cfg.Graph {
     skip_probes_arm64(mut g)
     w.settle_calls(mut g)
     w.check_run_ons(mut g)
+    w.cut_false_loops(mut g)
     g
 }
 
@@ -865,11 +920,13 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             first = translate(w, g, [], Outgoing.new(), j, survey)
             first.settle(w)
         }
-        if w.convention.style == .Aapcs32 { start_at_objects(mut first.f) } else { counts.start(w.convention, mut first.f) }
+        if w.convention.style == .Aapcs32 { start_at_objects(mut first.f) } else { start_at_objects(mut first.f, true); counts.start(w.convention, mut first.f) }
         // Slot promotion can hide how the initial va_list was assembled.
         let rest = if w.convention.style == .Aapcs64 { saved_rest(first.f) } else { Option<Variadic>.None }
-        let partial = if w.is_exact { Option<Variadic>.None } else if w.convention.style == .SystemV { partial_save(first.f) } else { rest }
-        let cursor = if !w.is_exact && w.convention.style == .Aapcs32 { arm_cursor(g, first.f) } else { Option<i64>.None }
+        let saved = if w.convention.style == .SystemV { partial_save(first.f) } else { rest }
+        let partial = if w.is_exact { Option<Variadic>.None } else { saved }
+        let cursor = if w.convention.style == .Aapcs32 { arm_cursor(g, first.f) } else { Option<i64>.None }
+        let candidate = if w.convention.is_o32() || cursor.is_some() { saved_row(w.convention, first.f) } else { saved }
         // For i386, every argument of a call goes on the stack and comes from there again.
         let has_reloads = w.image.machine != .I386 && reloads(first.f)
         let way: Keeping = if as_written { .Memory } else if has_reloads { .Both } else { .Registers }
@@ -892,6 +949,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let lists = argument_lists(w, first.f, w.words.get_cloned(f.addr) ?? 0, known)
         let keeps_saves = lists.len() > 0 && saves_only_numbers(w, first.f, w.words.get_cloned(f.addr) ?? 0)
         let (consumed, end) = consumed_lists(w.convention, first.f)
+        let some_end = if lists.len() > 0 { end_of_some_numbers(w, first.f, w.words.get_cloned(f.addr) ?? 0) } else { Option<i64>.None }
         let saves = if w.convention.style == .Aapcs64 { saved_vectors(first.f) } else { (0u64, 0i64) }
         let l = first
         let rounds: u64 = 0
@@ -919,6 +977,8 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         }
         // If nothing of the list is left, its numbers are variables now.
         if w.is_exact && consumed.len() > 0 && is_address_used(l.f, end) { lists = consumed.clone(); keeps_saves = true }
+        // While the code still goes to the saved numbers, they stay there: only that says how many have a name.
+        if w.is_exact && some_end is .Some(at) && is_address_used(l.f, at) { keeps_saves = true }
         if lists.len() > 0 && (keeps_saves || rounds_arguments(w.convention, l.f)) {
             slots.retain { s => !lists.contains(s.offset) }
             l = translate_settled(w, g, slots, outgoing, j, survey, mut counts)
@@ -986,8 +1046,10 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         // It was only for finding a list.
         if counts.did && variadic.is_none() { counts = Counting { may: false, did: false }; round = 0; continue }
         if variadic.is_none() || (variadic is .Some(v) && v.area == NOWHERE) {
-            if partial is .Some(found) { let v = found; if v.floats == 0 && v.vectors == NOWHERE && w.convention.style == .Aapcs64 { v.floats = named_numbers(w.convention, l.f) }; variadic = .Some(v) }
-            if cursor is .Some(start) && forwarded_list(w.convention, l.f, start) is .Some(list) { variadic = .Some(list) }
+            if candidate is .Some(v) && !w.declared.contains(f.addr) && tests_list(w.convention, l.f, v) && !gets_numbers(w.convention, l.f) {
+                variadic = .Some(Variadic { selects_words: true, ..v })
+            } else if partial is .Some(found) { let v = found; if v.floats == 0 && v.vectors == NOWHERE && w.convention.style == .Aapcs64 { v.floats = named_numbers(w.convention, l.f) }; variadic = .Some(v) }
+            if !w.is_exact && cursor is .Some(start) && forwarded_list(w.convention, l.f, start) is .Some(list) { variadic = .Some(list) }
         }
         let is_addressed = w.convention.is_in_a_row() && w.convention.style != .Aapcs32 && open_end(w.convention, l.f, w.convention.row_start()) is .Some(_)
         let has_place = true
@@ -1022,7 +1084,8 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             problems.push(diagnostic.at(.UnresolvedJump, at, "what the switch at the end of block 0x${elf.hex(l.f.blocks[b].addr)} depends on was not found"))
         }
         let passes_on = if is_only_jump(g) && l.jumps_as_given { w.passes_on(l.f) } else { Option<PassedOn>.None }
-        if passes_on is .Some(p) && !w.shows_all(l.f) {
+        let says_all = passes_on is .Some(_) && !w.shows_all(l.f)
+        if says_all && passes_on is .Some(p) {
             // This says it all.
             trimmed.unseen = []
             l.hidden_words = []
@@ -1039,6 +1102,8 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             let at = l.f.calls[0].addr
             problems.push(diagnostic.at(.Arguments, at, "the jump at 0x${elf.hex(at)} may also pass incoming stack arguments: the callee reads its list from the stack"))
         }
+        // One note for each call is enough.
+        for (at, k, is_copy) in trimmed.more_numbers { if !says_all && !(trimmed.unseen.any { u => u.0 == at }) && !trimmed.unseen_numbers.contains(at) { problems.push(diagnostic.at(.Arguments, at, "the call at 0x${elf.hex(at)} may pass more numbers: nothing shows what the callee takes, and `${number_input_name(w.convention, k)}` ${if is_copy { "has the same number as a register before it" } else { "still has what this function was called with" }}")) } }
         for at in trimmed.unseen_numbers { problems.push(diagnostic.at(.Arguments, at, "the call at 0x${elf.hex(at)} may also pass floating-point numbers: nothing shows whether the callee takes any")) }
         for at in l.hidden_arguments { problems.push(diagnostic.at(.Arguments, at, "the function called at 0x${elf.hex(at)} may also get a `long double` that this one was called with")) }
         for at in l.hidden_words { problems.push(diagnostic.at(.Arguments, at, "the call at 0x${elf.hex(at)} may pass more: nothing shows what the callee takes, and it would find what this function was called with on the stack")) }
@@ -1047,7 +1112,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             if c.callee is .Direct(to) && w.failed.contains(to) && guessed.insert(to) { problems.push(diagnostic.at(.Arguments, c.addr, "`${w.label(to)}` could not be analyzed, so what it takes and returns is a guess")) }
         }
         if !w.convention.is_in_a_row() && w.convention.float_count == 8 && variadic is .Some(v) {
-            let whole = if w.convention.vector_count is .Some(_) { w.whole_inputs(l.f, input_widths(l.f), true) } else { Set.new() }
+            let whole = w.whole_inputs(l.f, input_widths(l.f), true)
             if v.unknown_vector(l.f, whole) is .Some(k) { problems.push(diagnostic.at(.Arguments, f.addr, "what vector register $k holds at the start was not found")) }
             // The saves can have become variables that nothing seems to read.
             if w.convention.style == .Aapcs64 && saves.0 > 1 && !l.f.asms.contains("va_start") && is_address_used(l.f, saves.1) {
@@ -1082,7 +1147,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             }
         }
         for at in l.lost_stack { problems.push(diagnostic.at(.Stack, at, "the stack pointer moves in a way that was not understood at 0x${elf.hex(at)}")) }
-        let adjacent_defaults: Vec<(u64, u32)> = []
+        let adjacent_defaults: Vec<(u64, u32, u64)> = []
         for k in 0..g.blocks.len() {
             let b: view cfg.Block = g.blocks[k]
             if b.count() == 0 { continue }
@@ -1110,9 +1175,9 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         }
         // Keep warnings about overwritten registers before turning a foreign `ret` into a jump.
         let kept = if is_whole { kept_registers(l) } else { [] }
-        let clobbered = if is_whole && !w.is_go { l.note_clobbers(w, kept, mut problems) } else { 0 }
+        let clobbered = if is_whole && !w.is_go { l.note_clobbers(w, g, j, kept, mut problems) } else { 0 }
         // One that has kept the place of its own stack comes back like any other function.
-        let resumes = l.switches_stack() && l.resumes(g)
+        let resumes = l.switches_stack(true) && l.resumes(g)
         // The record supplies the registers that callers rely on, too, as it did when it was filled.
         if resumes { clobbered = 0 }
         if !is_whole || resumes { survey.is_partial = true; kept.clear() }
@@ -1124,7 +1189,9 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let float_lead = l.float_lead()
         if is_plain && !as_written { is_plain = loops_on_stack(l.f) ?? is_reloading }
         let before_list = if variadic is .Some(v) { v.ints } else { 0 }
-        let reads_list = false
+        // Only a previously fixed signature needs to keep its promoted
+        // inputs as mandatory words when the selector is unknown.
+        let reads_list = partial.is_none() && variadic is .Some(v) && v.selects_words
         // Once variables are out of memory, what the function reads from its list before a loop looks like a parameter with a
         // name. The output has the variables in memory, so the list starts where they lead to there.
         let is_later = if variadic is .Some(v) { v.ints + v.on_stack > list_start(written_list) } else { true }
@@ -1172,6 +1239,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             f: l.f, unmodelled, slots, kept, float_lead, leaves, may_leave: l.leaves(.Maybe, true).0, ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, popped, saves: l.saves, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, rounds_address: l.rounds_address, flagged, moved, variadic, before_list, reads_list, is_addressed, problems,
             survey, callees, imports, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, drops_numbers: trimmed.drops_numbers, hands_over: l.hands_over, open_jumps: l.open_jumps, left: l.left, is_open: leaves_lifted(g) || runs_on, switches_stack: !resumes && l.switches_stack(), registers: 0, relied_on: l.relied_on, models: w.models_of(l.f), holds_back: trimmed.holds_back, passes_on,
             is_wide, spares_x0, resumes, clobbered,
+            holds_numbers: trimmed.holds_numbers,
         }
         let has_return = w.returns(done)
         let (note, at) = match w.ending_inside(g, j, done.switches_stack, has_return) {
