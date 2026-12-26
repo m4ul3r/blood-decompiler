@@ -359,7 +359,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   starts where entries begin to lead into the function. An entry in the middle of another function counts if the code there
   goes on in this one (`pieces_of`: a rare case that GCC moved away, in a stripped file), or if that is so for another entry in
   the same function. It also counts if a later entry is ours; then the note stays, since more cases do less harm than missing ones. The start of a function speaks for no entry before it.
-  The table ends with the last entry that counts, and has the note if some are left. With any limit, an
+  A table that GCC can have moved starts with the first entry that leads into the function (`first_label`), unless there is a table of functions, or
+  memory that changes, before that. The table ends with the last entry that counts, and has the note if some are left. With any limit, an
   entry of a table of distances may also lead to the start of another function, which the case calls (GCC moves a call
   of `abort` there). A table whose first entry that is not empty is a function belongs to a call, also if that is
   this one, unless some entry leads into the middle of this one. One table ends where another starts, if that
