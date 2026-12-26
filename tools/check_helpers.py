@@ -62,6 +62,7 @@ def selections(text, every):
     common = {"bits_to_float", "rotate", "mul_high", "early_divide", "wide_divide", "atomic", "atomic_access", "atomic_limit"}
     shared = {"raw_syscall", "thread_offset", "fma", "round"}
     narrow = {"rest_in_a_row"}
+    i386 = {"popping_call", "takes_place"}
     arm32 = {"four_words", "read_fpscr", "write_fpscr"}
     mips32 = {"mips_trap_if_overflow"}
     # The ARM64 vector section follows the last of the shared lane operations.
@@ -77,9 +78,9 @@ def selections(text, every):
         if name in row or name not in every or group not in every:
             raise ValueError(f"{machine}: duplicate or unknown helper {name} -> {group}")
         row[name] = group
-    intel = set(every) - arm32 - arm64 - mips32 - narrow - {group for row in variants.values() for group in row.values()}
-    for target, roots in (("x86", intel), ("i386", intel - wide | narrow), ("arm64", arm64 | shared | {"atomic_compare_swap128"}),
-                          ("arm32", arm32 | shared | narrow), ("mips32", mips32 | narrow)):
+    intel = set(every) - i386 - arm32 - arm64 - mips32 - narrow - {group for row in variants.values() for group in row.values()}
+    for target, roots in (("x86", intel), ("i386", intel - wide | i386 | narrow), ("arm64", arm64 | shared | {"atomic_compare_swap128"}),
+                          ("arm32", arm32 | shared | narrow), ("mips32", mips32 | narrow | {"round"})):
         yield target, {name: variants[target].get(name, name) for name in sorted(roots | common)}
 
 
