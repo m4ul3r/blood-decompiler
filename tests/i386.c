@@ -264,3 +264,9 @@ static __attribute__((noinline)) int32_t hands_on_two(int32_t a, int32_t b) { re
 static __attribute__((noinline)) int32_t hands_on_twice(int32_t a, int32_t b) { return adds_up(3, 9, b, b) + adds_up(1, a) + a; }
 //@ i32 pushes_registers i32 i32
 int32_t pushes_registers(int32_t a, int32_t b) { return hands_on_two(b, a) - hands_on_two(a, 7) + hands_on_twice(a + 1, b) - hands_on_twice(b, 3); }
+
+// The same in functions that others can call, where the source has chosen the registers.
+__attribute__((noinline, fastcall)) int32_t hands_on_fast(int32_t a, int32_t b, int32_t c) { return adds_up(3, a, b, c) + 1; }
+__attribute__((noinline, regparm(3))) int32_t hands_on_last(int32_t a, int32_t b, int32_t c) { return adds_up(2, c, b) + adds_up(1, 4); }
+//@ i32 uses_chosen_registers i32 i32
+int32_t uses_chosen_registers(int32_t a, int32_t b) { return hands_on_fast(a, b + 1, 9) - hands_on_last(b, a, b + 2); }
