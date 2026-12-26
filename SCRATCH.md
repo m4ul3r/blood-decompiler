@@ -468,6 +468,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   first object (`start_at_objects`), so the list starts at `p`, and with `(p + 15) & ~7` at `p + 8`. Output that rounds an address on the
   stack needs memory that is as aligned as the stack was (`Lifter.rounds_address`, `masks_stack`). If all of its values have 64 bits and it would start in `r1`
   or `r3`, that register is a hole (`skips_first_word`, `Signature.ignored`), and calls show it as `UNDEFINED`.
+- What a function reads from its list before a loop looks like a parameter with a name once its variables are out of memory. In output
+  that leaves them in memory, the list has to start where they lead to there, which only the first form of the function shows
+  (`written_list` in `World.lift`). The other form still knows more about which registers nobody reads (`Lifted.before_list`).
 - On i386, MIPS32 and Windows x64, all arguments are in a row as well (`Convention.is_in_a_row`), but the address of one
   can also be that of a parameter, as in `f(int a, int b) { g(&b); }`, and on i386 no prologue tells them apart. It counts
   as a list if the function goes through it in a loop or stores the address, if callers pass more words than it uses by
