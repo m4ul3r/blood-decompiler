@@ -16,7 +16,6 @@ import argparse
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -104,22 +103,37 @@ def build(bloodcomp, path, out, machine, root):
     return soname
 
 
-def write_wrappers(machine, root, soname, path, place, emulated):
-    """Makes programs for another machine start like others: the originals from `emulated`, the rebuilt from `place`."""
-    def wrap(where, name, program, options=""):
-        with open(os.path.join(where, name), "w") as f:
-            f.write(f'#!/bin/sh\nexec {machine[1]} -L {root} {options} -0 {name} {program} "$@"\n')
+def launch(machine, root, soname, path, place, original):
+    """Expose exactly this file to the commands, the same way on both runs."""
+    if soname:
+        if os.path.basename(soname) != soname:
+            sys.exit(f"expected a library name, got {soname!r}")
+        os.symlink(path, os.path.join(place, soname))
+        if not machine:
+            inherited = os.environ.get("LD_LIBRARY_PATH")
+            return {"LD_LIBRARY_PATH": place + ":" + inherited if inherited else place}
+    name = os.path.basename(original)
+    if not machine:
+        search = os.path.dirname(original) + ":" + os.environ["PATH"]
+        if path != original:
+            os.symlink(path, os.path.join(place, name))
+            search = place + ":" + search
+        return {"PATH": search}
+
+    def wrap(command, program, *options):
+        args = [machine[1], "-L", root, *options, "-0", command, program]
+        with open(os.path.join(place, command), "w") as f:
+            f.write(f'#!/bin/sh\nexec {shlex.join(args)} "$@"\n')
         os.chmod(f.name, 0o755)
-    name = os.path.basename(path)
-    if not soname:
-        os.rename(os.path.join(place, name), os.path.join(place, name + ".rebuilt"))
-        wrap(emulated, name, path)
-        wrap(place, name, os.path.join(place, name + ".rebuilt"))
-        return
-    # Programs that use the library are called NAME.root here, because the commands need others, too.
-    for program in os.listdir(os.path.join(root, "usr/bin")):
-        wrap(emulated, program + ".root", os.path.join(root, "usr/bin", program))
-        wrap(place, program + ".root", os.path.join(root, "usr/bin", program), f"-E LD_LIBRARY_PATH={place}")
+
+    if soname:
+        # Only the guest, not the host's shell or QEMU, should load this library.
+        programs = os.path.join(root, "usr/bin")
+        for program in os.listdir(programs):
+            wrap(program + ".root", os.path.join(programs, program), "-E", f"LD_LIBRARY_PATH={place}")
+    else:
+        wrap(name, path)
+    return {"PATH": place + ":" + os.environ["PATH"]}
 
 
 def run(command, extra, name):
@@ -149,15 +163,11 @@ def main():
         sys.exit("this file is for another machine, whose libraries have to be in --root")
     soname = build(os.path.abspath(args.bloodcomp), os.path.realpath(args.file), out, machine, args.root)
     different, name = 0, "" if soname else os.path.basename(args.file)
-    with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as emulated:
-        shutil.copy(out, os.path.join(place, soname or os.path.basename(args.file)))
-        # Of several programs with the same name, FILE is the one to compare with.
-        path = os.path.dirname(os.path.abspath(args.file)) + ":" + os.environ["PATH"]
-        plain, extra = ({}, {"LD_LIBRARY_PATH": place}) if soname else ({"PATH": path}, {"PATH": place + ":" + path})
-        if machine:
-            plain, extra = {"PATH": emulated + ":" + os.environ["PATH"]}, {"PATH": place + ":" + emulated + ":" + os.environ["PATH"]}
-            root = os.path.abspath(args.root)
-            write_wrappers(machine, root, soname, os.path.abspath(args.file), place, emulated)
+    root = os.path.abspath(args.root) if machine else None
+    original = os.path.abspath(args.file)
+    with tempfile.TemporaryDirectory() as before, tempfile.TemporaryDirectory() as after:
+        plain = launch(machine, root, soname, original, before, original)
+        extra = launch(machine, root, soname, out, after, original)
         for command in args.run:
             (code, text), (new_code, new_text) = run(command, plain, name), run(command, extra, name)
             if (code, text) == (new_code, new_text):
