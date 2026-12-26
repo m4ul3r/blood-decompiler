@@ -44,6 +44,8 @@ pub struct Lifted {
     /// It hands out the address of an argument, and how much callers pass shows what is there.
     is_addressed: bool
     pub problems: Vec<str>
+    /// It can come back to its caller from a place in its own middle that it calls. See `World.ending_inside`.
+    returns_inside: bool = false
     survey: Survey
     /// All functions that it calls, also those that it finds the address of in a register or a table.
     callees: Vec<u64>
@@ -130,6 +132,15 @@ priv fn Lifter.plain_insn(mut l: Lifter, w: World, i: x86.Insn, name: str) {
     let before = if moves_stack { l.read(x86.RSP.to_u32()) } else { ir.NONE }
     if moves_stack && name == "and" && l.align_stack(i, before) { return }
     if i.lock || (name == "xchg" && i.operands[0] is .Mem(_)) { if !l.atomic(w, i, name) { l.unmodelled(w, i) }; return }
+    if name == "enter" { l.enter(i); return }
+    // All of the flags as a number and segment selectors have no value here, but the stack pointer has to stay right.
+    let is_push = name == "push" || name == "pushf"
+    if (is_push || name == "pop" || name == "popf") && (i.count == 0 || (i.operands[0] is .Reg(r) && r.class == .Segment)) {
+        l.unmodelled(w, i)
+        let bits: u8 = if i.size == 2 { 16 } else { 64 }
+        if is_push { l.push_unknown(bits) } else { let _ = l.pop_stack(bits) }
+        return
+    }
     if l.integer(w, i, name) {
         if moves_stack && !l.is_below_array(i, name) { l.grow_stack(before, i.addr) }
         return
@@ -239,6 +250,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
     for n in lifting_order(g) {
         let block = n + 1
         l.block = block
+        l.f.lift_block(block)
         l.unread = ALL_READ
         l.comes_with_flags = [false; 6]
         l.has_place = false
@@ -275,17 +287,25 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
             if g.index.get_cloned(to) is .Some(t) { l.seal_ready(done, t + 1) }
         }
     }
+    l.f.lift_block(ir.NONE)
     for (unset, value) in l.stand_ins.clone() { l.f.replace(unset, value) }
     l.decide_scans(w)
     l
 }
 
+/// Whether loops may count from zero, see `count_from_zero`, and whether that made a difference.
+priv struct Counting { may: bool, did: bool }
+
+priv fn Counting.start(mut n: Counting, c: abi.Convention, mut f: ir.Func) {
+    if n.may && c.is_in_a_row() && count_from_zero(c, mut f) { n.did = true }
+}
+
 /// The same with everything simplified that shows without knowing other functions.
-priv fn translate_settled(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgoing, j: Jumps, survey: Survey) -> Lifter {
+priv fn translate_settled(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgoing, j: Jumps, survey: Survey, mut counts: Counting) -> Lifter {
     let l = translate(w, g, slots, outgoing, j, survey)
     l.settle(w)
     if w.stack_guard != 0 && l.f.find_stack_guards(w.stack_guard) { l.settle(w) }
-    if w.convention.style == .Aapcs32 { start_at_objects(mut l.f) }
+    if w.convention.style == .Aapcs32 { start_at_objects(mut l.f) } else { counts.start(w.convention, mut l.f) }
     l
 }
 
@@ -481,7 +501,7 @@ priv fn block_at(g: cfg.Graph, addr: u64) -> u32 {
 /// Functions have fewer jump tables nested in each other than this.
 priv const MOST_ROUNDS_OF_JUMPS: u64 = 24
 
-priv fn World.graph(w: World, f: elf.Function, j: Jumps) -> cfg.Graph {
+fn World.graph(w: World, f: elf.Function, j: Jumps) -> cfg.Graph {
     let g = cfg.build(w.image, w.tables, f, w.stops, j.hints)
     skip_probes(w.tables, mut g)
     skip_probes_arm64(mut g)
@@ -527,6 +547,7 @@ priv fn World.called_by(w: World, f: ir.Func) -> Vec<u64> {
 pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> Attempt {
     // Each round can resolve jump tables that expose blocks with more of them.
     let round: u64 = 0
+    let counts = Counting { may: true, did: false }
     loop {
         round += 1
         // With more code, a call can have another format.
@@ -545,7 +566,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             first = translate(w, g, [], Outgoing.new(), j, survey)
             first.settle(w)
         }
-        if w.convention.style == .Aapcs32 { start_at_objects(mut first.f) }
+        if w.convention.style == .Aapcs32 { start_at_objects(mut first.f) } else { counts.start(w.convention, mut first.f) }
         // Slot promotion can hide how the initial va_list was assembled.
         let partial = if w.is_exact { Option<Variadic>.None } else if w.convention.style == .SystemV { partial_save(first.f) } else if w.convention.style == .Aapcs64 { saved_rest(first.f) } else { Option<Variadic>.None }
         let cursor = if !w.is_exact && w.convention.style == .Aapcs32 { arm_cursor(g, first.f) } else { Option<i64>.None }
@@ -560,11 +581,11 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let habits = if as_written { find_habits(w, g, first.f) } else { Habits {} }
         // `va_start` fills in a list as a whole, so its fields are no variables.
         let known: Option<abi.Signature> = if as_written { w.found.get_cloned(f.addr) } else { .None }
-        let lists = argument_lists(w.convention, first.f, w.words.get_cloned(f.addr) ?? 0, known)
+        let lists = argument_lists(w, first.f, w.words.get_cloned(f.addr) ?? 0, known)
         let l = first
         let rounds: u64 = 0
         loop {
-            l = translate_settled(w, g, slots, outgoing, j, survey)
+            l = translate_settled(w, g, slots, outgoing, j, survey, mut counts)
             // A slot reached through a pointer the first pass could not see is memory after all.
             let kept = drop_aliased(w.convention, l.f, slots, l.private, way)
             // The other way round, pointers that were kept in slots may turn out to go nowhere else.
@@ -581,13 +602,13 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         }
         if lists.len() > 0 && rounds_arguments(w.convention, l.f) {
             slots.retain { s => !lists.contains(s.offset) }
-            l = translate_settled(w, g, slots, outgoing, j, survey)
+            l = translate_settled(w, g, slots, outgoing, j, survey, mut counts)
             // The fields lead to where the registers are saved.
             loop {
                 let kept = drop_aliased(w.convention, l.f, slots, l.private, way)
                 if kept.len() == slots.len() { break }
                 slots = kept
-                l = translate_settled(w, g, slots, outgoing, j, survey)
+                l = translate_settled(w, g, slots, outgoing, j, survey, mut counts)
             }
         }
         // A call through a variable shows where it goes only now.
@@ -595,23 +616,24 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             let later = [to for to in w.called_by(l.f) if w.unstudied(to) is .Some(_)]
             if later.len() > 0 { return .Waits(later) }
         }
-        if !as_written && w.find_formats(l, mut j) { l = translate_settled(w, g, slots, outgoing, j, survey) }
+        if !as_written && w.find_formats(l, mut j) { l = translate_settled(w, g, slots, outgoing, j, survey, mut counts) }
         if as_written {
             slots.retain { s => !lists.contains(s.offset) }
             keep_variables(w.convention, mut slots, habits, l.passed)
             j.calls = w.known_calls(l.f)
-            l = translate_settled(w, g, slots, outgoing, j, survey)
+            l = translate_settled(w, g, slots, outgoing, j, survey, mut counts)
             // A pointer that is a variable now needs what it leads to in memory.
             loop {
                 let kept = drop_aliased(w.convention, l.f, slots, l.private, way)
                 if kept.len() == slots.len() { break }
                 slots = kept
-                l = translate_settled(w, g, slots, outgoing, j, survey)
+                l = translate_settled(w, g, slots, outgoing, j, survey, mut counts)
             }
         }
         // A jump may turn out to have more targets than the ones that are known so far.
         let targets: Vec<u32> = []
         for b in l.jump_values.keys() { if l.jump_values.get_cloned(b) is .Some(id) { targets.push(id) } }
+        for (at, _) in l.f.overwritten { targets.push(at) }
         l.f.drop_unused_bits(targets)
         let changed = w.resolve_jumps(l, g, mut j)
         if w.find_copied(l, mut j) { changed = true }
@@ -629,7 +651,9 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         if lowest < l.deepest { l.deepest = lowest }
         if (w.image.machine != .X86 && w.image.machine != .I386) || w.convention.style == .Windows { make_room_above(mut l.f) }
         let unnamed = w.name_switches(mut l.f)
-        let variadic = find_variadic(w.convention, slots, l.f, w.words.get_cloned(f.addr) ?? 0)
+        let variadic = find_variadic(w, slots, l.f, w.words.get_cloned(f.addr) ?? 0)
+        // It was only for finding a list.
+        if counts.did && variadic.is_none() { counts = Counting { may: false, did: false }; round = 0; continue }
         if variadic.is_none() || (variadic is .Some(v) && v.area == NOWHERE) {
             if partial is .Some(found) { let v = found; if v.floats == 0 && v.vectors == NOWHERE && w.convention.style == .Aapcs64 { v.floats = named_numbers(w.convention, l.f) }; variadic = .Some(v) }
             if cursor is .Some(start) && forwarded_list(w.convention, l.f, start) is .Some(list) { variadic = .Some(list) }
@@ -717,9 +741,20 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             if n.op == .Phi { for a in l.f.phis[n.imm].args { work.push(a) } }
             if n.op == .Select { work.push(n.b); work.push(n.c) }
         }
-        return .Done(Lifted {
+        let done = Lifted {
             f: l.f, slots, kept, float_lead, leaves, may_leave: l.leaves(.Maybe, true).0, ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, popped, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, flagged, moved, variadic, is_addressed, problems,
             survey, callees, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, hands_over: l.hands_over, is_open: leaves_lifted(g) || runs_on, switches_stack: l.switches_stack(), registers: 0, relied_on: l.relied_on,
-        })
+        }
+        if !w.returns(done) {
+            let note = match w.ending_inside(g, j, done.switches_stack) {
+                .Ordinary => ""
+                .Waits(more) => return .Waits(more)
+                .Returns(at) => "the function returns from its own middle after the call at 0x${elf.hex(at)}, which the code below does not show"
+                .Unknown(at) => "the call at 0x${elf.hex(at)} goes to the middle of this function, and where that leads was not found: the function may never return"
+            }
+            // Which registers it keeps on that way does not show, either.
+            if note != "" { done.returns_inside = true; done.kept = []; done.survey.is_partial = true; done.problems.push(note) }
+        }
+        return .Done(done)
     }
 }
