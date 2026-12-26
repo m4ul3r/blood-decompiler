@@ -11,8 +11,10 @@ pub struct Variadic {
     pub on_stack: u64
     /// Where it would save the first register for integers. Those after the named ones follow from there.
     area: i64
-    /// The same for the vector registers, which take 16 bytes each.
+    /// Start of a full eight-register vector bank ending at the vector top.
     vectors: i64
+    /// AAPCS64 may reserve only the last few bytes of that bank.
+    vector_bytes: i64 = 128
 }
 
 /// Stands for an area that is not there.
@@ -597,15 +599,44 @@ priv fn list_x86(f: ir.Func, mut v: Variadic, b: u64, at: u64) -> Option<(i64, V
     .Some((list, fields.stores))
 }
 
+/// GCC can stop saving vector registers after the last one a va_arg could read.
+/// The offset then gives only the size of the save area. A spill of qN in slot K
+/// puts the first unnamed argument in q(N-K), not necessarily q(8-size/16).
+priv fn arm_named_vectors(f: ir.Func, start: i64, bytes: i64) -> Option<u64> {
+    let limit = (8 - bytes / 16).to_u64()
+    if limit == 0 { return .Some(0) }
+    let named = Option<u64>.None
+    for b in f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            let n = f.node(value)
+            if n.op != .Input || n.bits != 64 || n.imm < XMM_LOW.to_u64() || n.imm >= XMM_LOW.to_u64() + 8 || f.node(addr).op != .Frame { continue }
+            let offset = f.node(addr).imm.wrapping_sub(start.to_u64()).to_i64()
+            if offset < 0 || offset >= bytes || offset % 16 != 0 { continue }
+            let index = n.imm - XMM_LOW.to_u64()
+            let slot = (offset / 16).to_u64()
+            if index < slot || index - slot > limit { return .None }
+            if named is .Some(other) && other != index - slot { return .None }
+            named = .Some(index - slot)
+        }
+    }
+    // If promotion has removed the spills, only the usual full suffix is known.
+    .Some(named ?? limit)
+}
+
 /// On ARM64 both offsets count back from the ends of the save areas. The end of the general
 /// registers can be omitted when none are left.
-priv fn arm_fields(f: ir.Func, b: ir.Block, list: i64) -> Option<(ListFields, u64, i64)> {
+priv fn arm_fields(f: ir.Func, b: ir.Block, list: i64) -> Option<(ListFields, Variadic)> {
     let fields = list_fields(f, b, list, true)?
     let gp = ir.signed(fields.gp?, 32)
     let fp = ir.signed(fields.fp?, 32)
-    if gp < -64 || gp > 0 || gp % 8 != 0 || (gp != 0 && fields.general.is_none()) { return .None }
-    if fp < -128 || fp > 0 || fp % 16 != 0 || fields.vectors.is_none() { return .None }
-    .Some((fields, (8 + gp / 8).to_u64(), fp))
+    if gp < -64 || gp > 0 || gp % 8 != 0 { return .None }
+    if fp < -128 || fp > 0 || fp % 16 != 0 { return .None }
+    let area = if gp == 0 { EMPTY } else { fields.general? - 64 }
+    let end = fields.vectors?
+    let floats = if fp == 0 { 0 } else { arm_named_vectors(f, end + fp, -fp)? }
+    let v = Variadic { ints: (8 + gp / 8).to_u64(), floats, on_stack: 0, area, vectors: end - 128, vector_bytes: -fp }
+    .Some((fields, v))
 }
 
 /// Statement `at` stores the first field, the next argument on the stack.
@@ -613,12 +644,11 @@ priv fn list_arm64(f: ir.Func, mut v: Variadic, b: u64, at: u64) -> Option<(i64,
     let .Store { addr, value } = f.blocks[b].stmts[at] else { return .None }
     if !f.is_frame(value, (v.on_stack * 8).to_i64()) || f.node(addr).op != .Frame { return .None }
     let list = f.node(addr).imm.to_i64()
-    let (fields, ints, fp) = arm_fields(f, f.blocks[b], list)?
-    if ints != v.ints || (ints < 8 && fields.general? != v.area + 64) { return .None }
-    let end = fields.vectors?
+    let (fields, saved) = arm_fields(f, f.blocks[b], list)?
+    if saved.ints != v.ints || (saved.ints < 8 && saved.area != v.area) { return .None }
     // Zero also stands for vector registers omitted because the function has no use for them.
-    if fp < 0 { v.floats = (fp / 16 + 8).to_u64() }
-    if v.vectors != NOWHERE { v.vectors = end - 128 }
+    if saved.vector_bytes > 0 { v.floats = saved.floats }
+    if v.vectors != NOWHERE { v.vectors = saved.vectors; v.vector_bytes = saved.vector_bytes }
     .Some((list, fields.stores))
 }
 
@@ -632,18 +662,17 @@ priv fn saved_rest(f: ir.Func) -> Option<Variadic> {
             let .Store { addr, value } = s else { continue }
             if f.node(addr).op != .Frame || !f.is_frame(value, 0) { continue }
             let list = f.node(addr).imm.to_i64()
-            let .Some((fields, index, fp)) = arm_fields(f, b, list) else { continue }
+            let .Some((_, saved)) = arm_fields(f, b, list) else { continue }
+            let index = saved.ints
             if index == 0 || index == 8 { continue }
-            let area = fields.general? - 64
-            let vectors = if fp < 0 { fields.vectors? - 128 } else { NOWHERE }
+            if saved.vector_bytes == 0 { saved.vectors = NOWHERE }
             for block in f.blocks {
                 for spill in block.stmts {
                     let .Store { addr: at, value: raw } = spill else { continue }
-                    if !f.is_frame(at, area + (index * 8).to_i64()) { continue }
+                    if !f.is_frame(at, saved.area + (index * 8).to_i64()) { continue }
                     let n = f.node(raw)
                     if n.op != .Input || n.imm != abi.AAPCS64.ints[index].to_u64() || n.bits != 64 { continue }
-                    let floats = if fp < 0 { (8 + fp / 16).to_u64() } else { 0 }
-                    return .Some(Variadic { ints: index, floats, on_stack: 0, area, vectors })
+                    return .Some(saved)
                 }
             }
         }
@@ -815,7 +844,8 @@ priv fn Variadic.leads_to(v: Variadic, c: abi.Convention, at: i64) -> bool {
 priv fn Variadic.covers(v: Variadic, at: i64) -> bool {
     // Between the two on x86, there is nothing.
     let ints: i64 = if v.vectors == v.area + 48 { 48 } else { 64 }
-    (at >= v.area && at < v.area + ints) || (at >= v.vectors && at < v.vectors + 128)
+    let end = v.vectors + 128
+    (at >= v.area && at < v.area + ints) || (at >= end - v.vector_bytes && at < end)
 }
 
 priv fn ir.Func.is_frame(f: ir.Func, id: u32, offset: i64) -> bool { let n = f.node(id); n.op == .Frame && n.imm.to_i64() == offset }
