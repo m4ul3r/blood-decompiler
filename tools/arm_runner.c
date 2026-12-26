@@ -14,7 +14,7 @@
 //   NAME 0 0 missing VERSION                             a library lacks the function
 //
 // After the libraries come functions whose rebuilt version returns a narrower number than the original, and
-// what: "s8", "i8", "s16" or "i16", see `struct kind`.
+// what: "s8", "i8", "s16", "i16", "s32" or "i32", see `struct kind`.
 //
 // SKIPPED counts the trials that had to be left out because the original itself crashed or did not
 // finish.
@@ -235,9 +235,8 @@ static size_t place_arguments(const struct function *f, const uint8_t *values, u
 }
 
 // Calls one version. A string that the result points to is copied right here, so that a wrong pointer
-// counts as a crash of this version, and `text` stays empty for other results. A function that says it
-// returns something narrower, `shown`, leaves the rest of the register open, so a caller in C extends it.
-static uint64_t call(void *function, const struct function *f, struct kind shown, const struct registers *r, size_t memory, char **text, int *trapped) {
+// counts as a crash of this version, and `text` stays empty for other results.
+static uint64_t call(void *function, const struct function *f, const struct registers *r, size_t memory, char **text, int *trapped) {
     struct kind result = f->kinds[0];
     uint64_t value;
     memcpy(arena, fresh, memory);
@@ -273,10 +272,13 @@ static uint64_t call(void *function, const struct function *f, struct kind shown
         if (value && !(*text = strdup((const char *)(uintptr_t)value))) fail("no memory for a string");
         return value != 0;
     }
-    if (shown.bits) {
-        uint64_t sign = shown.class == 's' ? 1ull << (shown.bits - 1) : 0;
-        value = ((value & ((1ull << shown.bits) - 1)) ^ sign) - sign;
-    }
+    return result.bits < 64 ? value & ((1ull << result.bits) - 1) : value;
+}
+
+// What a caller in C makes of the `result` of a function that is `shown` with something narrower.
+static uint64_t extended(uint64_t value, struct kind result, struct kind shown) {
+    uint64_t sign = shown.class == 's' ? 1ull << (shown.bits - 1) : 0;
+    value = ((value & ((1ull << shown.bits) - 1)) ^ sign) - sign;
     return result.bits < 64 ? value & ((1ull << result.bits) - 1) : value;
 }
 
@@ -305,10 +307,13 @@ static void compare(const struct function *f, struct kind shown, void *original,
         int wanted_trap, trap;
         progress->trial = k;
         progress->version = ORIGINAL;
-        uint64_t wanted = call(original, f, (struct kind){0}, &registers, memory, &wanted_text, &wanted_trap);
+        uint64_t wanted = call(original, f, &registers, memory, &wanted_text, &wanted_trap);
         memcpy(wanted_memory, arena, memory);
         progress->version = REBUILT;
-        uint64_t got = call(rebuilt, f, shown, &registers, memory, &text, &trap);
+        uint64_t got = call(rebuilt, f, &registers, memory, &text, &trap);
+        // Compilers keep the upper half of a register for an `int` clear, so it may only be right by chance, and
+        // the number only if nobody looks there. Both have to be right. Above 8 or 16 bits can be anything.
+        if (shown.bits && !trap && (got == wanted || shown.bits < 32)) got = extended(got, f->kinds[0], shown);
         int other_memory = memcmp(wanted_memory, arena, memory) != 0;
         if (wanted_trap != trap || wanted != got || other_memory || (text && strcmp(wanted_text, text) != 0)) {
             begin_line(f, "differs");
