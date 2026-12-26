@@ -873,8 +873,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Large functions get notes about left-over registers that mean nothing.
 - A pointer that goes down in a loop, from the end of an array on the stack, still gives wrong code without a note in some
   builds. Clang for ARM64 has the end of the array where the first argument on the stack would be. If each step is a number that shows
-  in the code, that is an array (`goes_down`). With a step that is a variable, the function seems to have variable arguments with `-O1` and `-Os`,
-  and a unit is wrong even for code without optimization.
+  in the code, that is an array (`goes_down`). With a step that is a variable, a unit is wrong for its code without optimization.
   `tests/known_wrong/locals_down.c` has such a function. `tests/*.c` leaves it out, and `--readable` gets the builds with `-O0`
   right.
 - A caller still counts on the registers that a callee seems to leave alone in these cases: a table without

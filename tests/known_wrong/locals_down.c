@@ -1,7 +1,6 @@
-// A pointer that goes down in a loop, by as much as a variable says, for tools/roundtrip.py --readable with `-O0`: see
-// ../locals.c. It is not in tests/*.c because it is still wrong in other builds, without a note. With Clang for ARM64 and
-// `-O1` or `-Os`, the end of the array is where the first argument on the stack would be, so the function seems to have
-// variable arguments. A unit is wrong there, too.
+// A pointer that goes down in a loop, by as much as a variable says: see ../locals.c. It is not in tests/*.c because it is still
+// wrong in a unit, without a note, with Clang for ARM64 at `-O0`. The end of the array is where the first argument on the
+// stack would be. With --readable, it is right.
 #include <stdint.h>
 
 //@ i32 var_step i32 i32
