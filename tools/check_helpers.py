@@ -63,13 +63,13 @@ def selections(text, every):
     shared = {"raw_syscall", "thread_offset", "fma", "round"}
     narrow = {"rest_in_a_row"}
     i386 = {"popping_call", "takes_place"}
-    arm32 = {"four_words", "read_fpscr", "write_fpscr"}
+    arm32 = {"arm32_code", "four_words", "read_fpscr", "write_fpscr"}
     mips32 = {"mips_trap_if_overflow"}
     # The ARM64 vector section follows the last of the shared lane operations.
     names = list(every)
     arm64 = set(names[names.index("lanes_of_one"):names.index("shl_each_u32x2")])
     arm64.update(("places", "rest_arm64", "mirror_bits"))
-    wide = {"atomic_compare_swap128", "exceptions", "rest", "shadow_stack", "read_rand", "read_pid", "read_fsbase", "read_gsbase",
+    wide = {"atomic_compare_swap128", "exceptions", "rest", "shadow_stack", "read_pid", "read_fsbase", "read_gsbase",
             "do_wrfsbase", "do_wrgsbase", "do_incsspq", "crc32_u64", "float128_of", "float128_word"}
     table = text.split("const TARGET_HELPERS:", 1)[1].split("\n]", 1)[0]
     variants = {target: {} for target in TARGETS}
