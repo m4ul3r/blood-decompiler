@@ -16,6 +16,7 @@ target/bloodcomp signatures FILE [NAME...]   # DWARF, PDB or inferred prototypes
 target/bloodcomp decompile FILE --pdb PATH [NAME...]  # use a matching local Windows PDB
 target/bloodcomp structs FILE [NAME...]      # record definitions and field offsets
 target/bloodcomp decompile FILE [NAME...]    # for reading, including named fields
+target/bloodcomp diagnostics FILE [NAME...]  # one JSON object per issue, no C output
 target/bloodcomp fragments FILE [NAME...]    # individual C definitions and entry addresses
 target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug-type guesses
 target/bloodcomp ir FILE NAME...             # the form in between, for debugging
@@ -29,6 +30,15 @@ entries. Whole-file exports and `unit` bypass it, and so do commands that look f
 Use `bloodcomp --no-cache COMMAND FILE ...` to skip reads and writes, or set
 `BLOODCOMP_CACHE_DIR` to an absolute directory (default `$XDG_CACHE_HOME` or `~/.cache`).
 The private `bloodcomp/` subdirectory can contain decompiled text. It is safe to remove.
+
+`diagnostics` uses the same analysis as `decompile`. Each line gives `function`, `entry`, `address`,
+`category` and `detail`. Addresses are hexadecimal strings. Use `category` rather than parsing the
+explanation. An empty listing means there were no reported problems, not proof of equivalence.
+
+A fragment query with both matched and unmatched addresses still prints the matched functions.
+Its answer is not cached, so each invocation reports every missing address. `ir` requires a selector.
+Uncached `decompile` output is written in batches. A unit or a set of fragments needs its shared
+declarations before the first definition can be written.
 
 The reader accepts linked ELF on x86-64, i386, ARM64, ARM32 (ARM and Thumb) and MIPS32
 (both byte orders), PE32/PE32+ and Mach-O, including supported slices of universal files.
@@ -855,7 +865,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   if every use of the address says which bytes it is for (`World.filled_place`). Otherwise the function has a note, and
   its callers use `popping_call`, too. The first 32 words are all that the entry of a function with variable arguments
   hands on behind those with a name.
-- C++ exceptions: landing pads are not connected to the code that throws.
+- For x86-64 and ARM64, a `unit` can route a guarded call through an assembly stub to its landing pad
+  when the image supplies a recognized handler table. This is not general C++ exception support:
+  without a recognized table there is no such edge, and isolated fragments do not include those stubs.
 - In a program that is linked statically, `error(1, ...)` of the C library counts as a call that returns, with a note:
   its code only ends the program for some arguments. A call of a weak function that the program does not have (`call 0`)
   counts as an
