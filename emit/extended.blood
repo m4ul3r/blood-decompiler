@@ -1,0 +1,167 @@
+/// The lifter uses one parameter per machine word. For a unit, project those words onto actual
+/// `long double` objects after the ABI has settled, without changing any slot or register numbers.
+namespace emit
+
+@derive(Copy, Eq)
+priv enum ExtendedWord { Ordinary, First, Rest, Unused }
+
+priv fn extended_words(c: abi.Convention) -> u64 { if c.word == 32 { 3 } else { 2 } }
+
+priv fn extended_word(layout: Option<view Vec<ExtendedWord>>, i: u64) -> ExtendedWord {
+    if layout is .Some(words) && i < words.len() { words[i] } else { .Ordinary }
+}
+
+/// A PLT entry can lead back to this file. If a library prototype took precedence in `World.signature`,
+/// the lifter already supplied typed arguments, not the inferred words.
+priv fn inferred_target(w: lift.World, to: u64) -> Option<u64> {
+    let addr = w.code_behind(to)
+    if addr != to && w.table_signature(to).is_some() { .None } else { .Some(addr) }
+}
+
+fn Prototypes.extended_target(p: Prototypes, w: lift.World, to: u64) -> Option<u64> {
+    if p.extended.is_empty() { return .None }
+    let addr = inferred_target(w, to)?
+    if p.extended.contains(addr) { .Some(addr) } else { .None }
+}
+
+/// Start of an aligned argument, entirely within the named words (never the variable list).
+priv fn extended_index(c: abi.Convention, s: abi.Signature, offset: i64) -> Option<u64> {
+    let k = c.stack_index(offset)?
+    let align = if c.word == 32 { 4i64 } else { 16 }
+    if (offset - c.stack_start) % align != 0 || c.int_count + k + extended_words(c) > s.named_words(c) { return .None }
+    .Some(c.int_count + k)
+}
+
+/// A caller can hand on a number without using the x87 unit itself. Only an unchanged, consecutive
+/// copy of all its words establishes the same type in the caller. A pair of pushes alone can be a struct.
+priv fn forwarded_extended(lifted: lift.Lifted, call: ir.Call, first: u64, c: abi.Convention) -> Option<i64> {
+    let f: view ir.Func = lifted.f
+    let start: i64 = 0
+    if first + extended_words(c) > call.args.len() { return .None }
+    for k in 0..extended_words(c) {
+        let n = f.node(call.args[first + k])
+        if n.bits != c.word { return .None }
+        let at = if n.op == .Input && n.imm >= lift.SLOTS.to_u64() && n.imm < lift.FS_BASE.to_u64() { lifted.slots[n.imm - lift.SLOTS.to_u64()].offset }
+            else if n.op == .Load && f.node(n.a).op == .Frame { f.node(n.a).imm.to_i64() } else { return .None }
+        if k == 0 { start = at } else if at != start + (k * c.bytes()).to_i64() { return .None }
+    }
+    .Some(start)
+}
+
+fn Prototypes.find_extended(mut p: Prototypes, w: lift.World) {
+    let target = w.convention
+    if (target.style != .Cdecl && target.style != .SystemV) || target.extended != 80 || target.has_short_doubles { return }
+    let count = extended_words(target)
+    let work: Vec<(u64, u64)> = []
+    w.finished.for_each { addr, done =>
+        if done.signature.params.len() < target.int_count + count { return }
+        let c = w.convention_of(addr)
+        let f: view ir.Func = done.lifted.f
+        for n in f.nodes {
+            if n.op != .Load || n.bits != 80 || f.node(n.a).op != .Frame { continue }
+            if extended_index(c, done.signature, f.node(n.a).imm.to_i64()) is .Some(i) { work.push((addr, i)) }
+        }
+    }
+    let seen: Set<(u64, u64)> = Set.new()
+    while (try work.pop()).ok() is .Some((addr, first)) {
+        if !seen.insert((addr, first)) { continue }
+        let .Some(callers) = w.callers.get_view(addr) else { continue }
+        for caller in callers.view_of() {
+            let .Some(done) = w.finished.get_view(caller) else { continue }
+            let c = w.convention_of(caller)
+            for call in done.lifted.f.calls {
+                if call.node == ir.NONE || !(call.callee is .Direct(to) && inferred_target(w, to) == .Some(addr)) { continue }
+                let .Some(offset) = forwarded_extended(done.lifted, call, first, c) else { continue }
+                if extended_index(c, done.signature, offset) is .Some(i) { work.push((caller, i)) }
+            }
+        }
+    }
+    for (addr, first) in seen.items_view() {
+        // Overlapping loads cannot both describe independent parameters.
+        let overlaps = false
+        for k in 1..count { if (first >= k && seen.contains((addr, first - k))) || seen.contains((addr, first + k)) { overlaps = true } }
+        if overlaps { continue }
+        let .Some(s) = w.found.get_view(addr) else { continue }
+        let words = p.extended.remove(addr) ?? Vec.filled(s.named_words(target), ExtendedWord.Ordinary)
+        words[first] = .First
+        for k in 1..count { words[first + k] = .Rest }
+        // A real stack integer needs the six preceding integer registers. A long double never does.
+        if target.style == .SystemV && !s.open && !(for i in target.int_count..words.len() { if words[i] == .Ordinary { break true } } else { false }) {
+            let end = target.int_count
+            while end > 0 && s.ignored >> (end - 1) & 1 != 0 { end -= 1; words[end] = .Unused }
+        }
+        p.extended.insert(addr, move words)
+    }
+}
+
+/// Remove these uses before planning so even a call that produced an ignored word runs for its effects.
+fn Prototypes.drop_unused_registers(p: Prototypes, w: lift.World, mut f: ir.Func) {
+    if w.convention.style != .SystemV { return }
+    for i in 0..f.calls.len() {
+        let .Direct(to) = f.calls[i].callee else { continue }
+        let .Some(addr) = p.extended_target(w, to) else { continue }
+        let .Some(words) = p.extended.get_view(addr) else { continue }
+        for k in 0..std.num.min(f.calls[i].args.len(), w.convention.int_count) {
+            if words[k] == .Unused { let zero = f.constant(f.word, 0); f.calls[i].args[k] = zero }
+        }
+    }
+}
+
+/// Both direct accesses and any separately used words refer to the same parameter, not its neighbours.
+fn Printer.bind_extended(mut p: Printer, i: u64, vars: Vec<u64>, label: str) {
+    let c = p.convention
+    for k in 0..extended_words(c) {
+        let base = if k == 0 { "&$label" } else { "((uint8_t *)&$label + ${k * c.bytes()})" }
+        p.argument_addresses.insert(i + k - c.int_count, base.clone())
+        let v = vars[i + k]
+        if v == ir.NONE.to_u64() { continue }
+        let bits = if k + 1 == extended_words(c) { 16u8 } else { c.word }
+        let e = plain("*(uint${bits}_t *)$base", uint_type(bits), UNARY).cast(uint_type(c.word))
+        p.starts.push((v, p.stored_text(e, p.types[v]).text))
+        for j in 0..p.plan.variables[v].members.len() {
+            let id = p.plan.variables[v].members[j]
+            if p.f.nodes[id].op == .Input && p.plan.variable[id] == v.to_u32() { p.extended_inputs.insert(id, i + k) }
+        }
+    }
+}
+
+/// A fixed access becomes the parameter itself. Unresolved accesses still depend on the original
+/// adjacency of stack words, which Clang need not keep, especially across inlining.
+fn Printer.extended_access(mut p: Printer, id: u32) -> Option<str> {
+    let c = p.convention
+    if c.style != .SystemV && c.style != .Cdecl { return .None }
+    let pc = p.f.blocks[0].addr
+    let at = p.f.node(id)
+    if at.op == .Frame {
+        let offset = at.imm.to_i64()
+        let k = c.stack_index(offset)?
+        if p.is_variadic && offset >= p.rest_from { return .None }
+        let i = c.int_count + k
+        if extended_word(p.hints.extended.get_view(pc), i) == .First && (offset - c.stack_start) % c.bytes().to_i64() == 0 { return .Some("ld${i + 1}") }
+    } else {
+        let incoming = for part in p.f.parts_of(id) {
+            let n = p.f.nodes[part]
+            if n.op == .Frame && n.imm.to_i64() >= c.stack_start && (!p.is_variadic || n.imm.to_i64() < p.rest_from) { break true }
+        } else { false }
+        if !incoming { return .None }
+    }
+    p.note(.Stack, pc, "GCC only: this `long double` access relies on the incoming stack layout")
+    .None
+}
+
+/// The matching argument of a call. Prefer the original number over taking it apart and putting it back.
+fn Printer.extended_argument(mut p: Printer, w: lift.World, call: u64, first: u64) -> str {
+    let count = extended_words(p.convention)
+    let a = p.f.calls[call].args[first]
+    if p.extended_inputs.get_cloned(p.f.resolve(a)) is .Some(i) && extended_word(p.hints.extended.get_view(p.f.blocks[0].addr), i) == .First {
+        let whole = true
+        for k in 1..count { if p.extended_inputs.get_cloned(p.f.resolve(p.f.calls[call].args[first + k])) != .Some(i + k) { whole = false } }
+        if whole { return "ld${i + 1}" }
+    }
+    let t = uint_type(p.f.word)
+    let low = p.integer(w, a, t)
+    if count == 3 { low = arm_joined(low, p.integer(w, p.f.calls[call].args[first + 1], t)) }
+    let high = p.integer(w, p.f.calls[call].args[first + count - 1], t)
+    p.helpers.insert("long_double_of")
+    "long_double_of(${low.at(CHOICE)}, ${high.at(CHOICE)})"
+}
