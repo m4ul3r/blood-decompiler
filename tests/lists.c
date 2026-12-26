@@ -79,6 +79,12 @@ double t_nine_in_a_row(int x, int y) { return nine_in_a_row(x, (double)y, 1.5, (
 APART double numbers_named(double a, double b, double c, double d, double e, double f, double g, double h, ...) { va_list r; va_start(r, h); double v = va_arg(r, double); va_end(r); return a + b * 2 + c * 3 + d * 5 + e * 7 + f * 9 + g * 11 + h * 13 + v * 17; }
 //@ f64 t_numbers_named i32 i32
 double t_numbers_named(int x, int y) { return numbers_named(x, y, 1.5, x, 2.5, y, 3.5, x, (double)y); }
+#ifdef __x86_64__
+APART double sum_whole(int n, ...) { va_list l; va_start(l, n); __float128 s = 0; while (n--) s = s * 2 + va_arg(l, __float128); va_end(l); return (double)s; }
+APART double hand_on(__float128 x) { return sum_whole(1, x); }
+//@ f64 t_hand_on i32 i32
+double t_hand_on(int x, int y) { return hand_on((__float128)x / 3 + y); }
+#endif
 //@only arm64
 #ifdef __aarch64__
 APART double after_number(double x, ...) { va_list l; va_start(l, x); double v = va_arg(l, double); va_end(l); return v * 3 - x; }
