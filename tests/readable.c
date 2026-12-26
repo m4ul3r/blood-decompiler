@@ -44,3 +44,49 @@ int64_t adds_up(int32_t a) {
     shown[a & 3] ^= a;
     return total + shown[(a + 1) & 3];
 }
+
+// C leaves open whether it reads the rest of an expression before or after a call in it, but the machine code does not.
+static int32_t seen, order = 1;
+static volatile int32_t port;
+
+static __attribute__((noinline)) int32_t change(int32_t by) {
+    seen += by | 1;
+    order = (int32_t)((uint32_t)order * 31u + (uint32_t)by);
+    port = seen ^ by;
+    return seen ^ 5;
+}
+
+static __attribute__((noinline)) int32_t change_at(int32_t *p) { return (*p)++; }
+static __attribute__((noinline)) int32_t weigh(int32_t a, int32_t b, int32_t c) { return (int32_t)((uint32_t)a * 7u - (uint32_t)b * 3u + (uint32_t)c); }
+
+//@ i32 reads_beside_calls i32 i32
+int32_t reads_beside_calls(int32_t a, int32_t b) {
+    int32_t first = weigh(seen, change(a), order);
+    int32_t second = weigh(change(b), seen, a);
+    return weigh(first, second, change(a) - order);
+}
+
+//@ i32 calls_beside_calls i32 i32
+int32_t calls_beside_calls(int32_t a, int32_t b) { return weigh(change(a), change(b), change(change(a) - b)) + order; }
+
+//@ i32 changes_a_local i32 i32
+int32_t changes_a_local(int32_t a, int32_t b) {
+    int32_t x = a;
+    int32_t r = weigh(x, change_at(&x), b);
+    return r + weigh(change_at(&x), x, b) * x;
+}
+
+//@ i32 reads_a_port i32 i32
+int32_t reads_a_port(int32_t a, int32_t b) {
+    int32_t r = weigh(port, change(a), port);
+    return r + change(b) * port;
+}
+
+//@ i32 calls_in_conditions i32 i32
+int32_t calls_in_conditions(int32_t a, int32_t b) {
+    int32_t r = 0;
+    if (change(a) > seen) r = 1;
+    if (a > 0 && change(b) != seen) r += 2;
+    for (int32_t i = 0; i < 4 && (change(i) & 7) != (seen & 3); i++) r = r * 3 + seen;
+    return r;
+}
