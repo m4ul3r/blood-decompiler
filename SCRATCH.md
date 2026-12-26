@@ -679,14 +679,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   itself, unless something in the file uses it. `roundtrip.py --interfaces` finds one such function in about 500 on
   x86-64 and ARM64 and in about 3,000 on ARM32, all among those that only another library calls.
 - On i386, `decompile` and `fragments` show a result of 64 bits if something goes to `edx` right before a return, or if
-  callers use what is there, unless it is certain that this is no upper half (`World.has_second`, `World.lacks_second`).
-  Only that is certain: a return finds nothing there, or an address, or what a function leaves of which one of these is
-  known, or whose prototype says so. Everything else stays open, since a lost upper half is worse than one too many.
-  Callers can be wrong, as they push any register to align the stack: 64 of 8,165 functions of Lua, SQLite and zlib that
-  return less show 64 bits. A loop that goes on with the number and has no caller in the file loses its upper half, and
-  there is no note. A function that returns an `int` but ends with a call or a jump to one that returns 64 bits, as
-  `sqlite3_value_int` or `return strtoll(s, 0, 10);` do, has the same code as if it returned all of it, and shows 64
-  bits. So does a cleared `edx` with `-fzero-call-used-regs`, if no function in the file clears `ecx`, too.
+  callers use what is there, unless it is certain that nothing is (`World.has_second`): a return finds nothing there, or
+  what a function leaves for which that is known. What the code shows goes on to all that hand the result on
+  (`World.shows_second`). What a caller says only counts for the function that it calls, since callers can be wrong: they
+  push any register to align the stack. In one libc, one such guess about the function that sets `errno` turned about 100
+  system calls into 64 bits. An address in the image is no upper half, but callers can still say that it is the second
+  word of a structure. Where nothing shows, the upper half is lost, and there is no note: in a loop that goes on with the
+  number, and for calls through a pointer, each without a caller in the file. A function that returns nothing or an `int`,
+  but ends with a calculation of 64 bits or a call that returns as many, has the same code as if it returned all of it,
+  and shows 64 bits. So does a cleared `edx` with `-fzero-call-used-regs`, if fewer than two returns in the file clear
+  `ecx`, too.
 - On ARM32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, if nothing in the function shows
   that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`). On Cortex-M, that
   also happens to what `__aeabi_ldivmod` and similar helpers return.
