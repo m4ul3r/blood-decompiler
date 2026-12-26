@@ -814,6 +814,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Such a function prints or scans (`abi.Reader`). The name of the library's function says which, and else what the reader
   does: only one that scans calls `ungetc` or stores where the words of the list point (`way_of_reading`). If that shows
   nothing, the format or the arguments of the call can (`Lifter.tell_format`), and what is left gets a note.
+- It does not set its place on the stack either, and an argument of an earlier call can still be there. So the bits of
+  `Signature.ignored` go on after the registers with the words on the stack, and `Lifter.is_leftover` passes 0 for such a word if
+  nothing was stored there for the call. A load would take the store away from the earlier call. A word counts as
+  used if some pointer of the callee can lead there (`stack_uses`), also by an index. Under O32, the bits count from the first word behind the
+  numbers in registers of their own (`Taken.leading`).
 - What a call left in a register is no result if it only fills the stack before another call for i386, or the rest of a
   register of which a part is new (`World.is_used_here`).
 - Under AAPCS32, a number of 64 bits starts at an even register or word, and the one before that may never be
