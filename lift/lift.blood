@@ -79,6 +79,14 @@ pub struct Lifted {
     switches_stack: bool
     /// See `Lifter.relied_on`.
     relied_on: Set<u64>
+    /// Functions that say what some calls through pointers pass at least. See `World.starts_with`.
+    models: Vec<u64>
+    /// See `World.held_back`.
+    holds_back: bool = false
+    /// Functions of whose result it returns both words. `World.study` fills this in.
+    hands_on: Set<u64> = Set.new()
+    /// Some return leaves something in the upper half of `ymm0`. Code that is done with vectors of 32 bytes clears it.
+    is_wide: bool
 }
 
 /// What came of lifting a function.
@@ -311,7 +319,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         // The jump at the end is handled with the exit.
         let jumps = match b.exit { .Next(_) | .Stop | .Guarded { .. } => false, .Tail(_) => last > 0, _ => true }
         let body = if jumps && last > 0 { last - 1 } else { last }
-        if b.start >= cfg.HANDLERS { l.enter_handler(b.start) }
+        if cfg.is_handler(b.start) { l.enter_handler(b.start) }
         match w.image.machine {
             .X86 => for k in 0..body { l.insn(w, b.insns[k]) }
             .I386 => for k in 0..body { l.i386_insn(w, b.insns[k]) }
@@ -542,6 +550,7 @@ priv fn Lifter.return_end(mut l: Lifter) -> ir.End {
         rest.second = l.extended_result(1)
     } else if has_numbers && l.registers.returns == 0 {
         if !l.convention.is_narrow() { rest.upper = l.changed(XMM_HIGH) }
+        if !l.convention.is_narrow() && l.survey.is_wide { let upper = l.read(YMM_LOW); l.returned_upper.push(upper) }
         let most = l.convention.most_numbers()
         if most > 1 { rest.second = l.number_left(1) }
         if most > 2 { rest.third = l.number_left(2); rest.fourth = l.number_left(3) }
@@ -612,6 +621,16 @@ priv fn World.called_by(w: World, f: ir.Func) -> Vec<u64> {
     }
     out
 }
+
+/// The functions that `World.starts_with` finds for the calls of `f`.
+priv fn World.models_of(w: World, f: ir.Func) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in f.calls { if w.starts_with(f, c.callee) is .Some(to) && to != f.blocks[0].addr && !out.contains(to) { out.push(to) } }
+    out
+}
+
+/// Whether the graph `g` is only the way to one jump, to an address from memory or to another function.
+fn is_only_jump(g: cfg.Graph) -> bool { g.blocks.len() == 1 && (g.blocks[0].exit is .Indirect || g.blocks[0].exit is .Tail(_)) }
 
 priv fn World.unknown_imports(w: World, f: ir.Func) -> Vec<u64> {
     let out: Vec<u64> = []
@@ -696,7 +715,9 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         if unknown.len() > 0 { return .Waits(unknown) }
         let first = translate(w, g, [], Outgoing.new(), j, survey)
         // Calls through a register can turn out to go to a function that did not show up yet.
-        let more = w.missing(f.addr, w.called_by(first.f))
+        let called = w.called_by(first.f)
+        called.append_move(w.models_of(first.f))
+        let more = w.missing(f.addr, called)
         if more.len() > 0 { return .Waits(more) }
         first.settle(w)
         let ends = if w.image.machine == .Mips32 { w.endings(g, first.f, j.hints) } else { Set.new<u64>() }
@@ -798,7 +819,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         l.forget_at_extra_cases(w, g, j, slots)
         // On ARM64, nothing may be left of the stores that save the registers for numbers.
         let before_list = if rest is .Some(v) && v.vectors != NOWHERE { v.floats } else { numbers_before_list(w.convention, l.f) }
-        let trimmed = trim_guesses(w, mut l.f, w.shown_parameters(f.addr), before_list, w.pairs.contains(f.addr))
+        let trimmed = trim_guesses(w, mut l.f, w.shown_parameters(f.addr), before_list, w.pairs.contains(f.addr), g)
         if w.convention.style != .Aapcs32 { narrow_float_results(mut l.f) }
         l.check_stack()
         merge_arrays(mut l.f)
@@ -837,6 +858,11 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             let at = g.blocks[b - 1].last_addr()
             problems.push(diagnostic.at(.UnresolvedJump, at, "what the switch at the end of block 0x${elf.hex(l.f.blocks[b].addr)} depends on was not found"))
         }
+        for (at, k, is_known) in trimmed.unseen {
+            let why = if is_known { "it has what the first function in this place takes, and another one can come later" } else { "nothing shows what the callee takes" }
+            problems.push(diagnostic.at(.Arguments, at, "the call at 0x${elf.hex(at)} may pass more: $why, and parameter ${k + 1} of this function is still in its register"))
+        }
+        for at in trimmed.unseen_numbers { problems.push(diagnostic.at(.Arguments, at, "the call at 0x${elf.hex(at)} may also pass floating-point numbers: nothing shows whether the callee takes any")) }
         for at in l.hidden_arguments { problems.push(diagnostic.at(.Arguments, at, "the function called at 0x${elf.hex(at)} may also get a `long double` that this one was called with")) }
         let guessed: Set<u64> = Set.new()
         for c in l.f.calls {
@@ -870,13 +896,9 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             }
         }
         for at in l.lost_stack { problems.push(diagnostic.at(.Stack, at, "the stack pointer moves in a way that was not understood at 0x${elf.hex(at)}")) }
-        for k in 0..g.blocks.len() {
-            let b = g.blocks[k]
-            let pc = b.last_addr()
-            if l.f.blocks[k + 1].end is .Unknown(_) {
-                problems.push(diagnostic.at(.UnresolvedJump, pc, "the jump at the end of block 0x${elf.hex(b.start)} has unknown targets"))
-            }
+        for b in g.blocks {
             if b.count() == 0 { continue }
+            let pc = b.last_addr()
             match b.exit {
                 .Table(targets) => {
                     if j.guessed_tables.contains(pc) { problems.push(diagnostic.at(.UnresolvedJump, pc, "the number of cases of the switch at 0x${elf.hex(pc)} is a guess")) }
@@ -895,6 +917,11 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
                 .Guarded { next, .. } if next != 0 && !g.index.contains(next) => problems.push(diagnostic.at(.IncompleteAnalysis, pc, "the code after the guarded call was not found", false))
                 .Jump(to) if !g.index.contains(to) => problems.push(diagnostic.at(.UnresolvedJump, pc, "the jump at 0x${elf.hex(pc)} goes to code that was not found"))
                 _ => ()
+            }
+        }
+        for k in 0..g.blocks.len() {
+            if l.f.blocks[k + 1].end is .Unknown(_) {
+                problems.push(diagnostic.at(.UnresolvedJump, g.blocks[k].last_addr(), "the jump at the end of block 0x${elf.hex(g.blocks[k].start)} has unknown targets"))
             }
         }
         if !is_whole { survey.is_partial = true }
@@ -928,10 +955,16 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             if n.op == .Phi { for a in l.f.phis[n.imm].args { work.push(a) } }
             if n.op == .Select { work.push(n.b); work.push(n.c) }
         }
+        let is_wide = false
+        for id in l.returned_upper {
+            let n = l.f.node(id)
+            if n.op != .Undef && !(n.op == .Const && n.imm == 0) && !(n.op == .Input && n.imm == YMM_LOW.to_u64()) { is_wide = true }
+        }
         let unmodelled = l.f.inputs_of(l.unmodelled_reads)
         let done = Lifted {
             f: l.f, unmodelled, slots, kept, float_lead, leaves, may_leave: l.leaves(.Maybe, true).0, ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, popped, saves: l.saves, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, rounds_address: l.rounds_address, flagged, moved, variadic, is_addressed, problems,
-            survey, callees, imports, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, drops_numbers: trimmed.drops_numbers, hands_over: l.hands_over, left: l.left, is_open: leaves_lifted(g) || runs_on, switches_stack: l.switches_stack(), registers: 0, relied_on: l.relied_on,
+            survey, callees, imports, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, drops_numbers: trimmed.drops_numbers, hands_over: l.hands_over, left: l.left, is_open: leaves_lifted(g) || runs_on, switches_stack: l.switches_stack(), registers: 0, relied_on: l.relied_on, models: w.models_of(l.f), holds_back: trimmed.holds_back,
+            is_wide,
         }
         if !w.returns(done) {
             let (note, at) = match w.ending_inside(g, j, done.switches_stack) {
