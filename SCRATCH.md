@@ -407,6 +407,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `syscall` the number. What the last instructions put in a register for nothing but the call stays, as the 0644 of
   `open(p, O_RDONLY, 0644)`, up to the most there can be (`World.end_arguments`). A command that makes the kernel ask
   whether the others are zero needs all of them, or the call fails when it is rebuilt.
+  Only files that are surely for Linux get this (`elf.Image.is_linux`), since 0x200 creates a file on FreeBSD and only cuts it here;
+  `execl` and `makecontext` are the same everywhere. On 32-bit ARM, a guess that can be an address on the stack stays with all
+  the others: only that it goes to a call shows a list of arguments that a function starts for itself (`forwarded_list`).
 - That code shows a result by what it leaves: an instruction that writes a register which nothing reads again on the way
   to a return is there for the caller (`lift/trails`). A copy counts, too, if the code could have read the register that
   it came from, and so does a sign extension to 64 bits when only the lower half is read. What was put in a register
