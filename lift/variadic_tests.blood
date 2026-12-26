@@ -1,6 +1,116 @@
 /// Functions with variable arguments that only the way they fill in their list gives away.
 namespace lift
 
+priv fn list_store(mut f: ir.Func, at: i64, value: u32) {
+    let addr = f.frame(at)
+    f.blocks[0].stmts.push(.Store { addr, value })
+}
+
+priv fn list_block() -> ir.Func {
+    let f = ir.Func.new()
+    f.blocks.push(ir.Block { addr: 0, stmts: [], end: .Stop, preds: [] })
+    f
+}
+
+test "a promoted SysV vector argument cannot come from the uninitialized spill slot" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // mov [rsp-32],r9; test al,al; je skip; movaps [rsp-24],xmm0
+        // skip: movsd xmm0,[rsp-24]; movsd [rdi],xmm0; mov eax,[rsp-32]; ret
+        let code = b"\x4c\x89\x4c\x24\xe0\x84\xc0\x74\x05\x0f\x29\x44\x24\xe8\xf2\x0f\x10\x44\x24\xe8\xf2\x0f\x11\x07\x8b\x44\x24\xe0\xc3"
+        let .Some((lifted, sig)) = only_function(.X86, 0x1000, code) else { assert false; return }
+        assert !sig.open && sig.params.contains(.Double)
+        let f: view ir.Func = lifted.f
+        let saved = false
+        for b in f.blocks {
+            assert !(b.end is .Branch { .. })
+            for s in b.stmts {
+                if s is .Store { value, .. } && f.node(value).op == .Input && f.node(value).imm == XMM_LOW.to_u64() { saved = true }
+            }
+        }
+        assert saved
+    }
+}
+
+test "SysV va_start accepts split and packed offsets only on register boundaries" {
+    for packed in [false, true] {
+        for fp in [0u64, 47, 48, 49, 80, 176, 177, 192] {
+            let f = list_block()
+            list_store(mut f, -16, f.frame(-208))
+            list_store(mut f, -24, f.frame(8))
+            if packed { list_store(mut f, -32, f.constant(64, (fp << 32) | 16)) }
+            else {
+                list_store(mut f, -28, f.constant(32, fp))
+                list_store(mut f, -32, f.constant(32, 16))
+            }
+            let v = Variadic { ints: 2, floats: 1, on_stack: 0, area: -208, vectors: -160 }
+            restore_va_start(abi.SYSTEM_V, mut f, mut v)
+            if fp == 48 || fp == 80 || fp == 176 {
+                assert v.floats == (fp - 48) / 16 && f.calls.len() == 1
+                let pointer = f.node(f.calls[0].args[0])
+                assert f.asms[0] == "va_start" && pointer.op == .Frame && pointer.imm.to_i64() == -32
+            } else { assert v.floats == 1 && f.calls.is_empty() }
+        }
+    }
+}
+
+test "SysV list inference requires each field once and does not learn from rejected stores" {
+    for (offset, bits, value) in [(-32i64, 32u8, 16u64), (-28, 32, 80), (-32, 64, 0x5000000010)] {
+        let f = list_block()
+        list_store(mut f, -16, f.frame(-208))
+        list_store(mut f, -24, f.frame(8))
+        list_store(mut f, offset, f.constant(bits, value))
+        if bits == 32 { list_store(mut f, offset, f.constant(bits, value)) }
+        else { list_store(mut f, -28, f.constant(32, 80)) }
+        let v = Variadic { ints: 2, floats: 1, on_stack: 0, area: -208, vectors: -160 }
+        assert list_x86(f, mut v, 0, 0).is_none() && v.floats == 1
+    }
+    let f = list_block()
+    list_store(mut f, -16, f.frame(-208))
+    list_store(mut f, -32, f.constant(64, 0x5000000010))
+    let v = Variadic { ints: 2, floats: 1, on_stack: 0, area: -208, vectors: -160 }
+    assert list_x86(f, mut v, 0, 0).is_none() && v.floats == 1
+    list_store(mut f, -24, f.frame(8))
+    list_store(mut f, -34, f.constant(32, 0))
+    assert list_x86(f, mut v, 0, 0).is_none() && v.floats == 1
+}
+
+test "AAPCS64 offsets agree with the saves before and after promotion" {
+    for packed in [false, true] {
+        for fp in [-129i64, -128, -111, -96, 0, 1] {
+            let f = list_block()
+            list_store(mut f, -256, f.frame(0))
+            list_store(mut f, -248, f.frame(0))
+            list_store(mut f, -240, f.frame(-64))
+            if packed { list_store(mut f, -232, f.constant(64, (fp.to_u64() << 32) | 0xffff_ffd0)) }
+            else {
+                list_store(mut f, -232, f.constant(32, 0xffff_ffd0))
+                list_store(mut f, -228, f.constant(32, fp.to_u64()))
+            }
+            list_store(mut f, -48, f.input(2, 64))
+            let v = Variadic { ints: 2, floats: 1, on_stack: 0, area: -64, vectors: -208 }
+            let accepted = list_arm64(f, mut v, 0, 0).is_some()
+            if fp == -128 || fp == -96 || fp == 0 {
+                assert accepted && v.floats == (if fp == 0 { 1 } else { (8 + fp / 16).to_u64() })
+                assert v.vectors == -192 && saved_rest(f) is .Some(s) && s.ints == 2
+            } else {
+                assert !accepted && v.floats == 1 && v.vectors == -208 && saved_rest(f).is_none()
+            }
+        }
+    }
+}
+
+test "AAPCS64 may omit an unused general top but not replace offsets with duplicate pointers" {
+    let f = list_block()
+    list_store(mut f, -256, f.frame(0))
+    list_store(mut f, -240, f.frame(-64))
+    list_store(mut f, -232, f.constant(64, 0xffff_ffa0_0000_0000))
+    let v = Variadic { ints: 8, floats: 0, on_stack: 0, area: EMPTY, vectors: -192 }
+    assert list_arm64(f, mut v, 0, 0).is_some() && v.floats == 2
+    f.blocks[0].stmts.truncate(2)
+    list_store(mut f, -240, f.frame(-80))
+    assert list_arm64(f, mut v, 0, 0).is_none() && v.vectors == -192
+}
+
 /// `long pick(int which, ...) { va_list rest; va_start(rest, which); long r = va_arg(rest, long); va_end(rest); return r + which; }`
 /// as Clang compiles it for x86-64 with `-O2`, which stores both offsets of the list at once, and as GCC does for ARM64
 /// with `-O0`. Once the list is in variables, the next argument is just a register that was saved.
