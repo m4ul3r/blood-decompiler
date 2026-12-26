@@ -511,6 +511,7 @@ pub fn prepare(w: lift.World, move fun: elf.Function, move lifted: lift.Lifted, 
     if !is_plain && forward_stores(mut lifted.f) { lifted.f.settle() }
     if hints.narrow_result(fun.addr) is .Some(t) { narrow_returns(mut lifted.f, t.bits) }
     hints.shorten(w, fun.addr, mut lifted)
+    if !hints.extended.is_empty() { hints.drop_unused_registers(w, mut lifted.f) }
     if !w.is_exact { lifted.f.find_switches() }
     if !w.is_exact && !is_plain { lifted.f.restore_labels() }
     lifted.f.tidy()
@@ -658,6 +659,77 @@ priv fn is_saved_place(c: abi.Convention, f: ir.Func, id: u32) -> bool {
 /// Whether the function can have something at `at` on the stack, which it uses down to `lowest`.
 priv fn can_be_there(at: i64, lowest: i64) -> bool { at >= lowest && at <= lift.MOST_STACK_ARGUMENTS }
 
+/// What can contribute a displacement to an index. For a choice it is the values, not the test; for a call it
+/// is what goes into the call, not its target. An address that an index is loaded from says nothing about it.
+priv fn index_sources(f: ir.Func, id: u32) -> Vec<u32> {
+    let n = f.nodes[id]
+    if n.bits != f.word { return [] }
+    match n.op {
+        .Add | .Phi => f.operands(id)
+        .Sub => [f.resolve(n.a)]
+        .Select => [f.resolve(n.b), f.resolve(n.c)]
+        .Call | .CallExtra => {
+            let call: view ir.Call = f.calls[n.call_index()]
+            let args = [f.resolve(a) for a in call.args]
+            for a in call.extra { args.push(f.resolve(a)) }
+            args
+        }
+        _ => []
+    }
+}
+
+/// Every index added to `base` must lead back to the same side of the boundary between locals and arguments.
+/// Walk just those indexes, then propagate missing evidence back to their uses. A sum or call can get the
+/// displacement from one operand, but a choice needs it on every path. This lets a loop keep the displacement
+/// of its initial index without treating its back edge as evidence.
+priv fn indexes_stay(f: ir.Func, base: u32, users: Vec<u32>, lowest: i64, arguments: i64) -> bool {
+    let from = f.node(f.nodes[base].a).imm.to_i64()
+    let by = f.node(f.nodes[base].b).imm
+    let work: Vec<u32> = []
+    for u in users {
+        if u == ir.NONE || f.nodes[u].op != .Add { return false }
+        let n = f.nodes[u]
+        work.push(f.resolve(if f.resolve(n.a) == base { n.b } else { n.a }))
+    }
+    let roots = work.len()
+    let left: Map<u32, u64> = Map.new()
+    let into: Map<u32, Vec<u32>> = Map.new()
+    let unknown: Vec<u32> = []
+    let found = false
+    let next: u64 = 0
+    while next < work.len() {
+        let id = work[next]
+        next += 1
+        if left.contains(id) { continue }
+        let n = f.nodes[id]
+        if n.op == .Const && n.bits == f.word {
+            let way = n.imm.wrapping_add(by).to_i64()
+            if ir.is_near(way) && can_be_there(from + way, lowest) {
+                if (from < arguments) != (from + way < arguments) { return false }
+                found = true
+                left.insert(id, 1)
+                continue
+            }
+        }
+        let parts = index_sources(f, id)
+        if parts.is_empty() { unknown.push(id) }
+        left.insert(id, if n.op == .Phi || n.op == .Select { 1 } else { parts.len() })
+        for part in parts { into.push_entry(part, id); work.push(part) }
+    }
+    if !found { return false }
+    while (try unknown.pop()).ok() is .Some(id) {
+        let .Some(uses) = into.get_view(id) else { continue }
+        for u in uses.view_of() {
+            let count = left.get_cloned(u) ?? 0
+            if count == 0 { continue }
+            left.insert(u, count - 1)
+            if count == 1 { unknown.push(u) }
+        }
+    }
+    for i in 0..roots { if left.get_cloned(work[i]) == .Some(0) { return false } }
+    true
+}
+
 /// Prints a function once the types of shared globals and parameters are known.
 pub fn print(w: lift.World, move ready: Prepared, known: Map<u64, Global>, hints: Prototypes) -> Output {
     let is_exact = w.is_exact
@@ -690,19 +762,18 @@ pub fn print(w: lift.World, move ready: Prepared, known: Map<u64, Global>, hints
     let objects = stack_objects(f, plan, slots, outside, if signature.open && rest_from < 0 { rest_from } else { frame_end }, home)
     // An index can come back from there to any local variable. The arguments are not in the same array. If the number that the
     // program adds ends with zeros, the low bits are the way from here to there. If they lead to no place that the function can
-    // have on the stack, it does not. The number itself may still be in this function, and then the difference is the way.
+    // have on the stack, the number itself may still be in the index, and then the difference is the way.
     let far = [i.to_u32() for i in 0..plan.live.len() if plan.live[i] && f.leads_away(i.to_u32())]
     let arguments = convention.stack_start - convention.home().to_i64()
+    let users: Vec<Vec<u32>> = []
     for id in far {
         let from = f.node(f.nodes[id].a).imm.to_i64()
-        let by = f.as_const(f.nodes[id].b) ?? 0
-        let ways: Vec<i64> = [ir.signed(by, 32)]
-        if !can_be_there(from + ways[0], lowest) {
-            ways = [f.nodes[i].imm.wrapping_add(by).to_i64() for i in 0..plan.live.len() if plan.live[i] && f.nodes[i].op == .Const && f.nodes[i].bits == f.word]
-            ways.retain { way => ir.is_near(way) && can_be_there(from + way, lowest) }
+        let by = f.node(f.nodes[id].b).imm
+        let to = from + ir.signed(by, 32)
+        let is_known = if can_be_there(to, lowest) { (from < arguments) == (to < arguments) } else {
+            if users.is_empty() { users = f.users(plan.live) }
+            indexes_stay(f, id, users[id], lowest, arguments)
         }
-        let is_known = ways.len() > 0
-        for way in ways { if (from < arguments) != (from + way < arguments) { is_known = false } }
         if !is_known { problems.push(diagnostic.at(.Stack, fun.addr, "whether a sum of an address on the stack and 0x${elf.hex(by)} leads to a local variable or an argument was not found")) }
     }
     let floor = if outside.len() > 0 || far.len() > 0 || frame_end > 0 || reaches_below(f, plan, convention) || goes_on || (!is_exact && leaves_objects(f, plan, objects)) { Option.Some(lowest) } else { Option<i64>.None }
@@ -766,7 +837,7 @@ priv fn rest_from(c: abi.Convention, s: abi.Signature) -> i64 {
 
 priv fn last_named(c: abi.Convention, s: abi.Signature) -> str {
     let ints = s.named_words(c)
-    if s.params.len() > ints { "x${s.params.len() - ints}" } else { "a${if s.has_place_first(c) { ints - 1 } else { ints }}" }
+    if s.params.len() > ints { "${if s.params[s.params.len() - 1] == .Quad { "q" } else { "x" }}${s.params.len() - ints}" } else { "a${if s.has_place_first(c) { ints - 1 } else { ints }}" }
 }
 
 /// What to call a register, or a place on the stack, that the function reads although nobody has put
@@ -984,6 +1055,17 @@ priv fn print_function(move p: Printer, w: lift.World, move name: str, move tree
         if i == 0 && hidden > 0 { continue }
         if k.is_float() { floats += 1 } else { ints += 1 }
         if k == .Quad { params.push(type_of_kind(k, p.f.word).declare("q$floats")); continue }
+        match extended_word(p.hints.extended.get_view(pc), i) {
+            .First => {
+                let label = "ld${i + 1}"
+                p.bind_extended(i, vars, label)
+                params.push("long double $label")
+                if i + extended_words(p.convention) == s.params.len() { p.last_named = label }
+                continue
+            }
+            .Rest | .Unused => continue
+            .Ordinary => ()
+        }
         let found = vars[i]
         if source_parameter(w, pc, i) is .Some(param) {
             let label = param.name.clone()
@@ -1008,6 +1090,13 @@ priv fn print_function(move p: Printer, w: lift.World, move name: str, move tree
             params.push("${main_parameter(i)}main_${p.names[found]}")
             p.starts.push((found, "(${p.types[found].name()})main_${p.names[found]}"))
             renamed.insert(i)
+        } else if k.is_float() && p.convention.float_count > 0 && p.types[found].sort != .Float {
+            // The body only copies it, as something of 64 bits. As a parameter, that would be in another register.
+            let t = type_of_kind(k, p.f.word)
+            let label = p.names[found].clone()
+            params.push(t.declare(label))
+            p.names[found] = "${label}_bits"
+            p.starts.push((found, p.reinterpret(plain("$label", t, NAME), p.types[found]).text))
         } else {
             is_param[found] = true
             params.push(p.declaration(found))

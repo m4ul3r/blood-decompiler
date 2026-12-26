@@ -343,13 +343,20 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
         let is_target = call.callee is .Pointer(target) && l.f.resolve(target) == l.f.resolve(value)
         // Calls leave something in `rdx`. In any other register, the code has put it there.
         let is_left = n.op == .CallExtra && c.is_high(index) && !unread[c.high] && !w.returns_pair(l.f, n)
-        if n.op == .Undef || is_left || is_target { break }
+        if n.op == .Undef || is_left || is_target || (!unread[c.ints[index]] && w.is_beside_number(l.f, n)) { break }
         call.args.push(value)
         if unread[c.ints[index]] { call.certain = call.args.len() }
     }
     // Variadic calls can say how many vector registers they use, on x86 in `al`.
     let count: Option<u64> = .None
     if is_open && c.vector_count is .Some(r) { let al = l.f.trunc(8, l.read(r)); count = l.f.as_const(al) }
+    // If nobody knows the callee, they show that it is one of those. The value can only be there by chance if the code has
+    // another use for it, or has popped it.
+    if !is_open && c.vector_count is .Some(r) {
+        let is_meant = unread[r]
+        let value = l.f.trunc(8, l.read(r))
+        if l.f.as_const(value) is .Some(n) && n > 0 && n <= c.float_count { call.vectors = .Some(n); if is_meant { count = .Some(n) } }
+    }
     let most = if count is .Some(n) && n <= c.float_count { n } else { c.float_count }
     // There, a callee that is open looks for all of them among the words, and the registers for numbers hold copies.
     if c.style == .Windows && is_open { most = 0 }
@@ -545,6 +552,77 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
         call.on_stack.push(!ints_full)
         if ints_full { call.args.push(l.f.zext(c.word, value)); call.certain += 1 } else { call.floats.push(value); call.certain_floats += 1 }
     }
+}
+
+/// How many arguments a library function with variable arguments looks at in `call`, as far as the others tell that, and how
+/// many it can look at with any others.
+priv fn World.variadic_uses(w: World, f: ir.Func, call: ir.Call) -> Option<(u64, u64)> {
+    let .Direct(to) = call.callee else { return .None }
+    if w.image.format != .Elf || w.table_signature(to).is_none() { return .None }
+    let name = w.library_name(to)?
+    match name {
+        // A null pointer ends the texts, and `execle` has the environment behind it.
+        "execl" | "execlp" | "execle" => {
+            for k in 1..call.args.len() { if f.is_const(call.args[k], 0) { let all = if name == "execle" { k + 2 } else { k + 1 }; return .Some((all, all)) } }
+            .None
+        }
+        "makecontext" => { let count = f.as_const(call.args[2])? & 0xffff_ffff; .Some((3 + count, 3 + count)) }
+        // Other systems have other numbers.
+        _ if !w.image.is_linux => .None
+        // The number of the system call and up to six arguments of it.
+        "syscall" => {
+            let .Some(number) = f.as_const(call.args[0]) else { return .Some((7, 7)) }
+            let .Some((known, takes)) = w.convention.syscall(number & 0xffff_ffff) else { return .Some((7, 7)) }
+            let what = if abi.syscall_selector(known) is .Some(k) && k + 1 < call.args.len() { f.as_const(call.args[k + 1]) } else { Option<u64>.None }
+            .Some((7, 1 + abi.syscall_uses(known, takes, what)))
+        }
+        _ => {
+            let (most, selector) = abi.variadic_limits(name)?
+            let uses: u64 = 0
+            for what in f.constants_of(call.args[selector]) { uses = std.num.max(uses, w.convention.variadic_uses(name, most, what)) }
+            .Some((most, if uses == 0 { most } else { uses }))
+        }
+    }
+}
+
+/// The constants that `id` can be, depending on the way there. Empty if it can also be something else, or if not every way is
+/// known yet.
+priv fn ir.Func.constants_of(f: ir.Func, id: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        if raw == ir.NONE { return [] }
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        if f.as_const(at) is .Some(k) { out.push(k); continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Phi if f.phis[n.imm].args.len() == f.blocks[f.phis[n.imm].block].preds.len() => for a in f.phis[n.imm].args { work.push(a) }
+            .Select => { work.push(n.b); work.push(n.c) }
+            .Zext | .Trunc => work.push(n.a)
+            _ => return []
+        }
+    }
+    out
+}
+
+/// Takes the guesses from `call` that a library function does not look at. What this block has put in a register for nothing
+/// but the call is there because the source has it.
+priv fn World.end_arguments(w: World, f: ir.Func, mut call: ir.Call) {
+    let .Some((most, uses)) = w.variadic_uses(f, call) else { return }
+    let kept = std.num.min(most, std.num.max(uses, call.certain))
+    // On 32-bit ARM, only that its address may go to a call shows a list of arguments that a function starts for itself.
+    if w.convention.style == .Aapcs32 { for k in kept..call.args.len() { if f.may_be_on_stack(call.args[k]) { return } } }
+    // None of these take numbers.
+    call.floats.clear()
+    call.certain_floats = 0
+    call.on_stack.retain { is_number => !is_number }
+    while call.args.len() > kept {
+        call.args.truncate(call.args.len() - 1)
+        if call.on_stack.len() > 0 { call.on_stack.truncate(call.on_stack.len() - 1) }
+    }
+    if call.certain > kept { call.certain = kept }
 }
 
 /// Whether word `k` on the stack, at `place`, holds nothing that this function can pass to a call: pushing whatever
@@ -828,12 +906,17 @@ priv fn ir.Func.forget_placed_results(mut f: ir.Func) {
     }
 }
 
+/// Whether some way to `call` has put something in argument register `k` that nothing has read since. Words on the stack are
+/// only there for calls.
+priv fn is_made(c: abi.Convention, call: ir.Call, k: u64) -> bool { k >= c.int_count || (call.made >> k) & 1 != 0 }
+
 /// An untouched register followed only by values already needed elsewhere
-/// is not proof of a longer call. Retain anything computed just for this call.
-priv fn unused_suffix(f: ir.Func, certain: Vec<bool>, args: Vec<u32>, held: Vec<u32>, start: u64) -> bool {
-    for k in start..args.len() {
-        if held[k] != ir.NONE { continue }
-        if !certain[f.bare(args[k])] { return false }
+/// is not proof of a longer call. Retain anything computed just for this call. If a caller shows that the register `is_empty`,
+/// that also goes for values which the code has read from their registers, whatever for.
+priv fn unused_suffix(f: ir.Func, c: abi.Convention, certain: Vec<bool>, call: ir.Call, held: Vec<u32>, start: u64, is_empty: bool) -> bool {
+    for k in start..call.args.len() {
+        if held[k] != ir.NONE || (is_empty && !is_made(c, call, k)) { continue }
+        if !certain[f.bare(call.args[k])] { return false }
     }
     true
 }
@@ -848,16 +931,16 @@ priv fn World.differs_by_path(w: World, f: ir.Func, call: ir.Call) -> bool {
     false
 }
 
-/// The value that the function was called with in argument register `k`, if a call that takes `id` from there
+/// The value that the function was called with in argument register `k`, if `call`, which takes something from there,
 /// can still find it, and nothing that the function made for a call. `NONE` otherwise.
 ///
 /// Where ways through the function meet, that is so if one of them leaves the register alone and each of the others
 /// has put something there that it needs for itself. A constant or what another call returned may be an argument.
 /// A callee that `may_take_more` on one of them, as with a format, gets what is there on each. `certain` is from
 /// `certain_uses`.
-priv fn held_input(c: abi.Convention, f: ir.Func, certain: Vec<bool>, id: u32, k: u64, may_take_more: bool) -> u32 {
+priv fn held_input(c: abi.Convention, f: ir.Func, certain: Vec<bool>, call: ir.Call, k: u64, may_take_more: bool) -> u32 {
     if k >= c.int_count { return ir.NONE }
-    let first = f.resolve(id)
+    let first = f.resolve(call.args[k])
     if is_untouched(c, f, first, k) { return first }
     if may_take_more || f.nodes[first].op != .Phi { return ir.NONE }
     let found = ir.NONE
@@ -869,8 +952,8 @@ priv fn held_input(c: abi.Convention, f: ir.Func, certain: Vec<bool>, id: u32, k
         let n = f.nodes[at]
         if n.op == .Input { if n.imm == c.ints[k].to_u64() { found = at; continue }; return ir.NONE }
         if n.op == .Undef { return ir.NONE }
-        // The same node stands for all uses of a constant.
-        if n.op != .Const && n.op != .Address && at != first && certain[at] { continue }
+        // The same node stands for all uses of a constant, but not for what the code has read from the register.
+        if at != first && (if n.op == .Const || n.op == .Address { !is_made(c, call, k) } else { certain[at] }) { continue }
         if n.op == .Phi { for a in f.phis[n.imm].args { work.push(a) }; continue }
         // The code may only read a part of what it put there. A part of what the function was called with has been moved.
         if (n.op != .Zext && n.op != .Trunc) || f.node(n.a).op == .Input { return ir.NONE }
@@ -943,7 +1026,7 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
         held.clear()
         let may_take_more = w.is_exact || w.differs_by_path(f, f.calls[c])
         for k in 0..f.calls[c].args.len() {
-            let input = held_input(w.convention, f, certain, f.calls[c].args[k], k, may_take_more)
+            let input = held_input(w.convention, f, certain, f.calls[c], k, may_take_more)
             // What another path put there may be an argument until a caller shows that there is none.
             if input != ir.NONE && input != f.resolve(f.calls[c].args[k]) && k < (w.limits.get_cloned(f.blocks[0].addr) ?? w.convention.int_count) { out.trusted = true; input = ir.NONE }
             held.push(input)
@@ -954,7 +1037,7 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
             if !w.is_defined(f, id, !w.convention.is_high(k)) { break }
             if held[k] == ir.NONE { keep = k + 1; continue }
             if !w.is_exact && k + 1 < f.calls[c].args.len() && !certain[id]
-                && unused_suffix(f, certain, f.calls[c].args, held, k + 1) {
+                && unused_suffix(f, w.convention, certain, f.calls[c], held, k + 1, k >= (w.limits.get_cloned(f.blocks[0].addr) ?? w.convention.int_count)) {
                 if k >= given { break }
                 // With no known callers, 'given' includes every input. When
                 // the first caller arrives this decision has to be revisited.
@@ -1017,6 +1100,13 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
             }
         }
         f.calls[c].floats.truncate(last)
+        // On 32-bit ARM, its size decides where the next one goes. On 64-bit Windows, it is not known here whether there is one.
+        if w.convention.is_narrow() || w.convention.style == .Windows || (f.calls[c].callee is .Direct(to) && w.signature(to) is .Some(_)) { continue }
+        // This is a `float`, the smallest that programs calculate with. A `double` with these bits would be a lot smaller.
+        for k in 0..last {
+            let id = f.resolve(f.calls[c].floats[k])
+            if f.nodes[id].bits == 64 && f.as_const(id) is .Some(bits) && (bits >> 32) == 0 && (bits & 0x7fff_ffff) >= 0x80_0000 { f.calls[c].floats[k] = f.trunc(32, id) }
+        }
     }
     let live = f.needed(true, true, is_pair)
     for i in 0..f.nodes.len() {
@@ -1264,6 +1354,7 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     let call = ir.Call { format: if known is .Some(k) { k.format } else { .None }, node: ir.NONE, addr, callee, args: [], floats: [], certain: 0, certain_floats: 0, written: 0, passed_on: 0, registers: [], on_stack: [], words: 0, guard: ir.NONE }
     for k in 0..c.int_count { if l.unread[c.ints[k]] { call.written = k + 1; call.sets |= 1u64 << k } }
     call.handed = l.handed()
+    let before = l.touched_until(l.f.calls.len())
     if !c.is_narrow() && c.style != .Windows && callee is .Direct(to) && w.image.function_at(to) is .Some(_) {
         let unread = l.unread
         let trails = l.trails[l.block]
@@ -1336,7 +1427,8 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
             if (!w.is_exact || c.style == .Cdecl) && (s.format > 0 || s.forwards_rest) { l.hidden_formats.insert(addr) }
             let named = call.args.len()
             l.guess_arguments(w, true, s.beyond, handed, sp, mut call)
-            if s.beyond && call.args.len() <= named { l.lost_arguments.push(addr) }
+            if call.args.len() <= named && (s.beyond || (callee is .Direct(to) && w.surely_reads_stack(to))) { l.lost_arguments.push(addr) }
+            w.end_arguments(l.f, mut call)
         } else if is_partial { l.guess_arguments(w, false, false, handed, sp, mut call) }
         l.pass_extra(s, mut call)
         // The callee may look at more of a structure than the words that it names.
@@ -1379,6 +1471,7 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     call.node = node
     l.note_filled(w, call)
     l.f.calls.push(call)
+    l.before_calls.push(before)
     l.push(.Call(node))
     let kept: Vec<u32> = if callee is .Direct(to) && w.checks_cookie(to) { unwritten(c, 1u64 << x86.RCX.to_u64()) } else if callee is .Direct(to) { w.kept.get_cloned(to) ?? (if w.busy.contains(to) { l.untouched_by(w, to) } else { [] }) } else { [] }
     let from_prototype = signature is .Some(_) && callee is .Direct(to) && w.is_foreign(to)
@@ -1502,7 +1595,7 @@ priv fn Lifter.after_call(mut l: Lifter, w: World, index: u64, call_node: u32, k
     }
     let gone = l.f.undef(8)
     l.write(FLAGS, gone)
-    l.unread = ALL_READ
+    l.forget_touched()
     l.has_place = false
     l.pass_call()
 }
@@ -1756,6 +1849,10 @@ priv fn use_of(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> Use {
     }
     if is_argument { .Argument } else { .Guesses }
 }
+
+/// Whether `n` is what an unknown function left in the register for words, although callers show that it returns a number.
+/// Not on 64-bit Windows, where words and numbers share their places and the ones after it would move.
+fn World.is_beside_number(w: World, f: ir.Func, n: ir.Node) -> bool { w.convention.style != .Windows && n.op == .Call && f.calls[n.imm].callee is .Direct(to) && w.is_number_import(to) }
 
 /// Whether `n` is a number that a function is known to return.
 fn World.is_float_result(w: World, f: ir.Func, n: ir.Node) -> bool {
