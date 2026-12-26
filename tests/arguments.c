@@ -101,3 +101,31 @@ KEEP long calls7_twice(long a, long b, long c, long d, long e, long f) { long x 
 KEEP long calls7_either(long a, long b, long c, long d, long e, long f) { long x = a * b; if (x > c) return p7(a, b, c, d, e, f, x) + 1; return p6(a, b, c, d, e, f) + 2; }
 //@ i64 calls7_loop i64 i64 i64
 KEEP long calls7_loop(long a, long b, long c) { long sum = 0; for (long k = 0; k < 4; k++) { long x = a * k; if (x > c) seen++; sum += p7(a, b, c, k, 5, 6, x); } return sum; }
+
+// Lists that only numbers are read from. Compilers save only the registers for those then, and leave out what nothing reads.
+#define VARIADIC __attribute__((noinline, noclone))
+VARIADIC double sum_numbers(int n, ...) { va_list a; va_start(a, n); double s = 0; for (int i = 0; i < n; i++) s = s * 2 + va_arg(a, double); va_end(a); return s; }
+VARIADIC double sum_twice(int n, ...) { va_list a, b; va_start(a, n); va_start(b, n); double s = 0; for (int i = 0; i < n; i++) s += va_arg(a, double); for (int i = 0; i < n; i++) s = s * 2 + va_arg(b, double); return s; }
+VARIADIC double two_numbers(int n, ...) { va_list a; va_start(a, n); double x = va_arg(a, double), y = va_arg(a, double); return n ? x - y * 3 : y; }
+VARIADIC double maybe_two(int n, ...) { va_list a; if (n < 2) return n; va_start(a, n); double x = va_arg(a, double); if (n > 5) x = x * 3 + va_arg(a, double); return x; }
+VARIADIC double after_one(double k, int n, ...) { va_list a; va_start(a, n); double s = k; while (n-- > 0) s = s * k + va_arg(a, double); return s; }
+VARIADIC double after_three(double k, double l, float m, int n, ...) { va_list a; va_start(a, n); double s = k * l + m; while (n-- > 0) s = s * 2 + va_arg(a, double); return s; }
+VARIADIC double times_one(double k, int n, ...) { va_list a; va_start(a, n); double s = va_arg(a, double); return s * k; }
+VARIADIC double walk_numbers(int n, va_list a) { double s = 0; while (n-- > 0) s = s * 3 + va_arg(a, double); return s; }
+VARIADIC double hands_list(int n, ...) { va_list a; va_start(a, n); double s = walk_numbers(n, a); return s + 1; }
+VARIADIC double first_then_list(int n, ...) { va_list a; va_start(a, n); double s = va_arg(a, double); return walk_numbers(n - 1, a) + s * 7; }
+VARIADIC double numbers_and_words(int n, ...) { va_list a; va_start(a, n); double s = 0; while (n-- > 0) { s = s * 3 + va_arg(a, double); s += va_arg(a, int); } return s; }
+VARIADIC double after_words(int p, int q, int r, int t, int u, int n, ...) { va_list a; va_start(a, n); double s = p + q * 2 + r * 3 + t * 5 + u * 7; while (n-- > 0) s = s * 3 + va_arg(a, double); return s; }
+VARIADIC double biggest_number(int n, ...) { va_list a; va_start(a, n); double s = va_arg(a, double); for (int i = 1; i < n; i++) { double x = va_arg(a, double); if (x > s) s = x; } return s; }
+//@ f64 numbers_sum i32 i32
+double numbers_sum(int a, int b) { double x = a, y = b; return sum_numbers(3, x, y, 1.5) + sum_numbers(11, x, y, 1., 2., 3., 4., 5., y, x, y, 2.5) + sum_twice(2, x, y); }
+//@ f64 numbers_two i32 i32
+double numbers_two(int a, int b) { double x = a, y = b; return two_numbers(1, x, y) + two_numbers(0, y, x) * 3 + maybe_two(a & 7, x, y); }
+//@ f64 numbers_named i32 i32
+double numbers_named(int a, int b) { double x = a & 7, y = b & 15; return after_one(x, 3, y, 1., x) + after_one(2, 9, y, 1., x, 3., 4., 5., 6., x, y) + times_one(x, 1, y); }
+//@ f64 numbers_named3 i32 i32
+double numbers_named3(int a, int b) { double x = a & 7, y = b & 15; return after_three(x, y, 1.5f, 3, y, 1., x) + after_three(2, x, 2.5f, 7, y, 1., x, 3., 4., x, y); }
+//@ f64 numbers_hands i32 i32
+double numbers_hands(int a, int b) { double x = a, y = b; return hands_list(3, x, y, x - y) + first_then_list(4, x, y, x - y, x + y) + hands_list(10, x, y, 1., 2., 3., 4., 5., 6., x, y); }
+//@ f64 numbers_both i32 i32
+double numbers_both(int a, int b) { double x = a, y = b; return numbers_and_words(3, x, a, y, b, x - y, 7) + after_words(a & 3, 2, 3, 4, b & 7, 3, x, y, x + y) + biggest_number(4, x, y, x - y, x + y); }

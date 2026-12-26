@@ -1,8 +1,13 @@
-"""Regression tests for interrupted native and Thumb comparisons."""
+"""Regression tests for interrupted native and Thumb comparisons, and for results that get lost."""
+import json
 import os
+import shutil
 import signal
+import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 if __package__:
@@ -15,7 +20,7 @@ else:
 class NativeTests(unittest.TestCase):
     def compare(self, original, rebuilt):
         return roundtrip.isolated(SimpleNamespace(f=original), SimpleNamespace(f=rebuilt),
-                                  ("f", "i32", []), roundtrip.Trials(2, 1, None))
+                                  ("f", "i32", []), None, roundtrip.Trials(2, 1, None))
 
     def test_only_completed_comparisons_are_same(self):
         self.assertEqual(self.compare(lambda: 7, lambda: 7), ("", 4, 0))
@@ -36,7 +41,7 @@ class NativeTests(unittest.TestCase):
             return x
 
         result = roundtrip.isolated(SimpleNamespace(f=original), SimpleNamespace(f=lambda x: x + 1),
-                                    ("f", "i32", ["i32"]), trials)
+                                    ("f", "i32", ["i32"]), None, trials)
         self.assertIn("decompiled gives", result[0])
         self.assertEqual(result[1:], (3, 1))
 
@@ -46,6 +51,173 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(self.compare(crash, lambda: 0), (roundtrip.NOTHING, 2, 2))
         self.assertEqual(self.compare(lambda: 0, crash), ("f: crashed with SIGKILL", 2, 0))
         self.assertEqual(self.compare(error, lambda: 0), ("raised ValueError: bad call", 1, 0))
+
+
+class LostResultTests(unittest.TestCase):
+    ORIGINAL = """#include <stdint.h>
+//@ f64 number f64
+double number(double x) { return x * 3; }
+//@ f32 small f32
+float small(float x) { return x * 3; }
+//@ i32 word i32
+int32_t word(int32_t x) { return x * 3; }
+//@ i64 half i64
+int64_t half(int64_t x) { return x * 3; }
+//@ i32 cut i32
+int32_t cut(int32_t x) { return x * 3; }
+//@ f64 other_kind f64
+double other_kind(double x) { return x * 3; }
+//@ i32 zero i32
+int32_t zero(int32_t x) { return 0; }
+//@ i32 extended i32
+int32_t extended(int32_t x) { return (int8_t)x; }
+//@ i32 fills u8* u8*
+int32_t fills(uint8_t *a, const uint8_t *b) { char t[32]; for (int i = 0; i < 32; i++) t[i] = b[i]; for (int i = 0; i < 32; i++) a[i] = t[31 - i]; return 0; }
+//@ void nothing i32 i32*
+void nothing(int32_t x, int32_t *p) { *p += x; }
+"""
+    # As if decompiled. The calculations are still there, so the results would be in their registers.
+    REBUILT = """#include <stdint.h>
+void number(double x) {
+    *(volatile double *)&x = x * 3;
+}
+void small(float x) {
+    *(volatile float *)&x = x * 3;
+}
+void word(int32_t x) {
+    *(volatile int32_t *)&x = x * 3;
+}
+int32_t half(int64_t x) {
+    return x * 3;
+}
+int8_t cut(int32_t x) {
+    return x * 3;
+}
+int64_t other_kind(double x) {
+    *(volatile double *)&x = x * 3;
+    return 1;
+}
+void zero(int32_t x) {
+}
+int8_t extended(int32_t x) {
+    return x;
+}
+void fills(uint8_t *a, const uint8_t *b) {
+    char t[32];
+    for (int i = 0; i < 32; i++) t[i] = b[i];
+    for (int i = 0; i < 32; i++) a[i] = t[31 - i];
+}
+void nothing(int32_t x, int32_t *p) {
+    *p += x;
+}
+"""
+    # The second register of a pair. A division leaves the remainder in it on x86-64.
+    PAIRS = """#include <stdint.h>
+struct words { int64_t a, b; };
+struct numbers { double a, b; };
+#ifndef OUTSIDE
+__attribute__((noinline)) struct words divide(int64_t a, int64_t b) { b = (b & 255) + 1; return (struct words){ a / b, a % b }; }
+__attribute__((noinline)) struct numbers around(double a) { return (struct numbers){ a + 1, a - 1 }; }
+#else
+//@outside
+struct words divide(int64_t a, int64_t b);
+struct numbers around(double a);
+//@ void uses_words i64 i64 i64*
+void uses_words(int64_t a, int64_t b, int64_t *p) { struct words t = divide(a, b); p[0] = t.a; p[1] = t.b; }
+//@ void uses_numbers i32 f64*
+void uses_numbers(int32_t a, double *p) { struct numbers t = around((int16_t)a); p[0] = t.a; p[1] = t.b; }
+#endif
+"""
+    REBUILT_PAIRS = """#include <stdint.h>
+int64_t divide(int64_t a, int64_t b) {
+    return a / ((b & 255) + 1);
+}
+double around(double a) {
+    return a + 1;
+}
+"""
+
+    def outcomes(self, arch, original, rebuilt):
+        """What becomes of each function if the text `rebuilt` stands for the decompiled `original`."""
+        target = roundtrip.TARGETS[arch]()
+        emulator = getattr(target, "emulator", None)
+        if not shutil.which(target.compiler("gcc")[0]) or emulator and not shutil.which(emulator):
+            self.skipTest(f"no compiler or emulator for {arch}")
+        with tempfile.TemporaryDirectory() as folder:
+            place = Path(folder)
+            (place / "made").mkdir()
+            (place / "lost.c").write_text(original)
+            (place / "made/lost.c").write_text(rebuilt)
+            subprocess.run([sys.executable, roundtrip.__file__, "--tool-is-source", "--arch", arch, "--builds", "gcc -O1", "--trials", "40",
+                            "--report", place / "report", place / "made", place / "lost.c"], capture_output=True, text=True)
+            return {name: outcome for name, (outcome, _) in json.loads((place / "report").read_text())[0]["functions"].items()}
+
+    def test_what_the_text_does_not_return_is_wrong(self):
+        for arch in roundtrip.TARGETS:
+            with self.subTest(arch=arch):
+                found = self.outcomes(arch, self.ORIGINAL, self.REBUILT)
+                self.assertEqual({name for name, outcome in found.items() if outcome == "same"}, {"extended", "nothing"})
+                self.assertEqual(len(found), 10)
+
+    def test_the_second_register_of_a_pair(self):
+        for arch in ("x86-64", "arm64"):
+            with self.subTest(arch=arch):
+                self.assertEqual(self.outcomes(arch, self.PAIRS, self.REBUILT_PAIRS), {"uses_words": "WRONG", "uses_numbers": "WRONG"})
+
+    def test_known_losses(self):
+        known = self.ORIGINAL + "//@lost word x86-64 gcc -O1\n//@lost nothing x86-64 gcc .*\n//@lost half x86-64 clang .*\n"
+        found = self.outcomes("x86-64", known, self.REBUILT.replace("*(volatile int32_t *)&x = x * 3;", 'register int32_t r __asm__("eax") = x * 3; __asm__ volatile("" :: "r"(r));'))
+        self.assertEqual((found["word"], found["nothing"], found["half"]), ("lost", "same", "WRONG"))
+
+
+class FragmentBindingTests(unittest.TestCase):
+    def check_binding(self, target):
+        # A different result on each call also catches the two sides sharing one counter.
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "collisions.c"
+            source.write_text("""
+static int counter;
+int getpid(void) { return --counter; }
+int correct(int x) { return getpid() + x; }
+int incorrect(int x) { return getpid() + x; }
+""")
+            trials = roundtrip.Trials(5, 1, target.nan)
+            target.prepare(None, work, {}, trials)
+            original = str(source.with_suffix(".so"))
+            roundtrip.build_readable(target, source, "gcc -O0", original)
+
+            def fragment(name):
+                op = "+" if name == "correct" else "-"
+                return f"extern int getpid(void);\nint {name}(int x) {{\n    return x {op} getpid();\n}}\n"
+
+            specs = [(name, "i32", ["i32"]) for name in ("correct", "incorrect")]
+            _, _, results, compared = roundtrip.compare_readable(
+                target, None, original, specs, trials, work + "/one", "bindings", False, fragment)
+            self.assertEqual(compared, {"correct", "incorrect"})
+            self.assertEqual(results["correct"], ("same", ""))
+            self.assertEqual(results["incorrect"][0], "WRONG")
+            self.assertIn("decompiled gives", results["incorrect"][1])
+
+    def test_a_function_of_the_twin_is_not_the_rebuilt_one(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "twin.c"
+            source.write_text("int helper(int x) { return x + 1; }\nint wanted(int x) { return helper(x); }\n")
+            target, trials = roundtrip.Native(), roundtrip.Trials(5, 1, roundtrip.Native.nan)
+            target.prepare(None, work, {}, trials)
+            original = str(source.with_suffix(".so"))
+            roundtrip.build_readable(target, source, "gcc -O0", original)
+            _, _, results, compared = roundtrip.compare_readable(
+                target, None, original, [("wanted", "i32", ["i32"])], trials, work + "/one", "twin", False,
+                lambda name: "extern int helper(int);\nint other(int x) {\n    return helper(x);\n}\n")
+            self.assertEqual((results["wanted"], compared), (("WRONG", "wanted: the rebuilt library lacks it"), set()))
+
+    def test_native_twin_precedes_libc(self):
+        self.check_binding(roundtrip.Native())
+
+    @unittest.skipUnless(shutil.which("aarch64-linux-gnu-gcc") and shutil.which("qemu-aarch64"),
+                         "requires the AArch64 compiler and QEMU")
+    def test_guest_twin_precedes_libc(self):
+        self.check_binding(roundtrip.TARGETS["arm64"]())
 
 
 class ThumbTests(unittest.TestCase):
@@ -59,10 +231,18 @@ class ThumbTests(unittest.TestCase):
         self.assertEqual(results, {"f0": "same", "f1": "do not compile", "f2": "arguments"})
 
     def test_empty_partial_and_misordered_reports(self):
-        for output in ("", "0 runs\n0 same\n", "0 runs\n0 same\n1 runs\n", "0 runs\n0 same\n2 runs\n2 same\n",
+        for output in ("", "0 runs\n0 same\n", "0 runs\n0 same\n2 runs\n2 same\n",
                        "0 runs\n1 same\n", "0 runs\n0 same\n0 runs\n0 same\n", "0 runs\n0 unknown\n"):
             with self.subTest(output=output), self.assertRaisesRegex(RuntimeError, "f[01]"):
                 self.execute(f"import sys; sys.stdout.write({output!r})")
+
+    def test_function_that_leaves_the_program(self):
+        results = self.execute(r'''
+import sys
+if sys.argv[1] == "0": print("0 runs\n0 same\n1 runs")
+if sys.argv[1] == "2": print("2 runs\n2 same")
+''')
+        self.assertEqual(results, {"f0": "same", "f1": "left", "f2": "same"})
 
     def test_nonzero_even_after_all_results(self):
         rows = "".join(f"{k} runs\n{k} same\n" for k in range(3))

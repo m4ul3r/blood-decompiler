@@ -10,7 +10,7 @@ int bit_is_set(unsigned x, unsigned n) { if (x & (1u << (n & 31))) return 7; ret
 //@ i32 long_bit_is_set u64 u32
 int long_bit_is_set(unsigned long long x, unsigned n) { return (x >> (n & 63)) & 1 ? 11 : 5; }
 //@ i32 bit_in_memory u32* u32
-int bit_in_memory(unsigned *words, unsigned n) { n &= 31; return (words[n >> 5] >> (n & 31)) & 1 ? 2 : 9; }
+int bit_in_memory(unsigned *words, unsigned n) { n &= 255; return (words[n >> 5] >> (n & 31)) & 1 ? 2 : 9; }
 //@ u32 sets_bit_and_tests u32 u32
 unsigned sets_bit_and_tests(unsigned x, unsigned n) { unsigned bit = 1u << (n & 31); if (x & bit) return x + 1; return x | bit; }
 //@ i32 lowest_bit u32

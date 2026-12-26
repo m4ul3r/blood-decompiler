@@ -13,6 +13,14 @@ i64 first_k(i64 a, i64 b), second_k(i64 a, i64 b);
 //@ i64 through_stubs i64 i64
 KEEP i64 through_stubs(i64 a, i64 b) { return first_k(a, b) * 3 + second_k(b, a); }
 
+// A call through r11 hidden behind a retpoline, and a return that also replaces a return address.
+__asm__(".text\n.type apply_r,@function\napply_r:\n lea (%rdi,%rsi,4),%rax\n ret\n.size apply_r,.-apply_r\n"
+        ".type via_r,@function\nvia_r:\n call 2f\n1: pause\n lfence\n jmp 1b\n2: mov %r11,(%rsp)\n ret\n.size via_r,.-via_r\n"
+        ".globl through_r\n.type through_r,@function\nthrough_r:\n sub $8,%rsp\n lea apply_r(%rip),%r11\n call via_r\n add $8,%rsp\n"
+        " add $3,%rax\n call 2f\n1: pause\n lfence\n jmp 1b\n2: lea 8(%rsp),%rsp\n ret\n.size through_r,.-through_r\n");
+//@ i64 through_r i64 i64
+i64 through_r(i64 a, i64 b);
+
 // Operands in `rax`, `rbx`, `r10` and `r12`, and the results in memory, as in the Montgomery code of OpenSSL.
 __asm__(".text\n.type help_m,@function\nhelp_m:\n imul %r10,%rax\n add %r12,%rax\n mov %rax,(%rdi)\n mov 8(%rbx),%rax\n sub %r12,%rax\n mov %rax,8(%rdi)\n ret\n.size help_m,.-help_m\n"
         ".globl multiply_m\n.type multiply_m,@function\nmultiply_m:\n push %rbx\n push %r12\n mov %rdx,%rbx\n mov (%rbx),%rax\n mov (%rsi),%r10\n mov 8(%rsi),%r12\n call help_m\n pop %r12\n pop %rbx\n ret\n.size multiply_m,.-multiply_m\n");

@@ -28,15 +28,21 @@ pub enum Exit {
 
 /// The way to a handler has a block of its own, which finds the exception in the registers and drops what
 /// was on the stack for the call. It has no code in the file. Its address is this, plus that of the handler
-/// and `DROPPED` times the number of bytes to drop.
-pub const HANDLERS: u64 = 1 << 62
+/// and `DROPPED` times the number of bytes to drop. `HANDLERS` itself stands for a handler where that has no room.
+/// These addresses are the ones that `elf.NOWHERE` keeps free: code can be above them, as that of a kernel is.
+pub const HANDLERS: u64 = elf.NOWHERE
 pub const DROPPED: u64 = 1 << 48
+
+/// Whether the block at `start` is one of `HANDLERS`.
+pub fn is_handler(start: u64) -> bool { elf.is_nowhere(start) }
 
 /// The block that an exception goes to when it leaves the call at `at`.
 fn handler_of(im: elf.Image, at: u64) -> Option<u64> {
     let site = im.call_site_at(at)?
     if site.pad == 0 { return .None }
-    .Some(HANDLERS + site.pad + im.pushed_at(at) * DROPPED)
+    let pushed = im.pushed_at(at)
+    let has_room = site.pad < DROPPED && pushed < (elf.NOWHERE_END - HANDLERS) / DROPPED
+    .Some(if has_room { HANDLERS + site.pad + pushed * DROPPED } else { HANDLERS })
 }
 
 /// Whether calls to `name` only end the program if something has overwritten the stack. No exception leaves
@@ -93,7 +99,7 @@ pub struct Graph {
     pub blocks: Vec<Block>
     pub index: Map<u64, u32>
     /// What the analysis could not follow, for the reader.
-    pub problems: Vec<str>
+    pub problems: Vec<diagnostic.Problem>
     /// Where code goes on in the next function without a jump: the blocks that `Graph.run_on` has added.
     pub run_ons: Vec<u64> = []
 }
@@ -102,9 +108,15 @@ pub struct Graph {
 pub struct Hints {
     /// Targets of each resolved indirect jump, by the jump's address.
     pub tables: Map<u64, Vec<u64>>
+    /// Instructions of 32-bit ARM that load `pc`, by address, once it is known what they load: true for the address to
+    /// return to, false for any other.
+    pub returns: Map<u64, bool> = Map.new()
     /// Compilers copy the jump at the heart of an interpreter into each of its cases. This leads from
     /// the copies to the one that stands for all of them.
     pub copies: Map<u64, u64>
+    /// The calls through a register that turned out to go to a function that never returns. On MIPS, code that can be
+    /// anywhere calls all functions of other libraries like that.
+    pub endings: Set<u64> = Set.new()
 }
 
 pub fn Hints.new() -> Hints { Hints { tables: Map.new(), copies: Map.new() } }
@@ -114,7 +126,7 @@ pub fn Hints.new() -> Hints { Hints { tables: Map.new(), copies: Map.new() } }
 pub fn Graph.gap_behind(g: Graph, b: Block) -> Option<str> {
     if b.exit is .Jump(to) && !g.index.contains(to) { return .Some("the jump at 0x${elf.hex(b.last_addr())} goes to code that was not found") }
     // A handler that is not found is part of another function.
-    if !b.is_open || b.start >= HANDLERS { return .None }
+    if !b.is_open || is_handler(b.start) { return .None }
     if b.undecoded != 0 { return .Some("cannot decode the instruction at 0x${elf.hex(b.undecoded)}") }
     if b.count() == 0 { return .Some("the code goes on at 0x${elf.hex(b.start)}, outside of this function") }
     // What has no name in an instruction set is printed as such.
@@ -306,9 +318,17 @@ fn Graph.close_ends(mut g: Graph, im: elf.Image, t: x86.Tables, bad: Set<u64>) {
             g.blocks[k].exit = .Next(at)
             g.blocks[k].is_open = false
         } else {
-            g.problems.push("the code at 0x${elf.hex(g.blocks[k].last_addr())} runs past the end of the function")
+            g.problems.push(past_end(g.blocks[k].last_addr()))
         }
     }
+}
+
+fn past_end(at: u64) -> diagnostic.Problem {
+    diagnostic.at(.IncompleteAnalysis, at, "the code at 0x${elf.hex(at)} runs past the end of the function")
+}
+
+fn undecodable(at: u64) -> diagnostic.Problem {
+    diagnostic.at(.UnsupportedInstruction, at, "cannot decode the instruction at 0x${elf.hex(at)}")
 }
 
 pub struct Walk {
@@ -359,9 +379,17 @@ fn Walk.follow_table(mut w: Walk, im: elf.Image, hints: Hints, at: u64, mut tail
     }
 }
 
+/// Where the file has no names, what GCC has moved away of this function looks like another one. A case of a `switch` goes on
+/// there if that code needs what this function left in registers or on the stack, which a call would not hand over.
+priv fn Walk.include_parts(mut w: Walk, im: elf.Image, t: x86.Tables, targets: Vec<u64>) {
+    for to in targets {
+        if !w.inside(to) && im.function_at(to) is .Some(g) && g.addr == to && is_part(im, t, to, true) { w.ranges.push((g.addr, g.addr + g.size)) }
+    }
+}
+
 /// Builds the graph of `f`.
-pub fn build(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hints: Hints) -> Graph {
-    let g = trace(im, t, f, stops, hints)
+pub fn build(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hints: Hints, failed: Map<u64, str> = Map.new()) -> Graph {
+    let g = trace(im, t, f, stops, hints, failed)
     g.close_branches(im, t)
     g
 }
@@ -388,10 +416,10 @@ pub fn Graph.lose(mut g: Graph, to: u64) {
     let .Some(k) = g.index.get_cloned(to) else { return }
     g.blocks[k].exit = .Stop
     g.blocks[k].is_open = true
-    g.problems.push("the code goes on at 0x${elf.hex(to)}, outside of this function")
+    g.problems.push(diagnostic.at(.IncompleteAnalysis, to, "the code goes on at 0x${elf.hex(to)}, outside of this function"))
 }
 
-priv fn trace(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hints: Hints) -> Graph {
+priv fn trace(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hints: Hints, failed: Map<u64, str>) -> Graph {
     if im.machine == .Arm64 { return build_arm64(im, t, f, stops, hints) }
     if im.machine == .Arm32 { return build_arm32(im, t, f, stops, hints) }
     if im.machine == .Mips32 { return build_mips(im, f, stops, hints) }
@@ -413,6 +441,7 @@ priv fn trace(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hi
             let i = try { x86.decode(t, code, 0, at)? } catch { x86.Undecodable { .. } => { w.bad.insert(at); break } }
             // Bytes that are not code can look like a call, but hardly to a place that exists.
             if i.operands[0] is .Target(to) && !im.is_code(to) { w.bad.insert(at); break }
+            i = through_thunk(im, t, i, failed)
             w.insns.insert(at, i)
             let name: view str = t.name(i.name)
             let is_guarded = name == "call" && handler_after(im, i).is_some()
@@ -433,14 +462,19 @@ priv fn trace(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hi
             }
             if name == "call" && callee_of(im, i) is .Some(to) && never_returns(im, stops, to) { break }
             if name != "xbegin" && name != "call" && i.operands[0] is .Target(to) {
+                // Clang also jumps to a thunk on a condition. Its first instruction stands for the whole jump through the
+                // register (see `through_thunk`), so the range only has to have the address of that. The next byte can
+                // already be another function's.
+                if name != "jmp" && !w.inside(to) && redirect(im, t, x86.Insn { name: t.id_of("jmp") ?? i.name, ..i }, failed) is .Jump(_) { w.ranges.push((to, to + 1)) }
                 if !follow(mut w, im, f, to) && name != "jmp" { tails.insert(to) }
                 if name == "jmp" { break }
                 follow(mut w, im, f, i.end())
                 break
             } else if name == "jmp" {
+                if hints.tables.get_cloned(at) is .Some(targets) { w.include_parts(im, t, targets) }
                 w.follow_table(im, hints, at, mut tails)
                 break
-            } else if is_stop(name) || name == "ret" {
+            } else if is_stop(im, name, at) || name == "ret" {
                 break
             }
             if is_guarded { let _ = follow(mut w, im, f, i.end()); break }
@@ -464,16 +498,20 @@ priv fn trace(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hi
         g.index.insert(to, g.blocks.len().to_u32())
         g.blocks.push(Block { start: to, insns: [], words: [], narrow: [], exit: .Tail(to) })
     }
-    for at in w.bad.items_view() { g.problems.push("cannot decode the instruction at 0x${elf.hex(at)}") }
+    for at in w.bad.items_view() { g.problems.push(undecodable(at)) }
     g
 }
 
 /// Adds the blocks on the way to the handlers of `g`. A handler that is not part of the function may return.
 fn add_handlers(mut g: Graph) {
     let pads: Vec<u64> = []
-    for b in g.blocks { if b.exit is .Guarded { pad, .. } && !pads.contains(pad) { pads.push(pad) } }
+    for b in g.blocks {
+        let .Guarded { pad, .. } = b.exit else { continue }
+        if pad == HANDLERS { let at = b.last_addr(); g.problems.push(diagnostic.at(.IncompleteAnalysis, at, "where an exception goes that leaves the call at 0x${elf.hex(at)} was not followed")) }
+        if !pads.contains(pad) { pads.push(pad) }
+    }
     for pad in pads {
-        let is_found = g.index.contains(behind(pad))
+        let is_found = pad != HANDLERS && g.index.contains(behind(pad))
         g.index.insert(pad, g.blocks.len().to_u32())
         g.blocks.push(Block { start: pad, insns: [], words: [], narrow: [], exit: if is_found { .Next(behind(pad)) } else { .Stop }, is_open: !is_found })
     }
@@ -485,7 +523,9 @@ priv const EXIT_GROUP: i64 = 231
 /// The one that goes on where a signal arrived. It does not come back either.
 priv const RT_SIGRETURN: i64 = 15
 
-priv fn is_stop(name: str) -> bool { name == "hlt" || name == "ud2" || name == "int3" || name == "ud0" || name == "ud1" || name == "{far} jmp" }
+priv fn is_stop(im: elf.Image, name: str, at: u64) -> bool {
+    name == "hlt" || (name == "ud2" && !im.warnings.sites.contains(at)) || name == "int3" || name == "ud0" || name == "ud1" || name == "{far} jmp"
+}
 
 /// Whether a call goes to a function that ends the program if its first argument is not zero.
 priv fn ends_for_status(im: elf.Image, i: x86.Insn) -> bool { callee_of(im, i) is .Some(to) && reports_error_at(im, to) }
@@ -548,8 +588,8 @@ priv fn collect(im: elf.Image, t: x86.Tables, w: Walk, stops: Set<u64>, hints: H
             return Block { start, insns, words: [], narrow: [], exit: .Indirect }
         } else if name == "ret" {
             return Block { start, insns, words: [], narrow: [], exit: .Return }
-        } else if is_stop(name) {
-            return Block { start, insns, words: [], narrow: [], exit: .Stop, leads_away: leads_away(name) }
+        } else if is_stop(im, name, at) {
+            return Block { start, insns, words: [], narrow: [], exit: .Stop, leads_away: leads_away(name) || (name == "ud2" && im.warnings.broken) }
         }
         if w.leaders.contains(end) { return Block { start, insns, words: [], narrow: [], exit: .Next(end) } }
         at = end

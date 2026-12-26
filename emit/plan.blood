@@ -98,6 +98,8 @@ priv struct Planner {
     early: Set<u32>
     reads_local: Set<u32>
     is_stored: Set<Point>
+    /// Calls inside of an expression that something else there reads memory after, which they don't change.
+    passes_loads: Set<u32>
     /// The phi of the program's variable that each of these values is computed into.
     made_for: Map<u32, u32>
     /// See `Plan.floating`.
@@ -118,7 +120,7 @@ priv fn collect_sites(f: ir.Func, flow: Flow, live: Vec<bool>, inline_only: Set<
         has_extras: Set.new(), traps: Map.new(),
         sites: [], stands: Vec.filled(count, NOWHERE), has_risks: Vec.filled(count, false), evaluated: Vec.filled(count, NOWHERE),
         repeated: Vec.filled(count, false), named: Vec.filled(count, false), depth: Vec.filled(count, 0), computed: [],
-        inline_only: inline_only.clone(), early: Set.new(), reads_local: Set.new(), is_stored: Set.new(), made_for: Map.new(), floating: find_floating(f, live),
+        inline_only: inline_only.clone(), early: Set.new(), reads_local: Set.new(), is_stored: Set.new(), passes_loads: Set.new(), made_for: Map.new(), floating: find_floating(f, live),
     }
     for _ in 0..count { p.sites.push([]) }
     for b in flow.order {
@@ -226,7 +228,7 @@ priv fn writes_between(f: ir.Func, live: Vec<bool>, place: Option<ir.Place>, fro
 }
 
 /// Whether a call can be written inside the expression that uses its result.
-priv fn call_can_move(f: ir.Func, p: Planner, live: Vec<bool>, id: u32, to: Point) -> bool {
+priv fn call_can_move(f: ir.Func, mut p: Planner, live: Vec<bool>, id: u32, to: Point) -> bool {
     let from = p.stands[id]
     if to.block != from.block || p.sites[id].len() != 1 || writes_between(f, live, .None, from, to) { return false }
     // Between getting ready for a guarded call and making it, there must be no other. The same goes for one
@@ -235,18 +237,57 @@ priv fn call_can_move(f: ir.Func, p: Planner, live: Vec<bool>, id: u32, to: Poin
         let n = f.node(user)
         if f.calls[n.imm].guard != ir.NONE || n.a != ir.NONE { return false }
     }
+    if !p.always_used(f, id, to) { return false }
+    // What needs the result of the call.
+    let around: Vec<u32> = []
+    let at = id
+    while p.sites[at][0] is .Inside(user) { around.push(user); at = user }
+    // C only allows `setjmp` alone or compared with a constant. What else is in the expression could have changed when it
+    // comes back.
+    let returns_twice = f.calls[f.nodes[id].imm].returns_twice
+    if returns_twice {
+        if to.index.to_u64() < f.blocks[to.block].stmts.len() { return false }
+        for user in around {
+            let n = f.nodes[user]
+            let is_test = n.op.is_comparison() && (f.as_const(n.a) is .Some(_) || f.as_const(n.b) is .Some(_))
+            if !is_test && n.op != .LogicalNot && n.op != .Trunc && n.op != .Zext && n.op != .Sext { return false }
+        }
+    }
+    let is_quiet = f.calls[f.nodes[id].imm].is_quiet
+    // It runs right before the call that it is an argument of, wherever that has moved to.
+    let is_carried = to.index.to_u64() < f.blocks[to.block].stmts.len() && f.blocks[to.block].stmts[to.index] is .Call(user) && p.passes_loads.contains(f.resolve(user))
+    if is_carried && !is_quiet { return false }
+    let passes = is_carried
     for i in (from.index + 1)..to.index {
         if i.to_u64() >= f.blocks[from.block].stmts.len() { break }
-        if f.blocks[from.block].stmts[i] is .Load(other) && live[f.resolve(other)] { return false }
+        let .Load(raw) = f.blocks[from.block].stmts[i] else { continue }
+        let other = f.resolve(raw)
+        if !live[other] { continue }
+        if returns_twice { return false }
+        // Without optimization, the source has this in one expression, or the result would be in a variable. But C leaves
+        // open whether it reads something else in there before the call, so that must not make a difference.
+        if !f.is_plain { return false }
+        if around.contains(other) || local_at(f, f.nodes[other].a) != ir.NONE { continue }
+        if !is_quiet { return false }
+        passes = true
     }
-    // Past the end of the block, the call would only run on one of the branches.
-    if to.index.to_u64() > f.blocks[from.block].stmts.len() && !(f.blocks[from.block].end is .Jump(_)) { return false }
-    // `c ? f() : 0` and `c && f()` would call it conditionally.
+    if passes { p.passes_loads.insert(id) }
+    true
+}
+
+/// Follow a single use to the statement that evaluates it. Neither a copy on one edge nor a
+/// short-circuited operand can take the place of an unconditional load or call.
+priv fn Planner.always_used(p: Planner, f: ir.Func, id: u32, to: Point) -> bool {
+    if to.index.to_u64() > f.blocks[to.block].stmts.len() && !(f.blocks[to.block].end is .Jump(_)) { return false }
+    let call = f.nodes[id].op == .Call
     let at = id
     loop {
         let .Inside(user) = p.sites[at][0] else { return true }
-        let op = f.nodes[user].op
-        if op == .Select || op == .LogicalAnd || op == .LogicalOr || p.repeated[user] || p.named[user] { return false }
+        let n = f.nodes[user]
+        // A load in the first operand still runs. Keep calls out of compound tests altogether.
+        if (n.op == .Select || n.op == .LogicalAnd || n.op == .LogicalOr) && (call || f.resolve(n.a) != at) { return false }
+        if p.repeated[user] { return false }
+        if p.named[user] { return !call }
         at = user
     }
 }
@@ -385,7 +426,8 @@ priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, 
             }
             if p.make_for_local(f, live, id, Point { index: from.index + 1, ..from }, false) { return }
             // A load that a folded `&&` guards has no place of its own and stays in the condition.
-            let stays = from.block != ir.NONE && (repeated || p.depth[id] >= DEEPEST || at.block != from.block || writes_between(f, live, .Some(f.place_of(id)), from, at))
+            let stays = from.block != ir.NONE && (repeated || p.depth[id] >= DEEPEST || at.block != from.block
+                || f.keeps_order && !p.always_used(f, id, at) || writes_between(f, live, .Some(f.place_of(id)), from, at))
             p.named[id] = stays
             p.repeated[id] = repeated && !stays
             p.evaluated[id] = if stays { from } else { at }
@@ -393,13 +435,17 @@ priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, 
         .Call => {
             let from = p.stands[id]
             p.evaluated[id] = from
-            if !p.make_for_local(f, live, id, Point { index: from.index + 1, ..from }, false) { p.named[id] = p.has_extras.contains(id) || p.depth[id] >= DEEPEST || !call_can_move(f, p, live, id, at) }
+            if !p.make_for_local(f, live, id, Point { index: from.index + 1, ..from }, false) { p.named[id] = p.has_extras.contains(id) || p.depth[id] >= DEEPEST || !call_can_move(f, mut p, live, id, at) }
         }
         _ => {
             if p.make_for_local(f, live, id, at, false) { p.evaluated[id] = at; p.computed.push((at, id)); return }
             let weight = weight_of(f, id, 0)
             // Without optimization, what is the same in two places is there twice in the source as well.
-            let limit: u64 = if f.is_plain { HEAVY } else if feeds_phi && !p.inline_only.contains(id) { 1 } else if only_addresses { 8 } else { 3 }
+            let limit: u64 = if f.is_plain { HEAVY } else if feeds_phi && !p.inline_only.contains(id) {
+                // The low word of a wide call costs only a cast. Like the shifted high word, it can
+                // share the phi's variable so branches that test it before the join have one test.
+                if n.op == .Trunc && n.bits == f.word && f.node(n.a).op == .Call { 0 } else { 1 }
+            } else if only_addresses { 8 } else { 3 }
             let several = p.sites[id].len() > 1 || repeated
             let is_deep = p.depth[id] >= DEEPEST
             if (is_deep || several && weight >= limit) && p.risks_in(f, flow, id, at.block) is .Some(risks) && (is_deep || risks.len() == 0 || weight >= HEAVY) {
