@@ -13,7 +13,7 @@ and runs every function next to its recompiled output under qemu-arm. Those are 
 get the same words, and if results and memory match.
 
 With two builds of the decompiler it also lists the functions that only the first one gets right, and fails
-if there are any.
+if there are any. With --strict, any function that is not the same makes it fail.
 """
 import argparse
 import collections
@@ -33,7 +33,7 @@ COMPILERS = {"gcc": ["arm-none-eabi-gcc", "-fno-common"], "clang": ["clang", "--
 CROSS = ["arm-none-eabi-gcc", "-mthumb", "-mfloat-abi=soft", "-ffreestanding", "-w"]
 # The original arithmetic wraps, addresses are just numbers, and memory has no types. The two halves of the
 # program are too far apart for a direct call.
-RECOMPILE = CROSS + ["-mcpu=cortex-m4", "-std=gnu17", "-O1", "-fno-builtin", "-mlong-calls", "-fwrapv", "-fno-strict-aliasing"]
+RECOMPILE = CROSS + ["-mcpu=cortex-m4", "-std=gnu17", "-O1", "-fno-builtin", "-mlong-calls", "-fwrapv", "-fno-strict-aliasing", "-fsigned-char", "-ffp-contract=off"]
 RUNNER = pathlib.Path(__file__).with_name("thumb_runner.c")
 
 PRELUDE = r"""
@@ -329,11 +329,13 @@ def main():
     parser.add_argument("--callers", action="store_true", help="also functions that call them, which show how many parameters there are")
     parser.add_argument("--plain", action="store_true", help="no numbers of 64 bits, structures, helpers or tail calls, and just one variadic function")
     parser.add_argument("--no-run", action="store_true", help="only count")
+    parser.add_argument("--strict", action="store_true", help="fail if any function of the last build is not the same")
     parser.add_argument("--verbose", action="store_true", help="list the calls and functions that are not right")
     parser.add_argument("-j", "--jobs", type=int, default=8)
     parser.add_argument("--keep", type=pathlib.Path, help="keep all files in this folder")
     args = parser.parse_args()
     if len(args.tool) > 2: parser.error("more than two builds")
+    if args.strict and args.no_run: parser.error("--strict needs the functions to run")
     # Functions that crash are expected here.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     corpus = Corpus(args.seed, args.count, args.plain, args.callers)
@@ -367,7 +369,12 @@ def main():
             worse = [key for key in new if old.get(key) == "same" and new[key] != "same"]
             better = [key for key in new if new[key] == "same" and old.get(key) != "same"]
             print(f"{len(better)} functions became right, {len(worse)} wrong" + "".join(f"\n   {base} {name}: {new[base, name]}" for base, name in worse))
-            return 1 if worse else 0
+            if worse: return 1
+        if args.strict:
+            wrong = {key: what for key, what in outcomes[-1].items() if what != "same"}
+            for (base, name), what in sorted(wrong.items()): print(f"   {base} {name}: {what}")
+            # Nothing at all would look just as good.
+            return 1 if wrong or not outcomes[-1] else 0
     return 0
 
 

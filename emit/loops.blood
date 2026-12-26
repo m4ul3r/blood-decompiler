@@ -47,7 +47,7 @@ priv fn rotated(mut f: ir.Func, flow: Flow, index: u64) -> Option<Rotated> {
     let test_node = cond
     let on_yes = yes == header
     let exit = if on_yes { no } else { yes }
-    if exit == header || flow.loops[index].body[exit] { return .None }
+    if exit == header || flow.has(index, exit) { return .None }
     let stay = if on_yes { f.resolve(test_node) } else { f.negate(test_node) }
     .Some(Rotated { index, header, latch, entry, exit, stay })
 }
@@ -194,19 +194,37 @@ priv struct Carrier {
     /// Loads and calls that the loop makes, and those loads after which its last block writes nothing.
     made: Set<u32>
     last: Set<u32>
+    /// Loads that have a statement. The others are part of a test, after an `&&` or `||`, and read memory there.
+    placed: Set<u32>
     /// What each value becomes.
     known: Map<u32, u32>
-    /// Loads that the new block needs.
+    /// Loads that the new block needs, and those that its test has inside.
     loads: Vec<u32>
+    inner: Set<u32>
     takes_loads: bool
 }
 
 priv fn Carrier.new(f: ir.Func, flow: Flow, r: Rotated) -> Carrier {
-    let c = Carrier { body: flow.loops[r.index].body.clone(), header: r.header, latch: r.latch, made: Set.new(), last: Set.new(), known: Map.new(), loads: [], takes_loads: false }
+    let c = Carrier { body: flow.blocks_of(r.index), header: r.header, latch: r.latch, made: Set.new(), last: Set.new(), placed: Set.new(), known: Map.new(), loads: [], inner: Set.new(), takes_loads: false }
     for b in 0..f.blocks.len() {
-        if !c.body[b] { continue }
         for s in f.blocks[b].stmts {
-            match s { .Load(id) | .Call(id) => { c.made.insert(f.resolve(id)) }, _ => () }
+            match s {
+                .Load(id) => { c.placed.insert(f.resolve(id)); if c.body[b] { c.made.insert(f.resolve(id)) } }
+                .Call(id) => if c.body[b] { c.made.insert(f.resolve(id)) }
+                _ => ()
+            }
+        }
+    }
+    // The test of the last block comes first, so that what it has in common with others is found there.
+    let seen: Set<u32> = Set.new()
+    for k in 0..=f.blocks.len() {
+        let b = if k == 0 { r.latch.to_u64() } else { k - 1 }
+        if !c.body[b] { continue }
+        let .Branch { cond, .. } = f.blocks[b].end else { continue }
+        for id in c.parts_of(f, cond, mut seen) {
+            if f.nodes[id].op != .Load || c.placed.contains(id) { continue }
+            c.made.insert(id)
+            if k == 0 { c.last.insert(id) }
         }
     }
     let count = f.blocks[r.latch].stmts.len()
@@ -220,9 +238,23 @@ priv fn Carrier.new(f: ir.Func, flow: Flow, r: Rotated) -> Carrier {
     c
 }
 
+/// What `id` is computed from, as `Func.parts_of`, and what the loads without a statement in it get their addresses from.
+/// Only what is not in `seen` yet, which has all of it afterwards.
+priv fn Carrier.parts_of(c: Carrier, f: ir.Func, id: u32, mut seen: Set<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let work: Vec<u32> = [f.resolve(id)]
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        out.push(at)
+        let n = f.nodes[at]
+        if n.op.is_pure() { work.append_move(f.operands(at)) } else if n.op == .Load && !c.placed.contains(at) { work.push(f.resolve(n.a)) }
+    }
+    out
+}
+
 /// Whether the loop computes `id`.
 priv fn Carrier.is_inside(c: Carrier, f: ir.Func, id: u32) -> bool {
-    for at in f.parts_of(id) {
+    for at in c.parts_of(f, id, mut Set.new()) {
         let n = f.nodes[at]
         match n.op {
             .Phi => if c.body[f.phis[n.imm].block] { return true }
@@ -250,11 +282,13 @@ priv fn Carrier.carry(mut c: Carrier, mut f: ir.Func, id: u32) -> Option<u32> {
             f.bin(.Sub, n.bits, at, next.b)
         }
         .Load => {
-            if !c.made.contains(at) { return .Some(at) }
-            if !c.takes_loads || !c.last.contains(at) { return .None }
+            if !c.is_inside(f, at) { return .Some(at) }
+            let is_made = c.made.contains(at)
+            if is_made && (!c.takes_loads || !c.last.contains(at)) { return .None }
             let addr = c.carry(mut f, n.a)?
             let new = f.load(addr, n.bits)
-            c.loads.push(new)
+            // One in a test stays there, and only its address changes.
+            if c.placed.contains(at) { c.loads.push(new) } else if is_made { c.inner.insert(new) }
             new
         }
         .Call => if c.made.contains(at) { return .None } else { at }
@@ -295,6 +329,18 @@ priv fn at_entry(mut f: ir.Func, header: u32, entry: u32, id: u32, mut known: Ma
     out
 }
 
+/// Whether the test `id` in the new block reads memory by itself when control first gets there.
+priv fn Carrier.reads_first(c: Carrier, mut f: ir.Func, r: Rotated, id: u32, mut known: Map<u32, u32>) -> bool {
+    let n = f.node(id)
+    if n.op == .LogicalAnd || n.op == .LogicalOr {
+        if c.reads_first(mut f, r, n.a, mut known) { return true }
+        let begins = at_entry(mut f, r.header, r.entry, n.a, mut known)
+        return !f.is_const(begins, if n.op == .LogicalOr { 1 } else { 0 }) && c.reads_first(mut f, r, n.b, mut known)
+    }
+    for at in f.parts_of(id) { if c.inner.contains(at) { return true } }
+    false
+}
+
 /// The most operations in a test that moves to the top of its loop.
 priv const LONGEST_MOVED_TEST: u64 = 16
 
@@ -329,7 +375,7 @@ priv fn test_first(mut f: ir.Func, flow: Flow, r: Rotated) -> bool {
     }
     let spare = if guard is .Some((block, on_yes)) { spare_guard(mut f, r, mut c, block, on_yes, begins, handed, mut first) } else { Option<Spare>.None }
     // With the old test still there, memory would be read once more than before.
-    if !c.loads.is_empty() && spare is .None { return false }
+    if spare is .None && (!c.loads.is_empty() || c.reads_first(mut f, r, stay, mut first)) { return false }
     if is_alone { for b in after { if flow.dominates(r.exit, b) { let _ = c.rewrite(mut f, b, true) } } }
     // The new block takes over the phis.
     let top = f.blocks.len().to_u32()
@@ -376,7 +422,7 @@ priv fn blocks_after(f: ir.Func, flow: Flow, r: Rotated) -> Vec<u32> {
     let work: Vec<u32> = [r.exit]
     let seen: Set<u32> = Set.new()
     while (try work.pop()).ok() is .Some(b) {
-        if flow.loops[r.index].body[b] || !flow.dominates(r.header, b) || !seen.insert(b) { continue }
+        if flow.has(r.index, b) || !flow.dominates(r.header, b) || !seen.insert(b) { continue }
         out.push(b)
         for to in f.blocks[b].end.targets() { work.push(to) }
     }
@@ -432,6 +478,7 @@ priv fn Carrier.rewrite(mut c: Carrier, mut f: ir.Func, b: u32, apply: bool) -> 
                 let call = f.nodes[id].imm
                 for k in 0..f.calls[call].args.len() { let a = c.moved(mut f, f.calls[call].args[k]); f.calls[call].args[k] = a }
                 for k in 0..f.calls[call].floats.len() { let a = c.moved(mut f, f.calls[call].floats[k]); f.calls[call].floats[k] = a }
+                for k in 0..f.calls[call].extra.len() { let a = c.moved(mut f, f.calls[call].extra[k]); f.calls[call].extra[k] = a }
                 if f.calls[call].callee is .Pointer(p) { let target = c.moved(mut f, p); f.calls[call].callee = .Pointer(target) }
             }
             .Store { addr, value } => { let a = c.moved(mut f, addr); let v = c.moved(mut f, value); f.blocks[b].stmts[i] = .Store { addr: a, value: v } }
@@ -478,8 +525,9 @@ priv fn guard_of(f: ir.Func, r: Rotated) -> Option<(u32, bool)> {
 /// Whether `block` does nothing. Loads that nothing needs do not count.
 priv fn is_empty(f: ir.Func, block: u32) -> bool {
     if f.blocks[block].stmts.is_empty() { return true }
+    for s in f.blocks[block].stmts { if !(s is .Load(_)) { return false } }
     let live = f.live()
-    for s in f.blocks[block].stmts { if !(s is .Load(id) && !live[f.resolve(id)]) { return false } }
+    for s in f.blocks[block].stmts { if s is .Load(id) && live[f.resolve(id)] { return false } }
     true
 }
 
@@ -504,11 +552,14 @@ priv fn spare_guard(mut f: ir.Func, r: Rotated, mut c: Carrier, guard: u32, on_y
     let to = around
     if to != r.exit && f.blocks[to].end is .Jump(next) && next == r.exit && f.blocks[to].preds.len() == 1 && is_empty(f, to) { last = to; to = r.exit }
     if to == r.exit {
-        let live = f.live()
         let direct = f.incoming(last, to)
         if direct.len() != handed.len() { return .None }
+        let live: Vec<bool> = []
         for k in 0..direct.len() {
-            if live[f.phis[direct[k].0].node] && !same(f, direct[k].1, at_entry(mut f, r.header, r.entry, handed[k].1, mut first), false, 0) { return .None }
+            if same(f, direct[k].1, at_entry(mut f, r.header, r.entry, handed[k].1, mut first), false, 0) { continue }
+            // It takes the whole function to find this out.
+            if live.is_empty() { live = f.live() }
+            if live[f.phis[direct[k].0].node] { return .None }
         }
         return .Some(Spare { guard, into, around, last })
     }
@@ -568,7 +619,7 @@ priv fn index_elements(mut f: ir.Func, flow: Flow, mut r: Rotated) -> bool {
         else if a == phi && f.as_const(b) is .Some(k) { tested = .Some(walk); end = f.constant(n.bits, k.wrapping_add(step)) }
     }
     let .Some(main) = tested else { return false }
-    let body: view Vec<bool> = flow.loops[r.index].body
+    let body = flow.blocks_of(r.index)
     let facts = facts_at(mut f, flow, r.entry, r.header)
     let bits = f.nodes[main.phi].bits
     if main.step == 1 && f.is_const(main.start, 0) {

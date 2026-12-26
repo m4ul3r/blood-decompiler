@@ -26,13 +26,83 @@ pub fn Lifter.place(mut l: Lifter, i: x86.Insn, m: x86.Mem) -> u32 {
 
 /// Reads memory, folding constants the program cannot change.
 pub fn Lifter.read_memory(mut l: Lifter, w: World, addr: u32, bits: u8) -> u32 {
-    if l.f.as_fixed(addr) is .Some(at) && w.read_only(at, bits) is .Some(value) {
-        // The program may ask whether a weak symbol exists.
-        if bits == w.convention.word && w.image.extern_at(value) is .Some(e) && e.is_weak { return l.f.intern(ir.Node { op: .Weak, bits, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: value }) }
-        if bits == w.convention.word && (w.image.relocations.pointers.contains(at) || w.image.may_point_to(value)) { return l.f.address(bits, value) }
-        return l.f.constant(bits, value)
-    }
+    if l.f.as_fixed(addr) is .Some(at) && l.constant_at(w, at, bits) is .Some(value) { return value }
     l.load(addr, bits)
+}
+
+/// What is at `at`, if the program cannot change it.
+fn Lifter.constant_at(mut l: Lifter, w: World, at: u64, bits: u8) -> Option<u32> {
+    let value = w.read_only(at, bits)?
+    l.rely_on(w, at)
+    // The program may ask whether a weak symbol exists.
+    if bits == w.convention.word && w.image.extern_at(value) is .Some(e) && e.is_weak { return .Some(l.f.intern(ir.Node { op: .Weak, bits, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: value })) }
+    if bits == w.convention.word && (w.image.relocations.pointers.contains(at) || w.image.may_point_to(value)) { return .Some(l.f.address(bits, value)) }
+    .Some(l.f.constant(bits, value))
+}
+
+/// What `bsf` or `bsr` leaves for the source `a`. If that is zero, as `empty` says, the register stays as it was. Clang
+/// and rustc put the answer for zero there first, while GCC tests for zero itself.
+priv fn Lifter.kept_without_bits(mut l: Lifter, w: World, i: x86.Insn, a: u32, empty: u32, found: u32) -> u32 {
+    let known = l.f.known_at(l.block)
+    if l.f.is_set(known, a) { return found }
+    let .Reg(r) = i.operands[0] else { return found }
+    let held = l.read_in(l.block, r.num.to_u32())
+    // GCC and Clang use `bsr` for `__builtin_clz(x)`, whose result for zero is undefined in C. Then whatever the register
+    // had is just left over. To trace that to a caller or a call would make parameters and results of what nobody passes
+    // on, and C says the same about it: the result for zero is unknown.
+    if l.is_unset(held) || !l.origin_of(held, r.num.to_u64()).0 { return found }
+    // The upper half only matters if there is something. Some older processors clear it.
+    let size = if r.size == 4 && (l.f.possible_bits(held, 6) >> 32) != 0 { l.convention.word } else { r.size * 8 }
+    let old = l.f.trunc(size, held)
+    let found = l.f.zext(size, found)
+    if l.f.as_const(empty) is .Some(_) { return l.f.select(empty, old, found) }
+    // Elsewhere, the same question may be open.
+    let asked = l.f.fresh(l.f.node(empty))
+    l.scans.insert(asked, Scan { block: l.block, source: a, empty, held, register: r.num.to_u64(), is_new: l.unread[r.num] })
+    l.f.select(asked, old, found)
+}
+
+/// Decides for each bit scan whether what the register had before can be left. In a loop, what leads back to its start
+/// only shows once all of it is lifted.
+fn Lifter.decide_scans(mut l: Lifter, w: World) {
+    for asked in l.scans.keys_view().to_vec() {
+        let s = l.scans.get_cloned(asked) ?? continue
+        let (is_here, has_number) = l.origin_of(s.held, s.register)
+        // For reading, something that the code computed only counts if nothing else has looked at it in this block. A number
+        // always does: nothing else would have put it there.
+        let counts = is_here && (w.is_exact || s.is_new || has_number)
+        let answer = if !counts || l.f.is_set_in(s.block, s.source, mut Set.new()) { l.f.constant(1, 0) } else { s.empty }
+        l.f.replace(asked, answer)
+    }
+}
+
+/// Whether the function itself has put `id` in register `own`, whatever way it came there, and whether some way has a
+/// number for it. While a loop is still being lifted, this only knows about the ways that are there already.
+priv fn Lifter.origin_of(l: Lifter, id: u32, own: u64) -> (bool, bool) {
+    let f = l.f
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    let has_number = false
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Undef | .Call | .CallExtra => return (false, false)
+            .Input if n.imm == own => return (false, false)
+            .Const | .Address => has_number = true
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Select => {
+                // What another bit scan leaves for zero is only there if the function has put it there.
+                let is_dropped = l.scans.contains(f.resolve(n.a)) || f.is_const(n.a, 0)
+                if !is_dropped { work.push(n.b) }
+                work.push(n.c)
+            }
+            .Zext | .Sext | .Trunc => work.push(n.a)
+            _ => ()
+        }
+    }
+    (true, has_number)
 }
 
 /// An immediate can name an address at word width. On x86-64, moving it to
@@ -165,7 +235,7 @@ priv fn Lifter.lift_shift(mut l: Lifter, w: World, i: x86.Insn, op: ir.Op) {
     let limit_node = l.f.constant(8, limit)
     let low = l.f.bin(.And, 8, raw, limit_node)
     if l.f.as_const(low) is .Some(n) {
-        if n == 0 { return }
+        if n == 0 { l.write_back(i, to); return }
         let count = l.f.constant(bits, if op == .Rol || op == .Ror { n % bits.to_u64() } else { n })
         let r = if n >= bits.to_u64() && (op == .Shl || op == .Shr) { l.f.constant(bits, 0) } else { l.f.bin(op, bits, a, count) }
         l.put(i, to, r)
@@ -220,6 +290,12 @@ priv fn Lifter.lift_shift(mut l: Lifter, w: World, i: x86.Insn, op: ir.Op) {
     l.keep_flags_if(nothing, old)
 }
 
+/// A shift by no places leaves the operand and the flags alone. But it writes the operand all the same, and writing 32
+/// bits of a register clears the rest of it.
+priv fn Lifter.write_back(mut l: Lifter, i: x86.Insn, to: x86.Operand) {
+    if to is .Reg(r) && r.size == 4 && l.convention.word == 64 { let value = l.reg(r); l.put(i, to, value) }
+}
+
 /// A rotation changes only carry, which is the bit that went around last, and overflow, which is defined
 /// for one place.
 priv fn Lifter.flags_of_rotation(mut l: Lifter, bits: u8, r: u32, left: bool, by_one: bool) {
@@ -239,6 +315,13 @@ priv fn Lifter.flags_of_rotation(mut l: Lifter, bits: u8, r: u32, left: bool, by
 fn Lifter.mix_flags(mut l: Lifter, carry: u32, overflow: u32) {
     let old = l.old_flags()
     let flags = l.f.flags_mix(carry, overflow, old)
+    l.set_flags(flags)
+}
+
+/// Sets only the carry, as `bt` does. The zero flag stays, and the others are undefined after it.
+fn Lifter.bit_flags(mut l: Lifter, carry: u32) {
+    let old = l.old_flags()
+    let flags = l.f.flags_with_bit(carry, old)
     l.set_flags(flags)
 }
 
@@ -291,7 +374,7 @@ priv fn Lifter.rotate_with_carry(mut l: Lifter, w: World, i: x86.Insn, left: boo
     let .Imm { value, .. } = i.operands[1] else { return false }
     let n = value.to_u64() & (if bits == 64 { 63 } else { 31 })
     if bits < 32 { n %= bits.to_u64() + 1 }
-    if n == 0 { return true }
+    if n == 0 { l.write_back(i, to); return true }
     let a = l.get(w, i, to)
     let old = l.carry()
     let carry = l.f.zext(bits, old)
@@ -425,7 +508,7 @@ priv fn Lifter.lift_bit(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool
     let bit = l.f.bin(.And, bits, shifted, one)
     let zero = l.f.constant(bits, 0)
     let carry = l.f.bin(.Ne, 1, bit, zero)
-    l.mix_flags(carry, ir.NONE)
+    l.bit_flags(carry)
     if name == "bt" { return true }
     let selected = l.f.bin(.Shl, bits, one, index)
     let r = match name {
@@ -457,6 +540,7 @@ priv fn Lifter.lift_string(mut l: Lifter, w: World, i: x86.Insn, name: str) -> b
         let known = if name == "movs" { l.known_number(count) } else { Option<u64>.None }
         if known is .Some(n) && l.copied.contains(i.addr) {
             // Every word of it is an argument.
+            if l.convention.style == .SystemV && frame_offset(l.f, di) is .Some(start) { l.filled.push((l.block, start, n * size.to_u64())) }
             for k in 0..n {
                 let offset = l.f.constant(word, k * size.to_u64())
                 let from = l.f.bin(.Add, word, si, offset)
@@ -556,7 +640,7 @@ pub fn Lifter.call_helper(mut l: Lifter, name: str, args: Vec<u32>) -> u32 {
     l.typed_helper(name, args, 64)
 }
 
-priv fn Lifter.typed_helper(mut l: Lifter, name: str, args: Vec<u32>, bits: u8) -> u32 {
+fn Lifter.typed_helper(mut l: Lifter, name: str, args: Vec<u32>, bits: u8) -> u32 {
     let index = l.f.calls.len()
     let node = l.f.fresh(ir.Node { op: .Call, bits, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: index })
     let helper = l.f.asms.len().to_u32()
@@ -592,16 +676,25 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
             // What a register is there for only shows after this: the value is for a call, which changes the register, or
             // the instruction is a short way to reserve some stack.
             let trails = l.trails[l.block]
+            let c = l.convention
+            let is_idle = to is .Reg(r) && r.class == .Gpr && !l.unread[r.num.to_u32()] && !c.is_preserved(r.num.to_u64()) && c.int_index(r.num.to_u64()).is_none()
             let v = l.get(w, i, to)
             l.trails[l.block] = trails
             let is_moved = l.moved.contains(v)
             l.push_stack(v)
             if !is_moved { l.moved.remove(v) }
+            if is_idle && frame_offset(l.f, l.read_in(l.block, x86.RSP.to_u32())) is .Some(at) { l.idle.insert(at, l.f.resolve(v)); l.refilled.remove(at) }
         }
         "pop" => {
+            let from = l.read(x86.RSP.to_u32())
             let v = l.pop_stack(bits)
-            // Any other value can also be somewhere else.
-            if l.f.node(v).op == .Load { l.popped.insert(v) }
+            // On i386, nothing keeps what is below the stack pointer. After `call next; next: pop %ebx`, the address of the
+            // code still is there, and would look like an argument.
+            if w.image.machine == .I386 { l.forget(from, bits) }
+            // Any other value can also be somewhere else, unless the function has not set it at all. Whether a phi is that shows
+            // at the end.
+            let op = l.f.node(v).op
+            if op == .Load || (l.convention.style == .Cdecl && (op == .Phi || op == .Input)) { l.popped.insert(v) }
             l.put(i, to, v)
         }
         "leave" => {
@@ -617,7 +710,10 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
             let b = l.get(w, i, from)
             let flags = l.f.flags_sub(a, b, ir.NONE)
             l.set_flags(flags)
-            if name == "cmp" { return true }
+            if name == "cmp" {
+                if to is .Reg(r) && r.class == .Gpr && r.num.to_u32() == l.convention.stack_pointer { l.compared_tops.push((a, i.addr)) }
+                return true
+            }
             if l.is_check(from, b) { l.put_check(i, bits); return true }
             let r = l.f.bin(.Sub, bits, a, b)
             l.put(i, to, r)
@@ -635,7 +731,8 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
             let flags = l.f.flags_logic(r)
             l.set_flags(flags)
             // `or [rsp], 0` only touches the page.
-            if name == "test" || (to is .Mem(_) && r == a) { return true }
+            if to is .Mem(m) && r == a && name != "test" { if m.base == x86.RSP { l.touched.push(a) }; return true }
+            if name == "test" { return true }
             if l.is_check(from, b) { l.put_check(i, bits); return true }
             l.put(i, to, r)
         }
@@ -686,7 +783,8 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
             let b = l.get(w, i, i.operands[2])
             let not = l.f.un(.Not, bits, a)
             let r = l.f.bin(.And, bits, b, not)
-            let flags = l.f.flags_logic(r)
+            let never = l.f.constant(1, 0)
+            let flags = l.f.flags_without(r, never, never, ir.NO_PARITY)
             l.set_flags(flags)
             l.put(i, to, r)
         }
@@ -698,7 +796,7 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
             let r = l.f.bin(if name == "blsmsk" { .Xor } else { .And }, bits, a, other)
             let carry = l.f.bin(if name == "blsi" { .Ne } else { .Eq }, 1, a, zero)
             let never = l.f.constant(1, 0)
-            let flags = l.f.flags_result(r, carry, never)
+            let flags = l.f.flags_without(r, carry, never, ir.NO_PARITY)
             l.set_flags(flags)
             l.put(i, to, r)
         }
@@ -717,7 +815,7 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
             let r = l.f.select(fits, kept, a)
             let carry = l.f.negate(fits)
             let never = l.f.constant(1, 0)
-            let flags = l.f.flags_result(r, carry, never)
+            let flags = l.f.flags_without(r, carry, never, ir.NO_PARITY)
             l.set_flags(flags)
             l.put(i, to, r)
         }
@@ -753,7 +851,8 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
             let how = l.f.zext(64, b)
             let whole = l.f.packed(name, wide, how, ir.NONE)
             let r = l.f.trunc(bits, whole)
-            if name == "bextr" { let flags = l.f.flags_logic(r); l.set_flags(flags) }
+            // It clears carry and overflow, and leaves sign and parity undefined.
+            if name == "bextr" { let never = l.f.constant(1, 0); let flags = l.f.flags_without(r, never, never, ir.NO_SIGN | ir.NO_PARITY); l.set_flags(flags) }
             l.put(i, to, r)
         }
         "crc32" => {
@@ -833,6 +932,7 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
                     let leading = l.f.bin(.Sub, bits, last, found)
                     l.f.select(empty, width, leading)
                 }
+                "bsf" | "bsr" => l.kept_without_bits(w, i, a, empty, found)
                 _ => found
             }
             if name == "popcnt" {
@@ -844,9 +944,10 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
                 l.put(i, to, r)
                 return true
             }
-            // `bsf` and `bsr` set the zero flag for a zero source; the counting forms set carry.
+            // `bsf` and `bsr` set the zero flag for a zero source; the counting forms set carry. Sign, parity and
+            // overflow are undefined after all four.
             let counts = name == "tzcnt" || name == "lzcnt"
-            let flags = l.f.flags_result(if counts { r } else { a }, if counts { empty } else { ir.NONE }, ir.NONE)
+            let flags = l.f.flags_without(if counts { r } else { a }, if counts { empty } else { ir.NONE }, ir.NONE, ir.NO_SIGN | ir.NO_PARITY)
             l.set_flags(flags)
             l.put(i, to, r)
         }
@@ -927,18 +1028,42 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
 /// More bytes than this below an array of variable length are another array.
 priv const MOST_ARGUMENT_ROOM: u64 = 512
 
-/// `and rsp, -32` and the like. How much that skips depends on the caller, but nothing is there to be found.
-/// Returns false if the stack pointer is not at a fixed place.
+/// `id` rounded down by `mask`, if that is another fixed place on the stack. Every function starts at a multiple of the
+/// alignment that the convention has. By how much more than that skips depends on the caller. That is fine for the
+/// stack pointer, because nothing is in between, and the memory for the function gets the same alignment. Any other
+/// address has to be computed when the program runs: it can be in the middle of an array.
+pub fn Lifter.rounded_place(mut l: Lifter, id: u32, mask: i64, is_stack_pointer: bool) -> Option<u32> {
+    let n = l.f.node(id)
+    if n.op != .Frame || mask >= 0 { return .None }
+    let (least, residue) = l.convention.alignment
+    if ~mask >= least.to_i64() {
+        if !is_stack_pointer { return .None }
+        if 0 - mask > l.alignment { l.alignment = 0 - mask }
+    }
+    if !is_stack_pointer { l.rounds_address = true }
+    .Some(l.f.frame(((n.imm.to_i64() + residue.to_i64()) & mask) - residue.to_i64()))
+}
+
+/// `and rsp, -32` and the like. Returns false if the stack pointer is not at a fixed place.
 pub fn Lifter.align_stack(mut l: Lifter, i: x86.Insn, before: u32) -> bool {
     let .Imm { value, .. } = i.operands[1] else { return false }
-    let n = l.f.node(before)
-    if n.op != .Frame || value >= 0 { return false }
-    let residue = l.convention.alignment.1.to_i64()
-    let aligned = l.f.frame(((n.imm.to_i64() + residue) & value) - residue)
+    let .Some(aligned) = l.rounded_place(before, value, true) else { return false }
     l.write(x86.RSP.to_u32(), aligned)
-    if 0 - value > l.alignment { l.alignment = 0 - value }
     l.lose_flags()
     true
+}
+
+/// Whether the stack pointer is a little below an array now because `lea` has put it there, given a register with the
+/// address of the array. That leaves room for arguments.
+pub fn Lifter.is_below_array(mut l: Lifter, i: x86.Insn, name: str) -> bool {
+    if name != "lea" { return false }
+    if i.operands[1] is .Mem(m) && m.base == x86.RSP { return false }
+    let now = l.read(l.convention.stack_pointer)
+    let n = l.f.node(now)
+    let .Some(by) = if n.op == .Add { l.f.as_const(n.b) } else { Option<u64>.None } else { return false }
+    if (0u64).wrapping_sub(by) & ir.mask(n.bits) > MOST_ARGUMENT_ROOM { return false }
+    for a in l.arrays { if l.f.resolve(a) == l.f.resolve(n.a) { return true } }
+    false
 }
 
 /// Makes sense of an instruction that moved the stack pointer from `before` by an amount that only
@@ -949,12 +1074,21 @@ pub fn Lifter.grow_stack(mut l: Lifter, before: u32, addr: u64) {
     // It may also be back at the last array, or where paths with and without one met.
     if n.op == .Frame || l.arrays.contains(now) || now == l.f.resolve(before) || (n.op == .Phi && l.f.phis[n.imm].variable == l.convention.stack_pointer) { return }
     if l.rooms.contains(addr) { return }
+    // Giving a fixed number of bytes back makes no array.
+    let (old, new) = (l.f.distance_below(before), l.f.distance_below(now))
+    let from = if old == 0 { before } else { l.f.node(before).a }
+    let to = if new == 0 { now } else { n.a }
+    if new < old && l.f.resolve(from) == l.f.resolve(to) { return }
     if n.op == .Phi { l.open_tops.push((now, addr)); return }
-    // Back to where it was before the first array, which the function kept on the stack.
-    if l.f.spilled(now) is .Some(top) && l.f.node(top).op == .Frame { l.write(l.convention.stack_pointer, top); return }
-    let size = l.f.bin(.Sub, l.convention.word, before, now)
+    // Back to where it was before an array, which the function kept on the stack.
+    if l.f.spilled(now) is .Some(top) && l.is_top(top) { l.write(l.convention.stack_pointer, top); return }
+    // Room for arguments that was not given back becomes a part of the array.
+    let start = if old > 0 && l.is_top(from) { from } else { before }
+    let size = l.f.bin(.Sub, l.convention.word, start, now)
     if l.f.reaches(size, now) || l.f.mentions_frame(size) { l.lost_stack.push(addr); return }
+    let is_foreign = l.f.is_foreign(now)
     let array = l.typed_helper("__builtin_alloca", [size], l.convention.word)
+    if is_foreign { l.foreign_tops.push(array) }
     l.arrays.push(array)
     if !l.moves_up(now) { l.lost_stack.push(addr) }
     // Copies of the new stack pointer are pointers to the array. Another path may make room for its
@@ -988,7 +1122,8 @@ priv fn Lifter.moves_up(mut l: Lifter, from: u32) -> bool {
 /// Whether `s` uses one of the `values`.
 priv fn ir.Func.mentions(f: ir.Func, s: ir.Stmt, values: Vec<bool>) -> bool {
     match s {
-        .Load(at) => values[f.resolve(f.node(at).a)]
+        // Something else can have taken the place of the load by now.
+        .Load(at) => f.forward[at] == at && f.nodes[at].op == .Load && values[f.resolve(f.nodes[at].a)]
         .Store { addr, value } => values[f.resolve(addr)] || values[f.resolve(value)]
         .Call(at) => f.reads_any(f.resolve(at), values)
         .Asm(_) => false
@@ -1013,7 +1148,7 @@ priv fn ir.Func.dependents(f: ir.Func, id: u32) -> Vec<bool> {
 }
 
 /// Whether the stack pointer can be at `id`: in the frame, at an array, or at either.
-priv fn Lifter.is_top(l: Lifter, id: u32) -> bool {
+fn Lifter.is_top(l: Lifter, id: u32) -> bool {
     let at = l.f.resolve(id)
     let n = l.f.nodes[at]
     if n.op == .Frame || (n.op == .Phi && l.f.phis[n.imm].variable == l.convention.stack_pointer) { return true }
@@ -1021,13 +1156,179 @@ priv fn Lifter.is_top(l: Lifter, id: u32) -> bool {
     false
 }
 
-/// Replaces the address of an array as the code computed it by the array.
-pub fn Lifter.settle(mut l: Lifter) {
-    let count: Map<u32, u64> = Map.new()
-    for (from, _, _) in l.grown { count.insert(from, (count.get_cloned(from) ?? 0) + 1) }
-    for (from, array, _) in l.grown.clone() { if count.get_cloned(from) == .Some(1) { l.f.replace(from, array) } }
+/// Replaces the address of an array as the code computed it by the array, and brings all to its simplest form. Loads of
+/// what the program cannot change can only show as such then: in a loop, an address is not known before the end of it.
+pub fn Lifter.settle(mut l: Lifter, w: World) {
+    // Equal addresses only show as such once everything is settled.
+    if l.grown.len() > 0 { l.find_arrays_again(); l.f.settle() }
+    let chosen: Vec<(u32, u32, u64)> = []
+    for (from, array, at) in l.grown {
+        if !l.f.is_behind(array, from) { continue }
+        // Another array can take the place of this one. What the code uses after that can be either.
+        let (is_only, is_shared) = (true, false)
+        for (same, other, _) in l.grown {
+            if other == array || l.f.resolve(same) != l.f.resolve(from) { continue }
+            is_only = false
+            if l.f.uses_around(from, other).1 { is_shared = true }
+        }
+        // Without any use, all of them would fit.
+        if is_only || (!is_shared && l.f.uses_around(from, array).1) { chosen.push((from, array, at)) }
+    }
+    for (from, array, at) in chosen {
+        if !l.f.rebase(from, array) { l.lost_stack.push(at) }
+        l.f.replace(from, array)
+    }
     l.f.settle()
     if l.f.settle_loads() { l.f.settle() }
+    while l.settle_constants(w) { l.f.settle() }
+}
+
+/// Compilers can keep the stack pointer from before an array in the frame, and also the size of the array, to compute its
+/// address again from there. Finds these sums.
+///
+/// Anything else that is read there may have changed: a structure can hold the address of a buffer next to it, and a
+/// function that gets the structure can put another one there.
+priv fn Lifter.find_arrays_again(mut l: Lifter) {
+    // The address of each, the stack pointer from before, and the size.
+    let known: Vec<(u32, u32, u32)> = []
+    for (from, _, at) in l.grown.clone() {
+        let n = l.f.node(from)
+        let size = l.f.distance_below(from)
+        if size > 0 { l.tops_before.push((l.f.resolve(n.a), at, size.to_u64())) }
+        if n.op != .Sub { continue }
+        known.push((l.f.resolve(from), l.f.kept_value(n.a), l.f.kept_value(n.b)))
+        l.tops_before.push((l.f.kept_value(n.a), at, 0))
+    }
+    if known.is_empty() { return }
+    let found: Vec<(u32, u32)> = []
+    for i in 0..l.f.nodes.len() {
+        let n = l.f.nodes[i]
+        if (n.op != .Add && n.op != .Sub) || n.bits != l.convention.word || l.f.forward[i] != i.to_u32() { continue }
+        if l.f.node(n.a).op != .Load && l.f.node(n.b).op != .Load { continue }
+        let (a, b) = (l.f.kept_value(n.a), l.f.kept_value(n.b))
+        for (from, before, size) in known {
+            let is_same = if n.op == .Sub { a == before && b == size } else { (a == before && l.f.is_minus(b, size)) || (b == before && l.f.is_minus(a, size)) }
+            if is_same { found.push((i.to_u32(), from)); break }
+        }
+    }
+    for (id, from) in found { l.f.replace(id, from) }
+}
+
+priv fn ir.Func.is_minus(f: ir.Func, id: u32, size: u32) -> bool { f.node(id).op == .Neg && f.kept_value(f.node(id).a) == size }
+
+/// What `id` stands for, also if the function has kept that on the stack in the meantime.
+priv fn ir.Func.kept_value(f: ir.Func, id: u32) -> u32 { f.resolve(f.spilled(id) ?? id) }
+
+/// If the stack pointer went down by a fixed number of bytes to `from`, code can also get to that `array` from where the
+/// stack pointer was before. Gives such places in the array their distance from its start. Returns false if code without
+/// the array uses one of them as well.
+priv fn ir.Func.rebase(mut f: ir.Func, from: u32, array: u32) -> bool {
+    let is_clear = true
+    let size = f.distance_below(from)
+    let before = f.resolve(f.node(from).a)
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        let below = f.distance_below(id)
+        if below <= 0 || below >= size || f.resolve(id) != id || f.resolve(f.nodes[i].a) != before { continue }
+        // Before there was the array, arguments of a call can have been in the same place.
+        let (is_before, is_after) = f.uses_around(id, array)
+        if is_before { if is_after { is_clear = false }; continue }
+        let inside = f.constant(f.word, (size - below).to_u64())
+        let place = f.bin(.Add, f.word, array, inside)
+        f.replace(id, place)
+    }
+    is_clear
+}
+
+/// Whether code that runs without the call `array`, or before it, uses `id`, and whether code after it does.
+priv fn ir.Func.uses_around(f: ir.Func, id: u32, array: u32) -> (bool, bool) {
+    let .Some((own, others)) = f.blocks_without(array) else { return (true, true) }
+    let users = f.computed_from(id)
+    let (is_before, is_after) = (false, false)
+    for b in 0..f.blocks.len() {
+        let is_without = others[b] || b == own.to_u64()
+        for s in f.blocks[b].stmts {
+            if b == own.to_u64() && s is .Call(call) && f.resolve(call) == f.resolve(array) { is_without = false; continue }
+            if f.mentions(s, users) { if is_without { is_before = true } else { is_after = true } }
+        }
+        if f.ends_with(b, users) { if others[b] { is_before = true } else { is_after = true } }
+    }
+    for i in 0..f.phis.len() {
+        if !f.phi_is_current(i) { continue }
+        let preds: view Vec<u32> = f.blocks[f.phis[i].block].preds
+        for k in 0..f.phis[i].args.len() { if users[f.resolve(f.phis[i].args[k])] { if others[preds[k]] { is_before = true } else { is_after = true } } }
+    }
+    (is_before, is_after)
+}
+
+/// How many bytes `id` is below the value that it adds a number to, or 0 if it does not add one.
+priv fn ir.Func.distance_below(f: ir.Func, id: u32) -> i64 {
+    let n = f.node(id)
+    if n.op != .Add { return 0 }
+    // Of the smallest number, there is no opposite.
+    if f.as_const(n.b) is .Some(k) && ir.signed(k, n.bits) > -(1i64 << 62) { -ir.signed(k, n.bits) } else { 0 }
+}
+
+/// Whether every way to something that uses the value `from` goes through the block with the call `array`. The same address
+/// can also belong to code that runs without the array.
+fn ir.Func.is_behind(f: ir.Func, array: u32, from: u32) -> bool {
+    let .Some((_, others)) = f.blocks_without(array) else { return false }
+    // Where paths meet, a value counts where it comes from.
+    let users = f.computed_from(from)
+    for b in 0..f.blocks.len() {
+        if !others[b] { continue }
+        for s in f.blocks[b].stmts { if f.mentions(s, users) { return false } }
+        if f.ends_with(b, users) { return false }
+    }
+    for i in 0..f.phis.len() {
+        if !f.phi_is_current(i) { continue }
+        let preds: view Vec<u32> = f.blocks[f.phis[i].block].preds
+        for k in 0..f.phis[i].args.len() { if others[preds[k]] && users[f.resolve(f.phis[i].args[k])] { return false } }
+    }
+    true
+}
+
+/// The block with the call `array`, and which ones run without it.
+priv fn ir.Func.blocks_without(f: ir.Func, array: u32) -> Option<(u32, Vec<bool>)> {
+    let own = ir.NONE
+    for b in 0..f.blocks.len() { for s in f.blocks[b].stmts { if s is .Call(id) && f.resolve(id) == f.resolve(array) { own = b.to_u32() } } }
+    if own == ir.NONE { return .None }
+    let others: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let work: Vec<u32> = if own == 0 { [] } else { [0] }
+    while (try work.pop()).ok() is .Some(b) {
+        if others[b] || b == own { continue }
+        others[b] = true
+        for to in f.blocks[b].end.targets() { work.push(to) }
+    }
+    .Some((own, others))
+}
+
+/// Whether the end of block `b` needs one of the `values`.
+priv fn ir.Func.ends_with(f: ir.Func, b: u64, values: Vec<bool>) -> bool {
+    let needed: Vec<u32> = match f.blocks[b].end {
+        .Branch { cond, .. } => [cond]
+        .Switch { value, .. } => [value]
+        .Return { value, float, high, rest } => [value, float, high, rest]
+        .Unknown(to) => [to]
+        _ => []
+    }
+    for id in needed { if id != ir.NONE && values[f.resolve(id)] { return true } }
+    false
+}
+
+/// Marks `id` and every value that is computed from it without one from another path.
+priv fn ir.Func.computed_from(f: ir.Func, id: u32) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    out[f.resolve(id)] = true
+    loop {
+        let changed = false
+        for i in 0..f.nodes.len() {
+            if out[i] || f.nodes[i].op == .Phi || f.forward[i] != i.to_u32() || !f.reads_any(i.to_u32(), out) { continue }
+            out[i] = true
+            changed = true
+        }
+        if !changed { return out }
+    }
 }
 
 /// Makes plain loads of those by `load32_if` and its relatives whose condition turned out to be constant.
@@ -1065,14 +1366,83 @@ priv fn ir.Func.settle_loads(mut f: ir.Func) -> bool {
 /// Notes where it is still not clear what the stack pointer is.
 pub fn Lifter.check_stack(mut l: Lifter) {
     for (top, at) in l.open_tops { if !l.is_top(top) { l.lost_stack.push(at) } }
-    if l.grown.len() == 0 { return }
+    // An array from `alloca` is not where a loop expects the stack pointer.
+    for (top, at) in l.compared_tops { if l.f.node(top).op != .Frame { l.lost_stack.push(at) } }
     let live = l.f.live()
+    for p in 0..l.f.phis.len() {
+        if !l.f.phi_is_current(p) || !live[l.f.phis[p].node] || l.f.phis[p].variable != l.convention.stack_pointer || !l.f.goes_down(p) { continue }
+        l.lost_stack.push(l.f.blocks[l.f.phis[p].block].addr)
+    }
+    if l.grown.len() == 0 { return }
     for (from, _, at) in l.grown.clone() { if live[from] && l.f.resolve(from) == from && !l.lost_stack.contains(at) { l.lost_stack.push(at) } }
+    for (before, at, size) in l.tops_before.clone() { if size > 0 && !l.lost_stack.contains(at) && l.f.indexes_below(live, before, size) { l.lost_stack.push(at) } }
+    // The function can also compute the address of an array again from what it has kept, in a way that does not show.
+    for i in 0..l.f.nodes.len() {
+        let n = l.f.nodes[i]
+        if !live[i] || (n.op != .Add && n.op != .Sub) || n.bits != l.convention.word || l.f.resolve(i.to_u32()) != i.to_u32() || l.f.as_const(n.b).is_some() { continue }
+        for (before, at, size) in l.tops_before.clone() {
+            if size > 0 || l.lost_stack.contains(at) { continue }
+            let is_first = l.f.may_hold(n.a, before) && (n.op == .Sub || l.f.may_be_negated(n.b))
+            if is_first || (n.op == .Add && l.f.may_hold(n.b, before) && l.f.may_be_negated(n.a)) { l.lost_stack.push(at) }
+        }
+    }
+}
+
+/// Whether the stack pointer is lower each time that a loop comes back to `p`, a phi of it.
+priv fn ir.Func.goes_down(f: ir.Func, p: u64) -> bool {
+    let own = f.resolve(f.phis[p].node)
+    let work: Vec<(u32, bool)> = [(a, false) for a in f.phis[p].args]
+    let seen: Set<(u32, bool)> = Set.new()
+    while (try work.pop()).ok() is .Some((raw, is_lower)) {
+        let at = f.resolve(raw)
+        if at == own { if is_lower { return true }; continue }
+        if !seen.insert((at, is_lower)) { continue }
+        let n = f.nodes[at]
+        if n.op == .Phi && f.phis[n.imm].variable == f.phis[p].variable { for a in f.phis[n.imm].args { work.push((a, is_lower)) } }
+        else if f.distance_below(at) > 0 { work.push((n.a, true)) }
+    }
+    false
+}
+
+/// Whether the function uses `before` with an index, less something up to `size`. That can be an element of the array that
+/// takes these `size` bytes below `before`, but also of what `before` points to.
+priv fn ir.Func.indexes_below(f: ir.Func, live: Vec<bool>, before: u32, size: u64) -> bool {
+    let top = f.resolve(before)
+    for i in 0..f.nodes.len() {
+        let below = f.distance_below(i.to_u32())
+        if !live[i] || f.forward[i] != i.to_u32() || below < LEAST_INDEXED || below > size.to_i64() { continue }
+        let sum = f.node(f.nodes[i].a)
+        if sum.op == .Add && (f.resolve(sum.a) == top || f.resolve(sum.b) == top) { return true }
+    }
+    false
+}
+
+/// Less than this below an index only is one of the elements before it.
+priv const LEAST_INDEXED: i64 = 16
+
+/// What the function stores where `id` loads from, if that is on the stack.
+priv fn ir.Func.stored_there(f: ir.Func, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = f.node(id)
+    if n.op != .Load || f.node(n.a).op != .Frame { return out }
+    let place = f.resolve(n.a)
+    for b in f.blocks { for s in b.stmts { if s is .Store { addr, value } && f.resolve(addr) == place { out.push(f.resolve(value)) } } }
+    out
+}
+
+priv fn ir.Func.may_hold(f: ir.Func, id: u32, value: u32) -> bool { f.stored_there(id).contains(f.resolve(value)) }
+
+priv fn ir.Func.may_be_negated(f: ir.Func, id: u32) -> bool {
+    if f.node(id).op == .Neg { return true }
+    for value in f.stored_there(id) { if f.node(value).op == .Neg { return true } }
+    false
 }
 
 /// Makes arrays of variable length larger where the function also uses the memory just below them,
 /// to leave arguments for calls. Returns how far below the frame it does so on paths without one.
-priv fn make_room_below(mut f: ir.Func, stack_pointer: u32) -> i64 {
+priv fn make_room_below(mut f: ir.Func, stack_pointer: u32, deepest: u64) -> i64 {
+    // Many steps can add up, and code that aligns the stack less has arrays among them.
+    let most = std.num.max(MOST_ARGUMENT_ROOM, deepest)
     let live = f.live()
     let room: Map<u32, u64> = Map.new()
     let lowest: i64 = 0
@@ -1081,7 +1451,7 @@ priv fn make_room_below(mut f: ir.Func, stack_pointer: u32) -> i64 {
         if !live[i] || f.resolve(i.to_u32()) != i.to_u32() || n.op != .Add { continue }
         let .Some(k) = f.as_const(n.b) else { continue }
         let below = (0u64).wrapping_sub(k) & ir.mask(n.bits)
-        if below == 0 || below > MOST_ARGUMENT_ROOM { continue }
+        if below == 0 || below > most { continue }
         let work: Vec<u32> = [f.resolve(n.a)]
         let seen: Set<u32> = Set.new()
         while (try work.pop()).ok() is .Some(at) {
@@ -1114,6 +1484,15 @@ priv fn make_room_below(mut f: ir.Func, stack_pointer: u32) -> i64 {
     lowest
 }
 
+/// Whether `addr` is in the room for calls that `make_room_below` has added to an array.
+fn ir.Func.is_room_below_array(f: ir.Func, addr: u32) -> bool {
+    let n = f.node(addr)
+    let (array, at) = if n.op == .Add && f.as_const(n.b) is .Some(k) { (f.resolve(n.a), k) } else { (f.resolve(addr), 0u64) }
+    if f.nodes[array].op != .Call { return false }
+    let size = f.array_size(array)
+    size != ir.NONE && f.node(size).op == .Add && f.as_const(f.node(size).b) is .Some(room) && at < room
+}
+
 /// Makes arrays of variable length larger by the room that their memory has below them.
 ///
 /// The lower end of the frame can have room for what calls take from the stack. When the stack pointer moves down for an
@@ -1134,6 +1513,8 @@ priv fn make_room_above(mut f: ir.Func) {
     for k in arrays {
         let array = f.resolve(f.calls[k].node)
         let room: u64 = 0
+        // Where the last of the places ends that can also be arguments.
+        let end: u64 = 0
         // Sums with the address of the array in them, and whether there is an index in the sum.
         let work: Vec<(u32, bool)> = [(array, false)]
         let seen: Set<u32> = Set.new()
@@ -1145,9 +1526,12 @@ priv fn make_room_above(mut f: ir.Func) {
                 // What is at a fixed place can also be an argument for a call.
                 let is_place = !has_index && !values.contains(u)
                 for by_whom in users[u] { if by_whom != ir.NONE && f.nodes[by_whom].op != .Load { is_place = false } }
-                if !is_place && by <= MOST_ARGUMENT_ROOM && by > room { room = by }
+                if by > MOST_ARGUMENT_ROOM { continue }
+                if is_place { if by + 8 > end { end = by + 8 } } else if by > room { room = by }
             }
         }
+        // If nothing but such places shows, some can be in the array, which starts anywhere below them.
+        if room == 0 { room = end }
         if room == 0 { continue }
         let more = f.constant(f.word, (room + 7) & ~7u64)
         let size = f.bin(.Add, f.word, f.calls[k].args[0], more)
@@ -1155,27 +1539,31 @@ priv fn make_room_above(mut f: ir.Func) {
     }
 }
 
-/// Compilers reserve whole pages first and the rest of an array after that. Makes one array of the two.
+/// Compilers reserve whole pages first, or steps of 64 KiB on ARM64, and the rest of an array after that. Makes one array
+/// of the two.
 priv fn merge_arrays(mut f: ir.Func) {
     let changed = false
     for b in 0..f.blocks.len() {
         for k in 0..f.blocks[b].stmts.len() {
+            // The second array can have been in this block, too.
+            if k >= f.blocks[b].stmts.len() { break }
             let id = if f.blocks[b].stmts[k] is .Call(call) { f.resolve(call) } else { continue }
             let pages = f.array_size(id)
             if pages == ir.NONE { continue }
             let n = f.node(pages)
-            let pages_mask = ir.mask(f.word) & ~0xfffu64
-            if n.op != .And || !f.is_const(n.b, pages_mask) { continue }
+            if n.op == .Zext { n = f.node(n.a) }
+            let .Some(kept) = if n.op == .And { f.as_const(n.b) } else { Option<u64>.None } else { continue }
             let .Some((block, at)) = f.next_array(b.to_u32(), k + 1) else { continue }
             let rest = if f.blocks[block].stmts[at] is .Call(call) { f.resolve(call) } else { continue }
             let size = f.array_size(rest)
-            let m = f.node(size)
-            if m.op == .Zext { m = f.node(m.a) }
-            let .Some(mask) = if m.op == .And { f.as_const(m.b) } else { Option<u64>.None } else { continue }
-            let low = f.trunc(m.bits, n.a)
-            if (mask >> 12) != 0 || low != f.resolve(m.a) { continue }
-            let both = f.constant(f.word, pages_mask | mask)
-            let whole = f.bin(.And, f.word, f.resolve(n.a), both)
+            let part = if f.node(size).op == .Zext { f.resolve(f.node(size).a) } else { size }
+            let m = f.node(part)
+            let mask = ir.mask(m.bits)
+            if m.op == .And && f.as_const(m.b) is .Some(low) { mask = low; part = f.resolve(m.a) }
+            if mask & kept != 0 || m.bits > n.bits || f.trunc(m.bits, n.a) != part { continue }
+            let both = f.constant(n.bits, kept | mask)
+            let whole = f.bin(.And, n.bits, f.resolve(n.a), both)
+            whole = f.zext(f.word, whole)
             let index = f.nodes[id].imm
             let array = f.fresh(f.nodes[id])
             f.calls[index].args[0] = whole
@@ -1189,6 +1577,40 @@ priv fn merge_arrays(mut f: ir.Func) {
         }
     }
     if changed { f.settle() }
+}
+
+/// Notes arrays that nothing uses although another one comes right after. The code takes the two for one. What takes a
+/// frame of fixed size off the stack is no array. It can look like one until all paths to it are known.
+pub fn Lifter.check_arrays(mut l: Lifter) {
+    if l.grown.len() == 0 { return }
+    let live = l.f.live()
+    let users = l.f.users(live)
+    for b in 0..l.f.blocks.len() {
+        let kept: Vec<ir.Stmt> = []
+        for s in l.f.blocks[b].stmts {
+            let is_end = s is .Call(id) && users[l.f.resolve(id)].len() == 0 && l.f.frees_stack(l.f.resolve(id))
+            if !is_end { kept.push(s) }
+        }
+        l.f.blocks[b].stmts = kept
+    }
+    for b in 0..l.f.blocks.len() {
+        for k in 0..l.f.blocks[b].stmts.len() {
+            let id = if l.f.blocks[b].stmts[k] is .Call(call) { l.f.resolve(call) } else { continue }
+            if l.f.array_size(id) == ir.NONE || users[id].len() > 0 || l.f.next_array(b.to_u32(), k + 1) is .None { continue }
+            for (_, array, at) in l.grown.clone() { if l.f.resolve(array) == id && !l.lost_stack.contains(at) { l.lost_stack.push(at) } }
+        }
+    }
+}
+
+/// Whether the call `id` is an array with a size below zero.
+priv fn ir.Func.frees_stack(mut f: ir.Func, id: u32) -> bool {
+    if f.node(id).op != .Call { return false }
+    let size = f.array_size(id)
+    if size == ir.NONE { return false }
+    // The difference of two places on the stack can still be a sum.
+    let n = f.node(size)
+    if n.op == .Add || n.op == .Sub { size = f.bin(n.op, n.bits, f.resolve(n.a), f.resolve(n.b)) }
+    f.as_const(size) is .Some(k) && ir.signed(k, f.word) < 0
 }
 
 /// The size of the array that the call `id` makes room for, or `ir.NONE` if it does something else.
@@ -1243,9 +1665,26 @@ fn Lifter.push_stack(mut l: Lifter, value: u32) {
     if l.f.node(new).op != .Frame { l.pushed.push((new, l.f.resolve(value))) }
 }
 
+/// The value of `bits` that the last statement stored at `at`, the top of the stack. As it is about to be popped, and
+/// nothing below the stack pointer lasts, the store goes away. `call next; pop ebx` gets the address of `next` like that.
+priv fn Lifter.just_pushed(mut l: Lifter, at: u32, bits: u8) -> Option<u32> {
+    if l.convention.red_zone != 0 { return .None }
+    let count = l.f.blocks[l.block].stmts.len()
+    if count == 0 { return .None }
+    let .Store { addr, value } = l.f.blocks[l.block].stmts[count - 1] else { return .None }
+    if l.f.resolve(addr) != l.f.resolve(at) || l.f.node(value).bits != bits { return .None }
+    l.f.blocks[l.block].stmts.truncate(count - 1)
+    let pushes = l.pushed.len()
+    if pushes > 0 && l.f.resolve(l.pushed[pushes - 1].0) == l.f.resolve(at) { l.pushed.truncate(pushes - 1) }
+    .Some(value)
+}
+
+/// Pushes `bits` for an instruction without a model.
+fn Lifter.push_unknown(mut l: Lifter, bits: u8) { let value = l.f.unknown(bits); l.push_stack(value) }
+
 fn Lifter.pop_stack(mut l: Lifter, bits: u8) -> u32 {
     let sp = l.read(x86.RSP.to_u32())
-    let value = l.load(sp, bits)
+    let value = l.just_pushed(sp, bits) ?? l.load(sp, bits)
     let bytes = l.f.constant(l.convention.word, bits.to_u64() / 8)
     let new = l.f.bin(.Add, l.convention.word, sp, bytes)
     l.write(x86.RSP.to_u32(), new)

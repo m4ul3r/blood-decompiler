@@ -57,15 +57,24 @@ struct registers { uint64_t whole[REGISTERS]; double real[REGISTERS]; uint64_t s
 // R0..R3 occupy two doublewords. D0..D7 also cover all sixteen single lanes.
 #define CORE_TYPES uint64_t, uint64_t
 #define CORE_VALUES(v) v[0], v[1]
-#else
+#elif !defined __i386__
 #define CORE_TYPES EIGHT(uint64_t)
 #define CORE_VALUES(v) EIGHT_OF(v, 0)
 #endif
+#ifdef __i386__
+// cdecl has everything on the stack, in words of four bytes.
+#define PARAMETERS EIGHT(uint64_t), EIGHT(uint64_t)
+#else
 #define PARAMETERS CORE_TYPES, EIGHT(double), EIGHT(uint64_t), EIGHT(uint64_t)
+#endif
 typedef uint64_t (*returns_whole)(PARAMETERS);
 typedef double (*returns_real)(PARAMETERS);
 typedef float (*returns_single)(PARAMETERS);
+#ifdef __i386__
+#define PASS(r) EIGHT_OF(r->stack, 0), EIGHT_OF(r->stack, 8)
+#else
 #define PASS(r) CORE_VALUES(r->whole), EIGHT_OF(r->real, 0), EIGHT_OF(r->stack, 0), EIGHT_OF(r->stack, 8)
+#endif
 
 // The child process tells its parent here what it was doing when it ended.
 enum version { NEITHER, ORIGINAL, REBUILT, DONE };
@@ -158,6 +167,11 @@ static void check_function(const struct function *f, uint32_t trials) {
         if (kind.class == 'b') memory += padded(kind.size) + 2 * SLACK;
 #ifdef __arm__
         slots[i] = arm32_slot(kind, &whole, &real, &on_stack);
+#elif defined __i386__
+        (void)whole, (void)real;
+        size_t width = kind.bits == 64 ? 8 : 4;
+        slots[i] = (struct slot){offsetof(struct registers, stack) + on_stack, width};
+        on_stack += width;
 #else
         size_t offset;
         if (kind.class == 'f' && real < REGISTERS) offset = offsetof(struct registers, real) + 8 * real++;
@@ -193,7 +207,7 @@ static size_t place_arguments(const struct function *f, const uint8_t *values, u
             memory += padded(kind.size) + 2 * SLACK;
         } else {
             memcpy(&value, values, 8);
-#ifdef __arm__
+#if defined __arm__ || defined __i386__
             // AAPCS32 extends narrow integral arguments to a full word.
             if (kind.class == 's' && kind.bits < 32 && (value & (1u << (kind.bits - 1))))
                 value |= UINT32_MAX << kind.bits;
@@ -216,11 +230,14 @@ static uint64_t call(void *function, struct kind result, const struct registers 
     progress->calls++;
     if (result.class == 'f' && result.bits == 32) {
         float real = ((returns_single)function)(PASS(r));
+        // Which "not a number" it is depends on the order of operands, which C leaves open.
+        if (real != real) real = __builtin_nanf("");
         uint32_t bits;
         memcpy(&bits, &real, sizeof bits);
         value = bits;
     } else if (result.class == 'f') {
         double real = ((returns_real)function)(PASS(r));
+        if (real != real) real = __builtin_nan("");
         memcpy(&value, &real, 8);
     } else value = ((returns_whole)function)(PASS(r));
     *text = 0;

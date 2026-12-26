@@ -1,0 +1,185 @@
+/// Arguments that 32-bit x86 code passes in registers. The convention has none, but compilers choose their own one for a
+/// function that nothing outside of the file can call: GCC and Clang put the first words into `eax`, `edx` and `ecx`.
+/// `regparm` and `fastcall` in the source do the same.
+///
+/// The code of the function shows it. By the convention, nothing meaningful is in these registers when it starts, so it
+/// would have no reason to look at them.
+namespace lift
+
+/// The addresses at which something apart from the calls in the code of `image` can call a function.
+fn callable_from_outside(image: elf.Image) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    if image.machine != .I386 { return out }
+    out.insert(image.entry)
+    for s in image.symbols { if s.is_exported { out.insert(s.addr) } }
+    image.relocations.pointers.for_each { _, to => { let _ = out.insert(to) } }
+    out
+}
+
+/// How the function at `addr` gets its arguments, as far as that is known by now.
+pub fn World.convention_of(w: World, addr: u64) -> abi.Convention {
+    if w.convention.style != .Cdecl { return w.convention }
+    if w.found.get_view(addr) is .Some(s) { w.convention.with_registers(s.registers) } else { w.convention }
+}
+
+/// The same for one that has just been lifted.
+fn World.own_convention(w: World, lifted: Lifted) -> abi.Convention { w.convention.with_registers(lifted.registers) }
+
+/// `new` with every register and every word on the stack that callers were told about in `old`. See `agreed`.
+fn agreed_registers(c: abi.Convention, old: abi.Signature, new: abi.Signature) -> abi.Signature {
+    let registers = old.registers | new.registers
+    let (before, now, all) = (c.with_registers(old.registers), c.with_registers(new.registers), c.with_registers(registers))
+    let params: Vec<abi.Kind> = []
+    for k in 0..all.int_count {
+        let r = all.ints[k].to_u64()
+        let kind: abi.Kind = .Int
+        if before.int_index(r) is .Some(i) && i < old.params.len() { kind = old.params[i] }
+        if now.int_index(r) is .Some(i) && i < new.params.len() { kind = new.params[i] }
+        params.push(kind)
+    }
+    for i in now.int_count..new.params.len() { params.push(new.params[i]) }
+    for i in before.int_count + (params.len() - all.int_count)..old.params.len() { params.push(old.params[i]) }
+    abi.Signature { params, registers, ..new.clone() }
+}
+
+/// The registers that the function takes arguments in, a bit for each.
+///
+/// Pushing any register is a short way to move the stack pointer. If the function then passes on the address of what it
+/// pushed, or calls something that shows no parameters, that looks like an argument that it hands on. A parameter too many
+/// does no harm, but not where others call the function, who do not know about it.
+fn World.registers_of(w: World, lifted: Lifted) -> u32 {
+    let f: view ir.Func = lifted.f
+    let entry = f.blocks[0].addr
+    if w.convention.style != .Cdecl || lifted.variadic.is_some() || w.declared.contains(entry) { return 0 }
+    let inputs: Vec<u32> = []
+    let live = f.live()
+    for i in 0..f.nodes.len() { if live[i] && f.nodes[i].op == .Input && f.nodes[i].imm < 3 && f.resolve(i.to_u32()) == i.to_u32() { inputs.push(i.to_u32()) } }
+    if inputs.is_empty() { return 0 }
+    let users = f.users(live)
+    let idle = idle_uses(f, users, w.outside.contains(entry))
+    let out: u32 = 0
+    for id in inputs { if w.has_purpose(f, lifted.slots, users, idle, id) { out |= 1u32 << f.nodes[id].imm.to_u32() } }
+    // Where others call the function, one too many would shift all parameters that it has. Without `eax`, only `fastcall` is
+    // left, so there has to be more than a push.
+    if out & 1 == 0 && w.outside.contains(entry) {
+        out = 0
+        for id in inputs { if w.has_purpose(f, lifted.slots, users, idle, id, true) { out |= 1u32 << f.nodes[id].imm.to_u32() } }
+    }
+    out | moved_to_result(w.convention, lifted)
+}
+
+/// The registers whose content some return finds in the one for results, although it has not been there from the start. A pop into that can also just move the stack pointer.
+priv fn moved_to_result(c: abi.Convention, lifted: Lifted) -> u32 {
+    let f: view ir.Func = lifted.f
+    let out: u32 = 0
+    let reachable = f.reachable()
+    let work: Vec<u32> = []
+    for b in 0..f.blocks.len() { if reachable[b] && f.blocks[b].end is .Return { value, .. } && value != ir.NONE { work.push(value) } }
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Input if n.imm < 3 && n.imm != c.result.to_u64() && !lifted.popped.contains(at) => out |= 1u32 << n.imm.to_u32()
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Select => { work.push(n.b); work.push(n.c) }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// The values that nothing but a return or a push needs that may only move the stack pointer. Others can call the function
+/// if it `has_others`.
+priv fn idle_uses(f: ir.Func, users: Vec<Vec<u32>>, has_others: bool) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    let real: Set<u32> = Set.new()
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            let .Store { addr, value } = s else { continue }
+            real.insert(f.resolve(addr))
+            let is_idle = (f.node(addr).op == .Frame || f.is_room_below_array(addr)) && (has_others || users[f.resolve(addr)].len() == 1)
+            if is_idle { out.insert(f.resolve(value)) } else { real.insert(f.resolve(value)) }
+        }
+        match f.blocks[b].end {
+            // Every register reaches a return with something in it.
+            .Return { value, float, high, rest } => for r in [value, float, high, rest] { if r != ir.NONE { out.insert(f.resolve(r)) } }
+            .Branch { cond, .. } => { let _ = real.insert(f.resolve(cond)) }
+            .Switch { value, .. } => { let _ = real.insert(f.resolve(value)) }
+            .Unknown(target) => { let _ = real.insert(f.resolve(target)) }
+            _ => ()
+        }
+    }
+    for id in f.consumed { let _ = real.insert(f.resolve(id)) }
+    out.retain { id => !real.contains(id) }
+    out
+}
+
+/// How many arguments of `call` show that a register has something in it. To move the stack pointer by two words, compilers
+/// push the same register twice before the others, and then it counts for nothing whatever the callee seems to take. More
+/// that was left over can come behind that.
+fn World.pushed_for(w: World, f: ir.Func, slots: Vec<Slot>, call: ir.Call) -> u64 {
+    let count = call.args.len()
+    if w.convention.style != .Cdecl { return count }
+    let first = count
+    while first > 0 && can_be_left(w.convention, f, slots, call.args[first - 1]) { first -= 1 }
+    for k in first + 1..count { if is_same(f, call.args[k], call.args[k - 1]) { return k - 1 } }
+    count
+}
+
+/// Whether two values are the same, also if paths that meet in one block have pushed a different one twice each.
+priv fn is_same(f: ir.Func, a: u32, b: u32) -> bool {
+    let first = f.node(a)
+    let second = f.node(b)
+    if f.resolve(a) == f.resolve(b) { return true }
+    if first.op != .Phi || second.op != .Phi { return false }
+    let p: view ir.Phi = f.phis[first.imm]
+    let q: view ir.Phi = f.phis[second.imm]
+    if p.block != q.block || p.args.len() != q.args.len() { return false }
+    for k in 0..p.args.len() { if f.resolve(p.args[k]) != f.resolve(q.args[k]) { return false } }
+    true
+}
+
+/// Whether `id` can be something that the function has not set: what it found in `eax`, `ecx` or `edx` when it started, or
+/// on its part of the stack.
+priv fn can_be_left(c: abi.Convention, f: ir.Func, slots: Vec<Slot>, id: u32) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        if n.op == .Undef || (n.op == .Input && n.imm < 3) { return true }
+        if n.op == .Input && n.imm >= SLOTS.to_u64() && slots[n.imm - SLOTS.to_u64()].offset < c.stack_start { return true }
+        if n.op == .Phi { for a in f.phis[n.imm].args { work.push(a) } }
+    }
+    false
+}
+
+/// Whether `value`, word `k` of what this block has on the stack for a call from `start` on, is a parameter that came in a
+/// register: nobody has set that, but something else for the call comes behind it. `sp` is the stack pointer.
+///
+/// Without that, it could be a push that only moves the stack pointer. If just this file calls the function, it counts all
+/// the same for a call through a pointer, where nothing else shows how many there are. Compilers push the same register again for more words.
+fn Lifter.hands_on_register(mut l: Lifter, w: World, callee: ir.Callee, sp: u32, start: i64, k: u64, value: u32) -> bool {
+    let c = l.convention
+    if c.style != .Cdecl || l.f.node(value).op != .Input || l.f.node(value).imm >= 3 { return false }
+    let is_own = callee is .Pointer(_) && !w.outside.contains(l.f.blocks[0].addr)
+    for more in k + 1..k + MOST_REGISTERS + 1 {
+        let at = start + (more * c.bytes()).to_i64()
+        if !l.outgoing.words.contains((l.block, at)) || (l.called_here && !l.rewritten.contains(at)) { return is_own }
+        // Looking leaves no trace.
+        let count = l.f.blocks[l.block].stmts.len()
+        let next = l.load(l.above(sp, more), c.word)
+        l.f.blocks[l.block].stmts.truncate(count)
+        if !l.is_unset(next) { return true }
+        if more == k + 1 && l.f.resolve(next) == l.f.resolve(value) { return false }
+    }
+    is_own
+}
+
+/// How many words can come in registers.
+priv const MOST_REGISTERS: u64 = 3

@@ -63,7 +63,7 @@ priv fn weight_of(f: ir.Func, id: u32, depth: u64) -> u64 {
     let n = f.node(id)
     if depth > 8 { return 8 }
     let own: u64 = match n.op {
-        .Const | .Address | .Input | .Phi | .Call | .CallExtra | .Undef | .Canary | .Weak => return 0
+        .Const | .Address | .Input | .Phi | .Call | .CallExtra | .Undef | .Unknown | .Canary | .Weak => return 0
         .Frame => return 0
         .Zext | .Sext | .Trunc => 0
         _ => 1
@@ -76,18 +76,21 @@ priv fn weight_of(f: ir.Func, id: u32, depth: u64) -> u64 {
 priv struct Planner {
     /// Calls with a used result besides the one in `rax`.
     has_extras: Set<u32>
-    /// The blocks where each division that could trap is computed.
+    /// The blocks where each value is computed that `ir.Func.may_trap`.
     traps: Map<u32, Vec<u32>>
     sites: Vec<Vec<Site>>
     /// Where each load or call stands in program order.
     stands: Vec<Point>
-    /// Some load has no place of its own, because a folded `&&` guards it.
-    has_guarded: bool
+    /// What has something in it that `risks_in` has to look at: a value that may trap, or a load without a place of its own,
+    /// because a folded `&&` guards it.
+    has_risks: Vec<bool>
     /// Where each value is evaluated.
     evaluated: Vec<Point>
     /// Values written more than once in the output.
     repeated: Vec<bool>
     named: Vec<bool>
+    /// How many operations the text of each value is inside of.
+    depth: Vec<u32>
     /// Values with a variable, users before operands.
     computed: Vec<(Point, u32)>
     /// Small values that an earlier attempt named without any gain.
@@ -105,12 +108,16 @@ priv struct Planner {
 /// chain of them would double with every link.
 priv const HEAVY: u64 = 24
 
+/// How many operations can be inside of each other. Nobody reads more than that, and whatever goes through the expression
+/// needs more of the stack for each.
+priv const DEEPEST: u32 = 64
+
 priv fn collect_sites(f: ir.Func, flow: Flow, live: Vec<bool>, inline_only: Set<u32>) -> Planner {
     let count = f.nodes.len()
     let p = Planner {
         has_extras: Set.new(), traps: Map.new(),
-        sites: [], stands: Vec.filled(count, NOWHERE), has_guarded: false, evaluated: Vec.filled(count, NOWHERE),
-        repeated: Vec.filled(count, false), named: Vec.filled(count, false), computed: [],
+        sites: [], stands: Vec.filled(count, NOWHERE), has_risks: Vec.filled(count, false), evaluated: Vec.filled(count, NOWHERE),
+        repeated: Vec.filled(count, false), named: Vec.filled(count, false), depth: Vec.filled(count, 0), computed: [],
         inline_only: inline_only.clone(), early: Set.new(), reads_local: Set.new(), is_stored: Set.new(), made_for: Map.new(), floating: find_floating(f, live),
     }
     for _ in 0..count { p.sites.push([]) }
@@ -152,7 +159,6 @@ priv fn collect_sites(f: ir.Func, flow: Flow, live: Vec<bool>, inline_only: Set<
         let id = i.to_u32()
         if !live[i] || f.resolve(id) != id { continue }
         let op = f.nodes[i].op
-        if op == .Load && p.stands[i].block == ir.NONE { p.has_guarded = true }
         if op == .Phi || op == .Call || op == .CallExtra { continue }
         for a in f.operands(id) { p.sites[a].push(.Inside(id)) }
     }
@@ -163,19 +169,24 @@ priv fn collect_sites(f: ir.Func, flow: Flow, live: Vec<bool>, inline_only: Set<
 priv fn users_first(f: ir.Func, live: Vec<bool>) -> Vec<u32> {
     let out: Vec<u32> = []
     let seen: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    // The nodes to go to, and those whose operands are all in `out` by then.
+    let work: Vec<(u32, bool)> = []
     for i in 0..f.nodes.len() {
-        if live[i] && f.resolve(i.to_u32()) == i.to_u32() { visit(f, i.to_u32(), mut seen, mut out) }
+        if !live[i] || f.resolve(i.to_u32()) != i.to_u32() { continue }
+        work.push((i.to_u32(), false))
+        while (try work.pop()).ok() is .Some((id, is_done)) {
+            if is_done { out.push(id); continue }
+            if seen[id] { continue }
+            seen[id] = true
+            work.push((id, true))
+            let op = f.nodes[id].op
+            if op == .Phi || op == .CallExtra { continue }
+            let parts = f.operands(id)
+            for k in 0..parts.len() { work.push((parts[parts.len() - 1 - k], false)) }
+        }
     }
     out.reverse()
     out
-}
-
-priv fn visit(f: ir.Func, id: u32, mut seen: Vec<bool>, mut out: Vec<u32>) {
-    if seen[id] { return }
-    seen[id] = true
-    let op = f.nodes[id].op
-    if op != .Phi && op != .Call && op != .CallExtra { for a in f.operands(id) { visit(f, a, mut seen, mut out) } }
-    out.push(id)
 }
 
 /// The latest point before every use in `points`.
@@ -250,18 +261,17 @@ priv fn call_can_move(f: ir.Func, p: Planner, live: Vec<bool>, id: u32, to: Poin
 
 /// The divisions in `id` that could be by zero when `block` computes them, although the program does
 /// not divide there. `.None` if something in it cannot be computed there at all, such as a load that a
-/// folded `&&` guards.
+/// folded `&&` guards, or what the processor may not have.
 priv fn Planner.risks_in(p: Planner, f: ir.Func, flow: Flow, id: u32, block: u32) -> Option<Vec<u32>> {
     let out: Vec<u32> = []
-    if f.traps.len() == 0 && !p.has_guarded { return .Some(out) }
     let work: Vec<u32> = [id]
     let seen: Set<u32> = Set.new()
     while (try work.pop()).ok() is .Some(raw) {
         if raw == ir.NONE { continue }
         let at = f.resolve(raw)
         let n = f.nodes[at]
-        if n.op == .Load && p.stands[at].block == ir.NONE { return .None }
-        if !n.op.is_pure() || n.op == .Const || !seen.insert(at) { continue }
+        if !p.has_risks[at] || !seen.insert(at) { continue }
+        if n.op == .Load { return .None }
         if f.may_trap(at) {
             let safe = false
             for b in p.traps.get_cloned(at) ?? [] { if flow.rank[b] != ir.NONE && flow.dominates(b, block) { safe = true } }
@@ -278,7 +288,7 @@ priv fn Planner.risks_in(p: Planner, f: ir.Func, flow: Flow, id: u32, block: u32
 
 /// The block before all loops around `block` that `id` does not depend on, if there are any.
 priv fn Planner.before_loops(p: Planner, f: ir.Func, flow: Flow, id: u32, block: u32) -> Option<u32> {
-    let around = [k for k in 0..flow.loops.len() if flow.loops[k].body[block]]
+    let around = flow.loops_around(block)
     if around.len() == 0 { return .None }
     let made_in: Vec<u32> = []
     let work: Vec<u32> = [id]
@@ -295,16 +305,13 @@ priv fn Planner.before_loops(p: Planner, f: ir.Func, flow: Flow, id: u32, block:
             _ => { work.push(n.a); work.push(n.b); work.push(n.c) }
         }
     }
-    let best = Option<u32>.None
-    let size: u64 = 0
+    // The outermost ones come first.
     for k in around {
         let inside = false
-        for b in made_in { if flow.loops[k].body[b] { inside = true } }
-        if inside || flow.loops[k].size <= size { continue }
-        size = flow.loops[k].size
-        best = .Some(flow.idom[flow.loops[k].header])
+        for b in made_in { if flow.has(k, b) { inside = true } }
+        if !inside { return .Some(flow.idom[flow.loops[k].header]) }
     }
-    best
+    .None
 }
 
 /// All places where the text for `id` ends up if it has no variable.
@@ -335,6 +342,9 @@ priv fn Planner.make_for_local(mut p: Planner, f: ir.Func, live: Vec<bool>, id: 
     true
 }
 
+/// Notes that the text of `id` is a part of that of `user`, unless that has a variable.
+priv fn Planner.nest(mut p: Planner, id: u32, user: u32) { if !p.named[user] && p.depth[user] >= p.depth[id] { p.depth[id] = p.depth[user] + 1 } }
+
 priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, id: u32) {
     let n = f.nodes[id]
     if n.op == .Phi || n.op == .Input || n.op == .CallExtra {
@@ -353,12 +363,14 @@ priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, 
         match s {
             .At(at) => {
                 points.push(at)
+                if at.index.to_u64() < f.blocks[at.block].stmts.len() && f.blocks[at.block].stmts[at.index] is .Call(raw) { p.nest(id, f.resolve(raw)) }
                 if at.index.to_u64() > f.blocks[at.block].stmts.len() { feeds_phi = true }
                 let is_address = at.index.to_u64() < f.blocks[at.block].stmts.len() && f.blocks[at.block].stmts[at.index] is .Store { addr, .. } && f.resolve(addr) == id
                 if !is_address { only_addresses = false }
             }
             .Inside(user) => {
                 points.push(p.evaluated[user])
+                p.nest(id, user)
                 if p.repeated[user] { repeated = true }
                 if f.nodes[user].op != .Load { only_addresses = false }
             }
@@ -366,7 +378,7 @@ priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, 
     }
     let at = before_all(f, flow, points)
     match n.op {
-        .Const | .Address | .Frame | .Canary | .Weak | .Undef => p.evaluated[id] = at
+        .Const | .Address | .Frame | .Canary | .Weak | .Undef | .Unknown => p.evaluated[id] = at
         // Two words fit no variable, so they are put together wherever they are used.
         .Pair => { p.evaluated[id] = at; p.repeated[id] = repeated }
         .Load => {
@@ -381,7 +393,7 @@ priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, 
             }
             if p.make_for_local(f, live, id, Point { index: from.index + 1, ..from }, false) { return }
             // A load that a folded `&&` guards has no place of its own and stays in the condition.
-            let stays = from.block != ir.NONE && (repeated || at.block != from.block || writes_between(f, live, .Some(f.place_of(id)), from, at))
+            let stays = from.block != ir.NONE && (repeated || p.depth[id] >= DEEPEST || at.block != from.block || writes_between(f, live, .Some(f.place_of(id)), from, at))
             p.named[id] = stays
             p.repeated[id] = repeated && !stays
             p.evaluated[id] = if stays { from } else { at }
@@ -389,7 +401,7 @@ priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, 
         .Call => {
             let from = p.stands[id]
             p.evaluated[id] = from
-            if !p.make_for_local(f, live, id, Point { index: from.index + 1, ..from }, false) { p.named[id] = p.has_extras.contains(id) || !call_can_move(f, p, live, id, at) }
+            if !p.make_for_local(f, live, id, Point { index: from.index + 1, ..from }, false) { p.named[id] = p.has_extras.contains(id) || p.depth[id] >= DEEPEST || !call_can_move(f, p, live, id, at) }
         }
         _ => {
             if p.make_for_local(f, live, id, at, false) { p.evaluated[id] = at; p.computed.push((at, id)); return }
@@ -397,7 +409,8 @@ priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, 
             // Without optimization, what is the same in two places is there twice in the source as well.
             let limit: u64 = if f.is_plain { HEAVY } else if feeds_phi && !p.inline_only.contains(id) { 1 } else if only_addresses { 8 } else { 3 }
             let several = p.sites[id].len() > 1 || repeated
-            if several && weight >= limit && p.risks_in(f, flow, id, at.block) is .Some(risks) && (risks.len() == 0 || weight >= HEAVY) {
+            let is_deep = p.depth[id] >= DEEPEST
+            if (is_deep || several && weight >= limit) && p.risks_in(f, flow, id, at.block) is .Some(risks) && (is_deep || risks.len() == 0 || weight >= HEAVY) {
                 p.named[id] = true
                 for r in risks { p.early.insert(r) }
                 if risks.len() == 0 && p.before_loops(f, flow, id, at.block) is .Some(block) && p.risks_in(f, flow, id, block) is .Some(more) && more.len() == 0 {
@@ -555,7 +568,15 @@ priv fn Plan.attempt(f: ir.Func, flow: Flow, inline_only: Set<u32>, known: Map<u
         while f.nodes[id].op == .Zext || f.nodes[id].op == .Trunc { id = f.resolve(f.nodes[id].a) }
         if f.may_trap(id) { p.traps.push_entry(id, block) }
     }
-    for id in users_first(f, live) { p.decide(f, flow, live, id) }
+    let order = users_first(f, live)
+    for k in 0..order.len() {
+        let id = order[order.len() - 1 - k]
+        let n = f.nodes[id]
+        let has_risks = if n.op == .Load { p.stands[id].block == ir.NONE } else { n.op.is_pure() && f.may_trap(id) }
+        if n.op.is_pure() { for a in f.operands(id) { if p.has_risks[a] { has_risks = true } } }
+        p.has_risks[id] = has_risks
+    }
+    for id in order { p.decide(f, flow, live, id) }
     let before: Map<Point, Vec<u32>> = Map.new()
     // Operands were decided after their users, and have to be computed first.
     p.computed.reverse()
@@ -613,8 +634,8 @@ priv struct Liveness {
     after: Vec<u64>
     /// The block and event that defines each named value.
     defined: Vec<Point>
-    /// The last event in a block that reads a value.
-    last_read: Map<Point, u32>
+    /// The values that each block reads, in order, with the last event that does so.
+    last_reads: Vec<Vec<(u32, u32)>>
 }
 
 priv fn Plan.events_of(p: Plan, f: ir.Func, block: u32) -> Vec<Event> {
@@ -671,7 +692,7 @@ priv fn Plan.events_of(p: Plan, f: ir.Func, block: u32) -> Vec<Event> {
 
 priv fn Plan.liveness(p: Plan, f: ir.Func, flow: Flow) -> Liveness {
     let count = f.nodes.len()
-    let l = Liveness { events: [], bit: Vec.filled(count, ir.NONE), words: 0, after: [], defined: Vec.filled(count, NOWHERE), last_read: Map.new() }
+    let l = Liveness { events: [], bit: Vec.filled(count, ir.NONE), words: 0, after: [], defined: Vec.filled(count, NOWHERE), last_reads: Vec.filled(f.blocks.len(), []) }
     for b in 0..f.blocks.len() { l.events.push(if flow.rank[b] != ir.NONE { p.events_of(f, b.to_u32()) } else { [] }) }
     let bits: u32 = 0
     for i in 0..count { if p.named[i] { l.bit[i] = bits; bits += 1 } }
@@ -683,18 +704,22 @@ priv fn Plan.liveness(p: Plan, f: ir.Func, flow: Flow) -> Liveness {
         if f.nodes[i].op == .Phi { l.defined[i] = Point { block: f.phis[f.nodes[i].imm].block, index: 0 } }
     }
     for b in flow.order {
+        let reads: Vec<(u32, u32)> = []
         for e in 0..l.events[b].len() {
             let here = Point { block: b, index: e.to_u32() }
             if l.events[b][e].writes != ir.NONE { l.defined[l.events[b][e].writes] = here }
-            for r in l.events[b][e].reads { l.last_read.insert(Point { block: b, index: r }, e.to_u32()) }
+            for r in l.events[b][e].reads { reads.push((r, e.to_u32())) }
         }
         // Values handed to the next block's phis are read after everything else.
         for to in f.blocks[b].end.targets() {
             for (phi, arg) in f.incoming(b, to) {
                 if !p.live[f.phis[phi].node] { continue }
-                for r in p.reads_of_use(f, arg) { l.last_read.insert(Point { block: b, index: r }, l.events[b].len().to_u32()) }
+                for r in p.reads_of_use(f, arg) { reads.push((r, l.events[b].len().to_u32())) }
             }
         }
+        reads.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { y.1.cmp(x.1) } }
+        reads.dedup_by { x, y => x.0 == y.0 }
+        l.last_reads[b] = reads
     }
     // What each block defines, and what it needs from before it.
     let defines: Vec<u64> = Vec.filled(l.after.len(), 0)
@@ -703,7 +728,9 @@ priv fn Plan.liveness(p: Plan, f: ir.Func, flow: Flow) -> Liveness {
         let block = l.defined[i].block
         if l.bit[i] != ir.NONE && block != ir.NONE { set_bit(mut defines, block.to_u64() * l.words, l.bit[i]) }
     }
-    for at in l.last_read.keys() { if l.bit[at.index] != ir.NONE && l.defined[at.index].block != at.block { set_bit(mut before, at.block.to_u64() * l.words, l.bit[at.index]) } }
+    for b in flow.order {
+        for (x, _) in l.last_reads[b] { if l.bit[x] != ir.NONE && l.defined[x].block != b { set_bit(mut before, b.to_u64() * l.words, l.bit[x]) } }
+    }
     loop {
         let changed = false
         for k in 0..flow.order.len() {
@@ -729,12 +756,97 @@ priv fn Liveness.needed_after(l: Liveness, x: u32, at: Point) -> bool {
     let d = l.defined[x]
     if d.block == at.block && d.index > at.index { return false }
     if l.bit[x] != ir.NONE && (l.after[at.block.to_u64() * l.words + l.bit[x].to_u64() / 64] >> (l.bit[x] % 64).to_u64()) & 1 != 0 { return true }
-    if l.last_read.get_cloned(Point { block: at.block, index: x }) is .Some(e) { e > at.index } else { false }
+    let reads: view Vec<(u32, u32)> = l.last_reads[at.block]
+    let low: u64 = 0
+    let high = reads.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if reads[middle].0 < x { low = middle + 1 } else { high = middle }
+    }
+    low < reads.len() && reads[low].0 == x && reads[low].1 > at.index
+}
+
+/// Whether some value of `a` and some value of `b` cannot have one variable.
+priv fn Liveness.clash(l: Liveness, a: Vec<u32>, b: Vec<u32>) -> bool {
+    for x in a { for y in b { if l.overlap(x, y) { return true } } }
+    false
 }
 
 priv fn Liveness.overlap(l: Liveness, x: u32, y: u32) -> bool {
     if l.defined[x] == l.defined[y] { return true }
     l.needed_after(x, l.defined[y]) || l.needed_after(y, l.defined[x])
+}
+
+/// From how many pairs of values on the tables of `Neighbors` are worth it.
+priv const FEW_PAIRS: u64 = 64
+
+/// Tells for many values at once that they can share a variable. All are sets of bits, with a row for each value.
+priv struct Neighbors {
+    /// The blocks that have others after them that need each value.
+    blocks: Vec<u64>
+    /// How many words a set of blocks takes.
+    words: u64
+    /// Where each value is read for the last time in a block.
+    reads: Vec<Vec<Point>>
+    /// The values that each block defines.
+    defines: Vec<Vec<u32>>
+}
+
+/// The values of a group and the blocks that define them.
+priv struct Crowd { values: Vec<u64>, blocks: Vec<u64> }
+
+priv fn has_bit(words: Vec<u64>, bit: u32) -> bool { bit != ir.NONE && (words[bit.to_u64() / 64] >> (bit % 64).to_u64()) & 1 != 0 }
+
+priv fn Liveness.neighbors(l: Liveness) -> Neighbors {
+    let words = (l.events.len() + 63) / 64
+    let n = Neighbors { blocks: Vec.filled(l.words * 64 * words, 0), words, reads: Vec.filled(l.bit.len(), []), defines: Vec.filled(l.events.len(), []) }
+    for x in 0..l.bit.len() { if l.bit[x] != ir.NONE && l.defined[x].block != ir.NONE { n.defines[l.defined[x].block].push(x.to_u32()) } }
+    for b in 0..l.events.len() {
+        for (x, last) in l.last_reads[b] { n.reads[x].push(Point { block: b.to_u32(), index: last }) }
+        for w in 0..l.words {
+            let left = l.after[b * l.words + w]
+            while left != 0 {
+                set_bit(mut n.blocks, (w * 64 + left.trailing_zeros()) * words, b.to_u32())
+                left = left & left.wrapping_sub(1)
+            }
+        }
+    }
+    n
+}
+
+priv fn Crowd.add(mut c: Crowd, l: Liveness, x: u32) {
+    set_bit(mut c.values, 0, l.bit[x])
+    set_bit(mut c.blocks, 0, l.defined[x].block)
+}
+
+priv fn Neighbors.crowd(n: Neighbors, l: Liveness, group: Vec<u32>) -> Crowd {
+    let c = Crowd { values: Vec.filled(l.words, 0), blocks: Vec.filled(n.words, 0) }
+    for x in group { c.add(l, x) }
+    c
+}
+
+/// Whether no value of `few` clashes with any of `c`. It can be wrong in one direction: some that do not clash count as
+/// if they did.
+priv fn Neighbors.is_apart(n: Neighbors, l: Liveness, c: Crowd, few: Vec<u32>) -> bool {
+    for y in few {
+        let at = l.defined[y]
+        let block = at.block.to_u64()
+        // Those that the same block defines, those that are needed where `y` gets its value, and those that get theirs
+        // while `y` is needed.
+        for x in n.defines[block] { if has_bit(c.values, l.bit[x]) && l.overlap(x, y) { return false } }
+        for w in 0..l.words { if c.values[w] & l.after[block * l.words + w] != 0 { return false } }
+        for (x, last) in l.last_reads[block] { if last > at.index && has_bit(c.values, l.bit[x]) { return false } }
+        for w in 0..n.words {
+            let both = c.blocks[w] & n.blocks[l.bit[y].to_u64() * n.words + w]
+            if w == block / 64 { both = both & ~(1u64 << (block % 64)) }
+            if both != 0 { return false }
+        }
+        for r in n.reads[y] {
+            if r.block == at.block || !has_bit(c.blocks, r.block) { continue }
+            for x in n.defines[r.block] { if has_bit(c.values, l.bit[x]) && r.index > l.defined[x].index { return false } }
+        }
+    }
+    true
 }
 
 /// Gives each named value a variable, and lets a phi share one with the values that flow into it. Those of the program
@@ -769,6 +881,8 @@ priv fn Plan.share_variables(mut p: Plan, f: ir.Func, flow: Flow, made_for: Map<
             groups.push([id])
         }
     }
+    let neighbors: Option<Neighbors> = .None
+    let crowds: Map<u32, Crowd> = Map.new()
     // Values that go around a loop matter most, so join those first.
     for around in [true, false] {
         for i in 0..f.phis.len() {
@@ -782,9 +896,21 @@ priv fn Plan.share_variables(mut p: Plan, f: ir.Func, flow: Flow, made_for: Map<
                 let into = p.variable[phi]
                 let from = p.variable[arg]
                 if into == from || from < own { continue }
-                let clash = false
-                for x in groups[into] { for y in groups[from] { if l.overlap(x, y) { clash = true } } }
-                if clash { continue }
+                let is_big = groups[into].len() * groups[from].len() > FEW_PAIRS
+                let (many, few) = if groups[into].len() > groups[from].len() { (into, from) } else { (from, into) }
+                if is_big {
+                    if neighbors is .None { neighbors = .Some(l.neighbors()) }
+                    let .Some(r) = neighbors else { continue }
+                    if !crowds.contains(many) { crowds.insert(many, r.crowd(l, groups[many])) }
+                    let is_apart = crowds.get_view(many) is .Some(c) && r.is_apart(l, c, groups[few])
+                    if !is_apart && l.clash(groups[into], groups[from]) { continue }
+                } else if l.clash(groups[into], groups[from]) { continue }
+                // The larger group may have its sets already.
+                let _ = crowds.remove(few)
+                if crowds.remove(many) is .Some(c) {
+                    for y in groups[few] { c.add(l, y) }
+                    crowds.insert(into, c)
+                }
                 let moved = std.mem.take(mut groups[from])
                 for y in moved { p.variable[y] = into; groups[into].push(y) }
             }

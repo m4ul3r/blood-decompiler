@@ -6,7 +6,7 @@ namespace elf
 pub struct Segment { pub addr: u64, pub size: u64, pub offset: u64, pub file_size: u64, pub writable: bool, pub executable: bool }
 
 /// A named section. Variables of the program can be in the ones that `holds_variables`.
-pub struct Section { pub name: str, pub addr: u64, pub size: u64, pub offset: u64, pub executable: bool, pub in_file: bool, pub holds_variables: bool }
+pub struct Section { pub name: str, pub addr: u64, pub size: u64, pub offset: u64, pub executable: bool, pub in_file: bool, pub holds_variables: bool, pub compressed: bool = false }
 
 /// Whether variables can be in the section called `name`. The others are for the loader, or for
 /// unwinding the stack.
@@ -14,6 +14,9 @@ priv fn is_for_variables(name: str) -> bool {
     for start in [".tdata", ".eh_frame", ".gcc_except_table", ".dynamic", ".dynsym", ".dynstr", ".got", ".init_array", ".fini_array", ".preinit_array", ".interp", ".note", ".gnu", ".rel", ".hash", ".ARM"] { if name.starts_with(start) { return false } }
     true
 }
+
+/// Whether the linker puts the addresses there that code reads for what may be somewhere else.
+pub fn Section.holds_slots(s: Section) -> bool { s.name == ".got" || s.name == ".got.plt" }
 
 /// What a name refers to.
 @derive(Copy, Eq)
@@ -27,8 +30,18 @@ pub struct Symbol { pub name: str, pub addr: u64, pub size: u64, pub kind: Symbo
 pub struct Indirect { pub name: str, pub resolver: u64, pub is_exported: bool }
 
 /// What each thread gets a copy of: `file_size` bytes from `addr`, followed by zeros up to `size`.
-/// `names` has the variables that other files may use, by their distance from the start.
-pub struct ThreadData { pub addr: u64, pub file_size: u64, pub size: u64, pub align: u64, pub names: Vec<(u64, str)> }
+/// `names` has the variables that other files may use: their distance from the start, and their size.
+pub struct ThreadData { pub addr: u64, pub file_size: u64, pub size: u64, pub align: u64, pub names: Vec<(u64, u64, str)> }
+
+/// Whether `s` has the start of what each thread gets.
+pub fn Image.is_thread_image(im: Image, s: Section) -> bool { im.thread_data is .Some(t) && s.in_file && s.addr >= t.addr && s.addr < t.addr + t.file_size }
+
+/// Whether the variable called `name` that each thread has a copy of is in this file. Those without a name are.
+pub fn Image.defines_for_threads(im: Image, name: str) -> bool {
+    if name.len() == 0 { return true }
+    if im.thread_data is .Some(t) { for (_, _, known) in t.names { if known == name { return true } } }
+    false
+}
 
 /// Where a function starts and ends, and its name if the file has one.
 pub struct Function {
@@ -58,11 +71,15 @@ pub struct Image {
     pub format: Format
     pub big_endian: bool
     pub microcontroller: bool = false
+    /// The other instruction set that some of the code is in, if the file says that there is one. See `other_code`.
+    pub other_code: str = ""
     /// O32 PIC code addresses its global offset table relative to this register value.
     pub global_pointer: u64
     /// File-only metadata must not contribute to code or variable ranges.
     pub debug_sections: Vec<Section>
     pub pdb_link: Option<PdbLink> = .None
+    /// The variable whose value guards the stack in Windows programs, or 0 if the file does not say.
+    pub cookie: u64 = 0
     /// Direct transfers seen during discovery. Keep the instruction address until function
     /// bounds have settled; selected-function recovery can then include its callers.
     pub transfers: Vec<(u64, u64)> = []
@@ -93,7 +110,8 @@ pub struct Image {
     /// Where the instruction set changes in 32-bit ARM code, or where data begins and ends. Each entry
     /// holds up to the next one. `Image.mode_at` looks things up here.
     pub modes: Vec<(u64, Mode)>
-    /// Functions of 32-bit ARM take numbers in registers of the floating-point unit, and not in general ones.
+    /// Functions of 32-bit ARM and MIPS32 take numbers in registers of the floating-point unit, and not in general ones.
+    /// On MIPS32, only those programs keep a number of 64 bits in two of these registers. See `Image.keeps_floats_in_pairs`.
     pub passes_floats: bool
     /// It starts on its own, rather than being loaded by another program.
     pub is_program: bool
@@ -125,7 +143,30 @@ priv const PT_INTERP: u32 = 3
 priv const PT_TLS: u32 = 7
 priv const PT_GNU_RELRO: u32 = 0x6474e552
 priv const ET_EXEC: u16 = 2
+priv const ET_DYN: u16 = 3
+priv const DT_FLAGS_1: u64 = 0x6fff_fffb
+priv const DF_1_PIE: u64 = 0x0800_0000
 priv const STT_TLS: u8 = 6
+priv const SHF_COMPRESSED: u64 = 0x800
+
+/// `.zdebug_` is how older tools name what they compressed.
+fn is_for_debugging(name: str) -> bool { name.starts_with(".debug_") || name.starts_with(".zdebug_") }
+
+/// Whether the dynamic table says that this is a program that can be anywhere. A static one needs no other program that
+/// loads it, and nothing else tells it from a library.
+priv fn is_marked_program(bytes: [u8], elf: binfmt.Elf64File, is_narrow: bool) -> bool {
+    let size: u64 = if is_narrow { 8 } else { 16 }
+    for p in elf.phdrs {
+        if p.p_type != binfmt.PT_DYNAMIC || !fits(bytes, p.p_offset, p.p_filesz) { continue }
+        for n in 0..p.p_filesz / size {
+            let at = p.p_offset + n * size
+            let tag = wide(bytes, at)
+            if tag == 0 { break }
+            if tag == DT_FLAGS_1 { return wide(bytes, at + size / 2) & DF_1_PIE != 0 }
+        }
+    }
+    false
+}
 
 /// Reads a linked image. The file header, not the filename, selects the reader.
 pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
@@ -133,7 +174,13 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     if binfmt.mach_magic(bytes) != .Other { return parse_macho(move bytes)? }
     let big_endian = is_big_endian(bytes)
     let is_narrow = is_narrow(bytes)
-    let .Some(elf) = if is_narrow { parse_elf32(bytes) } else { binfmt.parse_elf64(bytes) } else { fail Unsupported { reason: "not an ELF file, or a damaged one" } }
+    let read = if is_narrow { parse_elf32(bytes) } else { binfmt.parse_elf64(bytes) }
+    if read.is_none() {
+        // The loader does not look at the section headers, so they need not be right.
+        forget_sections(mut bytes, is_narrow)
+        read = if is_narrow { parse_elf32(bytes) } else { binfmt.parse_elf64(bytes) }
+    }
+    let .Some(elf) = read else { fail Unsupported { reason: "not an ELF file, or a damaged one" } }
     let kind = elf.ehdr.e_machine
     let machine: Machine = if !is_narrow && kind == binfmt.EM_X86_64 { .X86 }
         else if !is_narrow && kind == binfmt.EM_AARCH64 { .Arm64 }
@@ -144,12 +191,18 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     }
     if big_endian && machine != .Mips32 { fail Unsupported { reason: "only MIPS32 supports big-endian ELF" } }
     if elf.ehdr.e_type == binfmt.ET_REL { fail Unsupported { reason: "relocatable object files are not supported, link it first" } }
+    let made = Option<Outline>.None
+    if !describes_code(machine, bytes, elf) {
+        let o = outline(machine, bytes, elf)
+        elf.shdrs = o.headers.clone()
+        made = .Some(o)
+    }
     let segments: Vec<Segment> = []
     let relro: (u64, u64) = (0, 0)
     let thread_data = Option<ThreadData>.None
-    let thread_names: Vec<(u64, str)> = []
+    let thread_names: Vec<(u64, u64, str)> = []
     for s in elf.shdrs { if s.sh_type == SHT_DYNSYM { read_thread_names(machine, bytes, elf, s, mut thread_names) } }
-    let is_program = elf.ehdr.e_type == ET_EXEC
+    let is_program = elf.ehdr.e_type == ET_EXEC || is_marked_program(bytes, elf, is_narrow)
     for p in elf.phdrs {
         if p.p_type == PT_GNU_RELRO { relro = (p.p_vaddr, p.p_vaddr.wrapping_add(p.p_memsz)) }
         if p.p_type == PT_TLS { thread_data = .Some(ThreadData { addr: p.p_vaddr, file_size: p.p_filesz, size: p.p_memsz, align: p.p_align, names: thread_names.clone() }) }
@@ -167,10 +220,11 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     for i in 0..elf.shdrs.len() {
         let s = elf.shdrs[i]
         let in_file = s.sh_type != SHT_NOBITS && s.sh_offset <= bytes.len() && s.sh_size <= bytes.len() - s.sh_offset
-        let name = binfmt.section_name(bytes, elf, i) ?? ""
+        let name = if made is .Some(o) { o.names[i].clone() } else { binfmt.section_name(bytes, elf, i) ?? "" }
         if (s.sh_flags & SHF_ALLOC) == 0 {
-            if in_file && name.starts_with(".debug_") && s.sh_flags & 0x800 == 0 {
-                debug_sections.push(Section { name, addr: 0, size: s.sh_size, offset: s.sh_offset, executable: false, in_file: true, holds_variables: false })
+            if s.sh_type != SHT_NOBITS && is_for_debugging(name) {
+                let compressed = s.sh_flags & SHF_COMPRESSED != 0 || name.starts_with(".z")
+                debug_sections.push(Section { name, addr: 0, size: s.sh_size, offset: s.sh_offset, executable: false, in_file, holds_variables: false, compressed })
             }
             continue
         }
@@ -187,7 +241,7 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     let marks = Marks { modes: [], starts: [] }
     for k in 0..elf.shdrs.len() {
         let s = elf.shdrs[k]
-        if s.sh_type == SHT_SYMTAB || s.sh_type == SHT_DYNSYM { read_symbols(machine, bytes, elf, k, mut symbols, mut indirect, mut old, mut marks) }
+        if s.sh_type == SHT_SYMTAB || s.sh_type == SHT_DYNSYM { read_symbols(machine, bytes, elf, k, made.is_some(), mut symbols, mut indirect, mut old, mut marks) }
     }
     // Without a newer version, programs that ask for no version in particular get the old one.
     let current: Set<str> = Set.new()
@@ -212,17 +266,22 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
         note_hooks(mut marks, bytes, elf)
     }
     let attributes = attributes_of(bytes, elf)
-    // Firmware for a fixed place can start at zero.
-    let is_fixed = machine != .Arm32 || elf.ehdr.e_type == ET_EXEC
+    let code = code_ranges(segments, sections)
+    let is_fixed = has_fixed_place(machine, elf.ehdr.e_type, relocations, code)
     let image = Image {
         format: .Elf, big_endian, global_pointer: 0, debug_sections,
-        machine, entry, fixed: if is_fixed { fixed_range(segments, sections, machine == .Arm32) } else { (0, 0) }, modes: [], microcontroller: machine == .Arm32 && attributes.microcontroller, passes_floats: attributes.passes_floats || (machine == .Arm32 && elf.ehdr.e_flags & EF_ARM_HARD_FLOAT != 0), code: code_ranges(segments, sections), thread_data, is_program, segments, sections, symbols: [], indirect, by_addr: Map.new(), functions: [], relocations, sites: [], chains: [], pushes: [], stubs: Map.new(), relro, bytes,
+        machine, entry, fixed: if is_fixed { fixed_range(segments, sections, machine == .Arm32) } else { (0, 0) }, modes: [], microcontroller: machine == .Arm32 && attributes.microcontroller, passes_floats: attributes.passes_floats || (machine == .Arm32 && elf.ehdr.e_flags & EF_ARM_HARD_FLOAT != 0), code, thread_data, is_program, segments, sections, symbols: [], indirect, by_addr: Map.new(), functions: [], relocations, sites: [], chains: [], pushes: [], stubs: Map.new(), relro, bytes,
     }
+    if made is .Some(o) { image.find_linkage(o.tags, symbols) }
     match machine {
         .X86 | .I386 => image.find_stubs(mut symbols)
         .Arm64 => image.find_stubs_arm64(mut symbols)
         .Arm32 => find_stubs_arm32(mut image, mut symbols, mut marks)
-        .Mips32 => image.read_mips_got(elf, mut known)
+        .Mips32 => {
+            image.other_code = other_code(image.bytes) ?? ""
+            image.read_mips_got(elf, mut known)
+            image.find_stubs_mips(mut symbols)
+        }
     }
     image.index_symbols(move symbols)
     if machine == .Arm32 { find_modes(mut image, move marks, attributes) }
@@ -272,17 +331,24 @@ priv fn table_rows(bytes: [u8], s: binfmt.Shdr, width: u64) -> u64 {
 }
 
 /// The thread-local variables that this file defines for others.
-priv fn read_thread_names(machine: Machine, bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr, mut out: Vec<(u64, str)>) {
+priv fn read_thread_names(machine: Machine, bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr, mut out: Vec<(u64, u64, str)>) {
     if table.sh_link.to_u64() >= elf.shdrs.len() { return }
     let strings = elf.shdrs[table.sh_link]
     for i in 1..table_rows(bytes, table, row_size(machine)) {
         let row = read_row(machine, bytes, table.sh_offset + i * row_size(machine))
         if (row.info & 15) != STT_TLS || row.section == 0 { continue }
-        out.push((row.value, c_string(bytes, strings.sh_offset.wrapping_add(row.name.to_u64()), strings.sh_offset.wrapping_add(strings.sh_size))))
+        out.push((row.value, row.size, c_string(bytes, strings.sh_offset.wrapping_add(row.name.to_u64()), strings.sh_offset.wrapping_add(strings.sh_size))))
     }
 }
 
-priv fn read_symbols(machine: Machine, bytes: [u8], elf: binfmt.Elf64File, index: u64, mut out: Vec<Symbol>, mut indirect: Vec<Indirect>, mut old: Vec<(bool, u64)>, mut marks: Marks) {
+/// Whether a section with code has `addr`.
+priv fn is_code_section(elf: binfmt.Elf64File, addr: u64) -> bool {
+    for s in elf.shdrs { if s.sh_flags & SHF_EXECINSTR != 0 && addr >= s.sh_addr && addr - s.sh_addr < s.sh_size { return true } }
+    false
+}
+
+/// If the section headers are not from the file (`is_made`), the numbers of sections in the table mean others.
+priv fn read_symbols(machine: Machine, bytes: [u8], elf: binfmt.Elf64File, index: u64, is_made: bool, mut out: Vec<Symbol>, mut indirect: Vec<Indirect>, mut old: Vec<(bool, u64)>, mut marks: Marks) {
     let table = elf.shdrs[index]
     if table.sh_link.to_u64() >= elf.shdrs.len() { return }
     let versions = Option<binfmt.Shdr>.None
@@ -296,7 +362,7 @@ priv fn read_symbols(machine: Machine, bytes: [u8], elf: binfmt.Elf64File, index
         if section == 0 || info == 3 || info == 4 || info == STT_TLS { continue }
         let size = row.size
         // Data without a size is a mark that the linker left, such as `_edata`, and no variable.
-        let is_code = section.to_u64() < elf.shdrs.len() && (elf.shdrs[section.to_u64()].sh_flags & SHF_EXECINSTR) != 0
+        let is_code = if is_made { is_code_section(elf, row.value) } else { section.to_u64() < elf.shdrs.len() && (elf.shdrs[section.to_u64()].sh_flags & SHF_EXECINSTR) != 0 }
         if size == 0 && !is_code { continue }
         let name = c_string(bytes, strings.sh_offset.wrapping_add(row.name.to_u64()), strings.sh_offset.wrapping_add(strings.sh_size))
         if name.len() == 0 { continue }
@@ -310,6 +376,8 @@ priv fn read_symbols(machine: Machine, bytes: [u8], elf: binfmt.Elf64File, index
                 addr &= ~1u64
             }
         }
+        // The loader sets the lowest bit of such an address, too, so nothing takes it for that of MIPS32 code.
+        if machine == .Mips32 && info == 2 && row.other & STO_MIPS_DENSE != 0 { addr |= 1 }
         if is_old { old.push(if info == STT_INDIRECT { (true, indirect.len()) } else { (false, out.len()) }) }
         if info == STT_INDIRECT { indirect.push(Indirect { name, resolver: addr, is_exported }); continue }
         out.push(Symbol { name, addr, size, kind: if info == 2 { .Function } else if info == 1 { .Object } else { .Other }, is_exported })
@@ -318,7 +386,7 @@ priv fn read_symbols(machine: Machine, bytes: [u8], elf: binfmt.Elf64File, index
 
 /// Where `ebx` points in the stubs of an i386 file. A file that binds its imports when it is loaded (`-z now`)
 /// has no `.got.plt`, but its dynamic table says the same.
-priv fn Image.stub_base(image: Image) -> u64 {
+fn Image.stub_base(image: Image) -> u64 {
     let got: u64 = 0
     for s in image.sections {
         if s.name == ".got.plt" { got = s.addr }
@@ -330,6 +398,14 @@ priv fn Image.stub_base(image: Image) -> u64 {
         }
     }
     got
+}
+
+/// Where the global offset table of an i386 file starts, from which position-independent code counts the places of its
+/// data, or 0. A file that binds its imports when it is loaded has all of it in `.got`.
+pub fn Image.global_table(image: Image) -> u64 {
+    let base = image.stub_base()
+    if base == 0 { for s in image.sections { if s.name == ".got" { base = s.addr } } }
+    base
 }
 
 /// Finds jumps through a PLT slot (absolute or EBX-relative on i386).
@@ -390,6 +466,17 @@ priv fn Image.find_stubs_arm64(mut image: Image, mut symbols: Vec<Symbol>) {
     }
 }
 
+/// Whether this is for a system where a `long double` is a `double`, although the processor knows larger numbers: Android,
+/// and Windows as far as its own libraries go.
+pub fn Image.has_short_doubles(image: Image) -> bool {
+    if image.format == .Pe { return true }
+    for s in image.sections {
+        if s.name == ".note.android.ident" { return true }
+        if s.name == ".interp" && image.bytes_at(s.addr) is .Some(path) && path.starts_with(b"/system/bin/linker") { return true }
+    }
+    false
+}
+
 /// Bytes that the file maps at `addr`, up to the end of that segment's file contents.
 pub fn Image.bytes_at(image: Image, addr: u64) -> Option<[u8]> {
     for s in image.segments {
@@ -406,6 +493,19 @@ pub fn Image.segment_at(image: Image, addr: u64) -> Option<Segment> {
         if addr >= s.addr && addr - s.addr < s.size { return .Some(s) }
     }
     .None
+}
+
+/// Whether a file of type `kind` is to be read like one that is linked at a fixed place. Go's linker writes programs that
+/// can be loaded anywhere, but ask for an address. There, relocations mark every address in the data, and the code counts
+/// from where it is.
+///
+/// If the code has addresses of its own, they are only recognized by their range, although relocations mark those as
+/// well. Firmware for a fixed place can start at zero.
+priv fn has_fixed_place(machine: Machine, kind: u16, relocations: Relocations, code: Vec<(u64, u64)>) -> bool {
+    if machine == .Arm32 { return kind == ET_EXEC }
+    if kind != ET_DYN || relocations.pointers.len() == 0 { return true }
+    for (start, end) in code { for slot in relocations.pointers.keys_view() { if slot >= start && slot < end { return true } } }
+    false
 }
 
 /// See `Image.fixed`. If `is_known`, the image is linked at a fixed place even if that is near zero.
@@ -495,7 +595,7 @@ pub fn Image.function_named(image: Image, name: str) -> Option<view Function> {
 }
 
 /// Collects function bounds from the symbol table and from unwind info, which stripped files keep.
-priv fn Image.find_functions(mut image: Image) {
+fn Image.find_functions(mut image: Image) {
     let found: Vec<Function> = []
     let seen: Set<u64> = Set.new()
     let guarded: Vec<Guarded> = []
@@ -511,14 +611,19 @@ priv fn Image.find_functions(mut image: Image) {
         let is_part = name.contains(".cold")
         found.push(Function { name, addr: s.addr, size: s.size, is_part, has_unwind: described.contains(s.addr) })
     }
+    let has_start = image.is_code(image.entry) && (image.machine != .Arm32 || image.is_program)
+    // Linkers also fill in the entry point of a library, often with the start of `.text`, whatever is there.
+    let start = if image.is_program { "_start" } else { "sub_${hex(image.entry)}" }
     for f in ranges {
         if !image.is_code(f.addr) || image.in_plt(f.addr) || !seen.insert(f.addr) { continue }
-        found.push(Function { name: "sub_${hex(f.addr)}", has_unwind: true, ..f })
+        found.push(Function { name: if has_start && f.addr == image.entry { start.clone() } else { "sub_${hex(f.addr)}" }, has_unwind: true, ..f })
     }
-    if image.is_code(image.entry) && (image.machine != .Arm32 || image.is_program) && seen.insert(image.entry) {
-        found.push(Function { name: "_start", addr: image.entry, size: 0, is_part: false })
+    if has_start && seen.insert(image.entry) {
+        found.push(Function { name: start, addr: image.entry, size: 0, is_part: false })
     }
     found.sort_by { a, b => a.addr.cmp(b.addr) }
+    // No function goes on behind its section, although a damaged file or assembly can say so.
+    for i in 0..found.len() { found[i].size = std.num.min(found[i].size, image.section_end(found[i].addr) - found[i].addr) }
     // The rest of the functions in ARM code are only known once the code is told apart from the data.
     if image.machine == .Arm32 { image.functions = found; return }
     for i in 0..found.len() {

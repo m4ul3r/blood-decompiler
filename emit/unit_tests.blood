@@ -1,0 +1,128 @@
+namespace emit
+
+/// A library with one function of four bytes, called `leaf`.
+priv fn small_world(machine: elf.Machine) -> lift.World fails { elf.Unsupported } {
+    let code = elf.Segment { addr: 0x1000, size: 4, file_size: 4, offset: 0, writable: false, executable: true }
+    let text = elf.Section { name: ".text", addr: 0x1000, size: 4, offset: 0, executable: true, in_file: true, holds_variables: false }
+    let symbols: Vec<elf.Symbol> = [elf.Symbol { addr: 0x1000, name: "leaf", size: 4, kind: .Function, is_exported: true }]
+    lift.World.new(elf.foreign_image(.Elf, machine, Vec.filled(4, 0u8), 0x1000, false, [code], [text], move symbols, [])?)
+}
+
+/// What a function looks like that uses one helper and nothing else.
+priv fn uses_helper(name: str) -> Output {
+    let helpers: Set<str> = Set.new()
+    helpers.insert("$name")
+    Output {
+        addr: 0x1000, name: "leaf", header: "int32_t leaf(void)", text: "", layouts: [], externs: Map.new(), data: Map.new(), helpers,
+        pointed_at: Set.new(), guards: Set.new(), problems: [], structures: Set.new(),
+    }
+}
+
+test "the only helper of a unit brings along the macro that keeps numbers in range" {
+    let w = small_world(.Arm64)?
+    let count: u64 = 0
+    for line in HELPERS.lines() {
+        if !line.starts_with("@pack_") { continue }
+        let text = unit(w, [uses_helper(line.split(" ")[0][1..])], false)
+        assert text.contains("#define CLAMP(")
+        count += 1
+    }
+    assert count == 10
+}
+
+test "only a unit for i386 says that its numbers need the arithmetic of SSE, before anything that calculates" {
+    let first = unit(small_world(.I386)?, [uses_helper("bits_to_float")], false)
+    let .Some(at) = (try first.find("#pragma GCC target(\"sse2,fpmath=sse\")\n")).ok() else { assert false; return }
+    let .Some(helper) = (try first.find("static inline")).ok() else { assert false; return }
+    let .Some(header) = (try first.find("#include")).ok() else { assert false; return }
+    assert at < header && header < helper
+    // Clang does not know the pragma. GCC without SSE2 does not define the macro either if preprocessing is a step of its own.
+    assert first[at..header].contains("#if defined(__clang__) && !defined(__SSE2__)\n#warning")
+    for machine in [elf.Machine.X86, .Arm64, .Arm32, .Mips32] { assert !unit(small_world(machine)?, [uses_helper("bits_to_float")], false).contains("fpmath") }
+}
+
+test "dividing two words by one works for 16 bits and never calls the compiler's library" {
+    for machine in [elf.Machine.I386, .X86] {
+        let count: u64 = 0
+        for line in unit(small_world(machine)?, [uses_helper("wide_divide")], false).lines() {
+            if !line.starts_with("static inline") || !line.contains("_wide_") { continue }
+            count += 1
+            // `__udivti3` is what C calls for a division of 128 bits, and it can be the function that this is for.
+            assert !line.contains("/") && !line.contains("%") && !line.contains("__int128")
+        }
+        assert count == 12
+    }
+}
+
+test "fragments bring the helpers that they use, but only name what needs the whole file" {
+    let w = small_world(.X86)?
+    let text = fragment_helpers(w, [uses_helper("rotate"), uses_helper("adds_i8x8"), uses_helper("lanes")])
+    assert text.contains("static inline uint32_t rol32(") && text.contains("LANES(adds_i8x8,") && text.contains("#define CLAMP(")
+    assert !text.contains("mul_high")
+    assert fragment_helpers(w, [uses_helper("thread_offset")]).contains("extern intptr_t thread_offset(")
+    assert !fragment_helpers(w, [uses_helper("exceptions")]).contains("struct guard")
+    // Most functions need none.
+    assert fragment_helpers(w, []) == ""
+}
+
+test "a unit only renames helpers that it has, and none takes a common name from the program" {
+    let w = small_world(.X86)?
+    for name in ["rol32", "mul_high_u64"] { w.taken.insert("$name") }
+    assert fragment_helpers(w, []) == ""
+    let text = fragment_helpers(w, [uses_helper("rotate")])
+    assert text.contains("#define rol32 helper_rol32\n") && !text.contains("mul_high_u64")
+    let reserved = reserved_names()
+    assert reserved.contains("rol32") && !reserved.contains("clamp")
+    // These are only names for groups of helpers.
+    for name in ["rotate", "strings", "atomic", "lanes"] { assert !reserved.contains(name) }
+    // Macros make these.
+    for name in ["atomic_add32", "repne_scas8", "adds_i8x8", "sha1_msg1_low", "CLAMP", "fnma_f64", "early_rem_s16"] { assert reserved.contains(name) }
+    let small = small_world(.X86)?
+    for name in ["rotate", "round_f32", "ror8"] { small.taken.insert("$name") }
+    let some = fragment_helpers(small, [uses_helper("rotate")])
+    assert some.contains("#define ror8 helper_ror8\n") && !some.contains("helper_rotate") && !some.contains("helper_round_f32")
+}
+
+/// The same library with variables that each thread has a copy of: the address of `leaf`, eight other bytes and
+/// four zeros, which `count` and `rest_of_it` are names for.
+priv fn thread_world(machine: elf.Machine, file_size: u64) -> lift.World fails { elf.Unsupported } {
+    let w = small_world(machine)?
+    w.image.relocations.pointers.insert(0x2000, 0x1000)
+    let bytes = Vec.filled(4, 0u8)
+    for b in 0..file_size { bytes.push(b.to_u8()) }
+    w.image.bytes = bytes
+    w.image.segments.push(elf.Segment { addr: 0x2000, size: file_size + 4, file_size, offset: 4, writable: true, executable: false })
+    let names: Vec<(u64, u64, str)> = [(8, 8, "count"), (file_size, 4, "rest_of_it")]
+    w.image.thread_data = .Some(elf.ThreadData { addr: 0x2000, file_size, size: file_size + 4, align: 8, names })
+    w
+}
+
+test "each thread starts with the addresses that the loader puts there" {
+    for (machine, address) in [(elf.Machine.X86, ".quad leaf\\n\"\n"), (.Arm64, ".quad leaf\\n\"\n"), (.I386, ".long leaf\\n\"\n    \".byte 4,5,6,7,")] {
+        let text = unit(thread_world(machine, 16)?, [uses_helper("rotate")], true)
+        assert text.contains(address) && text.contains("8,9,10,11,12,13,14,15\\n\"\n    \".zero 4\\n")
+        assert text.contains(".size count, 8\\n\"\n    \".set count, thread_data + 8\\n")
+    }
+}
+
+test "a file whose variables for threads are all zero defines them, too" {
+    let w = thread_world(.X86, 0)?
+    w.image.relocations.pointers = Map.new()
+    let text = unit(w, [uses_helper("rotate")], true)
+    assert text.contains("thread_data:") && text.contains(".set rest_of_it, thread_data + 0") && text.contains(".zero 4")
+    // One function on its own does not need them unless it uses one.
+    assert !unit(w, [uses_helper("rotate")], false).contains("thread_data:")
+    assert w.image.defines_for_threads("count") && !w.image.defines_for_threads("errno")
+}
+
+test "a second name for a function is set the way the machine's assembler has it" {
+    // Only 32-bit ARM has to say which kind of instructions the name is for, with a macro that no other unit has.
+    for machine in [elf.Machine.I386, .X86, .Mips32, .Arm64, .Arm32] {
+        let w = small_world(machine)?
+        w.image.symbols.push(elf.Symbol { addr: 0x1000, name: "other", size: 4, kind: .Function, is_exported: true })
+        let leaf = uses_helper("rotate")
+        leaf.text = "int32_t leaf(void) {\n}\n"
+        let text = unit(w, [leaf], true)
+        assert text.contains("SAME \"other, leaf\\n\"") == (machine == .Arm32) && text.contains("\".set other, leaf\\n\"") == (machine != .Arm32)
+    }
+}

@@ -11,8 +11,8 @@ pub struct StackObject {
     pub value: Option<Type>
     /// The function itself only passes on its address.
     pub is_untouched: bool
-    /// The offset of the array that it shares with others, or 0. See `arrange_objects`.
-    pub frame: i64
+    /// The offset of the array that it shares with others, if it does. See `arrange_objects`.
+    pub frame: Option<i64>
     /// It is a variable rather than an array.
     pub is_single: bool
 }
@@ -25,11 +25,21 @@ pub struct Global { pub addr: u64, pub name: str, pub sort: Sort, pub bits: u8, 
 
 priv struct Touch { at: i64, bits: u8, sort: Sort, starts: bool, scale: u64 }
 
-/// Whether some index into the stack runs up from below its base, or some pointer walks down.
-pub fn reaches_below(f: ir.Func, plan: Plan) -> bool {
+/// Whether some index into the stack runs up from below its base, some pointer walks down, or an address is rounded down.
+pub fn reaches_below(f: ir.Func, plan: Plan, c: abi.Convention) -> bool {
     if lift.walked_down(f, plan.live).len() > 0 { return true }
+    let starts = stack_starts(f, plan.live, c)
     for i in 0..plan.live.len() {
-        if plan.live[i] && is_sum_from_below(f, i.to_u32()) { return true }
+        if plan.live[i] && (is_sum_from_below(f, i.to_u32()) || moves_down(f, starts, i.to_u32()) || is_rounded_down(f, starts, i.to_u32())) { return true }
+    }
+    false
+}
+
+/// Whether some pointer goes down to where none of the `objects` is.
+pub fn leaves_objects(f: ir.Func, plan: Plan, objects: Vec<StackObject>) -> bool {
+    for (_, to) in lift.descents(f, plan.live) {
+        let is_known = for o in objects { if to >= o.offset && to < o.offset + o.size.to_i64() { break true } } else { false }
+        if !is_known { return true }
     }
     false
 }
@@ -39,6 +49,130 @@ priv fn is_sum_from_below(f: ir.Func, id: u32) -> bool {
     if n.a == ir.NONE || f.node(n.a).op != .Frame { return false }
     n.op == .Sub || (n.op == .Add && lift.counts_from_below(f, id))
 }
+
+/// Whether `id` is an address on the stack, one of several or from a variable, minus something. `lift.walked_down` finds
+/// the loops. `starts` is from `stack_starts`.
+priv fn moves_down(f: ir.Func, starts: Vec<u64>, id: u32) -> bool {
+    let n = f.nodes[id]
+    if n.a == ir.NONE || n.b == ir.NONE { return false }
+    if n.op == .Add && starts[f.resolve(n.a)] == 0 { return starts[f.resolve(n.b)] != 0 && f.node(n.b).op != .Frame && can_be_below(f, n.a) }
+    if starts[f.resolve(n.a)] == 0 { return false }
+    if n.op == .Add {
+        if f.node(n.a).op == .Load && f.as_const(n.b) is .Some(k) && is_mask(k, n.bits) { return true }
+        return f.node(n.a).op != .Frame && can_be_below(f, n.b)
+    }
+    // From one address to another is a distance.
+    n.op == .Sub && f.as_const(n.b) is .None && (starts[f.resolve(n.b)] == 0 || f.node(n.b).op == .Sub)
+}
+
+/// Whether `id` is a number that is made by subtracting, or that a loop counts down.
+priv fn can_be_below(f: ir.Func, id: u32) -> bool {
+    let n = f.node(id)
+    while n.op == .Sext || n.op == .Zext { n = f.node(n.a) }
+    match n.op {
+        .Sub | .Neg | .Not => true
+        .Mul => f.as_const(n.b) is .Some(k) && is_mask(k, n.bits)
+        .Phi => {
+            for a in f.phis[n.imm].args {
+                let from = f.node(a)
+                if from.op == .Sub || from.op == .Neg || (from.op == .Add && f.as_const(from.b) is .Some(k) && is_mask(k, from.bits)) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether `id` is an address on the stack without its lowest bits, and that can be further down than the start of its
+/// object. If in doubt, it is: then the objects are where the original has them, and nothing else changes. `starts` is
+/// from `stack_starts`.
+priv fn is_rounded_down(f: ir.Func, starts: Vec<u64>, id: u32) -> bool {
+    let n = f.nodes[id]
+    if f.resolve(id) != id || n.b == ir.NONE { return false }
+    let least = starts[f.resolve(n.a)]
+    let by = f.as_const(n.b)
+    // An alignment that only the running program knows can be any.
+    if n.op == .And && by is .None { return least != 0 || starts[f.resolve(n.b)] != 0 }
+    if least == 0 { return false }
+    let k = by ?? 0
+    match n.op {
+        .And => is_mask(k, n.bits) && (0xffff_ffff_ffff_ffffu64 >> (64 - n.bits.to_u64())) & ~k >= least
+        // Up to the last byte before a multiple, from where the code goes down again.
+        .Or => k & (k + 1) == 0 && k >= least
+        // To the right and back, or a division and a multiplication.
+        .Shr | .Sar => by is .None || (1u64 << k) > least
+        .Udiv | .Sdiv => k == 0 || least % k != 0
+        // GCC writes a zero into the lowest byte.
+        .Insert => n.imm == 0 && by == .Some(0)
+        _ => false
+    }
+}
+/// Whether `k` keeps the upper bits of a number.
+priv fn is_mask(k: u64, bits: u8) -> bool { (k >> (bits - 1).to_u64()) & 1 == 1 }
+
+/// For each node that can be an address on the stack, on whatever path, or was made from one by sums, rounding and
+/// scaling: a power of two, up to the alignment that every function starts with. The address is not below some place in
+/// its object that is a multiple of that. 0 for all other nodes.
+priv fn stack_starts(f: ir.Func, live: Vec<bool>, c: abi.Convention) -> Vec<u64> {
+    let (most, residue) = c.alignment
+    let out: Vec<u64> = Vec.filled(f.nodes.len(), 0)
+    for i in 0..live.len() {
+        if !live[i] || f.nodes[i].op != .Frame { continue }
+        let place = f.nodes[i].imm.wrapping_add(residue)
+        out[i] = most
+        while place & (out[i] - 1) != 0 { out[i] /= 2 }
+    }
+    // What the function keeps on its stack, by place.
+    let kept: Map<u64, u64> = Map.new()
+    // Only phis and loads use values that come after them, so few rounds are enough.
+    loop {
+        let is_done = true
+        for b in f.blocks {
+            for s in b.stmts {
+                let .Store { addr, value } = s else { continue }
+                let place = f.node(addr)
+                let least = out[f.resolve(value)]
+                if place.op != .Frame || least == 0 { continue }
+                let before = kept.get_cloned(place.imm) ?? 0
+                if before == 0 || least < before { kept.insert(place.imm, least); is_done = false }
+            }
+        }
+        for i in 0..live.len() {
+            if out[i] == 1 || !live[i] { continue }
+            let n = f.nodes[i]
+            let least = match n.op {
+                .Phi => {
+                    let all: u64 = 0
+                    for a in f.phis[n.imm].args { all = lower_start(all, out[f.resolve(a)]) }
+                    all
+                }
+                .Select => lower_start(out[f.resolve(n.b)], out[f.resolve(n.c)])
+                .Load => if f.node(n.a).op == .Frame { kept.get_cloned(f.node(n.a).imm) ?? 0 } else { 0 }
+                .Add => {
+                    let from = if out[f.resolve(n.a)] != 0 { n.a } else { n.b }
+                    let start = out[f.resolve(from)]
+                    // An index into an object starts at 0. See `lift.counts_from_below`.
+                    let goes_up = if f.as_const(n.b) is .Some(k) { !is_mask(k, n.bits) } else { f.node(from).op == .Frame }
+                    if start == 0 || goes_up { start } else { 1 }
+                }
+                // From one address to another is a distance.
+                .Sub => if out[f.resolve(n.a)] != 0 && f.node(n.b).op != .Frame { 1 } else { 0 }
+                .And => {
+                    let is_kept = if f.as_const(n.b) is .Some(k) { is_mask(k, n.bits) } else { true }
+                    if is_kept { lower_start(out[f.resolve(n.a)], out[f.resolve(n.b)]) } else { 0 }
+                }
+                .Or | .Insert => if out[f.resolve(n.a)] != 0 { 1 } else { 0 }
+                .Mul | .Udiv | .Sdiv | .Shl | .Shr | .Sar => if out[f.resolve(n.a)] != 0 { 1 } else { 0 }
+                _ => 0
+            }
+            if least != 0 && least != out[i] && (out[i] == 0 || least < out[i]) { out[i] = least; is_done = false }
+        }
+        if is_done { return out }
+    }
+}
+
+/// The lower one of two results of `stack_starts`.
+priv fn lower_start(a: u64, b: u64) -> u64 { if a == 0 || (b != 0 && b < a) { b } else { a } }
 
 /// The stack addresses that are outside the function's stack memory, which starts at `lowest`.
 ///
@@ -72,14 +206,16 @@ pub fn find_outside(f: ir.Func, plan: Plan, lowest: i64, c: abi.Convention, has_
         let n = f.nodes[i]
         let at = n.imm.to_i64()
         if n.op == .Frame && (at < lowest || at > lift.MOST_STACK_ARGUMENTS) { out.insert(at) }
+        if !has_arguments && f.leads_away(i.to_u32()) && f.node(n.a).imm.to_i64() > 0 { out.insert(f.node(n.a).imm.to_i64()) }
         if is_sum_from_below(f, i.to_u32()) && f.node(n.a).imm.to_i64() > 0 { out.insert(f.node(n.a).imm.to_i64()) }
     }
     out
 }
 
 /// Lays out the stack objects of a function. `slots` tells where the saved registers begin. See
-/// `find_outside` for `outside`. What the caller passed begins at `end`.
-pub fn stack_objects(f: ir.Func, plan: Plan, slots: Vec<lift.Slot>, outside: Set<i64>, end: i64) -> Vec<StackObject> {
+/// `find_outside` for `outside`. What the caller passed begins at `end`, apart from `home`, which it leaves for this
+/// function to use.
+pub fn stack_objects(f: ir.Func, plan: Plan, slots: Vec<lift.Slot>, outside: Set<i64>, end: i64, home: (i64, i64)) -> Vec<StackObject> {
     let users = f.users(plan.live)
     let touches: Vec<Touch> = []
     let addresses: Vec<(u32, u8, Sort)> = []
@@ -107,10 +243,11 @@ pub fn stack_objects(f: ir.Func, plan: Plan, slots: Vec<lift.Slot>, outside: Set
         let place = split_address(f, plan, addr)
         if place.base == ir.NONE || f.nodes[place.base].op != .Frame || outside.contains(f.nodes[place.base].imm.to_i64()) { continue }
         let indexed = place.index != ir.NONE
-        touches.push(Touch { at: f.nodes[place.base].imm.to_i64() + place.offset, bits, sort, starts: indexed, scale: if indexed { place.scale } else { 0 } })
+        let at = f.nodes[place.base].imm.to_i64().wrapping_add(place.offset)
+        if ir.is_near(at) { touches.push(Touch { at, bits, sort, starts: indexed, scale: if indexed { place.scale } else { 0 } }) }
     }
     // What the caller put on the stack is no object of this function, and some variables have a name already.
-    touches.retain { t => t.at < end && !outside.contains(t.at) && !f.locals.contains(t.at) }
+    touches.retain { t => (t.at < end || (t.at >= home.0 && t.at < home.1)) && !outside.contains(t.at) && !f.locals.contains(t.at) }
     let starts: Vec<i64> = []
     for t in touches { if t.starts && !starts.contains(t.at) { starts.push(t.at) } }
     // Memory below every known object is a few overlapping scalars. Group each run of them.
@@ -126,7 +263,7 @@ pub fn stack_objects(f: ir.Func, plan: Plan, slots: Vec<lift.Slot>, outside: Set
     let out: Vec<StackObject> = []
     for k in 0..starts.len() {
         let start = starts[k]
-        let end = end
+        let end = if start < end { end } else { home.1 }
         for s in slots { if s.saved && s.offset > start && s.offset < end { end = s.offset } }
         if k + 1 < starts.len() && starts[k + 1] < end { end = starts[k + 1] }
         let bits: u8 = 0
@@ -144,7 +281,7 @@ pub fn stack_objects(f: ir.Func, plan: Plan, slots: Vec<lift.Slot>, outside: Set
         if bits == 0 { bits = 8; sort = .Int }
         if !regular || size % (bits.to_u64() / 8) != 0 { bits = 8; sort = .Uint }
         let type_ = Type { sort: if sort == .Void { .Int } else { sort }, bits, of: .Void, of_bits: 0 }
-        out.push(StackObject { offset: start, size, type_, count: size / (bits.to_u64() / 8), value, is_untouched, frame: 0, is_single: false })
+        out.push(StackObject { offset: start, size, type_, count: size / (bits.to_u64() / 8), value, is_untouched, frame: .None, is_single: false })
     }
     out
 }

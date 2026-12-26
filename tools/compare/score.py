@@ -10,6 +10,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -40,10 +41,13 @@ def functions(elf, table, start, size):
 
 
 def signature(die):
-    """Compare fixed-arity C definitions, not clones, declarations, or inline instances."""
+    """Compare fixed-arity C definitions, not clones or declarations."""
+    # With link-time optimization, or if other functions have a copy of it, the code only refers to the function.
+    if 'DW_AT_abstract_origin' in die.attributes:
+        die = die.get_DIE_from_attribute('DW_AT_abstract_origin')
     attrs = die.attributes
     proto = attrs.get('DW_AT_prototyped')
-    if not proto or not proto.value or 'DW_AT_abstract_origin' in attrs or 'DW_AT_specification' in attrs:
+    if not proto or not proto.value or 'DW_AT_specification' in attrs:
         return None
     count = 0
     for param in die.iter_children():
@@ -83,7 +87,8 @@ def instructions(path, machine, start, size, entries):
         if offset + length <= size:
             inside[offset:offset + length] = b'\1' * length
     command = [PREFIX[machine] + 'objdump', '-dwz', '-j', '.text', str(path)]
-    with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
+    # Otherwise objdump may ask a server for more debug information.
+    with subprocess.Popen(command, stdout=subprocess.PIPE, env={**os.environ, 'DEBUGINFOD_URLS': ''}) as proc:
         for line in proc.stdout:
             parts = line.split(b'\t', 3)
             if len(parts) < 3 or not parts[0].endswith(b':') or parts[2].startswith((b'.', b'(bad)')):
