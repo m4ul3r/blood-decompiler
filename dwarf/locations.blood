@@ -1,0 +1,187 @@
+/// The source prototype of a DW_CC_nocall function may describe more arguments
+/// than the compiler kept. A location after the prologue is not an incoming one.
+namespace dwarf
+
+@derive(Copy, Eq)
+priv enum Location { Absent, Constant, Other, Register(u64) }
+
+/// Accept only whole registers, not the first piece of a composite or the
+/// register used to address a stack slot.
+priv fn expression(bytes: [u8]) -> Option<Location> {
+    let r = Reader { bytes, at: 0, big: false }
+    let op = r.number(1)?
+    if op == 0x90 || (op >= 0x50 && op <= 0x6f) {
+        let reg = if op == 0x90 { r.leb(false)? } else { op - 0x50 }
+        if r.at == bytes.len() { return .Some(.Register(reg)) }
+        return .Some(.Other)
+    }
+    // DW_OP_const*, DW_OP_lit* followed by DW_OP_stack_value.
+    match op {
+        0x10 | 0x11 => { let _ = r.leb(op == 0x11)? }
+        _ if op >= 8 && op <= 15 => { let _ = r.number(1u64 << ((op - 8) / 2))? }
+        _ if op >= 0x30 && op <= 0x4f => ()
+        _ => return .Some(.Other)
+    }
+    if r.number(1)? == 0x9f && r.at == bytes.len() { .Some(.Constant) } else { .Some(.Other) }
+}
+
+/// DW_FORM_loclistx counts from the first offset, not the start of the section.
+/// A bad index or offset must not lead into a neighbouring unit's contribution.
+priv fn indexed_list(s: Sections, h: Header, index: u64) -> Option<Reader> {
+    let base = h.locations_base
+    let size = 2 * h.width + 4
+    if base < size || base > s.location_lists.len() { return .None }
+    let r = Reader { bytes: s.location_lists, at: base - size, big: s.big }
+    let (width, end) = r.length()?
+    if width != h.width || end < base || r.number(2)? != 5 || r.number(1)? != h.address_size || r.number(1)? != 0 { return .None }
+    let count = r.number(4)?
+    if index >= count || count > (end - base) / width { return .None }
+    r.at = base + index * width
+    let offset = r.number(width)?
+    if offset < count * width || offset >= end - base { return .None }
+    .Some(Reader { bytes: s.location_lists[..end], at: base + offset, big: s.big })
+}
+
+priv fn location(s: Sections, h: Header, form: u64, value: u64, end: u64, pc: u64, mut work: u64) -> Option<Location> {
+    if form == 3 || form == 4 || form == 9 || form == 10 || form == 0x18 { return expression(s.info[value..end]) }
+    let old = h.version < 5
+    let r: Reader = match form {
+        0x22 if !old => indexed_list(s, h, value)?
+        0x17 => Reader { bytes: if old { s.locations } else { s.location_lists }, at: value, big: s.big }
+        6 | 7 if h.version < 4 => Reader { bytes: s.locations, at: value, big: s.big }
+        _ => return .None
+    }
+    let base = address_of(s, h, h.low.0, h.low.1)
+    let highest = std.u64.MAX >> (64 - 8 * h.address_size)
+    let fallback: Option<Location> = .None
+    while work > 0 {
+        work -= 1
+        let from: u64 = 0
+        let to: u64 = 0
+        let is_default = false
+        if old {
+            let first = r.number(h.address_size)?
+            let last = r.number(h.address_size)?
+            if first == highest { base = .Some(last); continue }
+            if first == 0 && last == 0 { return .None }
+            from = base?.wrapping_add(first) & highest
+            to = base?.wrapping_add(last) & highest
+        } else {
+            let kind = r.number(1)?
+            match kind {
+                0 => return fallback
+                1 => { base = indexed(s.addresses, s.big, h, h.addr_base, r.leb(false)?, true); continue }
+                2 | 3 => {
+                    from = indexed(s.addresses, s.big, h, h.addr_base, r.leb(false)?, true)?
+                    let n = r.leb(false)?
+                    to = if kind == 2 { indexed(s.addresses, s.big, h, h.addr_base, n, true)? } else { from.wrapping_add(n) }
+                }
+                4 => { from = base?.wrapping_add(r.leb(false)?) & highest; to = base?.wrapping_add(r.leb(false)?) & highest }
+                5 => is_default = true
+                6 => { base = .Some(r.number(h.address_size)?); continue }
+                7 | 8 => {
+                    from = r.number(h.address_size)?
+                    to = if kind == 7 { r.number(h.address_size)? } else { from.wrapping_add(r.leb(false)?) }
+                }
+                _ => return .None
+            }
+        }
+        let size = if old { r.number(2)? } else { r.leb(false)? }
+        if size > r.bytes.len() - r.at { return .None }
+        if is_default { fallback = expression(r.bytes[r.at..r.at + size]) }
+        else if from <= pc && pc < to { return expression(r.bytes[r.at..r.at + size]) }
+        r.at += size
+    }
+    .None
+}
+
+/// DWARF register numbers are not x86 instruction encodings. For example
+/// DW_OP_reg5 on AMD64 means rdi, register 7 in the lifter.
+priv fn incoming(place: Location, c: abi.Convention) -> EntryPlace {
+    if place is .Absent | .Constant { return .Omitted }
+    let .Register(r) = place else { return .Default }
+    match c.style {
+        .SystemV | .Windows => {
+            if r < 8 { return .Register([0u32, 2, 1, 3, 6, 7, 5, 4][r]) }
+            if r >= 17 && r < 33 { return .Vector((r - 17).to_u32()) }
+        }
+        .Aapcs64 if r >= 64 && r < 96 => return .Vector((r - 64).to_u32())
+        .Aapcs32 if r >= 256 && r < 288 => return .Vector((r - 256).to_u32())
+        .Aapcs32 if r >= 64 && r < 96 => return .Vector(((r - 64) / 2).to_u32())
+        .O32 | .O32Big if r >= 32 && r < 64 => return .Vector(((r - 32) / 2).to_u32())
+        _ => ()
+    }
+    if r < c.registers.to_u64() { .Register(r.to_u32()) } else { .Default }
+}
+
+/// Try both layouts. An absent location alone doesn't prove removal: a
+/// parameter may be unused but still occupy its ABI slot.
+priv fn agrees(c: abi.Convention, params: Vec<Param>, compact: bool) -> bool {
+    let ints: u64 = 0
+    let floats: u64 = 0
+    let leading = c.is_o32()
+    let half: Option<u64> = .None
+    for p in params {
+        if compact && p.entry == .Omitted { continue }
+        let t = p.type_
+        if t.kind == .Record || t.kind == .Other { return false }
+        let wide = c.is_narrow() && t.size == 8
+        if c.is_o32() && wide { ints += ints % 2 }
+        if t.kind == .Float && c.float_count > 0 && (!c.is_o32() || (leading && floats < 2)) {
+            let k = if c.style == .Windows { ints + floats } else { floats }
+            // Under AAPCS32 the next single can fill the other half of a
+            // register, even after a double took a whole register of its own.
+            if c.style == .Aapcs32 && t.size == 4 && half is .Some(at) {
+                k = at
+                half = .None
+            } else {
+                if c.style == .Aapcs32 && t.size == 4 { half = .Some(k) }
+                floats += 1
+            }
+            if p.entry is .Register(_) { return false }
+            if p.entry is .Vector(v) && (k >= c.float_count || v.to_u64() != c.first_number() + k) { return false }
+            if c.is_o32() { ints += if wide { 2 } else { 1 } }
+        } else {
+            leading = false
+            if c.style == .Aapcs32 && wide { ints += ints % 2 }
+            let k = if c.style == .Windows { ints + floats } else { ints }
+            if p.entry is .Vector(_) { return false }
+            if p.entry is .Register(r) && (k >= c.int_count || c.ints[k] != r) { return false }
+            ints += if wide { 2 } else { 1 }
+        }
+    }
+    true
+}
+
+/// Whether the prototype can be off by the parameters without a location. An argument on the stack has no register that
+/// could show it, and neither has one that is changed right at the start. Only a register behind both settles it.
+priv fn is_uncertain(c: abi.Convention, params: Vec<Param>) -> bool {
+    let has_banks = c.style == .SystemV || c.style == .Aapcs64 || c.style == .Aapcs32
+    let missing: [bool; 2] = [false, false]
+    let unsure: [bool; 2] = [false, false]
+    for p in params {
+        let bank: u64 = if has_banks && p.type_.kind == .Float && c.float_count > 0 { 1 } else { 0 }
+        match p.entry {
+            .Omitted => missing[bank] = true
+            .Default => if missing[bank] { unsure[bank] = true }
+            _ => { missing[bank] = false; unsure[bank] = false }
+        }
+    }
+    unsure[0] || unsure[1]
+}
+
+/// `has_constant`: Clang knows the value of a parameter, so nobody passes it. `is_lost`: one has neither a value nor a
+/// location, `has_lost_pointer`: and it is a pointer. With -O3 the callers can pass what it points to instead, and that is
+/// in no parameter's location.
+priv fn project_parameters(c: abi.Convention, mut params: Vec<Param>, has_constant: bool, is_lost: bool, has_lost_pointer: bool) -> bool {
+    // Clang's private i386 convention starts with ecx, edx. The lifter binds
+    // those exact locations, rather than assuming that every word is on the stack.
+    let target = if c.style == .Cdecl { c.with_registers(6) } else { c }
+    let usual = agrees(target, params, false)
+    if is_lost && is_uncertain(target, params) { return false }
+    if usual && !has_constant { return true }
+    if has_lost_pointer { return false }
+    if !agrees(target, params, true) { return usual }
+    params.retain { p => p.entry != .Omitted }
+    true
+}

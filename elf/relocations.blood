@@ -34,6 +34,8 @@ priv enum Action {
     Copy
     /// The address of a symbol, plus a distance.
     Absolute
+    /// How far the symbol is from the place itself, for a call or a jump.
+    Distance
     /// The address of a symbol, for a slot that code reads it from.
     Global
     /// The same for a slot that a stub jumps through.
@@ -53,7 +55,7 @@ priv enum Action {
 priv fn action_of(machine: Machine, kind: u64) -> Action {
     match machine {
         .X86 => match kind { 1 => .Absolute, 5 => .Copy, 6 => .Global, 7 => .Jump, 8 => .Relative, 16 => .ThreadModule, 18 => .ThreadOffset, 37 => .Indirect, _ => .Nothing }
-        .I386 => match kind { 1 => .Absolute, 5 => .Copy, 6 => .Global, 7 => .Jump, 8 => .Relative, 14 => .ThreadOffset, 35 => .ThreadModule, 37 => .ThreadDistance, 42 => .Indirect, _ => .Nothing }
+        .I386 => match kind { 1 => .Absolute, 2 => .Distance, 5 => .Copy, 6 => .Global, 7 => .Jump, 8 => .Relative, 14 => .ThreadOffset, 35 => .ThreadModule, 37 => .ThreadDistance, 42 => .Indirect, _ => .Nothing }
         .Mips32 => match kind { 2 => .Absolute, 3 => .Relative, 51 => .Global, 126 => .Copy, 127 => .Jump, _ => .Nothing }
         .Arm64 => match kind { 257 => .Absolute, 1024 => .Copy, 1025 => .Global, 1026 => .Jump, 1027 => .Relative, 1028 => .ThreadModule, 1030 | 1031 => .ThreadOffset, 1032 => .Indirect, _ => .Nothing }
         .Arm32 => match kind { 2 => .Absolute, 17 => .ThreadModule, 19 => .ThreadOffset, 20 => .Copy, 21 => .Global, 22 => .Jump, 23 => .Relative, 160 => .Indirect, _ => .Nothing }
@@ -65,6 +67,16 @@ pub struct Relocations {
     pub pointers: Map<u64, u64>
     /// Slots that only the loader writes, and the name each is bound to.
     pub bound: Map<u64, str>
+    /// The addresses that the loader puts into instructions, by the place of each, for code that is not position-independent.
+    /// The code of the image has them already. See `Image.apply_to_code`.
+    pub in_code: Map<u64, u64> = Map.new()
+    /// Where the loader changes something in another way.
+    pub other_changes: Set<u64> = Set.new()
+    /// It changes instructions, one way or another.
+    pub changes_code: bool = false
+    priv distances: Vec<(u64, u64)> = []
+    /// Slots with a place too far from a symbol of another library to tell which one that is.
+    priv far: Vec<u64> = []
     pub externs: Vec<Extern>
     priv outside: Outside
     /// Variables of other libraries that the linker gave a place in this image: address and size, sorted
@@ -112,13 +124,18 @@ pub fn Relocations.read(mut r: Relocations, machine: Machine, bytes: [u8], elf: 
             continue
         }
         let is_thread = action == .ThreadOffset || action == .ThreadDistance || action == .ThreadModule
+        // Without a symbol, only the place of the file counts, which nothing here knows.
+        if kind != 0 && (action == .Nothing || (index == 0 && !is_thread)) { r.other_changes.insert(slot) }
         if action == .Nothing || (index == 0 && !is_thread) || index >= count { continue }
         let symbol = read_row(machine, bytes, symbols.sh_offset + index * row_size(machine))
         let name = if index == 0 { "" } else { c_string(bytes, strings.sh_offset.wrapping_add(symbol.name.to_u64()), strings.sh_offset.wrapping_add(strings.sh_size)) }
         if is_thread { r.threads.insert(slot, ThreadSlot { name, offset: addend, is_pair: action == .ThreadModule, is_negative: action == .ThreadDistance }); continue }
         let value = if symbol.section != 0 { if (symbol.info & 15) == STT_INDIRECT { r.picked_by(symbol.value) } else { symbol.value } } else {
-            r.external(mut known, name, action == .Jump || (symbol.info & 15) == 2, (symbol.info >> 4) == 2)
+            r.external(mut known, name, action == .Jump || action == .Distance || (symbol.info & 15) == 2, (symbol.info >> 4) == 2)
         }
+        // What stands for a symbol of another library has no room for places that far away.
+        if action == .Absolute && symbol.section == 0 && machine == .I386 && (addend + r.outside.space / 2) & 0xffff_ffff >= r.outside.space { r.far.push(slot) }
+        if action == .Distance { r.distances.push((slot, moved_by(value, addend))); continue }
         r.pointers.insert(slot, if action != .Absolute { value } else if machine.is_32_bit() { moved_by(value, addend) } else { value.wrapping_add(addend) })
         if action != .Absolute { r.bound.insert(slot, name) }
     }
@@ -134,6 +151,47 @@ fn Relocations.external(mut r: Relocations, mut known: Map<str, u64>, name: str,
     known.insert("$name", number)
     r.externs.push(Extern { name: "$name", is_weak: weak, is_function: function, resolver: 0, like: 0 })
     r.outside.place(number)
+}
+
+/// Does to the code what the loader does before anything runs there. A library or a program that can be loaded anywhere
+/// has addresses in its instructions if it was compiled without `-fPIC`, and the file only has distances in their place.
+fn Image.apply_to_code(mut image: Image) {
+    if image.machine != .I386 || image.format != .Elf { return }
+    for slot in image.relocations.far.clone() { if image.is_code(slot) { image.relocations.pointers.remove(slot); image.relocations.other_changes.insert(slot) } }
+    let found: Vec<(u64, u64, u64)> = []
+    image.relocations.pointers.for_each { slot, to => if image.is_code(slot) { found.push((slot, to, to)) } }
+    for (slot, to) in image.relocations.distances { found.push((slot, to, to.wrapping_sub(slot))) }
+    let r: view Relocations = image.relocations
+    let changes = found.len() > 0
+    for slot in r.threads.keys_view() { if image.is_code(slot) { changes = true } }
+    for slot in r.other_changes.items_view() { if image.is_code(slot) { changes = true } }
+    image.relocations.changes_code = changes
+    for (slot, to, word) in found {
+        for s in image.segments {
+            if slot < s.addr || s.file_size < 4 || slot - s.addr > s.file_size - 4 { continue }
+            for k in 0..4u64 { image.bytes[s.offset + (slot - s.addr) + k] = ((word >> (8 * k)) & 0xff).to_u8() }
+            image.relocations.in_code.insert(slot, to & 0xffff_ffff)
+            break
+        }
+    }
+}
+
+/// Whether the loader has put the address `to` in front of `end`. A number in an instruction comes last in it.
+pub fn Image.is_address_before(image: Image, end: u64, to: u64) -> bool {
+    image.relocations.changes_code && image.relocations.in_code.get_cloned(end.wrapping_sub(4)) == .Some(to)
+}
+
+/// Whether the loader puts the offset of a variable of threads in front of `end`.
+pub fn Image.is_offset_before(image: Image, end: u64) -> bool { image.relocations.changes_code && image.relocations.threads.contains(end.wrapping_sub(4)) }
+
+/// The addresses that the loader has put into the instruction at `start..end`: one for its place in memory and one more.
+pub fn Image.addresses_in(image: Image, start: u64, end: u64) -> [Option<u64>; 2] {
+    let out: [Option<u64>; 2] = [.None, .None]
+    let count: u64 = 0
+    for at in start..end {
+        if count < 2 && image.relocations.in_code.get_cloned(at) is .Some(to) { out[count] = .Some(to); count += 1 }
+    }
+    out
 }
 
 pub fn Relocations.sort_copied(mut r: Relocations) { r.copied.sort_by { a, b => a.0.cmp(b.0) } }
