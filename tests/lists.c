@@ -89,6 +89,10 @@ struct two { double a, b; };
 APART double two_after_seven(double a, double b, double c, double d, double e, double f, double g, int n, ...) { va_list l; va_start(l, n); struct two s = va_arg(l, struct two); int m = va_arg(l, int); va_end(l); return a + b * 2 + c * 3 + d * 5 + e * 7 + f * 9 + g * 11 + n + s.a * 13 + s.b * 17 + m; }
 //@ f64 t_two_after_seven i32 i32
 double t_two_after_seven(int x, int y) { return two_after_seven(x, y, 1.5, x, 2.5, y, 3.5, y, (struct two){x, 4.5}, x); }
+struct small { float a, b, c; };
+APART double small_numbers(int n, ...) { va_list l; va_start(l, n); struct small s = va_arg(l, struct small); va_end(l); return s.a + s.b * 3 + s.c * 5 + n; }
+//@ f64 t_small_numbers i32 i32
+double t_small_numbers(int x, int y) { return small_numbers(x, (struct small){y, 8.5f, x}); }
 //@only arm64
 #ifdef __aarch64__
 APART double after_number(double x, ...) { va_list l; va_start(l, x); double v = va_arg(l, double); va_end(l); return v * 3 - x; }
