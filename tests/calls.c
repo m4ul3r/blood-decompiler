@@ -453,8 +453,6 @@ static double (*volatile get_width)(const long *) = width_of;
 static const char *(*volatile get_name)(int) = name_of;
 static long (*volatile new_column)(long, const char *, double, int) = add_column;
 //@ i64 passes_width i64* i32
-//@lost passes_width x86-64 .*
-//@lost passes_width arm64 .*
 KEEP long passes_width(const long *p, int k) { double w = get_width(p); const char *name = get_name(k); return new_column(k, name, w, 7); }
 
 // C++ keeps a mark in the lowest bit of a method's address. No function of the original has it set.

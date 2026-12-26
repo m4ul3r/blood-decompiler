@@ -475,7 +475,7 @@ class Target:
         """Compiles what every rebuilt library gets. It ends each function."""
         self.hooks = os.path.join(work, "forget_registers.o")
         source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forget_registers.c")
-        subprocess.run([*self.compiler("gcc"), "-O1", "-fPIC", "-c", "-o", self.hooks, source], check=True)
+        subprocess.run([*self.compiler("gcc"), "-O1", "-fPIC", "-fno-stack-protector", "-c", "-o", self.hooks, source], check=True)
 
     def rebuilder(self, name="gcc", forgets=True):
         """The compiler for decompiled code, with its options. If it `forgets`, what a function does not return by its
