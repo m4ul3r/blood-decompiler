@@ -74,7 +74,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records` and `propagate` (structures, and which functions share them), `aggregates` (structures by value on ARM32), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `noreturn.c` functions of the program that are called `err` or `error`, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
+| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `noreturn.c` functions of the program that are called `err` or `error`, `arm64_*.c` what only ARM64 has, `vectors.c` whole vector registers as arguments and results on x86-64, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
 | `tools/` | The checks below |
 
 ## Checks
@@ -334,6 +334,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   The stack protector's check leaves a zero for nobody.
 - `unit` returns more than callers in the file ask for where the code may have put it there, since other files can ask
   for it. `decompile` does so only for functions without callers.
+- On x86-64, a number and a vector come back in the same register, and packed instructions work on numbers as well: `fabs`
+  clears a bit in both halves. A whole register is right for both kinds of callers, so `unit` returns that whenever the function
+  put something in the upper half (`World.upper_shows`), unless it has the name of a library function that returns a number.
+  `decompile` needs proof: a load of 16 bytes, integers side by side, a constant, or an argument whose upper half the function
+  needs anyway. If it calculates numbers in both halves, there is a note. Numbers in `xmm0` and `xmm1` go first, since C cannot
+  return those together with the upper half.
 - Records inferred from accesses are `packed` and `may_alias`: other pointers can reach the same bytes as another type.
 - C has no pointer that runs from a register argument into those on the stack, although a structure can be split that
   way on 32-bit ARM. Such functions copy both into one array `frame`.
@@ -592,6 +598,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   them, they count as code. `.gcc_except_table` and `.ARM.extab` count as constants of the program.
 - No model for AVX-512, SHA-512, most of MMX, shadow stacks, `lahf`, `rcl`/`rcr` by `cl`, `fptan`,
   `fsincos` and BCD.
+- Vectors on x86: `_mm_add_sd` and the like look the same as calculating with one `double`, so the upper half that they keep is not
+  returned. Neither is one that a load cleared, nor one in a function that also stores what it returns. Calls of imports without a prototype pass and return the lower
+  half. Vectors of 32 bytes only have their first half, with a note. On i386, none is a parameter or a result, and only reading one
+  leads to a note. On Windows, only the lower half comes back, mostly with a note.
 - `_Complex long double` results (two x87 values), and structures by value with more than 16 bytes
   that callers copy with AVX (they print a note).
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
