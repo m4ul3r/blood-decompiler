@@ -16,6 +16,7 @@ target/bloodcomp signatures FILE [NAME...]   # DWARF, PDB or inferred prototypes
 target/bloodcomp decompile FILE --pdb PATH [NAME...]  # use a matching local Windows PDB
 target/bloodcomp structs FILE [NAME...]      # record definitions and field offsets
 target/bloodcomp decompile FILE [NAME...]    # for reading, including named fields
+target/bloodcomp diagnostics FILE [NAME...]  # one JSON object per issue, no C output
 target/bloodcomp fragments FILE [NAME...]    # individual C definitions and entry addresses
 target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug-type guesses
 target/bloodcomp ir FILE NAME...             # the form in between, for debugging
@@ -29,6 +30,11 @@ entries. Whole-file exports and `unit` bypass it, and so do commands that look f
 Use `bloodcomp --no-cache COMMAND FILE ...` to skip reads and writes, or set
 `BLOODCOMP_CACHE_DIR` to an absolute directory (default `$XDG_CACHE_HOME` or `~/.cache`).
 The private `bloodcomp/` subdirectory can contain decompiled text. It is safe to remove.
+
+`diagnostics` uses the same analysis as `decompile`. Each line gives `function`, `entry`, `address`,
+`category` and `detail`. Addresses are hexadecimal strings. Use `category` rather than parsing the
+explanation. An empty listing means there were no reported problems, not proof of equivalence.
+
 A fragment query with both matched and unmatched addresses still prints the matched functions.
 Its answer is not cached, so each invocation reports every missing address. `ir` requires a selector.
 Uncached `decompile` output is written in batches. A unit or a set of fragments needs its shared
