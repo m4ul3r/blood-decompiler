@@ -436,8 +436,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - What a call leaves in a register that holds no result is unknown. Where ways through the function meet, it
   only counts if an instruction has moved it: a path that needs it otherwise does not exist.
 - A branch shows what a choice with the same condition gave, also one with the opposite condition (`Lifter.past_branch`).
-  Code for 32-bit ARM often has instructions that only run if a condition holds right before the branch on it. Otherwise,
-  what was in the register before seems to reach a return where it never does, and a function without a result shows one.
+  Otherwise, what was in the register before seems to reach a return where it never does, and a function without a result
+  shows one.
 - A call does leave a register alone that the convention lets it change, if the callee is a function of the image
   and every way through it returns with what the register held (`Lifted.kept`). GCC relies on that between the
   functions of one file (`-fipa-ra`), so the caller's value lives on, in `unit` as a C variable. It holds across
@@ -814,8 +814,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Whoever uses a word also uses what others returned for it, so that goes down the chain (`World.pass_use`), up to a
   function that has made a number itself. It does not settle that a function has a word: on ARM, what a call leaves in
   `r0` is also where the next one finds its first argument (`World.shown_words`).
-- On 32-bit ARM, `s0` is half of `d0`. What an unknown call left there only is a `float` if that call certainly got a
-  number, or if another path returns one, and never next to the result of a later call (`Func.is_behind_call`).
+- None of this applies to 32-bit ARM yet, and the text for it is as before (`tells_leftovers`). A word that is still in
+  `r0` when the next call comes counts as a sure use there and beats a number for good, and `s0` is a register of its
+  own, in which any call can have left something. With these rules, more functions were right, but some that were right
+  before became an `int32_t`, such as `float r = gi ? -y : ef(y); gf = y * 2; return r;` with `-marm -Os`.
 - A number that is only handed on is as wide as what callers want of the function that does so. The register alone says
   64 bits, and one such claim makes a `double` of every `float` further down (`World.note_results`).
 - `xor eax,eax` before the return can be `return 0`, but compilers also clear the registers that were in use if they are
@@ -915,6 +917,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 
 ## Known gaps
 
+- Results that are only left over still count as arguments of the next call, on every machine where both are in the same
+  register, and that decides what the first function returns. With `h` handing its registers on to an unknown function,
+  `float f(void) { ev(gi); return gf + 1; }` and `float g(int a) { float r = f(); h(); return r; }` give a `void *f` for
+  ARM64 with `-O1`. The other way round, `int e(int a) { d(); int r = ei(a); gi = 2; return r; }` is a `double` if `d`
+  returns one, on x86-64 as well: that number seems to go to `ei`, so `ei` seems to return one.
 - Files without section headers: a static program has no dynamic table, so its stubs for functions that it picks when it
   starts have no names. If such a file has constants in the same segment as its code and no `.fini` of the linker before
   them, they count as code. `.gcc_except_table` and `.ARM.extab` count as constants of the program.
