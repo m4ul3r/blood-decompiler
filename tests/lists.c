@@ -53,3 +53,12 @@ APART double all_quads(int n, ...) { va_list l; __float128 s = 0; va_start(l, n)
 //@ f64 t_all_quads i32 i32
 double t_all_quads(int x, int y) { __float128 v = x; return all_quads(3, v + 1, v, (__float128)y); }
 #endif
+//@only arm64
+#ifdef __aarch64__
+APART double after_number(double x, ...) { va_list l; va_start(l, x); double v = va_arg(l, double); va_end(l); return v * 3 - x; }
+APART double after_both(double x, int n, ...) { va_list l; va_start(l, n); double s = x; for (int i = 0; i < n; i++) s = s * 2 + va_arg(l, double); s += va_arg(l, int64_t); va_end(l); return s; }
+//@ f64 t_after_number i32 i32
+double t_after_number(int x, int y) { return after_number(x, (double)y); }
+//@ f64 t_after_both i32 i32
+double t_after_both(int x, int y) { return after_both(x, 2, (double)y, 1.5, (int64_t)x - y); }
+#endif
