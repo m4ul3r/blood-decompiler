@@ -608,12 +608,12 @@ priv fn ir.Func.constants_of(f: ir.Func, id: u32) -> Vec<u64> {
 }
 
 /// Takes the guesses from `call` that a library function does not look at. What this block has put in a register for nothing
-/// but the call is there because the source has it.
-priv fn World.end_arguments(w: World, f: ir.Func, mut call: ir.Call) {
-    let .Some((most, uses)) = w.variadic_uses(f, call) else { return }
+/// but the call is there because the source has it. Returns whether the arguments found cover what the library can use.
+priv fn World.end_arguments(w: World, f: ir.Func, mut call: ir.Call) -> bool {
+    let .Some((most, uses)) = w.variadic_uses(f, call) else { return false }
     let kept = std.num.min(most, std.num.max(uses, call.certain))
     // On 32-bit ARM, only that its address may go to a call shows a list of arguments that a function starts for itself.
-    if w.convention.style == .Aapcs32 { for k in kept..call.args.len() { if f.may_be_on_stack(call.args[k]) { return } } }
+    if w.convention.style == .Aapcs32 { for k in kept..call.args.len() { if f.may_be_on_stack(call.args[k]) { return true } } }
     // None of these take numbers.
     call.floats.clear()
     call.certain_floats = 0
@@ -623,6 +623,19 @@ priv fn World.end_arguments(w: World, f: ir.Func, mut call: ir.Call) {
         if call.on_stack.len() > 0 { call.on_stack.truncate(call.on_stack.len() - 1) }
     }
     if call.certain > kept { call.certain = kept }
+    call.args.len() >= uses
+}
+
+/// A jump can leave the caller's arguments in place without ever reading them. A write to a register says nothing about
+/// where those words end. Use the words a caller showed us, not a guess based on the number of registers.
+priv fn Lifter.may_forward_stack(l: Lifter, w: World, sp: u32, call: ir.Call) -> bool {
+    let c = l.convention
+    if c.style != .SystemV && c.style != .Aapcs64 && c.style != .Aapcs32 { return false }
+    if frame_offset(l.f, sp) != .Some(c.stack_start) { return false }
+    let entry = l.f.blocks[0].addr
+    if w.declared.get_view(entry) is .Some(s) && !s.open && c.fits_registers(s) { return false }
+    if w.words.get_cloned(entry) is .Some(n) && l.stack_used + call.on_stack.len() >= n { return false }
+    true
 }
 
 /// Whether word `k` on the stack, at `place`, holds nothing that this function can pass to a call: pushing whatever
@@ -1394,6 +1407,7 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     l.taken = Taken.of(c, c.float_count == 0 || (!c.is_o32() && (is_open || (callee is .Direct(to) && w.label(to).starts_with("__aeabi_")))), is_open)
     let set = l.unread
     let handed = if tail { l.own_words } else { 0 }
+    let may_forward = false
     let is_partial = callee is .Direct(to) && w.is_partial(to)
     if callee is .Direct(to) && is_partial {
         let is_named = signature is .Some(s) && (for kind in s.params { if kind.is_float() { break true } } else { false })
@@ -1431,8 +1445,13 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
             if (!w.is_exact || c.style == .Cdecl) && (s.format > 0 || s.forwards_rest) { l.hidden_formats.insert(addr) }
             let named = call.args.len()
             l.guess_arguments(w, true, s.beyond, handed, sp, mut call)
-            if call.args.len() <= named && (s.beyond || (callee is .Direct(to) && w.surely_reads_stack(to))) { l.lost_arguments.push(addr) }
-            w.end_arguments(l.f, mut call)
+            let missing = if tail { call.on_stack.is_empty() } else { call.args.len() <= named }
+            let covered = w.end_arguments(l.f, mut call)
+            if missing && (s.beyond || (callee is .Direct(to) && w.surely_reads_stack(to))) { l.lost_arguments.push(addr) }
+            else if tail && !covered && callee is .Direct(to) {
+                // Some lists have no variable part left: the signature includes all the places the function reads.
+                may_forward = !(w.finished.get_view(w.code_behind(to)) is .Some(last) && last.lifted.variadic is .Some(v) && v.is_fixed)
+            }
         } else if is_partial { l.guess_arguments(w, false, false, handed, sp, mut call) }
         l.pass_extra(s, mut call)
         // The callee may look at more of a structure than the words that it names.
@@ -1442,6 +1461,7 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
         // What the program finds there when it starts takes the same as whatever it puts there later, or less.
         let (words, numbers) = w.least_arguments(l.f, callee)
         if tail && words > c.int_count { handed = std.num.max(handed, words - c.int_count) }
+        may_forward = tail && callee is .Direct(to) && w.image.extern_at(to).is_some()
         l.guess_arguments(w, false, false, handed, sp, mut call)
         words = std.num.min(words, c.int_count)
         if call.certain < words && call.args.len() >= words { call.certain = words }
@@ -1520,8 +1540,10 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     let is_extended = result == .Extended && l.convention.extended == 80
     let left = l.left_on_stack(addr)
     l.f.calls[index].extended = std.num.max(left, if !is_extended { 0i64 } else if signature is .Some(s) && s.pair { 2 } else { 1 }).to_u8()
-    // If no caller shows what is there, nothing does.
-    if tail && left > 0 && signature is .None && c.style == .SystemV && l.f.calls[index].on_stack.is_empty() { l.hidden_arguments.push(addr) }
+    if may_forward && l.may_forward_stack(w, sp, l.f.calls[index]) {
+        let example = if c.style == .SystemV { ", such as a `long double`" } else { "" }
+        l.notes.push(diagnostic.at(.Arguments, addr, "the jump at 0x${elf.hex(addr)} may also pass incoming stack arguments$example; their number is unknown"))
+    } else if tail && left > 0 && signature is .None && c.style == .SystemV && l.f.calls[index].on_stack.is_empty() { l.hidden_arguments.push(addr) }
     if is_extended || (c.style == .Cdecl && result.is_float()) || left > 0 {
         let bits = if c.style == .Cdecl && result.is_float() { result.bits() } else { 80u8 }
         let value = l.f.intern(ir.Node { op: .CallExtra, bits, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: index | ir.EXTRA_FLOAT })
