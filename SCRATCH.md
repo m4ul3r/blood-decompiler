@@ -766,7 +766,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   it, one in eight to a few statements at the end of a branch or a loop body, and one in forty goes backwards or
   into a loop: there the compiler copied the test of a loop, and that copy would have to be found.
 - A part of a result does not show if it is an argument that the function leaves where it was, or that it also reads
-  itself, unless something in the file uses it. `roundtrip.py --interfaces` finds LOSTRATE, all among those that only another library calls.
+  itself, unless something in the file uses it. Of the 2,000 that `roundtrip.py --interfaces 200 --seed 1` compiles, that is wrong for 52 on
+  x86-64, 48 on ARM64 and 18 on 32-bit ARM, all among those that only another library calls.
 - On ARM32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, if nothing in the function shows
   that the second word is one, too (`random_58` and `random_127` of `--readable --random 200 --seed 1`). On Cortex-M, that
   also happens to what `__aeabi_ldivmod` and similar helpers return.

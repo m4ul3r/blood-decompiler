@@ -75,6 +75,7 @@ def source_types(path):
     functions = {}
     with open(path, "rb") as file:
         elf = ELFFile(file)
+        mask = ~1 if elf["e_machine"] == "EM_ARM" else ~0
         if not elf.get_section_by_name(".debug_info"): sys.exit(f"{path} has no debug information")
         for unit in elf.get_dwarf_info().iter_CUs():
             for die in unit.iter_DIEs():
@@ -85,7 +86,7 @@ def source_types(path):
                     for d in work.pop().iter_children():
                         if d.tag == "DW_TAG_lexical_block": work.append(d)
                         if d.tag == "DW_TAG_variable" and "DW_AT_location" in d.attributes and (at := frame_offset(d.attributes["DW_AT_location"].value)) is not None: variables[at].append(typed(d))
-                functions[die.attributes["DW_AT_low_pc"].value & ~1] = typed(die), parameters, variables
+                functions[die.attributes["DW_AT_low_pc"].value & mask] = typed(die), parameters, variables
         return functions, elf["e_machine"], elf.elfclass
 
 

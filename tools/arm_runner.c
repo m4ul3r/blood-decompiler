@@ -334,8 +334,8 @@ static void check(const struct function *f, struct kind shown, void *original, v
     }
 }
 
-static void *load(const char *path, const char *version) {
-    void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+static void *load(const char *path, const char *version, int how) {
+    void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL | how);
     if (library) return library;
     fprintf(stderr, "the %s library does not load: %s\n", version, dlerror());
     exit(2);
@@ -368,7 +368,9 @@ int main(int count, char **words) {
     size_t size;
     const uint8_t *data = read_description(words[1], &size);
     const struct heading *heading = (const struct heading *)data;
-    void *original = load(words[2], "original"), *rebuilt = load(words[3], "rebuilt");
+    // What decompiled code calls is looked up in the libraries it was linked with before those of this program:
+    // a source can have a function with a name from the C library.
+    void *original = load(words[2], "original", 0), *rebuilt = load(words[3], "rebuilt", RTLD_DEEPBIND);
     uint8_t *skip = malloc(heading->trials + 1);
     if (!skip) fail("no memory");
     size_t at = sizeof *heading;

@@ -1,0 +1,203 @@
+"""Regression tests for interrupted native and Thumb comparisons, and for results that get lost."""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+if __package__:
+    from . import roundtrip, thumb_calls
+else:
+    import roundtrip
+    import thumb_calls
+
+
+class NativeTests(unittest.TestCase):
+    def compare(self, original, rebuilt):
+        return roundtrip.isolated(SimpleNamespace(f=original), SimpleNamespace(f=rebuilt),
+                                  ("f", "i32", []), None, roundtrip.Trials(2, 1, None))
+
+    def test_only_completed_comparisons_are_same(self):
+        self.assertEqual(self.compare(lambda: 7, lambda: 7), ("", 4, 0))
+        for code in (0, 9):
+            with self.subTest(code=code):
+                def leave(): return os._exit(code)
+                self.assertEqual(self.compare(leave, lambda: 7), (roundtrip.NOTHING, 2, 2))
+                message, calls, skipped = self.compare(lambda: 7, leave)
+                self.assertIn(f"left the process (exit {code})", message)
+                self.assertEqual((calls, skipped), (2, 0))
+
+    def test_original_exit_skips_only_that_input(self):
+        trials = roundtrip.Trials(2, 1, None)
+        first = roundtrip.number(trials.random("f"), "i32")
+
+        def original(x):
+            if x == first: os._exit(0)
+            return x
+
+        result = roundtrip.isolated(SimpleNamespace(f=original), SimpleNamespace(f=lambda x: x + 1),
+                                    ("f", "i32", ["i32"]), None, trials)
+        self.assertIn("decompiled gives", result[0])
+        self.assertEqual(result[1:], (3, 1))
+
+    def test_signals_and_python_errors(self):
+        def crash(): os.kill(os.getpid(), signal.SIGKILL)
+        def error(): raise ValueError("bad call")
+        self.assertEqual(self.compare(crash, lambda: 0), (roundtrip.NOTHING, 2, 2))
+        self.assertEqual(self.compare(lambda: 0, crash), ("f: crashed with SIGKILL", 2, 0))
+        self.assertEqual(self.compare(error, lambda: 0), ("raised ValueError: bad call", 1, 0))
+
+
+class LostResultTests(unittest.TestCase):
+    ORIGINAL = """#include <stdint.h>
+//@ f64 number f64
+double number(double x) { return x * 3; }
+//@ f32 small f32
+float small(float x) { return x * 3; }
+//@ i32 word i32
+int32_t word(int32_t x) { return x * 3; }
+//@ i64 half i64
+int64_t half(int64_t x) { return x * 3; }
+//@ i32 cut i32
+int32_t cut(int32_t x) { return x * 3; }
+//@ f64 other_kind f64
+double other_kind(double x) { return x * 3; }
+//@ i32 zero i32
+int32_t zero(int32_t x) { return 0; }
+//@ i32 extended i32
+int32_t extended(int32_t x) { return (int8_t)x; }
+//@ void nothing i32 i32*
+void nothing(int32_t x, int32_t *p) { *p += x; }
+"""
+    # As if decompiled. The calculations are still there, so the results would be in their registers.
+    REBUILT = """#include <stdint.h>
+void number(double x) {
+    *(volatile double *)&x = x * 3;
+}
+void small(float x) {
+    *(volatile float *)&x = x * 3;
+}
+void word(int32_t x) {
+    *(volatile int32_t *)&x = x * 3;
+}
+int32_t half(int64_t x) {
+    return x * 3;
+}
+int8_t cut(int32_t x) {
+    return x * 3;
+}
+int64_t other_kind(double x) {
+    *(volatile double *)&x = x * 3;
+    return 1;
+}
+void zero(int32_t x) {
+}
+int8_t extended(int32_t x) {
+    return x;
+}
+void nothing(int32_t x, int32_t *p) {
+    *p += x;
+}
+"""
+    # The second register of a pair. A division leaves the remainder in it on x86-64.
+    PAIRS = """#include <stdint.h>
+struct words { int64_t a, b; };
+struct numbers { double a, b; };
+#ifndef OUTSIDE
+__attribute__((noinline)) struct words divide(int64_t a, int64_t b) { b = (b & 255) + 1; return (struct words){ a / b, a % b }; }
+__attribute__((noinline)) struct numbers around(double a) { return (struct numbers){ a + 1, a - 1 }; }
+#else
+//@outside
+struct words divide(int64_t a, int64_t b);
+struct numbers around(double a);
+//@ void uses_words i64 i64 i64*
+void uses_words(int64_t a, int64_t b, int64_t *p) { struct words t = divide(a, b); p[0] = t.a; p[1] = t.b; }
+//@ void uses_numbers i32 f64*
+void uses_numbers(int32_t a, double *p) { struct numbers t = around((int16_t)a); p[0] = t.a; p[1] = t.b; }
+#endif
+"""
+    REBUILT_PAIRS = """#include <stdint.h>
+int64_t divide(int64_t a, int64_t b) {
+    return a / ((b & 255) + 1);
+}
+double around(double a) {
+    return a + 1;
+}
+"""
+
+    def outcomes(self, arch, original, rebuilt):
+        """What becomes of each function if the text `rebuilt` stands for the decompiled `original`."""
+        target = roundtrip.TARGETS[arch]()
+        emulator = getattr(target, "emulator", None)
+        if not shutil.which(target.compiler("gcc")[0]) or emulator and not shutil.which(emulator):
+            self.skipTest(f"no compiler or emulator for {arch}")
+        with tempfile.TemporaryDirectory() as folder:
+            place = Path(folder)
+            (place / "made").mkdir()
+            (place / "lost.c").write_text(original)
+            (place / "made/lost.c").write_text(rebuilt)
+            subprocess.run([sys.executable, roundtrip.__file__, "--tool-is-source", "--arch", arch, "--builds", "gcc -O1", "--trials", "40",
+                            "--report", place / "report", place / "made", place / "lost.c"], capture_output=True, text=True)
+            return {name: outcome for name, (outcome, _) in json.loads((place / "report").read_text())[0]["functions"].items()}
+
+    def test_what_the_text_does_not_return_is_wrong(self):
+        for arch in roundtrip.TARGETS:
+            with self.subTest(arch=arch):
+                found = self.outcomes(arch, self.ORIGINAL, self.REBUILT)
+                self.assertEqual({name for name, outcome in found.items() if outcome == "same"}, {"extended", "nothing"})
+                self.assertEqual(len(found), 9)
+
+    def test_the_second_register_of_a_pair(self):
+        for arch in ("x86-64", "arm64"):
+            with self.subTest(arch=arch):
+                self.assertEqual(self.outcomes(arch, self.PAIRS, self.REBUILT_PAIRS), {"uses_words": "WRONG", "uses_numbers": "WRONG"})
+
+    def test_known_losses(self):
+        known = self.ORIGINAL + "//@lost word x86-64 gcc -O1\n//@lost nothing x86-64 gcc .*\n//@lost half x86-64 clang .*\n"
+        found = self.outcomes("x86-64", known, self.REBUILT.replace("*(volatile int32_t *)&x = x * 3;", 'register int32_t r __asm__("eax") = x * 3; __asm__ volatile("" :: "r"(r));'))
+        self.assertEqual((found["word"], found["nothing"], found["half"]), ("lost", "same", "WRONG"))
+
+
+class ThumbTests(unittest.TestCase):
+    def execute(self, program, results=None):
+        # Exercise real pipe contents and exit statuses without a cross compiler or QEMU.
+        return thumb_calls.run_program([sys.executable, "-c", program], ".", ["f0", "f1", "f2"],
+                                       {} if results is None else results)
+
+    def test_complete_and_uncompiled(self):
+        results = self.execute(r'print("0 runs\n0 same\n2 runs\n2 arguments")', {"f1": "do not compile"})
+        self.assertEqual(results, {"f0": "same", "f1": "do not compile", "f2": "arguments"})
+
+    def test_empty_partial_and_misordered_reports(self):
+        for output in ("", "0 runs\n0 same\n", "0 runs\n0 same\n1 runs\n", "0 runs\n0 same\n2 runs\n2 same\n",
+                       "0 runs\n1 same\n", "0 runs\n0 same\n0 runs\n0 same\n", "0 runs\n0 unknown\n"):
+            with self.subTest(output=output), self.assertRaisesRegex(RuntimeError, "f[01]"):
+                self.execute(f"import sys; sys.stdout.write({output!r})")
+
+    def test_nonzero_even_after_all_results(self):
+        rows = "".join(f"{k} runs\n{k} same\n" for k in range(3))
+        for output in ("", rows):
+            with self.subTest(output=output), self.assertRaisesRegex(RuntimeError, "exited 7"):
+                self.execute(f"import sys; sys.stdout.write({output!r}); sys.exit(7)")
+
+    def test_crash_must_be_during_a_call(self):
+        with self.assertRaisesRegex(RuntimeError, "f1"):
+            self.execute(r'import os, signal; print("0 runs\n0 same", flush=True); os.kill(os.getpid(), signal.SIGKILL)')
+        results = self.execute(r'''
+import os, signal, sys
+if sys.argv[1] == "0":
+    print("0 runs\n0 same\n1 runs", flush=True)
+    os.kill(os.getpid(), signal.SIGKILL)
+if sys.argv[1] == "2":
+    print("2 runs\n2 memory")
+''')
+        self.assertEqual(results, {"f0": "same", "f1": "crash", "f2": "memory"})
+
+
+if __name__ == "__main__":
+    unittest.main()
