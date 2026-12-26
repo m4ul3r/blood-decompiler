@@ -1,0 +1,269 @@
+/// Values that code hands over in registers for which the calling convention has no argument. Assembly does that between
+/// functions of one file: a stub of GMP puts a number into `al` and jumps to the code that all stubs share, and the one
+/// that glibc has for system calls in Thumb code takes the number in `ip` and three arguments in `r4` to `r6`.
+///
+/// The code of the function shows it: it computes with a register that nobody has set there. In C, these come as parameters
+/// behind all others. So nothing changes for whoever calls the function without them, and what it reads then is as unknown
+/// as it was.
+namespace lift
+
+/// The registers outside of the convention that the function takes something in, and how much of each it looks at. What C
+/// cannot pass goes to `Lifted.unset`.
+fn World.extra_registers(w: World, mut lifted: Lifted) -> Vec<abi.Extra> {
+    let out: Vec<abi.Extra> = []
+    // Nothing can come behind arguments without a name, and debug information says how structures go.
+    let is_fixed = lifted.variadic.is_some() || w.aggregates.contains(lifted.f.blocks[0].addr)
+    for (r, bits, is_spare) in w.unset_registers(lifted) {
+        // How many vector registers have an argument is up to the convention.
+        if lifted.variadic.is_some() && w.convention.vector_count == .Some(r) { continue }
+        if is_fixed || r >= w.convention.registers { lifted.unset.push(r); continue }
+        out.push(abi.Extra { register: r, kind: match bits { 8 => .Byte, 16 => .Short, 32 => .Int, _ => .Long }, is_spare })
+    }
+    out
+}
+
+/// Fills in `Lifted.reads_result`, and drops what the function has only found in a register and seems to hand on: it does not
+/// set an argument for its callee there, so there is none. For `abi.Extra.is_spare`, that is a system call with fewer of them.
+/// And whoever stores the registers of its callers somewhere, as `setjmp` does, finds something in each that says nothing to
+/// it. If the function also reads the register itself, it is a parameter to hand on.
+fn World.settle_extra(w: World, mut lifted: Lifted) {
+    let taken: Set<u32> = Set.new()
+    for (r, _, _) in w.unset_registers(lifted) { taken.insert(r) }
+    lifted.reads_result = taken.contains(w.convention.result)
+    for c in 0..lifted.f.calls.len() {
+        let callee = lifted.f.calls[c].callee
+        if lifted.f.is_system_call(lifted.f.calls[c]) {
+            for k in 1..lifted.f.calls[c].args.len() {
+                let value = lifted.f.calls[c].args[k]
+                let n = lifted.f.node(value)
+                if n.op != .Input || taken.contains(n.imm.to_u32()) || !can_be_handed(w.convention, n.imm) { continue }
+                lifted.f.calls[c].args[k] = lifted.f.undef(n.bits)
+            }
+            continue
+        }
+        if lifted.f.calls[c].extra.is_empty() { continue }
+        let .Direct(to) = callee else { continue }
+        let .Some(s) = w.signature(to) else { continue }
+        for k in 0..std.num.min(s.extra.len(), lifted.f.calls[c].extra.len()) {
+            let r = s.extra[k].register
+            if taken.contains(r) || !(s.extra[k].is_spare || w.convention.is_preserved(r.to_u64())) { continue }
+            let value = lifted.f.calls[c].extra[k]
+            if lifted.f.is_only_input(value, r) { lifted.f.calls[c].extra[k] = lifted.f.undef(lifted.f.node(value).bits) }
+        }
+    }
+}
+
+/// Whether a caller that has set register `r` right before a call shows that it is meant for the callee. One that the callee
+/// has to restore can hold a variable of the caller, and `al` counts the vector registers in calls by the convention.
+priv fn can_be_handed(c: abi.Convention, r: u64) -> bool {
+    r < c.registers.to_u64() && is_free(c, r) && !c.is_preserved(r) && c.vector_count != .Some(r.to_u32())
+}
+
+/// See `ir.Call.handed`.
+fn Lifter.handed(l: Lifter) -> u32 {
+    let out: u32 = 0
+    for r in 0..l.convention.registers { if l.unread[r] && !(l.tests_result && r == l.convention.result) && can_be_handed(l.convention, r.to_u64()) { out |= 1u32 << r } }
+    out
+}
+
+/// Whether some caller has set register `r` for the function at `addr`.
+fn World.is_handed(w: World, addr: u64, r: u32) -> bool { ((w.handed.get_cloned(addr) ?? 0) >> r) & 1 != 0 }
+
+/// Whether `call` is a system call.
+priv fn ir.Func.is_system_call(f: ir.Func, call: ir.Call) -> bool { call.callee is .Helper(name) && f.asms[name].starts_with("raw_syscall") }
+
+/// The registers that the function reads although neither it nor the convention puts anything there, how much of each, and
+/// whether it is `abi.Extra.is_spare`.
+priv fn World.unset_registers(w: World, lifted: Lifted) -> Vec<(u32, u8, bool)> {
+    let f: view ir.Func = lifted.f
+    let out: Vec<(u32, u8, bool)> = []
+    let c = w.own_convention(lifted)
+    let live = f.live()
+    let inputs: Vec<u32> = []
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if live[i] && n.op == .Input && f.resolve(i.to_u32()) == i.to_u32() && is_free(c, n.imm) { inputs.push(i.to_u32()) }
+    }
+    if inputs.is_empty() { return out }
+    let users = f.users(live)
+    // To push a register is no use of it, wherever the function restores it.
+    let idle = idle_uses(f, users, true)
+    let handed = w.handed.get_cloned(f.blocks[0].addr) ?? 0
+    for id in inputs {
+        // If a caller has set it, it does not matter that it only has a use where paths meet.
+        let is_handed = f.nodes[id].imm < c.registers.to_u64() && (handed >> f.nodes[id].imm.to_u32()) & 1 != 0
+        if !(is_handed || w.is_read(c, f, users, id, lifted.saves.contains(f.nodes[id].imm))) || !w.has_purpose(f, lifted.slots, users, idle, id) { continue }
+        let r = f.nodes[id].imm.to_u32()
+        let bits = bits_used(f, users, id)
+        let is_spare = is_only_for_kernel(f, users, id)
+        let is_known = false
+        for k in 0..out.len() { if out[k].0 == r { is_known = true; out[k] = (r, std.num.max(out[k].1, bits), out[k].2 && is_spare) } }
+        if !is_known { out.push((r, bits, is_spare)) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// Whether only system calls with an unknown number get the input `id`, as something other than that number.
+priv fn is_only_for_kernel(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
+    for u in users[id] {
+        if u == ir.NONE || f.nodes[u].op != .Call { return false }
+        let call: view ir.Call = f.calls[f.nodes[u].imm]
+        if !f.is_system_call(call) || f.as_const(call.args[0]) is .Some(_) || f.resolve(call.args[0]) == id { return false }
+    }
+    true
+}
+
+/// Whether some instruction reads the input `id` by itself. If it only meets other values where paths come together, one of
+/// those paths leaves a variable unset, and the compiler knew that nobody gets there. A loop that starts with it does read
+/// it, unless the function saves the register for its caller (`is_saved`): then it has a variable of its own there. And if
+/// it only lies where words on the stack go for a call, a push has moved the stack pointer. See `World.settle_extra` for what is
+/// only handed on. A system call that is known shows no argument either: what nobody has set there is one that it does not need.
+priv fn World.is_read(w: World, c: abi.Convention, f: ir.Func, users: Vec<Vec<u32>>, id: u32, is_saved: bool) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        for u in users[at] {
+            if u == ir.NONE { return true }
+            let n = f.nodes[u]
+            match n.op {
+                .Trunc | .Zext | .Sext | .Insert => work.push(u)
+                .Select if f.resolve(n.a) != at => ()
+                .Phi if is_saved => ()
+                .Phi => {
+                    let p: view ir.Phi = f.phis[n.imm]
+                    let meets = false
+                    for k in 0..p.args.len() { if f.resolve(p.args[k]) != at && !f.comes_from(f.blocks[p.block].preds[k], p.block) { meets = true } }
+                    if !meets { return true }
+                }
+                .Call => {
+                    let call: view ir.Call = f.calls[n.imm]
+                    if f.is_system_call(call) && f.as_const(call.args[0]) is .Some(_) && can_be_handed(w.convention, f.nodes[id].imm) { continue }
+                    let on_stack: u64 = 0
+                    for k in 0..call.args.len() {
+                        if f.resolve(call.args[k]) != at { continue }
+                        if k < c.int_count || call.callee is .Helper(_) { return true }
+                        on_stack += 1
+                    }
+                    let spare: u64 = 0
+                    if call.callee is .Direct(to) && w.signature(to) is .Some(s) {
+                        for k in 0..std.num.min(s.extra.len(), call.extra.len()) { 
+                            if f.resolve(call.extra[k]) != at { continue }
+                            let is_same = s.extra[k].register.to_u64() == f.nodes[id].imm
+                            if !(s.extra[k].is_spare || (is_same && c.is_preserved(f.nodes[id].imm))) { return true }
+                            spare += 1
+                        }
+                    }
+                    if on_stack + spare == 0 { return true }
+                }
+                // Whoever saves its vector registers for a list of arguments first looks at how many there are, even if
+                // nothing needs them.
+                .Eq | .Ne => if !decides_nothing(f, users, u) { return true }
+                _ => return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether the test `cond` only chooses between ways that do the same.
+priv fn decides_nothing(f: ir.Func, users: Vec<Vec<u32>>, cond: u32) -> bool {
+    for u in users[cond] { if u != ir.NONE { return false } }
+    let found = false
+    for b in f.blocks {
+        for s in b.stmts { if s is .Store { value, .. } && f.resolve(value) == cond { return false } }
+        match b.end {
+            .Branch { cond: tested, yes, no } if f.resolve(tested) == cond => {
+                if f.behind_nothing(yes) != f.behind_nothing(no) { return false }
+                found = true
+            }
+            .Return { value, float, high, rest } => for r in [value, float, high, rest] { if r != ir.NONE && f.resolve(r) == cond { return false } }
+            _ => ()
+        }
+    }
+    found
+}
+
+/// Where a way goes on that leads to `block`, if that is an empty one that nothing else leads to. The place behind it must
+/// not tell the ways apart.
+priv fn ir.Func.behind_nothing(f: ir.Func, block: u32) -> u32 {
+    let at: view ir.Block = f.blocks[block]
+    if at.stmts.is_empty() && at.preds.len() == 1 && at.end is .Jump(to) && f.incoming(block, to).is_empty() { to } else { block }
+}
+
+/// Whether a way leads from the start of `block` to the end of `to`.
+priv fn ir.Func.comes_from(f: ir.Func, to: u32, block: u32) -> bool {
+    let work: Vec<u32> = [block]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if at == to { return true }
+        if !seen.insert(at) { continue }
+        for next in f.blocks[at].end.targets() { work.push(next) }
+    }
+    false
+}
+
+/// How much of the register that `id` stands for has a use. Whoever sets only its lowest byte must not seem to pass on
+/// the rest, which nobody has set.
+priv fn bits_used(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> u8 {
+    let out: u8 = 0
+    for u in users[id] {
+        if u == ir.NONE || f.nodes[u].op != .Trunc { return f.nodes[id].bits }
+        let bits = f.nodes[u].bits
+        out = std.num.max(out, if bits <= 8 { 8 } else if bits <= 16 { 16 } else if bits <= 32 { 32 } else { 64 })
+    }
+    out
+}
+
+/// Whether a function could be given something in register `r` although the convention `c` has no argument there. The stack
+/// pointer and the way back are not up to the caller, nor are the address of the function itself and the global pointer on
+/// MIPS.
+priv fn is_free(c: abi.Convention, r: u64) -> bool {
+    if r >= XMM_LOW.to_u64() { return r >= XMM_LOW.to_u64() + c.float_count && r < XMM_LOW.to_u64() + c.vectors.to_u64() && c.float_count > 0 }
+    if r >= c.registers.to_u64() || c.int_index(r) is .Some(_) || r == c.stack_pointer.to_u64() || c.result_place == .Some(r.to_u32()) { return false }
+    match c.style {
+        .Aapcs64 => r != 30
+        .Aapcs32 => r != arm32.LR.to_u64() && r != 15
+        .O32 | .O32Big => r != 0 && r < 24 || r == 30
+        _ => true
+    }
+}
+
+/// `new` with everything that callers were told about in `old`.
+fn agreed_extra(old: Vec<abi.Extra>, new: Vec<abi.Extra>) -> Vec<abi.Extra> {
+    let out = new.clone()
+    for e in old {
+        let is_known = false
+        for k in 0..out.len() {
+            if out[k].register != e.register { continue }
+            is_known = true
+            if e.kind.bits() > out[k].kind.bits() { out[k].kind = e.kind }
+            if !e.is_spare { out[k].is_spare = false }
+        }
+        if !is_known { out.push(e) }
+    }
+    out.sort_by { a, b => a.register.cmp(b.register) }
+    out
+}
+
+/// Takes what the callee with the signature `s` finds in such registers.
+fn Lifter.pass_extra(mut l: Lifter, s: abi.Signature, mut call: ir.Call) {
+    for e in s.extra {
+        let value = l.read(e.register)
+        call.extra.push(l.f.trunc(l.convention.bits(e.kind), value))
+    }
+}
+
+/// Whether `id` is what `register` held on entry, whatever way leads there.
+priv fn ir.Func.is_only_input(f: ir.Func, id: u32, register: u32) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        if n.op == .Phi { for a in f.phis[n.imm].args { work.push(a) } } else if n.op != .Input || n.imm != register.to_u64() { return false }
+    }
+    true
+}
