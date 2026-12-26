@@ -11,6 +11,10 @@ pub struct Finished {
     /// When that was, in terms of `World.clock`.
     at: u64
     basis: Basis
+    /// Callees that receive the indirect result address, possibly advanced into the result.
+    place_callees: Vec<u64>
+    /// See `World.undecided`.
+    undecided: Undecided
 }
 
 /// What callers have shown about a function, as far as lifting it depends on that.
@@ -73,8 +77,7 @@ priv enum Note {
 
 /// What analyzing a function showed.
 priv struct Finding {
-    lifted: Lifted
-    signature: abi.Signature
+    done: Finished
     returns: bool
     /// It leaves nothing that could be the second word of a result.
     is_single: bool
@@ -83,11 +86,7 @@ priv struct Finding {
     is_starved: bool
     /// See `World.takes_flags`.
     takes_flags: bool
-    /// See `World.undecided`.
-    undecided: Undecided
-    basis: Basis
     demand: Demand
-    at: u64
     notes: Vec<Note>
 }
 
@@ -135,6 +134,31 @@ priv fn World.is_current(w: World, addr: u64) -> bool {
     true
 }
 
+priv const UNBOUNDED_PLACE: str = "the size of the indirect result is unbounded; only a lower bound is shown"
+
+/// Settles which registers hold arguments, for the function itself and for those that it calls.
+priv fn World.settle_registers(w: World, mut lifted: Lifted) {
+    lifted.registers = w.registers_of(lifted)
+    w.settle_extra(mut lifted)
+}
+
+/// A final lift keeps the result registers that callers were told about, but uses the same evidence for
+/// its parameters and indirect result as the first analysis. `World.settle_registers` comes before.
+priv fn World.finalize(w: World, addr: u64, move lifted: Lifted, keep_result: bool) -> Finished {
+    let is_doubtful = w.doubtful.contains(addr) || lifted.dropped || lifted.trusted
+    let place_callees: Vec<u64> = []
+    let (place, unbounded) = w.place_size(lifted, mut place_callees)
+    let shape = if keep_result && w.found.get_view(addr) is .Some(s) { s.shape() } else { w.decide_result(lifted, place) }
+    let undecided = if w.subjects.len() > 0 { w.is_undecided(lifted, shape, !w.can_be_pair(lifted)) } else { Undecided {} }
+    let signature = w.finish(mut lifted, shape)
+    signature.place = place
+    signature.place_unbounded = unbounded
+    if unbounded { lifted.problems.push(diagnostic.at(.Stack, lifted.f.blocks[0].addr, UNBOUNDED_PLACE.clone())) }
+    // It may pass on what it does not look at.
+    if is_doubtful { signature.ignored = 0 }
+    Finished { lifted, signature, at: w.clock, basis: w.basis(addr, is_doubtful), place_callees, undecided }
+}
+
 /// Lifts `f` with everything that is known by now, and with the result that callers have been told about.
 priv fn World.lift_once_more(w: World, f: elf.Function) -> (Jumps, Result<Finished, Vec<u64>>) {
     let j = w.jumps.get_cloned(f.addr) ?? Jumps.new()
@@ -142,14 +166,10 @@ priv fn World.lift_once_more(w: World, f: elf.Function) -> (Jumps, Result<Finish
         .Waits(callees) => (j, .Err(callees))
         .Done(done) => {
             let lifted = done
-            lifted.registers = w.registers_of(lifted)
-            w.settle_extra(mut lifted)
-            let place = w.place_size(lifted)
-            let shape = if w.found.get_view(f.addr) is .Some(s) { s.shape() } else { w.decide_result(lifted, place) }
-            let signature = w.finish(mut lifted, shape)
-            signature.place = place
-            lifted.f.compact()
-            (j, .Ok(Finished { lifted, signature, at: w.clock, basis: w.basis(f.addr, w.doubtful.contains(f.addr)) }))
+            w.settle_registers(mut lifted)
+            let last = w.finalize(f.addr, move lifted, true)
+            last.lifted.f.compact()
+            (j, .Ok(last))
         }
     }
 }
@@ -169,6 +189,7 @@ pub fn World.lift_as_written(w: World, f: elf.Function, signature: abi.Signature
     let .Done(done) = w.lift(f, mut j, true) else { return .None }
     let lifted = done
     let _ = w.finish(mut lifted, signature.shape())
+    if signature.place_unbounded { lifted.problems.push(diagnostic.at(.Stack, lifted.f.blocks[0].addr, UNBOUNDED_PLACE.clone())) }
     if narrow_variables(mut lifted.f, lifted.slots) { lifted.f.settle() }
     lifted.f.compact()
     .Some(lifted)
@@ -176,14 +197,15 @@ pub fn World.lift_as_written(w: World, f: elf.Function, signature: abi.Signature
 
 /// `new` with at least the parameters that callers were told about in `old`. A function may turn out not to
 /// need some, but taking them away again could go on forever.
-priv fn agreed(c: abi.Convention, old: abi.Signature, new: abi.Signature) -> abi.Signature {
-    if old.registers != new.registers { return agreed_registers(c, old, new) }
+priv fn agree(c: abi.Convention, old: abi.Signature, mut new: abi.Signature) {
+    if old.registers != new.registers { new = agreed_registers(c, old, new); return }
     let ints = [k for k in new.params if !k.is_float()]
     let floats = [k for k in new.params if k.is_float()]
     let had: (u64, u64) = (0, 0)
     for k in old.params { if k.is_float() { had.1 += 1; if had.1 > floats.len() { floats.push(k) } } else { had.0 += 1; if had.0 > ints.len() { ints.push(k) } } }
     for k in floats { ints.push(k) }
-    abi.Signature { params: ints, place: if old.place > new.place && c.style != .Cdecl { old.place } else { new.place }, ..new.clone() }
+    new.params = ints
+    if c.style != .Cdecl { new.place = std.num.max(old.place, new.place) }
 }
 
 /// The same under O32, where numbers in registers of their own come first and stand for words. Which of those there are is
@@ -219,23 +241,24 @@ test "a function under O32 keeps the order of its parameters when it turns out t
 /// them. Their callers are lifted again then.
 pub fn World.finish_all_watched(mut w: World, functions: Vec<elf.Function>) needs { std.tasks.Tasks, Progress } {
     loop {
-        let rest: Vec<elf.Function> = []
-        for f in functions { if !w.is_current(f.addr) && !w.failed.contains(f.addr) { rest.push(f.clone()) } }
+        let rest = [k for k in 0..functions.len() if !w.is_current(functions[k].addr) && !w.failed.contains(functions[k].addr)]
         if rest.len() == 0 { return }
-        let addrs = [f.addr for f in rest]
-        let watched = std.tasks.par_map_dynamic(rest.view_of(), 1, { f => w.lift_watched(f) })
-        let made = also_alone(addrs, move watched, { k => w.lift_once_more(rest[k]) })
+        let addrs = [functions[k].addr for k in rest]
+        let watched = std.tasks.par_map_dynamic(rest.view_of(), 1, { k => w.lift_watched(functions[k]) })
+        let done = also_alone(addrs, move watched, { k => w.lift_once_more(functions[rest[k]]) })
+        let made: Vec<(u64, Jumps, Result<Finished, Vec<u64>>)> = []
+        for (j, last) in move done { made.push((addrs[made.len()], j, last)) }
         let new: Vec<u64> = []
-        for k in 0..rest.len() {
-            let (j, last) = made[k].clone()
-            w.jumps.insert(rest[k].addr, j)
-            match last {
-                .Ok(done) => {
-                    let addr = rest[k].addr
-                    let last = done
+        for (addr, j, result) in move made {
+            w.jumps.insert(addr, j)
+            match move result {
+                .Ok(last) => {
+                    if last.lifted.dropped || last.lifted.trusted { w.doubtful.insert(addr) }
                     let is_known = w.kept.get_view(addr) is .Some(kept) && kept == last.lifted.kept
                     if w.found.get_view(addr) is .Some(told) {
-                        if !w.declared.contains(addr) && w.convention.style != .Windows { last.signature = if w.convention.is_o32() { agreed_o32(w.convention, told, last.signature) } else { agreed(w.convention, told, last.signature) } }
+                        if !w.declared.contains(addr) && w.convention.style != .Windows {
+                            if w.convention.is_o32() { last.signature = agreed_o32(w.convention, told, last.signature) } else { agree(w.convention, told, mut last.signature) }
+                        }
                         last.signature.extra = agreed_extra(told.extra, last.signature.extra)
                         if told != last.signature { is_known = false }
                     }
@@ -263,12 +286,13 @@ pub fn World.take_finished(mut w: World, addr: u64) -> Option<(Lifted, abi.Signa
 }
 
 pub fn World.add_caller(mut w: World, to: u64, from: u64) {
-    let callers = w.callers.get_cloned(to) ?? []
-    if callers.contains(from) { return }
-    // The first caller overrules what the function's own code suggests.
-    if callers.len() == 0 && ((w.found.get_view(to) is .Some(s) && s.pair) || w.trusting.contains(to)) { w.mark_stale(to) }
-    callers.push(from)
-    w.callers.insert(to, callers)
+    if w.callers.get_view(to) is .Some(callers) {
+        if callers.contains(from) { return }
+    } else if (w.found.get_view(to) is .Some(s) && s.pair) || w.trusting.contains(to) {
+        // The first caller overrules what the function's own code suggests.
+        w.mark_stale(to)
+    }
+    w.callers.push_entry(to, from)
 }
 
 /// Has the function at `addr` analyzed again, unless its first analysis is still to come.
@@ -300,8 +324,7 @@ pub fn World.study(w: World, addr: u64) -> Report {
         .Waits(callees) => return Report { addr, jumps, is_witness: false, outcome: .Waits(callees) }
         .Done(done) => done
     }
-    lifted.registers = w.registers_of(lifted)
-    w.settle_extra(mut lifted)
+    w.settle_registers(mut lifted)
     let notes: Vec<Note> = []
     if w.witnesses.contains(addr) {
         let asked: Vec<u64> = []
@@ -309,42 +332,34 @@ pub fn World.study(w: World, addr: u64) -> Report {
         for to in w.open_limits(lifted) { asked.push(to) }
         if asked.len() > 0 { return Report { addr, jumps, is_witness: false, outcome: .Waits(asked) } }
     }
-    let is_doubtful = w.doubtful.contains(addr) || lifted.dropped || lifted.trusted
     let returns = w.returns(lifted)
     let is_single = !w.can_be_pair(lifted)
     let second = if !w.is_exact && w.convention.style == .Cdecl { Option.Some(w.second_of(lifted)) } else { Option<Second>.None }
-    let place = w.place_size(lifted)
-    let shape = w.decide_result(lifted, place)
-    let undecided = if w.subjects.len() > 0 { w.is_undecided(lifted, shape, is_single) } else { Undecided {} }
-    let signature = w.finish(mut lifted, shape)
-    signature.place = place
-    // It may pass on what it does not look at.
-    if is_doubtful { signature.ignored = 0 }
-    w.note_results(addr, lifted, mut notes)
-    let is_starved = w.note_arguments(addr, lifted, mut notes)
-    for (to, passed) in lifted.passed_flags { notes.push(.Flags { to, passed }) }
-    w.note_written(lifted.f, mut notes)
-    let takes_flags = takes_flags(lifted.f)
-    lifted.f.compact()
-    Report { addr, jumps, is_witness: w.witnesses.contains(addr), outcome: .Done(Finding { lifted, signature, returns, is_single, second, is_starved, takes_flags, undecided, basis: w.basis(addr, is_doubtful), demand: w.demand(addr), at: w.clock, notes }) }
+    let done = w.finalize(addr, move lifted, false)
+    w.note_results(addr, done.lifted, mut notes)
+    let is_starved = w.note_arguments(addr, done.lifted, mut notes)
+    for (to, passed) in done.lifted.passed_flags { notes.push(.Flags { to, passed }) }
+    w.note_written(done.lifted.f, mut notes)
+    let takes_flags = takes_flags(done.lifted.f)
+    done.lifted.f.compact()
+    Report { addr, jumps, is_witness: w.witnesses.contains(addr), outcome: .Done(Finding { done, returns, is_single, second, is_starved, takes_flags, demand: w.demand(addr), notes }) }
 }
 
 /// Adds what the analysis of the function at `addr` showed, and marks the functions that this changes
 /// something for.
 pub fn World.apply(mut w: World, addr: u64, move found: Finding) {
-    let Finding { lifted, signature, returns, is_single, second, is_starved, takes_flags, undecided, basis, demand, at, notes } = move found
+    let Finding { done, returns, is_single, second, is_starved, takes_flags, demand, notes } = move found
+    w.surveys.insert(addr, std.mem.replace(mut done.lifted.survey, Survey.new()))
+    let lifted: view Lifted = done.lifted
     for to in lifted.callees { w.add_caller(to, addr) }
     for to in lifted.imports {
         let users = w.importers.get_cloned(to) ?? Set.new()
         if users.insert(addr) { w.importers.insert(to, users) }
     }
     w.busy.remove(addr)
-    w.surveys.insert(addr, lifted.survey.clone())
     w.used.insert(addr, lifted.used)
     if is_starved { w.starved.insert(addr) }
     if lifted.hands_over { w.hands_over.insert(addr) }
-    let new_evidence = (lifted.dropped || lifted.trusted) && w.doubtful.insert(addr)
-    if lifted.trusted && !w.callers.contains(addr) { w.trusting.insert(addr) }
     let changed = !returns && w.stops.insert(addr)
     // Those that pass on what it returns have to know that it cannot be more.
     let limit = if demand.extended > lifted.extended { Option<i64>.Some(lifted.extended) } else { Option<i64>.None }
@@ -352,27 +367,29 @@ pub fn World.apply(mut w: World, addr: u64, move found: Finding) {
         if limit is .Some(count) { w.stack_limits.insert(addr, count) } else { w.stack_limits.remove(addr) }
         changed = true
     }
-    if new_evidence || (takes_flags && w.takes_flags.insert(addr)) { changed = true }
-    if (w.undecided.get_cloned(addr) ?? Undecided {}) != undecided { w.undecided.insert(addr, undecided); changed = true }
+    if (lifted.dropped || lifted.trusted) && w.doubtful.insert(addr) { changed = true }
+    if lifted.trusted && !w.callers.contains(addr) { w.trusting.insert(addr) }
+    if takes_flags && w.takes_flags.insert(addr) { changed = true }
+    if (w.undecided.get_cloned(addr) ?? Undecided {}) != done.undecided { w.undecided.insert(addr, done.undecided); changed = true }
     if is_single { w.single.insert(addr) } else { w.single.remove(addr) }
     if second is .Some(s) { w.seconds.insert(addr, s) }
     if w.witnesses.contains(addr) && !w.partial.contains(addr) { for to in lifted.callees { if to != addr && w.is_partial(to) { w.partial.insert(addr); changed = true; break } } }
-    if !(w.found.get_view(addr) is .Some(old) && old == signature) { changed = true }
+    if !(w.found.get_view(addr) is .Some(old) && old == done.signature) { changed = true }
     if !(w.kept.get_view(addr) is .Some(old) && old == lifted.kept) { changed = true }
-    w.found.insert(addr, signature.clone())
+    w.found.insert(addr, done.signature.clone())
     w.kept.insert(addr, lifted.kept.clone())
     for n in notes { w.heed(n) }
     // Others that were analyzed at the same time may have shown more about it. Among them can be a callee
     // that only turned up while this one was lifted.
     let is_behind = w.demand(addr) != demand || w.is_misled(lifted)
-    for to in lifted.callees { if (w.changed.get_cloned(to) ?? 0) > at { is_behind = true } }
-    for to in lifted.imports { if (w.changed.get_cloned(to) ?? 0) > at { is_behind = true } }
+    for to in lifted.callees { if (w.changed.get_cloned(to) ?? 0) > done.at { is_behind = true } }
+    for to in lifted.imports { if (w.changed.get_cloned(to) ?? 0) > done.at { is_behind = true } }
     if is_behind { w.mark_stale(addr) }
-    w.finished.insert(addr, Finished { lifted, signature, at, basis })
+    w.finished.insert(addr, done)
     if !changed { return }
     w.touch(addr)
     // Callers that have not been analyzed yet will see the new signature anyway.
-    for caller in w.callers.get_cloned(addr) ?? [] { w.mark_stale(caller) }
+    if w.callers.get_view(addr) is .Some(callers) { for caller in callers.view_of() { w.mark_stale(caller) } }
 }
 
 /// Collects which callees return a second word that `f` uses, and which ones return something although
@@ -494,11 +511,16 @@ fn World.has_purpose(w: World, f: ir.Func, slots: Vec<Slot>, users: Vec<Vec<u32>
 /// Whether `value`, which fills a vector register, is an argument of `call` for certain. Functions that call
 /// each other in circles would otherwise convince each other that they all take one.
 priv fn World.takes_whole(w: World, f: ir.Func, call: ir.Call, value: u32) -> bool {
-    let kinds = if call.callee is .Direct(to) && w.signature(to) is .Some(s) { [k for k in s.params if k.is_float()] } else { [] }
-    for n in 0..call.floats.len() {
-        if f.resolve(call.floats[n]) != value { continue }
-        if if n < kinds.len() { kinds[n].bits() > 64 } else { n < call.certain_floats } { return true }
+    let n: u64 = 0
+    if call.callee is .Direct(to) && w.signature(to) is .Some(s) {
+        for kind in s.params {
+            if !kind.is_float() { continue }
+            if n >= call.floats.len() { return false }
+            if kind.bits() > 64 && f.resolve(call.floats[n]) == value { return true }
+            n += 1
+        }
     }
+    for k in n..std.num.min(call.floats.len(), call.certain_floats) { if f.resolve(call.floats[k]) == value { return true } }
     false
 }
 
@@ -1073,17 +1095,34 @@ fn ir.Func.distance_from(f: ir.Func, id: u32, r: u32) -> Option<u64> {
     if by < 0x10_0000 { .Some(by) } else { .None }
 }
 
-/// The size of the structure that the function returns at an address its caller has in a register just for
-/// that. 0 if it does not look at the register.
-///
-/// What it leaves out at the end does no harm: then the caller cannot rely on that either.
-priv fn World.place_size(w: World, lifted: Lifted) -> u64 {
+/// Does `to` pass its result address back to `entry`, possibly through other functions? Only these
+/// edges count: recursion that uses a different buffer does not affect the size of this result.
+priv fn World.forwards_place(w: World, to: u64, entry: u64) -> bool {
+    if to == entry { return true }
+    let seen: Set<u64> = Set.new()
+    let work: Vec<u64> = [to]
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        let .Some(last) = w.finished.get_view(at) else { continue }
+        for next in last.place_callees {
+            if next == entry { return true }
+            work.push(next)
+        }
+    }
+    false
+}
+
+/// The size of the structure returned at the address in the result register, and whether that is
+/// only a lower bound. 0 if the function does not look at the register.
+priv fn World.place_size(w: World, lifted: Lifted, mut callees: Vec<u64>) -> (u64, bool) {
     let f: view ir.Func = lifted.f
-    if w.declared.contains(f.blocks[0].addr) { return 0 }
-    if w.takes_place(f.blocks[0].addr) { return if w.is_exact { 0 } else { w.filled_place(lifted) } }
-    let Some(r) = w.convention.result_place else { return 0 }
+    let entry = f.blocks[0].addr
+    if w.declared.contains(entry) { return (0, false) }
+    if w.takes_place(entry) { return (if w.is_exact { 0 } else { w.filled_place(lifted) }, false) }
+    let Some(r) = w.convention.result_place else { return (0, false) }
     let live = f.live()
     let size: u64 = 0
+    let unbounded = false
     let is_used = false
     for i in 0..f.nodes.len() {
         if !live[i] || f.forward[i] != i.to_u32() { continue }
@@ -1097,8 +1136,18 @@ priv fn World.place_size(w: World, lifted: Lifted) -> u64 {
         for a in call.args { is_used = is_used || f.distance_from(a, r).is_some() }
         let .Direct(to) = call.callee else { continue }
         // It can hand the address on to another function that returns the same, or have it filled.
-        if f.distance_from(n.a, r) is .Some(at) && w.signature(to) is .Some(s) && at + s.place > size { size = at + s.place }
-        if call.args.len() >= 3 && f.distance_from(call.args[0], r) is .Some(at) && f.as_const(call.args[2]) is .Some(bytes) && w.label(to).starts_with("mem") && at + bytes > size { size = at + bytes }
+        if f.distance_from(n.a, r) is .Some(at) && w.signature(to) is .Some(s) && s.place > 0 {
+            let target = w.code_behind(to)
+            callees.push(target)
+            // A positive offset around a cycle would require size >= size + offset. Keep the
+            // local evidence, but never feed an unbounded extent back into the next round.
+            if s.place_unbounded || s.place > std.u64.MAX - 7 - at || (at > 0 && w.found.contains(entry) && w.forwards_place(target, entry)) {
+                unbounded = true
+            } else { size = std.num.max(size, at + s.place) }
+        }
+        if call.args.len() >= 3 && f.distance_from(call.args[0], r) is .Some(at) && f.as_const(call.args[2]) is .Some(bytes) && w.label(to).starts_with("mem") {
+            if bytes > std.u64.MAX - 7 - at { unbounded = true } else { size = std.num.max(size, at + bytes) }
+        }
     }
     for b in f.blocks {
         for s in b.stmts {
@@ -1107,7 +1156,7 @@ priv fn World.place_size(w: World, lifted: Lifted) -> u64 {
         }
     }
     // Two words or less come back in registers.
-    if !is_used { 0 } else if size <= 16 { 24 } else { (size + 7) & ~7u64 }
+    (if !is_used { 0 } else if size <= 16 { 24 } else { (size + 7) & ~7u64 }, unbounded)
 }
 
 /// Whether some way through `g` goes on in code that was not lifted: behind an instruction that could not be decoded
