@@ -601,6 +601,92 @@ priv fn Func.narrow(mut f: Func, bits: u8, a: u32) -> u32 {
     }
 }
 
+/// Whether `trunc` narrows the operands of this instead of the result.
+priv fn is_narrowed(op: Op) -> bool { match op { .Add | .Sub | .Mul | .And | .Or | .Xor | .Neg | .Not => true, _ => false } }
+
+/// The node among `narrow` that is the low `bits` bits of `id` because it does the same to the low bits of the same
+/// operands, or `NONE`. Nothing is built, and `seen` keeps what was found.
+priv fn Func.low_among(f: Func, narrow: Map<Node, u32>, id: u32, bits: u8, mut seen: Map<u64, u32>, depth: u64) -> u32 {
+    let wide = f.resolve(id)
+    let x = f.nodes[wide]
+    if x.bits == bits { return wide }
+    if x.bits < bits || depth > 48 { return NONE }
+    let key = (bits.to_u64() << 32) | wide.to_u64()
+    if seen.get_cloned(key) is .Some(found) { return found }
+    let part = Node { op: x.op, bits, a: NONE, b: NONE, c: NONE, imm: 0 }
+    let out = match x.op {
+        .Const => narrow.get_cloned(Node { imm: x.imm & mask(bits), ..part }) ?? NONE
+        .Trunc => f.low_among(narrow, x.a, bits, mut seen, depth + 1)
+        .Zext | .Sext => if f.node(x.a).bits >= bits { f.low_among(narrow, x.a, bits, mut seen, depth + 1) } else { narrow.get_cloned(Node { a: f.resolve(x.a), ..part }) ?? NONE }
+        .Add | .Sub | .Mul | .And | .Or | .Xor => {
+            let a = f.low_among(narrow, x.a, bits, mut seen, depth + 1)
+            let b = if a == NONE { NONE } else { f.low_among(narrow, x.b, bits, mut seen, depth + 1) }
+            if b == NONE { NONE } else if narrow.get_cloned(Node { a, b, ..part }) is .Some(found) { found } else if commutes(x.op) { narrow.get_cloned(Node { a: b, b: a, ..part }) ?? NONE } else { NONE }
+        }
+        .Neg | .Not => {
+            let a = f.low_among(narrow, x.a, bits, mut seen, depth + 1)
+            if a == NONE { NONE } else { narrow.get_cloned(Node { a, ..part }) ?? NONE }
+        }
+        _ => narrow.get_cloned(Node { op: .Trunc, a: wide, ..part }) ?? NONE
+    }
+    seen.insert(key, out)
+    out
+}
+
+/// How many operands of the arithmetic `id` are cut from something wider, and how many operations it has, as far
+/// as it matters.
+priv fn Func.cuts_in(f: Func, id: u32, depth: u64) -> (u64, u64) {
+    let n = f.node(id)
+    if n.op == .Trunc { return (1, 0) }
+    if !is_narrowed(n.op) || depth > 6 { return (0, 0) }
+    let (cuts, operations) = f.cuts_in(n.a, depth + 1)
+    if n.b == NONE { return (cuts, operations + 1) }
+    let (more, others) = f.cuts_in(n.b, depth + 1)
+    (cuts + more, operations + others + 1)
+}
+
+/// Makes the low bits of a sum, a product or a combination of bits a cut of the whole one, where the function
+/// computes that anyway. `trunc` narrows the operands instead, which writes the whole expression a second time
+/// with a cast for each operand. What goes around a loop or is an address stays as it is: one more use would
+/// give it a variable of its own.
+///
+/// The result is for printing: building such a node again narrows it again.
+pub fn Func.reuse_wide(mut f: Func) {
+    let live = f.live()
+    let narrow: Map<Node, u32> = Map.new()
+    let is_busy: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if !live[i] || f.forward[i] != i.to_u32() { continue }
+        if n.op == .Phi { for a in f.phis[n.imm].args { if a != NONE { is_busy[f.resolve(a)] = true } } }
+        if n.op == .Load { is_busy[f.resolve(n.a)] = true }
+        if !n.op.is_pure() || n.bits >= 64 { continue }
+        let key = Node { a: f.resolve(n.a), b: f.resolve(n.b), c: f.resolve(n.c), ..n }
+        if !narrow.contains(key) { narrow.insert(key, i.to_u32()) }
+    }
+    for b in f.blocks { for s in b.stmts { if s is .Store { addr, .. } { is_busy[f.resolve(addr)] = true } } }
+    let seen: Map<u64, u32> = Map.new()
+    let found: Vec<(u32, u32)> = []
+    let is_taken: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    for i in 0..f.nodes.len() {
+        let x = f.nodes[i]
+        if !live[i] || f.forward[i] != i.to_u32() || is_busy[i] || !is_narrowed(x.op) || x.bits < 32 || x.bits > 64 { continue }
+        for bits in [8u8, 16, 32] {
+            if bits >= x.bits { continue }
+            let low = f.low_among(narrow, i.to_u32(), bits, mut seen, 0)
+            if low == NONE || !live[low] || is_taken[low] || is_busy[low] || f.nodes[low].op != x.op { continue }
+            let (cuts, operations) = f.cuts_in(low, 0)
+            if cuts < 2 && (cuts == 0 || operations < 3) { continue }
+            is_taken[low] = true
+            found.push((low, i.to_u32()))
+        }
+    }
+    for (low, wide) in found {
+        let cut = f.fresh(Node { op: .Trunc, bits: f.nodes[low].bits, a: wide, b: NONE, c: NONE, imm: 0 })
+        f.replace(low, cut)
+    }
+}
+
 /// `base` with `part` written over the bits starting at `offset`.
 pub fn Func.insert(mut f: Func, base_id: u32, part_id: u32, offset: u64) -> u32 {
     let base = f.resolve(base_id)
@@ -816,6 +902,8 @@ priv fn Func.equality(mut f: Func, op: Op, a: u32, b: u32) -> u32 {
         if k == 0 && x.op == .And && f.as_const(x.b) is .Some(m) && f.node(x.a).op == .Trunc {
             // Widen to `int` at most, so that this does not look like a use of a whole register.
             let source = f.resolve(f.node(x.a).a)
+            // `reuse_wide` cut this from a whole sum, which `trunc` would take apart again.
+            if is_narrowed(f.nodes[source].op) { return f.pair(op, 1, a, b) }
             let whole = if f.nodes[source].bits > 32 { f.trunc(32, source) } else { source }
             let wide = f.nodes[whole].bits
             if wide <= bits { return f.pair(op, 1, a, b) }
