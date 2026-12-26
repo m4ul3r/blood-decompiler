@@ -21,7 +21,8 @@ import sys
 TABLES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "x86", "tables.blood")
 POINTERS = {1: "byte ptr", 2: "word ptr", 4: "dword ptr", 8: "qword ptr", 16: "xmmword ptr", 32: "ymmword ptr"}
 # These need instructions or privileges that most processors do not have, or do something else entirely.
-SKIPPED = re.compile(r"gf2p8|^inv|^v?maskmovdqu$")
+# A name that ends with `*` is one of FMA4, which only some old ones have.
+SKIPPED = re.compile(r"gf2p8|^inv|^v?maskmovdqu$|\*$|\dkl$|^loadiwkey$|^encodekey")
 IMMEDIATES = [
     (r"^(extr|insert)q$", [0, 1, 8, 16, 31]),
     (r"^vcmp[ps][sd]$", list(range(32))), (r"^cmp[ps][sd]$", list(range(8))),

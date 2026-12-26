@@ -59,10 +59,18 @@ class ThumbTests(unittest.TestCase):
         self.assertEqual(results, {"f0": "same", "f1": "do not compile", "f2": "arguments"})
 
     def test_empty_partial_and_misordered_reports(self):
-        for output in ("", "0 runs\n0 same\n", "0 runs\n0 same\n1 runs\n", "0 runs\n0 same\n2 runs\n2 same\n",
+        for output in ("", "0 runs\n0 same\n", "0 runs\n0 same\n2 runs\n2 same\n",
                        "0 runs\n1 same\n", "0 runs\n0 same\n0 runs\n0 same\n", "0 runs\n0 unknown\n"):
             with self.subTest(output=output), self.assertRaisesRegex(RuntimeError, "f[01]"):
                 self.execute(f"import sys; sys.stdout.write({output!r})")
+
+    def test_function_that_leaves_the_program(self):
+        results = self.execute(r'''
+import sys
+if sys.argv[1] == "0": print("0 runs\n0 same\n1 runs")
+if sys.argv[1] == "2": print("2 runs\n2 same")
+''')
+        self.assertEqual(results, {"f0": "same", "f1": "left", "f2": "same"})
 
     def test_nonzero_even_after_all_results(self):
         rows = "".join(f"{k} runs\n{k} same\n" for k in range(3))
