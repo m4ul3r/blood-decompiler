@@ -298,6 +298,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   stand among others, as `World.clear_text_at` has it.
   Not every `const char *` of the C library is a text that is only read: `strtol` says where it stopped, and `argz_count`,
   `mq_send`, `re_search` and others get a length (`length_argument`, `needs_more`). If the library gets new ones, look there.
+- Of what the loader makes read-only (`PT_GNU_RELRO`), only addresses and the tables of the linker are constants
+  (`Image.is_fixed`). Dynamic loaders and static programs keep variables there that they set early, and the file has zeros
+  for most of them. An address that the program itself writes over is a variable, too, once that code is analyzed, but
+  not if it does so through a pointer that it gets as an argument. That does not show. If only some functions are asked
+  for, a message on standard error names the addresses that were not checked.
 - Loads from the linker's table of addresses (`.got`) turn into the addresses, also if the slot only shows once all of a
   loop is known, or if the code chooses between slots (`lift/slot_loads`). A unit only has the table itself if the address
   of a slot is left over somewhere (`emit/data.data_sections`). A slot in memory that stays writable is a constant until
