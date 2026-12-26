@@ -6,9 +6,142 @@ priv fn printed(command: str, move im: elf.Image) -> str needs { std.sys.Stdio, 
 /// The same with debug information.
 priv fn printed_with(command: str, move im: elf.Image, move info: Option<dwarf.Info>) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { Exit, std.Malformed } {
     let out = std.bytes.Bytes.new()
-    let notice = ""
-    render([command.clone(), "file"], move im, move info, mut out, mut notice)?
+    let delivery = Delivery {}
+    provide { lift.Unwatched } { render(options([command.clone(), "file"])?, move im, move info, mut out, mut delivery, Trouble.none())? }
     out.to_str()?
+}
+
+test "commands validate selectors before reading a file and -- quotes symbol names" {
+    provide { std.sys.Stdio.Capture } {
+        assert (try options(["ir", "image"])) is .Err(Exit { code: 2 })
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodcomp: ir needs the name or the address of a function\n"
+        assert (try options(["funcs", "image", "extra"])) is .Err(Exit { code: 2 })
+        assert (try options(["fragments", "image", "--pdb", "debug"])) is .Err(Exit { code: 2 })
+        assert (try options(["ir", "image", "0xzz"])) is .Err(Exit { code: 1 })
+        assert (try options(["decompile", "image", "--no-pdb", "--pdb=other"])) is .Err(Exit { code: 2 })
+        let r = options(["--pdb=sample.pdb", "decompile", "--no-cache", "image", "0x10", "--", "--pdb"])?
+        assert r.command == .Decompile && !r.uses_cache && r.symbols is .Explicit("sample.pdb")
+        assert r.selectors.len() == 2 && r.selectors[0].address == .Some(16) && r.selectors[1].text == "--pdb"
+    }
+}
+
+test "mixed fragment selectors preserve the exact missing-entry warning without caching it" {
+    provide { std.sys.Stdio.Capture } {
+        let im = elf.image_to_search(.X86, b"\x90\xc3", [0x1000], [], false)
+        let r = options(["fragments", "image", "0x1001", "0x1000", "0x1000"])?
+        let delivery = Delivery {}
+        let selected = pick_functions(im, r, mut delivery)?
+        assert selected.len() == 1 && selected[0].addr == 0x1000
+        assert delivery.missing_entry && std.sys.Stdio.Capture.stderr_text()? == "bloodcomp: no entry at 0x1001\n"
+    }
+}
+
+test "completed batches reach the reader in order and failed writes are never replayed" {
+    let b = std.bytes.Bytes.new()
+    provide { std.sys.Stdio.Capture } {
+        b.push_str("first\n")
+        assert flush_batch(mut b)? && b.is_empty()
+        b.push_str("second\n")
+        assert write_result(b, 0) == 0 && std.sys.Stdio.Capture.stdout_text()? == "first\nsecond\n"
+    }
+    provide { FailingOutput(.BrokenPipe) } { assert !flush_batch(mut b)? && b.is_empty() }
+    b.push_str("last")
+    provide { FailingOutput(.Other { code: 28 }) } {
+        assert (try flush_batch(mut b)) is .Err(Exit { code: 1 }) && b.is_empty()
+    }
+}
+
+@derive(std.Json)
+priv struct Issue { function: str, entry: str, address: str, category: str, detail: str }
+
+test "diagnostics report jump sites through emission without changing the note about the block" {
+    // test rsi,rsi; je +6; push rbx; mov rax,[rdi]; jmp rax; ret
+    let code = b"\x48\x85\xf6\x74\x06\x53\x48\x8b\x07\xff\xe0\xc3"
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let im = elf.image_to_search(.X86, code, [0x1000], [], false)
+        let text = printed("decompile", im.clone())?
+        let issue: Issue = std.json.decode(printed("diagnostics", move im)?)?
+        assert issue.function == "sub_1000" && issue.entry == "0x1000"
+        assert issue.address == "0x1009" && issue.category == "unresolved_jump"
+        assert issue.detail == "the jump at the end of block 0x1005 has unknown targets"
+        assert text.contains("// Note: ${issue.detail}.\n")
+    }
+}
+
+test "diagnostics say once that a call does not leave what its caller uses" {
+    // push rbx; mov rbx,rsi; call free; mov [rbx],rax; mov [rbx+8],rdx; movups [rbx+16],xmm0; pop rbx; ret. The stub is at 0x1016.
+    let im = elf.image_to_search(.X86, b"\x53\x48\x89\xf3\xe8\x0d\x00\x00\x00\x48\x89\x03\x48\x89\x53\x08\x0f\x11\x43\x10\x5b\xc3\xc3", [0x1000], [], false)
+    im.relocations.externs.push(elf.Extern { name: "free", is_function: true, is_weak: false, resolver: 0, like: 0 })
+    im.stubs.insert(0x1016, im.place_of("free"))
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let lines = printed("diagnostics", im.clone())?.lines()
+        assert lines.len() == 1 && lines[0].contains("free does not seem to return anything")
+        assert printed("decompile", move im)?.contains("// Note: free does not seem to return anything")
+    }
+}
+
+test "a jump without known targets is noted behind what the switches after it lack" {
+    // cmp esi,7; jne +6; push rbx; mov rax,[rdx]; jmp rax; mov edi,edi; lea rdx,[rip+21]; movsxd rax,[rdx+rdi*4]; add rax,rdx; jmp rax; two cases; the table
+    let code = b"\x83\xfe\x07\x75\x06\x53\x48\x8b\x02\xff\xe0\x89\xff\x48\x8d\x15\x15\x00\x00\x00\x48\x63\x04\xba\x48\x01\xd0\xff\xe0\xb8\x01\x00\x00\x00\xc3\xb8\x02\x00\x00\x00\xc3\xf4\xff\xff\xff\xfa\xff\xff\xff"
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let text = printed("decompile", elf.image_to_search(.X86, code, [0x1000], [], false))?
+        let jump = text.find("the jump at the end of block 0x1005 has unknown targets")?
+        assert text.find("the number of cases of the switch at 0x101b is a guess")? < jump
+    }
+}
+
+test "diagnostics keep separate instruction sites, but not modelled traps or duplicate C notes" {
+    // rdpkru; rdpkru; ud2
+    let im = elf.image_to_search(.X86, b"\x0f\x01\xee\x0f\x01\xee\x0f\x0b", [0x1000], [], false)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let text = printed("decompile", im.clone())?
+        assert text.contains("UNMODELLED(\"rdpkru\");") && text.contains("__builtin_trap();") && !text.contains("// Note:")
+        let lines = printed("diagnostics", move im)?.lines()
+        assert lines.len() == 2
+        for i in 0..lines.len() {
+            let issue: Issue = std.json.decode(lines[i])?
+            assert issue.category == "unsupported_instruction" && issue.detail == "rdpkru"
+            assert issue.address == (if i == 0 { "0x1000" } else { "0x1003" })
+        }
+    }
+}
+
+test "diagnostics keep both stack changes even when the reader needs only one explanation" {
+    // Two vfork calls, each mov eax,58; syscall.
+    let im = elf.image_to_search(.X86, b"\xb8\x3a\x00\x00\x00\x0f\x05\xb8\x3a\x00\x00\x00\x0f\x05\xc3", [0x1000], [], false)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let text = printed("decompile", im.clone())?
+        assert text.split("// Note: the system call vfork goes on with another stack").len() == 2
+        let lines = printed("diagnostics", move im)?.lines()
+        assert lines.len() == 2
+        let first: Issue = std.json.decode(lines[0])?
+        let second: Issue = std.json.decode(lines[1])?
+        assert first.category == "stack" && second.category == "stack"
+        assert first.address == "0x1005" && second.address == "0x100c"
+    }
+}
+
+test "diagnostics include an ambiguous result discovered only while printing its use" {
+    // push rbx; mov rbx,rsi; call free; mov [rbx],rax; pop rbx; ret. The stub is at 0x100e.
+    let im = elf.image_to_search(.X86, b"\x53\x48\x89\xf3\xe8\x05\x00\x00\x00\x48\x89\x03\x5b\xc3\xc3", [0x1000], [], false)
+    im.relocations.externs.push(elf.Extern { name: "free", is_function: true, is_weak: false, resolver: 0, like: 0 })
+    im.stubs.insert(0x100e, im.place_of("free"))
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let text = printed("decompile", im.clone())?
+        let issue: Issue = std.json.decode(printed("diagnostics", move im)?)?
+        assert issue.category == "ambiguous_result" && issue.address == "0x1004"
+        assert text.contains("free(") && text.contains("UNDEFINED")
+    }
+}
+
+test "diagnostics distinguish a missing instruction from a fallthrough into missing code" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (bytes, category, at) in [(b"\x48\x8d\x7f\x01\x06".to_vec(), "unsupported_instruction", "0x1004"), (b"\x48\x8d\x7f\x01".to_vec(), "incomplete_analysis", "0x1000")] {
+            let issue: Issue = std.json.decode(printed("diagnostics", elf.image_to_search(.X86, bytes, [0x1000], [], false))?)?
+            assert issue.category == category && issue.address == at
+        }
+        assert printed("diagnostics", elf.image_to_search(.X86, b"\xc3", [0x1000], [], false))?.is_empty()
+    }
 }
 
 test "a file without functions has no fragments, and that is no error" {
@@ -16,6 +149,24 @@ test "a file without functions has no fragments, and that is no error" {
     let im = elf.image_to_search(.X86, b"\xc3", [], [], false)
     let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("fragments", move im)? }
     assert text.starts_with("// Compile with -std=gnu17 ") && text.contains("\n#include <stdint.h>\n") && !text.contains("Function:")
+}
+
+test "choosing the low word of a wide calculation preserves the cleared high word" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // mov ecx,esi; sar rdi,cl; mov eax,edi; shl eax,cl; test edx,edx; cmove eax,edi; ret
+        let wide = printed("fragments", elf.image_to_search(.X86, b"\x89\xf1\x48\xd3\xff\x89\xf8\xd3\xe0\x85\xd2\x0f\x44\xc7\xc3", [0x1000], [], false))?
+        assert wide.contains("uint64_t sub_1000(")
+        assert wide.contains("? (uint32_t)") && wide.contains(": (uint32_t)")
+        // sar edi,cl instead: both choices are native 32-bit calculations.
+        let word = printed("fragments", elf.image_to_search(.X86, b"\x89\xf1\xd3\xff\x89\xf8\xd3\xe0\x85\xd2\x0f\x44\xc7\xc3", [0x1000], [], false))?
+        assert word.contains("\nint32_t sub_1000(")
+        // Even the wide calculation can return an int. Here the caller reads only EAX: call; add eax,1; ret.
+        let read = printed("fragments", elf.image_to_search(.X86, b"\x89\xf1\x48\xd3\xff\x89\xf8\xd3\xe0\x85\xd2\x0f\x44\xc7\xc3\xe8\xec\xff\xff\xff\x83\xc0\x01\xc3", [0x1000, 0x100f], [], false))?
+        assert read.contains("\nint32_t sub_1000(")
+        // The same wide calculation followed by cdqe explicitly copies bit 31 into the high word.
+        let signed = printed("fragments", elf.image_to_search(.X86, b"\x89\xf1\x48\xd3\xff\x89\xf8\xd3\xe0\x85\xd2\x0f\x44\xc7\x48\x98\xc3", [0x1000], [], false))?
+        assert signed.contains("\nint64_t sub_1000(")
+    }
 }
 
 test "the first register of a result of two words has the upper half on big-endian machines" {
@@ -27,6 +178,34 @@ test "the first register of a result of two words has the upper half on big-endi
         assert text.contains(if big { "(a1 + 1) << 32 | (uint32_t)(a2 + 2)" } else { "(a2 + 2) << 32 | (uint32_t)(a1 + 1)" })
         assert text.contains(if big { "v1 = (int32_t)(both >> 32)" } else { "v1 = (int32_t)both" })
     }
+}
+
+test "MIPS tests a wide library result once after choosing which call to make" {
+    // Big-endian O32: each call tests the low word (v1) against -1. Only then does the
+    // shared check compare v0 with v1. Return zero for -1 and print the sum of the words otherwise.
+    // addiu sp,sp,-24; sw ra,20(sp); beqz a0,other; nop
+    // jal __mktime64; nop; li t0,-1; bne v1,t0,valid; lw ra,20(sp)
+    // check: bne v0,v1,valid; nop; li v0,0; jr ra; addiu sp,sp,24
+    // valid: jal putchar; addu a0,v0,v1; lw ra,20(sp); jr ra; addiu sp,sp,24
+    // other: jal __time64; nop; li t0,-1; beq v1,t0,check; lw ra,20(sp); b valid; nop
+    let words: Vec<u32> = [
+        0x27bd_ffe8, 0xafbf_0014, 0x1080_0010, 0,
+        0x0c00_0440, 0, 0x2408_ffff, 0x1468_0006, 0x8fbf_0014,
+        0x1443_0004, 0, 0x2402_0000, 0x03e0_0008, 0x27bd_0018,
+        0x0c00_0442, 0x0043_2021, 0x8fbf_0014, 0x03e0_0008, 0x27bd_0018,
+        0x0c00_0441, 0, 0x2408_ffff, 0x1068_fff2, 0x8fbf_0014, 0x1000_fff5, 0,
+    ]
+    let .Some(im) = lift.mips_image(words, true) else { assert false; return }
+    for (at, name) in [(0x1100u64, "__mktime64"), (0x1104, "__time64"), (0x1108, "putchar")] {
+        im.relocations.externs.push(elf.Extern { name: "$name", is_function: true, is_weak: false, resolver: 0, like: 0 })
+        im.stubs.insert(at, im.place_of(name))
+    }
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("fragments", move im)? }
+    for name in ["__mktime64", "__time64"] {
+        assert text.contains("extern int64_t $name(void *);") && text.split(" = $name(").len() == 2
+    }
+    assert !text.contains("goto ") && (text.contains(" == -1 && ") || text.contains(" != -1 || "))
+    assert text.contains("return 0;") && text.split("return putchar(").len() == 2
 }
 
 test "a function that can return twice says so where a unit declares it" {
@@ -43,8 +222,8 @@ test "a function that can return twice says so where a unit declares it" {
         let im = elf.foreign_image(.Elf, .X86, bytes.to_vec(), 0x1000, false, [code], [text], move symbols, [])?
         for command in ["unit", "fragments"] {
             let out = std.bytes.Bytes.new()
-            let notice = ""
-            provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { render(["$command", "file", "caller"], im.clone(), .None, mut out, mut notice)? }
+            let delivery = Delivery {}
+            provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } { render(options(["$command", "file", "caller"])?, im.clone(), .None, mut out, mut delivery, Trouble.none())? }
             assert out.to_str()?.contains(") __attribute__((returns_twice));") == is_marked
         }
     }
@@ -531,11 +710,12 @@ test "for i386, a function that only jumps to such a one does the same, and so d
         // ret. pass: jmp make. make: as above
         let code = b"\x83\xec\x1c\x8d\x44\x24\x0c\xff\x74\x24\x20\x50\xe8\x0f\x00\x00\x00\x8b\x44\x24\x10\x2b\x44\x24\x14\x83\xc4\x20\xc3\xcc\xcc\xcc\xeb\x1e\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\x8b\x44\x24\x04\x8b\x54\x24\x08\x89\x10\x83\xc2\x05\x89\x50\x04\xc2\x04\x00"
         assert printed("decompile", elf.image_to_search(.I386, code, [0x1000, 0x1020, 0x1040], [], false))?.contains("return local_10[0] - local_10[1];")
-        for (name, is_right) in [("div", true), ("other", false)] {
+        // For one that nothing is known about, the end shows it: the stack pointer has to be back where it was.
+        for name in ["div", "other"] {
             let im = elf.image_to_search(.I386, code, [0x1000], [], false)
             im.relocations.externs.push(elf.Extern { name: "$name", is_function: true, is_weak: false, resolver: 0, like: 0 })
             im.stubs.insert(0x1020, im.place_of(name))
-            assert printed("decompile", move im)?.contains("return local_10[0] - local_10[1];") == is_right
+            assert printed("decompile", move im)?.contains("return local_10[0] - local_10[1];")
         }
     }
 }
@@ -632,10 +812,10 @@ test "the reader is told about compressed debug information, but not in the outp
     im.debug_sections.push(elf.Section { name: ".debug_info", addr: 0, size: 1, offset: 0, executable: false, in_file: true, holds_variables: false, compressed: true })
     for command in ["decompile", "signatures", "structs", "fragments", "unit"] {
         let out = std.bytes.Bytes.new()
-        let notice = ""
-        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { render([command.clone(), "file"], im.clone(), .None, mut out, mut notice)? }
+        let delivery = Delivery {}
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } { render(options([command.clone(), "file"])?, im.clone(), .None, mut out, mut delivery, Trouble.none())? }
         // The last two never look at debug information.
-        assert notice.contains("it is compressed") == (command != "fragments" && command != "unit") && !out.to_str()?.contains("compressed")
+        assert delivery.notice.contains("it is compressed") == (command != "fragments" && command != "unit") && !out.to_str()?.contains("compressed")
     }
 }
 
@@ -725,6 +905,32 @@ test "pointers and integers only become each other with a cast, as new compilers
         // while (a->key != k) a = a->next; p = (int64_t *)a->next; for (i = 0; i < k; i++) p[i] = i;
         let array = b"\x48\x3b\x37\x74\x09\x48\x8b\x7f\x08\x48\x39\x37\x75\xf7\x48\x8b\x57\x08\x48\x85\xf6\x7e\x12\xb8\x00\x00\x00\x00\x48\x89\x04\xc2\x48\x83\xc0\x01\x48\x39\xc6\x75\xf3\xc3"
         assert printed("fragments", elf.image_to_search(.X86, array, [0x1000], [], false))?.contains(" = (int64_t *)((struct ")
+    }
+}
+
+test "a packed XMM0 result keeps both floats when the lower one was stored last" {
+    // movaps xmm1,xmm0; movss [rsp-4],xmm0; addss xmm1,xmm0; movss [rsp-8],xmm1; movq xmm0,[rsp-8]; ret
+    // call it; movq rax,xmm0; shr rax,32; movd xmm1,eax; subss xmm0,xmm1; ret
+    let code = b"\x0f\x28\xc8\xf3\x0f\x11\x44\x24\xfc\xf3\x0f\x58\xc8\xf3\x0f\x11\x4c\x24\xf8\xf3\x0f\x7e\x44\x24\xf8\xc3\xe8\xe1\xff\xff\xff\x66\x48\x0f\x7e\xc0\x48\xc1\xe8\x20\x66\x0f\x6e\xc8\xf3\x0f\x5c\xc1\xc3"
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let im = elf.image_to_search(.X86, code, [0x1000, 0x101a], [], false)
+        let text = printed("fragments", im.clone())?
+        assert text.contains("double sub_1000(float x1) {") && text.contains("x1 + x1")
+        assert text.contains("float sub_101a(float x1) {") && text.contains("extern double sub_1000(float);")
+        assert text.contains("double input; uint64_t output;") && text.contains(">> 32")
+        let unit = printed("unit", move im)?
+        assert unit.contains("f64_to_bits(v1) >> 32") && unit.contains("bits_to_f32(")
+    }
+}
+
+test "a scalar XMM0 result does not include the upper half preserved by movss" {
+    // movaps xmm1,xmm0; addss xmm1,xmm0; movss xmm0,xmm1; ret
+    // call it; addss xmm0,xmm0; ret
+    let code = b"\x0f\x28\xc8\xf3\x0f\x58\xc8\xf3\x0f\x10\xc1\xc3\xe8\xef\xff\xff\xff\xf3\x0f\x58\xc0\xc3"
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let text = printed("fragments", elf.image_to_search(.X86, code, [0x1000, 0x100c], [], false))?
+        assert text.contains("float sub_1000(float x1) {") && text.contains("return x1 + x1;")
+        assert text.contains("float sub_100c(float x1) {") && text.contains("extern float sub_1000(float);")
     }
 }
 
@@ -832,6 +1038,68 @@ test "on i386, what a call passes depends on all formats that it can get, and on
             assert text.contains("printf(\"%Lf\", *(long double *)local_18);") && text.contains("powl(*(long double *)local_10, *(long double *)&local_10[12]);")
         }
     }
+}
+
+test "for i386, a function returns 64 bits if every return finds something in edx that was put there for it" {
+    // 0x1000: mov eax,[esp+4]; imul dword [esp+8]; ret
+    // 0x1010: mov eax,[esp+4]; cdq; ret
+    // 0x1020: mov eax,[esp+8]; xor edx,edx; shr eax,8; ret
+    // 0x1030, where edx only matters on the way with the loads: mov eax,[esp+4]; mov edx,[esp+8]; test eax,eax; je end
+    // mov eax,[edx]; mov edx,eax; add eax,[edx+4]; end: ret
+    // 0x1050: calls 0x10d0 with its own argument, which leaves something in edx, and returns
+    // 0x1060: calls that with its own argument, and stores edx, so 0x1050 returns both, and what it hands on, too: mov ecx,[esp+8]; mov [ecx],edx; ret
+    // 0x1080: calls 0x1010 and returns
+    // 0x1090, where one way leaves nothing: mov eax,[esp+4]; test eax,eax; je end; mul dword [esp+8]; end: ret
+    // 0x10d0: mov edx,[esp+4]; mov eax,[edx]; ret
+    // 0x10a0: push 10; push 0; push [esp+12]; call strtoll; add esp,12; ret
+    let code = b"\x8b\x44\x24\x04\xf7\x6c\x24\x08\xc3\x00\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x99\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x08\x31\xd2\xc1\xe8\x08\xc3\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x8b\x54\x24\x08\x85\xc0\x74\x07\x8b\x02\x89\xc2\x03\x42\x04\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\x77\x00\x00\x00\x83\xc4\x04\xc3\x00\x00\x00\xff\x74\x24\x04\xe8\xe7\xff\xff\xff\x83\xc4\x04\x8b\x4c\x24\x08\x89\x11\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\x87\xff\xff\xff\x83\xc4\x04\xc3\x00\x00\x00\x8b\x44\x24\x04\x85\xc0\x74\x04\xf7\x64\x24\x08\xc3\x00\x00\x00\x6a\x0a\x6a\x00\xff\x74\x24\x0c\xe8\x13\x00\x00\x00\x83\xc4\x0c\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x54\x24\x04\x8b\x02\xc3"
+    let im = elf.image_to_search(.I386, code, [0x1000, 0x1010, 0x1020, 0x1030, 0x1050, 0x1060, 0x1080, 0x1090, 0x10a0, 0x10d0], [], false)
+    im.relocations.externs.push(elf.Extern { name: "strtoll", is_function: true, is_weak: false, resolver: 0, like: 0 })
+    im.stubs.insert(0x10c0, im.place_of("strtoll"))
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("decompile", move im)? }
+    for start in ["1000", "1010", "1020", "1050", "1080", "10a0", "10d0"] { assert text.contains("uint64_t sub_$start(") }
+    for start in ["1030", "1060", "1090"] { assert text.contains("int32_t sub_$start(") }
+}
+
+test "for i386, callers decide about 64 bits where the code of a function does not show what is in edx at the end" {
+    // 0x1000: mov eax,[esp+4]; test al,1; je call; mov eax,-1; cdq; ret; call: push [esp+8]; call eax; add esp,4; ret
+    // 0x1030: calls that with its own two arguments; add eax,5; adc edx,0; ret
+    // 0x1050: does the same, and stores both words
+    // 0x1070: push [esp+8]; call [esp+8]; add esp,4; ret
+    // 0x1080: calls that like 0x1030 does
+    // 0x10a0: mov ecx,[esp+4]; xor eax,eax; xor edx,edx; again: add eax,[ecx]; adc edx,0; add eax,eax; adc edx,edx; sub ecx,4
+    // jne again; ret
+    // 0x10c0: calls that with its argument; add eax,5; adc edx,0; ret
+    let code = b"\x8b\x44\x24\x04\xa8\x01\x74\x07\xb8\xff\xff\xff\xff\x99\xc3\xff\x74\x24\x08\xff\xd0\x83\xc4\x04\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x08\xff\x74\x24\x08\xe8\xc3\xff\xff\xff\x83\xc4\x08\x83\xc0\x05\x83\xd2\x00\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x08\xff\x74\x24\x08\xe8\xa3\xff\xff\xff\x83\xc4\x08\x89\xc1\x8b\x44\x24\x04\x89\x10\x89\x48\x04\xc3\x00\x00\x00\x00\xff\x74\x24\x08\xff\x54\x24\x08\x83\xc4\x04\xc3\x00\x00\x00\x00\xff\x74\x24\x08\xff\x74\x24\x08\xe8\xe3\xff\xff\xff\x83\xc4\x08\x83\xc0\x05\x83\xd2\x00\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x4c\x24\x04\x31\xc0\x31\xd2\x03\x01\x83\xd2\x00\x01\xc0\x11\xd2\x83\xe9\x04\x75\xf2\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\xd7\xff\xff\xff\x83\xc4\x04\x83\xc0\x05\x83\xd2\x00\xc3"
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("decompile", elf.image_to_search(.I386, code, [0x1000, 0x1030, 0x1050, 0x1070, 0x1080, 0x10a0, 0x10c0], [], false))? }
+    assert text.contains("uint64_t sub_1000(") && text.contains("uint64_t sub_1070(") && text.contains("uint64_t sub_10a0(") && !text.contains("// Note:")
+    // The first one sets edx on one way, which is enough without any callers. The other one that calls a pointer does not.
+    let alone = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("decompile", elf.image_to_search(.I386, code, [0x1000, 0x1070], [], false))? }
+    assert alone.contains("uint64_t sub_1000(") && alone.contains("int32_t sub_1070(") && !alone.contains("uint64_t sub_1070(")
+}
+
+test "a table of addresses that starts with none is still shown, if the loader makes it read-only" {
+    // lea rax,[0x4000]; mov rax,[rax+rdi*8]; ret
+    let code: [u8] = b"\x48\x8d\x05\xf9\x2f\x00\x00\x48\x8b\x04\xf8\xc3"
+    for is_sealed in [true, false] {
+        let im = elf.image_to_search(.X86, code, [0x1000], [0, 0x1000, 0], false)
+        im.relocations.pointers = Map.new()
+        im.relocations.pointers.insert(0x4008, 0x1000)
+        // This has the size.
+        im.symbols.push(elf.Symbol { name: "by_kind", addr: 0x4000, size: 24, kind: .Object, is_exported: false })
+        if is_sealed { im.relro = (0x4000, 0x4018) }
+        let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("decompile", move im)? }
+        assert text.contains("static const int64_t g_4000[3] = {0, sub_1000, 0};") == is_sealed
+    }
+}
+
+test "a buffer that a loop goes through at rounded addresses is as aligned as the stack was" {
+    // long room(long n) { char b[60]; char *p = b; long t = 0; fill(b); while (n-- > 0) { p = (p + 7) & ~7; t = t * 3 + *(long *)p; p += 8; } return t; }
+    // From GCC at -Os.
+    let code = b"\x31\xc0\x88\x04\x07\x48\xff\xc0\x48\x83\xf8\x3c\x75\xf4\x31\xc0\xc3\x53\x48\x89\xfb\x48\x83\xec\x40\x48\x8d\x7c\x24\x04\xe8\xdd\xff\xff\xff\x48\x89\xdf\x31\xc0\x48\x8d\x54\x24\x04\x48\x85\xff\x7e\x18\x48\x83\xc2\x07\x48\x8d\x04\x40\x48\xff\xcf\x48\x83\xe2\xf8\x48\x03\x02\x48\x83\xc2\x08\xeb\xe3\x48\x83\xc4\x40\x5b\xc3"
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("unit", elf.image_to_search(.X86, code, [0x1000, 0x1011], [], false))? }
+    assert text.contains(" + 7 & ") || text.contains(" + 7) & ")
+    assert text.contains("[60] __attribute__((aligned(16)));") || text.contains("frame[") && text.contains("__attribute__((aligned(16)));")
 }
 
 test "a pointer that goes down from inside an array keeps what is below it" {
@@ -948,4 +1216,325 @@ test "a register that is pushed below an array of variable length to align the s
     let code = b"\x55\x89\xe5\x8b\x45\x08\x83\xe0\x30\x29\xc4\x89\xe2\x51\xff\x75\x0c\x6a\x03\x52\xe8\x17\x00\x00\x00\xc9\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x03\x44\x24\x08\x03\x44\x24\x0c\xc3"
     let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("decompile", elf.image_to_search(.I386, code, [0x1000, 0x1030], [], false))? }
     assert text.contains("sub_1000(int32_t a1, int32_t a2) {") && text.contains(", 3, a2);")
+}
+
+test "for i386, what another function leaves in edx only counts as nothing where that is certain" {
+    // All start with mov eax,[esp+4]; test eax,eax; je end, and most have end: mov eax,-1; cdq; ret
+    // 0x1000: push eax; call other; add esp,4; ret. Nobody knows what `other` returns.
+    // 0x1020, a caller: push [esp+4]; call 0x1000; add esp,4; add eax,5; adc edx,0; ret
+    // 0x1040: dec eax; push eax; call 0x1040; add esp,4; ret
+    // 0x1060 and 0x1080 call each other like that. The second one has end: imul dword [esp+8]; ret
+    // 0x10a0 and 0x10c0 do so as well, but there the second one just has end: ret
+    // 0x10e0 and 0x1100 also do, and both have end: call [esp+8]; ret, so that only the caller at 0x1120 shows it
+    // 0x1140: push eax; call 0x1160; add esp,4; ret. That one hands on what 0x1170 returns: mov eax,[esp+4]; mov eax,[eax]; ret
+    let code = b"\x8b\x44\x24\x04\x85\xc0\x74\x0a\x50\xe8\x72\x01\x00\x00\x83\xc4\x04\xc3\xb8\xff\xff\xff\xff\x99\xc3\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\xd7\xff\xff\xff\x83\xc4\x04\x83\xc0\x05\x83\xd2\x00\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x85\xc0\x74\x0b\x48\x50\xe8\xf1\xff\xff\xff\x83\xc4\x04\xc3\xb8\xff\xff\xff\xff\x99\xc3\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x85\xc0\x74\x0b\x48\x50\xe8\x11\x00\x00\x00\x83\xc4\x04\xc3\xb8\xff\xff\xff\xff\x99\xc3\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x85\xc0\x74\x0b\x48\x50\xe8\xd1\xff\xff\xff\x83\xc4\x04\xc3\xf7\x6c\x24\x08\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x85\xc0\x74\x0b\x48\x50\xe8\x11\x00\x00\x00\x83\xc4\x04\xc3\xb8\xff\xff\xff\xff\x99\xc3\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x85\xc0\x74\x0a\x48\x50\xe8\xd1\xff\xff\xff\x83\xc4\x04\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x85\xc0\x74\x0a\x50\xe8\x12\x00\x00\x00\x83\xc4\x04\xc3\xff\x54\x24\x08\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x85\xc0\x74\x0b\x48\x50\xe8\xd1\xff\xff\xff\x83\xc4\x04\xc3\xff\x54\x24\x08\xc3\x00\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\xb7\xff\xff\xff\x83\xc4\x04\x83\xc0\x05\x83\xd2\x00\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x85\xc0\x74\x0a\x50\xe8\x12\x00\x00\x00\x83\xc4\x04\xc3\xb8\xff\xff\xff\xff\x99\xc3\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\x07\x00\x00\x00\x83\xc4\x04\xc3\x00\x00\x00\x8b\x44\x24\x04\x8b\x00\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc3"
+    let im = elf.image_to_search(.I386, code, [0x1000, 0x1020, 0x1040, 0x1060, 0x1080, 0x10a0, 0x10c0, 0x10e0, 0x1100, 0x1120, 0x1140, 0x1160, 0x1170], [], false)
+    im.relocations.externs.push(elf.Extern { name: "other", is_function: true, is_weak: false, resolver: 0, like: 0 })
+    im.stubs.insert(0x1180, im.place_of("other"))
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("decompile", move im)? }
+    for start in ["1000", "1020", "1040", "1060", "1080", "10e0", "1100", "1120"] { assert text.contains("uint64_t sub_$start(") }
+    for start in ["10a0", "10c0", "1140", "1160", "1170"] { assert text.contains("int32_t sub_$start(") && !text.contains("uint64_t sub_$start(") }
+    assert !text.contains("// Note:")
+}
+
+test "for i386, a cleared edx is no upper half if the compiler clears registers before returns" {
+    // mov eax,[esp+4]; mov eax,[eax]; xor edx,edx; ret
+    // at 0x1010: mov eax,[esp+4]; mov ecx,[esp+8]; add eax,[ecx]; xor edx,edx; xor ecx,ecx; ret
+    // at 0x1030: mov eax,[esp+4]; mov ecx,[esp+8]; imul dword [ecx]; xor ecx,ecx; ret
+    // at 0x1040: calls 0x1010 with its own two arguments; imul dword [esp+4]; ret
+    let code = b"\x8b\x44\x24\x04\x8b\x00\x31\xd2\xc3\x00\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x8b\x4c\x24\x08\x03\x01\x31\xd2\x31\xc9\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x8b\x4c\x24\x08\xf7\x29\x31\xc9\xc3\x00\x00\x00\xff\x74\x24\x08\xff\x74\x24\x08\xe8\xc3\xff\xff\xff\x83\xc4\x08\xf7\x6c\x24\x04\xc3"
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Here, xor ecx,ecx is for rdpmc: mov eax,[esp+4]; xor edx,edx; ret; at 0x1010: xor ecx,ecx; rdpmc; ret
+        let other = b"\x8b\x44\x24\x04\x31\xd2\xc3\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\x31\xc9\x0f\x33\xc3"
+        assert printed("decompile", elf.image_to_search(.I386, other, [0x1000, 0x1010], [], false))?.contains("uint64_t sub_1000(")
+        // One place can be chance.
+        assert printed("decompile", elf.image_to_search(.I386, code[..48], [0x1000], [], false))?.contains("uint64_t sub_1000(")
+        // The rest of the file tells, whatever was asked for.
+        assert printed("decompile", elf.image_to_search(.I386, code[..16], [0x1000], [], false))?.contains("uint64_t sub_1000(")
+        assert printed("decompile", elf.image_to_search(.I386, code, [0x1000], [], false))?.contains("int32_t sub_1000(")
+        let text = printed("decompile", elf.image_to_search(.I386, code, [0x1000, 0x1010, 0x1030, 0x1040], [], false))?
+        assert text.contains("int32_t sub_1000(") && text.contains("int32_t sub_1010(") && text.contains("uint64_t sub_1030(") && text.contains("uint64_t sub_1040(")
+    }
+}
+
+test "for i386, callers decide about edx unless nothing is left there" {
+    // 0x1000: mov eax,[esp+4]; push eax; call [eax]; add esp,4; ret
+    // 0x1010: mov eax,[esp+4]; test eax,eax; je end; push eax; call 0x1000; add esp,4; ret; end: mov eax,-1; cdq; ret
+    // 0x1030: calls that with its argument; add eax,5; adc edx,0; ret
+    // 0x1060: mov edx,[esp+4]; mov eax,[edx+8]; ret. The caller at 0x1070 stores edx all the same.
+    // 0x1090: mov edx,0x1060; mov eax,[esp+4]; cmp eax,edx; sete al; movzx eax,al; ret. So does the caller at 0x10b0.
+    // 0x10d0 adds up 64 bits in a loop. 0x10f0 is like 0x1010, but calls that, and 0x1110 is like 0x1030.
+    let code = b"\x8b\x44\x24\x04\x50\xff\x10\x83\xc4\x04\xc3\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x85\xc0\x74\x0a\x50\xe8\xe2\xff\xff\xff\x83\xc4\x04\xc3\xb8\xff\xff\xff\xff\x99\xc3\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\xd7\xff\xff\xff\x83\xc4\x04\x83\xc0\x05\x83\xd2\x00\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x54\x24\x04\x8b\x42\x08\xc3\x00\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\xe7\xff\xff\xff\x83\xc4\x04\x8b\x4c\x24\x08\x89\x11\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xba\x60\x10\x00\x00\x8b\x44\x24\x04\x39\xd0\x0f\x94\xc0\x0f\xb6\xc0\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\xd7\xff\xff\xff\x83\xc4\x04\x8b\x4c\x24\x08\x89\x11\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x4c\x24\x04\x31\xc0\x31\xd2\x03\x01\x83\xd2\x00\x01\xc0\x11\xd2\x83\xe9\x04\x75\xf2\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x85\xc0\x74\x0a\x50\xe8\xd2\xff\xff\xff\x83\xc4\x04\xc3\xb8\xff\xff\xff\xff\x99\xc3\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\xd7\xff\xff\xff\x83\xc4\x04\x83\xc0\x05\x83\xd2\x00\xc3"
+    let im = elf.image_to_search(.I386, code, [0x1000, 0x1010, 0x1030, 0x1060, 0x1070, 0x1090, 0x10b0, 0x10d0, 0x10f0, 0x1110], [], true)
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("decompile", move im)? }
+    for start in ["1000", "1010", "1030", "1060", "1090", "10d0", "10f0", "1110"] { assert text.contains("uint64_t sub_$start(") }
+}
+
+test "for i386, an address in edx or what only a caller says is no number to hand on" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // mov edx,0x1000; mov eax,[esp+4]; mov ecx,0x1020; mov eax,[ecx+eax*4]; ret
+        let table = b"\xba\x00\x10\x00\x00\x8b\x44\x24\x04\xb9\x20\x10\x00\x00\x8b\x04\x81\xc3"
+        assert !printed("decompile", elf.image_to_search(.I386, table, [0x1000], [], true))?.contains("uint64_t sub_1000(")
+        // 0x1000 hands on what 0x1010 hands on from 0x1020: mov eax,[esp+4]; cdq; ret
+        // 0x1030: mov edx,[esp+8]; mov eax,[esp+4]; mov [eax],edx; test eax,eax; js end; ret; end: jmp 0x1020
+        // 0x1050: mov eax,[esp+4]; test eax,eax; je end; push eax; call 0x1070; add esp,4; ret; end: mov eax,[esp+8]; cdq; ret
+        // 0x1070 hands on what 0x1080 leaves, which is an address on its stack: lea edx,[esp+4]; mov eax,[edx]; mov eax,[eax]; ret
+        let chain = b"\xff\x74\x24\x04\xe8\x07\x00\x00\x00\x83\xc4\x04\xc3\x00\x00\x00\xff\x74\x24\x04\xe8\x07\x00\x00\x00\x83\xc4\x04\xc3\x00\x00\x00\x8b\x44\x24\x04\x99\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x54\x24\x08\x8b\x44\x24\x04\x89\x10\x85\xc0\x78\x01\xc3\xeb\xdf\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8b\x44\x24\x04\x85\xc0\x74\x0a\x50\xe8\x12\x00\x00\x00\x83\xc4\x04\xc3\x8b\x44\x24\x08\x99\xc3\x00\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\x07\x00\x00\x00\x83\xc4\x04\xc3\x00\x00\x00\x8d\x54\x24\x04\x8b\x02\x8b\x00\xc3"
+        let out = printed("decompile", elf.image_to_search(.I386, chain, [0x1000, 0x1010, 0x1020, 0x1030, 0x1050, 0x1070, 0x1080], [], false))?
+        for start in ["1000", "1010", "1020"] { assert out.contains("uint64_t sub_$start(") }
+        for start in ["1030", "1050", "1070", "1080"] { assert !out.contains("uint64_t sub_$start(") }
+        // 0x1000: mov eax,[esp+4]; push eax; call [eax]; add esp,4; ret. The one at 0x1010 adds 5 to all 64 bits of that.
+        // 0x1030 just returns what 0x1000 returns: push [esp+4]; call 0x1000; add esp,4; ret
+        // 0x1040: a structure of two addresses: mov eax,[esp+4]; mov edx,eax; next: inc edx; cmp byte [edx],0; jne next; ret
+        // 0x1050 calls that and takes the difference.
+        let code = b"\x8b\x44\x24\x04\x50\xff\x10\x83\xc4\x04\xc3\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\xe7\xff\xff\xff\x83\xc4\x04\x83\xc0\x05\x83\xd2\x00\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\xc7\xff\xff\xff\x83\xc4\x04\xc3\x00\x00\x00\x8b\x44\x24\x04\x89\xc2\x42\x80\x3a\x00\x75\xfa\xc3\x00\x00\x00\xff\x74\x24\x04\xe8\xe7\xff\xff\xff\x83\xc4\x04\x29\xc2\x89\xd0\xc3"
+        let text = printed("decompile", elf.image_to_search(.I386, code, [0x1000, 0x1010, 0x1030, 0x1040, 0x1050], [], true))?
+        for start in ["1000", "1010", "1040"] { assert text.contains("uint64_t sub_$start(") }
+        for start in ["1030", "1050"] { assert text.contains("int32_t sub_$start(") && !text.contains("uint64_t sub_$start(") }
+    }
+}
+
+test "for i386, looking for what is left in edx takes no longer if many functions call each other" {
+    // Each of 40 functions: mov eax,[esp+4]; cmp eax,3; jne other; push eax; call one of them; add esp,4; ret
+    // other: push eax; call another one; add esp,4; ret
+    let count: u64 = 40
+    let code: Vec<u8> = []
+    for k in 0..count {
+        let end = (k + 1) * 32
+        for b in b"\x8b\x44\x24\x04\x83\xf8\x03\x75\x0a" { code.push(b) }
+        for to in [(k + 1) % count, (k * 7 + 3) % count] {
+            for b in b"\x50\xe8" { code.push(b) }
+            let distance = (to * 32).wrapping_sub(code.len() + 4).to_u32()
+            for shift in 0..4u32 { code.push(((distance >> (shift * 8)) & 0xff).to_u8()) }
+            for b in b"\x83\xc4\x04\xc3" { code.push(b) }
+        }
+        while code.len() < end { code.push(0xcc) }
+    }
+    let starts: Vec<u64> = [0x1000 + k * 32 for k in 0..count]
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("decompile", elf.image_to_search(.I386, code, starts, [], false))? }
+    assert text.contains("sub_1000(") && text.contains("sub_14e0(")
+}
+
+test "for i386, a word of a structure that is not set on every way is still returned if callers use it" {
+    // 0x1000, for struct { int ok, value; }: mov eax,[esp+4]; movsx eax,byte [eax]; sub eax,48; cmp eax,9; ja end;
+    // mov edx,eax; mov eax,1; ret; end: xor eax,eax; ret
+    // 0x1040 hands that on. 0x1020 and 0x1050 call one of them, and return edx if eax is not 0.
+    // 0x1070 only leaves an address on its stack there: lea edx,[esp+4]; mov eax,[edx]; ret. 0x1090 hands that on.
+    // 0x1080 and 0x10a0 call one of them, and use edx all the same.
+    let code = b"\x8b\x44\x24\x04\x0f\xbe\x00\x83\xe8\x30\x83\xf8\x09\x77\x08\x89\xc2\xb8\x01\x00\x00\x00\xc3\x31\xc0\xc3\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\xd7\xff\xff\xff\x83\xc4\x04\x85\xc0\x74\x03\x89\xd0\xc3\x83\xc8\xff\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\xb7\xff\xff\xff\x83\xc4\x04\xc3\x00\x00\x00\xff\x74\x24\x04\xe8\xe7\xff\xff\xff\x83\xc4\x04\x85\xc0\x74\x03\x89\xd0\xc3\x83\xc8\xff\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x8d\x54\x24\x04\x8b\x02\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x74\x24\x04\xe8\xe7\xff\xff\xff\x83\xc4\x04\x01\xd0\xc3\x00\xff\x74\x24\x04\xe8\xd7\xff\xff\xff\x83\xc4\x04\xc3\x00\x00\x00\xff\x74\x24\x04\xe8\xe7\xff\xff\xff\x83\xc4\x04\x01\xd0\xc3"
+    // Without the caller at 0x1020, only the one of 0x1040 tells.
+    for has_first in [true, false] {
+        let starts: Vec<u64> = [0x1000, 0x1040, 0x1050, 0x1070, 0x1090, 0x10a0]
+        if has_first { starts.push(0x1020); starts.push(0x1080) }
+        let im = elf.image_to_search(.I386, code, starts, [], false)
+        let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("decompile", move im)? }
+        for start in ["1000", "1040"] { assert text.contains("uint64_t sub_$start(") }
+        for start in ["1070", "1090"] { assert !text.contains("uint64_t sub_$start(") }
+    }
+}
+
+test "a unit stops where the code goes on in an instruction that cannot be decoded" {
+    // test edi,edi; je 9; a byte that is no instruction for 64 bits; lea eax,[rdi+1]; ret; 9: mov eax,7; ret
+    let code = b"\x85\xff\x74\x05\x06\x8d\x47\x01\xc3\xb8\x07\x00\x00\x00\xc3"
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("unit", elf.image_to_search(.X86, code, [0x1000], [], false))? }
+    assert text.contains("return 7;") && text.contains("UNMODELLED(\"cannot decode the instruction at 0x1004\");")
+}
+
+/// From GCC, for functions that take the address of the structure that they return off the stack:
+///
+///   struct s { int a, b, c; };
+///   struct s make(int x, int y) { struct s r = { x + y, x - y, x * y }; return r; }
+///   int uses(int x, int y) { struct s r = make(x, y); return r.a * 5 + r.c; }
+///   int through(struct s (*f)(int, int), int x) { struct s r = f(x, 7), q = f(r.b, x); return r.a + q.c; }
+priv fn with_structures(command: str, format: elf.Format) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { Exit, std.Malformed } {
+    let code: [u8] = b"\x53\x8b\x44\x24\x0c\x8b\x4c\x24\x10\x8b\x54\x24\x08\x8d\x1c\x08\x89\x1a\x89\xc3\x0f\xaf\xc1\x29\xcb\x89\x5a\x04\x89\x42\x08\x89\xd0\x5b\xc2\x04\x00\x83\xec\x1c\x8d\x44\x24\x04\x83\xec\x04\xff\x74\x24\x28\xff\x74\x24\x28\x50\xe8\xc3\xff\xff\xff\x8b\x44\x24\x10\x8d\x04\x80\x03\x44\x24\x18\x83\xc4\x28\xc3\x56\x53\x83\xec\x24\x8b\x74\x24\x34\x8b\x5c\x24\x30\x8d\x44\x24\x08\x83\xec\x04\x6a\x07\x56\x50\xff\xd3\x8d\x44\x24\x20\x83\xec\x08\x56\xff\x74\x24\x24\x50\xff\xd3\x8b\x44\x24\x38\x03\x44\x24\x24\x83\xc4\x40\x5b\x5e\xc3"
+    let im = elf.image_to_search(.I386, code, [0x1000, 0x1025, 0x104c], [], false)
+    im.format = format
+    printed(command, move im)?
+}
+
+test "an i386 function that returns a structure takes the address for it off the stack, and callers know that" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let unit = with_structures("unit", .Elf)?
+        assert unit.contains("TAKES_PLACE(\"sub_1000\", \"sub_1000_in_c\", 3)\n") && unit.contains("sub_1000(volatile int32_t *a1, int32_t a2, int32_t a3) __asm__(\"sub_1000_in_c\");")
+        // In the same file, the function is one for C.
+        assert !unit.contains("(void *)sub_1000") && unit.contains("popping_call)((void *)a1, 3, ")
+        let apart = with_structures("fragments", .Elf)?
+        assert apart.contains("struct bytes12 sub_1000(int32_t a1, int32_t a2) {") && apart.contains("    return result;")
+        assert apart.contains(" = sub_1000(a1, a2);") && std.text.split(apart, "struct bytes12 {").len() == 2
+        // Without the four bytes, the second call would get another word than the middle one of the first structure.
+        assert std.text.split(apart, "popping_call)((void *)a1, 3, ").len() == 3 && apart.contains("[1], a2);")
+        // Windows has `ret 4` for other functions.
+        let other = "${with_structures("unit", .Pe)?}${with_structures("fragments", .Pe)?}"
+        assert !other.contains("TAKES_PLACE") && !other.contains("popping_call") && !other.contains("struct bytes12")
+    }
+}
+
+test "an i386 function that takes a word off the stack only returns a structure if all of that is new" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // mov eax,[esp+4]; add dword [eax],1; ret 4
+        let text = printed("fragments", elf.image_to_search(.I386, b"\x8b\x44\x24\x04\x83\x00\x01\xc2\x04\x00", [0x1000], [], false))?
+        assert !text.contains("struct bytes") && text.contains("Note: the original takes its first argument off the stack")
+        // The same with mov dword [eax],1, and with mov byte [eax+4],1 behind that, which leaves room after it
+        for (code, size) in [(b"\x8b\x44\x24\x04\xc7\x00\x01\x00\x00\x00\xc2\x04\x00".to_vec(), 4u64), (b"\x8b\x44\x24\x04\xc7\x00\x01\x00\x00\x00\xc6\x40\x04\x01\xc2\x04\x00".to_vec(), 5)] {
+            let text = printed("fragments", elf.image_to_search(.I386, code, [0x1000], [], false))?
+            assert text.contains("struct bytes$size sub_1000(void) {") && !text.contains("Note:")
+        }
+        // Only one of two ways writes the first word: mov eax,[esp+4]; mov dword [eax+4],7; test byte [esp+8],1; je end;
+        // mov dword [eax],7; end: ret 4. And none does: mov eax,[esp+4]; mov dword [eax+4],7; ret 4
+        for code in [b"\x8b\x44\x24\x04\xc7\x40\x04\x07\x00\x00\x00\xf6\x44\x24\x08\x01\x74\x06\xc7\x00\x07\x00\x00\x00\xc2\x04\x00".to_vec(), b"\x8b\x44\x24\x04\xc7\x40\x04\x07\x00\x00\x00\xc2\x04\x00".to_vec()] {
+            let text = printed("fragments", elf.image_to_search(.I386, code, [0x1000], [], false))?
+            assert !text.contains("struct bytes") && text.contains("Note: the original takes its first argument off the stack")
+        }
+        // An instruction without a model gets the address: mov eax,[esp+4]; mov dword [eax],1; push eax; lock neg dword [esp];
+        // pop ecx; ret 4
+        let text = printed("fragments", elf.image_to_search(.I386, b"\x8b\x44\x24\x04\xc7\x00\x01\x00\x00\x00\x50\xf0\xf7\x1c\x24\x59\xc2\x04\x00", [0x1000], [], false))?
+        assert !text.contains("struct bytes") && text.contains("Note: the original takes its first argument off the stack")
+        // Another result: mov eax,[esp+4]; mov dword [eax],1; mov eax,3; ret 4
+        let text = printed("fragments", elf.image_to_search(.I386, b"\x8b\x44\x24\x04\xc7\x00\x01\x00\x00\x00\xb8\x03\x00\x00\x00\xc2\x04\x00", [0x1000], [], false))?
+        assert !text.contains("struct bytes") && text.contains("return 3;")
+    }
+}
+
+test "the arguments of two i386 calls through pointers tell whether the first one took a word off the stack" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // sub esp,8; push [esp+16]; call [esp+16]; add esp,12; ret, which has all 12 bytes there after the call
+        let kept = printed("unit", elf.image_to_search(.I386, b"\x83\xec\x08\xff\x74\x24\x10\xff\x54\x24\x10\x83\xc4\x0c\xc3", [0x1000], [], false))?
+        assert !kept.contains("popping_call")
+        // The same with add esp,8
+        let taken = printed("unit", elf.image_to_search(.I386, b"\x83\xec\x08\xff\x74\x24\x10\xff\x54\x24\x10\x83\xc4\x08\xc3", [0x1000], [], false))?
+        assert taken.contains("popping_call)(")
+    }
+}
+
+test "an i386 unit is ready for both kinds of functions where the code does not tell which one a pointer leads to" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // push ebp; mov ebp,esp; push [ebp+16]; push [ebp+12]; push [ebp+8]; mov eax,[ebp+12]; call [eax]; leave; ret 4
+        let text = printed("unit", elf.image_to_search(.I386, b"\x55\x89\xe5\xff\x75\x10\xff\x75\x0c\xff\x75\x08\x8b\x45\x0c\xff\x10\xc9\xc2\x04\x00", [0x1000], [], false))?
+        assert text.contains("popping_call)((void *)*a2, 3, ")
+        // Two calls, of which only the second one has the stack pointer at a multiple of 16: push ebp; mov ebp,esp; push 1;
+        // call [ebp+8]; push 2; push 3; call [ebp+8]; add esp,8; push 4; push 5; call [ebp+8]; leave; ret
+        let text = printed("unit", elf.image_to_search(.I386, b"\x55\x89\xe5\x6a\x01\xff\x55\x08\x6a\x02\x6a\x03\xff\x55\x08\x83\xc4\x08\x6a\x04\x6a\x05\xff\x55\x08\xc9\xc3", [0x1000], [], false))?
+        assert std.text.split(text, "popping_call)((void *)a1, ").len() == 4
+    }
+}
+
+test "under O32, two numbers that come back in registers are a complex one, and what a call left there is none" {
+    // 0x1000: mov.d $f2,$f12; jr ra; add.d $f0,$f12,$f12. 0x1010: addiu sp,sp,-24; sw ra,20(sp); jal 0x1000; nop; lw ra,20(sp)
+    // addiu sp,sp,24; jr ra; sub.d $f0,$f0,$f2. Then both again with single numbers.
+    let code = b"\x86\x60\x20\x46\x08\x00\xe0\x03\x00\x60\x2c\x46\x00\x00\x00\x00\xe8\xff\xbd\x27\x14\x00\xbf\xaf\x00\x04\x00\x0c\x00\x00\x00\x00\x14\x00\xbf\x8f\x18\x00\xbd\x27\x08\x00\xe0\x03\x01\x00\x22\x46\x86\x60\x00\x46\x08\x00\xe0\x03\x00\x60\x0c\x46\x00\x00\x00\x00\xe8\xff\xbd\x27\x14\x00\xbf\xaf\x0c\x04\x00\x0c\x00\x00\x00\x00\x14\x00\xbf\x8f\x18\x00\xbd\x27\x08\x00\xe0\x03\x01\x00\x02\x46"
+    let im = elf.image_to_search(.Mips32, code, [0x1000, 0x1010, 0x1030, 0x1040], [], false)
+    im.passes_floats = true
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("unit", move im)? }
+    assert text.contains("\n_Complex double sub_1000(double x1) {") && text.contains("return __builtin_complex(x1 + x1, x1);")
+    assert text.contains("\ndouble sub_1010(double x1) {") && text.contains("= __real__ complex_double;") && text.contains("= __imag__ complex_double;")
+    assert text.contains("\n_Complex float sub_1030(float x1) {") && text.contains("\nfloat sub_1040(float x1) {")
+    // The same code could add something to the first part of a complex number and return that.
+    assert std.text.split(text, "a call has left the second part of a complex number in $$f2").len() == 3 && std.text.split(text, "    return v1 - v2;").len() == 3
+}
+
+test "whoever only hands on the result of an unknown function says nothing against those who calculate with it" {
+    // 0x1000: addiu sp,sp,-24; sw ra,20(sp); sw s0,16(sp); move s0,a0; jal number; ldc1 $f12,0(a0); sdc1 $f0,0(s0)
+    // lw ra,20(sp); lw s0,16(sp); jr ra; addiu sp,sp,24. 0x1030: addiu sp,sp,-24; sw ra,20(sp); jal number; nop
+    // lw ra,20(sp); jr ra; addiu sp,sp,24. 0x1050: addiu sp,sp,-24; sw ra,20(sp); jal word; add.s $f12,$f12,$f12
+    // lw ra,20(sp); addiu v0,v0,1; jr ra; addiu sp,sp,24
+    let code = b"\xe8\xff\xbd\x27\x14\x00\xbf\xaf\x10\x00\xb0\xaf\x25\x80\x80\x00\x30\x04\x00\x0c\x00\x00\x8c\xd4\x00\x00\x00\xf6\x14\x00\xbf\x8f\x10\x00\xb0\x8f\x08\x00\xe0\x03\x18\x00\xbd\x27\x00\x00\x00\x00\xe8\xff\xbd\x27\x14\x00\xbf\xaf\x30\x04\x00\x0c\x00\x00\x00\x00\x14\x00\xbf\x8f\x08\x00\xe0\x03\x18\x00\xbd\x27\x00\x00\x00\x00\xe8\xff\xbd\x27\x14\x00\xbf\xaf\x31\x04\x00\x0c\x00\x63\x0c\x46\x14\x00\xbf\x8f\x01\x00\x42\x24\x08\x00\xe0\x03\x18\x00\xbd\x27"
+    let im = elf.image_to_search(.Mips32, code, [0x1000, 0x1030, 0x1050], [], false)
+    im.passes_floats = true
+    for (at, name) in [(0x10c0u64, "number"), (0x10c4, "word")] {
+        im.relocations.externs.push(elf.Extern { name: "$name", is_function: true, is_weak: false, resolver: 0, like: 0 })
+        im.stubs.insert(at, im.place_of(name))
+    }
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("unit", move im)? }
+    assert text.contains("extern double number();") && text.contains("\ndouble sub_1030(") && !text.contains("(number(")
+    // C passes a `float` as a `double` if no prototype says that it is one.
+    assert text.contains("(*)(float") && text.contains("))word)(x1 + x1")
+}
+
+test "what was in a register before has a value in output that has to compile" {
+    // jr ra; addu v0,a0,t8, which never is a parameter
+    let im = elf.image_to_search(.Mips32, b"\x08\x00\xe0\x03\x21\x10\x98\x00", [0x1000], [], false)
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("unit", move im)? }
+    assert text.contains("in_r24 = 0;")
+}
+
+/// What `command` prints for A32 code at 0x1000.
+priv fn printed_a32(command: str, code: [u8]) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { Exit, std.Malformed } {
+    let im = elf.image_to_search(.Arm32, code, [0x1000], [], false)
+    im.modes = [(0x1000, .Arm)]
+    printed(command, move im)?
+}
+
+test "dropping a frame with `ldm sp, {fp, sp, pc}` returns, also behind a loop, and switching to another stack does not" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // mov ip,sp; push {r4,r5,fp,ip,lr,pc}; sub fp,ip,#4; mov r4,r0; mov r5,#0; again: cmp r4,#0; bgt more
+        // mov r0,r5; ldm sp,{r4,r5,fp,sp,pc}; more: mov r0,r4; sub r4,r4,#1; add r5,r5,r0; b again
+        let text = printed_a32("decompile", b"\x0d\xc0\xa0\xe1\x30\xd8\x2d\xe9\x04\xb0\x4c\xe2\x00\x40\xa0\xe1\x00\x50\xa0\xe3\x00\x00\x54\xe3\x01\x00\x00\xca\x05\x00\xa0\xe1\x30\xa8\x9d\xe8\x04\x00\xa0\xe1\x01\x40\x44\xe2\x00\x50\x85\xe0\xf7\xff\xff\xea")?
+        assert text.contains("return v1;") && !text.contains("goto") && !text.contains("Note")
+        // push {r4,r5,r6,lr}; str sp,[r0]; ldm r1,{r4,r5,sp,pc}
+        let text = printed_a32("decompile", b"\x70\x40\x2d\xe9\x00\xd0\x80\xe5\x30\xa0\x91\xe8")?
+        assert text.contains("has unknown targets") && text.contains("goto *(void *)")
+    }
+}
+
+/// What `command` prints for ARM64 code at 0x1000.
+priv fn printed_a64(command: str, words: [u32]) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { Exit, std.Malformed } {
+    let code = std.bytes.Bytes.new()
+    for word in words { code.push_u32_le(word) }
+    printed(command, elf.image_to_search(.Arm64, code.view_of(), [0x1000], [], false))?
+}
+
+test "memory on the stack that atomic helpers get stays aligned" {
+    // ldp x9,x8,[x0]; tst x1,#1; stp x9,x8,[sp,#-16]!; csel x9,x1,x9,eq; mov x10,sp; again: ldaxp x11,x12,[x10]
+    // cmp x11,x9; b.ne out; cmp x12,x8; b.ne out; stlxp w11,x1,x2,[x10]; cbnz w11,again; ldp x8,x9,[sp],#16
+    // add x8,x8,x8,lsl #1; add x0,x8,x9; ret; out: clrex; str x11,[x0]; mov x0,#-1; add sp,sp,#16; ret
+    let words: [u32] = [0xa940_2009, 0xf240_003f, 0xa9bf_23e9, 0x9a89_0029, 0x9100_03ea, 0xc87f_b14b, 0xeb09_017f, 0x5400_0121, 0xeb08_019f, 0x5400_00e1, 0xc82b_8941,
+        0x35ff_ff4b, 0xa8c1_27e8, 0x8b08_0508, 0x8b09_0100, 0xd65f_03c0, 0xd503_3f5f, 0xf900_000b, 0x9280_0000, 0x9100_43ff, 0xd65f_03c0]
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed_a64("decompile", words)? }
+    assert text.contains("char frame_10[16] __attribute__((aligned(16)));")
+}
+
+test "popping an address that the code has pushed into `pc` is a jump, to where that is known" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // push {r4,lr}; cmp r0,#0; add r3,pc,#12; addeq r3,pc,#16; push {r3}; pop {pc}; nop
+        // mov r0,#5; pop {r4,pc}; add r0,r1,#9; pop {r4,pc}
+        let text = printed_a32("decompile", b"\x10\x40\x2d\xe9\x00\x00\x50\xe3\x0c\x30\x8f\xe2\x10\x30\x8f\x02\x04\x30\x2d\xe5\x04\xf0\x9d\xe4\x00\xf0\x20\xe3\x05\x00\xa0\xe3\x10\x80\xbd\xe8\x09\x00\x81\xe2\x10\x80\xbd\xe8")?
+        assert text.contains("return 5;") && text.contains("return a2 + 9;")
+        // push {r4,lr}; ldr r3,[r0]; push {r3}; pop {pc}
+        let text = printed_a32("decompile", b"\x10\x40\x2d\xe9\x00\x30\x90\xe5\x04\x30\x2d\xe5\x04\xf0\x9d\xe4")?
+        assert text.contains("has unknown targets")
+        // push {r3,ip}; mov r0,sp; blx r1; ldr r1,[sp,#4]; add r1,r1,#4; str r1,[sp,#4]; pop {r3,pc}
+        let text = printed_a32("decompile", b"\x08\x10\x2d\xe9\x0d\x00\xa0\xe1\x31\xff\x2f\xe1\x04\x10\x9d\xe5\x04\x10\x81\xe2\x04\x10\x8d\xe5\x08\x80\xbd\xe8")?
+        assert text.contains(")local_8[1])(")
+    }
+}
+
+test "writing only the GE flags does nothing unless `sel` or reading the status shows them" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // cmp r0,r1; msr CPSR_s,r2; movlt r0,#1; movge r0,#2; bx lr
+        let text = printed_a32("decompile", b"\x01\x00\x50\xe1\x02\xf0\x24\xe1\x01\x00\xa0\xb3\x02\x00\xa0\xa3\x1e\xff\x2f\xe1")?
+        assert text.contains("return a2 <= a1 ? 2 : 1;") && !text.contains("UNMODELLED")
+        // msr CPSR_s,r2; sel r0,r0,r1; bx lr
+        let text = printed_a32("decompile", b"\x02\xf0\x24\xe1\xb1\x0f\x80\xe6\x1e\xff\x2f\xe1")?
+        assert text.contains("UNMODELLED(\"msr\\tCPSR_s, r2\")")
+    }
+}
+
+test "an ordered access says what its address points to" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // again: ldaxr x2,[x0]; sub x2,x2,x1; stlxr w3,x2,[x0]; cbnz w3,again; mov x0,x2; ret
+        assert printed_a64("decompile", [0xc85f_fc02, 0xcb01_0042, 0xc803_fc02, 0x35ff_ffa3, 0xaa02_03e0, 0xd65f_03c0])?.contains("(int64_t *a1, int64_t a2)")
+        // stlrh w1,[x0]; ret
+        assert printed_a64("decompile", [0x489f_fc01, 0xd65f_03c0])?.contains("(int16_t *a1, ")
+    }
+}
+
+test "registers that `pop` loads on the way to another function are its arguments" {
+    // push {r0,r1,r2}; ldr r0,[pc,#8]; mov r1,pc; adds r0,r0,r1; str r0,[sp,#8]; pop {r0,r1,pc}; .word 25
+    // 0x1020: subs r0,r0,r1; bx lr
+    let code = b"\x07\xb4\x02\x48\x79\x46\x40\x18\x02\x90\x03\xbd\x19\x00\x00\x00\xc0\x46\xc0\x46\xc0\x46\xc0\x46\xc0\x46\xc0\x46\xc0\x46\xc0\x46\x40\x1a\x70\x47"
+    let im = elf.image_to_search(.Arm32, code, [0x1000, 0x1020], [], false)
+    im.modes = [(0x1000, .Thumb), (0x100c, .Data), (0x1010, .Thumb)]
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("decompile", move im)? }
+    assert text.contains("sub_1020(a1, a2);") && !text.contains("UNDEFINED")
 }

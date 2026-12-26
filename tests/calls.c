@@ -521,3 +521,34 @@ KEEP int index_by_or(int a, int k, u8 *p) {
     p[1] = own[a & 15];
     return own[at & 15] >> (a & 7);
 }
+
+// Numbers that a function only hands on to a pointer, or to another function that does, and one of two that are known.
+static double twice_and_one(double a) { return a * 2 + 1; }
+static double three_less(double a, double b) { return a * 3 - b; }
+static double with_word(long k, double a) { return a + k * 7; }
+static float tripled(float a) { return a * 3; }
+static double (*volatile by_one)(double) = twice_and_one;
+static double (*volatile by_two)(double, double) = three_less;
+static double (*volatile by_word)(long, double) = with_word;
+static float (*volatile by_float)(float) = tripled;
+static double seen_number;
+KEEP double hands_on(double a) { return by_one(a); }
+KEEP double hands_on_two(double a, double b) { return by_two(a, b); }
+KEEP double swaps_two(double a, double b) { seen_number = b * 2; return by_two(b, a) + 1; }
+KEEP double hands_on_later(double a, long k) { if (k == 3) return 0; return by_word(k, a); }
+KEEP float hands_on_float(float a) { seen_number += 1; return by_float(a) + 1; }
+KEEP double hands_on_twice(double a, double b) { if (a > 3) return b; return hands_on_two(a, b) * 2; }
+KEEP double picks_number(int c) { return by_one(c ? 1.5 : 2.5); }
+// One call each: without optimization, what is left in the register for integers on ARM64 looks as if it went on to the next one.
+//@ f64 number_handed_on f64 f64
+KEEP double number_handed_on(double a, double b) { return hands_on(a * 0.5) + b; }
+//@ f64 float_handed_on f64 f64
+KEEP double float_handed_on(double a, double b) { return hands_on_float((float)b * 0.5f) + a; }
+//@ f64 number_picked f64 f64
+KEEP double number_picked(double a, double b) { return picks_number(a > 1) + b; }
+//@ f64 numbers_handed_on f64 f64
+KEEP double numbers_handed_on(double a, double b) { return hands_on_two(b, 0.25) + swaps_two(a, b); }
+//@ f64 number_after_word f64 f64
+KEEP double number_after_word(double a, double b) { return hands_on_later(a, b > 1 ? 3 : 4) + b; }
+//@ f64 numbers_handed_on_twice f64 f64
+KEEP double numbers_handed_on_twice(double a, double b) { return hands_on_twice(b, a) + a; }

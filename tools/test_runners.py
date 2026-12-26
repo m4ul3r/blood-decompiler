@@ -71,6 +71,8 @@ double other_kind(double x) { return x * 3; }
 int32_t zero(int32_t x) { return 0; }
 //@ i32 extended i32
 int32_t extended(int32_t x) { return (int8_t)x; }
+//@ i32 fills u8* u8*
+int32_t fills(uint8_t *a, const uint8_t *b) { char t[32]; for (int i = 0; i < 32; i++) t[i] = b[i]; for (int i = 0; i < 32; i++) a[i] = t[31 - i]; return 0; }
 //@ void nothing i32 i32*
 void nothing(int32_t x, int32_t *p) { *p += x; }
 """
@@ -99,6 +101,11 @@ void zero(int32_t x) {
 }
 int8_t extended(int32_t x) {
     return x;
+}
+void fills(uint8_t *a, const uint8_t *b) {
+    char t[32];
+    for (int i = 0; i < 32; i++) t[i] = b[i];
+    for (int i = 0; i < 32; i++) a[i] = t[31 - i];
 }
 void nothing(int32_t x, int32_t *p) {
     *p += x;
@@ -150,7 +157,7 @@ double around(double a) {
             with self.subTest(arch=arch):
                 found = self.outcomes(arch, self.ORIGINAL, self.REBUILT)
                 self.assertEqual({name for name, outcome in found.items() if outcome == "same"}, {"extended", "nothing"})
-                self.assertEqual(len(found), 9)
+                self.assertEqual(len(found), 10)
 
     def test_the_second_register_of_a_pair(self):
         for arch in ("x86-64", "arm64"):
@@ -161,6 +168,56 @@ double around(double a) {
         known = self.ORIGINAL + "//@lost word x86-64 gcc -O1\n//@lost nothing x86-64 gcc .*\n//@lost half x86-64 clang .*\n"
         found = self.outcomes("x86-64", known, self.REBUILT.replace("*(volatile int32_t *)&x = x * 3;", 'register int32_t r __asm__("eax") = x * 3; __asm__ volatile("" :: "r"(r));'))
         self.assertEqual((found["word"], found["nothing"], found["half"]), ("lost", "same", "WRONG"))
+
+
+class FragmentBindingTests(unittest.TestCase):
+    def check_binding(self, target):
+        # A different result on each call also catches the two sides sharing one counter.
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "collisions.c"
+            source.write_text("""
+static int counter;
+int getpid(void) { return --counter; }
+int correct(int x) { return getpid() + x; }
+int incorrect(int x) { return getpid() + x; }
+""")
+            trials = roundtrip.Trials(5, 1, target.nan)
+            target.prepare(None, work, {}, trials)
+            original = str(source.with_suffix(".so"))
+            roundtrip.build_readable(target, source, "gcc -O0", original)
+
+            def fragment(name):
+                op = "+" if name == "correct" else "-"
+                return f"extern int getpid(void);\nint {name}(int x) {{\n    return x {op} getpid();\n}}\n"
+
+            specs = [(name, "i32", ["i32"]) for name in ("correct", "incorrect")]
+            _, _, results, compared = roundtrip.compare_readable(
+                target, None, original, specs, trials, work + "/one", "bindings", False, fragment)
+            self.assertEqual(compared, {"correct", "incorrect"})
+            self.assertEqual(results["correct"], ("same", ""))
+            self.assertEqual(results["incorrect"][0], "WRONG")
+            self.assertIn("decompiled gives", results["incorrect"][1])
+
+    def test_a_function_of_the_twin_is_not_the_rebuilt_one(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "twin.c"
+            source.write_text("int helper(int x) { return x + 1; }\nint wanted(int x) { return helper(x); }\n")
+            target, trials = roundtrip.Native(), roundtrip.Trials(5, 1, roundtrip.Native.nan)
+            target.prepare(None, work, {}, trials)
+            original = str(source.with_suffix(".so"))
+            roundtrip.build_readable(target, source, "gcc -O0", original)
+            _, _, results, compared = roundtrip.compare_readable(
+                target, None, original, [("wanted", "i32", ["i32"])], trials, work + "/one", "twin", False,
+                lambda name: "extern int helper(int);\nint other(int x) {\n    return helper(x);\n}\n")
+            self.assertEqual((results["wanted"], compared), (("WRONG", "wanted: the rebuilt library lacks it"), set()))
+
+    def test_native_twin_precedes_libc(self):
+        self.check_binding(roundtrip.Native())
+
+    @unittest.skipUnless(shutil.which("aarch64-linux-gnu-gcc") and shutil.which("qemu-aarch64"),
+                         "requires the AArch64 compiler and QEMU")
+    def test_guest_twin_precedes_libc(self):
+        self.check_binding(roundtrip.TARGETS["arm64"]())
 
 
 class ThumbTests(unittest.TestCase):
@@ -174,10 +231,18 @@ class ThumbTests(unittest.TestCase):
         self.assertEqual(results, {"f0": "same", "f1": "do not compile", "f2": "arguments"})
 
     def test_empty_partial_and_misordered_reports(self):
-        for output in ("", "0 runs\n0 same\n", "0 runs\n0 same\n1 runs\n", "0 runs\n0 same\n2 runs\n2 same\n",
+        for output in ("", "0 runs\n0 same\n", "0 runs\n0 same\n2 runs\n2 same\n",
                        "0 runs\n1 same\n", "0 runs\n0 same\n0 runs\n0 same\n", "0 runs\n0 unknown\n"):
             with self.subTest(output=output), self.assertRaisesRegex(RuntimeError, "f[01]"):
                 self.execute(f"import sys; sys.stdout.write({output!r})")
+
+    def test_function_that_leaves_the_program(self):
+        results = self.execute(r'''
+import sys
+if sys.argv[1] == "0": print("0 runs\n0 same\n1 runs")
+if sys.argv[1] == "2": print("2 runs\n2 same")
+''')
+        self.assertEqual(results, {"f0": "same", "f1": "left", "f2": "same"})
 
     def test_nonzero_even_after_all_results(self):
         rows = "".join(f"{k} runs\n{k} same\n" for k in range(3))

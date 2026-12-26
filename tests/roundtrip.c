@@ -91,7 +91,7 @@ long carry_chain(unsigned long a, unsigned long b, unsigned long c) { unsigned _
 //@ i32 sum_to n
 int sum_to(int n) { int s = 0; for (int i = 0; i < n; i++) s += i; return s; }
 //@ i32 sum_odd n
-int sum_odd(int n) { int s = 0; for (int i = 0; i < n; i++) { if (i % 2 == 0) continue; if (i > 40) break; s += i; } return s; }
+int sum_odd(int n) { int s = 0; for (int i = 0; i < n; i++) { if (i % 2 == 0) continue; if (i > 12) break; s += i; } return s; }
 //@ i32 nested n n
 int nested(int n, int m) { int t = 0; for (int i = 0; i < n; i++) for (int j = i; j < m; j++) t += i * j ^ (i + j); return t; }
 //@ i32 do_while u32
@@ -295,6 +295,35 @@ unsigned bitfields(unsigned raw, unsigned v) { struct flags f; memcpy(&f, &raw, 
 long big_locals(int x) { long t[40]; for (int i = 0; i < 40; i++) t[i] = (long)i * x; long s = 0; for (int i = 0; i < 40; i += 3) s ^= t[i]; return s; }
 //@ i32 vla n i32
 int vla(int n, int x) { int t[n + 1]; for (int i = 0; i <= n; i++) t[i] = x + i; int s = 0; for (int i = 0; i <= n; i++) s = s * 5 + t[n - i]; return s; }
+// All updates touch the same word. Check the old values as well as the final one, including an
+// update whose result is unused but whose effect must occur exactly once on the selected path.
+//@ u32 ordered_updates u32* u32
+unsigned ordered_updates(unsigned *p, unsigned x) {
+    unsigned before = __atomic_fetch_add(p, 1, __ATOMIC_RELAXED);
+    if (x & 1) __atomic_fetch_add(p, 2, __ATOMIC_RELAXED);
+    unsigned middle = __atomic_exchange_n(p, x, __ATOMIC_RELAXED);
+    __atomic_fetch_add(p, 3, __ATOMIC_RELAXED);
+    p[1] = before;
+    return middle;
+}
+// Derive both arguments from one buffer: the harness supplies separate copies even for equal inputs.
+static KEEP unsigned change_byte(unsigned *word, unsigned char *byte) {
+    unsigned before = *word;
+    *byte ^= 0x5a;
+    return before ^ *word;
+}
+//@ u32 byte_alias u32* u8
+unsigned byte_alias(unsigned *p, unsigned char k) { return change_byte(p, (unsigned char *)&p[(k >> 2) & 1] + (k & 3)); }
+// Unlike memmove, forward iteration can read an earlier iteration's output.
+static KEEP void copy_forward(unsigned char *to, const unsigned char *from, int n) {
+    for (int i = 0; i < n; i++) to[i] = from[i] + 1;
+}
+//@ void overlap u8* n u8
+void overlap(unsigned char *p, int n, unsigned char k) {
+    unsigned char *q = p + (k & 3);
+    if (k & 4) copy_forward(q, p, n);
+    else copy_forward(p, q, n);
+}
 //@ i32 memory_calls u8* u8* n
 int memory_calls(unsigned char *a, unsigned char *b, int n) { unsigned char t[32]; memset(t, 7, sizeof t); t[31] = 0; memcpy(t, a, n); memmove(b, t, n); return memcmp(a, b, 24) < 0 ? -1 : t[n] + strlen((char *)t + 27) ; }
 //@ i32 printing u8* i32 f64 str
@@ -332,7 +361,39 @@ double call_mixed(double x, int n, double y) { return mix_all("dididddddddd", x,
 static KEEP int log_to(char *out, const char *format, ...) { va_list ap; va_start(ap, format); int n = vsnprintf(out, 60, format, ap); va_end(ap); return n + 1; }
 //@ i32 logging u8* i32 f64
 int logging(char *out, int v, double d) { return log_to(out, "%d/%.2f/%s", v, d, v & 1 ? "odd" : "even"); }
-static KEEP long take_wide(struct wide w, int k) { long *p = &w.a; return p[k & 3] * 2 + w.d; }
+// The list is part of a structure that starts out as zeros, or has the place of an earlier variable, and of a later one.
+static KEEP int log_zeroed(char *out, const char *format, ...) { struct { long sum; va_list ap; int n; } s = { 0 }; va_start(s.ap, format); s.n = vsnprintf(out, 60, format, s.ap); va_end(s.ap); return s.n + s.sum; }
+static KEEP long mix_words(long *p) { long r = p[0] * 3 + p[1] * 5 + p[2]; p[0] = p[1] = p[2] = p[3] = 1; return r; }
+static KEEP long log_reused(char *out, const char *format, ...) {
+    long r;
+    { long v[4] = { out[0], 2, 3, 4 }; r = mix_words(v); }
+    { va_list ap; va_start(ap, format); r += vsnprintf(out, 60, format, ap); va_end(ap); }
+    { long v[4] = { r, out[1], 3, 4 }; r += mix_words(v); }
+    return r;
+}
+//@ i32 logging_zeroed u8* i32 f64
+int logging_zeroed(char *out, int v, double d) { return log_zeroed(out, "%d/%.2f/%s", v, d, v & 1 ? "odd" : "even"); }
+//@ i64 logging_reused u8* i32 f64
+long logging_reused(char *out, int v, double d) { return log_reused(out, "%d/%.2f/%s", v, d, v & 1 ? "odd" : "even"); }
+// On x86-64 only one integer register remains. The whole pair goes on the stack and the
+// promoted byte still fits the register. The float is promoted independently.
+static KEEP int unpack_pair(long *words, double *number, ...) {
+    va_list ap;
+    va_start(ap, number);
+    for (int i = 0; i < 3; i++) words[i] = va_arg(ap, long);
+    struct pair p = va_arg(ap, struct pair);
+    words[3] = p.a;
+    words[4] = p.b;
+    int tail = va_arg(ap, int);
+    *number = va_arg(ap, double);
+    va_end(ap);
+    return tail;
+}
+//@ i32 variadic_pair i64* f64* i8 f32
+int variadic_pair(long *words, double *number, signed char tail, float f) {
+    return unpack_pair(words, number, words[4], words[3], words[0], (struct pair){ words[1], words[2] }, tail, f);
+}
+static KEEP long take_wide(struct wide w, int k) { long p[] = { w.a, w.b, w.c, w.d }; return p[k & 3] * 2 + w.d; }
 //@ i64 pass_wide i32 u8
 long pass_wide(int x, unsigned char k) { return take_wide(make_wide(x), k); }
 static KEEP long take_pair(struct pair p, int k) { return k & 1 ? p.a : p.b * 3; }

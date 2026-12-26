@@ -26,6 +26,10 @@ HOOK __cyg_profile_func_exit(void *function, void *caller) {
 #elif defined __arm__ && defined __ARM_PCS_VFP
     __asm__ volatile("mov r0, %0; mov r1, %0; mov r2, %0; mov r3, %0; vmov d0, %0, %0; vmov d1, %0, %0; vmov d2, %0, %0; vmov d3, %0, %0"
                      :: "r"((uint32_t)VALUE) : "r0", "r1", "r2", "r3", "d0", "d1", "d2", "d3");
+#elif defined __mips__ && defined __mips_hard_float
+    // `ldc1` fills a pair of registers, however wide each of them is.
+    uint64_t value = VALUE;
+    __asm__ volatile("move $2, %0; move $3, %0; ldc1 $f0, %1; ldc1 $f2, %1" :: "r"((uint32_t)VALUE), "m"(value) : "$2", "$3", "$f0", "$f2");
 #else
 #error Which registers have results on this machine?
 #endif

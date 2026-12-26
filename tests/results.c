@@ -32,6 +32,7 @@ KEEP struct two_words quotient_and_rest(int64_t a, int64_t b) { b = (b & 255) + 
 // One part of the result is an argument that the function only copies. It also calculates with the copy.
 KEEP struct number_and_word keeps_word(int64_t a) { return (struct number_and_word){ (double)(int16_t)a, a }; }
 KEEP struct two_words extends_word(int32_t a) { return (struct two_words){ (int16_t)a * 5, a }; }
+KEEP struct word_and_byte tagged_word(uint64_t a, uint8_t tag) { return (struct word_and_byte){ a + 1, tag ^ (a >> 56) }; }
 
 // One path gives the argument back, and the other one what another function returns.
 static KEEP struct three_numbers scaled(double by, struct three_numbers p) { return (struct three_numbers){ p.a * by, p.b * by, p.c * by }; }
@@ -59,6 +60,7 @@ struct number_and_word number_then_word(double a, int64_t b);
 struct two_words quotient_and_rest(int64_t a, int64_t b);
 struct number_and_word keeps_word(int64_t a);
 struct two_words extends_word(int32_t a);
+struct word_and_byte tagged_word(uint64_t a, uint8_t tag);
 struct three_numbers given_or_scaled(struct three_numbers p, float by);
 struct two_numbers through_other(double a, double b);
 struct pieces { int32_t v[4]; };
@@ -78,17 +80,21 @@ void uses_two_small(int32_t a, int32_t b, float *to) { struct two_small r = smal
 void uses_three_small(int32_t a, int32_t b, float *to) { struct three_small r = three_small_ways(NUMBER(a), NUMBER(b)); to[0] = r.a; to[1] = r.b; to[2] = r.c; }
 //@ void uses_four_small i32 i32 f32*
 void uses_four_small(int32_t a, int32_t b, float *to) { struct four_small r = four_small_ways(NUMBER(a), NUMBER(b)); to[0] = r.a; to[1] = r.b; to[2] = r.c; to[3] = r.d; }
-//@ void uses_small_and_wide i32 i32 f64*
-void uses_small_and_wide(int32_t a, int32_t b, double *to) { struct small_and_wide r = small_then_wide(NUMBER(a), NUMBER(b), NUMBER(a - b)); to[0] = r.a; to[1] = r.b; to[2] = r.c; }
-//@ void uses_word_and_number i64 i32 f64*
-void uses_word_and_number(int64_t a, int32_t b, double *to) { struct word_and_number r = word_then_number(a, NUMBER(b)); to[0] = (double)r.a; to[1] = r.b; }
-//@ void uses_number_and_word i64 i32 f64*
-void uses_number_and_word(int64_t a, int32_t b, double *to) { struct number_and_word r = number_then_word(NUMBER(b), a); to[0] = r.a; to[1] = (double)r.b; }
+// Compare each member at its own width: a double cannot distinguish adjacent words above 2^53.
+//@ void uses_small_and_wide i32 i32 f32* f64*
+void uses_small_and_wide(int32_t a, int32_t b, float *small, double *wide) { struct small_and_wide r = small_then_wide(NUMBER(a), NUMBER(b), NUMBER(a - b)); small[0] = r.a; small[1] = r.b; *wide = r.c; }
+//@ i64 uses_word_and_number i64 i32 f64*
+int64_t uses_word_and_number(int64_t a, int32_t b, double *to) { struct word_and_number r = word_then_number(a, NUMBER(b)); *to = r.b; return r.a; }
+//@ i64 uses_number_and_word i64 i32 f64*
+int64_t uses_number_and_word(int64_t a, int32_t b, double *to) { struct number_and_word r = number_then_word(NUMBER(b), a); *to = r.a; return r.b; }
 //@ void uses_two_words i64 i64 i64*
 //@lost uses_two_words x86-64 .* -O[123s].*
 void uses_two_words(int64_t a, int64_t b, int64_t *to) { struct two_words r = quotient_and_rest(a, b); to[0] = r.a; to[1] = r.b; }
-//@ void uses_kept_word i64 i64*
-void uses_kept_word(int64_t a, int64_t *to) { struct number_and_word r = keeps_word(a); to[0] = (int64_t)r.a; to[1] = r.b; }
+//@ i64 uses_kept_word i64 f64*
+int64_t uses_kept_word(int64_t a, double *to) { struct number_and_word r = keeps_word(a); *to = r.a; return r.b; }
+// Only the low byte of the second word belongs to the result, not the trailing padding.
+//@ u64 uses_tagged_word u64 u8 u8*
+uint64_t uses_tagged_word(uint64_t a, uint8_t tag, uint8_t *to) { struct word_and_byte r = tagged_word(a, tag); *to = r.b; return r.a; }
 //@ void uses_extended_word i32 i64*
 void uses_extended_word(int32_t a, int64_t *to) { struct two_words r = extends_word(a); to[0] = r.a; to[1] = r.b; }
 //@ void uses_given_or_scaled i32 i32 f64*
