@@ -561,7 +561,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Coprocessor 1 of MIPS32 has 32 registers of 32 bits under O32. A number of 64 bits is in an even one and the
   next, so the pair is one variable, as a `d` register of 32-bit ARM is (`Lifter.d`, `Lifter.s`). That also fits code
   for any size of register (`-mfpxx`), which reaches the upper half with `mthc1` or through memory. Code for
-  registers of 64 bits (`-mfp64`, as `.MIPS.abiflags` says) uses the odd ones on their own, and has no model.
+  registers of 64 bits (`-mfp64`, as `.MIPS.abiflags` says) uses the odd ones on their own, and has no model. Nothing
+  shows that in a function which only hands on a number, so there is a message for the whole file (`elf.has_other_floats`).
 - Under O32 the first two arguments are in `$f12` and `$f14` if they are numbers, and stand for the words that they
   would take in `a0` to `a3`. So a signature lists them first, and the general registers count from the word after
   them (`Taken.leads`, `number_places`). A call without a prototype cannot pass both `$f12` and `a0`: what the block
@@ -583,7 +584,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`drop_endings`). Behind a call, the global pointer counts as unchanged (`Lifter.mips_invoke`): GCC puts the calls that never come back
   in a row, and without it each would only have a name once the one before it ends its block. Without optimization, the
   global pointer is loaded from the stack before each use. Nothing but the function itself may change that place, so
-  all loads find it (`Lifter.restore_global_pointer`).
+  all loads find it (`Lifter.restore_global_pointer`). Where a call goes can show only then, so the function is lifted once more
+  with the names of its callees (`World.find_late_calls`), or the call would only pass what is in registers.
 - Under O32 a result is in `v0` or in `$f0`, never in both. Clang leaves the global pointer or an unused zero in `v0`, so
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
 - What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
@@ -701,7 +703,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Where a function hands on its last named argument together with that list, the former counts as a format, but only if the
   function that gets them can read one (`World.reads_format`): it compares a character with `%` or has one looked for, or it
   hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
-  finished function (`World.find_formats`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
+  finished function (`World.find_late_calls`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
   guess: nothing says how many words it takes. So such calls can still show words that are no arguments.
 - What a call left in a register is no result if it only fills the stack before another call for i386, or the rest of a
   register of which a part is new (`World.is_used_here`).
@@ -765,7 +767,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   a block with nothing but a jump right after the test (`Func.jumps`, `Tree.Pin`). A way out of a loop without one is
   part of the loop's condition. What is in a register where two paths meet is one `?:`, because a variable that both
   set is stored twice. Some things look the same all the same: `return a ? b : c` and two returns, `if (a && b)` and two
-  `if`s, `a` and `a != 0`.
+  `if`s, `a` and `a != 0`. A result that is used right from its register was used inside of the expression, so the call
+  goes there as well (`call_can_move` in `emit/plan`). But C may read the rest of the expression before or after the
+  call, so nothing else in there can be memory that the call can change. That goes for the calls in its arguments as well, which
+  move along with it (`passes_loads`).
 - With few cases, or numbers far apart, a compiler turns a `switch` into tests: `==`, `<` to halve what is left, and
   bits of a mask for cases with the same code. `ir/switches` does not know these forms. It follows numbers through all
   tests of one value and sees where they come out, each number next to a constant and one between any two of them. What
