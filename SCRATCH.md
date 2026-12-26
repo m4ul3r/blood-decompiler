@@ -97,6 +97,7 @@ tools/compare_objdump.py target/bloodcomp FILE...               # disassembly ag
 tools/functions.py target/bloodcomp PROGRAM...                  # strips programs with symbols, counts functions found, missed and made up
 tools/roundtrip.py target/bloodcomp tests/*.c                   # decompile, recompile, compare behavior
 tools/roundtrip.py --readable target/bloodcomp tests/*.c        # the same for `fragments`, also with --arch arm64
+tools/roundtrip.py --readable --rebuild clang target/bloodcomp tests/*.c   # shows text whose order C leaves open, where GCC happens to be right
 tools/roundtrip.py --random 150 --seed 1 target/bloodcomp       # the same on generated functions
 tools/roundtrip.py --interfaces 200 --seed 1 target/bloodcomp   # functions that hand each other small structures
 tools/instructions.py > i.c && tools/roundtrip.py --partial target/bloodcomp i.c   # every vector instruction (--integer: the others)
@@ -152,7 +153,8 @@ It calls the functions that take a `_Complex long double` through a small C prog
 
 A function whose text returns nothing, or only a part, is WRONG even if the result is still in its register: every
 rebuilt function overwrites the registers for results at its end, and then loads what its own type says
-(`tools/forget_registers.c`). A line `//@lost NAME ARCH BUILDS` in a test source names a function that is known to lose its
+(`tools/forget_registers.c`). A result of 64 bits that shows as an `int32_t` has to be right in
+the register, and also as a caller in C gets it, with the sign in the upper half. A line `//@lost NAME ARCH BUILDS` in a test source names a function that is known to lose its
 result in the builds that match. That is no failure as long as everything else is right, and it becomes one as soon as the
 result is there, so that the line goes away with the fault. `--readable` counts such a function as WRONG. A structure that comes back in
 memory is not covered: what the original wrote there can still be on the stack.
