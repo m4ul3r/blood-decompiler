@@ -923,6 +923,75 @@ priv fn is_same_value(f: ir.Func, from: u32, to: u32, a: u32, b: u32) -> bool {
     false
 }
 
+/// GCC can leave a switch's range check pointing just past the function when the default is unreachable.
+/// A real tail call can have exactly the same bytes. Keep it, but say when it alone accounts for a parameter.
+fn World.doubtful_default(w: World, g: cfg.Graph, l: Lifter, table: u32, end: u64) -> Option<diagnostic.Problem> {
+    let f: view ir.Func = l.f
+    if (w.image.machine != .Arm32 && w.image.machine != .Arm64) || f.blocks[table].preds.len() != 1 { return .None }
+    let from = f.blocks[table].preds[0]
+    let .Branch { yes, no, .. } = f.blocks[from].end else { return .None }
+    let other = if yes == table { no } else { yes }
+    let tail: view cfg.Block = g.blocks[other - 1]
+    let .Tail(to) = tail.exit else { return .None }
+    if to != end || w.image.function_at(to)?.addr != to { return .None }
+    // A conditional branch gets an empty tail block. A32 `addls pc, ...` skips over a single `b` instead.
+    if tail.count() != 0 && !(tail.count() == 1 && tail.start == g.blocks[table - 1].after()) { return .None }
+    let .Switch { value, cases, .. } = f.blocks[table].end else { return .None }
+    let r = f.range_on_edge(from, table, strip(f, value), .None)?
+    if r.high - r.low != cases.len().to_i64() || cases[0].value != (r.low.to_u64() & ir.mask(f.node(value).bits)) { return .None }
+    let body: view ir.Block = f.blocks[other]
+    if body.preds.len() != 1 || body.stmts.is_empty() || w.declared.contains(g.entry) { return .None }
+    // Arguments past r3 can need a load from the incoming frame even for a bare tail jump.
+    let last = body.stmts.len() - 1
+    let .Call(id) = body.stmts[last] else { return .None }
+    for k in 0..last {
+        let .Load(load) = body.stmts[k] else { return .None }
+        let place = frame_offset(f, f.node(load).a)?
+        if place < w.convention.stack_start { return .None }
+    }
+    let call: view ir.Call = f.calls[f.node(id).imm]
+    let at = g.blocks[from - 1].last_addr()
+    let count = call.args.len()
+    let c = w.convention
+    let number = call.floats.len()
+    if count > 0 && (w.given.get_cloned(g.entry) ?? 0) < count {
+        let arg = call.args[count - 1]
+        let input = strip(f, arg)
+        let n = f.node(input)
+        let position = if n.op == .Load && frame_offset(f, n.a) is .Some(offset) && c.stack_index(offset) is .Some(index) {
+            Option.Some(c.int_count + index)
+        } else { place_of_argument(c, l.slots, f, input) }
+        let supplied = count > c.int_count && (w.words.get_cloned(g.entry) ?? 0) >= count - c.int_count
+        if !supplied && position == .Some(count - 1) && only_forwarded(f, id, arg) {
+            return .Some(diagnostic.at(.Arguments, at, "the default of the switch at 0x${elf.hex(at)} may be unreachable; only its tail call to the next function uses parameter $count"))
+        }
+    }
+    if number == 0 || c.float_count == 0 { return .None }
+    let arg = call.floats[number - 1]
+    let input = f.node(strip(f, arg))
+    if input.op != .Input { return .None }
+    let reg = if c.style == .Aapcs32 { number_places(c, w.signature(to)?.params).0.get_cloned(number - 1)? }
+        else if number <= c.float_count { XMM_LOW + (number - 1).to_u32() } else { return .None }
+    if input.imm != reg.to_u64() || (w.given_numbers.get_cloned(g.entry) ?? 0) > ((reg - XMM_LOW) % 32).to_u64() || !only_forwarded(f, id, arg, true) { return .None }
+    .Some(diagnostic.at(.Arguments, at, "the default of the switch at 0x${elf.hex(at)} may be unreachable; only its tail call to the next function uses floating-point parameter $number"))
+}
+
+/// The argument reaches the call unchanged apart from width, and has no other use.
+priv fn only_forwarded(f: ir.Func, call: u32, value: u32, is_number: bool = false) -> bool {
+    let arg = f.resolve(value)
+    let input = strip(f, arg)
+    // At this point the lifter still packs the possible extra result registers. Reassembling
+    // the untouched halves of d1 for that purpose is not a use in the body.
+    let users = f.users(if is_number { f.needed(true, true, false) } else { f.live() })
+    let user = call
+    while arg != input {
+        if !is_only_for(f, users, arg, user) { return false }
+        user = arg
+        arg = f.resolve(f.nodes[arg].a)
+    }
+    is_only_for(f, users, input, user)
+}
+
 /// The values that the branch from `from` to `to` leaves for `index`, if it tests that.
 /// See `Bounds.on_paths` for `own`.
 priv fn ir.Func.range_on_edge(f: ir.Func, from: u32, to: u32, index: u32, own: Option<Range>) -> Option<Range> {
@@ -1055,8 +1124,8 @@ priv fn addresses_in(g: cfg.Graph) -> Set<u64> {
 /// The entries of `table` for the indexes in `range`. `starts` has the addresses of all tables, and `from` ends
 /// with the jump. Without a range, reads entries from `first` for as long as they point into this function.
 /// `checked` says that the code makes sure of the range. `is_guess` is set if some entry in between may be none of the
-/// table: too many cases do less harm than missing ones.
-priv fn World.read_table(w: World, g: cfg.Graph, from: cfg.Block, starts: Set<u64>, table: JumpTable, range: Option<Range>, first: i64, checked: bool, mut is_guess: bool) -> Vec<u64> {
+/// table: too many cases do less harm than missing ones. `spans` is from `code_spans`.
+priv fn World.read_table(w: World, g: cfg.Graph, spans: Vec<Span>, from: cfg.Block, starts: Set<u64>, table: JumpTable, range: Option<Range>, first: i64, checked: bool, mut is_guess: bool) -> Vec<u64> {
     let targets: Vec<u64> = []
     // How many entries there are before the ones that only a later entry can speak for.
     let doubt = Option<u64>.None
@@ -1082,7 +1151,7 @@ priv fn World.read_table(w: World, g: cfg.Graph, from: cfg.Block, starts: Set<u6
         if table.code {
             // Nobody jumps back to the instructions that work out where to go.
             if to >= from.start && to <= from.last_addr() { targets.push(NO_CODE); continue }
-            if !same_function(w, g.entry, to) || splits_insn(g, to) { break }
+            if !same_function(w, g.entry, to) || splits_insn(g, spans, to) { break }
             targets.push(to)
             continue
         }
@@ -1105,7 +1174,7 @@ priv fn World.read_table(w: World, g: cfg.Graph, from: cfg.Block, starts: Set<u6
             if !used.contains(other.addr) { used.insert(other.addr, addresses_in(w.graph_of(other))) }
             if used.get_view(other.addr) is .Some(all) && all.contains(w.entry_place(table, k)) { break }
         }
-        if splits_insn(g, to) { break }
+        if splits_insn(g, spans, to) { break }
         // Without a check, this can be past the end, in the table of another function. But rare paths of this one can
         // also be elsewhere, and then the code there or a later entry leads back.
         let is_ours = checked || !is_outside || w.is_part(to)
@@ -1158,15 +1227,38 @@ priv fn World.holds_functions(w: World, table: JumpTable, first: i64, end: i64, 
     found
 }
 
-/// Whether `to` is in the middle of an instruction, where no `case` can start.
-priv fn splits_insn(g: cfg.Graph, to: u64) -> bool {
-    for b in g.blocks {
-        if b.narrow.len() > 0 && to >= b.start && to < b.narrow[b.narrow.len() - 1].end() {
-            for i in b.narrow { if to > i.addr && to < i.end() { return true } }
-        }
-        if b.insns.len() == 0 || to < b.start { continue }
-        let last = b.insns[b.insns.len() - 1]
-        if to >= last.addr + last.len.to_u64() { continue }
+/// A block whose instructions differ in length. `end` is where the last of the blocks up to this one ends, since they can
+/// overlap.
+@derive(Copy)
+priv struct Span { start: u64, end: u64, block: u32 }
+
+/// These blocks of `g`, in order.
+priv fn code_spans(g: cfg.Graph) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let end: u64 = 0
+    for k in 0..g.blocks.len() {
+        let b: view cfg.Block = g.blocks[k]
+        if b.insns.len() > 0 { end = std.num.max(end, b.insns[b.insns.len() - 1].addr + b.insns[b.insns.len() - 1].len.to_u64()) }
+        else if b.narrow.len() > 0 { end = std.num.max(end, b.narrow[b.narrow.len() - 1].end()) }
+        else { continue }
+        out.push(Span { start: b.start, end, block: k.to_u32() })
+    }
+    out
+}
+
+/// Whether `to` is in the middle of an instruction, where no `case` can start. `spans` is from `code_spans`.
+priv fn splits_insn(g: cfg.Graph, spans: Vec<Span>, to: u64) -> bool {
+    // How many of them start at `to` or before it.
+    let count: u64 = 0
+    let above = spans.len()
+    while count < above {
+        let middle = (count + above) / 2
+        if spans[middle].start <= to { count = middle + 1 } else { above = middle }
+    }
+    while count > 0 && to < spans[count - 1].end {
+        count -= 1
+        let b: view cfg.Block = g.blocks[spans[count].block]
+        for i in b.narrow { if to > i.addr && to < i.end() { return true } }
         for i in b.insns { if to > i.addr && to < i.addr + i.len.to_u64() { return true } }
     }
     false
@@ -1270,6 +1362,7 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
     // Whether some target of the last round was none. The code there can be no code at all, or start in the middle of an
     // instruction, and what other jumps looked like with it says nothing.
     let is_misled = false
+    let spans = if jumps.is_empty() { [] } else { code_spans(g) }
     for (b, target, table, range, checked) in jumps {
         let from: view cfg.Block = g.blocks[b - 1]
         let jump = from.last_addr()
@@ -1283,11 +1376,11 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
             let is_guess = false
             // A call through a table of functions is no `switch`, although one of them can be this one.
             let holds_functions = w.holds_functions(t, first, if range is .Some(r) { r.high } else { FAR_ENOUGH }, g.entry)
-            if !holds_functions { targets = w.read_table(g, from, starts, t, range, first, checked, mut is_guess) }
+            if !holds_functions { targets = w.read_table(g, spans, from, starts, t, range, first, checked, mut is_guess) }
             // The cases that never happen may be missing.
             if targets.len() == 0 && range is .None && !holds_functions && w.first_label(t, first, g.entry, starts) is .Some(k) {
                 first = k
-                targets = w.read_table(g, from, starts, t, range, first, false, mut is_guess)
+                targets = w.read_table(g, spans, from, starts, t, range, first, false, mut is_guess)
             }
             // If the last round went on into a table that nobody knew yet, what came from there is no code. It can overlap what the
             // entries before it lead to, but says nothing against them.
@@ -1301,9 +1394,9 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
             // values begins where the entries start to lead into this function.
             if range is .Some(r) && targets.len() == 0 && !checked && !t.code && !holds_functions {
                 for k in r.low..r.high {
-                    if w.read_table(g, from, starts, t, .None, k, false, mut is_guess).len() == 0 { continue }
+                    if w.read_table(g, spans, from, starts, t, .None, k, false, mut is_guess).len() == 0 { continue }
                     first = k
-                    targets = w.read_table(g, from, starts, t, .Some(Range { low: k, high: r.high }), k, false, mut is_guess)
+                    targets = w.read_table(g, spans, from, starts, t, .Some(Range { low: k, high: r.high }), k, false, mut is_guess)
                     break
                 }
             }
