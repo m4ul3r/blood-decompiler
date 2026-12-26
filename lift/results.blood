@@ -52,7 +52,185 @@ fn World.decide_result(w: World, lifted: Lifted, place: u64) -> Shape {
     let pair = w.has_second(lifted, kind)
     if pair { kind = w.convention.word_kind() }
     if kind != .Void && !kind.is_float() { return Shape { kind, pair } }
+    // With numbers in other registers, C cannot return both. A structure of four small numbers is the more likely one.
+    if vector is .None && (kind == .Double || kind == .Float) && w.returns_whole(lifted, left) { return Shape { kind: .Quad } }
     vector ?? Shape { kind }
+}
+
+/// What the upper half of `xmm0` says about a function for x86-64, from little to much.
+@derive(Copy, Eq)
+priv enum Upper {
+    /// It is as it was, empty, or from a call.
+    Nothing
+    /// Something that instructions for a single number leave there, too: `fabs` clears a bit in both halves.
+    Leftover
+    /// The function calculates numbers in both halves. Clang does that for two of 32 bits, and then the upper half
+    /// means nothing.
+    Numbers
+    /// A load of 16 bytes, a constant, or integers side by side. Nobody needs those for a single number.
+    Vector
+}
+
+/// Whether the function returns the whole register, when it surely returns the number in the lower half.
+///
+/// On x86-64, that is the same register for both, so in output that has to compile, a function that returns more is
+/// right for every caller. For reading, the code has to show that it is a vector.
+priv fn World.returns_whole(w: World, lifted: Lifted, left: Left) -> bool {
+    // On Windows, C has no type for a whole register that comes back in one.
+    if w.convention.style != .SystemV || !w.may_return_whole(lifted) { return false }
+    let upper = w.upper_shows(lifted, left)
+    upper == .Vector || (w.is_exact && upper != .Nothing)
+}
+
+/// Whether someone can ask for the upper half of `xmm0` without showing it here, and nothing says what the function returns.
+priv fn World.may_return_whole(w: World, lifted: Lifted) -> bool {
+    let entry = lifted.f.blocks[0].addr
+    if w.image.machine != .X86 || w.declared.contains(entry) || w.is_library_name(entry) { return false }
+    !w.callers.contains(entry) || (w.is_exact && w.image.symbol_at(entry) is .Some(s) && s.is_exported)
+}
+
+/// Whether the function at `addr` has the name of one in the C or math library that takes and returns single numbers.
+priv fn World.is_library_name(w: World, addr: u64) -> bool {
+    let .Some(name) = w.name_of(addr) else { return false }
+    w.library.contains(name[..name.find("@") ?? name.len()])
+}
+
+/// What the upper half of `xmm0` at the returns shows, see `Upper`.
+priv fn World.upper_shows(w: World, lifted: Lifted, left: Left) -> Upper {
+    let f: view ir.Func = lifted.f
+    let reachable = f.reachable()
+    // What the function needs for the numbers, and what for anything else. Copying 16 bytes leaves them in the register, too.
+    let numbers: Vec<u32> = []
+    for values in left.values { for v in values { numbers.push(v) } }
+    let needed = f.needed_for(numbers)
+    let elsewhere = f.needed_for([])
+    let out: Upper = .Nothing
+    let (is_missing, is_sure) = (false, false)
+    // What is only there to be returned.
+    let work: Vec<u32> = []
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        let .Return { float, rest, .. } = f.blocks[b].end else { continue }
+        let upper = f.rest_of(rest).upper
+        if upper == ir.NONE {
+            if out == .Nothing && float != ir.NONE && f.is_part_of_vector(f.node(float)) { out = .Leftover }
+            continue
+        }
+        let is_alone = float == ir.NONE || (f.node(float).op == .Input && f.node(float).imm == XMM_LOW.to_u64())
+        let seen: Set<u32> = Set.new()
+        let values: Vec<u32> = [upper]
+        while (try values.pop()).ok() is .Some(raw) {
+            let id = f.resolve(raw)
+            if !seen.insert(id) { continue }
+            let n = f.nodes[id]
+            match n.op {
+                .Phi => for a in f.phis[n.imm].args { values.push(a) }
+                .Undef | .CallExtra => is_missing = true
+                .Input if n.imm == XMM_HIGH.to_u64() => ()
+                // Loading a single number clears the upper half, also if it is the argument that was saved over a call. Where there is
+                // none, only an instruction for vectors does that to a number that stays where it is.
+                .Const if n.imm == 0 => if is_alone && w.is_exact && f.calls.len() == 0 { is_sure = true }
+                _ if elsewhere[id] => if out == .Nothing { out = .Leftover }
+                // No instruction for a single number changes the upper half alone, or puts more than zeros next to a constant.
+                _ if is_alone => is_sure = true
+                .Const => is_sure = true
+                _ => {
+                    if out == .Nothing { out = .Leftover }
+                    if !needed[id] { work.push(id) } else if f.is_word(id) { is_sure = true }
+                }
+            }
+        }
+    }
+    // On Windows, vectors arrive in memory, and next to a number in a register is nothing.
+    let takes_vectors = w.convention.style != .Windows
+    if work.len() > 0 && takes_vectors {
+        for i in 0..f.nodes.len() { if needed[i] && w.is_upper_input(f.nodes[i]) { return .Vector } }
+        // Another function returned the whole register.
+        for v in work { if f.nodes[v].op == .FloatWord { return .Vector } }
+    }
+    // Otherwise, some instruction has read the register since, as one does that stores a copy.
+    if !lifted.leaves[FIRST_NUMBER] { return .Nothing }
+    if is_sure { return .Vector }
+    // Code can load the same memory once more for its second half.
+    let loads = [i.to_u32() for i in 0..if work.len() > 0 { f.nodes.len() } else { 0 } if needed[i] && f.nodes[i].op == .Load]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let id = f.resolve(raw)
+        if !seen.insert(id) { continue }
+        let n = f.nodes[id]
+        match n.op {
+            // Where the lower half needs it as well, that can be a sum over all parts.
+            .Load if !needed[id] && !f.loads_any_of(loads, id) => return .Vector
+            .Packed if !ir.PACKED[n.imm].contains("_f32") => return .Vector
+            .Input if w.is_upper_input(n) && !takes_vectors => return .Nothing
+            // An argument that the lower half has no use for.
+            .Input if !needed[id] && !w.is_upper_input(n) => return .Vector
+            .Fadd | .Fsub | .Fmul | .Fdiv | .Packed => out = .Numbers
+            _ => ()
+        }
+        if n.op == .Phi { for a in f.phis[n.imm].args { work.push(a) } } else if n.op != .Call && n.op != .CallExtra { for a in f.operands(id) { work.push(a) } }
+    }
+    if is_missing { .Nothing } else { out }
+}
+
+/// Whether load `id` is from memory that one of `loads` reads as well, all of it or a part.
+priv fn ir.Func.loads_any_of(f: ir.Func, loads: Vec<u32>, id: u32) -> bool {
+    let (base, at) = f.apart(f.nodes[id].a)
+    let end = at + (f.nodes[id].bits / 8).to_i64()
+    for other in loads {
+        let (from, start) = f.apart(f.nodes[other].a)
+        if start < end && at < start + (f.nodes[other].bits / 8).to_i64() && f.is_alike(base, from, 0) { return true }
+    }
+    false
+}
+
+/// Whether `a` and `b` are calculated the same way, also if both load a pointer from the same place.
+priv fn ir.Func.is_alike(f: ir.Func, a: u32, b: u32, depth: u64) -> bool {
+    if a == ir.NONE || b == ir.NONE { return a == b }
+    if f.resolve(a) == f.resolve(b) { return true }
+    let (x, y) = (f.node(a), f.node(b))
+    if depth == 4 || x.op != y.op || x.bits != y.bits || (x.op != .Load && x.imm != y.imm) { return false }
+    match x.op {
+        .Load | .Add | .Mul | .Shl | .Zext | .Sext | .Trunc => f.is_alike(x.a, y.a, depth + 1) && f.is_alike(x.b, y.b, depth + 1)
+        _ => false
+    }
+}
+
+/// Whether `id` is put together from words that the function was given, and never was a number.
+priv fn ir.Func.is_word(f: ir.Func, id: u32) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    let is_shown = false
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Input if n.imm < XMM_LOW.to_u64() => is_shown = true
+            .Const => ()
+            .Zext | .Sext | .Trunc | .Insert | .Shl | .Or | .Mul => for a in f.operands(at) { work.push(a) }
+            _ => return false
+        }
+    }
+    is_shown
+}
+
+/// Whether `n` is the upper half of an argument.
+priv fn World.is_upper_input(w: World, n: ir.Node) -> bool { n.op == .Input && n.imm >= XMM_HIGH.to_u64() && n.imm < XMM_HIGH.to_u64() + w.convention.vectors.to_u64() }
+
+/// Whether `low`, in the lower half of `xmm0`, comes from an instruction that is only there for vectors, if it left the upper
+/// half as it was. Copying a single number copies the whole register, so another argument alone is from `movsd xmm0, xmm1`.
+/// Nobody puts an integer into a part of a number, as `pinsrw` does, or changes its upper 32 bits alone.
+priv fn ir.Func.is_part_of_vector(f: ir.Func, low: ir.Node) -> bool {
+    match low.op {
+        .Input => low.imm > XMM_LOW.to_u64() && low.imm < XMM_HIGH.to_u64()
+        .Insert => low.imm % 32 != 0 || f.node(low.b).bits < 32
+        .Or => {
+            for at in [low.a, low.b] { if f.node(f.bare(at)).makes_number() { return false } }
+            true
+        }
+        _ => false
+    }
 }
 
 /// Something in a result that callers can take or leave.
@@ -719,12 +897,52 @@ priv fn Lifted.untouched_number(mut lifted: Lifted, k: u32) -> u32 {
     lifted.f.insert(low, lifted.f.input(XMM_HIGH + n, 32), 32)
 }
 
+/// Says if a vector register may hold a part of the result that is not in `shape`.
+priv fn World.note_upper(w: World, mut lifted: Lifted, shape: Shape) {
+    if !shape.kind.is_float() || shape.kind == .Extended || w.image.machine != .X86 { return }
+    if lifted.is_wide { lifted.problems.push(diagnostic.at(.AmbiguousResult, lifted.f.blocks[0].addr, "ymm0 has 32 bytes in it at the end, of which this returns the first half at most")) }
+    if !w.may_return_whole(lifted) { return }
+    let left = w.left_in_vectors(lifted)
+    let upper = w.upper_shows(lifted, left)
+    if shape.kind == .Quad {
+        // On Windows, there is only one.
+        if left.numbers.len() < 2 { return }
+        // Clang adds two numbers of 32 bits to those in `xmm1` like that, in a structure of four whose other half stays in there.
+        // If the function does not touch `xmm1`, but one after it, that is an argument which it may return as it was.
+        let second = left.numbers[1]
+        let taken = input_widths(lifted.f)
+        let reads_later = false
+        for k in 2..w.convention.float_count { if taken.contains(XMM_LOW.to_u64() + k) || taken.contains(XMM_HIGH.to_u64() + k) { reads_later = true } }
+        if second.is_kept && !second.has_any && !second.is_missing && (if taken.contains(XMM_LOW.to_u64() + 1) { upper == .Numbers } else { reads_later }) {
+            lifted.problems.push(diagnostic.at(.AmbiguousResult, lifted.f.blocks[0].addr, "if this returns a structure of several numbers and not a vector, the others are in xmm1"))
+        }
+    } else if shape.pair {
+        if upper == .Vector { lifted.problems.push(diagnostic.at(.AmbiguousResult, lifted.f.blocks[0].addr, "the upper half of xmm0 may belong to the result as well, but C cannot return that together with xmm1")) }
+    } else if upper == .Numbers || upper == .Vector {
+        lifted.problems.push(diagnostic.at(.AmbiguousResult, lifted.f.blocks[0].addr, "the upper half of xmm0 is calculated as well, so this may return a vector"))
+    }
+}
+
+/// Says if the function takes a part of a vector register that no parameter stands for.
+priv fn World.note_vectors_taken(w: World, mut lifted: Lifted) {
+    let (from, to, name) = if w.image.machine == .X86 { (YMM_LOW, YMM_HIGH + 16, "the upper half of a ymm register") } else if w.image.machine == .I386 { (XMM_LOW, XMM_HIGH + 8, "an xmm register") } else { return }
+    let live = lifted.f.live()
+    for i in 0..lifted.f.nodes.len() {
+        let n = lifted.f.nodes[i]
+        if live[i] && n.op == .Input && n.imm >= from.to_u64() && n.imm < to.to_u64() && lifted.f.forward[i] == i.to_u32() {
+            lifted.problems.push(diagnostic.at(.Arguments, lifted.f.blocks[0].addr, "this reads $name as it was at the start, which no parameter shows"))
+            return
+        }
+    }
+}
+
 /// Leaves only what the function returns in its returns, and says what it takes and returns.
 ///
 /// Every register reaches a return with something in it, so this has to come before asking which
 /// registers matter.
 fn World.finish(w: World, mut lifted: Lifted, shape: Shape) -> abi.Signature {
     let kind = shape.kind
+    w.note_upper(mut lifted, shape)
     let four = shape.pair && !kind.is_float() && w.has_four(lifted)
     let count = if !shape.pair { 1u32 } else if shape.numbers > 0 { shape.numbers.to_u32() } else { 2 }
     // `z += 1` for a complex number is the same code as `creal(z) + 1`, and only a caller can tell them apart.
@@ -767,6 +985,7 @@ fn World.finish(w: World, mut lifted: Lifted, shape: Shape) -> abi.Signature {
     lifted.f.drop_unused_bits([])
     // Until now, everything in the register was returned, and what a call left there may have had to be all of it.
     if w.convention.float_count > 0 { lifted.f.narrow_numbers() }
+    w.note_vectors_taken(mut lifted)
     if w.declared.get_cloned(lifted.f.blocks[0].addr) is .Some(source) { return abi.Signature { extra: w.extra_registers(mut lifted), ..source } }
     let s = w.describe(lifted, kind)
     s.extra = w.extra_registers(mut lifted)
@@ -1250,7 +1469,7 @@ priv fn World.kind_of_value(w: World, f: ir.Func, id: u32, from: Carrier, reads_
         if calls.addresses.contains(f.resolve(f.calls[call].node)) { return .Some(.Void) }
         let is_likely = w.maybe_numbers.contains(f.blocks[0].addr)
         for id in f.calls[call].floats {
-            if (f.node(id).op == .Input || f.is_choice(id)) && !is_likely { continue }
+            if (f.node(id).op == .Input || f.is_choice(id) || (f.node(id).op == .FloatWords && f.input_number(f.node(id).a, f.node(id).b) is .Some(_))) && !is_likely { continue }
             if !is_words || (f.node(id).makes_number() && f.node(id).bits != 80) { return .Some(.Double) }
         }
         return .Some(.Void)
