@@ -150,6 +150,13 @@ takes other compilers and options, for example `'gcc -O3 -march=znver3'`. `tools
 Four failures are expected there: `jnl`, `scalbl`, `dsqrtl` and `fsqrtl` use x87 in ways that have no model. They have to stop, not to give another number.
 It calls the functions that take a `_Complex long double` through a small C program, since Python cannot.
 
+A function whose text returns nothing, or only a part, is WRONG even if the result is still in its register: every
+rebuilt function overwrites the registers for results at its end, and then loads what its own type says
+(`tools/forget_registers.c`). A line `//@lost NAME ARCH BUILDS` in a test source names a function that is known to lose its
+result in the builds that match. That is no failure as long as everything else is right, and it becomes one as soon as the
+result is there, so that the line goes away with the fault. `--readable` counts such a function as WRONG. A structure that comes back in
+memory is not covered: what the original wrote there can still be on the stack.
+
 What these do not cover: `--random` makes functions of integers and one array, without calls, floating point,
 structures, `while` or an early `return`. Two buffers can be equal but never overlap, and a count `n` is 24 at most.
 What the decompiler prints is only compiled with `gcc -O1`. `tests/builtins.c` has the copies and comparisons that
@@ -300,8 +307,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   or compares the address with another one or subtracts them. An index that only picks single bytes, and a
   comparison of two addresses that the function has itself, count in that function alone: many loops read a text that way,
   and in `git` one of them would take `"refs/heads/"` from all others.
-  Not seen yet: what a function does with an address that it gets (`sum("word", (char *)g_2008)`, where the second one is
-  the end of the first), one byte at a fixed place behind the text, and the size that a call names (`memcpy(x, "A", 160)`).
+  When a call passes two distinct fixed addresses in the same text, up to and including its terminating zero,
+  the caller keeps both addresses. A callee can walk from one to the other. An argument that a library function
+  reads only as a string can still be a literal: the linker can share the ends of independent strings.
+  Not seen yet: a start chosen by `?:`, a range passed in a structure, one byte at a fixed place behind the text,
+  and the size that a call names (`memcpy(x, "A", 160)`).
 - An argument of one letter or none is a literal only if the callee reads a text there: a library function or a format says
   so, or a function of the file hands it to one of these, or gets a longer text in another call (`emit/texts`). That
   function must not do anything else with the address: no store, no return, no index, no loop over the bytes, no
@@ -386,9 +396,25 @@ proves correct behavior. For timing and peak memory, run one input per process.
   what the function was called with, every other way only what it needs for itself, and a caller leaves that register
   with whatever another call left in it (`World.limits`). It counts like the untouched register then (`held_input`),
   but not for `unit`. Without such a caller it stays: the other way may have set a real parameter anew.
+  Behind a register that a caller shows to be empty, only what some way has put in its register and not read again since
+  (`ir.Call.made`, from `Lifter.note_made`) is still an argument. That goes by registers and not by values, because one
+  node stands for a constant wherever the code uses it.
 - Slots can stand for every field of a `va_list`, so that only saved registers and the stores that fill in the list are
   left of a function with variable arguments. `partial_save` (x86-64, also where Clang stores both offsets at once) and
   `saved_rest` (ARM64) recognize it by those.
+  On x86-64, only a function with variable arguments tests `al` before it stores vector registers. That test shows them also if
+  nothing is left of the list (`skips_numbers`), and the output stores the registers without it, since C has no name for `al`. If the
+  function saves only those, the area begins below them, on the other side of the stack cookie (`saved_numbers`).
+- A `long double` in a list is at a multiple of 16. If the list is gone, the rounded address of an argument on the stack is all that shows
+  which one it is, and `settle_rounded` puts in the place that it always has. On ARM64, those of 128 bits still come out wrong.
+- Many library functions with variable arguments say in the others how many there are: `abi.variadic_limits` has the most that
+  one looks at and which argument decides, and `abi.variadic_uses` what that means on Linux. `execl` has a null pointer, and
+  `syscall` the number. What the last instructions put in a register for nothing but the call stays, as the 0644 of
+  `open(p, O_RDONLY, 0644)`, up to the most there can be (`World.end_arguments`). A command that makes the kernel ask
+  whether the others are zero needs all of them, or the call fails when it is rebuilt.
+  Only files that are surely for Linux get this (`elf.Image.is_linux`), since 0x200 creates a file on FreeBSD and only cuts it here;
+  `execl` and `makecontext` are the same everywhere. On 32-bit ARM, a guess that can be an address on the stack stays with all
+  the others: only that it goes to a call shows a list of arguments that a function starts for itself (`forwarded_list`).
 - That code shows a result by what it leaves: an instruction that writes a register which nothing reads again on the way
   to a return is there for the caller (`lift/trails`). A copy counts, too, if the code could have read the register that
   it came from, and so does a sign extension to 64 bits when only the lower half is read. What was put in a register
@@ -458,6 +484,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   describe, `elf/outline` makes some up from the segments and the dynamic table, before anything else reads the file. What
   the relocations show, `.got` and `.plt`, it adds after those. Nothing else has to know. The names of sections are what
   readers go by, so what is made up has the usual ones.
+- In a linked Linux image for x86-64 or ARM64, `__bug_table` says which `ud2` or `brk #0x800` only warn.
+  `do_warn()` runs the instruction and the code goes on. `elf/warnings` checks every entry, with or without file
+  and line, with relative or absolute addresses. Without other signs of a kernel there is a note. A broken or
+  ambiguous table leaves traps in place with a note, and does not prove that callers end there.
 - A function never returns only if every way through its lifted code provably ends: in a call of something that never
   returns, in a jump to one, in an instruction that stops (`hlt`, `ud2`, `brk`, and for x86-64 the system calls `exit`, `exit_group` and
   `rt_sigreturn`), or in a loop without a way out (`lift.returns`, `World.stops`). A way out through code that was not
@@ -547,7 +577,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Coprocessor 1 of MIPS32 has 32 registers of 32 bits under O32. A number of 64 bits is in an even one and the
   next, so the pair is one variable, as a `d` register of 32-bit ARM is (`Lifter.d`, `Lifter.s`). That also fits code
   for any size of register (`-mfpxx`), which reaches the upper half with `mthc1` or through memory. Code for
-  registers of 64 bits (`-mfp64`, as `.MIPS.abiflags` says) uses the odd ones on their own, and has no model.
+  registers of 64 bits (`-mfp64`, as `.MIPS.abiflags` says) uses the odd ones on their own, and has no model. Nothing
+  shows that in a function which only hands on a number, so there is a message for the whole file (`elf.has_other_floats`).
 - Under O32 the first two arguments are in `$f12` and `$f14` if they are numbers, and stand for the words that they
   would take in `a0` to `a3`. So a signature lists them first, and the general registers count from the word after
   them (`Taken.leads`, `number_places`). A call without a prototype cannot pass both `$f12` and `a0`: what the block
@@ -569,7 +600,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`drop_endings`). Behind a call, the global pointer counts as unchanged (`Lifter.mips_invoke`): GCC puts the calls that never come back
   in a row, and without it each would only have a name once the one before it ends its block. Without optimization, the
   global pointer is loaded from the stack before each use. Nothing but the function itself may change that place, so
-  all loads find it (`Lifter.restore_global_pointer`).
+  all loads find it (`Lifter.restore_global_pointer`). Where a call goes can show only then, so the function is lifted once more
+  with the names of its callees (`World.find_late_calls`), or the call would only pass what is in registers.
 - Under O32 a result is in `v0` or in `$f0`, never in both. Clang leaves the global pointer or an unused zero in `v0`, so
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
 - What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
@@ -618,11 +650,23 @@ proves correct behavior. For timing and peak memory, run one input per process.
   what it gets. An analysis that goes through statements for the uses of a value has to look there as well.
   `x86.reads_first` has the instructions that read what they write. If such an instruction reads an address on the stack, its result can be that address, so
   what it leads to stays in memory (`Lifter.let_out`).
+- On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
+  `cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
+  Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
+  Dropping the address instead is a return, or a jump to what was pushed just before. A plain `jmp` through an argument
+  register still calls a parameter unless a symbol names the register's thunk. Only a `ret` named `__x86_return_thunk`
+  counts as a return at a jump to an otherwise empty function.
 - A call into a function's own middle can be the way that the function returns: with `-mfunction-return=thunk-inline`, or
   in code that switches stacks. It can also be a call or jump through a pointer (`-mindirect-branch=thunk-inline`), or only ask for
-  the address behind it. `lift/inside` follows such code with the return addresses that are on the stack, for functions
-  that otherwise never return. A caller loses the code behind a call that is wrongly taken to never return, so where the
-  way gets lost, the function returns, with a note.
+  the address behind it. `lift/inside` follows such code with the return addresses that are on the stack. A caller loses
+  the code behind a call that is wrongly taken to never return, so where the way gets lost, a function without a return
+  returns, with a note. In one that has a return, most of these places are ordinary functions, so there it only counts if
+  nothing behind the call leads out of the function and the stack pointer is known. It is not after a loop that pushes: a
+  walk that tries all numbers of rounds finds one that fits, and ordinary code that prints a number seems to leave the
+  function. The code stays as it is, and callers trust no register of the function. In a file that does not say how long
+  functions are, the place looks like the start of the next one, so what counts is which piece has the call. One thing can
+  still go wrong, with a note too many: the place calls a function that never returns, and that one is analyzed first
+  because it leads back.
 - Of SVE and SME, ARM64 decodes what works on general registers alone (`arm64.Class.Scalable`: `cntd`,
   `rdvl`, `addvl`, `smstart`, `smstop`, `ldr` and `str` of `za`), because code without vectors has those
   too, as the unwinder in libgcc. They have no model, so each prints as `UNMODELLED` where it is.
@@ -644,6 +688,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   first object (`start_at_objects`), so the list starts at `p`, and with `(p + 15) & ~7` at `p + 8`. Output that rounds an address on the
   stack needs memory that is as aligned as the stack was (`Lifter.rounds_address`, `masks_stack`). If all of its values have 64 bits and it would start in `r1`
   or `r3`, that register is a hole (`skips_first_word`, `Signature.ignored`), and calls show it as `UNDEFINED`.
+- What a function reads from its list before a loop looks like a parameter with a name once its variables are out of memory. In output
+  that leaves them in memory, the list has to start where they lead to there, which only the first form of the function shows
+  (`written_list` in `World.lift`). The other form still knows more about which registers nobody reads (`Lifted.before_list`).
+  That form has the address of any parameter in memory, so a list there has to be walked on in its variable, as `va_arg` does, and nothing
+  from there on may be used by itself. The signature keeps how many words the function reads before the loop (`Signature.reads`), as the least
+  that a call passes. When it is printed, the signature says where the list starts, and what saved a register before that stays.
+  On 32-bit ARM, nothing may be done with a number from `d0` to `d7` either, also if it is only stored or handed on (`gets_numbers`).
 - Clang at `-O0` stores through a copy of the stack pointer what a call gets on the stack, and keeps that copy in a place that it never reads. `stack_uses` leaves that
   store out only if the address is exactly where the words for a call begin and the place is above it: a call that has such words cannot get their own address as an argument, but any other address in an unread place may be one.
 - On i386, MIPS32 and Windows x64, all arguments are in a row as well (`Convention.is_in_a_row`), but the address of one
@@ -669,7 +720,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Where a function hands on its last named argument together with that list, the former counts as a format, but only if the
   function that gets them can read one (`World.reads_format`): it compares a character with `%` or has one looked for, or it
   hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
-  finished function (`World.find_formats`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
+  finished function (`World.find_late_calls`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
   guess: nothing says how many words it takes. So such calls can still show words that are no arguments.
 - What a call left in a register is no result if it only fills the stack before another call for i386, or the rest of a
   register of which a part is new (`World.is_used_here`).
@@ -733,7 +784,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   a block with nothing but a jump right after the test (`Func.jumps`, `Tree.Pin`). A way out of a loop without one is
   part of the loop's condition. What is in a register where two paths meet is one `?:`, because a variable that both
   set is stored twice. Some things look the same all the same: `return a ? b : c` and two returns, `if (a && b)` and two
-  `if`s, `a` and `a != 0`.
+  `if`s, `a` and `a != 0`. A result that is used right from its register was used inside of the expression, so the call
+  goes there as well (`call_can_move` in `emit/plan`). But C may read the rest of the expression before or after the
+  call, so nothing else in there can be memory that the call can change. That goes for the calls in its arguments as well, which
+  move along with it (`passes_loads`).
 - With few cases, or numbers far apart, a compiler turns a `switch` into tests: `==`, `<` to halve what is left, and
   bits of a mask for cases with the same code. `ir/switches` does not know these forms. It follows numbers through all
   tests of one value and sees where they come out, each number next to a constant and one between any two of them. What
@@ -805,8 +859,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   results are the same record, and `emit/prototypes` everything else. In a declaration, a structure of the C library
   goes before a record, and that before an element type.
 - `roundtrip.py --readable` tests these guesses, one function at a time. Compare the failures with those of the last
-  version. Expected ones: on ARM64, functions that return their first argument, because they look as if they returned
-  nothing (`gives_back`). On ARM32, use sources with fixed-width types.
+  version. An ARM64 leaf can return its first argument without writing `x0` (`gives_back`). With no known caller,
+  `fragments` keeps the whole word only when the leaf tests that scalar, stores through another address, leaves
+  `x0` unchanged and uses another argument register (`x1` to `x7`) for a fresh temporary after the last use of `x0`.
+  It cannot tell whether the caller wants just the low word. Clang often uses `x8` and up even for `void` functions.
+  Without other evidence the output then says `void`, which can lose a result (`gives_back`, `gives_back_part`,
+  `gives_back_after_fill`). On ARM32, use sources with fixed-width types.
 - A function in that check calls and reads a second copy of the original library (`Twin` in `roundtrip.py`), so that
   a failure blames one function and both versions change variables of their own. What the library does not export
   and what only has an address (`g_8c78`) is reached through pointers that a generated file fills in when the copy
@@ -820,6 +878,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   function uses for anything else, since it only is left in the register then: `sqlite3_bind_double` saves its number over a call
   that does not take it, and from there, it went to `sqlite3_mutex_enter` and 1,300 other functions.
   Nor are those that a function saves for its variable arguments (`numbers_before_list`): they are for whoever goes through the list.
+- Compilers leave out an offset of a `va_list` that nothing reads, and save only the registers that can be read. If those are only
+  the ones for numbers, there are 48 bytes between the start of the area and the first of them on x86-64: the saves look like
+  variables that nobody reads, and have to stay in memory (`saves_only_numbers`).
+- A register that is saved whole at its place in the area has no name, even if the list starts after it: then the code already took
+  that number (`Variadic.is_consumed`), and the list is not what `va_start` writes.
 - On ARM64, a number that is handed on has 128 bits if the function saved all of the register and put it back for the call, or if a
   caller has both halves of one number there (`World.wide_numbers`). That both halves are what the function was given shows
   nothing: where paths meet, that is so for every register that nobody touched, and 1,700 functions of SQLite got a `_Float128`.
@@ -889,7 +952,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - i386 uses cdecl, and arguments in `eax`, `edx` and `ecx` for functions whose code reads them without setting them
   (`lift/i386_registers.blood`). A parameter that the function never uses doesn't show, a number of 64 bits in two of
   them shows as two parameters, and which register came first in the source is a guess: `eax`, `edx`, `ecx`, or `ecx`,
-  `edx` if there is nothing in `eax`. A register that is only pushed to move the stack pointer can still look like a
+  `edx` if there is nothing in `eax`. What a function finds in `eax` and only gives back on some way, as in
+  `y < 0 ? x : 1`, is a parameter if a caller puts something there for nothing but the call, with an instruction that writes no other
+  register, and nothing but calls in the file leads to the function (`World.given_back`). Without that, it shows as `in_eax`. A register that is only pushed to move the stack pointer can still look like a
   parameter, most of all before a call with any number of arguments and no format. In SQLite with GCC at `-Os`, that
   happens to 12 of 1,970 functions. Their callers pass something for it that means nothing. Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models. If the header of a file names one of
@@ -921,9 +986,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the thread is (`errno` inside a C library, or in a static program). A half of `lwl` and `lwr` whose other half is
   in another block, or behind a store that may be the same memory, has none either. `decompile` and `fragments`
   show `*(uint32_t *)` for such a word, which a compiler for MIPS would load with `lw`, and say so.
-- On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in the
-  libraries of Windows, a `long double` is a `double` (`Image.has_short_doubles`). A format that only
-  shows once the whole function is lifted has the function lifted again, since it says how many words each argument has.
+- On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in
+  the Microsoft C runtime, a `long double` is a `double`. On 64-bit Windows, MinGW's own `printf` family instead takes
+  the address of an extended-precision copy for `%Lf`. A format that only shows once the whole function is lifted has
+  the function lifted again, since it says how many words each argument has.
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
   pointer, the code around the call tells whether four bytes are gone: the stack pointer is a multiple of 16 before the
@@ -973,10 +1039,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   it, one in eight to a few statements at the end of a branch or a loop body, and one in forty goes backwards or
   into a loop: there the compiler copied the test of a loop, and that copy would have to be found.
 - A part of a result does not show if it is an argument that the function leaves where it was, or a value that it also uses
-  itself, unless something in the file uses that part. What is left over in another register can then look like the part.
-  With seeds 1 to 4, `roundtrip.py --interfaces 300` finds 7 functions with a wrong result in 1,200 on x86-64, 2 on ARM64
-  and 1 on ARM32, and eight of these ten have this cause. Only another library calls them, except for `pass_145` (ARM64,
-  seed 2, GCC -O1): its caller in the file uses all of a `double` that shows as two `float`s.
+  itself, unless something in the file uses that part. Of the 200 functions in 10 builds that
+  `roundtrip.py --interfaces 200 --seed 1` makes, that is wrong for 52 on x86-64, 48 on ARM64 and 18 on ARM32, all among
+  those that only another library calls. What is left over in another register can also look like such a part. One known
+  case has a caller in the file: `pass_145` (ARM64, seed 2, GCC -O1), whose caller uses all of a `double` that shows as two `float`s.
 - On i386, `decompile` and `fragments` show a result of 64 bits if something goes to `edx` right before a return, or if
   callers use what is there (`World.has_second`). The first does not count if a return certainly finds nothing there, or
   what a function leaves for which that is known. Callers are only wrong if no return finds anything, since a word of a
