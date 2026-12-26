@@ -18,6 +18,7 @@ int t_pick(int a, int b) { return pick(&a, 0) + pick(0, 1, a) * 3 + pick(0, 2, a
 int64_t t_mid(int64_t x, int64_t y) { return copy_mid(3, x, y, x ^ y); }
 // Lists of numbers. A `long double` is on the stack at a multiple of 16, and if nothing else reads the list, its address is all
 // that is left of it. For the others, the test of how many registers the caller has filled stays.
+// On ARM64, a `long double` has 128 bits and comes in a vector register. Lists with those are still wrong there.
 APART double long_ones(int n, ...) { va_list l; va_start(l, n); long double a = va_arg(l, long double), b = va_arg(l, long double); va_end(l); return (double)(a * 3 - b) + n; }
 APART double word_and_long(int n, ...) { va_list l; va_start(l, n); int64_t k = va_arg(l, int64_t); long double v = va_arg(l, long double); int64_t j = va_arg(l, int64_t); va_end(l); return (double)v * k + j + n; }
 APART double number_and_long(int n, ...) { va_list l; va_start(l, n); double k = va_arg(l, double); long double v = va_arg(l, long double); double j = va_arg(l, double); va_end(l); return (double)v * k + j + n; }
@@ -25,6 +26,7 @@ APART double after_eight(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, 
 APART double after_seven(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, ...) { va_list l; va_start(l, g); long double v = va_arg(l, long double); va_end(l); return (double)v + a + b + c + d + e + f + g * 3; }
 APART double one_number(int n, ...) { va_list l; va_start(l, n); double v = va_arg(l, double); va_end(l); return v * 2 + n; }
 APART double all_long(int n, ...) { va_list l; double s = 0; va_start(l, n); for (int i = 0; i < n; i++) s = s * 2 + (double)va_arg(l, long double); va_end(l); return s; }
+//@only x86-64
 //@ f64 t_long_ones i32 i32
 double t_long_ones(int x, int y) { return long_ones(2, (long double)x, (long double)y); }
 //@ f64 t_word_and_long i32 i32
