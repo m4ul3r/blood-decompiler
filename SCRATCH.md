@@ -819,6 +819,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   function uses for anything else, since it only is left in the register then: `sqlite3_bind_double` saves its number over a call
   that does not take it, and from there, it went to `sqlite3_mutex_enter` and 1,300 other functions.
   Nor are those that a function saves for its variable arguments (`numbers_before_list`): they are for whoever goes through the list.
+- Compilers leave out an offset of a `va_list` that nothing reads, and save only the registers that can be read. If those are only
+  the ones for numbers, there are 48 bytes between the start of the area and the first of them on x86-64: the saves look like
+  variables that nobody reads, and have to stay in memory (`saves_only_numbers`).
+- A register that is saved whole at its place in the area has no name, even if the list starts after it: then the code already took
+  that number (`Variadic.is_consumed`), and the list is not what `va_start` writes.
 - On ARM64, a number that is handed on has 128 bits if the function saved all of the register and put it back for the call, or if a
   caller has both halves of one number there (`World.wide_numbers`). That both halves are what the function was given shows
   nothing: where paths meet, that is so for every register that nobody touched, and 1,700 functions of SQLite got a `_Float128`.
