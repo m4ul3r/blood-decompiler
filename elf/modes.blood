@@ -240,6 +240,8 @@ priv struct Search {
     table_jumps: Set<u64> = Set.new()
     /// Byte-indexed dispatch tables already followed from a function, including its repeated dispatches.
     dispatches: Set<(u64, u64)> = Set.new()
+    /// The table address, its entries in `jumps`, and the registers that still hold the table address.
+    handlers: Vec<(u64, u64, u64, u32)> = []
     /// Jumps through a register whose targets are not known.
     open_jumps: Vec<u64> = []
     /// Places inside of functions that some `bl` jumps to, and the ones that do. Where there are no long branches,
@@ -272,11 +274,12 @@ priv fn find_modes(mut image: Image, move marks: Marks, attributes: Attributes) 
     for f in image.functions { listed.insert(f.addr) }
     for addr in known { if s.mark_at(addr) == .Arm || s.mark_at(addr) == .Thumb { s.starts.insert(addr, s.mark_at(addr) == .Thumb) } }
     s.settle_lone(image)
+    s.keep_callbacks(mut image)
     s.add_jump_targets(image)
     image.modes = s.ranges()
     s.join_vfp_patches(mut image)
     image.add_functions([addr for addr in s.starts.keys() if !listed.contains(addr) && !image.in_plt(addr)])
-    for (at, to) in s.jumps { if s.starts.contains(to) { s.calls.push((at, to)) } }
+    for (at, to) in s.jumps { if s.starts.contains(to) && !image.uncertain_dispatches.contains(at) { s.calls.push((at, to)) } }
     image.transfers = std.mem.take(mut s.calls)
     image.far_jumps = std.mem.take(mut s.far_jumps)
     // Now that it is known where the code is, addresses do not have to say it.
@@ -704,6 +707,8 @@ priv fn Search.walk(mut s: Search, image: Image, start: u64, is_thumb: bool, bef
             } else if flow is .JumpRegister { s.follow_table(image, i, v) }
         }
         v.note(i, value, is_carried)
+        // A second indexed load can bound a preceding table even if it is not followed by a jump.
+        if !i.is_thumb && i.class == .LoadStoreRegister && v.entry is .Some(e) && e.r == i.access().rt { s.data.insert(e.start) }
         if value is .Some((r, known)) && !is_carried && r != arm32.PC && !i.is_conditional() { s.note_address(image, i, known) }
         match flow {
             .Next => ()
@@ -955,7 +960,42 @@ priv fn Search.follow_dispatch(mut s: Search, image: Image, i: arm32.Insn, v: Va
         s.jumps.push((i.addr, to))
         s.work.push((to, false, v.carried(0)))
     }
-    if s.jumps.len() == before { s.open_jumps.push(i.addr) } else { let _ = s.table_jumps.insert(i.addr) }
+    if s.jumps.len() == before { s.open_jumps.push(i.addr); return }
+    let bases: u32 = 0
+    for r in 0..15u8 { if v.get(r) == .Some(e.start) { bases |= 1u32 << r.to_u32() } }
+    s.data.insert(e.start)
+    s.table_jumps.insert(i.addr)
+    s.handlers.push((e.start, before, s.jumps.len(), bases))
+}
+
+/// A tail call through a table of functions can be the same instructions as a computed goto.
+/// Decide once for the table, after the walk has found its code and the starts of other tables.
+/// A label can use the dispatcher's registers or pop its frame. An independent pointer still
+/// needs a callable entry, even when some other member really is a label.
+priv fn Search.keep_callbacks(mut s: Search, mut image: Image) {
+    if s.handlers.is_empty() { return }
+    let pointers: Map<u64, u64> = Map.new()
+    for (addr, thumb, _) in s.candidates {
+        if !thumb { pointers.insert(addr, (pointers.get_cloned(addr) ?? 0) + 1) }
+    }
+    for (start, first, end, bases) in s.handlers {
+        let inside: Map<u64, u64> = Map.new()
+        let continues = false
+        let limit = end
+        for k in first..end {
+            if k != first && s.data.contains(start + 4 * (k - first)) { limit = k; break }
+            let to = s.jumps[k].1
+            inside.insert(to, (inside.get_cloned(to) ?? 0) + 1)
+            if !continues && s.needs_registers(image, to, false, bases) { continues = true }
+        }
+        for k in first..end {
+            let (at, to) = s.jumps[k]
+            if k < limit && continues && (pointers.get_cloned(to) ?? 0) <= (inside.get_cloned(to) ?? 0) { continue }
+            if s.mark_at(to) != .Arm { continue }
+            s.starts.insert(to, false)
+            image.uncertain_dispatches.insert(at)
+        }
+    }
 }
 
 priv fn Search.follow_table(mut s: Search, image: Image, i: arm32.Insn, v: Values) {
@@ -1533,9 +1573,10 @@ priv fn Search.is_conditional_at(s: Search, image: Image, at: u64) -> bool {
 priv const KEPT: u32 = 0x0ff0
 
 /// Whether the first instructions at `addr` use a register that a function would have to set first.
-priv fn Search.needs_registers(s: Search, image: Image, addr: u64, is_thumb: bool) -> bool {
+priv fn Search.needs_registers(s: Search, image: Image, addr: u64, is_thumb: bool, tables: u32 = 0) -> bool {
     let .Some(code) = image.bytes_at(addr) else { return false }
     let open = KEPT
+    let bases = tables
     let at: u64 = 0
     for _ in 0..8 {
         // The table of a `switch` can come right behind a call.
@@ -1552,15 +1593,18 @@ priv fn Search.needs_registers(s: Search, image: Image, addr: u64, is_thumb: boo
             _ => 0
         }
         if used & open != 0 { return true }
+        if i.class == .LoadStoreRegister && used & bases != 0 && i.access().is_load && i.access().offset is .Register { shift: .Lsl, amount: 2, .. } { return true }
         // Nor does it take from the stack what it has not put there, or give back room that it has not made.
         if i.class == .Multiple && i.transfer().is_load && i.transfer().rn == arm32.SP { return true }
         if i.class == .DataImmediate && i.data().op == .Add && i.data().rd == arm32.SP && i.data().rn == arm32.SP { return true }
         // Nor does it hand on the address of what its caller has on the stack.
         if (i.class == .DataImmediate || i.class == .DataRegister || i.class == .WideAdd) && i.data().rd < 4 && (i.data().rn == arm32.SP && !i.data().op.is_move() || used == 1u32 << arm32.SP.to_u32()) { return true }
         // Code that makes room of its own there is the beginning of a function.
-        if (i.written() >> arm32.SP.to_u32()) & 1 != 0 { return false }
-        open &= ~i.written()
-        match i.flow() { .Next | .Branch { .. } | .Call { .. } | .CallRegister => (), _ => return false }
+        let written = i.written()
+        if (written >> arm32.SP.to_u32()) & 1 != 0 { return false }
+        open &= ~written
+        bases &= ~written
+        match i.flow() { .Next | .Branch { .. } => (), .Call { .. } | .CallRegister => { bases &= ~CHANGED }, _ => return false }
         at += i.size.to_u64()
     }
     false
