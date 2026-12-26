@@ -49,7 +49,8 @@ KINDS = [
 
 def rows():
     """The variants in the maps after the one-byte one, with the shorthands written out."""
-    text = open(TABLES).read()
+    with open(TABLES) as table:
+        text = table.read()
     for name in ["MAP_0F", "MAP_0F38", "MAP_0F3A", "GROUPS"]:
         body = re.search(rf'{name}: str = r#"\n(.*?)"#', text, re.S)[1]
         for line in body.splitlines():
@@ -91,7 +92,9 @@ def choose(table, name):
 def function(name, operands, form, wide, is_long, in_memory, immediate):
     """The C text of one test, or None if there is no such instruction."""
     code, shown = [], []
-    label = f"{name}_{form}{'_mem' if in_memory else ''}{'' if immediate is None else f'_{immediate:x}'}"
+    # Conversions such as cvtsi2sd have the same mnemonic and vector form for both integer widths.
+    bits = "_64" if is_long and any(o[1:] == "y" for o in operands) else ""
+    label = f"{name}_{form}{bits}{'_mem' if in_memory else ''}{'' if immediate is None else f'_{immediate:x}'}"
     # The blends without VEX, and one of SHA, read `xmm0` without naming it.
     first = 4 if "X0" in operands else 0
     bank = "ymm" if form == "256" else "xmm"

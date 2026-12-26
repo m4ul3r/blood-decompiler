@@ -21,6 +21,40 @@ pub struct Output {
     pub problems: Vec<str>
     /// The structures of the C library that it mentions.
     pub structures: Set<str>
+    /// Why there is no code in it, if the analysis failed.
+    pub failure: Option<str> = .None
+}
+
+/// What stands in the place of the function at `addr`, whose analysis ended the program with `reason`.
+pub fn failed_output(w: lift.World, addr: u64, reason: str) -> Output {
+    let header = if !w.is_exact && w.debug.functions.get_view(addr) is .Some(source) { source_header(source) } else { "int${w.convention.word}_t ${w.label(addr)}()" }
+    Output {
+        addr, name: w.label(addr), text: failed_text(w, header, reason), header, layouts: [], externs: Map.new(), data: Map.new(), helpers: Set.new(), pointed_at: Set.new(),
+        guards: Set.new(), problems: [], structures: Set.new(), failure: .Some(reason.clone()),
+    }
+}
+
+/// Gives those of `outputs` whose analysis failed the type that callers among them declare. What they return only shows there.
+pub fn fit_failed(w: lift.World, mut outputs: Vec<Output>) {
+    let wanted: Map<str, str> = Map.new()
+    for o in outputs { if o.failure is .Some(_) { wanted.insert(o.name.clone(), "") } }
+    if wanted.is_empty() { return }
+    for o in outputs {
+        for name in wanted.keys() { if o.externs.get_view(name) is .Some(line) && wanted.get_cloned(name) == .Some("") { wanted.insert(name.clone(), line.to_owned()) } }
+    }
+    for o in mut outputs {
+        let .Some(reason) = o.failure.clone() else { continue }
+        let line = wanted.get_cloned(o.name) ?? ""
+        // One with parameters has its declaration from the source, as the function itself does.
+        let end = line.find("${o.name}()") ?? continue
+        o.header = "${line["extern ".len()..end]}${o.name}()"
+        o.text = failed_text(w, o.header, reason)
+    }
+}
+
+priv fn failed_text(w: lift.World, header: str, reason: str) -> str {
+    let stop = if w.fragments { "__builtin_trap(); // UNMODELLED(${quote(reason)})" } else { "UNMODELLED(${quote(reason)});" }
+    "// Note: the analysis of this function failed.\n$header {\n    $stop\n}\n"
 }
 
 pub struct Lines { out: std.bytes.Bytes, depth: u64 }
@@ -164,101 +198,158 @@ priv fn has_case(arms: Vec<Arm>, fits: (u64) -> bool) -> bool {
 /// Whether text has `v` in it, among other things as the end of a string.
 priv fn is_character(v: u64) -> bool { v == 0 || v >= '\t' && v <= '\r' || v >= ' ' && v < 127 }
 
-priv fn Printer.statements(mut p: Printer, w: lift.World, list: Vec<Tree>, result: Type, mut l: Lines) {
-    for t in list {
-        match t {
-            // It keeps its value, see `Builder.copies`.
-            .Assign { to, value } if p.plan.reads_local.contains(value) && p.plan.variable[value] == to => ()
-            .Assign { to, value } if !p.is_copy(to, value) && p.has_parts(w, value) => p.assign_result(w, to, value, true, mut l)
-            .Assign { value, .. } => l.line("${p.simple(w, t)};${p.cases_of(w, value)}")
-            .Move { .. } => l.line("${p.simple(w, t)};")
-            .Second { to, value } => p.assign_result(w, to, value, false, mut l)
-            .Store { addr, value } => {
-                let n = p.f.node(value)
-                let t = if p.plan.floating.len() > value.to_u64() && p.plan.floating[value] && n.bits >= 32 { float_type(n.bits) } else { int_type(n.bits) }
-                if n.bits == 1 { t = uint_type(8) }
-                let place = p.memory(w, addr, t)
-                let e = p.stored(w, value, place.type_, false)
-                if !place.record.is_empty() { e = p.as_record(value, e, place.record) }
-                l.line("${assignment(place.text, e)};")
-            }
-            .Eval(id) | .NoReturn(id) => {
-                if p.write_core(w, id, mut l) { continue }
-                let text = p.call(w, id).text
-                // Often nobody asks which case it was.
-                if !text.starts_with("caught_") { l.line("$text;${p.cases_of(w, id)}") }
-            }
-            .Asm(text) | .Trap(text) => {
-                let code = p.f.asms[text]
-                if code == "ud2" || code.starts_with("brk\t") || code.starts_with("udf\t") { l.line("__builtin_trap();") }
-                else if w.fragments { l.line("__builtin_trap(); // UNMODELLED(${quote(code)})") }
-                else { l.line("UNMODELLED(${quote(code)});") }
-            }
-            .If { cond, yes, no } => p.if_statement(w, cond, yes, no, result, mut l, "")
-            .Loop { check, cond, init, step, body, guard, .. } => {
-                match check {
-                    .Forever => l.line("while (1) {")
-                    .After => l.line("do {")
-                    .Before => {
-                        let c = if guard is .Some((to, value)) { p.guard_test(w, cond, to, value) } else { p.value(w, cond, uint_type(1)).text }
-                        if init.len() == 1 && step.len() == 1 {
-                            l.line("for (${p.simple(w, init[0])}; $c; ${p.simple(w, step[0])}) {")
-                        } else {
-                            l.line("while ($c) {")
+/// What `Printer.statements` still has to write.
+priv enum Rest {
+    One(Tree)
+    /// The end of the first path of an `if`, and the other path.
+    Else(Vec<Tree>)
+    /// The end of a `do` loop with this condition.
+    Until(u32)
+    Case { arm: Arm, bits: u8, type_: Type, is_text: bool }
+    End
+}
+
+priv fn add_reversed(move list: Vec<Tree>, mut rest: Vec<Rest>) {
+    while (try list.pop()).ok() is .Some(t) { rest.push(.One(t)) }
+}
+
+/// Statements can be inside of each other for thousands of levels, so this does not call itself for what is inside.
+priv fn Printer.statements(mut p: Printer, w: lift.World, move list: Vec<Tree>, result: Type, mut l: Lines) {
+    let rest: Vec<Rest> = []
+    add_reversed(move list, mut rest)
+    while (try rest.pop()).ok() is .Some(next) {
+        match move next {
+            .One(t) => match move t {
+                .If { cond, yes, no } => {
+                    l.line("if (${p.value(w, cond, uint_type(1)).text}) {")
+                    l.depth += 1
+                    rest.push(.Else(no))
+                    add_reversed(move yes, mut rest)
+                }
+                .Loop { check, cond, init, step, body, guard, .. } => {
+                    match check {
+                        .Forever => l.line("while (1) {")
+                        .After => l.line("do {")
+                        .Before => {
+                            let c = if guard is .Some((to, value)) { p.guard_test(w, cond, to, value) } else { p.value(w, cond, uint_type(1)).text }
+                            if init.len() == 1 && step.len() == 1 {
+                                l.line("for (${p.simple(w, init[0])}; $c; ${p.simple(w, step[0])}) {")
+                            } else {
+                                l.line("while ($c) {")
+                            }
                         }
                     }
-                }
-                l.depth += 1
-                p.statements(w, body, result, mut l)
-                l.depth -= 1
-                l.line(if check == .After { "} while (${p.value(w, cond, uint_type(1)).text});" } else { "}" })
-            }
-            .Switch { value, arms } => {
-                let bits = p.f.node(value).bits
-                let t = if bits == 1 { uint_type(1) } else { int_type(bits) }
-                let is_text = false
-                if !p.is_exact && bits > 1 {
-                    // Without negative numbers, the sign makes no difference.
-                    let own = p.value(w, value, t).type_
-                    if own == uint_type(bits) && !has_case(arms, { v => ir.signed(v, bits) < 0 }) { t = own }
-                    let n = p.f.node(value)
-                    let own_bits = if n.op == .Zext || n.op == .Sext { p.f.node(n.a).bits } else { bits }
-                    is_text = own_bits == 8 && has_case(arms, { v => v > ' ' }) && !has_case(arms, { v => !is_character(v) })
-                }
-                let e = p.integer(w, value, t)
-                l.line("switch (${e.text}) {")
-                for a in arms {
-                    for v in a.values { l.line("case ${if is_text { quoted_character(v.to_u8()) } else { number(v, bits, t) }}:") }
-                    if a.is_default { l.line("default:") }
                     l.depth += 1
-                    p.statements(w, a.body, result, mut l)
-                    l.depth -= 1
+                    rest.push(if check == .After { .Until(cond) } else { .End })
+                    add_reversed(move body, mut rest)
                 }
-                l.line("}")
+                .Switch { value, arms } => {
+                    let bits = p.f.node(value).bits
+                    let t = if bits == 1 { uint_type(1) } else { int_type(bits) }
+                    let is_text = false
+                    if !p.is_exact && bits > 1 {
+                        // Without negative numbers, the sign makes no difference.
+                        let own = p.value(w, value, t).type_
+                        if own == uint_type(bits) && !has_case(arms, { v => ir.signed(v, bits) < 0 }) { t = own }
+                        let n = p.f.node(value)
+                        let own_bits = if n.op == .Zext || n.op == .Sext { p.f.node(n.a).bits } else { bits }
+                        is_text = own_bits == 8 && has_case(arms, { v => v > ' ' }) && !has_case(arms, { v => !is_character(v) })
+                    }
+                    let e = p.integer(w, value, t)
+                    l.line("switch (${e.text}) {")
+                    l.depth += 1
+                    rest.push(.End)
+                    while (try arms.pop()).ok() is .Some(arm) { rest.push(.Case { arm, bits, type_: t, is_text }) }
+                }
+                other => p.statement(w, other, result, mut l)
             }
-            .Return(id) => {
-                let pc = p.f.blocks[0].addr
-                if w.aggregates.get_view(pc) is .Some(agg) && p.aggregate_return(w, agg, id) is .Some(line) { l.line(line); continue }
-                if id != ir.NONE && w.record_at.get_cloned((pc, RETURN_PORT)) is .Some(record) && p.record_name(id, record) is .Some(label) {
-                    l.line("return $label;")
+            .Else(no) => {
+                l.depth -= 1
+                if no.is_empty() { l.line("}"); continue }
+                if no.len() == 1 && no[0] is .If { cond, .. } {
+                    l.line("} else if (${p.value(w, cond, uint_type(1)).text}) {")
+                    l.depth += 1
+                    let Some(.If { yes, no: other, .. }) = (try no.pop()).ok() else { continue }
+                    rest.push(.Else(other))
+                    add_reversed(move yes, mut rest)
                     continue
                 }
-                if p.place > 0 { l.line(if p.is_exact { "return;" } else { "return result;" }); continue }
-                if id == ir.NONE || result.sort == .Void { l.line("return;"); continue }
-                l.line("return ${p.stored(w, id, result, false).text};")
+                l.line("} else {")
+                l.depth += 1
+                rest.push(.End)
+                add_reversed(move no, mut rest)
             }
-            .Pin => ()
-            .Break => l.line("break;")
-            .Continue => l.line("continue;")
-            .Goto(to) => l.line("goto block_$to;")
-            .Label(b) => { l.depth -= 1; l.line("block_$b:;"); l.depth += 1 }
-            .Unresolved(target) => {
-                let to = p.value(w, target, p.pointer(.Void, 0)).at(UNARY)
-                // The places that the original goes to have no addresses here.
-                if w.fragments { l.line("(void)$to; __builtin_trap(); // UNMODELLED indirect jump") }
-                else { l.line(if w.is_exact { "UNMODELLED(\"goto *\"); (void)$to;" } else { "goto *(void *)$to;" }) }
+            .Until(cond) => { l.depth -= 1; l.line("} while (${p.value(w, cond, uint_type(1)).text});") }
+            .Case { arm, bits, type_: t, is_text } => {
+                let Arm { values, is_default, body } = move arm
+                l.depth -= 1
+                for v in values {
+                    let label = if is_text { quoted_character(std.text.Ascii(v.to_u8())) } else { number(v, bits, t) }
+                    l.line("case $label:")
+                }
+                if is_default { l.line("default:") }
+                l.depth += 1
+                add_reversed(move body, mut rest)
             }
+            .End => { l.depth -= 1; l.line("}") }
         }
+    }
+}
+
+/// Writes a statement that has no others in it.
+priv fn Printer.statement(mut p: Printer, w: lift.World, t: Tree, result: Type, mut l: Lines) {
+    match t {
+        // It keeps its value, see `Builder.copies`.
+        .Assign { to, value } if p.plan.reads_local.contains(value) && p.plan.variable[value] == to => ()
+        .Assign { to, value } if !p.is_copy(to, value) && p.has_parts(w, value) => p.assign_result(w, to, value, true, mut l)
+        .Assign { value, .. } => l.line("${p.simple(w, t)};${p.cases_of(w, value)}")
+        .Move { .. } => l.line("${p.simple(w, t)};")
+        .Second { to, value } => p.assign_result(w, to, value, false, mut l)
+        .Store { addr, value } => {
+            let n = p.f.node(value)
+            let t = if p.plan.floating.len() > value.to_u64() && p.plan.floating[value] && n.bits >= 32 { float_type(n.bits) } else { int_type(n.bits) }
+            if n.bits == 1 { t = uint_type(8) }
+            let place = p.memory(w, addr, t)
+            let e = p.stored(w, value, place.type_, false)
+            if !place.record.is_empty() { e = p.as_record(value, e, place.record) }
+            l.line("${assignment(place.text, e)};")
+        }
+        .Eval(id) | .NoReturn(id) => {
+            if p.write_core(w, id, mut l) { return }
+            let text = p.call(w, id).text
+            // Often nobody asks which case it was.
+            if !text.starts_with("caught_") { l.line("$text;${p.cases_of(w, id)}") }
+        }
+        .Asm(text) | .Trap(text) => {
+            let code = p.f.asms[text]
+            if code == "ud2" || code.starts_with("brk\t") || code.starts_with("udf\t") { l.line("__builtin_trap();") }
+            else if w.fragments { l.line("__builtin_trap(); // UNMODELLED(${quote(code)})") }
+            else { l.line("UNMODELLED(${quote(code)});") }
+        }
+        .Return(id) => {
+            let pc = p.f.blocks[0].addr
+            if w.aggregates.get_view(pc) is .Some(agg) && p.aggregate_return(w, agg, id) is .Some(line) { l.line(line); return }
+            if id != ir.NONE && w.record_at.get_cloned((pc, RETURN_PORT)) is .Some(record) && p.record_name(id, record) is .Some(label) {
+                l.line("return $label;")
+                return
+            }
+            if p.place > 0 { l.line(if p.is_exact { "return;" } else { "return result;" }); return }
+            if id == ir.NONE || result.sort == .Void { l.line("return;"); return }
+            l.line("return ${p.stored(w, id, result, false).text};")
+        }
+        .Pin => ()
+        .Break => l.line("break;")
+        .Continue => l.line("continue;")
+        .Goto(to) => l.line("goto block_$to;")
+        .Label(b) => { l.depth -= 1; l.line("block_$b:;"); l.depth += 1 }
+        .Unresolved(target) => {
+            let to = p.value(w, target, p.pointer(.Void, 0)).at(UNARY)
+            // The places that the original goes to have no addresses here.
+            if w.fragments { l.line("(void)$to; __builtin_trap(); // UNMODELLED indirect jump") }
+            else { l.line(if w.is_exact { "UNMODELLED(\"goto *\"); (void)$to;" } else { "goto *(void *)$to;" }) }
+        }
+        // `statements` writes these.
+        .If { .. } | .Loop { .. } | .Switch { .. } => ()
     }
 }
 
@@ -293,7 +384,9 @@ priv fn Printer.own_result(p: Printer, w: lift.World, call: u32) -> u32 {
     if result == VOID || result.sort == .Pair { return ir.NONE }
     for id in used {
         let n = p.f.nodes[id]
-        if (if result.sort == .Float { n.op == .CallExtra && ir.extra_of(n) == .Float } else { n.op == .Call }) { return id }
+        // A `long double` is on the register stack of the x87 unit, and what is left in `xmm0` then means nothing.
+        let is_own = if result.sort == .Float { n.op == .CallExtra && ir.extra_of(n) == .Float && (n.bits == 80) == (result.bits == 80) } else { n.op == .Call }
+        if is_own { return id }
     }
     ir.NONE
 }
@@ -325,7 +418,7 @@ priv fn Printer.assign_result(mut p: Printer, w: lift.World, to: u32, value: u32
         return
     }
     let from = if n.op == .Call { p.convention.result } else {
-        match ir.extra_of(n) { .High => p.convention.high, .Third => 2u32, .Fourth => 3, .FloatHigh => lift.XMM_HIGH, _ => lift.XMM_LOW + (ir.extra_of(n).number() ?? 0) }
+        match ir.extra_of(n) { .High => p.convention.high, .Third => 2u32, .Fourth => 3, .FloatHigh => lift.XMM_HIGH, _ => (if n.bits == 80 { lift.X87 } else { lift.XMM_LOW }) + (ir.extra_of(n).number() ?? 0) }
     }
     let from = input_name(p.convention, [], from)
     p.note("a caller uses what a call left in $from, but the callee does not seem to return anything there")
@@ -364,24 +457,6 @@ priv fn Printer.is_copy(p: Printer, to: u32, value: u32) -> bool {
     p.plan.variable[value] != to || op == .Phi || op == .Input
 }
 
-priv fn Printer.if_statement(mut p: Printer, w: lift.World, cond: u32, yes: Vec<Tree>, no: Vec<Tree>, result: Type, mut l: Lines, lead: str) {
-    l.line("${lead}if (${p.value(w, cond, uint_type(1)).text}) {")
-    l.depth += 1
-    p.statements(w, yes, result, mut l)
-    l.depth -= 1
-    if no.len() == 1 && no[0] is .If { cond: next, yes: then, no: other } {
-        p.if_statement(w, next, then, other, result, mut l, "} else ")
-        return
-    }
-    if no.len() > 0 {
-        l.line("} else {")
-        l.depth += 1
-        p.statements(w, no, result, mut l)
-        l.depth -= 1
-    }
-    l.line("}")
-}
-
 /// A function that is ready to be printed, once the functions agree on the types of the variables that
 /// they share.
 pub struct Prepared {
@@ -395,6 +470,8 @@ pub struct Prepared {
     /// The variable of each parameter, or `NONE`.
     params: Vec<u64>
     is_main: bool
+    /// The same for `Signature.extra`.
+    extra: Vec<u64>
     /// The global variables that it uses, with the types it uses them as.
     pub globals: Map<u64, Global>
 }
@@ -415,6 +492,8 @@ pub fn prepare(w: lift.World, move fun: elf.Function, move lifted: lift.Lifted, 
     hints.mark_truths(w, fun.addr, mut lifted)
     if !w.is_exact && lifted.f.narrow_flags() { lifted.f.settle() }
     if !w.is_exact && !is_plain { straighten_loops(mut lifted.f) }
+    // It is settled what the function takes. From here on, only what the output shows matters.
+    if !lifted.f.consumed.is_empty() { lifted.f.consumed = []; lifted.f.rearrange() }
     if !w.is_exact && !is_plain { lifted.f.reuse_wide() }
     // All functions wait for each other before they are printed.
     lifted.f.compact()
@@ -433,7 +512,12 @@ pub fn prepare(w: lift.World, move fun: elf.Function, move lifted: lift.Lifted, 
         if signature.params[i] == .Text && layouts.remove(v).is_some() { types[v] = type_of_kind(.Text, w.convention.word) }
     }
     let is_main = is_main(w, fun.addr, signature, params, types)
-    Prepared { fun, lifted, signature, flow, plan, types, layouts, params, is_main, globals }
+    let extra = extra_variables(lifted.f, plan, signature)
+    for v in extra {
+        // Nothing outside of the function says what a pointer there leads to.
+        if v != ir.NONE.to_u64() && (layouts.remove(v).is_some() || types[v].sort == .Pointer) { types[v] = int_type(plan.variables[v].bits) }
+    }
+    Prepared { fun, lifted, signature, flow, plan, types, layouts, params, extra, is_main, globals }
 }
 
 priv fn is_number_register(variable: u64) -> bool { variable >= lift.XMM_LOW.to_u64() && variable < lift.X87.to_u64() }
@@ -465,7 +549,7 @@ priv fn use_source_types(w: lift.World, addr: u64, s: abi.Signature, params: Vec
 priv fn parameter_variables(w: lift.World, addr: u64, lifted: lift.Lifted, plan: Plan, s: abi.Signature) -> Vec<u64> {
     let c = w.convention_of(addr)
     let vars = Vec.filled(s.params.len(), ir.NONE.to_u64())
-    let places = lift.arm32_number_places(s.params)
+    let (places, taken) = lift.number_places(c, s.params)
     let is_located = w.locations.contains(addr)
     let ints: u64 = 0
     let floats: u64 = 0
@@ -479,9 +563,22 @@ priv fn parameter_variables(w: lift.World, addr: u64, lifted: lift.Lifted, plan:
                 let n = lifted.f.nodes[id]
                 if n.op != .Input || plan.variable[id] != v.to_u32() { continue }
                 let at = if is_located { w.entry_argument(addr, lifted.slots, n.imm) } else { parameter_index(c, places, lifted.slots, n.imm) }
-                // On Windows, a number and a word at the same position are in different registers, and the parameter is one of them.
-                if at == .Some(position) && (c.style != .Windows || vars[i] == ir.NONE.to_u64() || is_number_register(n.imm) == k.is_float()) { vars[i] = v }
+                // Under O32, numbers in registers of their own stand for the first `taken` words. On Windows, a number and a word at
+                // the same position are in different registers, and the parameter is one of them.
+                let is_here = at == .Some(if position < FIRST_NUMBER { position + taken } else { position })
+                if is_here && (c.style != .Windows || vars[i] == ir.NONE.to_u64() || is_number_register(n.imm) == k.is_float()) { vars[i] = v }
             }
+        }
+    }
+    vars
+}
+
+/// The variable of each value that comes in a register outside of the convention, or `NONE`.
+priv fn extra_variables(f: ir.Func, plan: Plan, s: abi.Signature) -> Vec<u64> {
+    let vars = Vec.filled(s.extra.len(), ir.NONE.to_u64())
+    for i in 0..s.extra.len() {
+        for v in 0..plan.variables.len() {
+            for id in plan.variables[v].members { if f.nodes[id].op == .Input && f.nodes[id].imm == s.extra[i].register.to_u64() && plan.variable[id] == v.to_u32() { vars[i] = v } }
         }
     }
     vars
@@ -528,16 +625,19 @@ priv fn is_saved_place(c: abi.Convention, f: ir.Func, id: u32) -> bool {
     n.op == .Frame && n.imm.to_i64() >= c.stack_start - (c.int_count * c.bytes()).to_i64() && n.imm.to_i64() < c.stack_start
 }
 
+/// Whether the function can have something at `at` on the stack, which it uses down to `lowest`.
+priv fn can_be_there(at: i64, lowest: i64) -> bool { at >= lowest && at <= lift.MOST_STACK_ARGUMENTS }
+
 /// Prints a function once the types of shared globals and parameters are known.
 pub fn print(w: lift.World, move ready: Prepared, known: Map<u64, Global>, hints: Prototypes) -> Output {
     let is_exact = w.is_exact
-    let Prepared { fun, lifted, signature, flow, plan, types, layouts, params, is_main, .. } = move ready
-    let lift.Lifted { f, slots, deepest, alignment, rounds_address, problems, .. } = move lifted
+    let Prepared { fun, lifted, signature, flow, plan, types, layouts, params, extra, is_main, .. } = move ready
+    let lift.Lifted { f, slots, deepest, alignment, rounds_address, problems, unset, .. } = move lifted
     f.recall()
     let uses_threads = uses_thread_data(w, f, plan)
     let convention = w.convention_of(fun.addr)
     let lowest = deepest - convention.red_zone
-    let on_stack: u64 = 0
+    let on_stack = lift.number_places(convention, signature.params).1
     for k in signature.params { if !k.is_float() { on_stack += 1 } }
     let stack_words = if on_stack > convention.int_count { on_stack - convention.int_count } else { 0 }
     let outside = find_outside(f, plan, lowest, convention, stack_words > 0 || signature.open, signature.open)
@@ -556,7 +656,24 @@ pub fn print(w: lift.World, move ready: Prepared, known: Map<u64, Global>, hints
     let home_end = if signature.open { std.num.min(rest_from, convention.stack_start) } else { convention.stack_start }
     for r in lift.stack_reach(f, plan.live) { if convention.in_home(r.at, r.at + r.size.to_i64()) && r.at < home_end { home = (convention.stack_start - convention.home().to_i64(), home_end) } }
     let objects = stack_objects(f, plan, slots, outside, if signature.open && rest_from < 0 { rest_from } else { frame_end }, home)
-    let floor = if outside.len() > 0 || frame_end > 0 || reaches_below(f, plan, convention) || (!is_exact && leaves_objects(f, plan, objects)) { Option.Some(lowest) } else { Option<i64>.None }
+    // An index can come back from there to any local variable. The arguments are not in the same array. If the number that the
+    // program adds ends with zeros, the low bits are the way from here to there. If they lead to no place that the function can
+    // have on the stack, it does not. The number itself may still be in this function, and then the difference is the way.
+    let far = [i.to_u32() for i in 0..plan.live.len() if plan.live[i] && f.leads_away(i.to_u32())]
+    let arguments = convention.stack_start - convention.home().to_i64()
+    for id in far {
+        let from = f.node(f.nodes[id].a).imm.to_i64()
+        let by = f.as_const(f.nodes[id].b) ?? 0
+        let ways: Vec<i64> = [ir.signed(by, 32)]
+        if !can_be_there(from + ways[0], lowest) {
+            ways = [f.nodes[i].imm.wrapping_add(by).to_i64() for i in 0..plan.live.len() if plan.live[i] && f.nodes[i].op == .Const && f.nodes[i].bits == f.word]
+            ways.retain { way => ir.is_near(way) && can_be_there(from + way, lowest) }
+        }
+        let is_known = ways.len() > 0
+        for way in ways { if (from < arguments) != (from + way < arguments) { is_known = false } }
+        if !is_known { problems.push("whether a sum of an address on the stack and 0x${elf.hex(by)} leads to a local variable or an argument was not found") }
+    }
+    let floor = if outside.len() > 0 || far.len() > 0 || frame_end > 0 || reaches_below(f, plan, convention) || (!is_exact && leaves_objects(f, plan, objects)) { Option.Some(lowest) } else { Option<i64>.None }
     let is_masked = rounds_address || masks_stack(f, plan.live)
     // Pointers that go on from the local variables to the arguments need both in one array.
     let is_split = !is_exact && floor is .None && !is_masked && !meets_arguments && alignment <= 16
@@ -568,28 +685,43 @@ pub fn print(w: lift.World, move ready: Prepared, known: Map<u64, Global>, hints
         let bits = made.plan.variables[v].bits
         types.push(if made.plan.is_named(id) { types[made.plan.variable[id]] } else if made.plan.floating[id] { float_type(bits) } else { int_type(bits) })
     }
+    let tables = if is_exact { Set.new() } else { tables_in(w, made.f) }
     let p = Printer {
         fragments: w.fragments, hints, is_main,
         layouts, records: w.debug.records, argument_addresses: Map.new(),
-        f: made.f, plan: made.plan, types, names: [], used: [], pointed_at: Set.new(), guards: Set.new(), is_exact, place: signature.place, is_variadic: signature.open, from_end: false, takes_registers: signature.open && !signature.beyond, convention, alignment, is_masked, rest_from, last_named: last_named(convention, signature), objects, is_split, outside, floor, frame_end, stack_words, meets_arguments, globals: known, externs: Map.new(), data: Map.new(), helpers: Set.new(), problems, wholes: [], quads: quads_of(signature), places: lift.arm32_number_places(signature.params), uses_rest: false, starts: [],
+        f: made.f, plan: made.plan, types, names: [], used: [], pointed_at: Set.new(), guards: Set.new(), is_exact, place: signature.place, is_variadic: signature.open, from_end: false, takes_registers: signature.open && !signature.beyond, convention, alignment, is_masked, rest_from, last_named: last_named(convention, signature), objects, is_split, outside, floor, frame_end, stack_words, meets_arguments, globals: known, externs: Map.new(), data: Map.new(), helpers: Set.new(), problems, wholes: [], quads: quads_of(signature), places: lift.number_places(convention, signature.params).0, uses_rest: false, starts: [], tables, text_size: .None,
     }
     if uses_threads {
         // The variables of a program lie at fixed distances from the thread pointer.
         if w.image.is_program { p.helpers.insert("threads") } else { p.note("it was not found which thread-local variable this uses") }
     }
+    if !is_exact && signature.place == 0 && w.takes_place(fun.addr) { p.note("the original takes its first argument off the stack when it returns (`ret 4`), and this does not") }
     let shown = std.num.max(signature.number_count(), 1)
     if w.numbers_used(fun.addr) > shown { p.note("a caller also uses what this leaves in ${input_name(convention, [], lift.XMM_LOW + shown)}, which is not shown") }
+    if unset.len() > 0 {
+        let names = std.text.join([input_name(convention, slots, r) for r in unset], ", ")
+        p.note("this reads ${if unset.len() == 1 { "the register" } else { "the registers" }} $names, which its callers may have set, but C cannot pass ${if unset.len() == 1 { "it" } else { "them" }}")
+    }
     let ints: u64 = 0
     for k in signature.params { if !k.is_float() { ints += 1 } }
     p.name_variables(tree, slots, params, ints, signature.params.len() - ints)
-    let result = hints.result(fun.addr, convention.word, result_type(signature, convention.word))
+    let result = hints.result(fun.addr, convention.word, result_type(signature, convention))
     // A void function already returns at its closing brace. Early exits
     // inside conditionals and loops remain explicit.
     if result.sort == .Void && signature.place == 0 && !w.aggregates.contains(fun.addr) && !tree.is_empty() && tree[tree.len() - 1] is .Return(ir.NONE) {
         tree.truncate(tree.len() - 1)
     }
-    let made = p.function(w, w.label(fun.addr), tree, params, slots, signature, result)
-    if is_exact { made.header.push(link_name(w, fun.addr, made.name)) }
+    let made = p.function(w, w.label(fun.addr), move tree, params, extra, slots, signature, result)
+    if is_exact && w.takes_place(fun.addr) {
+        made.header.push(" __asm__(\"${made.name}_in_c\")")
+        made.helpers.insert("takes_place")
+        let words = signature.extra.len()
+        for k in signature.params { words += (convention.bits(k).to_u64() + 31) / 32 }
+        // How many there are is only known to the caller.
+        if signature.open || signature.beyond { words += 32 }
+        made.text.push("TAKES_PLACE(\"${w.symbol(fun.addr)}\", \"${made.name}_in_c\", $words)\n")
+        if signature.open || signature.beyond { made.text = "// Note: of the arguments that another file has for this, only the first $words words get here.\n${made.text}" }
+    } else if is_exact { made.header.push(link_name(w, fun.addr, made.name)) }
     if is_exact && signature.place > 0 { made.text.push("AT_PLACE(\"${w.symbol(fun.addr)}\", \"${made.name}_at_place\")\n") }
     made
 }
@@ -602,7 +734,7 @@ priv fn rest_from(c: abi.Convention, s: abi.Signature) -> i64 {
 
 priv fn last_named(c: abi.Convention, s: abi.Signature) -> str {
     let ints = s.named_words(c)
-    if s.params.len() > ints { "x${s.params.len() - ints}" } else { "a$ints" }
+    if s.params.len() > ints { "x${s.params.len() - ints}" } else { "a${if s.has_place_first(c) { ints - 1 } else { ints }}" }
 }
 
 /// What to call a register, or a place on the stack, that the function reads although nobody has put
@@ -710,7 +842,10 @@ priv fn Printer.name_variables(mut p: Printer, tree: Vec<Tree>, slots: Vec<lift.
                 p.starts.push((v, if p.types[v] == word.type_ { word.text } else if p.types[v].sort == .Float { p.reinterpret(word, p.types[v]).text } else { word.cast(p.types[v]).text }))
                 "q${k + 1}_${if at == 0 { "low" } else { "high" }}"
             } else if parameter_index(p.convention, p.places, slots, variable) is .Some(k) && !p.is_beside(params, k, variable) {
-                if k >= FIRST_NUMBER { "x${k - FIRST_NUMBER + 1}" } else { "a${k + 1}" }
+                if k >= FIRST_NUMBER { "x${k - FIRST_NUMBER + 1}" } else if p.place == 0 || p.convention.style != .Cdecl { "a${k + 1}" } else if k > 0 { "a$k" } else {
+                    p.starts.push((v, "(${if p.shown_record(v) is .Some(tag) { "struct $tag *" } else { p.types[v].name() }})&result"))
+                    "place"
+                }
             } else if p.place > 0 && p.convention.result_place is .Some(r) && variable == r.to_u64() {
                 p.starts.push((v, "(${p.types[v].name()})${if p.is_exact { "placed.at" } else { "&result" }}"))
                 "place"
@@ -742,6 +877,10 @@ priv fn Printer.name_variables(mut p: Printer, tree: Vec<Tree>, slots: Vec<lift.
 /// The helper for the structure that the function returns, or nothing.
 priv fn Printer.own_structure(p: Printer, result: Type) -> str { if p.place > 0 { "bytes${p.place}" } else if result == FOUR_WORDS { "" } else { result.helper() } }
 
+/// Whether the structure `name` goes in front of all functions. On 32-bit x86, a function and its callers can be in one
+/// output, and with a structure of its own in each block, C would not take them to be about the same function.
+priv fn Printer.is_shared(p: Printer, name: str) -> bool { p.convention.style == .Cdecl && name.starts_with("bytes") }
+
 /// The declarations go in the block so a reader can extract just this
 /// definition without carrying the rest of the image with it.
 priv fn Printer.declare_references(p: Printer, w: lift.World, name: str, result: Type, mut head: Lines) {
@@ -750,7 +889,7 @@ priv fn Printer.declare_references(p: Printer, w: lift.World, name: str, result:
     if pair && result != PAIR && !p.helpers.contains("pair") { head.line("struct pair { int64_t low, high; };") }
     // The structure that the function returns itself has to be known before it.
     let own = p.own_structure(result)
-    let names = ["$h" for h in p.helpers.items_view() if h != own && definition(h).len() > 0]
+    let names = ["$h" for h in p.helpers.items_view() if h != own && !p.is_shared(h) && definition(h).len() > 0]
     names.sort()
     for h in names { head.line(definition(h)) }
     if p.uses_rest {
@@ -785,8 +924,9 @@ priv fn is_main(w: lift.World, addr: u64, s: abi.Signature, params: Vec<u64>, ty
 fn main_parameter(i: u64) -> str { if i == 0 { "int32_t " } else { "char **" } }
 
 /// Writes the function called `name`. `vars` has the variable of each parameter, or `NONE`.
-priv fn Printer.function(mut p: Printer, w: lift.World, name: str, tree: Vec<Tree>, vars: Vec<u64>, slots: Vec<lift.Slot>, s: abi.Signature, result: Type) -> Output {
+priv fn Printer.function(mut p: Printer, w: lift.World, name: str, move tree: Vec<Tree>, vars: Vec<u64>, extra: Vec<u64>, slots: Vec<lift.Slot>, s: abi.Signature, result: Type) -> Output {
     // Parameters in order. The ones nothing reads still take up a place.
+    let taken = lift.number_places(p.convention, s.params).1
     let params: Vec<str> = []
     let ints: u64 = 0
     let floats: u64 = 0
@@ -804,9 +944,11 @@ priv fn Printer.function(mut p: Printer, w: lift.World, name: str, tree: Vec<Tre
     if aggregate is .Some(agg) { params = p.aggregate_parameters(w, agg, slots, mut is_param) }
     let assigned: Vec<bool> = Vec.filled(p.names.len(), false)
     find_assigned(tree, mut assigned)
+    let hidden: u64 = if s.has_place_first(p.convention) { 1 } else { 0 }
     for i in 0..s.params.len() {
         if aggregate.is_some() { break }
         let k = s.params[i]
+        if i == 0 && hidden > 0 { continue }
         if k.is_float() { floats += 1 } else { ints += 1 }
         if k == .Quad { params.push(type_of_kind(k, p.f.word).declare("q$floats")); continue }
         let found = vars[i]
@@ -823,8 +965,9 @@ priv fn Printer.function(mut p: Printer, w: lift.World, name: str, tree: Vec<Tre
             if params.len() + 1 == s.params.len() { p.last_named = label.clone() }
             params.push(named_type(param.type_.name, label))
         } else if found == ir.NONE.to_u64() {
-            let label = if p.convention.style == .Windows { "a${i + 1}" } else if k.is_float() { "x$floats" } else { "a$ints" }
-            let port = if p.convention.style == .Windows { i } else if ints > 0 { ints - 1 } else { 0 }
+            // The names count words, and under O32 numbers in registers of their own stand for the first ones.
+            let label = if p.convention.style == .Windows { "a${i + 1}" } else if k.is_float() { "x$floats" } else { "a${ints + taken}" }
+            let port = if p.convention.style == .Windows { i } else if ints > 0 { hidden + ints - 1 } else { 0 }
             let t = p.hints.parameter(pc, i, port, p.f.word, type_of_kind(k, p.f.word))
             params.push(if p.is_main { "${main_parameter(i)}$label" } else { t.declare(label) })
         } else if p.is_main && p.types[found].declare("") != main_parameter(i) {
@@ -837,6 +980,12 @@ priv fn Printer.function(mut p: Printer, w: lift.World, name: str, tree: Vec<Tre
             params.push(p.declaration(found))
         }
     }
+    for i in 0..s.extra.len() {
+        let v = extra[i]
+        if v != ir.NONE.to_u64() { is_param[v] = true; params.push(p.declaration(v)); continue }
+        let e = s.extra[i]
+        params.push(type_of_kind(e.kind, p.f.word).declare("in_${input_name(p.convention, slots, e.register)}"))
+    }
     if s.open { params.push("...") }
     let list = if params.len() == 0 { "void" } else { std.text.join(params, ", ") }
     let is_placed = p.place > 0 && p.is_exact
@@ -847,7 +996,7 @@ priv fn Printer.function(mut p: Printer, w: lift.World, name: str, tree: Vec<Tre
     let header = "${if is_placed { "void $name" } else if p.place > 0 { "struct bytes${p.place} $name" } else { typed }}($list)"
 
     let body = Lines { out: std.bytes.Bytes.new(), depth: 1 }
-    p.statements(w, tree, result, mut body)
+    p.statements(w, move tree, result, mut body)
     if result.helper().len() > 0 { p.helpers.insert(result.helper()) }
     for (v, text) in p.starts { if p.used[v] && text.contains("rest->") { p.uses_rest = true } }
     let head = Lines { out: std.bytes.Bytes.new(), depth: 0 }
@@ -912,6 +1061,7 @@ priv fn Printer.function(mut p: Printer, w: lift.World, name: str, tree: Vec<Tre
     let structures = structures_in(text)
     let own = p.own_structure(result)
     if w.fragments && own.len() > 0 { structures.insert(own) }
+    if w.fragments { for h in p.helpers.items_view() { if p.is_shared(h) { structures.insert("$h") } } }
     Output {
         addr: pc, structures, layouts: if w.fragments { [] } else { p.definitions(w) },
         name: "$name", header: settle_pointers(header, p.is_exact), text: settle_pointers(text, p.is_exact), externs: p.externs.clone(), data: p.data.clone(),
@@ -930,9 +1080,9 @@ priv fn Printer.declare_objects(p: Printer, mut head: Lines) {
         for k in 0..p.objects.len() {
             let o = p.objects[k]
             if o.frame is .Some(start) { p.declare_shared(k, start, if start < 0 { "frame_${elf.hex((0i64 - start).to_u64())}" } else { "stored_frame" }, mut head); continue }
-            // On 32-bit ARM, some instructions need words at multiples of 4.
+            // On 32-bit ARM, some instructions need words at multiples of 4. On MIPS, all do, and numbers of 64 bits need 8.
             let needs_words = p.convention.is_narrow() && o.value.is_none() && !o.is_untouched && o.offset % 4 == 0
-            let aligned = if is_strict && (o.offset - p.convention.stack_start) % 16 == 0 { " __attribute__((aligned(16)))" } else if needs_words { " __attribute__((aligned(4)))" } else { "" }
+            let aligned = if is_strict && (o.offset - p.convention.stack_start) % 16 == 0 { " __attribute__((aligned(16)))" } else if needs_words && p.convention.is_o32() && o.offset % 8 == 0 { " __attribute__((aligned(8)))" } else if needs_words { " __attribute__((aligned(4)))" } else { "" }
             let shown = "${p.object_name(k)}${if o.is_single { "" } else { "[${o.count}]" }}"
             head.line("${o.type_.declare(shown)}$aligned;")
         }
@@ -947,14 +1097,17 @@ priv fn Printer.declare_objects(p: Printer, mut head: Lines) {
 /// Declares object `k` as a pointer into the array `frame`, which starts at `start`.
 priv fn Printer.declare_shared(p: Printer, k: u64, start: i64, frame: str, mut head: Lines) {
     let o = p.objects[k]
+    // On MIPS, numbers of 64 bits need a multiple of 8, so the array begins at one, like the stack that it stands for.
+    let before = if p.is_split && p.convention.is_o32() { (start.to_u64() & 7).to_i64() } else { 0 }
     if p.is_split && o.offset == start {
         let end = start
         for other in p.objects { if other.frame == .Some(start) { end = other.offset + other.size.to_i64() } }
-        head.line("char $frame[${end - start}]${if p.convention.is_narrow() { " __attribute__((aligned(8)))" } else { "" }};")
+        head.line("char $frame[${before + end - start}]${if p.convention.is_narrow() { " __attribute__((aligned(8)))" } else { "" }};")
     }
-    let at = if o.offset == start { "$frame" } else { "$frame + ${o.offset - start}" }
+    let inside = before + o.offset - start
+    let at = if inside == 0 { "$frame" } else { "$frame + $inside" }
     let t = address_type(p.f.word, o.type_)
     if o.type_ == int_type(8) { head.line("char *${p.object_name(k)} = $at;"); return }
-    head.line("${t.name()}${p.object_name(k)} = (${t.name()})${if o.offset == start { at } else { "($at)" }};")
+    head.line("${t.name()}${p.object_name(k)} = (${t.name()})${if inside == 0 { at } else { "($at)" }};")
 }
 
