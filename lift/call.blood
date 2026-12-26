@@ -766,6 +766,8 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
     // Variadic calls can say how many vector registers they use, on x86 in `al`.
     let count: Option<u64> = .None
     if is_open && c.vector_count is .Some(r) { let al = l.f.trunc(8, l.read(r)); count = l.f.as_const(al) }
+    // In code without vector registers, nothing sets that, and it has whatever was left there.
+    if is_open && call.callee is .Direct(to) && w.saves_no_numbers(to) { count = .Some(0) }
     // If nobody knows the callee, they show that it is one of those. The value can only be there by chance if the code has
     // another use for it, or has popped it.
     if !is_open && c.vector_count is .Some(r) {
@@ -1825,6 +1827,70 @@ pub fn Lifter.call_to(mut l: Lifter, w: World, addr: u64, target: ir.Callee, tai
     node
 }
 
+/// The loads whose value only goes to another place on the stack.
+priv fn only_copied(f: ir.Func) -> Set<u32> {
+    let stores: Map<u32, u64> = Map.new()
+    for b in f.blocks {
+        for s in b.stmts { if s is .Store { addr, value } && frame_offset(f, addr) is .Some(_) { let id = f.resolve(value); stores.insert(id, (stores.get_cloned(id) ?? 0) + 1) } }
+    }
+    // Clang also copies both fields at once with ldr q0; str q0. The provisional
+    // result in d0 and the packed upper half are not independent uses of the copy.
+    let users = f.users(f.needed(true, true, false))
+    for b in f.blocks {
+        if b.end is .Return { float, .. } && float != ir.NONE {
+            let id = f.resolve(float)
+            if stores.get_cloned(id) is .Some(count) { stores.insert(id, count + 1) }
+        }
+    }
+    let out: Set<u32> = Set.new()
+    for id in stores.keys() { if f.nodes[id].op == .Load && users[id].len() == (stores.get_cloned(id) ?? 0) { out.insert(id) } }
+    out
+}
+
+/// A number stored through x8 at sp may initialize the first field of a result. If the caller
+/// then reads a different word of its frame that it never wrote, the call must supply it.
+/// Restore the address before promoting slots and remember the decision for later lifts.
+priv fn restore_stack_results(mut l: Lifter, uses: Uses) -> Set<u64> {
+    let found: Set<u64> = Set.new()
+    if l.possible_places.is_empty() { return found }
+    // Include saves and locals from other blocks, not just stores made for this call.
+    let written: Set<i64> = Set.new()
+    for b in l.f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            let .Some(at) = frame_offset(l.f, addr) else { continue }
+            let last = at + l.f.node(value).bits.to_i64() / 8 - 1
+            for word in (at >> 3)..=(last >> 3) { written.insert(word) }
+        }
+    }
+    let copies = only_copied(l.f)
+    for b in l.f.blocks {
+        let pending = ir.NONE
+        for s in b.stmts {
+            match s {
+                .Call(id) => pending = if l.possible_places.contains(l.f.node(id).imm) { id } else { ir.NONE }
+                .Asm(_) => pending = ir.NONE
+                .Load(id) if pending != ir.NONE => {
+                    let .Some(at) = frame_offset(l.f, l.f.node(id).a) else { continue }
+                    // A copy of a whole structure also takes the fields that the function has not set.
+                    if at >= 0 || written.contains(at >> 3) || copies.contains(l.f.resolve(id)) { continue }
+                    // Another call could have filled an address-taken local, including a previous result.
+                    let size = l.f.node(id).bits.to_i64() / 8
+                    if is_exposed(uses.escapes, [], at, size) || is_reached(uses.reached, at, size) { continue }
+                    let index = l.f.node(pending).imm
+                    let .Some(place) = l.possible_places.get_cloned(index) else { continue }
+                    if at <= l.f.node(place).imm.to_i64() { continue }
+                    l.f.nodes[pending].a = place
+                    found.insert(l.f.calls[index].addr)
+                    pending = ir.NONE
+                }
+                _ => ()
+            }
+        }
+    }
+    found
+}
+
 priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, tail: bool) -> u32 {
     let c = l.convention
     let known = l.known_calls.get_cloned(addr)
@@ -1948,9 +2014,19 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     // Where the callee is unknown, the address of a structure shows in that nothing else has a use for it.
     let place = ir.NONE
     if c.result_place is .Some(r) {
-        // Without optimization, it is also kept elsewhere. Saying where the result goes does no harm to a call
-        // that has another one.
-        let is_new = l.unread[r] || (w.is_exact && l.has_place && l.f.node(l.read_in(l.block, r)).op == .Frame)
+        // Without optimization, the caller can also save the address elsewhere. But Clang uses x8 as a
+        // copy of sp to store the first number after v0..v7. Letting that address escape as a result
+        // would hide the store from outgoing_arguments on the first lift.
+        let is_new = l.unread[r]
+        if !is_new && w.is_exact && l.has_place {
+            let at = l.read_in(l.block, r)
+            let is_argument = l.stored_number_at_place && call.certain_floats >= c.float_count && l.f.resolve(at) == l.f.resolve(sp)
+            is_new = l.f.node(at).op == .Frame
+            if is_new && is_argument && signature.is_none() && !(callee is .Direct(to) && w.busy.contains(to)) {
+                is_new = l.outgoing.results_at_sp.contains(addr)
+                if !is_new && l.outgoing.written.is_empty() { l.possible_places.insert(l.f.calls.len(), at) }
+            }
+        }
         let is_wanted = if signature is .Some(s) { s.place > 0 } else { is_new && !(callee is .Direct(to) && w.busy.contains(to)) }
         if is_wanted { place = l.read(r) }
     }
