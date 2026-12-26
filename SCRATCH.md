@@ -391,15 +391,17 @@ proves correct behavior. For timing and peak memory, run one input per process.
   starts where entries begin to lead into the function. An entry in the middle of another function counts if the code there
   goes on in this one (`pieces_of`: a rare case that GCC moved away, in a stripped file), or if that is so for another entry in
   the same function. It also counts if a later entry is ours; then the note stays, since more cases do less harm than missing ones. The start of a function speaks for no entry before it.
-  The table ends with the last entry that counts, and has the note if some are left. With any limit, an
+  A table that GCC can have moved starts with the first entry that leads into the function (`first_label`), unless there is a table of functions, or
+  memory that changes, before that. The table ends with the last entry that counts, and has the note if some are left. With any limit, an
   entry of a table of distances may also lead to the start of another function, which the case calls (GCC moves a call
   of `abort` there). A table whose first entry that is not empty is a function belongs to a call, also if that is
   this one, unless some entry leads into the middle of this one. One table ends where another starts, if that
   start is certain (`first_index`): with a check, on x86-64 where the distances count from the table itself, on ARM64 if the
-  code has its address, and in Clang's code for i386
-  (`is_from_clang`), where the instruction that loads the entry has it. In GCC's, an index without a check can count from in
+  code has its address, and in Clang's code for x86
+  (`is_from_clang`: the file names no other compiler, or the function has something that GCC never writes), where the instruction that loads the entry has it. In GCC's, an index of 32 bits that was made smaller before it got 64 has that, too. Any other one without a check can count from in
   front of the first entry, and the table in front of it gets its cases, too (`extra_cases`). On the way to those, what a register
-  had at the start counts as unknown, or it would look like a parameter. If a target of the last round is none any
+  had at the start counts as unknown, or it would look like a parameter, unless something else needs it and it is one anyway. If the other table seems to start in front of the
+  right one (`covered_tables`), no case but the first is certain. Then it counts as unknown only if parameters are on the stack as well. If a target of the last round is none any
   more, no jump keeps what it looked like with that code around it (`pointer_tails`). No range counts that is wider than 65,536, and neither
   does half a word: that is only the width of a type. A store between the check and a reload of the index only counts if
   `ir/alias` says that it can reach the place.
