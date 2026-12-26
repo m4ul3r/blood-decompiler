@@ -14,10 +14,11 @@ priv fn Lifter.words_at(mut l: Lifter, addr: u64, sp: u32) -> u64 {
     // Variables begin where a pointer leads that the call may take.
     let end = std.i64.MAX
     let c = l.convention
+    // Only a `long double` is there before all registers are full.
+    let only_extended = false
     for k in 0..c.int_count {
         let v = l.read(c.ints[k])
-        // There is nothing on the stack before all registers are full.
-        if l.f.node(v).op == .Undef { return 0 }
+        if l.f.node(v).op == .Undef { if c.style != .SystemV { return 0 }; only_extended = true }
         if stack_place(l.convention, l.f, arrays, v) is .Some(at) && at >= start && at < end { end = at }
     }
     let count: u64 = 0
@@ -27,6 +28,13 @@ priv fn Lifter.words_at(mut l: Lifter, addr: u64, sp: u32) -> u64 {
         let at = start + (count * c.bytes()).to_i64()
         if !l.is_left_for(addr, at) { break }
         let is_for_this = l.outgoing.written.contains((addr, at))
+        if only_extended {
+            let place = l.above(sp, count)
+            if !l.outgoing.words.contains((l.block, at)) || !l.holds_extended(place) { break }
+            count += 2
+            computed += 2
+            continue
+        }
         // Then the block can have written the ones after it for another call.
         let is_argument = l.is_filled(at) || (l.outgoing.words.contains((l.block, at)) && (is_plain || is_for_this))
         if !is_argument && is_for_this {
@@ -53,7 +61,8 @@ priv fn Lifter.words_at(mut l: Lifter, addr: u64, sp: u32) -> u64 {
         let v = l.f.node(value)
         if v.op != .Input { computed += 1 }
         let size = l.outgoing.written.get_cloned((addr, at)) ?? (l.outgoing.words.get_cloned((l.block, at)) ?? 1)
-        count += if size.to_u64() > c.bytes() && c.is_narrow() { 2 } else { 1 }
+        // A `long double` takes two words, and three of 32 bits.
+        count += std.num.max((size.to_u64() + c.bytes() - 1) / c.bytes(), 1)
     }
     // Pushing whatever is in some register is a short way to align the stack.
     if count == 1 && computed == 0 { 0 } else { count }
@@ -219,6 +228,24 @@ priv fn Lifter.wide_argument(mut l: Lifter, sp: u32, n: u32) -> u32 {
     l.f.float_words(128, low, high)
 }
 
+/// Whether this block has put a `long double` at `place` on the stack last, as a whole or by copying both words of one
+/// that the x87 unit has stored elsewhere.
+priv fn Lifter.holds_extended(l: Lifter, place: u32) -> bool {
+    let stmts: view Vec<ir.Stmt> = l.f.blocks[l.block].stmts
+    let at = l.f.resolve(place)
+    let is_moved = false
+    for back in 0..stmts.len() {
+        let .Store { addr, value } = stmts[stmts.len() - 1 - back] else { continue }
+        if l.f.resolve(addr) != at { continue }
+        let v = l.f.node(value)
+        if v.bits == 80 { return true }
+        if is_moved || v.op != .Load { return false }
+        at = l.f.resolve(v.a)
+        is_moved = true
+    }
+    false
+}
+
 /// How many words in a row a call may leave as they are among the ones it passes on the stack.
 const MOST_UNSET: u64 = 8
 
@@ -353,6 +380,10 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
     // A structure of two words goes there when only one register is left, and takes that one away as well.
     let is_split = is_set && call.args.len() + numbers + 1 == c.int_count && call.certain + 1 >= c.int_count && l.outgoing.words.contains((l.block, start + (k + 1).to_i64() * word))
     if is_split { call.args.push(l.f.undef(c.word)) }
+    // Without optimization, Clang copies a `long double` to its place through a register that has its address. The register
+    // does not hold an argument, but it looks as if the place was a variable.
+    let is_through_copy = false
+    if c.style == .SystemV && !is_open { for r in c.ints { if !unread[r] && l.f.resolve(l.read(r)) == l.f.resolve(sp) { is_through_copy = l.holds_extended(sp) } } }
     let ints_full = call.args.len() + numbers >= c.int_count && (call.certain + numbers >= c.int_count || is_set || handed > k)
     if ints_full && call.certain + numbers < c.int_count { call.certain = c.int_count - numbers }
     // The registers for numbers that are certain to be in use. What comes after them on the stack does not make the
@@ -366,13 +397,36 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
         let is_left = l.is_left_for(call.addr, at)
         let Some(size) = if is_left { l.outgoing_size(call.addr, from, at) } else { Option<u8>.None } else {
             // Next to the other words, it is one of them. One too many does no harm, and one too few does.
-            let is_doubtful = is_left && (k > first || is_beyond) && l.outgoing.doubtful.contains((l.block, at))
+            let is_doubtful = is_left && (k > first || is_beyond || (is_through_copy && k == 0)) && l.outgoing.doubtful.contains((l.block, at))
+            if !ints_full && is_through_copy && is_doubtful && l.outgoing.doubtful.contains((l.block, at + word)) {
+                let place = l.above(sp, k)
+                let low = l.load(place, 64)
+                let above = l.above(sp, k + 1)
+                let high = l.load(above, 64)
+                call.floats.push(l.f.intern(ir.Node { op: .FloatWords, bits: 80, a: l.f.resolve(low), b: l.f.resolve(high), c: ir.NONE, imm: 0 }))
+                call.on_stack.push(true)
+                call.certain_floats = call.floats.len()
+                k += 2
+                continue
+            }
             if ints_full && (is_doubtful || l.passes_copy(w, is_beyond, at)) {
                 let place = l.above(sp, k)
                 call.args.push(l.load(place, c.word))
                 call.on_stack.push(false)
                 call.certain += 1
                 k += 1
+                continue
+            }
+            // A `long double` is there without that. See `Lifter.call_to`.
+            if !ints_full && c.style == .SystemV && l.left_on_stack(call.addr) > 0 && k + 1 < handed && k % 2 == 0 {
+                let place = l.above(sp, k)
+                let low = l.load(place, 64)
+                let above = l.above(sp, k + 1)
+                let high = l.load(above, 64)
+                call.floats.push(l.f.intern(ir.Node { op: .FloatWords, bits: 80, a: l.f.resolve(low), b: l.f.resolve(high), c: ir.NONE, imm: 0 }))
+                call.on_stack.push(true)
+                call.certain_floats = call.floats.len()
+                k += 2
                 continue
             }
             if ints_full && k < handed {
@@ -1028,6 +1082,7 @@ pub fn Lifter.call_to(mut l: Lifter, w: World, addr: u64, target: ir.Callee, tai
 priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, tail: bool) -> u32 {
     let c = l.convention
     let known = l.known_calls.get_cloned(addr)
+    l.leave_control()
     let callee = if target is .Pointer(_) && known is .Some(k) { ir.Callee.Direct(k.callee) } else if target is .Direct(to) { l.behind_jump(w, to) } else { target }
     if !w.is_exact && c.style == .Aapcs32 && callee is .Direct(to) && w.name_of(to) is .Some(name) {
         if abi.long_division(name) is .Some(signed) && l.arm_divmod(signed) is .Some(q) { return q }
@@ -1117,6 +1172,8 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     if tail && call.args.len() >= c.int_count && !(signature is .Some(s) && !s.open) { l.hands_over = true }
     let unread = l.unread
     call.words = l.words_at(addr, sp)
+    // A jump leaves the words where they are. What returns a `long double` often takes one, too, and always from there.
+    if tail && c.style == .SystemV && handed > call.words && (l.left_on_stack(addr) > 0 || (signature is .Some(s) && s.result == .Extended)) { call.words = handed }
     l.unread = unread
     // A function that is still being analyzed passes itself nothing yet: `World.learn` comes back
     // with the parameters it uses otherwise.
@@ -1164,11 +1221,18 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
         }
     }
     l.height = 0
-    if (result == .Extended && l.convention.extended == 80) || (c.style == .Cdecl && result.is_float()) || l.leaves_extended(addr) {
+    let is_extended = result == .Extended && l.convention.extended == 80
+    let left = l.left_on_stack(addr)
+    l.f.calls[index].extended = std.num.max(left, if !is_extended { 0i64 } else if signature is .Some(s) && s.pair { 2 } else { 1 }).to_u8()
+    // If no caller shows what is there, nothing does.
+    if tail && left > 0 && signature is .None && c.style == .SystemV && l.f.calls[index].on_stack.is_empty() { l.hidden_arguments.push(addr) }
+    if is_extended || (c.style == .Cdecl && result.is_float()) || left > 0 {
         let bits = if c.style == .Cdecl && result.is_float() { result.bits() } else { 80u8 }
         let value = l.f.intern(ir.Node { op: .CallExtra, bits, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: index | ir.EXTRA_FLOAT })
         let extended = if bits == 80 { value } else { l.f.un(.FloatCast, 80, value) }
-        l.start_with(extended)
+        // The other part of a `_Complex long double`.
+        let second = if l.f.calls[index].extended > 1 { l.f.intern(ir.Node { op: .CallExtra, bits: 80, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: index | ir.EXTRA_SECOND_FLOAT }) } else { ir.NONE }
+        l.start_with(extended, second)
         // On 32-bit x86, a function with a number for its result has nothing in the registers for words. For one that is not
         // known, only this shows it.
         if c.style == .Cdecl && signature is .None { for r in [c.result, c.high] { l.write(r, l.f.left_in(r, c.word, index)) } }
@@ -1218,7 +1282,8 @@ priv fn Lifter.after_call(mut l: Lifter, w: World, index: u64, call_node: u32, k
     }
     for r in registers_of(c) {
         if r < FLAGS || (r < XMM_HIGH && c.preserves_half((r - XMM_LOW).to_u64())) || kept.contains(r) { continue }
-        let is_number = r < XMM_HIGH && (r - XMM_LOW < count || (r == XMM_LOW + 1 && !from_prototype))
+        // Results on the register stack of the x87 unit leave these alone.
+        let is_number = result != .Extended && r < XMM_HIGH && (r - XMM_LOW < count || (r == XMM_LOW + 1 && !from_prototype))
         let value = if r == XMM_LOW && result == .Extended {
             // A `long double` arrives in another place.
             l.f.left_in(r, 64, index)

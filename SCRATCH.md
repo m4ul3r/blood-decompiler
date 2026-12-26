@@ -74,7 +74,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `inside` (calls into a function's own middle, on x86); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records`, `alike` and `propagate` (structures, which values of a function lead to the same one, and which functions share them), `aggregates` (structures by value on ARM32), `tables` (addresses that are more than those of texts), `texts` (parameters that are texts up to the zero), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `stackargs.c` what calls pass on the stack, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `noreturn.c` functions of the program that are called `err` or `error`, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
+| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `stackargs.c` what calls pass on the stack, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `noreturn.c` functions of the program that are called `err` or `error`, `x87.c` what calls and returns leave on the x87 register stack, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
 | `tools/` | The checks below |
 
 ## Checks
@@ -128,7 +128,8 @@ not). Only the second kind is a bug to chase. A gap excuses nothing in the funct
 function is right with the original ones, it counts as WRONG. Functions that could not be compared are left out,
 with their names. `--seed` stands for other generated functions and for other inputs of all functions. `--builds`
 takes other compilers and options, for example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
-Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no model.
+Four failures are expected there: `jnl`, `scalbl`, `dsqrtl` and `fsqrtl` use x87 in ways that have no model. They have to stop, not to give another number.
+It calls the functions that take a `_Complex long double` through a small C program, since Python cannot.
 
 What these do not cover: `--random` makes functions of integers and one array, without calls, floating point,
 structures, `while` or an early `return`. Two buffers can be equal but never overlap, and a count `n` is 24 at most.
@@ -459,6 +460,26 @@ proves correct behavior. For timing and peak memory, run one input per process.
   five times. `Image.far_jumps` has the jumps.
 - The x87 register stack is resolved while lifting, so `st(i)` is an ordinary variable. The control
   word is followed through loops; where it stays unknown, the instruction has no model.
+- The x87 register stack is empty at every call. So what the code after a call uses and has not loaded itself,
+  the call left there (`World.follow_stack`): where an instruction takes more than there is, where two ways to the
+  same place have different heights, and where one return has less than another. Two values at a return are the
+  parts of a `_Complex long double`, real part in `st(0)`. Only System V on x86-64 returns anything like that, so
+  elsewhere a second value still loses the stack. If something was there before the call, it can still be there, so
+  then nothing shows what the call left.
+- How many values a function returns there is up to its own code. What a caller seems to need is a guess
+  (`World.stack_results`): it only counts if every return just passes on what a call left (`World.passed_on`), or if the
+  stack is lost, and never against a caller that calculates with `rax` or `xmm0`. For imports, that is the same.
+  `World.stack_limits` tells the functions in between where a guess turned out wrong. A value that a callee does not leave
+  is `UNDEFINED`, with a note.
+- `ir.Call.extended` says how many values come off that stack again. The type of a call through a pointer and that of an
+  import have to have as many, even if nothing uses them: otherwise the stack is full after eight calls.
+- What rounds asks how the unit rounds (`Lifter.rounding`): also `fst` to 4 and 8 bytes and `fsqrt`, which depends on the
+  precision as well (`x87_sqrt`). A direction that is only there for a conversion is left out. If a call or a return gets to see it,
+  the output sets it (`Lifter.hides_control`).
+- A control word that `fldcw` loads from a place on the stack which is no variable is the one that the same block
+  stored there (`Lifter.stored_before`). An `fldcw` without a model stops the program, so behind it the word
+  counts as the one that the function started with. Otherwise one that was only set for a conversion would
+  spread to all the code that comes after.
 - `abi.Convention` says how the machines differ: registers, what calls keep, where arguments go. Code
   that asks for the machine itself is rare outside `lift/arm64*`, `arm64/` and `cfg/arm64`.
 - `ldxr` and `stxr` have no counterpart in C. `stxr` is a compare-and-swap with the value that the last
@@ -690,8 +711,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   them, they count as code. `.gcc_except_table` and `.ARM.extab` count as constants of the program.
 - No model for AVX-512, SHA-512, most of MMX, shadow stacks, `lahf`, `rcl`/`rcr` by `cl`, `fptan`,
   `fsincos` and BCD.
-- `_Complex long double` results (two x87 values), and structures by value with more than 16 bytes
-  that callers copy with AVX (they print a note).
+- Structures by value with more than 16 bytes that callers copy with AVX (they print a note).
+- x87: no model for arithmetic while the unit rounds another way than to the nearest number (the functions of
+  the math library that narrow a result, like `faddl` and `dsqrtl`), and none for a control word that another block
+  put in a place on the stack which the function also uses for something else (`jnl`, `ynl`). `fnclex` does nothing, so what `fnstsw`
+  reads after it can be older. `__scalbl_finite` pops from an empty register stack on one path, which loses it. Nothing keeps
+  calculations in order with a call that sets the direction of rounding, like `fesetround`, and there is no note.
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
   `cpy`/`set`, `crc32`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
