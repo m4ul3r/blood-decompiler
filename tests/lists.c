@@ -64,6 +64,12 @@ APART int64_t behind_a_gap(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e
 //@ i64 t_behind_a_gap i64 i64
 int64_t t_behind_a_gap(int64_t x, int64_t y) { return behind_a_gap(1, 2, 3, 4, 5, 6, 7, (__int128)y << 64 | (uint64_t)x); }
 #endif
+#ifdef __x86_64__
+struct __attribute__((aligned(32))) four_words { int64_t a, b, c, d; };
+APART int64_t takes_four(int n, ...) { va_list l; va_start(l, n); int64_t k = va_arg(l, int64_t); struct four_words v = va_arg(l, struct four_words); va_end(l); return v.a * 7 + v.b * 5 + v.c * 3 + v.d + n * k; }
+//@ i64 t_takes_four i64 i32
+int64_t t_takes_four(int64_t x, int y) { struct four_words v = {x, 2, y, 4}; return takes_four(y, x, v) + 1; }
+#endif
 //@only arm64
 #ifdef __aarch64__
 APART double after_number(double x, ...) { va_list l; va_start(l, x); double v = va_arg(l, double); va_end(l); return v * 3 - x; }
