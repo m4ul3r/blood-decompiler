@@ -48,3 +48,52 @@ APART double after_two_numbers(double x, double y, int n, ...) { va_list l; va_s
 double t_many_numbers(int x, int y) { return many_numbers(1, x, 3, 4, y, 10, 1.5, (double)x, 3.5, (double)y, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5); }
 //@ f64 t_after_two_numbers i32 i32
 double t_after_two_numbers(int x, int y) { return after_two_numbers(x, y, x & 1, y * 0.5); }
+#ifdef __x86_64__
+APART double all_quads(int n, ...) { va_list l; __float128 s = 0; va_start(l, n); for (int i = 0; i < n; i++) s = s * 2 + va_arg(l, __float128); va_end(l); return (double)s; }
+//@ f64 t_all_quads i32 i32
+double t_all_quads(int x, int y) { __float128 v = x; return all_quads(3, v + 1, v, (__float128)y); }
+#endif
+#ifdef __x86_64__
+struct __attribute__((aligned(16))) three_words { int64_t a, b, c; };
+APART int64_t takes_three(int n, ...) { va_list l; va_start(l, n); struct three_words v = va_arg(l, struct three_words); va_end(l); return v.a * 5 + v.b * 3 + v.c + n; }
+//@ i64 t_takes_three i64 i32
+int64_t t_takes_three(int64_t x, int y) { struct three_words v = {x, 5, y}; return takes_three(y, v) + 1; }
+#endif
+#ifdef __x86_64__
+APART int64_t behind_a_gap(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, ...) { va_list l; va_start(l, g); __int128 v = va_arg(l, __int128); va_end(l); return (int64_t)(v >> 64) * 3 + (int64_t)v + a + b + c + d + e + f + g; }
+//@ i64 t_behind_a_gap i64 i64
+int64_t t_behind_a_gap(int64_t x, int64_t y) { return behind_a_gap(1, 2, 3, 4, 5, 6, 7, (__int128)y << 64 | (uint64_t)x); }
+#endif
+#ifdef __x86_64__
+struct __attribute__((aligned(32))) four_words { int64_t a, b, c, d; };
+APART int64_t takes_four(int n, ...) { va_list l; va_start(l, n); int64_t k = va_arg(l, int64_t); struct four_words v = va_arg(l, struct four_words); va_end(l); return v.a * 7 + v.b * 5 + v.c * 3 + v.d + n * k; }
+//@ i64 t_takes_four i64 i32
+int64_t t_takes_four(int64_t x, int y) { struct four_words v = {x, 2, y, 4}; return takes_four(y, x, v) + 1; }
+#endif
+APART double all_named(int64_t i, int64_t j, int64_t k, int64_t l, int64_t m, int64_t n, int64_t o, int64_t p, double a, double b, double c, double d, double e, double f, double g, double h, ...) { va_list r; va_start(r, h); double v = va_arg(r, double); va_end(r); return i + j * 2 + k + l * 3 + m + n + o * 5 + p + a + b * 2 + c * 3 + d * 5 + e * 7 + f * 9 + g * 11 + h * 13 + v * 17; }
+//@ f64 t_all_named i32 i32
+double t_all_named(int x, int y) { return all_named(1, x, 3, y, 5, 6, x, 8, x, y, 1.5, x, 2.5, y, 3.5, x, (double)y); }
+//@only arm64
+#ifdef __aarch64__
+APART double after_number(double x, ...) { va_list l; va_start(l, x); double v = va_arg(l, double); va_end(l); return v * 3 - x; }
+APART double after_both(double x, int n, ...) { va_list l; va_start(l, n); double s = x; for (int i = 0; i < n; i++) s = s * 2 + va_arg(l, double); s += va_arg(l, int64_t); va_end(l); return s; }
+//@ f64 t_after_number i32 i32
+double t_after_number(int x, int y) { return after_number(x, (double)y); }
+//@ f64 t_after_both i32 i32
+double t_after_both(int x, int y) { return after_both(x, 2, (double)y, 1.5, (int64_t)x - y); }
+#endif
+#ifdef __aarch64__
+APART int64_t all_wide(int n, ...) { va_list l; va_start(l, n); __int128 s = 0; for (int i = 0; i < n; i++) s = s * 3 + va_arg(l, __int128); va_end(l); return (int64_t)(s >> 64) * 5 + (int64_t)s; }
+//@ i64 t_all_wide i64 i64
+int64_t t_all_wide(int64_t x, int64_t y) { return all_wide(5, (__int128)x << 64 | (uint64_t)y, (__int128)y, (__int128)5, (__int128)x * y, (__int128)7); }
+#endif
+#ifdef __aarch64__
+APART double row_of_numbers(int n, double a, double b, double c, ...) { va_list l; va_start(l, c); double s = n + a * 3 + b * 5 + c; s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); va_end(l); return s; }
+//@ f64 t_row_of_numbers i32 i32
+double t_row_of_numbers(int x, int y) { return row_of_numbers(x, y, 1.5, x, (double)y, 2.5, (double)x, 3.5, 4.5, (double)y, 5.5, (double)x); }
+#endif
+#ifdef __aarch64__
+APART double unread_name(int n, ...) { va_list l; va_start(l, n); double v = va_arg(l, double), w = va_arg(l, double); va_end(l); return v * 5 + w; }
+//@ f64 t_unread_name i32 i32
+double t_unread_name(int x, int y) { return unread_name(3, (double)((long double)x + y), 1.5); }
+#endif
