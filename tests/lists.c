@@ -48,3 +48,8 @@ APART double after_two_numbers(double x, double y, int n, ...) { va_list l; va_s
 double t_many_numbers(int x, int y) { return many_numbers(1, x, 3, 4, y, 10, 1.5, (double)x, 3.5, (double)y, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5); }
 //@ f64 t_after_two_numbers i32 i32
 double t_after_two_numbers(int x, int y) { return after_two_numbers(x, y, x & 1, y * 0.5); }
+#ifdef __x86_64__
+APART double all_quads(int n, ...) { va_list l; __float128 s = 0; va_start(l, n); for (int i = 0; i < n; i++) s = s * 2 + va_arg(l, __float128); va_end(l); return (double)s; }
+//@ f64 t_all_quads i32 i32
+double t_all_quads(int x, int y) { __float128 v = x; return all_quads(3, v + 1, v, (__float128)y); }
+#endif
