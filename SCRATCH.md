@@ -1087,7 +1087,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   register and the last one reads it. A query by name checks up to four more callers, each at most 8,192 bytes.
   When a pointer to a pair of `long` fields becomes two words, the loads of consecutive fields must agree with
   the words that the callee uses. Unrelated memory accesses and calls with declared integer parameters are
-  fine. If either word contributes to an address or the callee calls an unknown function, keep the pointer.
+  fine, and so is a field as an index into an array of larger elements. If either word is a part of an address
+  otherwise, or the callee calls an unknown function, keep the pointer.
   A `double` beside the record or a caller with the fields already in registers can still leave a wrong pointer
   without a note. A `double` replacing an unused `float` in the same register needs a
   caller that has set the whole number and a calculation with it in the callee; the pointer itself is no longer
