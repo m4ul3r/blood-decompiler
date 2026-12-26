@@ -536,6 +536,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   with the names of its callees (`World.find_late_calls`), or the call would only pass what is in registers.
 - Under O32 a result is in `v0` or in `$f0`, never in both. Clang leaves the global pointer or an unused zero in `v0`, so
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
+- With the bytes the other way round, the first word of a result is the upper half of 64 bits, and alone would be another number. So output
+  for reading shows both if the first was made with the second one: its sign, or a sum with what that carries over (`leaves_upper`).
 - What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
   drop the argument, and nothing there would say so. System calls are left out: how many arguments they have depends on the
   number, so callers of functions such as `munmap` in a static program still drop them.
