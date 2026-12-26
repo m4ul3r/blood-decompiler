@@ -557,7 +557,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Coprocessor 1 of MIPS32 has 32 registers of 32 bits under O32. A number of 64 bits is in an even one and the
   next, so the pair is one variable, as a `d` register of 32-bit ARM is (`Lifter.d`, `Lifter.s`). That also fits code
   for any size of register (`-mfpxx`), which reaches the upper half with `mthc1` or through memory. Code for
-  registers of 64 bits (`-mfp64`, as `.MIPS.abiflags` says) uses the odd ones on their own, and has no model.
+  registers of 64 bits (`-mfp64`, as `.MIPS.abiflags` says) uses the odd ones on their own, and has no model. Nothing
+  shows that in a function which only hands on a number, so there is a message for the whole file (`elf.has_other_floats`).
 - Under O32 the first two arguments are in `$f12` and `$f14` if they are numbers, and stand for the words that they
   would take in `a0` to `a3`. So a signature lists them first, and the general registers count from the word after
   them (`Taken.leads`, `number_places`). A call without a prototype cannot pass both `$f12` and `a0`: what the block
@@ -579,7 +580,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`drop_endings`). Behind a call, the global pointer counts as unchanged (`Lifter.mips_invoke`): GCC puts the calls that never come back
   in a row, and without it each would only have a name once the one before it ends its block. Without optimization, the
   global pointer is loaded from the stack before each use. Nothing but the function itself may change that place, so
-  all loads find it (`Lifter.restore_global_pointer`).
+  all loads find it (`Lifter.restore_global_pointer`). Where a call goes can show only then, so the function is lifted once more
+  with the names of its callees (`World.find_late_calls`), or the call would only pass what is in registers.
 - Under O32 a result is in `v0` or in `$f0`, never in both. Clang leaves the global pointer or an unused zero in `v0`, so
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
 - What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
@@ -660,6 +662,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   first object (`start_at_objects`), so the list starts at `p`, and with `(p + 15) & ~7` at `p + 8`. Output that rounds an address on the
   stack needs memory that is as aligned as the stack was (`Lifter.rounds_address`, `masks_stack`). If all of its values have 64 bits and it would start in `r1`
   or `r3`, that register is a hole (`skips_first_word`, `Signature.ignored`), and calls show it as `UNDEFINED`.
+- What a function reads from its list before a loop looks like a parameter with a name once its variables are out of memory. In output
+  that leaves them in memory, the list has to start where they lead to there, which only the first form of the function shows
+  (`written_list` in `World.lift`). The other form still knows more about which registers nobody reads (`Lifted.before_list`).
+  That form has the address of any parameter in memory, so a list there has to be walked on in its variable, as `va_arg` does, and nothing
+  from there on may be used by itself. The signature keeps how many words the function reads before the loop (`Signature.reads`), as the least
+  that a call passes. When it is printed, the signature says where the list starts, and what saved a register before that stays.
+  On 32-bit ARM, nothing may be done with a number from `d0` to `d7` either, also if it is only stored or handed on (`gets_numbers`).
 - Clang at `-O0` stores through a copy of the stack pointer what a call gets on the stack, and keeps that copy in a place that it never reads. `stack_uses` leaves that
   store out only if the address is exactly where the words for a call begin and the place is above it: a call that has such words cannot get their own address as an argument, but any other address in an unread place may be one.
 - On i386, MIPS32 and Windows x64, all arguments are in a row as well (`Convention.is_in_a_row`), but the address of one
@@ -685,7 +694,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Where a function hands on its last named argument together with that list, the former counts as a format, but only if the
   function that gets them can read one (`World.reads_format`): it compares a character with `%` or has one looked for, or it
   hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
-  finished function (`World.find_formats`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
+  finished function (`World.find_late_calls`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
   guess: nothing says how many words it takes. So such calls can still show words that are no arguments.
 - What a call left in a register is no result if it only fills the stack before another call for i386, or the rest of a
   register of which a part is new (`World.is_used_here`).
@@ -938,9 +947,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the thread is (`errno` inside a C library, or in a static program). A half of `lwl` and `lwr` whose other half is
   in another block, or behind a store that may be the same memory, has none either. `decompile` and `fragments`
   show `*(uint32_t *)` for such a word, which a compiler for MIPS would load with `lw`, and say so.
-- On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in the
-  libraries of Windows, a `long double` is a `double` (`Image.has_short_doubles`). A format that only
-  shows once the whole function is lifted has the function lifted again, since it says how many words each argument has.
+- On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in
+  the Microsoft C runtime, a `long double` is a `double`. On 64-bit Windows, MinGW's own `printf` family instead takes
+  the address of an extended-precision copy for `%Lf`. A format that only shows once the whole function is lifted has
+  the function lifted again, since it says how many words each argument has.
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
   pointer, the code around the call tells whether four bytes are gone: the stack pointer is a multiple of 16 before the
