@@ -97,6 +97,7 @@ tools/compare_objdump.py target/bloodcomp FILE...               # disassembly ag
 tools/functions.py target/bloodcomp PROGRAM...                  # strips programs with symbols, counts functions found, missed and made up
 tools/roundtrip.py target/bloodcomp tests/*.c                   # decompile, recompile, compare behavior
 tools/roundtrip.py --readable target/bloodcomp tests/*.c        # the same for `fragments`, also with --arch arm64
+tools/roundtrip.py --readable --rebuild clang target/bloodcomp tests/*.c   # shows text whose order C leaves open, where GCC happens to be right
 tools/roundtrip.py --random 150 --seed 1 target/bloodcomp       # the same on generated functions
 tools/roundtrip.py --interfaces 200 --seed 1 target/bloodcomp   # functions that hand each other small structures
 tools/instructions.py > i.c && tools/roundtrip.py --partial target/bloodcomp i.c   # every vector instruction (--integer: the others)
@@ -152,7 +153,8 @@ It calls the functions that take a `_Complex long double` through a small C prog
 
 A function whose text returns nothing, or only a part, is WRONG even if the result is still in its register: every
 rebuilt function overwrites the registers for results at its end, and then loads what its own type says
-(`tools/forget_registers.c`). A line `//@lost NAME ARCH BUILDS` in a test source names a function that is known to lose its
+(`tools/forget_registers.c`). A result of 64 bits that shows as an `int32_t` has to be right in
+the register, and also as a caller in C gets it, with the sign in the upper half. A line `//@lost NAME ARCH BUILDS` in a test source names a function that is known to lose its
 result in the builds that match. That is no failure as long as everything else is right, and it becomes one as soon as the
 result is there, so that the line goes away with the fault. `--readable` counts such a function as WRONG. A structure that comes back in
 memory is not covered: what the original wrote there can still be on the stack.
@@ -476,6 +478,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the ways to a jump are missing, and its range is too small. Without that, an interpreter with a jump at the end of each
   instruction has a `switch` of all instructions in each of them. A shared jump that has lost its index, or reads two tables
   then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump.
+- A library or a PIE for i386 that was compiled without `-fPIC` has addresses in its instructions, which the loader puts in
+  (`Image.apply_to_code`). The image has them as well from the start, so that calls lead to where they do in memory. A number
+  is an address if it is at such a place (`Relocations.in_code`), and the offset of a variable of threads is a load from the
+  place itself, which prints as `thread_offset`. Whatever else the loader changes there is noted (`other_changes`).
 - i386: `call` of the next instruction with a `pop` right behind it sets the register and leaves the stack alone,
   since nothing keeps what is below the stack pointer. It asks for an address only if the code behind it takes that off the
   stack again, or if no function is known to start there: compilers for size also put a function right behind the call of it
@@ -569,6 +575,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that asks for the machine itself is rare outside `lift/arm64*`, `arm64/` and `cfg/arm64`.
 - `ldxr` and `stxr` have no counterpart in C. `stxr` is a compare-and-swap with the value that the last
   `ldxr` loaded, which differs only if another thread changes the value and then puts it back.
+- On x86-64, `al` is the number of vector registers that a call uses, if the callee takes a list or has no prototype where
+  it is called. If the code sets it to more than zero and nobody knows the callee (`ir.Call.vectors`), that many numbers
+  are arguments, also if the function did not touch them, and through a pointer the type ends in `...`, so that the
+  compiler sets `al` again. Zero says nothing: GCC also clears `eax` after it has stored the stack guard. Neither does a
+  value that was popped, which is a short way to move the stack pointer.
 - On ARM64, a vector register is a number, the lower half of one with 128 bits, or eight bytes. It
   counts as a whole one if a function made both halves or uses both, not if it passes them on:
   functions that call each other in circles would convince each other.
