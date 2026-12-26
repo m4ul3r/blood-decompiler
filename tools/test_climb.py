@@ -28,6 +28,8 @@ int answer(int x) { return x + STEP; }
 int other(int x) { return x + 2; }
 """)
         self.trials = roundtrip.Trials(4, 1, roundtrip.Native.nan)
+        self.target = roundtrip.Native()
+        self.target.prepare(None, str(self.root), {}, self.trials)
         self.specs = roundtrip.read_specs(str(self.source), "x86-64")[0]
         self.good = self.tool("good", "return ADD(a1);")
 
@@ -68,7 +70,7 @@ EOF
     def compare(self, tool, compiler="gcc"):
         path = str(self.root / "original.so")
         label, (new, old) = climb.measure(dict(label="sample", source=str(self.source), specs=self.specs, path=path,
-            debug=path + ".dbg", build=compiler + " -O0", target=roundtrip.Native(), trials=self.trials,
+            debug=path + ".dbg", build=compiler + " -O0", target=self.target, trials=self.trials,
             sources=climb.Sources([]), graphs=False, tools=[tool, self.good]))
         new, old = {label: new}, {label: old}
         changed = climb.changes(new, old)
@@ -83,7 +85,7 @@ EOF
 
     def test_whole_definition_not_named_output(self):
         bad = self.tool("bad", "return ADD(a1) + 2;")
-        counts, _, _ = roundtrip.check_readable(roundtrip.Native(), bad, str(self.source), self.specs, "gcc -O0", self.trials, str(self.root), False)
+        counts, _, _ = roundtrip.check_readable(self.target, bad, str(self.source), self.specs, "gcc -O0", self.trials, str(self.root), False)
         self.assertEqual(counts["same"], 1)
         run, new, old, changed, failures = self.compare(bad)
         self.assertEqual((old["clean"], old["verified_clean"], old["static_clean"]), (2, 1, 1))
@@ -135,7 +137,7 @@ EOF
     def test_cli_keeps_distinct_builds_and_ignores_stale_report(self):
         # Give the CLI its own one-file tests/ tree, plus two pairs whose last two path components match.
         (self.root / "tools").mkdir()
-        for script in ("climb.py", "roundtrip.py", "check_types.py"):
+        for script in ("climb.py", "roundtrip.py", "check_types.py", "forget_registers.c"):
             (self.root / "tools" / script).symlink_to(Path(climb.__file__).parent / script)
         pairs = []
         for machine in ("a", "b"):
