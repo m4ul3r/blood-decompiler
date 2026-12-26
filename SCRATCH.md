@@ -554,12 +554,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   also show less, where it finds uses of a record that do not fit together.
 - Callers and what else they call are witnesses (`World.witnesses`): nothing prints them, and what the signature of a
   witness leaves out is no evidence. If it calls something that nobody analyzed, it may take more than it shows, keep
-  more registers or never return (`World.is_partial`). So a call of it can have further arguments, and what seems to get
-  lost there does not limit the parameters of others. If it may take the result of the function in question from the
-  register where that has left it, and what this returns depends on that, the witness is analyzed with all that it leads
-  to after all (`World.open_results`): neither "used" nor "unused" would be safe. On i386, that is so for any call, since
-  a compiler can choose `eax` for an argument, and nothing guesses that. So is one that a function in question
-  turns out to call.
+  more registers or never return (`World.is_partial`). So a call of it can have further arguments. Wherever the answer
+  would depend on what is not known there, the witness is analyzed with all that it leads to after all, since neither
+  "yes" nor "no" would be safe. It may take the result of the function in question, its second word or its upper half
+  from the register where that has left it (`World.open_results`), or lose a register whose content would otherwise be a
+  further parameter (`World.open_limits`). On i386, the former is so for any call, since a compiler can choose `eax` and
+  `edx` for arguments, and nothing guesses that. A value that was moved into an argument register is there for the call,
+  with all bits that were moved. A witness that a function in question turns out to call is analyzed like that, too.
 - What one caller passes says nothing about the others, and neither does what it does with a result. A parameter only
   becomes a structure of the C library if all analyzed callers agree, and a result only if the function itself shows
   it. What one caller finds out stays with its call (`HERE` in `emit/prototypes`). Calls to itself do not count.
