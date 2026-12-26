@@ -220,6 +220,40 @@ int incorrect(int x) { return getpid() + x; }
         self.check_binding(roundtrip.TARGETS["arm64"]())
 
 
+class LoadingTests(unittest.TestCase):
+    # Room for such variables runs out after a few libraries that one process loads.
+    THREAD = '__thread char room[%d] __attribute__((tls_model("initial-exec")));\nint f(int x) {\n    room[1] = x;\n    return room[1] + x;\n}\n'
+
+    def test_many_libraries_with_thread_variables(self):
+        target, trials = roundtrip.Native(), roundtrip.Trials(2, 1, roundtrip.Native.nan)
+        spec = ("f", "i32", ["i32"])
+        with tempfile.TemporaryDirectory() as work:
+            source, library = Path(work) / "f.c", Path(work) / "f.so"
+            source.write_text(self.THREAD % 400)
+            subprocess.run(["gcc", "-shared", "-fPIC", "-o", library, source], check=True)
+            for k in range(16):
+                pair = [shutil.copy(library, f"{work}/{version}{k}.so") for version in ("original", "rebuilt")]
+                if k % 2:
+                    self.assertEqual(target.compare_one(*pair, spec, None, trials), "")
+                else:
+                    self.assertEqual(target.compare(None, *pair, [spec], {}, trials, {}), ({"f": ""}, {"calls": 4, "skipped": 0}))
+
+    def test_a_library_that_does_not_load_is_an_error_of_the_run(self):
+        for arch in ("x86-64", "i386"):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as folder:
+                place = Path(folder)
+                (place / "made").mkdir()
+                (place / "f.c").write_text("//@ i32 f i32\nint f(int x) { return 2 * x; }\n//@ i32 g i32\nint g(int x) { return x; }\n")
+                (place / "made/f.c").write_text(self.THREAD % (1 << 24) + "int g(int x) {\n    return x;\n}\n")
+                (place / "good.c").write_text("//@ i32 h i32\nint h(int x) { return x; }\n")
+                done = subprocess.run([sys.executable, roundtrip.__file__, "--tool-is-source", "--arch", arch, "--builds", "gcc -O1", "--trials", "4",
+                                       "--report", place / "report", place / "made", place / "f.c", place / "good.c"], capture_output=True, text=True)
+                self.assertEqual(done.returncode, 1)
+                self.assertRegex(done.stdout, r"total +1 same +0 partial +0 WRONG")
+                self.assertRegex(done.stderr, r"\Aerror: \[gcc -O1, f\.c\] was not compared: the rebuilt library does not load: .*\n\Z")
+                self.assertFalse((place / "report").exists())
+
+
 class ThumbTests(unittest.TestCase):
     def execute(self, program, results=None):
         # Exercise real pipe contents and exit statuses without a cross compiler or QEMU.

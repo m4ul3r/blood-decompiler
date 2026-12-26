@@ -28,6 +28,7 @@ import json
 import math
 import mmap
 import os
+import pickle
 import random
 import re
 import shutil
@@ -468,6 +469,40 @@ class Unusable(Exception):
     """Says why there is nothing to compare with for a whole build."""
 
 
+class Broken(Exception):
+    """Says why this program could not compare, which tells nothing about the decompiled code. The run fails."""
+
+
+def in_own_process(work, *arguments):
+    """What `work` returns. What it loads is gone afterwards. That matters for libraries whose thread variables have a
+    fixed distance from the thread pointer: a process has little room for those that it loads late, and `dlclose` does
+    not always give it back."""
+    # Not a pipe, which a process that some tested function has left behind would keep open.
+    with tempfile.TemporaryFile() as answer:
+        child = os.fork()
+        if child == 0:
+            # Whatever happens, the child ends here, as in `attempt`.
+            status = 1
+            try:
+                try:
+                    said = work(*arguments), None
+                except Exception as problem:
+                    said = None, problem
+                answer.write(pickle.dumps(said))
+                answer.flush()
+                status = 0
+            finally:
+                os._exit(status)
+        _, status = os.waitpid(child, 0)
+        if status:
+            raise Broken(f"the process that loads the libraries ended with {os.waitstatus_to_exitcode(status)}")
+        answer.seek(0)
+        result, problem = pickle.load(answer)
+    if problem:
+        raise problem
+    return result
+
+
 class Target:
     """What the machines have in common."""
 
@@ -498,10 +533,13 @@ class Native(Target):
         return [name]
 
     @staticmethod
-    def load(path):
+    def load(path, version):
         # Look in this library's dependencies before the host process. In particular,
         # calls from a fragment must reach its twin even when libc exports the same name.
-        return ctypes.CDLL(path, mode=os.RTLD_LOCAL | os.RTLD_DEEPBIND)
+        try:
+            return ctypes.CDLL(path, mode=os.RTLD_LOCAL | os.RTLD_DEEPBIND)
+        except OSError as problem:
+            raise Broken(f"the {version} library does not load: {problem}")
 
     def missing(self, original, rebuilt, name):
         """What to say if one of the two libraries does not define the function itself. A lookup also finds it in the
@@ -516,22 +554,21 @@ class Native(Target):
 
     def compare(self, source, original_path, rebuilt_path, specs, shown, trials, dropped):
         """What is wrong with each function, or "", and counts for the summary. `shown` has what `shown_kind` says, by name."""
-        original = self.load(original_path)
-        try:
-            rebuilt = self.load(rebuilt_path)
-        except OSError as problem:
-            raise Unusable(f"the rebuilt library does not load: {problem}")
-        found = {}
-        for spec in specs:
-            if spec[0] not in dropped:
-                lacks = self.missing(original, rebuilt, spec[0])
-                found[spec[0]] = (lacks, 0, 0) if lacks else isolated(original, rebuilt, spec, shown.get(spec[0]), trials)
+        found = in_own_process(self.compare_loaded, original_path, rebuilt_path, [spec for spec in specs if spec[0] not in dropped], shown, trials)
         counts = {"calls": sum(calls for _, calls, _ in found.values()), "skipped": sum(skipped for _, _, skipped in found.values())}
         return {name: message for name, (message, _, _) in found.items()}, counts
 
     def compare_one(self, original_path, rebuilt_path, spec, shown, trials):
-        original, rebuilt = self.load(original_path), self.load(rebuilt_path)
-        return self.missing(original, rebuilt, spec[0]) or isolated(original, rebuilt, spec, shown, trials)[0]
+        return in_own_process(self.compare_loaded, original_path, rebuilt_path, [spec], {spec[0]: shown}, trials)[spec[0]][0]
+
+    def compare_loaded(self, original_path, rebuilt_path, specs, shown, trials):
+        """What `isolated` says about each function, by name. The libraries stay in this process."""
+        original, rebuilt = self.load(original_path, "original"), self.load(rebuilt_path, "rebuilt")
+        found = {}
+        for spec in specs:
+            lacks = self.missing(original, rebuilt, spec[0])
+            found[spec[0]] = (lacks, 0, 0) if lacks else isolated(original, rebuilt, spec, shown.get(spec[0]), trials)
+        return found
 
 
 def element_layout(kind):
@@ -652,7 +689,8 @@ class Arm(Target):
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         if done.returncode != 0:
             said = [line for line in done.stderr.splitlines() if not line.startswith("qemu: uncaught target signal")]
-            raise Unusable(said[-1] if said else f"arm_runner ended with {done.returncode}")
+            message = said[-1] if said else f"arm_runner ended with {done.returncode}"
+            raise (Broken if " library does not load: " in message else Unusable)(message)
         return {name: rest for name, *rest in (line.split() for line in done.stdout.splitlines())}
 
     def explain(self, spec, line, trials):
@@ -1130,7 +1168,7 @@ def main():
     target = TARGETS[options.arch]()
     builds = options.builds.split(",") if options.builds else BUILDS
     trials = Trials(options.trials, options.seed, target.nan)
-    total, all_failures, report = collections.Counter(), [], []
+    total, all_failures, report, broken = collections.Counter(), [], [], []
     with tempfile.TemporaryDirectory() as temporary, concurrent.futures.ProcessPoolExecutor() as pool:
         work = options.keep or temporary
         os.makedirs(work, exist_ok=True)
@@ -1165,11 +1203,15 @@ def main():
                 listed = specs[source, False]
                 check = (check_readable, target, options.tool, source, listed, build, trials, work, options.partial) if options.readable else (
                     check_build, target, options.tool, source, listed, specs[source, True], lost[source], build, trials, work, options.partial, options.tool_is_source)
-                jobs.append((build, pool.submit(*check)))
+                jobs.append((build, source, pool.submit(*check)))
         for build in builds:
             tally = collections.Counter()
-            for _, job in (j for j in jobs if j[0] == build):
-                counts, failures, outcomes = job.result()
+            for _, source, job in (j for j in jobs if j[0] == build):
+                try:
+                    counts, failures, outcomes = job.result()
+                except Broken as problem:
+                    broken.append(f"error: [{build}, {os.path.basename(source)}] was not compared: {problem}")
+                    continue
                 tally += counts
                 all_failures += failures
                 report.append(outcomes)
@@ -1187,6 +1229,9 @@ def main():
     all_failures.sort(key=lambda failure: "] left out: " in failure)
     for failure in all_failures[:options.show]:
         print(failure)
+    if broken:
+        # Without a report, since that would lack these functions and look complete.
+        sys.exit("\n".join(broken))
     if options.report:
         with open(options.report, "w") as out:
             json.dump(report, out)
