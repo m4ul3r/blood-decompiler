@@ -852,11 +852,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   it also gets what has no port, like the address of a variable, it can be for a counter, and takes none. A
   field adds nothing to the record of a parameter, and says nothing if it goes to parameters with different records:
   the types of a union often start with the same fields (`Shapes.connect_fields`).
-- Places of one width can be elements of an array, but only from the first one on and without a gap. So in one function,
-  a place further behind or a gap makes a record (`is_apart`): of 8,200 such parameters in Lua, SQLite and zlib, 20 lead
-  to a number, a text or an array. That does not hold for bytes, for an array of texts like `argv`, for a pointer that
-  moves (`moving_values`), and not between functions: places of one width never clash, so what gets different things
-  would look like one.
+- Code that has an array mostly looks at its elements from the first one on and without a gap. So in one function, places
+  of one width further behind or with a gap make a record (`is_apart`). In Lua, SQLite and zlib, 20 of 8,205 such
+  parameters lead to a number, a text or an array. But in eleven programs with more arithmetic, like cglm and libjpeg,
+  260 of 1,620 lead to numbers. So numbers from the first place on stay an array. That gives back all 164 that were right
+  before, and costs 271 of 3,358 structures in the first three and 48 of 1,350 in the others. Bytes, an array of texts
+  like `argv` and a pointer that moves (`moving_values`) make no record either, nor do such places between functions:
+  they never clash, so what gets different things would look like one. `fragments` leaves all of these records out,
+  since each access has a cast there.
 - Records and other pointer types spread across calls in two steps: `emit/propagate` finds out which parameters and
   results are the same record, and `emit/prototypes` everything else. In a declaration, a structure of the C library
   goes before a record, and that before an element type.
