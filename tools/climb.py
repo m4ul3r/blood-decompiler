@@ -49,6 +49,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 try:
     from elftools.elf.elffile import ELFFile
@@ -106,13 +107,14 @@ class Sources:
         if path not in self.files:
             found, self.files[path] = self.locate(path), None
             if found:
-                text = open(found, errors="replace").read()
+                text = Path(found).read_text(errors="replace")
                 code = code_of(text)
                 starts = [0, *(at.end() for at in re.finditer("\n", code))]
                 bodies, macros = DEFINE.findall(code), {}
                 for header in re.findall(r'^[ \t]*#[ \t]*include[ \t]+"([^"\n]+)"', text, re.M):
                     header = os.path.join(os.path.dirname(found), header)
-                    bodies += DEFINE.findall(code_of(open(header, errors="replace").read())) if os.path.isfile(header) else []
+                    if os.path.isfile(header):
+                        bodies.extend(DEFINE.findall(code_of(Path(header).read_text(errors="replace"))))
                 # Twice more for macros that use each other.
                 for _ in range(3):
                     counts = [(name, len(GOTO.findall(body)) + sum(macros.get(word, 0) for word in re.findall(r"\w+", body))) for name, body in bodies]
@@ -325,7 +327,6 @@ def graphs_of(job, truth, shown, sources):
     """With --graphs: how far the graph of each function is from the one of its source, by address. A function is
     left out if its source does not go through the preprocessor, or if another one has its name. `sources` keeps
     the graphs of each source file for the next tool."""
-    from pathlib import Path
     from decbench.metrics.ged import GEDMetric
     from decbench.models.decompilation import DecompilationResult, DecompilerMetadata, FunctionDecompilation
     from decbench.utils.cfg import extract_cfgs_from_decompilation, extract_cfgs_from_source
