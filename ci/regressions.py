@@ -45,8 +45,6 @@ def roundtrip(tool, args):
 
 def compare_roundtrip(base, head, *args):
     new = roundtrip(head, args)
-    if all(result == "same" for result in new.values()):
-        return False
     old = roundtrip(base, args)
     if old.keys() != new.keys():
         sys.exit("round trip did not cover the same functions in both runs")
