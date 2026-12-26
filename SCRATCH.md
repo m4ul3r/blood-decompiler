@@ -368,7 +368,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   code has its address, and in Clang's code for x86
   (`is_from_clang`: the file names no other compiler, or the function has something that GCC never writes), where the instruction that loads the entry has it. In GCC's, an index of 32 bits that was made smaller before it got 64 has that, too. Any other one without a check can count from in
   front of the first entry, and the table in front of it gets its cases, too (`extra_cases`). On the way to those, what a register
-  had at the start counts as unknown, or it would look like a parameter, unless something else needs it and it is one anyway. If a target of the last round is none any
+  had at the start counts as unknown, or it would look like a parameter, unless something else needs it and it is one anyway. If the other table seems to start in front of the
+  right one (`covered_tables`), no case but the first is certain. Then it counts as unknown only if parameters are on the stack as well. If a target of the last round is none any
   more, no jump keeps what it looked like with that code around it (`pointer_tails`). No range counts that is wider than 65,536, and neither
   does half a word: that is only the width of a type. A store between the check and a reload of the index only counts if
   `ir/alias` says that it can reach the place.
