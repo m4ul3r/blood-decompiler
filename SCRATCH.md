@@ -733,15 +733,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
   So the forms that APX adds are called `{ndd} add`, `{nf} add` or `{evex} add` in the tables, and a far call `{far} call`, and the
   printer drops what objdump does not show. The 16 registers of APX have no variables: whoever reads one gets `UNDEFINED`.
 - After an instruction without a model, nothing that it can have written keeps its old value. What the operands do not
-  show of that is in `x86/effects` (`implied_registers`, `writes_through`) and `Insn.writes_through` for ARM, so a new row in
-  the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
-  `Lifter.may_write` puts `ir.Op.Unknown` in a variable. `Undef` would be wrong there: everything takes that for a register
-  that nobody set, so results lose their upper half and calls their arguments. Registers that such an instruction writes
-  still get `Undef`. What it reads from a variable is in `ir.Func.consumed` and counts as used until the last `compact`
-  before the text: otherwise parameters and results that only such an instruction gets would be missing, or narrower than
-  what it gets. An analysis that goes through statements for the uses of a value has to look there as well.
-  `x86.reads_first` has the instructions that read what they write. If such an instruction reads an address on the stack, its result can be that address, so
-  what it leads to stays in memory (`Lifter.let_out`).
+  show of that is in `x86/effects` (`implied_registers`, `writes_through`) and `Insn.writes_through` for ARM, so a new row
+  in the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
+  `Lifter.may_write` puts `ir.Op.Unknown` in a variable. `Undef` would be wrong there: everything takes that for a
+  register that nobody set, so results lose their upper half and calls their arguments. Registers that it names as its
+  result, or that hold its answer (`x86.answers`), get the same with the width of the operand. All that it only may change
+  gets `Undef`: a call for a hypervisor or an instruction that nobody knows would pass every register on to the next call.
+  In `fragments`, the comment behind `UNDEFINED` says which instruction it was (`Node.made_by`). What it reads from a
+  variable is in `ir.Func.consumed` and counts as used until the last `compact` before the text: otherwise parameters and
+  results that only such an instruction gets would be missing, or narrower than what it gets. An analysis that goes
+  through statements for the uses of a value has to look there as well. `x86.reads_first` has the instructions that read
+  what they write. If such an instruction reads an address on the stack, its result can be that address, so what it leads
+  to stays in memory (`Lifter.let_out`).
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
   Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
@@ -1081,9 +1084,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   and type of the missing one, without a note. The check for shifted slots misses i386 and 32-bit ARM, a function
   that realigns its own stack, and `.isra` copies that receive what a pointer points to on the stack instead of
   the pointer, with the following words moved up.
-- Clang can pass what a pointer points to without changing the prototype in the debug information. The output can
-  still silently use the pointer when two functions hand the value on, when a pointer to two `long` fields becomes
-  two words, or when removing an unused number makes room for the new one in the same register.
+- Clang can pass what a pointer points to without changing the prototype in the debug information. A chain of
+  functions can show that they pass a number instead if one caller supplies it, the others leave it in the same
+  register and the last one reads it. A query by name checks up to four more callers, each at most 8,192 bytes.
+  When a pointer to a pair of `long` fields becomes two words, the loads of consecutive fields must agree with
+  the words that the callee uses. That only works for a callee that just calculates: one that loads, stores, calls
+  or hands the pointer on, has a `double` beside it, or gets a structure whose fields a caller has in registers
+  still shows the pointer, without a note. A `double` replacing an unused `float` in the same register needs a
+  caller that has set the whole number and a calculation with it in the callee; the pointer itself is no longer
+  passed, so where it is says nothing. If the callers cannot all be seen or the two numbers have the same width,
+  the output can still silently use the pointer.
 - No separate dSYM, legacy PDB or OMAP address translation. Public symbols
   and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
