@@ -53,6 +53,12 @@ APART double all_quads(int n, ...) { va_list l; __float128 s = 0; va_start(l, n)
 //@ f64 t_all_quads i32 i32
 double t_all_quads(int x, int y) { __float128 v = x; return all_quads(3, v + 1, v, (__float128)y); }
 #endif
+#ifdef __x86_64__
+struct __attribute__((aligned(16))) three_words { int64_t a, b, c; };
+APART int64_t takes_three(int n, ...) { va_list l; va_start(l, n); struct three_words v = va_arg(l, struct three_words); va_end(l); return v.a * 5 + v.b * 3 + v.c + n; }
+//@ i64 t_takes_three i64 i32
+int64_t t_takes_three(int64_t x, int y) { struct three_words v = {x, 5, y}; return takes_three(y, v) + 1; }
+#endif
 //@only arm64
 #ifdef __aarch64__
 APART double after_number(double x, ...) { va_list l; va_start(l, x); double v = va_arg(l, double); va_end(l); return v * 3 - x; }
