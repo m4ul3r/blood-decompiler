@@ -62,7 +62,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 
 | Path | What it does |
 | --- | --- |
-| `x86/` | Opcode maps as text (`tables`, with AMD's FMA4 and XOP; `evex` for AVX-512), decoder, Intel-syntax printer, and what instructions change apart from their operands (`effects`) |
+| `x86/` | Opcode maps as text (`tables`, with AMD's FMA4, XOP and 3DNow!; `evex` for AVX-512; `apx`), decoder, Intel-syntax printer, and what instructions change apart from their operands (`effects`) |
 | `arm64/` | ARM64 decoder, printer, and which registers an instruction reads and writes |
 | `arm32/`, `mips/` | ARM/Thumb and MIPS32 instruction decoders and printers |
 | `elf/` | ELF, PE and Mach-O loading, sections, symbols, relocations, imports and function bounds |
@@ -73,8 +73,10 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM and i386 (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `inside` (calls into a function's own middle, on x86); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
+| `lift/mips*` | The same for MIPS32: `mips` (delay slots), `_integer`, `_memory` (also `lwl` with `lwr`), `_float` (coprocessor 1), `_frame`. Arguments under O32 are in `arm32_arguments` (`Taken.leads`) |
+| `supervise.blood` | Commands for a whole file run in a second process. If a function ends it, others leave that one out: `World.failed`, exit status 3. `BLOODCOMP_FAIL=NAME:HOW` has a function fail on purpose (`trap`, `recursion` or `memory`, or `print`: a trap while it is printed) |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records`, `alike` and `propagate` (structures, which values of a function lead to the same one, and which functions share them), `aggregates` (structures by value on ARM32), `tables` (addresses that are more than those of texts), `texts` (parameters that are texts up to the zero), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `noreturn.c` functions of the program that are called `err` or `error`, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
+| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `stackargs.c` what calls pass on the stack, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `complex.c` complex results with callers that the decompiler does not get to see, `noreturn.c` functions of the program that are called `err` or `error`, `x87.c` what calls and returns leave on the x87 register stack, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
 | `tools/` | The checks below |
 
 ## Checks
@@ -111,6 +113,13 @@ has 32 bits, so a description that says `i64` is wrong for it:
 tools/roundtrip.py --arch i386 target/bloodcomp tests/i386.c tests/fields.c tests/flags.c
 ```
 
+For MIPS32 with O32 and hard float, in either byte order, with `gcc-mips-linux-gnu`, `gcc-mipsel-linux-gnu` and
+`qemu-mips`, `qemu-mipsel`. No other check runs these, so do it after any change to `mips/` or `lift/mips*`:
+
+```sh
+tools/roundtrip.py --arch mips --builds 'gcc -O0,gcc -O2' target/bloodcomp tests/mips.c tests/complex.c     # also --arch mipsel
+```
+
 For ARM64, these need `gcc-aarch64-linux-gnu`, Clang and `qemu-aarch64`:
 
 ```sh
@@ -128,7 +137,8 @@ not). Only the second kind is a bug to chase. A gap excuses nothing in the funct
 function is right with the original ones, it counts as WRONG. Functions that could not be compared are left out,
 with their names. `--seed` stands for other generated functions and for other inputs of all functions. `--builds`
 takes other compilers and options, for example `'gcc -O3 -march=znver3'`. `tools/libm.py` found nine errors that no other check showed.
-Two failures are expected there: `jnl` and `scalbl` use x87 in ways that have no model.
+Four failures are expected there: `jnl`, `scalbl`, `dsqrtl` and `fsqrtl` use x87 in ways that have no model. They have to stop, not to give another number.
+It calls the functions that take a `_Complex long double` through a small C program, since Python cannot.
 
 What these do not cover: `--random` makes functions of integers and one array, without calls, floating point,
 structures, `while` or an early `return`. Two buffers can be equal but never overlap, and a count `n` is 24 at most.
@@ -261,6 +271,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - `UNMODELLED` does not end a function: whatever the machine code does after such an instruction follows it in the
   output, too (`Tree.Asm`). Only an instruction at the end of a block that control never gets past ends the statements
   there (`Tree.Trap`, for example `ud2`).
+- Where the code goes on in something that the graph does not have (`Graph.gap_behind`: an instruction that cannot be decoded, the
+  end of the function, a jump to nowhere), the block ends with an `UNMODELLED`, too. A note alone would let the program run on.
 - A flag has a value only if the processor's manual defines it after the instruction. The parity after `andn`, `blsr`,
   `blsi`, `blsmsk` and `bzhi`, sign and parity after `bextr`, `bsf`, `bsr`, `tzcnt` and `lzcnt`, and everything but
   carry and zero after `bt` and its relatives are not traced, even where one processor sets them in a known way:
@@ -287,6 +299,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   stand among others, as `World.clear_text_at` has it.
   Not every `const char *` of the C library is a text that is only read: `strtol` says where it stopped, and `argz_count`,
   `mq_send`, `re_search` and others get a length (`length_argument`, `needs_more`). If the library gets new ones, look there.
+- Of what the loader makes read-only (`PT_GNU_RELRO`), only addresses and the tables of the linker are constants
+  (`Image.is_fixed`). Dynamic loaders and static programs keep variables there that they set early, and the file has zeros
+  for most of them. An address that the program itself writes over is a variable, too, once that code is analyzed, but
+  not if it does so through a pointer that it gets as an argument. That does not show. If only some functions are asked
+  for, a message on standard error names the addresses that were not checked.
 - Loads from the linker's table of addresses (`.got`) turn into the addresses, also if the slot only shows once all of a
   loop is known, or if the code chooses between slots (`lift/slot_loads`). A unit only has the table itself if the address
   of a slot is left over somewhere (`emit/data.data_sections`). A slot in memory that stays writable is a constant until
@@ -407,7 +424,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   returns, in a jump to one, in an instruction that stops (`hlt`, `ud2`, `brk`, and for x86-64 the system calls `exit`, `exit_group` and
   `rt_sigreturn`), or in a loop without a way out (`lift.returns`, `World.stops`). A way out through code that was not
   lifted may return: a jump that nobody could follow, an instruction that cannot be decoded, a branch or a case of a
-  switch that leads out of what the function has (`cfg.Block.is_open`, `lift.leaves_lifted`). To take such a function
+  switch that leads out of what the function has (`cfg.Block.is_open`, `lift.leaves_lifted`), a far jump, or a far or
+  interrupt return, since the address that it takes from the stack can be the caller's (`cfg.Block.leads_away`). To take such a function
   for one that never returns ends each of its callers at the call, without a note. A function that takes the stack
   pointer from memory elsewhere on every way out does not return to its caller either (`Lifter.switches_stack`), as
   `longjmp`, unless it keeps the place of its own stack, as a switch between threads does, or takes its way back along.
@@ -457,6 +475,26 @@ proves correct behavior. For timing and peak memory, run one input per process.
   five times. `Image.far_jumps` has the jumps.
 - The x87 register stack is resolved while lifting, so `st(i)` is an ordinary variable. The control
   word is followed through loops; where it stays unknown, the instruction has no model.
+- The x87 register stack is empty at every call. So what the code after a call uses and has not loaded itself,
+  the call left there (`World.follow_stack`): where an instruction takes more than there is, where two ways to the
+  same place have different heights, and where one return has less than another. Two values at a return are the
+  parts of a `_Complex long double`, real part in `st(0)`. Only System V on x86-64 returns anything like that, so
+  elsewhere a second value still loses the stack. If something was there before the call, it can still be there, so
+  then nothing shows what the call left.
+- How many values a function returns there is up to its own code. What a caller seems to need is a guess
+  (`World.stack_results`): it only counts if every return just passes on what a call left (`World.passed_on`), or if the
+  stack is lost, and never against a caller that calculates with `rax` or `xmm0`. For imports, that is the same.
+  `World.stack_limits` tells the functions in between where a guess turned out wrong. A value that a callee does not leave
+  is `UNDEFINED`, with a note.
+- `ir.Call.extended` says how many values come off that stack again. The type of a call through a pointer and that of an
+  import have to have as many, even if nothing uses them: otherwise the stack is full after eight calls.
+- What rounds asks how the unit rounds (`Lifter.rounding`): also `fst` to 4 and 8 bytes and `fsqrt`, which depends on the
+  precision as well (`x87_sqrt`). A direction that is only there for a conversion is left out. If a call or a return gets to see it,
+  the output sets it (`Lifter.hides_control`).
+- A control word that `fldcw` loads from a place on the stack which is no variable is the one that the same block
+  stored there (`Lifter.stored_before`). An `fldcw` without a model stops the program, so behind it the word
+  counts as the one that the function started with. Otherwise one that was only set for a conversion would
+  spread to all the code that comes after.
 - `abi.Convention` says how the machines differ: registers, what calls keep, where arguments go. Code
   that asks for the machine itself is rare outside `lift/arm64*`, `arm64/` and `cfg/arm64`.
 - `ldxr` and `stxr` have no counterpart in C. `stxr` is a compare-and-swap with the value that the last
@@ -464,7 +502,38 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On ARM64, a vector register is a number, the lower half of one with 128 bits, or eight bytes. It
   counts as a whole one if a function made both halves or uses both, not if it passes them on:
   functions that call each other in circles would convince each other.
+- Units for i386 begin with a pragma for the arithmetic of SSE, whatever the original used. What the x87 unit calculated is
+  written as `long double`, and all other numbers have the precision of their type. With its defaults, `gcc -m32` would
+  calculate those with 64 bits, and the last bits would differ. Clang ignores the pragma and needs `-msse2`.
 - ARM64 units need `-fsigned-char -ffp-contract=off`, which their first lines say, too.
+- Coprocessor 1 of MIPS32 has 32 registers of 32 bits under O32. A number of 64 bits is in an even one and the
+  next, so the pair is one variable, as a `d` register of 32-bit ARM is (`Lifter.d`, `Lifter.s`). That also fits code
+  for any size of register (`-mfpxx`), which reaches the upper half with `mthc1` or through memory. Code for
+  registers of 64 bits (`-mfp64`, as `.MIPS.abiflags` says) uses the odd ones on their own, and has no model.
+- Under O32 the first two arguments are in `$f12` and `$f14` if they are numbers, and stand for the words that they
+  would take in `a0` to `a3`. So a signature lists them first, and the general registers count from the word after
+  them (`Taken.leads`, `number_places`). A call without a prototype cannot pass both `$f12` and `a0`: what the block
+  has set decides, then what the function computed, then what it was called with (`o32_guess_numbers`). If a block
+  sets `$f12` and the callee is not known to take it, a note says so, and also if the function has made what is in both,
+  in other blocks. In a program without `.MIPS.abiflags`, as older linkers make it, arithmetic of coprocessor 1 anywhere
+  in the code decides (`Image.keeps_floats_in_pairs`).
+- The second number, in `$f2`, only comes back with a `_Complex`. GCC and Clang return a structure in memory under O32, even one
+  with a single `double`, so `unit` cannot use one for it. After a call of such a function `$f2` still has the second
+  part, and `z += 1` is the same code as `creal(z) + 1`. That counts as one number, with a note unless a caller in the file shows more
+  (`World.hands_on`, `World.finish`).
+- What a function of another library returns only shows in its callers. One that hands it on cannot tell a word from
+  a number, so it is worth nothing against one that calculates with a number, and is analyzed again when there is one
+  (`World.is_number_import`). Not on x86-64, where both can come back.
+- C passes a `float` as a `double` if there is no prototype. So a call with a `float` for a function that nothing is known about
+  goes through a pointer whose type says so.
+- Under O32 a result is in `v0` or in `$f0`, never in both. Clang leaves the global pointer or an unused zero in `v0`, so
+  if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
+- What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
+  drop the argument, and nothing there would say so. System calls are left out: how many arguments they have depends on the
+  number, so callers of functions such as `munmap` in a static program still drop them.
+- `lwl` and `lwr`, or `swl` and `swr`, are one word at any address. The second can be anywhere later in the block if
+  nothing in between uses the register or changes memory (`mips_partner`). `unit` reads and writes four bytes there,
+  because a C compiler takes the address of a word for a multiple of four. Output for reading shows the word.
 - Nodes that nothing needs become 0, so nothing may find them by their old content (`Func.forget`).
 - Code adds numbers near the ends of the 64-bit range to addresses, for example to check a length. The offset of a `.Frame`
   always is a place that can be on the stack (`ir.is_near`): `Func.frame_after` makes a sum of any other, and whoever adds up
@@ -491,8 +560,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - A vector instruction with a VEX or EVEX prefix that the maps have no row for is stepped over as `(vector)`:
   the next extension should cost one instruction without a model, not the rest of the function. Among
   bytes that are no code this takes many for an instruction, which objdump calls `(bad)`. XOP gets no
-  new instructions, so there an unknown one is not decoded. Neither are the instructions on general registers that APX
-  gives an EVEX prefix (`Decoder.evex_insn`), because an old value would stay in what they write.
+  new instructions, so there an unknown one is not decoded.
+- An instruction must not have the name of another one that does something else, since most of the program goes by names.
+  So the forms that APX adds are called `{ndd} add`, `{nf} add` or `{evex} add` in the tables, and a far call `{far} call`, and the
+  printer drops what objdump does not show. The 16 registers of APX have no variables: whoever reads one gets `UNDEFINED`.
 - After an instruction without a model, nothing that it can have written keeps its old value. What the operands do not
   show of that is in `x86/effects` (`implied_registers`, `writes_through`) and `Insn.writes_through` for ARM, so a new row in
   the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
@@ -501,7 +572,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   still get `Undef`. What it reads from a variable is in `ir.Func.consumed` and counts as used until the last `compact`
   before the text: otherwise parameters and results that only such an instruction gets would be missing, or narrower than
   what it gets. An analysis that goes through statements for the uses of a value has to look there as well.
-  `x86.reads_first` has the instructions that read what they write.
+  `x86.reads_first` has the instructions that read what they write. If such an instruction reads an address on the stack, its result can be that address, so
+  what it leads to stays in memory (`Lifter.let_out`).
 - A call into a function's own middle can be the way that the function returns: with `-mfunction-return=thunk-inline`, or
   in code that switches stacks. It can also be a call or jump through a pointer (`-mindirect-branch=thunk-inline`), or only ask for
   the address behind it. `lift/inside` follows such code with the return addresses that are on the stack, for functions
@@ -524,6 +596,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   on the stack, and takes the address of the first one. A structure that arrives in registers and on the
   stack looks the same and works the same. The end of a local array can be there, too, but loops only
   compare with that or walk down from it.
+- Before a value of 64 bits, `va_arg` for 32-bit ARM and MIPS rounds its pointer up, as `(p + 7) & ~7`. The 7 is no way to the
+  first object (`start_at_objects`), so the list starts at `p`, and with `(p + 15) & ~7` at `p + 8`. Output that rounds an address on the
+  stack needs memory that is as aligned as the stack was (`Lifter.rounds_address`, `masks_stack`). If all of its values have 64 bits and it would start in `r1`
+  or `r3`, that register is a hole (`skips_first_word`, `Signature.ignored`), and calls show it as `UNDEFINED`.
+- Clang at `-O0` stores through a copy of the stack pointer what a call gets on the stack, and keeps that copy in a place that it never reads. `stack_uses` leaves that
+  store out only if the address is exactly where the words for a call begin and the place is above it: a call that has such words cannot get their own address as an argument, but any other address in an unread place may be one.
 - On i386, MIPS32 and Windows x64, all arguments are in a row as well (`Convention.is_in_a_row`), but the address of one
   can also be that of a parameter, as in `f(int a, int b) { g(&b); }`, and on i386 no prologue tells them apart. It counts
   as a list if the function goes through it in a loop or stores the address, if callers pass more words than it uses by
@@ -667,6 +745,20 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `unknown_` inputs are zero, as `UNDEFINED` is in a unit.
 - On 32-bit machines the caller extends small arguments, so C drops the conversion of a parameter declared as a `char`.
   `ir/tidy` therefore only makes one smaller than 32 bits if the code converts nothing, or saved it at that width.
+- A number that a function does not touch before it calls through a pointer is an argument if a caller has put one in that
+  register: `World.given_numbers`, as `given` for integers. What a function of the program seems to return is no evidence,
+  since one wrong `double` result would then give a parameter to every function down the chain. Nor is a number that the
+  function uses for anything else, since it only is left in the register then: `sqlite3_bind_double` saves its number over a call
+  that does not take it, and from there, it went to `sqlite3_mutex_enter` and 1,300 other functions.
+  Nor are those that a function saves for its variable arguments (`numbers_before_list`): they are for whoever goes through the list.
+- Words on the stack while registers for integers are free belong to a `long double` or to a structure that is too large
+  for registers. Such a structure has any number of words: an odd last one is passed along with a zero, and what
+  `rep movs` copied there counts in pieces of any size (`Lifter.guess_arguments`).
+- On ARM64, GCC keeps the words for calls at the start of an array of variable size, where the stack pointer is, and
+  the array itself begins behind them. `stack_place` knows that start, `ir.Func.room_above` how far the room goes: the
+  least distance at which the function uses an address for more than to load or store there.
+- A frame that is too large for one instruction comes from a number in a register (`mov x13, #4816`, `sub sp, sp, x13`).
+  `lift/arm64_frame` follows such numbers within a block, so that the stack pointer is known in loops as well.
 
 ## Known gaps
 
@@ -675,8 +767,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   them, they count as code. `.gcc_except_table` and `.ARM.extab` count as constants of the program.
 - No model for AVX-512, SHA-512, most of MMX, shadow stacks, `lahf`, `rcl`/`rcr` by `cl`, `fptan`,
   `fsincos` and BCD.
-- `_Complex long double` results (two x87 values), and structures by value with more than 16 bytes
-  that callers copy with AVX (they print a note).
+- Structures by value with more than 16 bytes that callers copy with AVX (they print a note).
+- x87: no model for arithmetic while the unit rounds another way than to the nearest number (the functions of
+  the math library that narrow a result, like `faddl` and `dsqrtl`), and none for a control word that another block
+  put in a place on the stack which the function also uses for something else (`jnl`, `ynl`). `fnclex` does nothing, so what `fnstsw`
+  reads after it can be older. `__scalbl_finite` pops from an empty register stack on one path, which loses it. Nothing keeps
+  calculations in order with a call that sets the direction of rounding, like `fesetround`, and there is no note.
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
   `cpy`/`set`, `crc32`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
@@ -723,12 +819,45 @@ proves correct behavior. For timing and peak memory, run one input per process.
   Rounding can be right by chance, so the array is made as large as all of these steps together may need. A place that is computed
   from the stack pointer before the array, with an index or with what the function has kept on the stack, gets a note if it
   cannot be told apart from what was there before. So does a loop that lowers the stack pointer each time.
+- Code hands values to functions of its own file in registers that the convention has no argument for: assembly (`al` in
+  GMP, `rbx` in OpenSSL, `ip` and `r4` to `r6` in the stub for system calls in glibc's Thumb code) and GCC, whose nested
+  functions find the variables around them through `r10`, `x18` or `ip`. `lift/extra_registers.blood` finds them by the
+  same rules as the arguments in registers on i386. They come behind all other parameters (`Signature.extra`,
+  `Call.extra`) and keep names like `in_rax`: these conventions have registers of their own, and in front of those they
+  would move every argument that C code outside of the file passes. A parameter needs an instruction that reads the
+  register by itself. If it only meets other values where paths come together, that is a variable that one path leaves
+  unset, which compiled code is full of, unless a caller has set the register right before the call (`World.handed`).
+  Functions with a variable number of arguments, or with structures that debug information describes, and vector
+  registers get a note instead (`Lifted.unset`), and so do calls in a fragment, which reach the original function.
+- A function that only hands on what it found in such a register does not take it, or one function that stores all
+  registers (`setjmp`, `getcontext`, a garbage collector) would give parameters to everyone who leads to it, up to
+  `main`. It passes `UNDEFINED` (`World.settle_extra`). That goes for registers that a callee has to restore, and for
+  system calls: a stub that does not know the number passes as many arguments as there can be (`abi.Extra.is_spare`),
+  and one with a known number can have an argument that only matters for some of its uses (`reboot`).
+- MIPS32: no model for integers of 64 bits in coprocessor 1 (`trunc.l`, `cvt.d.l`), its control register (`cfc1`,
+  `ctc1`), `recip`, `rsqrt`, `luxc1`, `suxc1`, pairs of singles and MSA. A half of `lwl` and `lwr` whose other half is
+  in another block, or behind a store that may be the same memory, has none either. `decompile` and `fragments`
+  show `*(uint32_t *)` for such a word, which a compiler for MIPS would load with `lw`, and say so.
 - On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in the
   libraries of Windows, a `long double` is a `double` (`Image.has_short_doubles`). A format that only
   shows once the whole function is lifted has the function lifted again, since it says how many words each argument has.
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
-  pointer, the stack pointer is taken to be where cdecl leaves it. If that is wrong, it does not show.
+  pointer, the code around the call tells whether four bytes are gone: the stack pointer is a multiple of 16 before the
+  next call, and back where it was at the end (`World.find_removed`). If nothing tells, it is taken to be where cdecl
+  leaves it. A unit makes such a call safe for both, and `fragments` do if it passes an address on the stack first. In
+  code that does not keep the stack at multiples of 16, only the end of the function tells. If that does not fit, there
+  is a note. `stdcall` and `fastcall`
+  functions with more than one word on the stack are plain C functions in the output, which leave it there.
+- What a call leaves in a second register is lost, without a note, if only a call through a pointer takes it from there, as
+  in `adder(w.a + w.b, w.c)` right after `w = make(x, y)` on ARM64, or if a function returns what one behind a pointer
+  returned and nothing shows that it is two words. `tests/i386.c` has such functions for i386 only.
+- `ret 4` outside of Windows means that the function returns a structure (`World.takes_place`). A unit keeps the address
+  as the first parameter of the C function, gives other files an entry in assembly that ends with `ret 4`
+  (`TAKES_PLACE`), and calls what is not in the unit through `popping_call`. `fragments` show the structure as the result
+  if every use of the address says which bytes it is for (`World.filled_place`). Otherwise the function has a note, and
+  its callers use `popping_call`, too. The first 32 words are all that the entry of a function with variable arguments
+  hands on behind those with a name.
 - C++ exceptions: landing pads are not connected to the code that throws.
 - In a program that is linked statically, `error(1, ...)` of the C library counts as a call that returns, with a note:
   its code only ends the program for some arguments. A call of a weak function that the program does not have (`call 0`)
@@ -744,10 +873,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
 - A pointer that goes down in a loop, from the end of an array on the stack, still gives wrong code without a note in some
-  builds. Clang for ARM64 has the end of the array where the first argument on the stack would be, so with `-O1` and `-Os` the
-  function seems to have variable arguments. A step that is a variable is wrong in a unit even for code without optimization.
-  `tests/known_wrong/locals_down.c` has seven such functions. `tests/*.c` leaves them out, and `--readable` gets the builds
-  with `-O0` right.
+  builds. Clang for ARM64 has the end of the array where the first argument on the stack would be. If each step is a number that shows
+  in the code, that is an array (`goes_down`). With a step that is a variable, a unit is wrong for its code without optimization.
+  `tests/known_wrong/locals_down.c` has such a function. `tests/*.c` leaves it out, and `--readable` gets the builds with `-O0`
+  right.
 - A caller still counts on the registers that a callee seems to leave alone in these cases: a table without
   a check whose next entry leads neither into the function nor to the start of another one; any table of whole addresses
   without a check, since a table of pointers to functions can follow it; a table entry
@@ -767,10 +896,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
 - What the decoders do not know ends a block with the note "cannot decode the instruction", and the code
-  behind it is missing: APX, 3DNow!, PadLock, Key Locker, `getsec`, `senduipi`, `umonitor`, `umwait`, `tpause`, what
-  hypervisors use for encrypted memory (`pvalidate`, `tdcall`, `seamcall` and the like), `eretu`, `erets`, `rdmsrlist`,
-  `wrmsrlist`, `xsusldtrk`, `mcommit`, and far calls and jumps of i386 on x86, SVE and SME with vector registers on ARM64,
-  and on Cortex-M what ARMv8.1-M added (`dls` and `le` for loops, which GCC writes for a Cortex-M55, and MVE).
+  behind it is missing: on x86 what comes from other processors than those of Intel, AMD and VIA, and moves of the test
+  registers of a 486; SVE and SME with vector registers on ARM64; and on Cortex-M what ARMv8.1-M added (`dls` and `le`
+  for loops, which GCC writes for a Cortex-M55, and MVE).
+- Code for APX comes out only as far as it uses REX2 with the old registers, `pushp`, `popp`, `push2`, `pop2` and `jmpabs`.
+  Everything with a new register, a result of its own, `{nf}`, `ccmp`, `ctest` or `cfcmov` has no model. The same goes for 3DNow!,
+  PadLock, Key Locker and far calls.
 - `tools/compare_objdump.py` only finds what the files have. Generated instructions (words of real code with
   a few bits flipped for ARM, random prefixes and opcodes for x86) find more, and no tool for that is
   in here yet.
@@ -788,3 +919,5 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that it has not written when it calls through a pointer, because it could have that many. A function that shows a
   result in `xmm0` which the source does not have takes that register as a parameter, and so do its callers. And GCC for
   ARM64 can save only the registers that a `va_arg` may read, which `saved_rest` does not recognize.
+- A function that goes through a structure on its stack with an index that does not start at zero (Clang: `lea
+  rdx,[rsp+8]`, then `[rdx+rcx*8-32]` with `rcx` from 4) reads a local array past its end instead, without a note.
