@@ -94,6 +94,16 @@ uint64_t wide_parts(uint64_t a, uint64_t b, uint64_t *quotient) { b |= 1; *quoti
 //@ u64 merged_remainder u64 u64 u32
 uint64_t merged_remainder(uint64_t a, uint64_t b, uint32_t c) { return c & 1 ? a % (b | 1) : a; }
 
+// The function also stores what it returns.
+//@ u64 adds_in_place u64* u64
+uint64_t adds_in_place(uint64_t *p, uint64_t a) { *p += a; return *p; }
+
+//@ u64 keeps_product u32 u32 u64*
+uint64_t keeps_product(uint32_t a, uint32_t b, uint64_t *p) { return *p = (uint64_t)a * b; }
+
+//@ u64 sum_or_first u64 u64 u32
+uint64_t sum_or_first(uint64_t a, uint64_t b, uint32_t c) { return c & 1 ? a + b : a; }
+
 // It is already where the next call wants its second argument.
 static __attribute__((noinline)) uint32_t fold(uint32_t a, uint64_t b) { return (uint32_t)(b >> 32) * 31 + (uint32_t)b + a; }
 
