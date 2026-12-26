@@ -901,6 +901,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   further parameter (`World.open_limits`). On i386, the former is so for any call, since a compiler can choose `eax` and
   `edx` for arguments, and nothing guesses that. A value that was moved into an argument register is there for the call,
   with all bits that were moved. A witness that a function in question turns out to call is analyzed like that, too.
+- On 32-bit ARM and MIPS, only callers show that a function returns two words. A query knows few callers of what the
+  function in question calls. So where that leaves its second word in the register in which the next call finds an
+  argument, or hands on both words, a few callers of the other function are looked at as well (`World.ask_about_seconds`),
+  and the callers of one that only hands both on. Without that, `sqrt` with soft float returned 32 bits. These callers
+  have no say in anything else, not even about other functions that they call (`World.has_a_say`), since they are only a
+  few of many: with one that has an `int *`, `malloc` returned one. That none of them uses a result at all is no reason to
+  drop it, either (`World.unsure`). That the next callee reads the register itself is no evidence. It was tried, and in
+  one libc, functions with an invented second parameter convinced each other that `free` and `getenv` return 64 bits.
 - What one caller passes says nothing about the others, and neither does what it does with a result. A parameter only
   becomes a structure of the C library if all analyzed callers agree, and a result only if the function itself shows
   it. What one caller finds out stays with its call (`HERE` in `emit/prototypes`). Calls to itself do not count.
