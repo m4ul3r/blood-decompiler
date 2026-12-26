@@ -97,8 +97,9 @@ priv fn moves_on(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
 /// structure by value. Either way, only its callers know how much there is.
 ///
 /// Callers put `words` on the stack for it, as far as that is known.
-priv fn find_variadic(c: abi.Convention, slots: Vec<Slot>, f: ir.Func, words: u64) -> Option<Variadic> {
-    if c.is_in_a_row() { return find_variadic_in_a_row(c, slots, f, words) }
+priv fn find_variadic(w: World, slots: Vec<Slot>, f: ir.Func, words: u64) -> Option<Variadic> {
+    let c = w.convention
+    if c.is_in_a_row() { return find_variadic_in_a_row(w, slots, f, words) }
     // Where `rdi`'s place would be, going by each register that is stored.
     let bases: Vec<(i64, u64)> = []
     // The same going by the vector registers. On x86 they follow the others, on ARM they have a place of
@@ -214,7 +215,8 @@ priv fn takes_numbers(f: ir.Func) -> bool {
 /// itself. On 32-bit ARM, numbers do not get registers of their own then.
 ///
 /// A structure that arrives in several registers and on the stack looks the same, also to the callers.
-priv fn find_variadic_in_a_row(c: abi.Convention, slots: Vec<Slot>, f: ir.Func, words: u64) -> Option<Variadic> {
+priv fn find_variadic_in_a_row(w: World, slots: Vec<Slot>, f: ir.Func, words: u64) -> Option<Variadic> {
+    let c = w.convention
     if c.style == .Aapcs32 && takes_numbers(f) { return .None }
     let bytes = c.bytes().to_i64()
     let area = c.row_start()
@@ -241,7 +243,8 @@ priv fn find_variadic_in_a_row(c: abi.Convention, slots: Vec<Slot>, f: ir.Func, 
         // A structure can start in the first register, too, but there is no function without a named parameter.
         let is_list = (first - area) % bytes == 0 && first > own && ints > 0
         // Where all arguments have places on the stack, this can also be the address of a parameter. Callers show whether
-        // there is more behind it than the function uses by itself, and so do registers that it saves for nothing else.
+        // there is more behind it than the function uses by itself, and so do registers that it saves for nothing else. So
+        // does a function that is known to take a list there, as `vfprintf`.
         if is_list && c.style != .Aapcs32 {
             let used = own_arguments(c, slots, f)
             let named = ints + 1
@@ -249,7 +252,7 @@ priv fn find_variadic_in_a_row(c: abi.Convention, slots: Vec<Slot>, f: ir.Func, 
             let is_more = words > 0 && c.int_count + words > named
             let is_named = named > ints + 1 || (ints < used.len() && used[ints])
             for k in ints + 1..c.int_count { if saved[k] && !used[k] && !is_named { is_more = true } }
-            is_list = is_more || (!is_named && way != .HandsOver)
+            is_list = is_more || (!is_named && way != .HandsOver) || w.hands_list(f, first)
         }
         if !is_list {
             // Even if this is the address of a parameter, a list can come after it. If the function goes on from there by
@@ -261,6 +264,76 @@ priv fn find_variadic_in_a_row(c: abi.Convention, slots: Vec<Slot>, f: ir.Func, 
         let place = if has_last_named(c, slots, f, first) { EMPTY } else { NOWHERE }
         return .Some(Variadic { ints: c.int_count, floats: 0, on_stack: ints - c.int_count, area: place, vectors: NOWHERE })
     }
+}
+
+/// Lets the index with which a loop goes through the arguments start at zero.
+///
+/// Where there also is a variable that counts from 1, Clang writes the list of `f(int n, ...)` as `&n + i * 4`. That starts at
+/// the first argument without a name all the same, but with an address that belongs to the one before it. Returns whether
+/// it changed any. A loop that goes through a structure can look the same, and is easier to read as it is.
+priv fn count_from_zero(c: abi.Convention, mut f: ir.Func) -> bool {
+    let live = f.live()
+    let most = (MOST_ON_STACK * c.bytes()).to_i64()
+    let users = f.users(live)
+    let found: Map<u32, i64> = Map.new()
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if !live[i] || f.forward[i] != i.to_u32() || n.op != .Add { continue }
+        let .Some(at) = frame_offset(f, n.a) else { continue }
+        let index = f.resolve(n.b)
+        let step: i64 = 1
+        if f.nodes[index].op == .Mul && f.as_const(f.nodes[index].b) is .Some(k) { step = ir.signed(k, f.word); index = f.resolve(f.nodes[index].a) }
+        if f.nodes[index].op != .Phi || f.nodes[index].bits != f.word || step <= 0 || step > most { continue }
+        let .Some(from) = lowest_count(f, index) else { continue }
+        // There always is one with a name before them. And if the loop always ends at the same place, it goes through a structure
+        // whose first word it leaves out.
+        if from > 0 && from <= most && !ends_at_constant(f, users, index) && at + from * step > c.row_start() && at + from * step < c.stack_start + most { found.insert(index, from) }
+    }
+    if found.is_empty() { return false }
+    for node in found.keys() {
+        let ir.Phi { block, variable, args, .. } = f.phis[f.nodes[node].imm].clone()
+        let from = found.get_cloned(node) ?? 0
+        let bits = f.word
+        let back = f.constant(bits, (0 - from).to_u64())
+        let later = f.phi(block, variable, bits)
+        let moved = [f.bin(.Add, bits, a, back) for a in args]
+        f.phis[f.nodes[later].imm].args = moved
+        let ahead = f.constant(bits, from.to_u64())
+        let same = f.bin(.Add, bits, later, ahead)
+        f.replace(node, same)
+    }
+    f.settle()
+    true
+}
+
+/// Whether the function compares the index `id`, or that and a number, with a number.
+priv fn ends_at_constant(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
+    for u in users[id] {
+        if u == ir.NONE { continue }
+        let n = f.nodes[u]
+        if n.op.is_comparison() && (f.as_const(n.a) is .Some(_) || f.as_const(n.b) is .Some(_)) { return true }
+        if n.op == .Add && f.as_const(n.b) is .Some(_) { for next in users[u] { if next != ir.NONE && f.nodes[next].op.is_comparison() && f.as_const(f.nodes[next].b) is .Some(_) { return true } } }
+    }
+    false
+}
+
+/// The lowest number that `id` can be, if it starts from a small one on every path and only grows from there.
+priv fn lowest_count(f: ir.Func, id: u32) -> Option<i64> {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    let out = Option<i64>.None
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Const => { let k = ir.signed(n.imm, n.bits); if k < 0 { return .None }; if !(out is .Some(low) && low <= k) { out = .Some(k) } }
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Add if f.as_const(n.b) is .Some(k) && ir.signed(k, n.bits) > 0 => work.push(n.a)
+            _ => return .None
+        }
+    }
+    out
 }
 
 /// Which arguments the function uses by themselves, by the register or the place on the stack where they are, for more than
@@ -333,6 +406,37 @@ fn World.forwards_rest(w: World, slots: Vec<Slot>, f: ir.Func, v: Variadic) -> b
         for k in 1..call.args.len() { if f.is_frame(call.args[k], start) && place_of_argument(c, slots, f, call.args[k - 1]) == .Some(named - 1) { return true } }
     }
     false
+}
+
+/// Whether the function hands on the address `first` where a callee takes a list of variable arguments.
+priv fn World.hands_list(w: World, f: ir.Func, first: i64) -> bool {
+    for call in f.calls {
+        if w.list_of(call) is .Some(k) && f.is_frame(call.args[k], first) { return true }
+    }
+    false
+}
+
+/// See `abi.Signature.list`.
+fn World.passes_list(w: World, slots: Vec<Slot>, f: ir.Func) -> u8 {
+    let c = w.convention
+    if !c.is_in_a_row() { return 0 }
+    for call in f.calls {
+        if w.list_of(call) is .Some(k) && place_of_argument(c, slots, f, call.args[k]) is .Some(at) { return (at + 1).to_u8() }
+    }
+    0
+}
+
+/// Which argument of `call` is a list of variable arguments, as its callee has it. If the callee is in the file, its code
+/// says so. The names of its own functions say nothing, and those of others only if the library has such a function.
+priv fn World.list_of(w: World, call: ir.Call) -> Option<u64> {
+    let .Direct(to) = call.callee else { return .None }
+    let count = call.args.len()
+    if w.signature(to) is .Some(s) {
+        if s.open { return .None }
+        if s.list > 0 { return if s.list.to_u64() <= count { .Some(s.list.to_u64() - 1) } else { .None } }
+        if s.params.len() < count { count = s.params.len() }
+    }
+    if count > 0 && w.image.extern_at(to) is .Some(e) && abi.takes_list(e.name) { .Some(count - 1) } else { .None }
 }
 
 /// Whether the function at `to` is known to read a format.
@@ -558,10 +662,11 @@ fn Variadic.fits(v: Variadic, s: abi.Signature) -> bool {
 
 /// Where the function has lists of its arguments: every place on the stack that is part of one that it fills in, and those where
 /// it saves the registers for them. There are none if the function is `known` to have other parameters with a name.
-priv fn argument_lists(c: abi.Convention, f: ir.Func, words: u64, known: Option<abi.Signature>) -> Set<i64> {
+priv fn argument_lists(w: World, f: ir.Func, words: u64, known: Option<abi.Signature>) -> Set<i64> {
+    let c = w.convention
     let out: Set<i64> = Set.new()
     if c.is_in_a_row() { return out }
-    let .Some(v) = find_variadic(c, [], f, words) else { return out }
+    let .Some(v) = find_variadic(w, [], f, words) else { return out }
     let is_x86 = c.vector_count is .Some(_)
     for b in 0..f.blocks.len() {
         for at in 0..f.blocks[b].stmts.len() {
@@ -1015,6 +1120,9 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
     for a in l.arrays { arrays.insert(l.f.resolve(a)) }
     let popped: Set<u32> = Set.new()
     for id in l.popped.items_view() { popped.insert(l.f.resolve(id)) }
+    // Where the words for each call begin.
+    let starts: Map<u64, i64> = Map.new()
+    for (addr, sp) in l.tops { if stack_place(c, l.f, arrays, sp) is .Some(at) { starts.insert(addr, at) } }
     let touched: Set<u32> = Set.new()
     for id in l.touched { touched.insert(l.f.resolve(id)) }
     let u = stack_uses(c, l.f)
@@ -1041,8 +1149,9 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
     // The words that each call finds in its own block, and the calls that get what earlier blocks stored.
     let found: Vec<(u64, u32, i64)> = []
     let early: Vec<(u32, u64)> = []
-    // The stores that save a register, by block and number.
+    // The stores that save a register, by block and number, and those that `pop` takes back before any call.
     let saves: Set<(u32, u64)> = Set.new()
+    let undone: Set<(u32, u64)> = Set.new()
     for b in f.blocks {
         let list: Vec<(i64, i64, bool)> = []
         let block = touches.len().to_u32()
@@ -1056,6 +1165,8 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
         }
         let waiting: Vec<(i64, u8)> = []
         let is_early = true
+        // Where the stores since the last call are in `list`.
+        let since: u64 = 0
         let kept = if c.word == 32 { kept_places(c, f, arrays, b) } else { Map.new() }
         for index in 0..b.stmts.len() {
             match b.stmts[index] {
@@ -1064,17 +1175,33 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
                     list.push((at, size, true))
                     loads.push((at, size))
                 }
+                // As in `call next; next: pop %ebx`, which finds out where the code is, and `push $1; pop %eax`.
+                .Load(id) if popped.contains(f.resolve(id)) => if stack_place(c, f, arrays, f.node(id).a) is .Some(at) {
+                    for k in since..list.len() { if list[k].0 == at && !list[k].2 { undone.insert((block, k)) } }
+                    waiting.retain { x => x.0 != at }
+                }
                 .Store { addr, value } if !probes.contains(f.resolve(value)) => if (if kept.contains(index) { kept.get_cloned(index) } else { stack_place(c, f, arrays, addr) }) is .Some(at) {
                     // Only the push itself: the same value may be stored there again for a call.
                     if spare.remove((block, at, f.resolve(value))) { continue }
-                    if is_kept(c, f.node(value)) && !u.unsaved.contains(at) { saves.insert((block, list.len())) } else { waiting.push((at, f.node(value).bits / 8)) }
+                    if is_kept(c, f.node(value)) && !u.unsaved.contains(at) { saves.insert((block, list.len())) } else {
+                        waiting.push((at, f.node(value).bits / 8))
+                        // A vector register can hold several arguments.
+                        if c.style == .Windows { for more in 1..f.node(value).bits.to_i64() / 64 { waiting.push((at + more * 8, 8)) } }
+                    }
                     list.push((at, f.node(value).bits.to_i64() / 8, false))
                 }
-                .Call(id) if c.is_in_a_row() => {
+                .Call(id) => {
+                    since = list.len()
+                    if !c.is_in_a_row() { continue }
                     let call: view ir.Call = f.calls[f.node(id).imm]
                     for (at, size) in waiting { found.push((call.addr, block, at)); out.written.insert((call.addr, at), size) }
-                    if is_early { early.push((block, call.addr)) }
-                    if w.may_take_words(call.callee) { waiting.clear(); is_early = false }
+                    if is_early { early.push((block, f.node(id).imm)) }
+                    if c.style == .Windows {
+                        let (start, most) = w.most_taken(call, starts)
+                        let end = start
+                        while end < most && out.written.contains((call.addr, end)) { end += c.bytes().to_i64() }
+                        waiting.retain { x => x.0 < start || x.0 >= end }
+                    } else if w.may_take_words(call.callee) { waiting.clear(); is_early = false }
                 }
                 _ => ()
             }
@@ -1091,7 +1218,7 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
             let (at, size, reads) = touches[b][k]
             // Where a register is saved, there is no argument. Only GCC for Cortex-M also pushes registers
             // that need no saving, to make room.
-            if reads || (u.saved.contains(at) && (c.word == 64 || saves.contains((b.to_u32(), k)))) { continue }
+            if reads || undone.contains((b.to_u32(), k)) || (u.saved.contains(at) && (c.word == 64 || saves.contains((b.to_u32(), k)))) { continue }
             if at < BELOW_ARRAYS && is_exposed(escapes, [], at, size) {
                 out.doubtful.insert((b.to_u32(), at))
                 // Both words of a large number are there.
@@ -1105,7 +1232,7 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
             if !ever { out.words.insert((ir.NONE, at), size.to_u8()) }
         }
     }
-    if out.words.len() > 0 { carry_arguments(c, f, arrays, mut out) }
+    let arriving = if out.words.len() > 0 { carry_arguments(w, f, arrays, starts, mut out) } else { Map.new() }
     if l.idle.len() > 0 {
         let writes: Map<i64, u64> = Map.new()
         for b in f.blocks {
@@ -1118,9 +1245,17 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
         let is_certain = out.words.contains((block, at))
         if is_certain || out.doubtful.contains((block, at)) { out.stored.insert((addr, at), is_certain) }
     }
-    let arriving: Map<u32, Vec<i64>> = Map.new()
-    for (b, at) in out.carried.items_view() { arriving.push_entry(b, at) }
-    for (block, addr) in early { for at in arriving.get_cloned(block) ?? [] { out.stored.insert((addr, at), true) } }
+    // What is left of that at each call. On Windows, a call only takes the words that it gets.
+    let left: Set<i64> = Set.new()
+    let current = ir.NONE
+    for (block, index) in early {
+        if block != current { current = block; left = Set.new(); for at in arriving.get_cloned(block) ?? [] { left.insert(at) } }
+        let call: view ir.Call = f.calls[index]
+        for at in left.items_view() { out.stored.insert((call.addr, at), true) }
+        if c.style != .Windows || left.is_empty() { continue }
+        let (at, most) = w.most_taken(call, starts)
+        while at < most && (left.contains(at) || out.written.contains((call.addr, at))) { left.remove(at); at += c.bytes().to_i64() }
+    }
     out
 }
 
@@ -1133,6 +1268,24 @@ priv fn World.may_take_words(w: World, callee: ir.Callee) -> bool {
     }
 }
 
+/// Where the words on the stack begin that a call may take on Windows, and where they end at the latest. It gets those
+/// from there up to the first one that has not been stored.
+///
+/// Compilers put the last argument there first. If another one needs a function of the compiler's own library, that is called
+/// in between, and can look like it takes anything. It gets nothing as long as the words below are not there, or if
+/// the code did not set all registers for arguments. Then the words are still for the call after it. If that is wrong, it
+/// shows some more than it gets, which does no harm.
+priv fn World.most_taken(w: World, call: ir.Call, starts: Map<u64, i64>) -> (i64, i64) {
+    let c = w.convention
+    let .Some(start) = starts.get_cloned(call.addr) else { return (0, 0) }
+    if !w.may_take_words(call.callee) { return (0, 0) }
+    let most = MOST_ON_STACK
+    if call.callee is .Direct(to) && w.signature(to) is .Some(s) && !s.open && s.format == 0 {
+        most = if s.params.len() > c.int_count { std.num.min(most, s.params.len() - c.int_count) } else { 0 }
+    } else if call.written < c.int_count { return (0, 0) }
+    (start, start + (most * c.bytes()).to_i64())
+}
+
 /// Whether all parameters come in registers, even if none of them takes one that is only for numbers.
 priv fn abi.Convention.fits_registers(c: abi.Convention, s: abi.Signature) -> bool {
     let words: u64 = 0
@@ -1142,8 +1295,9 @@ priv fn abi.Convention.fits_registers(c: abi.Convention, s: abi.Signature) -> bo
 
 /// Adds to `out` what some path to a block has written for the call there. Paths that only differ in
 /// an argument, or in the format it goes with, often share the call. One that passes less leaves
-/// something else in the place of the rest, which the callee ignores.
-priv fn carry_arguments(c: abi.Convention, f: ir.Func, arrays: Set<u32>, mut out: Outgoing) {
+/// something else in the place of the rest, which the callee ignores. Returns what gets to each block.
+priv fn carry_arguments(w: World, f: ir.Func, arrays: Set<u32>, starts: Map<u64, i64>, mut out: Outgoing) -> Map<u32, Vec<i64>> {
+    let c = w.convention
     let reachable = f.reachable()
     // What is there at the end of each block, or `.None` where that is not known yet.
     let ready: Vec<Option<Map<i64, u8>>> = Vec.filled(f.blocks.len(), .None)
@@ -1165,23 +1319,32 @@ priv fn carry_arguments(c: abi.Convention, f: ir.Func, arrays: Set<u32>, mut out
             for s in f.blocks[b].stmts {
                 match s {
                     // It takes them, or may write over them.
+                    .Call(id) if c.style == .Windows => {
+                        let (at, most) = w.most_taken(f.calls[f.node(id).imm], starts)
+                        while at < most && state.contains(at) { state.remove(at); at += c.bytes().to_i64() }
+                    }
                     .Call(_) | .Asm(_) => state = Map.new()
                     .Store { addr, .. } => if stack_place(c, f, arrays, addr) is .Some(at) && out.words.get_cloned((b.to_u32(), at)) is .Some(size) { state.insert(at, size) }
                     _ => ()
                 }
             }
+            // More can mean that a call takes more, so what was there once stays.
+            if ready[b] is .Some(old) { old.for_each { at, size => if size > (state.get_cloned(at) ?? 0) { state.insert(at, size) } } }
             let is_same = ready[b] is .Some(old) && old == state
             if !is_same { ready[b] = .Some(state); changed = true }
         }
         if !changed { break }
     }
+    let arriving: Map<u32, Vec<i64>> = Map.new()
     for b in 0..entering.len() {
         for at in entering[b].keys() {
+            arriving.push_entry(b.to_u32(), at)
             if out.words.contains((b.to_u32(), at)) { continue }
             out.words.insert((b.to_u32(), at), entering[b].get_cloned(at) ?? c.bytes().to_u8())
             out.carried.insert((b.to_u32(), at))
         }
     }
+    arriving
 }
 
 /// Whether some path from `touches[block][from]` on reads a part of `at..at + size` before writing that part.
@@ -1241,7 +1404,7 @@ pub fn World.find_copied(w: World, l: Lifter, mut j: Jumps) -> bool {
         if j.copied.contains(at) || bytes > MOST_ON_STACK * c.bytes() { continue }
         let .Some(place) = stack_place(c, f, arrays, to) else { continue }
         let is_argument = false
-        for sp in l.tops { if stack_place(c, f, arrays, sp) is .Some(top) && top <= place && place < top + (MOST_ON_STACK * c.bytes()).to_i64() { is_argument = true } }
+        for (_, sp) in l.tops { if stack_place(c, f, arrays, sp) is .Some(top) && top <= place && place < top + (MOST_ON_STACK * c.bytes()).to_i64() { is_argument = true } }
         for k in used { if k >= place && k < place + bytes.to_i64() { is_argument = false } }
         if is_argument { j.copied.insert(at); found = true }
     }
