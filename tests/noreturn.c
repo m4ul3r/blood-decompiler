@@ -7,8 +7,7 @@ typedef int64_t i64;
 void abort(void) __attribute__((noreturn));
 void exit(int) __attribute__((noreturn));
 
-// What the program's own functions count. Nothing outside of the file can name it, so `--readable` leaves out the
-// functions that read it. That is wanted: on their own, they would call `err` of the C library.
+// What the program's own functions count. The C library has functions with their names, which neither version may call.
 static i64 errors;
 
 KEEP void err(int code, const char *message) { errors += code + message[0]; }

@@ -1,8 +1,11 @@
 """Regression tests for interrupted native and Thumb comparisons."""
 import os
+import shutil
 import signal
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 if __package__:
@@ -46,6 +49,43 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(self.compare(crash, lambda: 0), (roundtrip.NOTHING, 2, 2))
         self.assertEqual(self.compare(lambda: 0, crash), ("f: crashed with SIGKILL", 2, 0))
         self.assertEqual(self.compare(error, lambda: 0), ("raised ValueError: bad call", 1, 0))
+
+
+class FragmentBindingTests(unittest.TestCase):
+    def check_binding(self, target):
+        # A different result on each call also catches the two sides sharing one counter.
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "collisions.c"
+            source.write_text("""
+static int counter;
+int getpid(void) { return --counter; }
+int correct(int x) { return getpid() + x; }
+int incorrect(int x) { return getpid() + x; }
+""")
+            trials = roundtrip.Trials(5, 1, target.nan)
+            target.prepare(None, work, {}, trials)
+            original = str(source.with_suffix(".so"))
+            roundtrip.build_readable(target, source, "gcc -O0", original)
+
+            def fragment(name):
+                op = "+" if name == "correct" else "-"
+                return f"extern int getpid(void);\nint {name}(int x) {{\n    return x {op} getpid();\n}}\n"
+
+            specs = [(name, "i32", ["i32"]) for name in ("correct", "incorrect")]
+            _, _, results, compared = roundtrip.compare_readable(
+                target, None, original, specs, trials, work + "/one", "bindings", False, fragment)
+            self.assertEqual(compared, {"correct", "incorrect"})
+            self.assertEqual(results["correct"], ("same", ""))
+            self.assertEqual(results["incorrect"][0], "WRONG")
+            self.assertIn("decompiled gives", results["incorrect"][1])
+
+    def test_native_twin_precedes_libc(self):
+        self.check_binding(roundtrip.Native())
+
+    @unittest.skipUnless(shutil.which("aarch64-linux-gnu-gcc") and shutil.which("qemu-aarch64"),
+                         "requires the AArch64 compiler and QEMU")
+    def test_guest_twin_precedes_libc(self):
+        self.check_binding(roundtrip.TARGETS["arm64"]())
 
 
 class ThumbTests(unittest.TestCase):

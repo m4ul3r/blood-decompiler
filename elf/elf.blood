@@ -18,6 +18,10 @@ priv fn is_for_variables(name: str) -> bool {
 /// Whether the linker puts the addresses there that code reads for what may be somewhere else.
 pub fn Section.holds_slots(s: Section) -> bool { s.name == ".got" || s.name == ".got.plt" }
 
+/// The compiler that all of the compiled code in a file is from, if the file says so and there is only one.
+@derive(Copy, Eq)
+pub enum Maker { Unknown, Gcc, Clang }
+
 /// What a name refers to.
 @derive(Copy, Eq)
 pub enum SymbolKind { Function, Object, Import, Other }
@@ -75,6 +79,7 @@ pub struct Image {
     pub microcontroller: bool = false
     /// The other instruction set that some of the code is in, if the file says that there is one. See `other_code`.
     pub other_code: str = ""
+    pub maker: Maker = .Unknown
     /// O32 PIC code addresses its global offset table relative to this register value.
     pub global_pointer: u64
     /// File-only metadata must not contribute to code or variable ranges.
@@ -105,6 +110,9 @@ pub struct Image {
     pub stubs: Map<u64, u64>
     /// Addresses that are read-only once the loader is done, as `start..end`.
     pub relro: (u64, u64)
+    /// What the program can write to although its segment says that it cannot, each as `start..end`. The code that starts a
+    /// kernel sets variables there, and only then locks the memory. The sections say so.
+    pub set_early: Vec<(u64, u64)> = []
     /// Where code and variables are in an image that is linked at a fixed place, as `start..end`.
     /// Images that can be loaded anywhere start near zero, and get an empty range.
     pub fixed: (u64, u64)
@@ -128,6 +136,7 @@ pub struct Image {
 /// The file is not an executable this program can read.
 pub struct Unsupported { pub reason: str }
 
+const SHF_WRITE: u64 = 1
 priv const SHF_ALLOC: u64 = 2
 priv const SHF_EXECINSTR: u64 = 4
 priv const SHF_TLS: u64 = 0x400
@@ -153,6 +162,23 @@ priv const DF_1_PIE: u64 = 0x0800_0000
 priv const STT_TLS: u8 = 6
 priv const SHF_COMPRESSED: u64 = 0x800
 
+/// The compiler that `comment` names, a section where each one that had a part in the file leaves its name. Assembly code has
+/// none there.
+fn maker_of(comment: [u8]) -> Maker {
+    let found: Maker = .Unknown
+    let start: u64 = 0
+    for at in 0..=comment.len() {
+        if at < comment.len() && comment[at] != 0 { continue }
+        let name = std.text.from_utf8_slice(comment[start..at]) catch { std.Malformed { .. } => "" }
+        start = at + 1
+        if name.is_empty() || name.starts_with("Linker: ") { continue }
+        let one: Maker = if name.starts_with("GCC: ") { .Gcc } else if name.contains("clang version ") { .Clang } else { return .Unknown }
+        if found != .Unknown && found != one { return .Unknown }
+        found = one
+    }
+    found
+}
+
 /// `.zdebug_` is how older tools name what they compressed.
 fn is_for_debugging(name: str) -> bool { name.starts_with(".debug_") || name.starts_with(".zdebug_") }
 
@@ -170,6 +196,20 @@ priv fn is_marked_program(bytes: [u8], elf: binfmt.Elf64File, is_narrow: bool) -
         }
     }
     false
+}
+
+/// No program for any of the machines has code from here up to `NOWHERE_END`: in the addresses that they have, the upper
+/// bits are all equal, at least eight of them. So the graph of a function can use these for blocks that are not in the file.
+pub const NOWHERE: u64 = 1 << 62
+pub const NOWHERE_END: u64 = 0xff << 56
+
+pub fn is_nowhere(addr: u64) -> bool { addr >= NOWHERE && addr < NOWHERE_END }
+
+/// A file can say all the same that it has code there.
+fn refuse_nowhere(segments: Vec<Segment>) fails { Unsupported } {
+    for s in segments {
+        if s.executable && s.addr < NOWHERE_END && s.addr + s.size > NOWHERE { fail Unsupported { reason: "code at 0x${hex(s.addr)}, an address that no program can have" } }
+    }
 }
 
 priv fn opcode_maps(machine: Machine) -> x86.Tables {
@@ -234,13 +274,17 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
             writable: (p.p_flags & PF_W) != 0, executable: (p.p_flags & PF_X) != 0,
         })
     }
+    refuse_nowhere(segments)?
     let sections: Vec<Section> = []
     let debug_sections: Vec<Section> = []
+    let set_early: Vec<(u64, u64)> = []
+    let maker: Maker = .Unknown
     for i in 0..elf.shdrs.len() {
         let s = elf.shdrs[i]
         let in_file = s.sh_type != SHT_NOBITS && s.sh_offset <= bytes.len() && s.sh_size <= bytes.len() - s.sh_offset
         let name = if made is .Some(o) { o.names[i].clone() } else { binfmt.section_name(bytes, elf, i) ?? "" }
         if (s.sh_flags & SHF_ALLOC) == 0 {
+            if in_file && name == ".comment" { maker = maker_of(bytes[s.sh_offset..s.sh_offset + s.sh_size]) }
             if s.sh_type != SHT_NOBITS && is_for_debugging(name) {
                 let compressed = s.sh_flags & SHF_COMPRESSED != 0 || name.starts_with(".z")
                 debug_sections.push(Section { name, addr: 0, size: s.sh_size, offset: s.sh_offset, executable: false, in_file, holds_variables: false, compressed })
@@ -251,6 +295,9 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
         if (s.sh_flags & SHF_TLS) != 0 && s.sh_type == SHT_NOBITS { continue }
         if s.sh_size > std.u64.MAX - s.sh_addr { fail Unsupported { reason: "invalid section size" } }
         let executable = (s.sh_flags & SHF_EXECINSTR) != 0
+        if s.sh_flags & SHF_WRITE != 0 && s.sh_size > 0 {
+            for g in segments { if !g.writable && s.sh_addr >= g.addr && s.sh_addr - g.addr < g.size { set_early.push((s.sh_addr, s.sh_addr + s.sh_size)) } }
+        }
         let holds_variables = !executable && s.sh_size > 0 && is_for_variables(name)
         sections.push(Section { name, addr: s.sh_addr, size: s.sh_size, offset: s.sh_offset, executable, in_file, holds_variables })
     }
@@ -289,9 +336,10 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     let code = code_ranges(segments, sections)
     let is_fixed = has_fixed_place(machine, elf.ehdr.e_type, relocations, code)
     let image = Image {
-        format: .Elf, big_endian, global_pointer: 0, debug_sections, decoder,
-        machine, entry, fixed: if is_fixed { fixed_range([s for s in segments if elf.ehdr.e_type != ET_EXEC || !s.is_template()], sections, machine == .Arm32) } else { (0, 0) }, modes: [], microcontroller: machine == .Arm32 && attributes.microcontroller, passes_floats: attributes.passes_floats || (machine == .Arm32 && elf.ehdr.e_flags & EF_ARM_HARD_FLOAT != 0), code, thread_data, is_program, segments, sections, symbols: [], indirect, by_addr: Map.new(), functions: [], relocations, sites: [], chains: [], pushes: [], stubs: Map.new(), relro, bytes,
+        format: .Elf, big_endian, global_pointer: 0, debug_sections, maker, decoder,
+        machine, entry, fixed: if is_fixed { fixed_range(if elf.ehdr.e_type == ET_EXEC && machine != .Arm32 { [s for s in segments if !s.is_template()] } else { segments.clone() }, sections, machine == .Arm32) } else { (0, 0) }, modes: [], microcontroller: machine == .Arm32 && attributes.microcontroller, passes_floats: attributes.passes_floats || (machine == .Arm32 && elf.ehdr.e_flags & EF_ARM_HARD_FLOAT != 0), code, thread_data, is_program, segments, sections, symbols: [], indirect, by_addr: Map.new(), functions: [], relocations, sites: [], chains: [], pushes: [], stubs: Map.new(), relro, bytes,
     }
+    image.set_early = move set_early
     if made is .Some(o) { image.find_linkage(o.tags, symbols) }
     match machine {
         .X86 | .I386 => image.find_stubs(mut symbols)
@@ -528,8 +576,9 @@ priv fn has_fixed_place(machine: Machine, kind: u16, relocations: Relocations, c
     false
 }
 
-/// Linux links the variables that each processor has its own copy of at zero, apart from the rest of the kernel. Code
-/// counts from where a copy is, so nothing is at these addresses.
+/// In a kernel for x86-64, Linux links the variables that each processor has its own copy of at zero, apart from the rest.
+/// Code counts from where a copy is, so nothing is at these addresses. For other machines, a segment like that has variables
+/// of the program, but only on 32-bit ARM does `fixed_range` take a range that starts there. Elsewhere, the rest counts.
 priv fn Segment.is_template(s: Segment) -> bool { s.addr == 0 && s.writable && !s.executable }
 
 /// See `Image.fixed`. If `is_known`, the image is linked at a fixed place even if that is near zero.
