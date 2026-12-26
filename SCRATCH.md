@@ -573,7 +573,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Values of one function lead to the same record if a variable that the function follows can be any of them, or if one is a
   link of the other: loaded from a field that leads to the same type again, or stored there. A variable for two
   parameters does not count, because compilers merge the ends of unrelated paths. What only that connects may never
-  cost a record: it is left out where the fields do not fit together (`Shapes.bind_likely`).
+  cost a record: it is left out where the fields do not fit together (`Shapes.connect`).
+- A wrong record is worse than none. So a function that shows only one place of what it gets connects nothing, but takes
+  the record of what it gets if that is one: it may free anything, or look at a mark that all kinds of things have. A
+  field adds nothing to the record of a parameter, and says nothing if it goes to parameters with different records:
+  the types of a union often start with the same fields (`Shapes.connect_fields`).
 - Records and other pointer types spread across calls in two steps: `emit/propagate` finds out which parameters and
   results are the same record, and `emit/prototypes` everything else. In a declaration, a structure of the C library
   goes before a record, and that before an element type.
