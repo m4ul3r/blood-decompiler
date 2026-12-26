@@ -59,6 +59,11 @@ APART int64_t takes_three(int n, ...) { va_list l; va_start(l, n); struct three_
 //@ i64 t_takes_three i64 i32
 int64_t t_takes_three(int64_t x, int y) { struct three_words v = {x, 5, y}; return takes_three(y, v) + 1; }
 #endif
+#ifdef __x86_64__
+APART int64_t behind_a_gap(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, ...) { va_list l; va_start(l, g); __int128 v = va_arg(l, __int128); va_end(l); return (int64_t)(v >> 64) * 3 + (int64_t)v + a + b + c + d + e + f + g; }
+//@ i64 t_behind_a_gap i64 i64
+int64_t t_behind_a_gap(int64_t x, int64_t y) { return behind_a_gap(1, 2, 3, 4, 5, 6, 7, (__int128)y << 64 | (uint64_t)x); }
+#endif
 //@only arm64
 #ifdef __aarch64__
 APART double after_number(double x, ...) { va_list l; va_start(l, x); double v = va_arg(l, double); va_end(l); return v * 3 - x; }
