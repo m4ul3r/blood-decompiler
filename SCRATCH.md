@@ -511,6 +511,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - One word on the stack, right where the stack pointer is, only counts as padding if a `push` put it there. After a `mov`, it
   is an argument if all registers are in use for the call. If not, there is a note, since Clang stores a parameter that
   nothing needs in the same place at `-O0`, with the same code.
+- A function that only jumps to an unknown one leaves its own words on the stack to it, and nothing in the code shows that. Nine of
+  ten such functions have none, so there is only a note if something speaks for it: a word that it reads or writes itself or
+  gets from a caller, a word at all other calls of the callee, or a C++ name (`abi.words_by_name`). Otherwise the arguments
+  after the registers are lost without a note. That goes for all machines, and where more than four registers hold arguments
+  there is no note at all.
 - On Windows, the linker puts `jmp [slot]` next to the code for an import that was not declared as one (`pe_stubs`). Compilers
   end functions like that, too: with a prefix on x86-64, but not on i386, where a symbol of another name keeps the function.
 - The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
