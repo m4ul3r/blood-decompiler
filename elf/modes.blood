@@ -221,7 +221,7 @@ priv struct Search {
     /// Code that nothing seemed to lead to when it was found, and whether something other than the end
     /// of other code comes before it, such as constants. The last one says whether that are instructions that do nothing.
     lone: Vec<(u64, bool, bool)>
-    /// Data in the code that something takes the address of.
+    /// Data in the code, or the start of a relocated table, that something takes the address of.
     data: Set<u64>
     /// Places that code reads through a register, and how many bytes. Most are constants, but some are code that gets
     /// copied, so `settle_reads` decides.
@@ -238,8 +238,13 @@ priv struct Search {
     found_in_arm: u64 = 0
     /// Jumps through a table.
     table_jumps: Set<u64> = Set.new()
-    /// Byte-indexed dispatch tables already followed from a function, including its repeated dispatches.
+    /// Let other code name the starts of functions and adjacent tables before following a dispatch.
+    pending: Vec<(arm32.Insn, Values, Entry)> = []
+    /// Indexed dispatch tables already followed from a function, including its repeated dispatches.
     dispatches: Set<(u64, u64)> = Set.new()
+    link_jumps: Set<u64> = Set.new()
+    /// The first and last relocated pointers to each possible label, built only for a dispatch.
+    slots: Map<u64, (u64, u64)> = Map.new()
     stripped: bool = false
     /// Jumps through a register whose targets are not known.
     open_jumps: Vec<u64> = []
@@ -280,6 +285,7 @@ priv fn find_modes(mut image: Image, move marks: Marks, attributes: Attributes) 
     for (at, to) in s.jumps { if s.starts.contains(to) { s.calls.push((at, to)) } }
     image.transfers = std.mem.take(mut s.calls)
     image.far_jumps = std.mem.take(mut s.far_jumps)
+    image.link_jumps = std.mem.take(mut s.link_jumps)
     // Now that it is known where the code is, addresses do not have to say it.
     for slot in image.relocations.pointers.keys() {
         let to = image.relocations.pointers.get_cloned(slot) ?? 0
@@ -404,6 +410,12 @@ priv fn Search.follow(mut s: Search, image: Image) {
             if s.goes_on(image, addr, false) { s.walk(image, addr, false, v) }
             continue
         }
+        if (try s.pending.pop()).ok() is .Some((i, v, e)) {
+            let is_followed = s.follow_dispatch(image, i, v, e)
+            // Whatever the table has, a word out of it is not the address that the caller left.
+            if i.flow() is .Return { s.link_jumps.insert(i.addr) } else if !is_followed { s.follow_table(image, i, v) }
+            continue
+        }
         break
     }
 }
@@ -451,8 +463,14 @@ priv struct Values {
     entry_point: Option<u64> = .None
     /// Unconditional writes on this path, excluding anything a later call could have changed.
     written: u32 = 0
-    /// Registers holding zero-extended bytes, which bound an index even without a comparison.
-    bytes: u32 = 0
+    /// Possible opcodes: integers read from memory or masked off, including register copies.
+    indices: u32 = 0
+    masked: Limit = Limit {}
+    /// The first forward literal that this path loads. In a small private A32 function the
+    /// literal pool often separates its cases from the next function.
+    pool: u64 = 0
+    /// A dispatch address stored at [sp] just before a jump to the shared reload.
+    spilled: bool = false
     known: [u64; 16] = [0; 16]
     is_known: u32 = 0
     /// The known ones that jumps, calls or other registers brought here. They lead to tables, which show whether they
@@ -479,7 +497,7 @@ priv struct Limit { name: u32 = 0, count: u64 = 0 }
 /// A register that has to do with an entry of a table, where that table is, and how many entries it has. 0 if nothing
 /// tells.
 @derive(Copy)
-priv struct Entry { r: u8, start: u64, count: u64, by_byte: bool = false }
+priv struct Entry { r: u8, start: u64, count: u64, indexed: bool = false }
 
 priv fn Values.get(v: Values, r: u8) -> Option<u64> { if (v.is_known >> r.to_u32()) & 1 != 0 { .Some(v.known[r]) } else { .None } }
 
@@ -497,8 +515,8 @@ priv fn Values.carried(v: Values, changed: u32) -> Values {
 /// Leaves out what is known about `registers`.
 priv fn Values.forget(mut v: Values, registers: u32) {
     v.is_known &= ~registers
-    v.bytes &= ~registers
     v.written &= ~registers
+    v.indices &= ~registers
     let rest = registers
     let r: u64 = 0
     while rest != 0 {
@@ -517,18 +535,25 @@ priv fn Values.note(mut v: Values, i: arm32.Insn, value: Option<(u8, u64)>, is_c
     let new = value
     let is_from_elsewhere = is_carried
     let entry = v.loads_entry(i)
+    if v.spilled && !(i.flow() is .Jump(_)) { v.spilled = false }
+    let index = false
     let place = Option<Entry>.None
     let sum = Option<Entry>.None
     let name = Option<u32>.None
     let scaled: u64 = 0
     if i.class == .DataRegister {
         let d = i.data()
-        if d.op == .Add && d.operand is .Register { rm, amount: 0, .. } && v.entry_at(d.rn, rm, 0) is .Some((start, count)) { place = .Some(Entry { r: d.rd, start, count }) }
+        // Calculating another constant (often `add r,pc,r`) does not replace the indexed address.
+        if d.op == .Add && value.is_none() && d.operand is .Register { rm, shift, amount } && (amount == 0 || (!i.is_thumb && shift == .Lsl && amount == 2))
+            && v.entry_at(d.rn, rm, amount) is .Some((start, count)) {
+            place = .Some(Entry { r: d.rd, start, count, indexed: amount == 2 && (v.indices >> rm.to_u32()) & 1 != 0 })
+        }
         if v.adds_entry(d) is .Some((start, count)) { sum = .Some(Entry { r: d.rd, start, count }) }
         if d.op == .Mov && d.operand is .Register { rm, shift, amount } {
             if amount == 2 && shift == .Lsl { scaled = v.count_of(rm, v.compared) }
             if amount == 0 {
                 name = .Some(v.names[rm])
+                index = (v.indices >> rm.to_u32()) & 1 != 0
                 if v.get(rm) is .Some(known) { new = .Some((d.rd, known)); is_from_elsewhere = true }
             }
         }
@@ -539,13 +564,18 @@ priv fn Values.note(mut v: Values, i: arm32.Insn, value: Option<(u8, u64)>, is_c
     if i.is_conditional() { return }
     if !i.is_thumb {
         v.written |= written
+        if i.class == .LoadLiteral && i.target() is .Some(at) && at > i.addr && (v.pool == 0 || at < v.pool) { v.pool = at }
         if i.class == .LoadStoreImmediate || i.class == .LoadStoreRegister {
             let a = i.access()
-            if a.is_load && a.size == 1 && !a.is_signed { v.bytes |= 1u32 << a.rt.to_u32() }
-        } else if i.class == .DataImmediate && i.data().op == .And && i.data().operand is .Immediate { value: 255, .. } {
-            // An interpreter can read the opcode together with its argument, then keep the low byte.
-            v.bytes |= 1u32 << i.data().rd.to_u32()
-        }
+            if a.is_load {
+                v.indices |= 1u32 << a.rt.to_u32()
+            } else if v.entry is .Some(e) && e.indexed && a.size == 4 && a.rn == arm32.SP && !a.writes_back && a.rt == e.r && a.offset is .Immediate { value: 0, .. } {
+                v.spilled = true
+            }
+        } else if i.class == .DataImmediate && i.data().op == .And && i.data().operand is .Immediate { value: mask, .. } {
+            v.indices |= 1u32 << i.data().rd.to_u32()
+            v.masked = Limit { name: v.names[i.data().rd], count: mask.to_u64() + 1 }
+        } else if index { v.indices |= 1u32 << i.data().rd.to_u32() }
     }
     if entry is .Some(_) { v.entry = entry }
     if place is .Some(_) { v.place = place }
@@ -565,7 +595,9 @@ priv fn Values.entry_at(v: Values, rn: u8, rm: u8, amount: u8) -> Option<(u64, u
     if amount != 0 && amount != 2 { return .None }
     // Without a shift, either register can have the address.
     let (start, index) = if v.get(rn) is .Some(start) { (start, rm) } else if amount == 0 { (v.get(rm)?, rn) } else { return .None }
-    .Some((start, v.count_of(index, if amount == 2 { v.compared } else { v.scaled })))
+    let count = v.count_of(index, if amount == 2 { v.compared } else { v.scaled })
+    let masked = if amount == 2 { v.count_of(index, v.masked) } else { 0 }
+    .Some((start, if masked != 0 && (count == 0 || masked < count) { masked } else { count }))
 }
 
 /// The table whose own address `d` adds to one of its entries, and how many of those it has.
@@ -583,10 +615,15 @@ priv fn Values.loads_entry(v: Values, i: arm32.Insn) -> Option<Entry> {
     let a = i.access()
     if !a.is_load || a.size != 4 || !a.is_indexed || a.is_subtracted || a.writes_back { return .None }
     if a.offset is .Register { rm, amount, shift } && v.entry_at(a.rn, rm, amount) is .Some((start, count)) {
-        let by_byte = amount == 2 && shift == .Lsl && (v.bytes >> rm.to_u32()) & 1 != 0
-        return .Some(Entry { r: a.rt, start, count, by_byte })
+        let indexed = amount == 2 && shift == .Lsl && (v.indices >> rm.to_u32()) & 1 != 0
+        return .Some(Entry { r: a.rt, start, count, indexed })
     }
-    if a.offset is .Immediate { value: 0, .. } && v.place is .Some(e) && e.r == a.rn { .Some(Entry { r: a.rt, start: e.start, count: e.count }) } else { .None }
+    let .Immediate { value, .. } = a.offset else { return .None }
+    if v.spilled && a.rn == arm32.SP && value == 0 && v.entry is .Some(saved) { return .Some(Entry { r: a.rt, ..saved }) }
+    let e = v.place?
+    if e.r != a.rn || (value != 0 && !e.indexed) { return .None }
+    // GCC shares a base between tables and adds the displacement in the load.
+    .Some(Entry { r: a.rt, start: (e.start + value.to_u64()) & 0xffff_ffff, ..e })
 }
 
 /// The value that an instruction puts in a register, if only constants go into it.
@@ -680,7 +717,12 @@ priv fn Search.walk(mut s: Search, image: Image, start: u64, is_thumb: bool, bef
         if s.stripped && !is_thumb && v.entry_point != .Some(at) && s.starts.contains(at) {
             v.entry_point = .Some(at)
             v.written = 0
-            v.bytes = 0
+            v.indices = 0
+            v.masked = Limit {}
+            v.pool = 0
+            v.spilled = false
+            v.place = .None
+            v.entry = .None
         }
         let .Some(i) = arm32.decode(code, at - base, at, is_thumb, it) else { return }
         if i.class == .Unknown { return }
@@ -707,8 +749,9 @@ priv fn Search.walk(mut s: Search, image: Image, start: u64, is_thumb: bool, bef
         let is_carried = v.is_carried != 0 && value is .Some(_) && value_of(image, i, Values { is_known: v.is_known & ~v.is_carried, ..v }) is .None
         if flow is .JumpRegister || flow is .Return {
             // `bx lr` can jump through a table too, if the load put an entry in lr.
-            let followed = s.stripped && !is_thumb && v.dispatch(i) is .Some(e) && s.follow_dispatch(image, i, v, e)
-            if !followed && flow is .JumpRegister { s.follow_table(image, i, v) }
+            if s.stripped && !is_thumb && v.dispatch(i) is .Some(e) && image.is_fixed(e.start) {
+                s.pending.push((i, v, e))
+            } else if flow is .JumpRegister { s.follow_table(image, i, v) }
         }
         v.note(i, value, is_carried)
         if value is .Some((r, known)) && !is_carried && r != arm32.PC && !i.is_conditional() { s.note_address(image, i, known) }
@@ -829,7 +872,9 @@ priv fn Search.note_pointer(mut s: Search, value: u64, is_address: bool) {
 
 /// Notes an address that code puts together.
 priv fn Search.note_address(mut s: Search, image: Image, i: arm32.Insn, value: u64) {
-    if i.class == .LoadLiteral || (i.class == .MoveWide && !i.is_upper()) || s.area_of(value) is .None { return }
+    if i.class == .LoadLiteral || (i.class == .MoveWide && !i.is_upper()) { return }
+    if s.stripped && !i.is_thumb && image.relocations.pointers.contains(value) { s.data.insert(value) }
+    if s.area_of(value) is .None { return }
     if value & 1 == 0 { s.data.insert(value) }
     s.note_pointer(value, true)
 }
@@ -930,25 +975,33 @@ priv fn arm32.Insn.jump_register(i: arm32.Insn) -> Option<u8> {
     .None
 }
 
-/// An A32 jump to a word indexed by a byte. A jump to an address supplied by the caller does not reach
-/// a table just because the function also takes its address.
+/// The jump must consume the word selected by the index, not just occur in a function that
+/// also takes the address of a table. The opcode's width and signedness make no difference.
 priv fn Values.dispatch(v: Values, i: arm32.Insn) -> Option<Entry> {
-    let e = if i.class == .LoadStoreRegister { v.loads_entry(i)? } else {
+    let e = if i.class == .LoadStoreRegister || i.class == .LoadStoreImmediate { v.loads_entry(i)? } else {
         let loaded = v.entry?
         if loaded.r != i.jump_register()? { return .None }
         loaded
     }
-    if e.by_byte { .Some(e) } else { .None }
+    if e.indexed { .Some(e) } else { .None }
 }
 
-/// A byte-indexed tail call through function pointers looks just like a computed goto. Only follow
-/// a table inside the known bounds of its dispatcher, with evidence that a target needs its state.
+/// A table of tail calls looks like a computed goto. Without a symbol giving the size,
+/// require a frame, a literal pool reached from this entry, and cases that dispatch again
+/// or take down that frame. A pointer from elsewhere leaves the usual function search in charge.
 priv fn Search.follow_dispatch(mut s: Search, image: Image, i: arm32.Insn, v: Values, e: Entry) -> bool {
-    let .Some(f) = image.function_at(i.addr) else { return false }
-    if f.estimated || f.size == 0 || v.entry_point != .Some(f.addr) { return false }
-    if s.dispatches.contains((f.addr, e.start)) { return true }
-    let end = f.addr + f.size
-    if image.start_after(f.addr) is .Some(next) { end = std.num.min(end, next) }
+    let .Some(owner) = v.entry_point else { return false }
+    if s.dispatches.contains((owner, e.start)) { return true }
+    let end = v.pool
+    let sized = false
+    if image.function_at(i.addr) is .Some(f) && !f.estimated && f.size != 0 {
+        if owner != f.addr { return false }
+        end = f.addr + f.size
+        sized = true
+    } else if end <= i.addr || s.mark_at(end) != .Data || s.area_of(end) != s.area_of(owner)
+        || (v.written >> arm32.SP.to_u32()) & 1 == 0 || image.fixed.1 != 0 { return false }
+    if image.start_after(owner) is .Some(next) { end = std.num.min(end, next) }
+    if i.addr >= end { return false }
     let count = if e.count == 0 { 256 } else { std.num.min(e.count, 256) }
     let before = s.jumps.len()
     let depends = false
@@ -956,22 +1009,89 @@ priv fn Search.follow_dispatch(mut s: Search, image: Image, i: arm32.Insn, v: Va
     for r in 0..15u8 { if v.get(r) == .Some(e.start) { bases |= 1u32 << r.to_u32() } }
     for k in 0..count {
         let at = e.start + 4 * k
-        if image.symbol_at(at).is_some() || !image.is_fixed(at) { break }
+        if (k != 0 && s.data.contains(at)) || image.symbol_at(at).is_some() || !image.is_fixed(at) { break }
         let to = if image.relocations.pointers.get_cloned(at) is .Some(addr) { addr } else {
+            if !sized { break }
             let .Some(word) = image.bytes_at(at) else { break }
             if word.len() < 4 { break }
             std.bytes.load_u32_le(word, 0).to_u64()
         }
-        if to <= f.addr || to >= end || to % 4 != 0 || s.area_of(to) is .None || s.starts.contains(to) { break }
+        if to <= owner || to >= end || to % 4 != 0 || s.area_of(to) is .None || s.starts.contains(to) { break }
         s.jumps.push((i.addr, to))
         if !depends && s.needs_registers(image, to, false, end, v.written, bases) { depends = true }
     }
     // Leave pointer discovery alone unless the table has proved itself.
-    if !depends { s.jumps.truncate(before); return false }
-    s.dispatches.insert((f.addr, e.start))
+    if !depends || !s.owns_cases(image, before, e.start, v, if sized { 0 } else { end }) {
+        s.jumps.truncate(before)
+        return false
+    }
+    s.dispatches.insert((owner, e.start))
     s.table_jumps.insert(i.addr)
     for k in before..s.jumps.len() { s.work.push((s.jumps[k].1, false, v.carried(0))) }
     true
+}
+
+/// Every pointer to a label must be inside this table. Repeated entries in it are fine.
+priv fn Search.owns_cases(mut s: Search, image: Image, before: u64, start: u64, v: Values, pool: u64) -> bool {
+    if s.slots.len() == 0 {
+        image.relocations.pointers.for_each { slot, to =>
+            if to % 4 == 0 && s.area_of(to).is_some() {
+                let (first, last) = s.slots.get_cloned(to) ?? (slot, slot)
+                s.slots.insert(to, (std.num.min(first, slot), std.num.max(last, slot)))
+            }
+        }
+    }
+    let end = start + 4 * (s.jumps.len() - before)
+    let repeats = false
+    let returns = false
+    for k in before..s.jumps.len() {
+        let to = s.jumps[k].1
+        if s.data.contains(to) || saves_return(image, to, false) { return false }
+        if s.slots.get_cloned(to) is .Some((first, last)) && (first < start || last >= end) { return false }
+        if pool == 0 { continue }
+        match s.case_exit(image, to, pool, start, v) {
+            .Dispatch => repeats = true
+            .Return => returns = true
+            .Unknown => return false
+        }
+    }
+    pool == 0 || (repeats && returns)
+}
+
+@derive(Copy)
+priv enum CaseExit { Dispatch, Return, Unknown }
+
+/// With no size, check the first straight path out of each case. A shared dispatch can
+/// reload the selected word from the stack, or jump back to the same instruction.
+priv fn Search.case_exit(s: Search, image: Image, addr: u64, pool: u64, table: u64, before: Values) -> CaseExit {
+    let .Some(owner) = before.entry_point else { return .Unknown }
+    let .Some(code) = image.bytes_at(owner) else { return .Unknown }
+    let at = addr
+    let v = Values { entry: .None, spilled: false, ..before }
+    let restored = false
+    for _ in 0..24 {
+        if at <= owner || at + 4 > pool || at % 4 != 0 || s.starts.contains(at) || s.mark_at(at) == .Data { return .Unknown }
+        let .Some(i) = arm32.decode(code, at - owner, at, false, 0) else { return .Unknown }
+        if i.is_conditional() { return .Unknown }
+        let flow = i.flow()
+        if (flow is .JumpRegister || flow is .Return) && v.dispatch(i) is .Some(e) {
+            return if !restored && e.start == table { .Dispatch } else { .Unknown }
+        }
+        if (i.written() >> arm32.SP.to_u32()) & 1 != 0 {
+            if !(i.class == .Multiple && i.transfer().is_load && i.transfer().rn == arm32.SP && i.transfer().is_added
+                || i.class == .LoadStoreImmediate && i.access().is_load && i.access().rn == arm32.SP && !i.access().is_subtracted
+                || i.class == .DataImmediate && i.data().op == .Add && (i.data().rn == arm32.SP || i.data().rn == 11)) { return .Unknown }
+            restored = true
+        }
+        match flow {
+            .Next => at = i.end()
+            .Jump(to) => at = to
+            .Return => return if restored { .Return } else { .Unknown }
+            _ => return .Unknown
+        }
+        v.note(i, value_of(image, i, v), false)
+    }
+    .Unknown
 }
 
 priv fn Search.follow_table(mut s: Search, image: Image, i: arm32.Insn, v: Values) {
