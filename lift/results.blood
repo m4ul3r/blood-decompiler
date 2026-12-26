@@ -34,6 +34,10 @@ fn World.decide_result(w: World, lifted: Lifted, place: u64) -> Shape {
     if w.returns_both(lifted, int, float) { return Shape { kind: w.convention.word_kind(), real: if float.kind == .Float { .Float } else { .Double } } }
     let left = w.left_in_vectors(lifted)
     let vector = w.vector_result(lifted, left)
+    // On ARM64 the words used to build a number can still be in x0 and x1. A final write of both
+    // halves of v0 is stronger evidence, unless a caller actually takes a word.
+    if w.image.machine == .Arm64 && vector is .Some(s) && s.kind == .Quad && lifted.leaves[FIRST_NUMBER] && lifted.float_lead > 0
+        && !lifted.leaves[FIRST_WORD] && !w.results.contains(entry) && !w.pairs.contains(entry) && left.fills_first() { return s }
     // Only a structure of numbers explains why something is there after the first one.
     let is_word = w.results.contains(entry) || ((lifted.leaves[FIRST_WORD] || lifted.leaves[SECOND_WORD]) && !lifted.moves_number(int, float))
     if vector is .Some(numbers) && !is_word && (numbers.pair || left.has_more(lifted)) { return numbers }
@@ -245,6 +249,8 @@ struct Undecided {
     second: bool = false
     /// The upper half of a word of 64 bits.
     upper: bool = false
+    /// The second word, and some return has something there. See `World.ask_about_seconds`.
+    fills: bool = false
 }
 
 fn Undecided.has(u: Undecided, part: Part) -> bool { match part { .Word => u.word, .Number => u.number, .Second => u.second, .Upper => u.upper } }
@@ -264,6 +270,7 @@ fn World.is_undecided(w: World, lifted: Lifted, shape: Shape, is_single: bool) -
         number: !shape.kind.is_float() && shape.real == .Void && (passed.number || w.candidate(lifted, .Float).kind != .Void)
         second: !shape.pair && !is_single
         upper: shape.kind == .Int && !w.convention.is_narrow()
+        fills: !shape.pair && !is_single && w.asks_about_seconds() && may_have_second(lifted)
     }
 }
 
@@ -452,8 +459,24 @@ fn World.fills_second(w: World, lifted: Lifted) -> bool {
     true
 }
 
+/// Whether some return finds something in the register for second words, other than what the function was called with, a saved
+/// register, or what is left there of a call whose first word it does not return. On other ways, a word can be left unset.
+priv fn may_have_second(lifted: Lifted) -> bool {
+    let f: view ir.Func = lifted.f
+    for b in f.blocks {
+        let .Return { value, high, .. } = b.end else { continue }
+        for (first, second) in f.together(value, high) {
+            if first == ir.NONE || second == ir.NONE || lifted.popped.contains(second) { continue }
+            let next = f.nodes[second]
+            if next.op == .Input || next.op == .Undef { continue }
+            if next.op != .CallExtra || f.resolve(f.calls[next.call_index()].node) == first { return true }
+        }
+    }
+    false
+}
+
 /// The functions whose first and second words the function returns as they are.
-priv fn World.wholes(w: World, f: ir.Func) -> Vec<u64> {
+fn World.wholes(w: World, f: ir.Func) -> Vec<u64> {
     let out: Vec<u64> = []
     for b in f.blocks {
         let .Return { value, high, .. } = b.end else { continue }
@@ -639,6 +662,8 @@ priv struct Carried {
     has_own: bool = false
     /// Some path puts any value there.
     has_any: bool = false
+    /// Some path sets a nonzero constant. A constant may have other uses, since they all share one node.
+    has_constant: bool = false
     /// Some path clears it.
     is_cleared: bool = false
     /// Some path leaves what was there at the start, which can be an argument.
@@ -666,7 +691,7 @@ priv fn carried(f: ir.Func, elsewhere: Vec<bool>, effects: Vec<bool>, own: [u32;
             // A tail call returns whatever the other function does.
             .CallExtra if n.bits < 128 => out.has_any = true
             .Const if n.imm == 0 => out.is_cleared = true
-            .Const => out.has_any = true
+            .Const => { out.has_any = true; out.has_constant = true }
             _ => { if !elsewhere[id] || effects[id] { out.has_any = true }; if !elsewhere[id] { out.has_own = true } }
         }
     }
@@ -752,13 +777,24 @@ priv fn Lifted.parts_of(lifted: Lifted, k: u32, id: u32) -> Vec<u32> {
     [id]
 }
 
+/// On ARM64 a scalar clears the upper half, but converting a small integer to binary128 can
+/// leave just the lower half zero. Neither half should merely be left over from a call.
+priv fn Left.fills_first(left: Left) -> bool {
+    let low = left.numbers[0]
+    let high = left.upper
+    (low.has_own || low.has_constant || low.is_cleared) && (high.has_own || high.has_constant)
+        && !high.is_missing && !high.is_kept && (!high.is_cleared || low.is_cleared)
+}
+
 /// What the function returns if that is more than one number: a whole vector register, or numbers in several.
 priv fn World.vector_result(w: World, lifted: Lifted, left: Left) -> Option<Shape> {
     let entry = lifted.f.blocks[0].addr
     let first = left.numbers[0]
     let upper = left.upper
-    // On ARM64, calculating with single numbers clears the rest of the register, so only a vector keeps it.
-    let is_vector = w.image.machine == .Arm64 && first.has_own && (left.is_half || (upper.has_own && !upper.is_missing && !upper.is_kept && (!upper.is_cleared || first.is_cleared)))
+    // A call can return both halves as one value. Constants also used in the body
+    // are weaker evidence: require a final write to v0, not just a vector store.
+    let is_vector = w.image.machine == .Arm64 && ((first.has_own && left.is_half) ||
+        (left.fills_first() && ((first.has_own && upper.has_own) || (lifted.leaves[FIRST_NUMBER] && lifted.float_lead > 0))))
     if is_vector || (w.whole_vectors.contains(entry) && (upper.has_any || upper.is_kept) && w.can_fill_vector(entry, w.leftover(lifted))) { return .Some(Shape { kind: .Quad }) }
     let asked = w.number_uses.get_cloned(entry) ?? 0
     // Callers would show what they get. In output that has to compile, a number too many does no harm.
@@ -979,8 +1015,9 @@ fn World.finish(w: World, mut lifted: Lifted, shape: Shape) -> abi.Signature {
         }
         lifted.f.blocks[b].end = .Return { value: int, float: real, high: ir.NONE, rest: ir.NONE }
     }
-    for (at, id) in std.mem.take(mut lifted.adjacent_defaults) {
-        if w.doubtful_default(lifted, at, id) is .Some(note) { lifted.problems.push(note) }
+    if !lifted.adjacent_defaults.is_empty() {
+        if w.doubtful_default(lifted) is .Some(note) { lifted.problems.push(note) }
+        lifted.adjacent_defaults = []
     }
     lifted.f.settle()
     lifted.f.drop_unused_bits([])

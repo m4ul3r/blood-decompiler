@@ -11,12 +11,16 @@ pub struct Variadic {
     pub on_stack: u64
     /// Where it would save the first register for integers. Those after the named ones follow from there.
     area: i64
+    /// From there to the end of that area. AAPCS64 may leave out the last registers, and then it is shorter.
+    area_bytes: i64 = 64
     /// Start of a full eight-register vector bank ending at the vector top.
     vectors: i64
     /// AAPCS64 may reserve only the last few bytes of that bank.
     vector_bytes: i64 = 128
     /// On ARM64, whether the code already took a number from the list, which starts after that one. `va_start` does not write this.
     is_consumed: bool = false
+    /// How many bytes of the area for words are left when the list starts, if the code already took some of them.
+    words_left: Option<i64> = .None
     /// It reads everything from fixed places, all of which are parameters. See `abi.Signature.beyond`.
     is_fixed: bool = false
     /// A promoted register list selected by tests of a named argument.
@@ -50,11 +54,28 @@ priv fn open_end(c: abi.Convention, f: ir.Func, from: i64) -> Option<(i64, Way)>
     for i in 0..f.nodes.len() {
         let n = f.nodes[i]
         if !live[i] || f.forward[i] != i.to_u32() || n.op != .Frame || n.imm.to_i64() < from || n.imm.to_i64() > (MOST_ON_STACK * c.bytes()).to_i64() { continue }
-        if out is .Some((at, _)) && at <= n.imm.to_i64() { continue }
+        let place = before_rounding(c, f, users, i.to_u32())
+        if place < from || (out is .Some((at, _)) && at <= place) { continue }
         let way = way_of(f, users, stored, i.to_u32(), n.imm == 0 && c.stack_start == 0)
-        if way != .Ends { out = .Some((n.imm.to_i64(), way)) }
+        if way != .Ends { out = .Some((place, way)) }
     }
     out
+}
+
+/// The place on the stack that the function rounds up if the address `id` is only there for that, and else that address. A list has a
+/// structure that is aligned to 32 bytes at `(p + 31) & ~31`.
+pub fn before_rounding(c: abi.Convention, f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> i64 {
+    let at = f.nodes[id].imm.to_i64()
+    if c.style != .SystemV { return at }
+    let by: u64 = 0
+    for u in users[id] {
+        if u == ir.NONE || f.nodes[u].op != .And { return at }
+        let cleared = std.u64.MAX - (f.as_const(f.nodes[u].b) ?? std.u64.MAX)
+        if cleared < c.alignment.0 || cleared & (cleared + 1) != 0 || cleared > 4095 || (by != 0 && by != cleared) { return at }
+        by = cleared
+    }
+    let place = at - by.to_i64()
+    if place >= c.stack_start && (place - c.stack_start) % c.bytes().to_i64() == 0 { place } else { at }
 }
 
 /// What the function does with the address `id`. It `can_end` an array of the function if that is where the first argument on the
@@ -184,12 +205,17 @@ priv fn find_variadic(w: World, slots: Vec<Slot>, f: ir.Func, words: u64) -> Opt
     let takes_stack = first != std.i64.MAX
     let saved = NOWHERE
     if c.vector_count is .None { for (base, _) in vectors { if saved == NOWHERE || base < saved { saved = base } } }
+    // What the list says about the registers is more than where they are saved: a parameter with a name can be there by itself.
+    if c.style == .Aapcs64 && listed_rest(f, floats) is .Some(v) { return .Some(v) }
+    let numbers = numbers_before_list(c, f)
     for (base, _) in bases {
         let lowest = c.int_count
         let count: u64 = 0
         for (other, k) in bases { if other == base { count += 1; if k < lowest { lowest = k } } }
         // A single register can also be in memory for a while, and `rax` can hold something left over.
-        if count == c.int_count - lowest && lowest > 0 && (takes_stack || (counts_vectors && count > 1)) { return .Some(Variadic { ints: lowest, floats, on_stack: 0, area: base, vectors: if before > 0 { base + before.to_i64() } else { saved } }) }
+        // If none of these has a name, one of the others does.
+        let has_named = lowest > 0 || (c.style == .Aapcs64 && (floats > 0 || (numbers > 0 && numbers < c.float_count)))
+        if count == c.int_count - lowest && has_named && (takes_stack || (counts_vectors && count > 1)) { return .Some(Variadic { ints: lowest, floats, on_stack: 0, area: base, vectors: if before > 0 { base + before.to_i64() } else { saved } }) }
     }
     // With all integer registers named, only vector registers are left to save.
     for (base, _) in vectors {
@@ -295,10 +321,11 @@ fn numbers_before_list(c: abi.Convention, f: ir.Func) -> u64 {
     first
 }
 
-/// Whether the function neither saves the registers for numbers for its list nor asks how many there are. That is so in code
-/// that does not use them at all, as in a kernel, and there no caller says how many either.
+/// Whether the function neither saves the registers for numbers for its list nor asks how many there are, and does nothing else with
+/// them. That is so in code that does not use them at all, as in a kernel, and there no caller says how many either. If all of them have
+/// a name, there is none to save as well, and what the function does with them is all that shows it.
 fn never_saves_numbers(c: abi.Convention, f: ir.Func) -> bool {
-    c.vector_count is .Some(count) && numbers_before_list(c, f) == c.float_count && !live_input(f, f.live(), count.to_u64())
+    c.vector_count is .Some(count) && numbers_before_list(c, f) == c.float_count && !live_input(f, f.live(), count.to_u64()) && !gets_numbers(c, f)
 }
 
 /// Whether the function at `addr` has a list without numbers.
@@ -925,18 +952,22 @@ priv fn list_fields(f: ir.Func, b: ir.Block, list: i64, at: u64, arm: bool) -> O
     if out.stores.contains(at) { .Some(out) } else { .None }
 }
 
-/// Whether the stores in `run` fill in a list of `size` bytes. On ARM64, the end of the registers for words can be missing if
-/// none of them are left.
+/// Whether the stores in `run` fill in a list of `size` bytes. On ARM64, the end of the registers for words or of those for numbers
+/// can be missing if none of them are left.
 priv fn is_whole_list(f: ir.Func, b: ir.Block, run: Vec<Filled>, size: i64) -> bool {
     let left = size
-    let has_general = false
-    let is_empty = false
+    let (has_general, has_vectors) = (false, false)
+    let (no_general, no_vectors) = (false, false)
     for r in run {
         left -= r.to - r.from
         if r.from == 8 { has_general = true }
-        if r.from == 24 && b.stmts[r.by] is .Store { value, .. } { is_empty = f.node(value).imm & 0xffff_ffff == 0 }
+        if r.from == 16 { has_vectors = true }
+        let .Store { value, .. } = b.stmts[r.by] else { continue }
+        let n = f.node(value)
+        if r.from == 24 { no_general = n.imm & 0xffff_ffff == 0 }
+        if r.from == 28 || (r.from == 24 && n.bits == 64) { no_vectors = n.imm >> (if r.from == 24 { 32 } else { 0 }) == 0 }
     }
-    left == 0 || (size == 32 && left == 8 && !has_general && is_empty)
+    left == 0 || (size == 32 && left == 8 && ((!has_general && no_general) || (!has_vectors && no_vectors)))
 }
 
 /// Whether only registers for numbers are saved, on x86-64, and the function goes on from the start of the area, 48 bytes before.
@@ -1099,6 +1130,34 @@ priv fn arm_named_vectors(f: ir.Func, start: i64, bytes: i64) -> Option<u64> {
     .Some(named ?? limit)
 }
 
+/// The same for the registers for words: how many have a name, if the function saves the last `bytes` that va_arg can read at `start`.
+priv fn arm_named_words(f: ir.Func, start: i64, bytes: i64) -> Option<u64> {
+    let limit = (8 - bytes / 8).to_u64()
+    let named = Option<u64>.None
+    for b in f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            if f.node(addr).op != .Frame { continue }
+            let offset = f.node(addr).imm.wrapping_sub(start.to_u64()).to_i64()
+            if offset < 0 || offset >= bytes || offset % 8 != 0 { continue }
+            let n = f.node(value)
+            if n.op != .Input || n.bits != 64 { continue }
+            let .Some(index) = abi.AAPCS64.int_index(n.imm) else { continue }
+            let slot = (offset / 8).to_u64()
+            if index < slot || index - slot > limit { return .None }
+            if named is .Some(other) && other != index - slot { return .None }
+            named = .Some(index - slot)
+        }
+    }
+    .Some(named ?? limit)
+}
+
+/// Whether the function saves register `k` for words at `at`.
+priv fn saves_word(f: ir.Func, k: u64, at: i64) -> bool {
+    for b in f.blocks { for s in b.stmts { if s is .Store { addr, value } && f.is_frame(addr, at) && f.node(value).op == .Input && f.node(value).bits == 64 && f.node(value).imm == abi.AAPCS64.ints[k].to_u64() { return true } } }
+    false
+}
+
 /// Whether the function saves all of vector register `k` at `at`. Of a parameter with a name, it would only need the number.
 priv fn saves_vector(f: ir.Func, k: u64, at: i64) -> bool {
     let halves = (false, false)
@@ -1122,11 +1181,48 @@ priv fn arm_fields(f: ir.Func, b: ir.Block, list: i64, at: u64) -> Option<(ListF
     let fp = ir.signed(fields.fp?, 32)
     if gp < -64 || gp > 0 || gp % 8 != 0 { return .None }
     if fp < -128 || fp > 0 || fp % 16 != 0 { return .None }
-    let area = if gp == 0 { EMPTY } else { fields.general? - 64 }
-    let end = fields.vectors?
+    let ints: u64 = 8
+    // Where the registers for words end, or `EMPTY`. The code can have taken all that were saved.
+    let words = if gp == 0 { EMPTY } else { fields.general? }
+    if gp < 0 { ints = arm_named_words(f, words + gp, -gp)? } else if fields.general is .Some(last) {
+        for k in 0..8u64 { if saves_word(f, k, last - 8) && (k > 0 || !saves_word(f, 1, last - 16)) { ints = k + 1; words = last } }
+    }
+    let area = if words == EMPTY { EMPTY } else { words + gp - (ints * 8).to_i64() }
+    let area_bytes = if words == EMPTY { 64i64 } else { words - area }
+    let words_left = Option<i64>.None
+    if words != EMPTY { while ints > 0 && saves_word(f, ints - 1, area + (ints * 8).to_i64() - 8) { ints -= 1; words_left = .Some(-gp) } }
+    let end = if fp == 0 { fields.vectors ?? 0 } else { fields.vectors? }
     let floats = if fp == 0 { 0 } else { arm_named_vectors(f, end + fp, -fp)? }
-    let v = Variadic { ints: (8 + gp / 8).to_u64(), floats, on_stack: 0, area, vectors: end - 128, vector_bytes: -fp, is_consumed: floats > 0 && saves_vector(f, floats - 1, end + fp - 16) }
+    // It can have taken all that were saved.
+    if fp == 0 && end != 0 { for k in 0..8u64 { if saves_vector(f, k, end - 16) { floats = k + 1 } } }
+    let v = Variadic { ints, floats, on_stack: 0, area, area_bytes, vectors: end - 128, vector_bytes: -fp, words_left, is_consumed: floats > 0 && saves_vector(f, floats - 1, end + fp - 16) }
     .Some((fields, v))
+}
+
+/// Where the lists on ARM64 that are in memory have their two offsets, which are never above zero while a register is left. `va_start`
+/// may already be back in its place.
+pub fn list_offsets(c: abi.Convention, f: ir.Func) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    if c.style != .Aapcs64 { return out }
+    let lists: Vec<i64> = []
+    for b in f.blocks {
+        for at in 0..b.stmts.len() {
+            match b.stmts[at] {
+                .Store { addr, value } => {
+                    if f.node(value).op != .Frame || f.node(value).imm.to_i64() < 0 || f.node(addr).op != .Frame { continue }
+                    let list = f.node(addr).imm.to_i64()
+                    if arm_fields(f, b, list, at) is .Some(_) { lists.push(list) }
+                }
+                .Call(id) => {
+                    let call: view ir.Call = f.calls[f.node(id).imm]
+                    if call.callee is .Helper(name) && f.asms[name] == "va_start" && frame_offset(f, call.args[0]) is .Some(list) { lists.push(list) }
+                }
+                _ => ()
+            }
+        }
+    }
+    for list in lists { out.insert(list + 24); out.insert(list + 28) }
+    out
 }
 
 /// Statement `at` stores the first field, the next argument on the stack.
@@ -1138,6 +1234,8 @@ priv fn list_arm64(f: ir.Func, mut v: Variadic, b: u64, at: u64) -> Option<(i64,
     if saved.is_consumed || saved.ints != v.ints || (saved.ints < 8 && saved.area != v.area) { return .None }
     // Zero also stands for vector registers omitted because the function has no use for them.
     if saved.vector_bytes > 0 { v.floats = saved.floats }
+    v.area_bytes = saved.area_bytes
+    v.words_left = saved.words_left
     if v.vectors != NOWHERE { v.vectors = saved.vectors; v.vector_bytes = saved.vector_bytes }
     .Some((list, fields.stores))
 }
@@ -1155,7 +1253,7 @@ priv fn saved_rest(f: ir.Func) -> Option<Variadic> {
             let .Some((_, saved)) = arm_fields(f, b, list, at) else { continue }
             if saved.is_consumed { continue }
             let index = saved.ints
-            if index == 0 || index == 8 { continue }
+            if (index == 0 && saved.floats == 0 && saved.vector_bytes > 0) || index == 8 { continue }
             if saved.vector_bytes == 0 { saved.vectors = NOWHERE }
             for block in f.blocks {
                 for spill in block.stmts {
@@ -1388,10 +1486,19 @@ priv fn argument_lists(w: World, f: ir.Func, words: u64, known: Option<view abi.
         }
     }
     if known is .Some(s) && !v.fits(s) { return Set.new() }
-    if out.len() > 0 && v.area != NOWHERE { for k in v.ints..c.int_count { out.insert(v.area + (k * c.bytes()).to_i64()) } }
+    if out.len() > 0 && v.area != NOWHERE { for k in v.ints..(v.area_bytes / 8).to_u64() { out.insert(v.area + (k * c.bytes()).to_i64()) } }
+    // If GCC saved only some of those for numbers, which of them are there is all that says how many have a name.
+    if out.len() > 0 && !is_x86 && v.vectors != NOWHERE && v.vector_bytes > 0 && v.vector_bytes < 128 - (v.floats * 16).to_i64() { for k in 0..v.vector_bytes / 8 { out.insert(v.vectors + 128 - v.vector_bytes + k * 8) } }
     // Between the start of the area and the numbers in it, there can be nothing, or variables of the function.
     if out.len() > 0 && is_x86 && v.vectors != NOWHERE { for k in v.floats..c.float_count { for half in [0i64, 8] { out.insert(v.vectors + (k * 16).to_i64() + half) } } }
     out
+}
+
+/// Where the registers for numbers end that a function with a list saves on ARM64, if GCC left out the last of them.
+fn end_of_some_numbers(w: World, f: ir.Func, words: u64) -> Option<i64> {
+    if w.convention.style != .Aapcs64 { return .None }
+    let v = find_variadic(w, [], f, words)?
+    if v.vectors != NOWHERE && v.vector_bytes > 0 && v.vector_bytes < 128 - (v.floats * 16).to_i64() { .Some(v.vectors + 128) } else { .None }
 }
 
 /// The same for a list on ARM64 that the code already took a number from, and where its registers for numbers end.
@@ -1409,7 +1516,7 @@ fn consumed_lists(c: abi.Convention, f: ir.Func) -> (Set<i64>, i64) {
             end = saved.vectors + 128
             for k in 0..32i64 { out.insert(list + k) }
             for k in 0..16i64 { out.insert(saved.vectors + k * 8) }
-            if saved.area != EMPTY { for k in saved.ints..8 { out.insert(saved.area + (k * 8).to_i64()) } }
+            if saved.area != EMPTY { for k in saved.ints..(saved.area_bytes / 8).to_u64() { out.insert(saved.area + (k * 8).to_i64()) } }
         }
     }
     (out, end)
@@ -1451,7 +1558,7 @@ priv fn rounds_arguments(c: abi.Convention, f: ir.Func) -> bool {
 /// itself is gone, only this shows which argument that is. See `Lifter.rounded_place` for why it is always the same one.
 priv fn settle_rounded(mut l: Lifter) {
     // The address of the next one counts from the one before, so it only shows then.
-    while l.convention.style == .SystemV && rounds_arguments(l.convention, l.f) {
+    while (l.convention.style == .SystemV || l.convention.style == .Aapcs64) && rounds_arguments(l.convention, l.f) {
         let live = l.f.live()
         let is_changed = false
         for i in 0..live.len() {
@@ -1521,7 +1628,8 @@ priv fn restore_va_start(c: abi.Convention, mut f: ir.Func, mut v: Variadic) -> 
             let pointer = f.frame(list)
             f.calls.push(ir.Call { node, addr: 0, callee: .Helper(helper), args: [pointer], floats: [], certain: 1, certain_floats: 0, written: 0, passed_on: 0, registers: [], on_stack: [], words: 0, guard: ir.NONE })
             f.blocks[b].stmts[place] = .Call(node)
-            for k in 0..fields.len() { let gone = fields[fields.len() - 1 - k]; if gone != place { let _ = try f.blocks[b].stmts.remove(gone) } }
+            let added = if c.style == .Aapcs64 { v.shorten(mut f, b, place + 1, list) } else { 0 }
+            for k in 0..fields.len() { let gone = fields[fields.len() - 1 - k]; if gone != place { let _ = try f.blocks[b].stmts.remove(if gone > place { gone + added } else { gone }) } }
             found = true
             at = 0
         }
@@ -1559,6 +1667,42 @@ priv fn restore_va_start(c: abi.Convention, mut f: ir.Func, mut v: Variadic) -> 
     }
     f.settle()
     fits
+}
+
+/// Whether the function loads what is at `at` on the stack.
+priv fn loads_from(f: ir.Func, at: i64) -> bool {
+    for b in f.blocks { for s in b.stmts { if s is .Load(id) && f.node(id).op == .Load && f.is_frame(f.node(id).a, at) { return true } } }
+    false
+}
+
+/// Makes the list at `list`, which `va_start` has just filled in, as short as it was if GCC left out the last registers or the code took
+/// some already, since the code can count from the ends of the areas without a look at the offsets. Returns how many statements that takes, from `at` on in block `b`.
+priv fn Variadic.shorten(v: Variadic, mut f: ir.Func, b: u64, at: u64, list: i64) -> u64 {
+    let added: Vec<ir.Stmt> = []
+    // Where the field with each end is, the one with the offset, how much is left of the registers, and how much of them is missing.
+    let fields: Vec<(i64, i64, i64, i64)> = []
+    if v.area != EMPTY && (v.area_bytes < 64 || v.words_left is .Some(_)) { fields.push((8, 24, v.words_left ?? (v.area_bytes - (v.ints * 8).to_i64()), 64 - v.area_bytes)) }
+    let all = 128 - (v.floats * 16).to_i64()
+    if v.vectors != NOWHERE && v.vector_bytes > 0 && v.vector_bytes < all { fields.push((16, 28, v.vector_bytes, all - v.vector_bytes)) }
+    for (end, offset, left, missing) in fields {
+        // Others only go by the offsets, which are right for all of the registers as well unless some were taken.
+        if (offset != 24 || v.words_left.is_none()) && !loads_from(f, list + end) { continue }
+        if missing > 0 {
+            let place = f.frame(list + end)
+            let whole = f.load(place, 64)
+            added.push(.Load(whole))
+            let by = f.constant(64, (0 - missing).to_u64())
+            added.push(.Store { addr: place, value: f.bin(.Add, 64, whole, by) })
+        }
+        added.push(.Store { addr: f.frame(list + offset), value: f.constant(32, (0 - left).to_u64()) })
+    }
+    if added.is_empty() { return 0 }
+    let stmts: Vec<ir.Stmt> = []
+    for k in 0..at { stmts.push(f.blocks[b].stmts[k]) }
+    for s in added { stmts.push(s) }
+    for k in at..f.blocks[b].stmts.len() { stmts.push(f.blocks[b].stmts[k]) }
+    f.blocks[b].stmts = stmts
+    added.len()
 }
 
 /// On x86, a caller of a function with variable arguments says in `al` how many vector registers it has filled, and the function
@@ -1606,13 +1750,13 @@ priv fn is_number_argument(c: abi.Convention, f: ir.Func, id: u32) -> bool {
 
 /// Whether `at` leads to the saved registers. On ARM64, code finds them from the end of their area.
 priv fn Variadic.leads_to(v: Variadic, c: abi.Convention, at: i64) -> bool {
-    v.covers(at) || (c.vector_count is .None && ((v.area != EMPTY && at == v.area + 64) || (v.vectors != NOWHERE && at == v.vectors + 128)))
+    v.covers(at) || (c.vector_count is .None && ((v.area != EMPTY && at == v.area + v.area_bytes) || (v.vectors != NOWHERE && at == v.vectors + 128)))
 }
 
 /// Whether the saved registers include stack offset `at`.
 priv fn Variadic.covers(v: Variadic, at: i64) -> bool {
     // Between the two on x86, there is nothing.
-    let ints: i64 = if v.vectors == v.area + 48 { 48 } else { 64 }
+    let ints: i64 = if v.vectors == v.area + 48 { 48 } else { v.area_bytes }
     let end = v.vectors + 128
     (at >= v.area && at < v.area + ints) || (at >= end - v.vector_bytes && at < end)
 }
@@ -2068,6 +2212,8 @@ priv fn outgoing_arguments(w: World, mut l: Lifter, given: u64) -> Outgoing {
                     waiting.retain { x => x.0 != at }
                 }
                 .Store { addr, value } if !probes.contains(f.resolve(value)) => if (if kept.contains(index) { kept.get_cloned(index) } else { stack_place(c, f, arrays, addr) }) is .Some(at) && at < above {
+                    // GCC copies the return address next to the frame pointer that it saves if it aligns the stack.
+                    if c.style == .SystemV && f.node(value).op == .Load && f.is_frame(f.node(value).a, 0) && u.saved.contains(at - 8) { continue }
                     if f.resolve(addr) == fresh && f.as_const(value) == .Some(0) { fresh = ir.NONE; if probes_arrays { continue } }
                     // Only that store: the same value may be stored there again for a call.
                     if spare.remove((block, at, f.resolve(value))) { continue }
