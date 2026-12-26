@@ -28,11 +28,13 @@ import mmap
 import os
 import random
 import re
+import shutil
 import signal
 import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 # Newer systems pack the relocations of their files, which most of these do not.
 BUILDS = ["gcc -O0", "gcc -O1", "gcc -O2", "gcc -O3 -Wl,-z,pack-relative-relocs", "gcc -Os", "clang -O0", "clang -O1", "clang -O2", "clang -O3", "clang -Os"]
@@ -65,17 +67,18 @@ def read_specs(source, arch):
     names of those that exist on another architecture only. A line `//@only x86-64` or `//@outside` speaks for
     all functions after it."""
     specs, outside, elsewhere, only, is_outside = [], [], [], arch, False
-    for line in open(source):
-        if line.strip() == "//@outside":
-            is_outside = True
-        elif line.startswith("//@"):
-            result, name, *args = line[3:].split()
-            if result == "only":
-                only = name
-            elif only == arch or (only == "mips" and arch == "mipsel"):
-                (outside if is_outside else specs).append((name, result, args))
-            else:
-                elsewhere.append(name)
+    with open(source) as lines:
+        for line in lines:
+            if line.strip() == "//@outside":
+                is_outside = True
+            elif line.startswith("//@"):
+                result, name, *args = line[3:].split()
+                if result == "only":
+                    only = name
+                elif only == arch or (only == "mips" and arch == "mipsel"):
+                    (outside if is_outside else specs).append((name, result, args))
+                else:
+                    elsewhere.append(name)
     return specs, outside, elsewhere
 
 
@@ -676,7 +679,7 @@ def compile_unit(compiler, text, unit_path, rebuilt_path, libraries):
     """Compiles a unit, dropping functions with errors until the rest compiles and has all that it calls. Returns those."""
     dropped = {}
     while True:
-        open(unit_path, "w").write(text)
+        Path(unit_path).write_text(text)
         # The unit has what the original took from the compiler's own library, which can come with other parts of that again.
         done = subprocess.run([*compiler, *STRICT, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,muldefs,-z,defs", "-o", rebuilt_path, unit_path, *libraries, "-lm"], capture_output=True, text=True)
         if done.returncode == 0:
@@ -715,7 +718,7 @@ def replacement(folder, source):
     """What `--tool-is-source` takes for the decompiled code: the file of the same name in `folder`, or
     else the source itself."""
     path = os.path.join(folder, os.path.basename(source))
-    return open(path if os.path.exists(path) else source).read()
+    return Path(path if os.path.exists(path) else source).read_text()
 
 
 def compare_outside(target, source, libraries, specs, trials, dropped):
@@ -752,14 +755,14 @@ def works_alone(target, compiler, unit, names, spec, original_path, path, trials
     for name, (first, last) in sorted(split_functions(unit).items(), key=lambda found: found[1], reverse=True):
         if name not in names:
             lines[first:last + 1] = [lines[first].removeprefix("static ").removesuffix(" {") + ";"]
-    open(path + ".c", "w").write("\n".join([*lines, ""]))
+    Path(path + ".c").write_text("\n".join([*lines, ""]))
     twin = Twin(original_path, path + "-twin.so")
     rebuild = [*compiler, "-O1", *target.flags, *STRICT, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
     built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
     missing = set(re.findall(r"undefined reference to `(\w+)'", built.stderr))
     found = {name: place for name in missing if (place := twin.find(name))}
     if missing and len(found) == len(missing):
-        open(path + ".twin.c", "w").write(twin.pointers(found, [], False))
+        Path(path + ".twin.c").write_text(twin.pointers(found, [], False))
         built = subprocess.run([*rebuild, *(f"-D{name}=(*original_{name})" for name in found), "-D_GNU_SOURCE", path + ".twin.c", "-Wl,--no-as-needed", twin.path, "-lm"], capture_output=True, text=True)
     return built.returncode == 0 and not target.compare_one(original_path, path + ".so", spec, trials)
 
@@ -859,8 +862,7 @@ class Twin:
 
     def __init__(self, original_path, path):
         self.path, self.places = path, collections.defaultdict(set)
-        with open(path, "wb") as out:
-            out.write(open(original_path, "rb").read())
+        shutil.copyfile(original_path, path)
         listed = subprocess.run(["readelf", "-sW", path], capture_output=True, text=True, check=True).stdout
         for line in listed.splitlines():
             word = line.split()
@@ -927,7 +929,7 @@ def compile_helpers(compiler, tool, original_path, path):
     done = subprocess.run([*compiler, "-c", "-fPIC", "-w", "-aux-info", path + ".h", "-o", path + ".o", path + ".c"], capture_output=True, text=True)
     if done.returncode:
         return None, {}
-    return path + ".o", {found[1]: found[0] for found in re.finditer(r"extern [^;]*?(\w+) \([^;]*\);", open(path + ".h").read())}
+    return path + ".o", {found[1]: found[0] for found in re.finditer(r"extern [^;]*?(\w+) \([^;]*\);", Path(path + ".h").read_text())}
 
 
 def build_readable(target, source, build, original_path):
@@ -987,9 +989,9 @@ def compare_readable(target, tool, original_path, specs, trials, prefix, label, 
             if not rest or helpers[0]:
                 # Without a declaration, C takes a function to return an `int`.
                 bare = [name for name in rest if name in helpers[1] and not re.search(rf"^\s*extern\b.*\b{name}\(", text, re.M)]
-                open(path + ".twin.c", "w").write(twin.pointers(found, unknown, "thread_offset" in missing))
+                Path(path + ".twin.c").write_text(twin.pointers(found, unknown, "thread_offset" in missing))
                 lines = [helpers[1][name] for name in bare] + ["intptr_t thread_offset(const char *);"] * ("thread_offset" in missing)
-                open(path + ".h", "w").write("\n".join(["#include <stdint.h>", *(f"struct {tag};" for tag in sorted(set(re.findall(r"struct (\w+)", " ".join(lines))))), *lines, ""]))
+                Path(path + ".h").write_text("\n".join(["#include <stdint.h>", *(f"struct {tag};" for tag in sorted(set(re.findall(r"struct (\w+)", " ".join(lines))))), *lines, ""]))
                 more = [*(f"-D{name}=(*original_{name})" for name in found), "-include", path + ".h", "-D_GNU_SOURCE", path + ".twin.c", *([helpers[0]] if rest else []), "-Wl,--no-as-needed"]
                 built = subprocess.run([*rebuild, *more, twin.path, "-lm"], capture_output=True, text=True)
         if failure is not None:
