@@ -802,6 +802,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the callers show (`World.note_arguments`), if they set a later one. That one has to be for the call: GCC knows which
   registers a function in the same file leaves alone, and keeps its own values there. If the caller reads such a register again
   before it writes it, it says nothing (`ir.Call.keeps`).
+- A function that only jumps to one with a list hands on the stack it was called with, and nothing in it shows how much. So
+  `lift/list_reads.blood` goes through the callee with the numbers that the jump leaves in the registers and counts what it
+  reads above the stack pointer. Numbers count as known only if nothing else can change them: constants, constant memory, and
+  what the callee itself stored where nobody else has the address. For anything else it goes both ways, and what it has seen
+  until it gives up is never the answer. Then a constant text for the last named argument bounds the list, unless more was
+  read than that allows and nothing there looks for `%`. If there is no such text either, the function gets a note.
 - Where a function hands on its last named argument together with that list, the former counts as a format, but only if the
   function that gets them can read one (`World.reads_format`): it compares a character with `%` or has one looked for, or it
   hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
