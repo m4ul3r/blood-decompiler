@@ -531,7 +531,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`drop_endings`). Behind a call, the global pointer counts as unchanged (`Lifter.mips_invoke`): GCC puts the calls that never come back
   in a row, and without it each would only have a name once the one before it ends its block. Without optimization, the
   global pointer is loaded from the stack before each use. Nothing but the function itself may change that place, so
-  all loads find it (`Lifter.restore_global_pointer`).
+  all loads find it (`Lifter.restore_global_pointer`). Where a call goes can show only then, so the function is lifted once more
+  with the names of its callees (`World.find_late_calls`), or the call would only pass what is in registers.
 - Under O32 a result is in `v0` or in `$f0`, never in both. Clang leaves the global pointer or an unused zero in `v0`, so
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
 - What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
@@ -631,7 +632,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Where a function hands on its last named argument together with that list, the former counts as a format, but only if the
   function that gets them can read one (`World.reads_format`): it compares a character with `%` or has one looked for, or it
   hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
-  finished function (`World.find_formats`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
+  finished function (`World.find_late_calls`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
   guess: nothing says how many words it takes. So such calls can still show words that are no arguments.
 - What a call left in a register is no result if it only fills the stack before another call for i386, or the rest of a
   register of which a part is new (`World.is_used_here`).
