@@ -379,7 +379,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On x86-64, a number and a vector come back in the same register, and packed instructions work on numbers as well: `fabs`
   clears a bit in both halves. A whole register is right for both kinds of callers, so `unit` returns that whenever the function
   put something in the upper half (`World.upper_shows`), unless it has the name of a library function that returns a number.
-  `decompile` needs proof: a load of 16 bytes, integers side by side, a constant, or an argument whose upper half the function
+  `decompile` needs proof: a load of 16 bytes from memory that the lower half has no use for, integers side by side, a constant, or an argument whose upper half the function
   needs anyway. If it calculates numbers in both halves, there is a note. Numbers in `xmm0` and `xmm1` go first, since C cannot
   return those together with the upper half.
 - Records inferred from accesses are `packed` and `may_alias`: other pointers can reach the same bytes as another type.
@@ -809,11 +809,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - No model for AVX-512, SHA-512, most of MMX, shadow stacks, `lahf`, `rcl`/`rcr` by `cl`, `fptan`,
   `fsincos` and BCD.
 - Vectors on x86: `_mm_add_sd` and the like look the same as calculating with one `double`, so the upper half that they keep is not
-  returned. Neither is one that a load cleared, nor one in a function that also stores what it returns. Calls of imports without a
+  returned. Neither is one that a load cleared, nor by `_mm_move_epi64` in a function with calls (a `double` saved over a call looks the same), nor one in a function that also stores what it returns. Calls of imports without a
   prototype pass and return the lower half. Also without a note, and also in `unit`, only half is returned if a loop reads the register
   again after the last write (sums and ciphers), by `pshuflw` or `movhlps` alone, by a call through a pointer, and by a function
   that is not exported and whose callers only hand its result on. `cmpps` between `xmm0` and `xmm1` gives a structure of two numbers. For
-  reading, square roots and conversions of all parts give `double`. Vectors of 32 bytes only have their first half, with a note. On i386, none is a
+  reading, square roots and conversions of all parts give `double`, and so does one loaded number in both halves. Vectors of 32 bytes only have their first half, with a note. On i386, none is a
   parameter or a result, and only reading one leads to a note. On Windows, only the lower half comes back, mostly with a note.
 - Structures by value with more than 16 bytes that callers copy with AVX (they print a note).
 - x87: no model for arithmetic while the unit rounds another way than to the nearest number (the functions of
