@@ -364,10 +364,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   of `abort` there). A table whose first entry that is not empty is a function belongs to a call, also if that is
   this one, unless some entry leads into the middle of this one. One table ends where another starts, if that
   start is certain (`first_index`): with a check, on x86-64 where the distances count from the table itself, on ARM64 if the
-  code has its address, and where the instruction that loads the entry has it. In code for i386 with whole addresses, an index without a check can count from in front of the first entry. If a target of the last round is none any
+  code has its address, and in Clang's code for i386
+  (`is_from_clang`), where the instruction that loads the entry has it. In GCC's, an index without a check can count from in
+  front of the first entry, and the table in front of it gets its cases, too (`extra_cases`). On the way to those, what a register
+  had at the start counts as unknown, or it would look like a parameter. If a target of the last round is none any
   more, no jump keeps what it looked like with that code around it (`pointer_tails`). No range counts that is wider than 65,536, and neither
   does half a word: that is only the width of a type. A store between the check and a reload of the index only counts if
   `ir/alias` says that it can reach the place.
+- If the register with the address of a table has something else on some way to the jump, the table still counts if the entry
+  comes from that very register and is added to it (`own_table`), with a note. A `switch` whose index is not found has an
+  `UNMODELLED("goto *")` in front, because no case ever equals what it compares.
 - Copies of one jump share a `switch` if they read the same entries of one table through the same registers,
   whatever the size of the table (`Hints.copies`). Tables with an entry for each byte do so at once, because no
   entry can be missing there; if the index gets more values than a byte has later (`has_byte`), they stop. Others do so once a round of lifting shows nothing new: before, some of
@@ -465,10 +471,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - After an instruction without a model, nothing that it can have written keeps its old value. What the operands do not
   show of that is in `x86/effects` (`implied_registers`, `writes_through`) and `Insn.writes_through` for ARM, so a new row in
   the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
-  `Lifter.may_write` keeps a variable in memory, so that it is read again. An undefined value in its place would be wrong:
-  everything takes that for a register that nobody set, so results lose their upper half and calls their arguments. If
-  such an instruction reads an address on the stack, its result can be that address, so what it leads to stays in memory
-  as well (`Lifter.let_out`).
+  `Lifter.may_write` puts `ir.Op.Unknown` in a variable. `Undef` would be wrong there: everything takes that for a register
+  that nobody set, so results lose their upper half and calls their arguments. Registers that such an instruction writes
+  still get `Undef`. What it reads from a variable counts as used (`Lifter.consumed`), as evidence for what callees return.
+  If such an instruction reads an address on the stack, its result can be that address, so what it leads to stays in
+  memory (`Lifter.let_out`).
 - A call into a function's own middle can be the way that the function returns: with `-mfunction-return=thunk-inline`, or
   in code that switches stacks. It can also be a call or jump through a pointer (`-mindirect-branch=thunk-inline`), or only ask for
   the address behind it. `lift/inside` follows such code with the return addresses that are on the stack, for functions
