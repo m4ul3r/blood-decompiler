@@ -1070,8 +1070,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Clang can pass what a pointer points to without changing the prototype in the debug information. A chain of
   functions can show that they pass a number instead if one caller supplies it, the others leave it in the same
   register and the last one reads it. A query by name checks up to four more callers, each at most 8,192 bytes.
-  The output can still silently use the pointer if the callers cannot all be seen, if a pointer to two `long`
-  fields becomes two words, or if removing another number frees the register for the new one.
+  When a pointer to a pair of `long` fields becomes two words, the loads of consecutive fields must agree with
+  the words that the callee uses. The output can still silently use the pointer if the callers cannot all be seen
+  or if removing another number frees the register for the new one.
 - No separate dSYM, legacy PDB or OMAP address translation. Public symbols
   and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
