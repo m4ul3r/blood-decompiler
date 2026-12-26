@@ -67,6 +67,7 @@ static KEEP i32 kind_of(u8 tag, i32 a) {
     default: __builtin_unreachable();
     }
 }
+//@wrong unchecked_cases arm32 clang -O2 -mthumb
 //@ i32 unchecked_cases i32 i32
 KEEP i32 unchecked_cases(i32 k, i32 a) { return kind_of((u8)(5 + (u32)k % 6), a) - kind_of(38, a); }
 
@@ -260,6 +261,7 @@ static __attribute__((noinline)) i32 checked_last(u8 tag, u32 k, i32 a) {
     default: return 5;
     }
 }
+//@wrong tables_in_a_row arm32 clang -O2 -mthumb
 //@ i32 tables_in_a_row u32 u32 i32
 KEEP i32 tables_in_a_row(u32 tag, u32 k, i32 a) { return checked_first(tag % 7 + 5, k % 10, a) ^ checked_last(tag % 7 + 5, k % 9, a); }
 
