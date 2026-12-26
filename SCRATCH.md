@@ -814,10 +814,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Whoever uses a word also uses what others returned for it, so that goes down the chain (`World.pass_use`), up to a
   function that has made a number itself. It does not settle that a function has a word: on ARM, what a call leaves in
   `r0` is also where the next one finds its first argument (`World.shown_words`).
-- None of this applies to 32-bit ARM yet, and the text for it is as before (`tells_leftovers`). A word that is still in
-  `r0` when the next call comes counts as a sure use there and beats a number for good, and `s0` is a register of its
-  own, in which any call can have left something. With these rules, more functions were right, but some that were right
-  before became an `int32_t`, such as `float r = gi ? -y : ef(y); gf = y * 2; return r;` with `-marm -Os`.
+- None of this applies to 32-bit ARM yet (`tells_leftovers`). Only its instructions with a condition go by `Lifter.chosen`,
+  too, which writes a few choices in another way that means the same. A word that is still in `r0` when the next call
+  comes counts as a sure use there and beats a number for good, and `s0` is a register of its own, in which any call can
+  have left something. With these rules, more functions were right, but some that were right before became an `int32_t`,
+  such as `float r = gi ? -y : ef(y); gf = y * 2; return r;` with `-marm -Os`.
 - A number that is only handed on is as wide as what callers want of the function that does so. The register alone says
   64 bits, and one such claim makes a `double` of every `float` further down (`World.note_results`).
 - `xor eax,eax` before the return can be `return 0`, but compilers also clear the registers that were in use if they are
