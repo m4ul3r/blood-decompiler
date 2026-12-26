@@ -254,6 +254,35 @@ class LoadingTests(unittest.TestCase):
                 self.assertFalse((place / "report").exists())
 
 
+class RebuildTests(unittest.TestCase):
+    ORIGINAL = """#include <stdint.h>
+int note(int x) { return x * 3; }
+int sub(int a, int b) { return a - b; }
+int ordered(int x) { int before = note(x); return sub(x + 1, before); }
+int narrow(uint8_t a, int16_t b, double c) { return a * 100 + b * 3 + (c > 1); }
+"""
+    # GCC takes the last argument first here, and Clang the first one.
+    TEXTS = {
+        "ordered": "extern int note(int), sub(int, int);\nint32_t ordered(int32_t a1) {\n    return sub(a1, note(a1++));\n}\n",
+        "narrow": "int32_t narrow(uint8_t a1, int16_t a2, double x1) {\n    return a1 * 100 + a2 * 3 + (x1 > 1);\n}\n",
+    }
+
+    def test_clang_shows_an_order_that_c_leaves_open(self):
+        specs = [("ordered", "i32", ["i32"]), ("narrow", "i32", ["u64", "i64", "f64"])]
+        for compiler, wanted in (("gcc", "same"), ("clang", "WRONG")):
+            with self.subTest(compiler=compiler), tempfile.TemporaryDirectory() as work:
+                source = Path(work) / "order.c"
+                source.write_text(self.ORIGINAL)
+                target, trials = roundtrip.Native(), roundtrip.Trials(20, 1, roundtrip.Native.nan)
+                target.rebuild = compiler
+                target.prepare(None, work, {}, trials)
+                original = str(source.with_suffix(".so"))
+                roundtrip.build_readable(target, source, "gcc -O1", original)
+                _, _, results, _ = roundtrip.compare_readable(target, None, original, specs, trials, work + "/one", "order", False,
+                                                              lambda name: "#include <stdint.h>\n// Function: " + name + " @ 0x0\n" + self.TEXTS[name])
+                self.assertEqual({name: outcome for name, (outcome, _) in results.items()}, {"ordered": wanted, "narrow": "same"})
+
+
 class ThumbTests(unittest.TestCase):
     def execute(self, program, results=None):
         # Exercise real pipe contents and exit statuses without a cross compiler or QEMU.

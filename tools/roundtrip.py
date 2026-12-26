@@ -506,17 +506,23 @@ def in_own_process(work, *arguments):
 class Target:
     """What the machines have in common."""
 
+    # What compiles the decompiled code, unless something needs a certain compiler.
+    rebuild = "gcc"
+    # What Clang calls a number of 128 bits.
+    float128 = "__float128"
+
     def prepare(self, pool, work, specs, trials):
         """Compiles what every rebuilt library gets. It ends each function."""
         self.hooks = os.path.join(work, "forget_registers.o")
         source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forget_registers.c")
         subprocess.run([*self.compiler("gcc"), "-O1", "-fPIC", "-fno-stack-protector", "-c", "-o", self.hooks, source], check=True)
 
-    def rebuilder(self, name="gcc", forgets=True):
+    def rebuilder(self, name=None, forgets=True):
         """The compiler for decompiled code, with its options. If it `forgets`, what a function does not return by its
         own type is overwritten at its end. A lost result would still be in its register otherwise, and pass for one that
         is there. Nothing but that may come after it: GCC would calculate a result there without -fno-tree-ter, and the
         check of the stack leaves a zero in the register for words."""
+        name = name or self.rebuild
         forget = [self.hooks, "-finstrument-functions", "-fno-stack-protector", *(["-fno-tree-ter"] if name == "gcc" else [])]
         return [*self.compiler(name), "-O1", *self.flags, *(forget if forgets else [])]
 
@@ -634,6 +640,7 @@ class Arm(Target):
 
     order = "<"
     edges = []
+    float128 = "long double"
 
     def __init__(self, triple, emulator, machine):
         self.triple = triple
@@ -741,6 +748,7 @@ class I386(Arm):
 
     flags = FLAGS
     nan = Native.nan
+    float128 = Native.float128
 
     def compiler(self, name):
         return [name, "-m32"]
@@ -948,13 +956,17 @@ def check_build(target, tool, source, specs, outside, lost, build, trials, work,
 
 
 def as_c_calls(header):
-    """A function that calls the one with this `header` as C does, and what to compile with, if that makes a difference:
-    what a caller passes for a `bool` becomes 0 or 1, and compilers rely on it. This script calls with any value."""
+    """A function that calls the one with this `header` as C does, and what to compile with, if that makes a difference.
+    This script calls with any value, but a caller in C passes 0 or 1 for a `bool`, and extends what is narrower than an
+    `int`. Compilers rely on the first, and Clang on the second, too."""
     match = re.match(r"(.*?)(\w+)\((.*)\) \{$", header)
-    if not match or "..." in header or not re.search(r"\bbool a\d+", match[3]):
+    narrow = r"\b(bool|char|u?int(?:8|16)_t) (a\d+)"
+    if not match or "..." in header or not re.search(narrow, match[3]):
         return "", []
     result, name, params = match.groups()
-    given, passed = re.sub(r"\bbool (a\d+)", r"uint8_t \1", params), ", ".join(re.findall(r"\ba\d+\b", params))
+    kinds = {parameter: "uint8_t" if kind == "bool" else kind for kind, parameter in re.findall(narrow, params)}
+    given = re.sub(narrow, r"uintptr_t \2", params)
+    passed = ", ".join(f"({kinds[a]}){a}" if a in kinds else a for a in re.findall(r"\b[ax]\d+\b", params))
     return f"\n#undef {name}\n{result}{name}({given}) {{ {'' if result == 'void ' else 'return '}{name}_shown({passed}); }}\n", [f"-D{name}={name}_shown"]
 
 
@@ -1081,6 +1093,9 @@ def compare_readable(target, tool, original_path, specs, trials, prefix, label, 
         caller, renames = ("", []) if rename else as_c_calls(header)
         rename += renames
         with open(path + ".c", "w") as out:
+            if target.rebuild == "clang" and "_Float128" in text:
+                # Clang does not know GCC's name for a number of 128 bits.
+                out.write(f"typedef {target.float128} _Float128;\n")
             out.write(text)
             out.write(caller)
         rebuild = [*target.rebuilder(), *STRICT, *rename, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
@@ -1156,6 +1171,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1, help="other generated functions, and other inputs for all")
     parser.add_argument("--only", help="names of functions to test, separated by commas")
     parser.add_argument("--builds", help="for example 'gcc -O2,clang -O0'")
+    parser.add_argument("--rebuild", choices=["gcc", "clang"], default="gcc", help="what compiles the decompiled code. Where C leaves an order open, the two can choose differently")
     parser.add_argument("--trials", type=int, default=DEFAULT_TRIALS)
     parser.add_argument("--partial", action="store_true", help="also list the partial functions")
     parser.add_argument("--show", type=int, default=60, metavar="N", help="list at most N functions")
@@ -1165,7 +1181,10 @@ def main():
     # Tests this program itself: TOOL is a folder with C files to use in place of decompiled ones.
     parser.add_argument("--tool-is-source", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
+    if options.rebuild != "gcc" and not options.readable:
+        parser.error("--rebuild needs --readable: only that calls each function as C does, which Clang relies on")
     target = TARGETS[options.arch]()
+    target.rebuild = options.rebuild
     builds = options.builds.split(",") if options.builds else BUILDS
     trials = Trials(options.trials, options.seed, target.nan)
     total, all_failures, report, broken = collections.Counter(), [], [], []
