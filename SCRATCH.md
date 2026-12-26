@@ -660,6 +660,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   first object (`start_at_objects`), so the list starts at `p`, and with `(p + 15) & ~7` at `p + 8`. Output that rounds an address on the
   stack needs memory that is as aligned as the stack was (`Lifter.rounds_address`, `masks_stack`). If all of its values have 64 bits and it would start in `r1`
   or `r3`, that register is a hole (`skips_first_word`, `Signature.ignored`), and calls show it as `UNDEFINED`.
+- What a function reads from its list before a loop looks like a parameter with a name once its variables are out of memory. In output
+  that leaves them in memory, the list has to start where they lead to there, which only the first form of the function shows
+  (`written_list` in `World.lift`). The other form still knows more about which registers nobody reads (`Lifted.before_list`).
+  That form has the address of any parameter in memory, so a list there has to be walked on in its variable, as `va_arg` does, and nothing
+  from there on may be used by itself. The signature keeps how many words the function reads before the loop (`Signature.reads`), as the least
+  that a call passes. When it is printed, the signature says where the list starts, and what saved a register before that stays.
+  On 32-bit ARM, nothing may be done with a number from `d0` to `d7` either, also if it is only stored or handed on (`gets_numbers`).
 - Clang at `-O0` stores through a copy of the stack pointer what a call gets on the stack, and keeps that copy in a place that it never reads. `stack_uses` leaves that
   store out only if the address is exactly where the words for a call begin and the place is above it: a call that has such words cannot get their own address as an argument, but any other address in an unread place may be one.
 - On i386, MIPS32 and Windows x64, all arguments are in a row as well (`Convention.is_in_a_row`), but the address of one
