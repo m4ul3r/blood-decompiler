@@ -392,6 +392,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   another name (`World.stands_for`): what callers do with the result counts for the import, and what the jump itself does with it
   counts for nothing. `Lifter.is_as_given` decides about "nothing but": registers for stubs and for the linker's tables may change,
   arguments and the stack may not. For MIPS and for PE files, a unit has the C function and the note as well.
+- A function that changes one register and jumps to an import can pass on stack arguments without ever reading them:
+  the code can be identical for one argument and ten. Without a prototype or a caller to show how many there are,
+  `unit` can lose those arguments; reading mentions them only when it already warns about a register left untouched.
 - The function in the variable also says what such a call returns (`World.shape_of`): that a number goes in shows nothing. In
   `[rdi + 0x3000]`, the number is the place of a member, so an address counts only by itself or beside an index, and in a
   section for data. What an earlier call left in a register ends what is handed on (`World.left_over`), with a note. If a
@@ -538,6 +541,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
   for one that never returns ends each of its callers at the call, without a note. A function that takes the stack
   pointer from memory elsewhere on every way out does not return to its caller either (`Lifter.switches_stack`), as
   `longjmp`, unless it keeps the place of its own stack, as a switch between threads does, or takes its way back along.
+- One word on the stack, right where the stack pointer is, only counts as padding if a `push` put it there. After a `mov`, it
+  is an argument if all registers are in use for the call. If not, there is a note, since Clang stores a parameter that
+  nothing needs in the same place at `-O0`, with the same code.
+- A function that only jumps to an unknown one leaves its own words on the stack to it, and nothing in the code shows that. Nine of
+  ten such functions have none, so there is only a note if something speaks for it: a word that it reads or writes itself or
+  gets from a caller, a word at all other calls of the callee, or a C++ name (`abi.words_by_name`). Otherwise the arguments
+  after the registers are lost without a note. That goes for all machines, and where more than four registers hold arguments
+  there is no note at all.
+- On 64-bit Windows, the linker puts `jmp [slot]` next to the code for an import that was not declared as one (`pe_stubs`).
+  Compilers end functions like that, too, but with a prefix. On i386 there is none, and the stubs still are functions: a
+  function that hands on its arguments through one shows how many only by its callers, which nothing keeps for an import, and
+  the address of a stub is a plain number in the code, which would have to become the import.
 - The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
   A program can have an `err`, an `error` or an `exit` of its own, so the code decides for a function of the image,
   also for those of the C library in a program that is linked statically. Names that C reserves (`__stack_chk_fail`,
@@ -899,6 +914,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   further parameter (`World.open_limits`). On i386, the former is so for any call, since a compiler can choose `eax` and
   `edx` for arguments, and nothing guesses that. A value that was moved into an argument register is there for the call,
   with all bits that were moved. A witness that a function in question turns out to call is analyzed like that, too.
+- On 32-bit ARM and MIPS, only callers show that a function returns two words. A query knows few callers of what the
+  function in question calls. So where that leaves its second word in the register in which the next call finds an
+  argument, or hands on both words, a few callers of the other function are looked at as well (`World.ask_about_seconds`),
+  and the callers of one that only hands both on. Without that, `sqrt` with soft float returned 32 bits. These callers
+  have no say in anything else, not even about other functions that they call (`World.has_a_say`), since they are only a
+  few of many: with one that has an `int *`, `malloc` returned one. That none of them uses a result at all is no reason to
+  drop it, either (`World.unsure`). That the next callee reads the register itself is no evidence. It was tried, and in
+  one libc, functions with an invented second parameter convinced each other that `free` and `getenv` return 64 bits.
 - What one caller passes says nothing about the others, and neither does what it does with a result. A parameter only
   becomes a structure of the C library if all analyzed callers agree, and a result only if the function itself shows
   it. What one caller finds out stays with its call (`HERE` in `emit/prototypes`). Calls to itself do not count.
