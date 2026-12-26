@@ -1,7 +1,7 @@
 /// MIPS32 byte, halfword, word, and paired unaligned accesses.
 namespace lift
 
-priv fn Lifter.mips_address(mut l: Lifter, w: World, base: u32, offset: i64) -> u32 {
+fn Lifter.mips_address(mut l: Lifter, w: World, base: u32, offset: i64) -> u32 {
     let start = l.mips_read(w, base)
     if offset == 0 { return start }
     let at = l.f.bin(.Add, 32, start, l.f.constant(32, offset.to_u64()))
@@ -27,29 +27,119 @@ priv fn Lifter.mips_load(mut l: Lifter, w: World, addr: u32, bits: u8, signed: b
     if signed { l.f.sext(32, value) } else { l.f.zext(32, value) }
 }
 
-/// LWL/LWR name opposite ends of one word, in either order. A load writing its own base is not
-/// a pair: the second instruction then uses a different address. The same holds for SWL/SWR
-/// except that neither changes a register.
-priv fn mips_pair_offset(a: mips.Insn, b: mips.Insn, big: bool) -> Option<i64> {
+/// Whether `a` and then `b` are the halves of one load or store: LWL with LWR, or SWL with SWR, in either order
+/// and for the same register. Not if the second half of a load has that register as its base, which the first
+/// half has changed. Whether both mean the same word is for the caller to say.
+priv fn mips_halves(a: mips.Insn, b: mips.Insn) -> bool {
     let load = (a.op == .Lwl && b.op == .Lwr) || (a.op == .Lwr && b.op == .Lwl)
     let store = (a.op == .Swl && b.op == .Swr) || (a.op == .Swr && b.op == .Swl)
-    if (!load && !store) || a.rs() != b.rs() || a.rt() != b.rt() || (load && a.rs() == a.rt()) { return .None }
-    let first = (a.op == .Lwl || a.op == .Swl) == big
-    let (low, high) = if first { (a.offset(), b.offset()) } else { (b.offset(), a.offset()) }
-    if high == low + 3 { .Some(low) } else { .None }
+    (load || store) && a.rt() == b.rt() && !(load && b.rs() == b.rt())
 }
 
-fn Lifter.mips_pair(mut l: Lifter, w: World, i: mips.Insn, next: mips.Insn) -> bool {
-    let .Some(offset) = mips_pair_offset(i, next, w.image.big_endian) else { return false }
-    let at = l.mips_address(w, i.rs(), offset)
-    if i.op == .Lwl || i.op == .Lwr {
-        let value = l.mips_load(w, at, 32, false)
-        l.mips_write(i.rt(), value)
-    } else {
-        let value = l.mips_read(w, i.rt())
-        l.store(at, value)
+/// How far the address that a half names is behind the first byte of its word. The left half names the most
+/// significant byte, which is the last one if the bytes are little endian.
+priv fn mips_reach(op: mips.Op, big: bool) -> i64 { if (op == .Lwl || op == .Swl) == big { 0 } else { 3 } }
+
+priv fn mips_is_half(op: mips.Op) -> bool { op == .Lwl || op == .Lwr || op == .Swl || op == .Swr }
+
+/// How many bytes of memory an instruction reads or writes, and whether it writes. Those with an effect that the
+/// operands do not show count as writing some.
+priv fn mips_access(op: mips.Op) -> (u64, bool) {
+    match op {
+        .Lb | .Lbu => (1, false)
+        .Lh | .Lhu => (2, false)
+        .Lw | .Lwl | .Lwr | .Ll | .Lwc1 | .Lwxc1 => (4, false)
+        .Ldc1 | .Ldxc1 | .Luxc1 => (8, false)
+        .Sb => (1, true)
+        .Sh => (2, true)
+        .Sw | .Swl | .Swr | .Swc1 | .Swxc1 => (4, true)
+        .Sdc1 | .Sdxc1 | .Suxc1 => (8, true)
+        .Sc | .Sync | .Syscall | .Unknown => (1, true)
+        _ => (0, false)
     }
-    true
+}
+
+/// Where the instruction that completes the unaligned access of `risc[k]` is in the block, if the two can be
+/// lifted as one access at that place. Compilers interleave several pairs, and put other work between the halves.
+///
+/// Nothing in between may use the register, which holds half a word after a load, or change memory. Between
+/// the halves of a store nothing may read memory either, and the only other stores are halves for other words
+/// from the same base. Any of the three register fields counts as a use, also where it is part of a number.
+/// The variables in `slots` are not memory: `top` is where the stack pointer is from the start of the function.
+/// Whether the two halves name the same word shows when they are lifted.
+priv fn mips_partner(risc: [mips.Insn], k: u64, big: bool, top: i64, slots: [Slot]) -> Option<u64> {
+    let first = risc[k]
+    let r = first.rt()
+    let is_load = first.op == .Lwl || first.op == .Lwr
+    let sp = top
+    for j in k + 1..risc.len() {
+        let n = risc[j]
+        let is_store_half = n.op == .Swl || n.op == .Swr
+        let apart = if is_store_half { n.offset() - mips_reach(n.op, big) - first.offset() + mips_reach(first.op, big) } else { 0 }
+        let is_other_word = !is_load && is_store_half && n.rs() == first.rs() && (apart >= 4 || apart <= -4)
+        // One register can go to several words, as a zero does.
+        if mips_is_half(n.op) && n.rt() == r && !is_other_word { return if mips_halves(first, n) { .Some(j) } else { .None } }
+        let flow = n.flow()
+        // A store leaves the register as it is, so other instructions can read it. Nothing changes the one that is always 0.
+        let uses = if is_load { n.rs() == r || n.rt() == r || n.rd() == r || n.link() == r } else { r != 0 && (n.destination() == r || n.link() == r) }
+        if n.after_call || flow == .Stop || flow == .Trap || flow == .Link || uses { return .None }
+        // The slot runs before the callee does.
+        if flow == .Call && !(j + 2 == risc.len() || (j + 1 < risc.len() && mips_is_half(risc[j + 1].op) && risc[j + 1].rt() == r)) { return .None }
+        let (bytes, writes) = mips_access(n.op)
+        if bytes > 0 && (writes || !is_load) && !is_other_word {
+            if n.rs() != mips.SP || sp == UNKNOWN || n.word >> 26 == 19 || mips_is_half(n.op) { return .None }
+            let at = sp + n.offset()
+            let is_variable = false
+            for s in slots { if !s.in_memory && at >= s.offset && at + bytes.to_i64() <= s.offset + s.size.to_i64() { is_variable = true } }
+            if !is_variable { return .None }
+        }
+        if !is_load && n.destination() == first.rs() { return .None }
+        sp = if sp != UNKNOWN && stack_change_mips(n) is .Some(by) { sp + by } else { UNKNOWN }
+    }
+    .None
+}
+
+/// The address of the first byte of the word that the half `i` is for.
+priv fn Lifter.mips_word(mut l: Lifter, w: World, i: mips.Insn, byte: i64) -> u32 {
+    l.mips_address(w, i.rs(), i.offset() - mips_reach(i.op, w.image.big_endian) + byte)
+}
+
+/// Lifts `risc[k]`, of which `pending` says whether it completes an unaligned access: the place of the second
+/// half in the block, that of the first one, and the address of its word. A half without the other one has no
+/// model, and neither have two that are for different words.
+fn Lifter.mips_step(mut l: Lifter, w: World, risc: [mips.Insn], k: u64, mut pending: Vec<(u64, u64, u32)>) {
+    let i = risc[k]
+    if !mips_is_half(i.op) { l.mips_insn(w, i); return }
+    for (second, at, word) in pending.clone() {
+        if second != k { continue }
+        let place = l.mips_word(w, i, 0)
+        if l.f.resolve(place) != word { l.mips_unmodelled(risc[at]); l.mips_unmodelled(i); return }
+        let is_load = i.op == .Lwl || i.op == .Lwr
+        // For reading, this is a word. A C compiler would take its address for a multiple of four, though, so what
+        // has to compile gets the four bytes.
+        if !w.is_exact {
+            let note = "some words here are at addresses that need not be multiples of four"
+            if !l.notes.contains(note) { l.notes.push(note) }
+            if is_load { let value = l.mips_load(w, place, 32, false); l.mips_write(i.rt(), value) } else { let value = l.mips_read(w, i.rt()); l.store(place, value) }
+            l.end_instruction()
+            return
+        }
+        let whole = if is_load { l.f.constant(32, 0) } else { l.mips_read(w, i.rt()) }
+        for n in 0..4u32 {
+            let at = l.mips_word(w, i, n.to_i64())
+            let by = 8 * if w.image.big_endian { 3 - n } else { n }
+            if is_load {
+                let byte = l.f.zext(32, l.load(at, 8))
+                whole = l.f.bin(.Or, 32, whole, l.shifted(32, byte, 0, by))
+            } else { l.store(at, l.f.trunc(8, l.shifted(32, whole, 1, by))) }
+        }
+        if is_load { l.mips_write(i.rt(), whole) }
+        l.end_instruction()
+        return
+    }
+    let top = l.f.node(l.read_in(l.block, mips.SP))
+    let .Some(second) = mips_partner(risc, k, w.image.big_endian, if top.op == .Frame { top.imm.to_i64() } else { UNKNOWN }, l.slots) else { l.mips_unmodelled(i); return }
+    pending.push((second, k, l.f.resolve(l.mips_word(w, i, 0))))
 }
 
 fn Lifter.mips_memory(mut l: Lifter, w: World, i: mips.Insn) -> bool {
@@ -86,9 +176,48 @@ fn Lifter.mips_memory(mut l: Lifter, w: World, i: mips.Insn) -> bool {
 test "MIPS unaligned pairs reverse the ends, not the register, on little endian" {
     let left = mips.decode_word(0x8882_ffff, 0)
     let right = mips.decode_word(0x9882_fffc, 4)
-    assert mips_pair_offset(left, right, false) == .Some(-4)
-    assert mips_pair_offset(right, left, false) == .Some(-4)
-    assert mips_pair_offset(left, right, true) is .None
-    assert mips_pair_offset(mips.decode_word(0x8884_ffff, 0), mips.decode_word(0x9884_fffc, 4), false) is .None
-    assert mips_pair_offset(mips.decode_word(0xa882_0000, 0), mips.decode_word(0xb882_0003, 4), true) == .Some(0)
+    assert mips_halves(left, right) && mips_halves(right, left) && !mips_halves(left, left)
+    // lwl v0,-1(a0) and lwr v0,-4(a0) are for the word at -4 if the bytes are little endian
+    assert left.offset() - mips_reach(left.op, false) == -4 && right.offset() - mips_reach(right.op, false) == -4
+    assert left.offset() - mips_reach(left.op, true) != right.offset() - mips_reach(right.op, true)
+    // lwl a0,-1(a0); lwr a0,-4(a0): the first half has changed the base of the second
+    assert !mips_halves(mips.decode_word(0x8884_ffff, 0), mips.decode_word(0x9884_fffc, 4))
+    // swl v0,0(a0); swr v0,3(a0), big endian
+    let store = mips.decode_word(0xa882_0000, 0)
+    assert mips_halves(store, mips.decode_word(0xb882_0003, 4)) && mips_reach(store.op, true) == 0 && mips_reach(.Swr, true) == 3
+}
+
+priv fn mips_decoded(words: [u32]) -> Vec<mips.Insn> { [mips.decode_word(w, 0) for w in words] }
+
+test "the halves of an unaligned access find each other across other pairs, but not across a use or a store" {
+    // lwl a3,3(a1); lwl a2,7(a1); lwr a3,0(a1); lwr a2,4(a1); swl a3,3(a0); swl a2,7(a0); swr a3,0(a0); swr a2,4(a0)
+    let copy = mips_decoded([0x88a7_0003, 0x88a6_0007, 0x98a7_0000, 0x98a6_0004, 0xa887_0003, 0xa886_0007, 0xb887_0000, 0xb886_0004])
+    for k in [0u64, 1, 4, 5] { assert mips_partner(copy, k, false, UNKNOWN, []) == .Some(k + 2) }
+    // lwl v0,3(a1); addu v1,v0,a0; lwr v0,0(a1): the sum reads half a word
+    assert mips_partner(mips_decoded([0x88a2_0003u32, 0x0044_1821, 0x98a2_0000]), 0, false, UNKNOWN, []) is .None
+    // lwl v0,3(a1); sw a2,0(a0); lwr v0,0(a1): the store may change the word
+    assert mips_partner(mips_decoded([0x88a2_0003u32, 0xac86_0000, 0x98a2_0000]), 0, false, UNKNOWN, []) is .None
+    // swl a3,3(a0); swl a2,5(a0); swr a3,0(a0): the two words overlap
+    assert mips_partner(mips_decoded([0xa887_0003u32, 0xa886_0005, 0xb887_0000]), 0, false, UNKNOWN, []) is .None
+    // swl a3,3(a0); swr a2,-1(a0); swr a3,0(a0): these as well, although the two offsets are 4 apart
+    assert mips_partner(mips_decoded([0xa887_0003u32, 0xb886_ffff, 0xb887_0000]), 0, false, UNKNOWN, []) is .None
+    // swl a1,1(a0); swl a2,7(a0); swr a1,4(a0); swr a2,10(a0) with the bytes the other way round: two words
+    let store = mips_decoded([0xa885_0001u32, 0xa886_0007, 0xb885_0004, 0xb886_000a])
+    for k in [0u64, 1] { assert mips_partner(store, k, true, UNKNOWN, []) == .Some(k + 2) }
+    // swl zero,5(a0); swl zero,1(a0); swr zero,8(a0); swr zero,4(a0): one register goes to both words
+    let clear = mips_decoded([0xa880_0005u32, 0xa880_0001, 0xb880_0008, 0xb880_0004])
+    for k in [0u64, 1] { assert mips_partner(clear, k, true, UNKNOWN, []) == .Some(k + 2) }
+    // swl zero,5(a0); swl zero,1(a1); swr zero,8(a0): the two words may be the same one
+    assert mips_partner(mips_decoded([0xa880_0005u32, 0xa8a0_0001, 0xb880_0008]), 0, true, UNKNOWN, []) is .None
+    // swl a3,3(a0); lw v0,0(a1); swr a3,0(a0): the load may see half of the store
+    assert mips_partner(mips_decoded([0xa887_0003u32, 0x8ca2_0000, 0xb887_0000]), 0, false, UNKNOWN, []) is .None
+    // lwl v0,5(a1); addiu sp,sp,-48; sw gp,16(sp); lwr v0,2(a1): a variable of the function is no memory
+    let saved = mips_decoded([0x88a2_0005, 0x27bd_ffd0, 0xafbc_0010, 0x98a2_0002])
+    assert mips_partner(saved, 0, false, 0, [Slot { offset: -32, size: 4, saved: true }]) == .Some(3)
+    assert mips_partner(saved, 0, false, 0, [Slot { offset: -28, size: 4, saved: true }]) is .None
+    assert mips_partner(saved, 0, false, UNKNOWN, [Slot { offset: -32, size: 4, saved: true }]) is .None
+    // swl v0,27(s1); sw v0,32(sp); swr v0,24(s1): the store between them only reads the register
+    assert mips_partner(mips_decoded([0xaa22_001b, 0xafa2_0020, 0xba22_0018]), 0, false, 0, [Slot { offset: 32, size: 4, saved: false }]) == .Some(2)
+    // lwl v0,3(a1); move a0,a1; lwr v0,0(a0): another register can have the same base
+    assert mips_partner(mips_decoded([0x88a2_0003u32, 0x00a0_2025, 0x9882_0000]), 0, false, UNKNOWN, []) == .Some(2)
 }

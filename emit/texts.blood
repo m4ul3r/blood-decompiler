@@ -1,0 +1,209 @@
+/// Which parameters are texts that a function reads up to the zero, and no further.
+///
+/// One or two letters, or none, look like small numbers, and what they are takes more than the bytes. A literal in their
+/// place is right if the function cannot reach anything behind the zero and does not keep the address, so everything that
+/// it does with that has to be known. A loop over the bytes is not: where that ends can depend on something else.
+namespace emit
+
+/// What a function does with an address that it gets.
+@derive(Copy, Eq)
+priv struct Reading {
+    /// It needs so many bytes there.
+    size: u64 = 0
+    /// It hands the address to a function that takes a text, or some caller passes a longer one.
+    is_text: bool = false
+    /// It does something else with it, such as to store it, to return it, or to go on by an index.
+    is_open: bool = false
+}
+
+/// What `Prototypes` knows about texts.
+pub struct Texts {
+    priv readings: Map<Port, Reading> = Map.new()
+    /// The parameters that get those of others.
+    priv from: Map<Port, Vec<Port>> = Map.new()
+    /// Addresses of longer texts that parameters get.
+    priv given: Map<Port, u64> = Map.new()
+}
+
+priv fn Texts.note(mut t: Texts, port: Port, more: Reading) -> bool {
+    let old = t.readings.get_cloned(port)
+    let known = old ?? Reading {}
+    let new = Reading { size: std.num.max(known.size, more.size), is_text: known.is_text || more.is_text, is_open: known.is_open || more.is_open }
+    if old == .Some(new) { return false }
+    t.readings.insert(port, new)
+    true
+}
+
+/// What a library function, or a format, takes as integer argument `k` of `call`.
+priv fn library_kind(w: lift.World, f: ir.Func, call: ir.Call, k: u64) -> Option<abi.Kind> {
+    let .Direct(to) = call.callee else { return .None }
+    if extra_kind(w, f, call, k) is .Some(kind) { return .Some(kind) }
+    if w.found.contains(to) { return .None }
+    let left = k
+    for kind in w.signature(to)?.params {
+        if kind.is_float() { continue }
+        if left == 0 { return .Some(kind) }
+        left -= 1
+    }
+    .None
+}
+
+/// The name of the function that `call` goes to, if that is one of the C library, without what its headers put before it.
+priv fn library_name(w: lift.World, call: ir.Call) -> Option<str> {
+    let .Direct(to) = call.callee else { return .None }
+    if w.found.contains(to) || w.declared.contains(to) || w.signature(to).is_none() { return .None }
+    let whole = w.name_of(to)?
+    let name = "${whole[..whole.find("@") ?? whole.len()]}"
+    for start in ["__isoc23_", "__"] { if name.starts_with(start) { return .Some("${name[start.len()..]}") } }
+    .Some(name)
+}
+
+/// The argument of `call` with the length of what integer argument `k` leads to. The headers declare these as `const char *`
+/// like any text, but the function reads so many bytes, whether or not there is a zero among them.
+fn length_argument(w: lift.World, call: ir.Call, k: u64) -> Option<u64> {
+    let name = library_name(w, call)?
+    let at: Option<u64> = match "$name $k" {
+        "argz_count 0" | "argz_extract 0" | "argz_next 0" | "envz_entry 0" | "envz_get 0" | "re_compile_pattern 0" | "sethostname 0" | "setdomainname 0" => .Some(1)
+        "mq_send 1" | "mq_timedsend 1" | "mq_timedsend_time64 1" | "re_match 1" | "re_search 1" | "re_match_2 1" | "re_search_2 1" => .Some(2)
+        "argz_append 2" | "envz_merge 2" | "crypt_gensalt 2" | "crypt_gensalt_ra 2" | "crypt_gensalt_r 2" | "crypt_gensalt_rn 2" => .Some(3)
+        "re_match_2 3" | "re_search_2 3" => .Some(4)
+        _ => .None
+    }
+    if at? < call.args.len() { at } else { .None }
+}
+
+/// Whether `call` can do more with its text `k` than read it up to the zero: `strtol` and its relatives say where the number
+/// ends, `argz_next` looks for the place itself, and a flag tells `regexec` to begin and end elsewhere.
+priv fn needs_more(w: lift.World, f: ir.Func, call: ir.Call, k: u64) -> bool {
+    let .Some(name) = library_name(w, call) else { return false }
+    if k == 0 && name.starts_with("strto") { return call.args.len() < 2 || !f.is_const(call.args[1], 0) }
+    if k == 1 && name == "regexec" { return call.args.len() < 5 || (f.as_const(call.args[4]) ?? 4) & 4 != 0 }
+    k == 2 && name == "argz_next"
+}
+
+/// Whether `id` only asks if an address is 0.
+priv fn tests_for_zero(f: ir.Func, id: u32) -> bool {
+    let n = f.nodes[id]
+    (n.op == .Eq || n.op == .Ne) && (f.is_const(n.a, 0) || f.is_const(n.b, 0))
+}
+
+/// Whether an argument of `call` is the length of the text at `id`, with or without its zero.
+priv fn has_length(w: lift.World, f: ir.Func, call: ir.Call, id: u32) -> bool {
+    for a in call.args {
+        let n = f.node(a)
+        if n.op == .Add && f.is_const(n.b, 1) { n = f.node(n.a) }
+        if n.op != .Call { continue }
+        let inner: view ir.Call = f.calls[n.imm]
+        if inner.callee is .Direct(to) && !w.found.contains(to) && w.label(to) == "strlen" && inner.args.len() == 1 && f.resolve(inner.args[0]) == id { return true }
+    }
+    false
+}
+
+/// Notes what the function does with the parameter `start`, which is `port`.
+priv fn Texts.follow(mut t: Texts, w: lift.World, f: ir.Func, users: Vec<Vec<u32>>, start: u32, port: Port) {
+    let out = Reading {}
+    let distance: Map<u32, u64> = Map.new()
+    distance.insert(start, 0)
+    let work: Vec<u32> = [start]
+    while !out.is_open && (try work.pop()).ok() is .Some(id) {
+        let far = distance.get_cloned(id) ?? 0
+        for u in users[id] {
+            if u == ir.NONE { out.is_open = true; break }
+            let n = f.nodes[u]
+            let next = Option<u64>.None
+            match n.op {
+                .Phi => next = .Some(far)
+                .Select if f.resolve(n.a) != id => next = .Some(far)
+                .Add => if f.as_const(n.b) is .Some(k) && k < 16 { next = .Some(far + k) } else { out.is_open = true }
+                .Load => out.size = std.num.max(out.size, far + n.bits.to_u64() / 8)
+                .Call => out.is_open = !t.passes(w, f, users, u, id, far, port, mut out)
+                _ => out.is_open = !tests_for_zero(f, u)
+            }
+            if out.is_open { break }
+            let .Some(there) = next else { continue }
+            // Around a loop, it comes back as another address.
+            if distance.get_cloned(u) is .Some(old) { if old != there { out.is_open = true; break } } else { distance.insert(u, there); work.push(u) }
+        }
+    }
+    let _ = t.note(port, out)
+}
+
+/// Whether the call `u` takes `id`, which is `far` behind what `port` is, for nothing but a text. For a function of the
+/// file, that comes out later.
+priv fn Texts.passes(mut t: Texts, w: lift.World, f: ir.Func, users: Vec<Vec<u32>>, u: u32, id: u32, far: u64, port: Port, mut out: Reading) -> bool {
+    let call: view ir.Call = f.calls[f.nodes[u].imm]
+    let .Direct(to) = call.callee else { return false }
+    if f.nodes[u].a != ir.NONE && f.resolve(f.nodes[u].a) == id { return false }
+    for k in 0..call.args.len() {
+        if f.resolve(call.args[k]) != id { continue }
+        let kind = library_kind(w, f, call, k)
+        if kind == .Some(.Text) && length_argument(w, call, k).is_none() {
+            if needs_more(w, f, call, k) { return false }
+            // It can return a place in the text.
+            let is_place = w.signature(to) is .Some(sig) && (sig.result == .Text || sig.result == .Pointer)
+            if is_place && !users[u].is_empty() && !is_only_tested(f, users, u) { return false }
+        } else if kind.is_some() {
+            // A copy gets as many bytes as the text has. What comes back is where it went.
+            if k == 0 || !has_length(w, f, call, id) { return false }
+        } else {
+            if !w.found.contains(to) || far != 0 { return false }
+            t.from.push_entry(port_of(to, argument_port(w, to, k)), port)
+            continue
+        }
+        out.is_text = true
+        out.size = std.num.max(out.size, far + 1)
+    }
+    true
+}
+
+/// Notes what the function at `addr` does with its parameters, and which texts it passes to others.
+fn Prototypes.note_texts(mut p: Prototypes, w: lift.World, addr: u64, lifted: lift.Lifted, users: Vec<Vec<u32>>) {
+    let f: view ir.Func = lifted.f
+    let is_known = true
+    for b in f.blocks { for s in b.stmts { if s is .Asm(_) { is_known = false } } }
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        if users[i].is_empty() && f.nodes[i].op != .Call { continue }
+        let n = f.nodes[i]
+        if n.op == .Input && entry_port(w, addr, lifted.slots, n.imm) is .Some(index) {
+            if is_known && n.bits == f.word { p.texts.follow(w, f, users, id, port_of(addr, index)) } else { let _ = p.texts.note(port_of(addr, index), Reading { is_open: true }) }
+        }
+        if n.op != .Call || f.resolve(id) != id { continue }
+        let call: view ir.Call = f.calls[n.imm]
+        let .Direct(to) = call.callee else { continue }
+        if !w.found.contains(to) { continue }
+        for k in 0..call.args.len() {
+            if address_in(w, f.node(call.args[k])) is .Some(at) && extra_kind(w, f, call, k).is_none() && w.clear_text_at(at) is .Some(text) && text.len() >= 3 { p.texts.given.insert(port_of(to, argument_port(w, to, k)), at) }
+        }
+    }
+}
+
+/// Hands on what is known about the functions that a parameter is passed to. This comes after `find_tables`.
+fn Prototypes.find_texts(mut p: Prototypes) {
+    for port in p.texts.given.keys() { if p.texts.given.get_cloned(port) is .Some(at) && !p.tables.contains(at) && p.texts.readings.contains(port) { let _ = p.texts.note(port, Reading { is_text: true }) } }
+    for port in p.texts.from.keys() { if !p.texts.readings.contains(port) { p.texts.readings.insert(port, Reading { is_open: true }) } }
+    let work = p.texts.from.keys()
+    while (try work.pop()).ok() is .Some(port) {
+        let .Some(reading) = p.texts.readings.get_cloned(port) else { continue }
+        for from in p.texts.from.get_cloned(port) ?? [] { if p.texts.note(from, reading) { work.push(from) } }
+    }
+}
+
+/// How many bytes integer argument `k` of `call` needs, if the callee reads a text there and nothing behind its zero.
+fn Prototypes.text_size(p: Prototypes, w: lift.World, f: ir.Func, call: ir.Call, k: u64) -> Option<u64> {
+    let .Direct(to) = call.callee else { return .None }
+    if length_argument(w, call, k) is .Some(at) { return f.as_const(call.args[at]) }
+    if library_kind(w, f, call, k) is .Some(kind) { return if kind == .Text { .Some(1) } else { .None } }
+    let reading = p.texts.readings.get_cloned(port_of(to, argument_port(w, to, k)))?
+    if reading.is_text && !reading.is_open { .Some(reading.size) } else { .None }
+}
+
+/// The string at `at`, if it can hardly be anything else. In an argument, one of a letter or of none is a text only for a
+/// callee that reads one, and one of two letters also if it stands among others.
+fn Printer.likely_text(p: Printer, w: lift.World, at: u64) -> Option<str> {
+    let clear = w.clear_text_at(at)
+    let .Some(size) = p.text_size else { return clear }
+    let text = w.text_at(at)?
+    if text.len() >= 3 || (text.len() == 2 && clear.is_some()) { return clear }
+    if size <= text.len() + 1 { .Some(text) } else { .None }
+}

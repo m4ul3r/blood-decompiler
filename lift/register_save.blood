@@ -50,6 +50,9 @@ priv fn partial_save(f: ir.Func) -> Option<Variadic> {
 ///
 /// A loop that adds to its pointer before it reads starts in front of the object, with an address that belongs
 /// to another one. Clang goes through variable arguments like that.
+///
+/// What it adds to round the pointer up is no way to the object. With `(p + 7) & ~7`, `va_arg` finds a value of 64 bits, which is
+/// at `p` or in the word after it. The list still starts at `p`. `(p + 15) & ~7` goes on by 8 and rounds the rest.
 priv fn start_at_objects(mut f: ir.Func) {
     let found: Vec<u64> = []
     for k in 0..f.phis.len() {
@@ -57,14 +60,15 @@ priv fn start_at_objects(mut f: ir.Func) {
         for a in f.phis[k].args { if frame_offset(f, a) is .Some(_) { found.push(k); break } }
     }
     if found.is_empty() { return }
+    let moved = f.join_cursors(found)
     let users = f.users(f.live())
-    let moved = false
     for k in found {
+        if f.resolve(f.phis[k].node) != f.phis[k].node { continue }
         let ir.Phi { node, block, variable, args } = f.phis[k].clone()
         let least = std.i64.MAX
         for u in users[node] {
             let by = if u != ir.NONE && f.nodes[u].op == .Add && f.resolve(f.nodes[u].a) == node { f.as_const(f.nodes[u].b) } else { Option<u64>.None }
-            let ahead = if by is .Some(n) { ir.signed(n, f.word) } else { 0 }
+            let ahead = if by is .Some(n) { ir.signed(n, f.word) - rounded_up(f, users, u) } else { 0 }
             if ahead < least { least = ahead }
         }
         if least <= 0 || least == std.i64.MAX { continue }
@@ -79,6 +83,92 @@ priv fn start_at_objects(mut f: ir.Func) {
         moved = true
     }
     if moved { f.settle() }
+}
+
+/// How much of what the sum `id` adds is only there to round up: as much as the bits that the function clears in it can hold.
+priv fn rounded_up(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> i64 {
+    let by = f.as_const(f.nodes[id].b) ?? 0
+    for u in users[id] {
+        if u == ir.NONE || f.nodes[u].op != .And { continue }
+        let cleared = ir.mask(f.word) - (f.as_const(f.nodes[u].b) ?? ir.mask(f.word))
+        if cleared & (cleared + 1) == 0 && cleared <= by && by <= ir.mask(f.word) / 2 { return cleared.to_i64() }
+    }
+    0
+}
+
+/// Whether the function has a list that starts in argument register `ints`, but only looks for values of 64 bits at its start. Those
+/// have places at multiples of 8, so if that register is not at one, nothing is in it.
+fn skips_first_word(c: abi.Convention, f: ir.Func, ints: u64) -> bool {
+    if ints % 2 == 0 || ints >= c.int_count { return false }
+    let users = f.users(f.live())
+    let start = c.row_start() + (ints * c.bytes()).to_i64()
+    let work: Vec<u32> = []
+    for i in 0..users.len() {
+        let n = f.nodes[i]
+        if users[i].is_empty() || f.forward[i] != i.to_u32() { continue }
+        if n.op == .Input && n.imm == c.ints[ints].to_u64() { return false }
+        if n.op == .Frame && n.imm.to_i64() == start { work.push(i.to_u32()) }
+    }
+    if work.is_empty() { return false }
+    for b in f.blocks { for s in b.stmts { if s is .Store { value, addr } && (frame_offset(f, value) == .Some(start) || frame_offset(f, addr) == .Some(start)) { return false } } }
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        for u in users[at] {
+            if u == ir.NONE { return false }
+            match f.nodes[u].op {
+                .Phi => work.push(u)
+                .Add if f.as_const(f.nodes[u].b) == .Some(7) && rounded_up(f, users, u) == 7 && users[u].len() == 1 => ()
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
+/// Makes one variable of two that hold the same pointer, or of one that is always a round ahead of the other. Returns whether
+/// there were any.
+///
+/// Where a loop goes through several words at a time, Clang has the pointer to the first of them in two registers, and adds to
+/// one of them to set both for the next round. The other one is what it reads through, and by itself, that never moves on.
+/// Two pointers that each move on by themselves can lead to different objects, so those stay apart.
+priv fn ir.Func.join_cursors(mut f: ir.Func, cursors: Vec<u64>) -> bool {
+    let joined = false
+    for ahead in cursors {
+        for behind in cursors {
+            if ahead == behind || f.resolve(f.phis[ahead].node) != f.phis[ahead].node || f.resolve(f.phis[behind].node) != f.phis[behind].node { continue }
+            let .Some(by) = f.steps_between(f.phis[behind], f.phis[ahead]) else { continue }
+            let follows = false
+            for a in f.phis[behind].args { if f.resolve(a) == f.phis[ahead].node { follows = true } }
+            if by != 0 && !follows { continue }
+            let distance = f.constant(f.word, by.to_u64())
+            let same = f.bin(.Add, f.word, f.phis[behind].node, distance)
+            f.replace(f.phis[ahead].node, same)
+            joined = true
+        }
+    }
+    if joined { f.settle() }
+    joined
+}
+
+/// How far `b` is above `a`, if that is the same on every way into their block.
+priv fn ir.Func.steps_between(f: ir.Func, a: ir.Phi, b: ir.Phi) -> Option<i64> {
+    if a.block != b.block || a.args.len() != b.args.len() { return .None }
+    let out = Option<i64>.None
+    for k in 0..a.args.len() {
+        let (low, from) = f.base_of(a.args[k])
+        let (high, to) = f.base_of(b.args[k])
+        if low != high || to < from || (out ?? (to - from)) != to - from { return .None }
+        out = .Some(to - from)
+    }
+    out
+}
+
+/// An address as something and a number that is added to it. For one on the stack, that is the stack.
+priv fn ir.Func.base_of(f: ir.Func, id: u32) -> (u32, i64) {
+    if frame_offset(f, id) is .Some(at) { return (ir.NONE, at) }
+    let n = f.node(id)
+    if n.op == .Add && f.as_const(n.b) is .Some(by) { (f.resolve(n.a), ir.signed(by, n.bits)) } else { (f.resolve(id), 0i64) }
 }
 
 test "partial SysV spills require all three matching argument-list fields" {
@@ -97,4 +187,50 @@ test "partial SysV spills require all three matching argument-list fields" {
     assert partial_save(f) is .Some(v) && v.ints == 3 && v.area == -56
     f.blocks[0].stmts[0] = .Store { addr: saved, value: f.input(abi.SYSTEM_V.ints[4], 64) }
     assert partial_save(f).is_none()
+}
+
+test "two pointers are only one if one of them follows the other" {
+    // The second pointer starts `apart` above the first and moves on by 4 each time. For the next round, the first one gets what
+    // the second one then has, or had before, or it moves on by itself.
+    for (apart, way, joined) in [(0i64, 0u64, true), (4, 1, true), (16, 2, false)] {
+        let f = ir.Func.new()
+        f.word = 32
+        for _ in 0..2u64 { f.blocks.push(ir.Block { addr: 0, stmts: [], end: .Stop, preds: [] }) }
+        f.blocks[0].end = .Jump(1)
+        f.blocks[1].end = .Jump(1)
+        f.blocks[1].preds = [0, 1]
+        let four = f.constant(32, 4)
+        let low = f.phi(1, 0, 32)
+        let high = f.phi(1, 1, 32)
+        let next = f.bin(.Add, 32, high, four)
+        let own = f.bin(.Add, 32, low, four)
+        f.phis[0].args = [f.frame(-32), if way == 0 { next } else if way == 1 { high } else { own }]
+        f.phis[1].args = [f.frame(-32 + apart), next]
+        let value = f.load(low, 32)
+        let other = f.load(high, 32)
+        f.blocks[1].stmts = [.Load(value), .Load(other)]
+        assert f.join_cursors([0, 1]) == joined
+    }
+}
+
+test "what a loop adds to round its pointer up is no part of the way to the first object" {
+    // The first object, given where the pointer starts, what each round adds to it and which bits it clears then.
+    for (start, by, cleared, first) in [(-12i64, 7u64, 7u64, -12i64), (-8, 15, 7, 0), (-20, 8, 0, -12), (0, 0xffff_fff8, 0, 0)] {
+        let f = ir.Func.new()
+        f.word = 32
+        for _ in 0..2u64 { f.blocks.push(ir.Block { addr: 0, stmts: [], end: .Stop, preds: [] }) }
+        f.blocks[0].end = .Jump(1)
+        f.blocks[1].end = .Jump(1)
+        f.blocks[1].preds = [0, 1]
+        let p = f.phi(1, 0, 32)
+        let moved = f.bin(.Add, 32, p, f.constant(32, by))
+        let at = if cleared == 0 { moved } else { f.bin(.And, 32, moved, f.constant(32, 0xffff_ffff - cleared)) }
+        f.phis[0].args = [f.frame(start), at]
+        let value = f.load(at, 32)
+        f.blocks[1].stmts = [.Load(value), .Store { addr: f.frame(-64), value }]
+        start_at_objects(mut f)
+        let starts: Vec<i64> = []
+        for q in f.phis { if f.resolve(q.node) == q.node { for a in q.args { if frame_offset(f, a) is .Some(k) { starts.push(k) } } } }
+        assert starts == [first]
+    }
 }
