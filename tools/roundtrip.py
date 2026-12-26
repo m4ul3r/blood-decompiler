@@ -42,6 +42,7 @@ SCALARS = {
     "f32": ctypes.c_float, "f64": ctypes.c_double, "n": ctypes.c_int32, "void": None, "text": ctypes.c_char_p,
 }
 COUNT = 24
+DEFAULT_TRIALS = 300
 # What is said about a function if every trial had to be skipped.
 NOTHING = "nothing to compare with, since the original crashed or did not finish every time"
 PR_SET_DUMPABLE = 4
@@ -929,43 +930,60 @@ def compile_helpers(compiler, tool, original_path, path):
     return path + ".o", {found[1]: found[0] for found in re.finditer(r"extern [^;]*?(\w+) \([^;]*\);", open(path + ".h").read())}
 
 
+def build_readable(target, source, build, original_path):
+    compiler, *flags = build.split()
+    command = [*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source]
+    compile_original(target, command, original_path, build)
+    return command
+
+
 def check_readable(target, tool, source, specs, build, trials, work, show_partial):
     """The same for the output of `fragments`, which takes liberties that `unit` does not. It has neither the
     functions that one calls nor data of the program, so it uses those of the original (see `Twin`), and the
     helpers that a unit has."""
-    tally, failures = collections.Counter(), []
     label = f"[{build}, {os.path.basename(source)}]"
-    tag = f"{os.path.basename(source)[:-2]}-{build.replace(' ', '')}"
-    original_path = os.path.join(work, f"{tag}.so")
-    compiler, *flags = build.split()
-    command = [*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source]
-    compile_original(target, command, original_path, build)
-    outcomes = {}
-    twin, helpers = Twin(original_path, os.path.join(work, f"{tag}-twin.so")), None
+    prefix = os.path.join(work, f"{os.path.basename(source)[:-2]}-{build.replace(' ', '')}")
+    original_path = prefix + ".so"
+    command = build_readable(target, source, build, original_path)
+    tally, failures, outcomes, _ = compare_readable(target, tool, original_path, specs, trials, prefix, label, show_partial)
+    return tally, failures, dict(build=build, source=source, command=command, functions=outcomes)
+
+
+def compare_readable(target, tool, original_path, specs, trials, prefix, label, show_partial, fragment=None):
+    """Check named fragments, or the exact definitions with preamble supplied by climb.py. A compile
+    failure can be WRONG without a comparison having taken place."""
+    tally, failures, outcomes, compared = collections.Counter(), [], {}, set()
+    twin, helpers = Twin(original_path, prefix + "-twin.so"), None
     for spec in specs:
         before = tally.copy()
-        path = os.path.join(work, f"{tag}-{spec[0]}")
-        try:
-            made = subprocess.run([tool, "--no-cache", "fragments", original_path, spec[0]], capture_output=True, text=True, timeout=60)
-        except subprocess.TimeoutExpired:
-            made = subprocess.CompletedProcess([], 1, "", "it did not finish")
-        text = made.stdout
+        path = f"{prefix}-{spec[0]}"
+        if fragment is None:
+            try:
+                made = subprocess.run([tool, "--no-cache", "fragments", original_path, spec[0]], capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                made = subprocess.CompletedProcess([], 1, "", "it did not finish")
+            text, failure = made.stdout, made.stderr.strip()[-300:] if made.returncode else None
+        else:
+            text, failure = fragment(spec[0]), None
         # Names that the output needs for itself come with the address behind them.
         shown = re.search(r"^// Function: (\w+) @", text, re.M)
-        header = text[shown.end():].split("\n")[1] if shown else ""
+        definition = text[shown.start():] if shown else text
+        header = next((line for line in definition.splitlines() if not line.startswith("//")), "")
         rename = [f"-D{shown[1]}={spec[0]}"] if shown and shown[1] != spec[0] else []
         caller, renames = ("", []) if rename else as_c_calls(header, spec[1])
         rename += renames
-        open(path + ".c", "w").write(text + caller)
+        with open(path + ".c", "w") as out:
+            out.write(text)
+            out.write(caller)
         rebuild = [*target.compiler("gcc"), "-O1", *target.flags, *STRICT, *rename, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
         built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
         missing, bare = sorted(set(re.findall(r"undefined reference to `(\w+)'", built.stderr))), []
-        if missing and not made.returncode:
+        if missing and failure is None:
             found = {name: place for name in missing if (place := twin.find(name))}
             unknown = [name for name in missing if name not in found and name.startswith("unknown_")]
             rest = [name for name in missing if name not in found and name not in unknown and name != "thread_offset"]
             if rest and not helpers:
-                helpers = compile_helpers([*target.compiler("gcc"), "-O1", *target.flags], tool, original_path, os.path.join(work, f"{tag}-helpers"))
+                helpers = compile_helpers([*target.compiler("gcc"), "-O1", *target.flags], tool, original_path, prefix + "-helpers")
             if not rest or helpers[0]:
                 # Without a declaration, C takes a function to return an `int`.
                 bare = [name for name in rest if name in helpers[1] and not re.search(rf"^\s*extern\b.*\b{name}\(", text, re.M)]
@@ -974,24 +992,28 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
                 open(path + ".h", "w").write("\n".join(["#include <stdint.h>", *(f"struct {tag};" for tag in sorted(set(re.findall(r"struct (\w+)", " ".join(lines))))), *lines, ""]))
                 more = [*(f"-D{name}=(*original_{name})" for name in found), "-include", path + ".h", "-D_GNU_SOURCE", path + ".twin.c", *([helpers[0]] if rest else []), "-Wl,--no-as-needed"]
                 built = subprocess.run([*rebuild, *more, twin.path, "-lm"], capture_output=True, text=True)
-        if made.returncode:
-            message = f"{spec[0]}: bloodcomp failed: {made.stderr.strip()[-300:]}"
+        if failure is not None:
+            message = f"{spec[0]}: bloodcomp failed: {failure}"
         elif built.returncode and "undefined reference" in built.stderr:
             tally["apart"] += 1
-            outcomes[spec[0]] = ("apart", "")
             lacks = sorted(set(re.findall(r"undefined reference to `(\w+)'", built.stderr)))
-            failures.append(f"{label} left out: {spec[0]} needs {', '.join(lacks)}")
+            message = f"{spec[0]} needs {', '.join(lacks)}"
+            outcomes[spec[0]] = ("apart", message)
+            failures.append(f"{label} left out: {message}")
             continue
         elif built.returncode:
             message = f"{spec[0]} does not compile: {errors_in(built.stderr)[:300]}"
         else:
             message = target.compare_one(original_path, path + ".so", spec, trials)
-        if not message:
+            # Count matches and observed mismatches, not skipped trials or runner errors.
+            if message == "" or message.startswith((spec[0] + "(", spec[0] + ": crashed with ", spec[0] + ": did not finish")):
+                compared.add(spec[0])
+        if message == "":
             tally["same"] += 1
         elif message == NOTHING:
             tally["apart"] += 1
             failures.append(f"{label} left out: {spec[0]}, {message}")
-        elif admits(text) or any(not twin.find(name) for name in re.findall(r"\bunknown_\w+", text)):
+        elif admits(definition) or any(not twin.find(name) for name in re.findall(r"\bunknown_\w+", definition)):
             tally["partial"] += 1
             if show_partial:
                 failures.append(f"{label} partial: {message}")
@@ -1003,7 +1025,7 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
             tally["bare"] += 1
             if show_partial:
                 failures.append(f"{label} without declaration: {spec[0]} calls {', '.join(bare)}")
-    return tally, failures, dict(build=build, source=source, command=command, functions=outcomes)
+    return tally, failures, outcomes, compared
 
 
 TARGETS = {
@@ -1026,7 +1048,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1, help="other generated functions, and other inputs for all")
     parser.add_argument("--only", help="names of functions to test, separated by commas")
     parser.add_argument("--builds", help="for example 'gcc -O2,clang -O0'")
-    parser.add_argument("--trials", type=int, default=300)
+    parser.add_argument("--trials", type=int, default=DEFAULT_TRIALS)
     parser.add_argument("--partial", action="store_true", help="also list the partial functions")
     parser.add_argument("--show", type=int, default=60, metavar="N", help="list at most N functions")
     parser.add_argument("--keep", help="a directory for the compiled and decompiled files")
