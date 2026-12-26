@@ -270,6 +270,18 @@ class LoadingTests(unittest.TestCase):
                 self.assertRegex(done.stderr, r"\Aerror: \[gcc -O1, f\.c\] was not compared: the rebuilt library does not load: .*\n\Z")
                 self.assertFalse((place / "report").exists())
 
+    def test_a_library_that_leaves_the_process_is_an_error_of_the_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            place = Path(folder)
+            (place / "made").mkdir()
+            (place / "f.c").write_text("//@ i32 f i32\nint f(int x) { return x; }\n")
+            (place / "made/f.c").write_text("#include <stdlib.h>\n__attribute__((constructor)) static void leave(void) {\n    exit(0);\n}\nint f(int x) {\n    return x;\n}\n")
+            done = subprocess.run([sys.executable, roundtrip.__file__, "--tool-is-source", "--builds", "gcc -O1", "--trials", "4",
+                                   "--report", place / "report", place / "made", place / "f.c"], capture_output=True, text=True)
+            self.assertEqual((done.returncode, done.stderr),
+                             (1, "error: [gcc -O1, f.c] was not compared: the process that loads the libraries ended without a result\n"))
+            self.assertFalse((place / "report").exists())
+
 
 class RebuildTests(unittest.TestCase):
     ORIGINAL = """#include <stdint.h>
@@ -298,6 +310,19 @@ int narrow(uint8_t a, int16_t b, double c) { return a * 100 + b * 3 + (c > 1); }
                 _, _, results, _ = roundtrip.compare_readable(target, None, original, specs, trials, work + "/one", "order", False,
                                                               lambda name: "#include <stdint.h>\n// Function: " + name + " @ 0x0\n" + self.TEXTS[name])
                 self.assertEqual({name: outcome for name, (outcome, _) in results.items()}, {"ordered": wanted, "narrow": "same"})
+
+    @unittest.skipUnless(shutil.which("arm-linux-gnueabihf-gcc") and shutil.which("qemu-arm"), "requires the ARM compiler and QEMU")
+    def test_a_word_becomes_a_bool_as_a_whole(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "word.c"
+            source.write_text("int is_set(int x) { return x != 0; }\n")
+            target, trials = roundtrip.TARGETS["arm32"](), roundtrip.Trials(100, 1, roundtrip.Arm.nan)
+            target.prepare(None, work, {}, trials)
+            original = str(source.with_suffix(".so"))
+            roundtrip.build_readable(target, source, "gcc -O1", original)
+            _, _, results, _ = roundtrip.compare_readable(target, None, original, [("is_set", "i32", ["i32"])], trials, work + "/one", "word", False,
+                                                          lambda name: "#include <stdint.h>\n#include <stdbool.h>\n// Function: is_set @ 0x0\nbool is_set(bool a1) {\n    return a1;\n}\n")
+            self.assertEqual(results["is_set"], ("same", ""))
 
 
 class ThumbTests(unittest.TestCase):

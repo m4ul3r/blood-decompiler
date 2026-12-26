@@ -504,7 +504,10 @@ def in_own_process(work, *arguments):
         if status:
             raise Broken(f"the process that loads the libraries ended with {os.waitstatus_to_exitcode(status)}")
         answer.seek(0)
-        result, problem = pickle.load(answer)
+        said = answer.read()
+        if not said:
+            raise Broken("the process that loads the libraries ended without a result")
+        result, problem = pickle.loads(said)
     if problem:
         raise problem
     return result
@@ -962,16 +965,17 @@ def check_build(target, tool, source, specs, outside, lost, build, trials, work,
     return tally, failures, dict(build=build, source=source, command=command, functions=outcomes)
 
 
-def as_c_calls(header):
+def as_c_calls(header, word):
     """A function that calls the one with this `header` as C does, and what to compile with, if that makes a difference.
     This script calls with any value, but a caller in C passes 0 or 1 for a `bool`, and extends what is narrower than an
-    `int`. Compilers rely on the first, and Clang on the second, too."""
+    `int`. Compilers rely on the first, and Clang on the second, too. Where registers have a `word` of 32 bits, a number
+    comes here extended to all of it, so a `bool` says whether the whole word is zero. Otherwise only 8 bits count."""
     match = re.match(r"(.*?)(\w+)\((.*)\) \{$", header)
     narrow = r"\b(bool|char|u?int(?:8|16)_t) (a\d+)"
     if not match or "..." in header or not re.search(narrow, match[3]):
         return "", []
     result, name, params = match.groups()
-    kinds = {parameter: "uint8_t" if kind == "bool" else kind for kind, parameter in re.findall(narrow, params)}
+    kinds = {parameter: ("uint8_t" if word == 64 else "uintptr_t") if kind == "bool" else kind for kind, parameter in re.findall(narrow, params)}
     given = re.sub(narrow, r"uintptr_t \2", params)
     passed = ", ".join(f"({kinds[a]}){a}" if a in kinds else a for a in re.findall(r"\b[ax]\d+\b", params))
     return f"\n#undef {name}\n{result}{name}({given}) {{ {'' if result == 'void ' else 'return '}{name}_shown({passed}); }}\n", [f"-D{name}={name}_shown"]
@@ -1097,7 +1101,7 @@ def compare_readable(target, tool, original_path, specs, trials, prefix, label, 
         definition = text[shown.start():] if shown else text
         header = next((line for line in definition.splitlines() if not line.startswith("//")), "")
         rename = [f"-D{shown[1]}={spec[0]}"] if shown and shown[1] != spec[0] else []
-        caller, renames = ("", []) if rename else as_c_calls(header)
+        caller, renames = ("", []) if rename else as_c_calls(header, target.machine[0])
         rename += renames
         with open(path + ".c", "w") as out:
             if target.rebuild == "clang" and "_Float128" in text:
