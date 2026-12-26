@@ -918,7 +918,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   them shows as two parameters, and which register came first in the source is a guess: `eax`, `edx`, `ecx`, or `ecx`,
   `edx` if there is nothing in `eax`. What a function finds in `eax` and only gives back on some way, as in
   `y < 0 ? x : 1`, is a parameter if a caller puts something there for nothing but the call, with an instruction that writes no other
-  register, and nothing but calls in the file leads to the function (`World.given_back`). Without that, it shows as `in_eax`. A register that is only pushed to move the stack pointer can still look like a
+  register, and nothing but calls in the file leads to the function (`World.given_back`). Without that, it shows as `in_eax`. Whether a push of such a register is an argument of a call that
+  nobody knows the parameters of, or only moves the stack pointer, is up to the code around it (`Lifter.hands_on_register`): what else moves the
+  stack pointer, whether the register is read again, what lies above, what the function and its callers do with the register, and
+  how many places a text among the arguments has. If the same register is there twice and nothing settles it, the call gets a note. A register that is only pushed to move the stack pointer can still look like a
   parameter, most of all before a call with any number of arguments and no format. In SQLite with GCC at `-Os`, that
   happens to 12 of 1,970 functions. Their callers pass something for it that means nothing. Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models. If the header of a file names one of
