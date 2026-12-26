@@ -359,21 +359,24 @@ def make_args(rng, kinds, order="="):
 def shown_kind(header, wanted):
     """The kind of the result that a function with this `header` returns, if it is narrower than the one `wanted`, or
     None. It leaves the rest of the register open, so a caller in C extends it."""
-    narrow = re.match(r"(?:__attribute__\(\(.*?\)\) )?(?:static )?(bool|char|u?int(?:8|16)_t) \w+\(", header)
+    narrow = re.match(r"(?:__attribute__\(\(.*?\)\) )?(?:static )?(bool|char|u?int(?:8|16|32)_t) \w+\(", header)
     if not narrow or wanted[0] not in "iu":
         return None
     kind = {"bool": "u8", "char": "i8"}.get(narrow[1], narrow[1].replace("uint", "u").replace("int", "i").removesuffix("_t"))
     return kind if int(kind[1:]) < int(wanted[1:]) else None
 
 
-def call(function, result, kinds, args, shown=None):
-    function.restype = SCALARS[shown or result]
+def extended(value, result, shown):
+    """What a caller in C makes of a result that is `shown` as something narrower."""
+    return SCALARS[result](SCALARS[shown](value).value).value
+
+
+def call(function, result, kinds, args):
+    function.restype = SCALARS[result]
     function.argtypes = [ctypes.c_void_p if isinstance(a, bytes) else SCALARS[k] for k, a in zip(kinds, args)]
     # Page-sized slack on both sides, so that an off-by-one read shows up as a difference.
     buffers = [ctypes.create_string_buffer(b"\x5a" * 64 + a + b"\xa5" * 64, len(a) + 128) if isinstance(a, bytes) else a for a in args]
     value = function(*[ctypes.addressof(b) + 64 if isinstance(a, bytes) else b for a, b in zip(args, buffers)])
-    if shown:
-        value = SCALARS[result](value).value
     if isinstance(value, float):
         # A function can negate its "not a number" and then has two of them.
         value = struct.pack("d", math.nan if value != value else value)
@@ -403,7 +406,11 @@ def compare(original, rebuilt, spec, shown, inputs, skip, progress):
         want = call(theirs, result, kinds, args)
         struct.pack_into("iBi", progress, 0, k, REBUILT, calls + 2)
         calls += 2
-        got = call(ours, result, kinds, args, shown)
+        got = call(ours, result, kinds, args)
+        # Compilers keep the upper half of a register for an `int` clear, so it may only be right by chance, and the
+        # number only if nobody looks there. Both have to be right. What is above 8 or 16 bits can be anything.
+        if shown and (got == want or SCALARS[shown] not in (ctypes.c_int32, ctypes.c_uint32)):
+            got = extended(got[0], result, shown), got[1]
         if want != got:
             return describe_difference(name, args, want[0], got[0], want[1] == got[1])
     return ""

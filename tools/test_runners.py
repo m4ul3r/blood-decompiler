@@ -69,6 +69,12 @@ int32_t cut(int32_t x) { return x * 3; }
 double other_kind(double x) { return x * 3; }
 //@ i32 zero i32
 int32_t zero(int32_t x) { return 0; }
+//@ u64 widens u32
+uint64_t widens(uint32_t x) { return x; }
+//@ i64 signs i32
+int64_t signs(int32_t x) { return x; }
+//@ u64 loaded i64*
+uint64_t loaded(int64_t *p) { int64_t x = p[1]; p[2] = x * 3; return (uint32_t)x; }
 //@ i32 extended i32
 int32_t extended(int32_t x) { return (int8_t)x; }
 //@ i32 fills u8* u8*
@@ -98,6 +104,17 @@ int64_t other_kind(double x) {
     return 1;
 }
 void zero(int32_t x) {
+}
+int32_t widens(uint32_t x) {
+    return x;
+}
+int32_t signs(int32_t x) {
+    return x;
+}
+int32_t loaded(int64_t *p) {
+    int64_t x = p[1];
+    p[2] = x * 3;
+    return x;
 }
 int8_t extended(int32_t x) {
     return x;
@@ -157,7 +174,7 @@ double around(double a) {
             with self.subTest(arch=arch):
                 found = self.outcomes(arch, self.ORIGINAL, self.REBUILT)
                 self.assertEqual({name for name, outcome in found.items() if outcome == "same"}, {"extended", "nothing"})
-                self.assertEqual(len(found), 10)
+                self.assertEqual(len(found), 13)
 
     def test_the_second_register_of_a_pair(self):
         for arch in ("x86-64", "arm64"):
