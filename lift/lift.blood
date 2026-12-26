@@ -47,6 +47,11 @@ pub struct Lifted {
     /// See `Lifter.moved`.
     pub moved: Set<u32>
     pub variadic: Option<Variadic>
+    /// How many registers come before the list where variables are out of memory. What the function reads before a loop is not in the
+    /// list there.
+    pub before_list: u64
+    /// The list starts before that, with values that look like parameters with a name there.
+    pub reads_list: bool
     /// See `World.registers_of`. It is filled in before anything looks at the result.
     registers: u32
     /// It gets something in the register for results although the convention has no argument there. Computing with that makes
@@ -300,6 +305,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
     l.seal(0)
     let is_aligned = aligns_calls(w, g)
     l.deepest_room = deepest_room(w, g)
+    let fills: Map<u32, u32> = Map.new()
     for n in lifting_order(g) {
         let block = n + 1
         l.block = block
@@ -321,7 +327,12 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         let body = if jumps && last > 0 { last - 1 } else { last }
         if cfg.is_handler(b.start) { l.enter_handler(b.start) }
         match w.image.machine {
-            .X86 => for k in 0..body { l.insn(w, b.insns[k]) }
+            .X86 => if fills.get_cloned(block) is .Some(flags) {
+                if flags != ir.NONE { l.write(FLAGS, flags) }
+            } else {
+                for k in 0..body { l.insn(w, b.insns[k]) }
+                match b.exit { .Next(to) | .Jump(to) => l.stack_fill(w.tables, g, to, mut fills), _ => () }
+            }
             .I386 => for k in 0..body { l.i386_insn(w, b.insns[k]) }
             .Arm64 => for k in 0..body { l.arm64_insn(w, b.words[k]) }
             .Arm32 => l.arm32_body(w, b.narrow.view_of()[..body])
@@ -615,12 +626,15 @@ fn World.is_partial(w: World, addr: u64) -> bool { w.partial.contains(addr) || (
 priv fn World.called_by(w: World, f: ir.Func) -> Vec<u64> {
     let out: Vec<u64> = []
     for c in f.calls {
-        let .Direct(at) = c.callee else { continue }
+        let .Some(at) = w.callee_in(f, c) else { continue }
         let to = w.code_behind(at)
         if w.image.function_at(to) is .Some(callee) && callee.addr == to && !out.contains(to) { out.push(to) }
     }
     out
 }
+
+/// How many arguments come before a list.
+priv fn list_start(list: Option<Variadic>) -> u64 { if list is .Some(v) { v.ints + v.on_stack } else { std.u64.MAX } }
 
 /// The functions that `World.starts_with` finds for the calls of `f`.
 priv fn World.models_of(w: World, f: ir.Func) -> Vec<u64> {
@@ -652,7 +666,7 @@ priv fn World.endings(w: World, g: cfg.Graph, f: ir.Func, hints: cfg.Hints) -> S
         for k in 0..block.stmts.len() {
             let .Call(id) = block.stmts[k] else { continue }
             let c: view ir.Call = f.calls[f.node(id).imm]
-            if !(c.callee is .Direct(to) && cfg.never_returns(w.image, w.stops, to)) { others.push(c.addr); continue }
+            if !(w.callee_in(f, c) is .Some(to) && cfg.never_returns(w.image, w.stops, to)) { others.push(c.addr); continue }
             let is_last = k + 1 == block.stmts.len() && (block.end is .Stop || g.blocks[b - 1].exit is .Guarded { next: 0, .. })
             if !is_last || hints.endings.contains(c.addr) { let _ = ends.insert(c.addr) }
         }
@@ -741,6 +755,9 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let is_plain = as_written || (!w.is_exact && !uses_parameters(w.convention, first.f) && !first.jumps_by_variable())
         let is_reloading = is_plain && has_reloads
         let habits = if as_written { find_habits(w, g, first.f) } else { Habits {} }
+        // Where the list starts as long as all variables are in memory. On i386, that is where all parameters are anyway, and the list is found
+        // without this.
+        let written_list = if is_plain && !as_written && w.convention.is_in_a_row() && w.convention.style != .Cdecl { find_variadic_in_a_row(w, [], first.f, w.words.get_cloned(f.addr) ?? 0, true) } else { Option<Variadic>.None }
         // `va_start` fills in a list as a whole, so its fields are no variables.
         let known: Option<view abi.Signature> = if as_written { w.found.get_view(f.addr) } else { .None }
         let lists = argument_lists(w, first.f, w.words.get_cloned(f.addr) ?? 0, known)
@@ -759,7 +776,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             if kept.len() == slots.len() && more.len() == 0 {
                 // A format can show only now, in a register that keeps it across blocks. On i386, that is also what says how
                 // many words each argument has, and then other places on the stack belong together.
-                if w.convention.style != .Cdecl || j.calls.len() > 0 || !w.find_formats(l, mut j) { break }
+                if w.convention.style != .Cdecl || j.calls.len() > 0 || !w.find_late_calls(l, mut j) { break }
                 continue
             }
             slots = kept
@@ -785,11 +802,9 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             }
         }
         // A call through a variable shows where it goes only now.
-        if !w.is_exact {
-            let later = w.missing(f.addr, w.called_by(l.f))
-            if later.len() > 0 { return .Waits(later) }
-        }
-        if !as_written && w.find_formats(l, mut j) { l = translate_settled(w, g, slots, outgoing, j, survey, mut counts) }
+        let later = w.missing(f.addr, w.called_by(l.f))
+        if later.len() > 0 { return .Waits(later) }
+        if !as_written && w.find_late_calls(l, mut j) { l = translate_settled(w, g, slots, outgoing, j, survey, mut counts) }
         if as_written {
             slots.retain { s => !lists.contains(s.offset) }
             keep_variables(w.convention, mut slots, habits, l.passed)
@@ -844,6 +859,9 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             else if w.found.get_view(f.addr) is .Some(s) && s.open {
                 // Only this finds how many of the registers for numbers have a name.
                 let before = l.f.clone()
+                // Going by variables in memory, the list can seem to start at a parameter with a name if the function takes its
+                // address. What saved that one stays: the signature says where the list starts.
+                if w.convention.is_in_a_row() && shown.area != NOWHERE { shown.ints = if s.beyond { w.convention.int_count } else { std.num.min(s.named_words(w.convention), w.convention.int_count) } }
                 restore_va_start(w.convention, mut l.f, mut shown)
                 if w.convention.is_in_a_row() || shown.fits(s) { variadic = .Some(shown) } else { l.f = move before }
             } else if w.found.get_view(f.addr) is .Some(s) && !w.convention.is_in_a_row() { drop_unknown_registers(w.convention, mut l.f, v, s) }
@@ -928,6 +946,15 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let kept = if is_whole { kept_registers(l) } else { [] }
         let float_lead = l.float_lead()
         if is_plain && !as_written { is_plain = loops_on_stack(l.f) ?? is_reloading }
+        let before_list = if variadic is .Some(v) { v.ints } else { 0 }
+        let reads_list = false
+        // Once variables are out of memory, what the function reads from its list before a loop looks like a parameter with a
+        // name. The output has the variables in memory, so the list starts where they lead to there.
+        let is_later = if variadic is .Some(v) { v.ints + v.on_stack > list_start(written_list) } else { true }
+        // On 32-bit ARM, a function with a list neither gets numbers in registers of their own nor returns one there. That only shows out of
+        // memory, too. Whatever it does with one counts, also if it only stores it or hands it on, since the signature would lose it.
+        let uses_numbers = w.convention.style == .Aapcs32 && (gets_numbers(w.convention, l.f) || float_lead > 0)
+        if is_plain && is_later && written_list is .Some(_) && !uses_numbers { variadic = written_list; reads_list = true }
         let ends_empty = l.wiped || ends_idle(w, g) || (is_plain && l.skips_result())
         let popped: Set<u32> = Set.new()
         for id in l.popped.items_view() { if l.f.nodes[id].op != .Phi || l.f.node(id).op == .Input { popped.insert(l.f.resolve(id)) } }
@@ -962,7 +989,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         }
         let unmodelled = l.f.inputs_of(l.unmodelled_reads)
         let done = Lifted {
-            f: l.f, unmodelled, slots, kept, float_lead, leaves, may_leave: l.leaves(.Maybe, true).0, ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, popped, saves: l.saves, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, rounds_address: l.rounds_address, flagged, moved, variadic, is_addressed, problems,
+            f: l.f, unmodelled, slots, kept, float_lead, leaves, may_leave: l.leaves(.Maybe, true).0, ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, popped, saves: l.saves, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, rounds_address: l.rounds_address, flagged, moved, variadic, before_list, reads_list, is_addressed, problems,
             survey, callees, imports, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, drops_numbers: trimmed.drops_numbers, hands_over: l.hands_over, left: l.left, is_open: leaves_lifted(g) || runs_on, switches_stack: l.switches_stack(), registers: 0, relied_on: l.relied_on, models: w.models_of(l.f), holds_back: trimmed.holds_back,
             is_wide,
         }
