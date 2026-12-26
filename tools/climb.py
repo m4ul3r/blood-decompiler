@@ -29,7 +29,7 @@ other way round.
 
 --metrics also prints lines `METRIC name=value`: clean, wrong, dropped_results, extra_results,
 parameters_off (functions with another number of parameters), gotos, notes, unmodelled, undefined_inputs
-(all four as the output has them), functions (those with a signature to compare), seconds (of the tool) and
+(all four as the output has them), functions (those with a signature to compare), seconds (user time of the tool) and
 wrong_types.
 """
 import argparse
@@ -40,11 +40,11 @@ import json
 import os
 import platform
 import re
+import resource
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 
 try:
     from elftools.elf.elffile import ELFFile
@@ -347,8 +347,10 @@ def graphs_of(job, truth, shown, sources):
 
 
 def run_tool(tool, path):
-    """The text of `fragments` for a whole file, how it ended, and how long it took."""
-    start = time.perf_counter()
+    """The text of `fragments` for a whole file, how it ended, and the seconds that it kept a processor busy. Those hardly
+    depend on what else runs. The new tool goes first, while all the workers have something to do, so by the clock it
+    looked slower than the old one even if both were the same."""
+    before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
     try:
         made = subprocess.run([tool, "--no-cache", "fragments", path], capture_output=True, timeout=900)
         status, error, text = made.returncode, made.stderr.decode(errors="replace").strip()[-300:], made.stdout.decode(errors="replace")
@@ -356,7 +358,8 @@ def run_tool(tool, path):
         status, error, text = "did not finish", "", ""
     except OSError as problem:
         status, error, text = "did not start", str(problem), ""
-    return text, status, error, round(time.perf_counter() - start, 2)
+    # Nothing else that this process has started ends meanwhile.
+    return text, status, error, round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before, 2)
 
 
 def measure(job):
@@ -558,7 +561,7 @@ def main():
     def both(name):
         return f"{before[name]} -> {total[name]}" if before and before[name] != total[name] else f"{total[name]}"
 
-    print(f"{len(new)} programs, {both('functions')} functions with a signature to compare, {both('seconds')} s")
+    print(f"{len(new)} programs, {both('functions')} functions with a signature to compare, {both('seconds')} s of user time")
     for build in missing:
         print(f"left out: {build}")
     print(f"clean: {both('clean')}" + (f" ({100 * total['clean'] / total['functions']:.1f} %)" if total["functions"] else ""))
