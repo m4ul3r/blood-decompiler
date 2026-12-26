@@ -50,7 +50,7 @@ fn World.decide_result(w: World, lifted: Lifted, place: u64) -> Shape {
         let keep_upper = w.is_exact || int.cuts_word
         let (can_be_set, is_own) = if keep_upper || is_wide { lifted.f.upper_result(entry) } else { (false, false) }
         // Writing `eax` or `w0` clears the upper half, and some caller may rely on that, even outside this file.
-        if is_own { kind = .Long } else if keep_upper && !can_be_set && w.label(entry) != "main" { kind = .Ulong } else if is_wide { kind = .Uint }
+        if is_own { kind = .Long } else if keep_upper && !can_be_set && w.label(entry) != "main" { kind = .Ulong } else if is_wide || (int.is_unsigned && w.label(entry) != "main") { kind = .Uint }
     }
     let pair = w.has_second(lifted, kind)
     if pair { kind = w.convention.word_kind() }
@@ -322,9 +322,25 @@ priv fn World.has_second(w: World, lifted: Lifted, kind: abi.Kind) -> bool {
     if w.pairs.contains(entry) || w.wants_four(entry) { return true }
     if w.is_exact && w.convention.is_narrow() { return w.keeps_second(lifted) }
     let is_alone = !w.callers.contains(entry)
+    if w.returns_pairs_in_memory() { return false }
     // Callers that do not want it say nothing about those outside of the file.
     if w.is_exact && (lifted.leaves[SECOND_WORD] || (w.hands_on_second(lifted) && !w.candidate(lifted, .High).is_lost) || ((is_alone || w.gets_second(entry)) && w.changes_part(lifted.f))) { return true }
-    if !is_alone && !w.only_hands_on(entry) { return false }
+    w.loses_second(lifted)
+}
+
+/// Whether C code for another program cannot return two words in registers: on 64-bit Windows, a structure of that size comes back
+/// in memory, and the caller passes its address as the first argument. So a second word that is not there does harm, and one
+/// that is there can only get to functions that are rebuilt along with it. It is LLVM that returns two, for other languages than C.
+pub fn World.returns_pairs_in_memory(w: World) -> bool { w.is_exact && w.convention.style == .Windows }
+
+/// Whether nobody in the file shows a second word of the result, but the code looks as if there is one.
+fn World.loses_second(w: World, lifted: Lifted) -> bool {
+    let entry = lifted.f.blocks[0].addr
+    (!w.callers.contains(entry) || w.only_hands_on(entry)) && w.seems_to_leave_second(lifted)
+}
+
+/// Whether the code itself looks as if it returns a second word.
+priv fn World.seems_to_leave_second(w: World, lifted: Lifted) -> bool {
     if w.convention.is_o32() && !lifted.f.calls.is_empty() {
         let forwards = false
         for b in lifted.f.blocks {
@@ -335,7 +351,102 @@ priv fn World.has_second(w: World, lifted: Lifted, kind: abi.Kind) -> bool {
         if forwards { return true }
     }
     // With 64 bits, few results need a second word, but a function that returns nothing can leave what another one did.
-    w.leaves_pair(lifted) || (w.convention.is_narrow() && w.fills_second(lifted) && w.hands_on_second(lifted) && !w.candidate(lifted, .High).is_lost)
+    w.leaves_pair(lifted) || (w.convention.is_narrow() && (w.returns_halves(lifted.f) || (w.fills_second(lifted) && w.hands_on_second(lifted) && !w.candidate(lifted, .High).is_lost)))
+}
+
+/// Whether every return leaves the two halves of one number in the registers for results, and some calculated or loaded them.
+/// The upper half can have another use as well: who only returns the lower one has no reason to put the upper one there. On
+/// other ways, the first argument can still be there, or two constants.
+///
+/// With the upper half first, an `int` is where that would be, and the other register can have any number that was in use.
+priv fn World.returns_halves(w: World, f: ir.Func) -> bool {
+    if w.convention.is_big_endian() { return false }
+    let work: Vec<(u32, u32)> = []
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        let .Return { value, high, .. } = f.blocks[b].end else { continue }
+        if value == ir.NONE || high == ir.NONE { return false }
+        for pair in f.together(value, high) { work.push(pair) }
+    }
+    let is_shown = false
+    while (try work.pop()).ok() is .Some((first, second)) {
+        let a = f.node(first)
+        let b = f.node(second)
+        if a.op == .Phi && b.op == .Phi { continue }
+        if a.op == .Select && b.op == .Select && f.resolve(a.a) == f.resolve(b.a) {
+            for pair in f.together(a.b, b.b) { work.push(pair) }
+            for pair in f.together(a.c, b.c) { work.push(pair) }
+            continue
+        }
+        if (a.op == .Input && b.op == .Input && a.imm == w.convention.result.to_u64() && b.imm == w.convention.high.to_u64()) || (a.is_fixed() && b.is_fixed()) { continue }
+        if !f.are_halves(first, second, 0) { return false }
+        is_shown = true
+    }
+    is_shown
+}
+
+/// Whether the words `low` and `high` are the halves of one number of 64 bits, by how the code made them.
+priv fn ir.Func.are_halves(f: ir.Func, low: u32, high: u32, depth: u64) -> bool {
+    let a = f.node(f.uncut(low))
+    let b = f.node(f.uncut(high))
+    if b.op == .Shr && b.bits == 64 && f.is_const(b.b, 32) && f.is_low_word(low, b.a) { return true }
+    match a.op {
+        // A pair of argument registers begins with an even one.
+        .Input => b.op == .Input && a.imm < 4 && a.imm % 2 == 0 && b.imm == a.imm + 1
+        .Load => {
+            if b.op != .Load || a.bits != 32 || b.bits != 32 { return false }
+            let (one, from) = f.word_place(a.a)
+            let (other, to) = f.word_place(b.a)
+            one == other && to == (from + 4) & 0xffff_ffff
+        }
+        .And | .Or | .Xor => b.op == a.op && depth < 4 && ((f.are_parts(a.a, b.a, depth) && f.are_parts(a.b, b.b, depth)) || (f.are_parts(a.a, b.b, depth) && f.are_parts(a.b, b.a, depth)))
+        .Add | .Sub | .Mul => f.carries_on(low, high)
+        _ => false
+    }
+}
+
+/// Whether `low` is the lower half of `whole`, also if it was calculated for itself.
+priv fn ir.Func.is_low_word(f: ir.Func, low: u32, whole: u32) -> bool {
+    if f.uncut(low) == f.resolve(whole) { return true }
+    f.low_word(whole) is .Some(part) && f.resolve(part) == f.resolve(low)
+}
+
+/// `id`, or what it is the low part of.
+priv fn ir.Func.uncut(f: ir.Func, id: u32) -> u32 { let n = f.node(id); f.resolve(if n.op == .Trunc { n.a } else { id }) }
+
+/// The same for what goes into both halves. A constant can be the half of any.
+priv fn ir.Func.are_parts(f: ir.Func, low: u32, high: u32, depth: u64) -> bool { f.node(low).is_fixed() || f.node(high).is_fixed() || f.are_halves(low, high, depth + 1) }
+
+/// The address `id` without a constant that is added to it, and that.
+priv fn ir.Func.word_place(f: ir.Func, id: u32) -> (u32, u64) {
+    let n = f.node(id)
+    if n.op == .Address { return (ir.NONE, n.imm) }
+    if n.op == .Add && f.as_const(n.b) is .Some(k) { return (f.resolve(n.a), k) }
+    (f.resolve(id), 0)
+}
+
+/// Whether something in the sum `high` is what the calculation of `low` carries over to the next word: a comparison of the
+/// same numbers, or the upper half of the same product.
+priv fn ir.Func.carries_on(f: ir.Func, low: u32, high: u32) -> bool {
+    let sum = f.node(low)
+    let same: Vec<u32> = [f.resolve(low), f.resolve(sum.a), f.resolve(sum.b)]
+    let work: Vec<(u32, u64)> = [(high, 0)]
+    while (try work.pop()).ok() is .Some((id, depth)) {
+        let n = f.node(f.uncut(id))
+        match n.op {
+            .Add | .Sub if depth < 6 => { work.push((n.a, depth + 1)); work.push((n.b, depth + 1)) }
+            .Zext if sum.op != .Mul => {
+                let carry = f.node(n.a)
+                if !carry.op.is_comparison() { continue }
+                for k in [carry.a, carry.b] { if !f.node(k).is_fixed() && same.contains(f.resolve(k)) { return true } }
+            }
+            .MulHighU | .MulHighS if sum.op == .Mul => if same.contains(f.resolve(n.a)) && same.contains(f.resolve(n.b)) { return true }
+            .Shr if n.bits == 64 && f.is_const(n.b, 32) => if f.is_low_word(low, n.a) { return true }
+            _ => ()
+        }
+    }
+    false
 }
 
 /// What the two registers `a` and `b` hold together at the end of a return, one pair for each way to get there.
@@ -1081,6 +1192,9 @@ priv struct Candidate {
     /// Some path returns just the low word of a live 64-bit value. An `int` return lets the compiler
     /// omit the truncation and leave the original high bits in the result register.
     cuts_word: bool = false
+    /// Some path returns 32 bits that the code treats as a number without a sign, and none one that has one. Whoever takes
+    /// the whole register finds zeros above them, and a caller in C does not if the result is an `int`.
+    is_unsigned: bool = false
     /// The values that reach the returns, without their widening, and those of them that fit.
     found: Vec<u32>
     values: Vec<u32>
@@ -1224,10 +1338,17 @@ priv fn World.uses_floats(w: World, lifted: Lifted) -> bool {
     let f: view ir.Func = lifted.f
     // Until it shows what the result is, returns also have the registers that nothing was done with.
     let live = f.needed(true, true, false)
+    let users: Vec<Vec<u32>> = []
+    let shown = w.given_numbers.get_cloned(f.blocks[0].addr) ?? 0
     for i in 0..f.nodes.len() {
         if !live[i] || f.forward[i] != i.to_u32() { continue }
         let n = f.nodes[i]
-        if n.makes_number() || n.op == .Feq || n.op == .Flt || n.op == .Fle || n.op == .Funordered || (n.op == .Input && lifted.variadic is .None && n.imm > XMM_LOW.to_u64() && n.imm < (if w.convention.is_narrow() { X87 } else { XMM_HIGH }).to_u64()) { return true }
+        if n.makes_number() || n.op == .Feq || n.op == .Flt || n.op == .Fle || n.op == .Funordered { return true }
+        if n.op != .Input || lifted.variadic is .Some(_) || n.imm <= XMM_LOW.to_u64() || n.imm >= (if w.convention.is_narrow() { X87 } else { XMM_HIGH }).to_u64() { continue }
+        // One that it only hands on, without a caller that has set it, does not have to be there at all.
+        if (n.imm - XMM_LOW.to_u64()) % (XMM_HIGH - XMM_LOW).to_u64() < shown || w.convention.style == .Windows { return true }
+        if users.is_empty() { users = f.users(live) }
+        for u in users[i] { if u != ir.NONE && f.nodes[u].op != .Call { return true } }
     }
     false
 }
@@ -1258,6 +1379,28 @@ priv fn float_evidence(f: ir.Func, id: u32, depth: u64) -> Evidence {
             sum
         }
         _ => .Against
+    }
+}
+
+/// Whether the 32 bits of `id` are a number with a sign. What a logical shift or a division without a sign makes is none, and
+/// neither is what a shift to the left makes of the low half of a number of 64 bits, if the other half can have something.
+priv fn word_sign(f: ir.Func, id: u32) -> Evidence {
+    let n = f.node(id)
+    // Writing 32 bits of a constant clears the rest of the register, and then it is one of 64.
+    if n.op == .Const { return if (n.imm >> 31) & 1 != 0 { .For } else { .Neither } }
+    if n.bits != 32 { return .Neither }
+    match n.op {
+        .Sar | .Sext | .Neg | .Sdiv | .Srem => .For
+        // Without the highest bit, it is the same number either way.
+        .Shr | .Udiv | .Urem => if (f.possible_bits(id, 6) >> 31) & 1 != 0 { .Against } else { .Neither }
+        .Shl => {
+            let part = f.node(n.a)
+            if part.op != .Trunc { return .Neither }
+            let source = f.node(part.a)
+            let is_calculated = match source.op { .Input | .Load | .Call | .CallExtra | .Phi | .LowBit | .HighBit | .PopCount => false, _ => true }
+            if is_calculated && source.bits == 64 && f.possible_bits(f.resolve(part.a), 6) >> 32 != 0 { .Against } else { .Neither }
+        }
+        _ => .Neither
     }
 }
 
@@ -1339,6 +1482,7 @@ priv fn World.candidate_beside(w: World, lifted: Lifted, from: Carrier, dead: Ma
     let users: Vec<Vec<u32>> = []
     let meanings = Meanings {}
     let calls = CallFacts {}
+    let has_sign = false
     while (try work.pop()).ok() is .Some(raw) {
         if raw == ir.NONE { c.missing = true; c.is_lost = true; c.is_unset = true; continue }
         let id = f.resolve(raw)
@@ -1372,7 +1516,7 @@ priv fn World.candidate_beside(w: World, lifted: Lifted, from: Carrier, dead: Ma
         if is_whole { kind = if (f.possible_bits(id, 6) >> 32) == 0 { .Int } else { .Long } }
         // A full load can return two small numbers in xmm0 even if the lower one was stored last.
         // For reading, require evidence of packing too: a scalar move can leave the upper half alone.
-        if is_float && kind == .Float && lifted.wide_numbers.contains(id) && (w.is_exact || (w.convention.style == .SystemV && f.fills_halves(n))) && (f.possible_bits(id, 6) >> 32) != 0 { kind = .Double }
+        if is_float && kind == .Float && lifted.wide_numbers.contains(id) && (w.is_exact || ((w.convention.style == .SystemV || w.convention.style == .Aapcs32) && f.fills_halves(n))) && (f.possible_bits(id, 6) >> 32) != 0 { kind = .Double }
         // Neither does anything else explain putting an argument back where it came from.
         let is_given = kind == .Void && is_float && lifted.leaves[FIRST_NUMBER] && f.nodes[at].op == .Input
         if is_given { kind = if (f.possible_bits(id, 6) >> 32) == 0 { .Float } else { .Double } }
@@ -1402,6 +1546,9 @@ priv fn World.candidate_beside(w: World, lifted: Lifted, from: Carrier, dead: Ma
         if is_float && !is_open && (op == .Load || op == .Const || f.nodes[at].makes_number()) { if kind == .Float { has_single = true } else { has_double = true } }
         if is_open { fits_any = true } else if kind.bits() > c.kind.bits() { c.kind = kind }
         c.values.push(at)
+        if check_cut {
+            match word_sign(f, inner) { .For => has_sign = true, .Against => c.is_unsigned = true, .Neither => () }
+        }
         if check_cut && !c.cuts_word && f.nodes[inner].op == .Trunc && f.nodes[inner].bits == 32 {
             let wide = f.resolve(f.nodes[inner].a)
             let source = f.nodes[wide]
@@ -1452,6 +1599,7 @@ priv fn World.candidate_beside(w: World, lifted: Lifted, from: Carrier, dead: Ma
         if !is_elsewhere || (is_fixed && !is_float) { c.any_dedicated = true } else if !is_fixed { c.all_dedicated = false }
         if !is_elsewhere && !is_fixed && op != .Input && op != .Call && !(from == .High && w.is_by_product(f, f.nodes[at])) { c.made = true }
     }
+    if has_sign { c.is_unsigned = false }
     if check_cut && !c.cuts_word && c.kind == .Int {
         // A wrapper may check a wide count but return an int on success and e.g. -1 on failure.
         // A call cut alone must explain every alternative unless a caller needs the upper half.
@@ -1656,8 +1804,14 @@ priv fn World.kind_of_value(w: World, f: ir.Func, id: u32, from: Carrier, reads_
         // What the function uses as an address is what the call returned.
         if calls.addresses.contains(f.resolve(f.calls[call].node)) { return .Some(.Void) }
         let is_likely = w.maybe_numbers.contains(f.blocks[0].addr)
-        for id in f.calls[call].floats {
-            if (f.node(id).op == .Input || f.is_choice(id) || (f.node(id).op == .FloatWords && f.input_number(f.node(id).a, f.node(id).b) is .Some(_))) && !is_likely { continue }
+        let shown = w.given_numbers.get_cloned(f.blocks[0].addr) ?? 0
+        for k in 0..std.num.min(f.calls[call].floats.len(), f.calls[call].shown_floats) {
+            let id = f.calls[call].floats[k]
+            // On Windows, a `float` that was cut out of the register is one that the function uses.
+            let own = if w.convention.style == .Windows { f.node(id) } else { f.node(f.bare(id)) }
+            // Without a caller that has set it, it may not be there at all.
+            if w.opened_numbers.contains(f.blocks[0].addr) && own.op == .Input && own.imm >= XMM_LOW.to_u64() && own.imm < X87.to_u64() && (own.imm - XMM_LOW.to_u64()) % (XMM_HIGH - XMM_LOW).to_u64() >= shown { continue }
+            if (own.op == .Input || f.is_choice(id) || (f.node(id).op == .FloatWords && f.input_number(f.node(id).a, f.node(id).b) is .Some(_))) && !is_likely { continue }
             if !is_words || (f.node(id).makes_number() && f.node(id).bits != 80) { return .Some(.Double) }
         }
         return .Some(.Void)
