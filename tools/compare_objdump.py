@@ -116,10 +116,11 @@ def ours(tool, path):
 
 
 def normal(text):
-    """objdump prints branch targets and shift counts in forms that carry no information. The word `addr32` stands
-    for a prefix that the instruction has no use for, as in calls that a linker made one byte longer."""
-    text = re.sub(r"\baddr32 ", "", re.sub(r"\s+", " ", text))
-    return re.sub(r"^((?:bnd |notrack |repz |data16 |rex\.W |cs |ds )*(?:j\w+|call|loop\w*|xbegin)(?:,p[nt])?) ([0-9a-f]+)$", r"\1 0x\2", text)
+    """Ignore padding such as addr32 on a direct call. On LOOP it selects ECX instead of RCX."""
+    text = re.sub(r"\s+", " ", text)
+    if "addr32 " in text and not re.search(r"\bloop\w*\b", text):
+        text = re.sub(r"\baddr32 ", "", text)
+    return re.sub(r"^((?:addr32 |addr16 |bnd |notrack |repz |data16 |rex\.W |cs |ds )*(?:j\w+|call|loop\w*|xbegin)(?:,p[nt])?) ([0-9a-f]+)$", r"\1 0x\2", text)
 
 
 def normal_arm(text):
@@ -234,4 +235,5 @@ def main():
         sys.exit(f"{failed} of {len(files)} files could not be compared")
 
 
-main()
+if __name__ == "__main__":
+    main()
