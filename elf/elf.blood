@@ -89,11 +89,15 @@ pub struct Image {
     pub cookie: u64 = 0
     /// A Windows program for the C library of Cygwin or MSYS2, where a `long` has 64 bits as on other systems.
     pub has_wide_long: bool = false
+    /// See `is_for_linux`.
+    pub is_linux: bool = false
     /// Direct transfers seen during discovery. Keep the instruction address until function
     /// bounds have settled; selected-function recovery can then include its callers.
     pub transfers: Vec<(u64, u64)> = []
     /// Each `bl` that is a jump to another place in its function: see `Search.inner`.
     pub far_jumps: Set<u64> = Set.new()
+    /// A32 branches to a VFP instruction moved out of line by the linker.
+    pub vfp_jumps: Set<u64> = Set.new()
     pub bytes: Vec<u8>
     pub entry: u64
     pub segments: Vec<Segment>
@@ -110,6 +114,11 @@ pub struct Image {
     pub stubs: Map<u64, u64>
     /// Addresses that are read-only once the loader is done, as `start..end`.
     pub relro: (u64, u64)
+    /// What the program can write to although its segment says that it cannot, each as `start..end`. The code that starts a
+    /// kernel sets variables there, and only then locks the memory. The sections say so.
+    pub set_early: Vec<(u64, u64)> = []
+    /// Where Linux uses a trap to warn and then goes on.
+    pub warnings: Warnings = Warnings {}
     /// Where code and variables are in an image that is linked at a fixed place, as `start..end`.
     /// Images that can be loaded anywhere start near zero, and get an empty range.
     pub fixed: (u64, u64)
@@ -133,6 +142,7 @@ pub struct Image {
 /// The file is not an executable this program can read.
 pub struct Unsupported { pub reason: str }
 
+const SHF_WRITE: u64 = 1
 priv const SHF_ALLOC: u64 = 2
 priv const SHF_EXECINSTR: u64 = 4
 priv const SHF_TLS: u64 = 0x400
@@ -192,6 +202,20 @@ priv fn is_marked_program(bytes: [u8], elf: binfmt.Elf64File, is_narrow: bool) -
         }
     }
     false
+}
+
+/// No program for any of the machines has code from here up to `NOWHERE_END`: in the addresses that they have, the upper
+/// bits are all equal, at least eight of them. So the graph of a function can use these for blocks that are not in the file.
+pub const NOWHERE: u64 = 1 << 62
+pub const NOWHERE_END: u64 = 0xff << 56
+
+pub fn is_nowhere(addr: u64) -> bool { addr >= NOWHERE && addr < NOWHERE_END }
+
+/// A file can say all the same that it has code there.
+fn refuse_nowhere(segments: Vec<Segment>) fails { Unsupported } {
+    for s in segments {
+        if s.executable && s.addr < NOWHERE_END && s.addr + s.size > NOWHERE { fail Unsupported { reason: "code at 0x${hex(s.addr)}, an address that no program can have" } }
+    }
 }
 
 priv fn opcode_maps(machine: Machine) -> x86.Tables {
@@ -256,8 +280,10 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
             writable: (p.p_flags & PF_W) != 0, executable: (p.p_flags & PF_X) != 0,
         })
     }
+    refuse_nowhere(segments)?
     let sections: Vec<Section> = []
     let debug_sections: Vec<Section> = []
+    let set_early: Vec<(u64, u64)> = []
     let maker: Maker = .Unknown
     for i in 0..elf.shdrs.len() {
         let s = elf.shdrs[i]
@@ -275,6 +301,9 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
         if (s.sh_flags & SHF_TLS) != 0 && s.sh_type == SHT_NOBITS { continue }
         if s.sh_size > std.u64.MAX - s.sh_addr { fail Unsupported { reason: "invalid section size" } }
         let executable = (s.sh_flags & SHF_EXECINSTR) != 0
+        if s.sh_flags & SHF_WRITE != 0 && s.sh_size > 0 {
+            for g in segments { if !g.writable && s.sh_addr >= g.addr && s.sh_addr - g.addr < g.size { set_early.push((s.sh_addr, s.sh_addr + s.sh_size)) } }
+        }
         let holds_variables = !executable && s.sh_size > 0 && is_for_variables(name)
         sections.push(Section { name, addr: s.sh_addr, size: s.sh_size, offset: s.sh_offset, executable, in_file, holds_variables })
     }
@@ -284,6 +313,7 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     let marks = Marks { modes: [], starts: [] }
     for k in 0..elf.shdrs.len() {
         let s = elf.shdrs[k]
+        if s.sh_type == SHT_SYMTAB { marks.has_symtab = true }
         if s.sh_type == SHT_SYMTAB || s.sh_type == SHT_DYNSYM { read_symbols(machine, bytes, elf, k, made.is_some(), mut symbols, mut indirect, mut old, mut marks) }
     }
     // Without a newer version, programs that ask for no version in particular get the old one.
@@ -301,6 +331,7 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
         if s.sh_type == SHT_RELR { relocations.read_packed(machine, bytes, segments, s) }
     }
     relocations.sort_copied()
+    relocations.settle_pairs(if is_narrow { 4 } else { 8 })
     let entry = elf.ehdr.e_entry
     // As in every address of ARM code, the lowest bit stands for Thumb.
     if machine == .Arm32 {
@@ -314,8 +345,12 @@ pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     let is_fixed = has_fixed_place(machine, elf.ehdr.e_type, relocations, code)
     let image = Image {
         format: .Elf, big_endian, global_pointer: 0, debug_sections, maker, decoder,
-        machine, entry, fixed: if is_fixed { fixed_range([s for s in segments if elf.ehdr.e_type != ET_EXEC || !s.is_template()], sections, machine == .Arm32) } else { (0, 0) }, modes: [], microcontroller: machine == .Arm32 && attributes.microcontroller, passes_floats: attributes.passes_floats || (machine == .Arm32 && elf.ehdr.e_flags & EF_ARM_HARD_FLOAT != 0), code, thread_data, is_program, segments, sections, symbols: [], indirect, by_addr: Map.new(), functions: [], relocations, sites: [], chains: [], pushes: [], stubs: Map.new(), relro, bytes,
+        machine, entry, fixed: if is_fixed { fixed_range(if elf.ehdr.e_type == ET_EXEC && machine != .Arm32 { [s for s in segments if !s.is_template()] } else { segments.clone() }, sections, machine == .Arm32) } else { (0, 0) }, modes: [], microcontroller: machine == .Arm32 && attributes.microcontroller, passes_floats: attributes.passes_floats || (machine == .Arm32 && elf.ehdr.e_flags & EF_ARM_HARD_FLOAT != 0), code, thread_data, is_program, segments, sections, symbols: [], indirect, by_addr: Map.new(), functions: [], relocations, sites: [], chains: [], pushes: [], stubs: Map.new(), relro, bytes,
     }
+    image.set_early = move set_early
+    image.apply_to_code()
+    image.warnings = image.warnings_of()
+    image.is_linux = is_for_linux(image.bytes, elf, is_narrow, big_endian)
     if made is .Some(o) { image.find_linkage(o.tags, symbols) }
     match machine {
         .X86 | .I386 => image.find_stubs(mut symbols)
@@ -510,6 +545,20 @@ priv fn Image.find_stubs_arm64(mut image: Image, mut symbols: Vec<Symbol>) {
     }
 }
 
+/// The same incoming registers apply to debug information and to the instructions.
+pub fn Image.convention(image: Image) -> abi.Convention {
+    match image.machine {
+        .X86 => if image.format == .Pe { abi.Convention { has_wide_long: image.has_wide_long, ..abi.WIN64 } } else { abi.SYSTEM_V }
+        .I386 => abi.Convention { has_short_doubles: image.has_short_doubles(), ..abi.CDECL }
+        .Mips32 => {
+            let c = if image.big_endian { abi.Convention { style: .O32Big, ..abi.O32 } } else { abi.O32 }
+            if image.passes_floats { c } else { c.soft() }
+        }
+        .Arm64 => abi.AAPCS64
+        .Arm32 => if image.passes_floats { abi.AAPCS32 } else { abi.AAPCS32.soft() }
+    }
+}
+
 /// Whether this is for a system where a `long double` is a `double`, although the processor knows larger numbers: Android,
 /// and Windows as far as its own libraries go.
 pub fn Image.has_short_doubles(image: Image) -> bool {
@@ -552,8 +601,9 @@ priv fn has_fixed_place(machine: Machine, kind: u16, relocations: Relocations, c
     false
 }
 
-/// Linux links the variables that each processor has its own copy of at zero, apart from the rest of the kernel. Code
-/// counts from where a copy is, so nothing is at these addresses.
+/// In a kernel for x86-64, Linux links the variables that each processor has its own copy of at zero, apart from the rest.
+/// Code counts from where a copy is, so nothing is at these addresses. For other machines, a segment like that has variables
+/// of the program, but only on 32-bit ARM does `fixed_range` take a range that starts there. Elsewhere, the rest counts.
 priv fn Segment.is_template(s: Segment) -> bool { s.addr == 0 && s.writable && !s.executable }
 
 /// See `Image.fixed`. If `is_known`, the image is linked at a fixed place even if that is near zero.
@@ -627,17 +677,29 @@ pub fn Image.object_at(image: Image, addr: u64) -> Option<view Symbol> {
     .None
 }
 
-/// The function that contains `addr`.
-pub fn Image.function_at(image: Image, addr: u64) -> Option<view Function> {
+/// How many functions start at `addr` or before it.
+priv fn Image.starts_until(image: Image, addr: u64) -> u64 {
     let low: u64 = 0
     let high = image.functions.len()
     while low < high {
         let middle = (low + high) / 2
         if image.functions[middle].addr <= addr { low = middle + 1 } else { high = middle }
     }
+    low
+}
+
+/// The function that contains `addr`.
+pub fn Image.function_at(image: Image, addr: u64) -> Option<view Function> {
+    let low = image.starts_until(addr)
     if low == 0 { return .None }
     let f = image.functions[low - 1]
     if addr == f.addr || addr - f.addr < f.size { .Some(image.functions[low - 1]) } else { .None }
+}
+
+/// Where the next function behind `addr` starts.
+pub fn Image.start_after(image: Image, addr: u64) -> Option<u64> {
+    let next = image.starts_until(addr)
+    if next < image.functions.len() { .Some(image.functions[next].addr) } else { .None }
 }
 
 /// The function called `name`.

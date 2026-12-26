@@ -18,7 +18,9 @@ priv fn segment_base(c: abi.Convention, seg: u8) -> u32 {
 /// The address of a memory operand, including its segment.
 pub fn Lifter.place(mut l: Lifter, i: x86.Insn, m: x86.Mem) -> u32 {
     let at = l.address(i, m)
-    if m.seg != x86.SEG_FS && m.seg != x86.SEG_GS { return at }
+    if m.seg != x86.SEG_FS && m.seg != x86.SEG_GS {
+        return l.array_operand(at, m.size.to_u64(), i.addr)
+    }
     let word = l.convention.word
     let base = l.f.input(segment_base(l.convention, m.seg), word)
     l.f.bin(.Add, word, base, at)
@@ -124,7 +126,7 @@ pub fn Lifter.get(mut l: Lifter, w: World, i: x86.Insn, o: x86.Operand) -> u32 {
         }
         .Mem(m) => {
             // Linux i386 keeps the thread pointer and cookie in GS, not FS.
-            if m.base == x86.NO_REG && m.index == x86.NO_REG {
+            if m.base == x86.NO_REG && m.index == x86.NO_REG && l.thread_place is .None {
                 if w.tables.is_i386 && w.image.format == .Elf && m.seg == x86.SEG_GS && m.size == 4 {
                     if m.disp == 0x14 { return l.f.canary() }
                     if m.disp == 0 { return l.f.input(FS_BASE, 32) }
@@ -140,7 +142,12 @@ pub fn Lifter.get(mut l: Lifter, w: World, i: x86.Insn, o: x86.Operand) -> u32 {
         }
         .Imm { value, size } => {
             let raw = if w.tables.is_i386 { value.to_u64() & 0xffff_ffff } else { value.to_u64() }
-            if size >= 4 && w.image.may_point_to(raw) && loads_address(w, i) { return l.f.address(size * 8, raw) }
+            if size >= 4 && w.image.is_offset_before(i.end()) { return l.offset_at(i.end() - 4) }
+            if size >= 4 && ((w.image.may_point_to(raw) && loads_address(w, i)) || w.image.is_address_before(i.end(), raw)) {
+                // The program may ask whether a weak symbol exists.
+                if w.image.is_address_before(i.end(), raw) && w.image.extern_at(raw) is .Some(e) && e.is_weak { return l.f.intern(ir.Node { op: .Weak, bits: size * 8, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: raw }) }
+                return l.f.address(size * 8, raw)
+            }
             l.f.constant(if size == 0 { 8 } else { size * 8 }, raw)
         }
         .Target(at) => l.f.address(l.convention.word, at)
@@ -530,10 +537,16 @@ priv fn Lifter.lift_string(mut l: Lifter, w: World, i: x86.Insn, name: str) -> b
     let step = l.f.constant(word, size.to_u64())
     let accumulator = x86.Reg { class: .Gpr, num: x86.RAX, size }
     let advance = step
+    if i.rep != 0 && name == "lods" { return false }
+    let count = if i.rep != 0 { l.read(x86.RCX.to_u32()) } else { ir.NONE }
+    if i.rep != 0 { advance = l.f.bin(.Mul, word, count, step) }
+    let (old_di, old_si) = (di, si)
+    if !l.array_ends.is_empty() {
+        let bytes = l.f.as_const(advance) ?? std.u64.MAX
+        if name != "lods" { di = l.array_operand(di, bytes, i.addr) }
+        if name != "stos" { si = l.array_operand(si, bytes, i.addr) }
+    }
     if i.rep != 0 {
-        if name == "lods" { return false }
-        let count = l.read(x86.RCX.to_u32())
-        advance = l.f.bin(.Mul, word, count, step)
         // Nothing in C does this for elements wider than a byte, so it is a call to a helper that
         // the printed prelude defines.
         let value = if name == "stos" { l.reg(accumulator) } else { si }
@@ -564,8 +577,8 @@ priv fn Lifter.lift_string(mut l: Lifter, w: World, i: x86.Insn, name: str) -> b
         let value = l.read_memory(w, si, size * 8)
         l.set_reg(accumulator, value)
     }
-    if name != "lods" { let next = l.f.bin(.Add, word, di, advance); l.write(x86.RDI.to_u32(), next) }
-    if name != "stos" { let next = l.f.bin(.Add, word, si, advance); l.write(x86.RSI.to_u32(), next) }
+    if name != "lods" { let next = l.f.bin(.Add, word, old_di, advance); l.write(x86.RDI.to_u32(), next) }
+    if name != "stos" { let next = l.f.bin(.Add, word, old_si, advance); l.write(x86.RSI.to_u32(), next) }
     // Where these registers end up is a side effect, not an argument for the next call.
     for r in [x86.RCX, x86.RDI, x86.RSI] { l.unread[r] = false }
     true
@@ -685,11 +698,14 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
             let trails = l.trails[l.block]
             let c = l.convention
             let is_idle = to is .Reg(r) && r.class == .Gpr && !l.unread[r.num.to_u32()] && !c.is_preserved(r.num.to_u64()) && c.int_index(r.num.to_u64()).is_none()
+            // It has just been loaded for this, or kept in a register that calls leave alone.
+            let is_fresh = c.style == .Cdecl && !(to is .Reg(r) && r.num < 3 && !l.unread[r.num.to_u32()])
             let v = l.get(w, i, to)
             l.trails[l.block] = trails
             let is_moved = l.moved.contains(v)
             l.push_stack(v)
             if !is_moved { l.moved.remove(v) }
+            if c.style == .Cdecl { let at = l.read_in(l.block, x86.RSP.to_u32()); l.note_meant(at, v, l.made_room || is_fresh || l.live_pushes.contains(i.addr)); l.note_kept(at, to is .Reg(r) && r.num >= 3) }
             if is_idle && frame_offset(l.f, l.read_in(l.block, x86.RSP.to_u32())) is .Some(at) { l.idle.insert(at, l.f.resolve(v)); l.refilled.remove(at) }
         }
         "pop" => {
@@ -703,6 +719,8 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
             let op = l.f.node(v).op
             if op == .Load || (l.convention.style == .Cdecl && (op == .Phi || op == .Input)) { l.popped.insert(v) }
             l.put(i, to, v)
+            // This is a short way to move the stack pointer, so the register says nothing about the next call.
+            if to is .Reg(r) && r.class == .Gpr && r.num == x86.RAX && l.convention.vector_count is .Some(_) { l.unread[x86.RAX] = false }
         }
         "leave" => {
             let bp = l.read(x86.RBP.to_u32())
@@ -715,12 +733,17 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
         "sub" | "cmp" => {
             let a = l.get(w, i, to)
             let b = l.get(w, i, from)
+            if name == "cmp" {
+                let tests_stack = to is .Reg(r) && r.class == .Gpr && r.num.to_u32() == l.convention.stack_pointer
+                if !l.array_ends.is_empty() && bits == 64 && to is .Reg(_) && from is .Reg(_) {
+                    l.array_tests.push((a, b, i.addr, tests_stack))
+                    if l.f.node(a).op == .Frame { a = l.array_bound(a, b) }
+                    else if l.f.node(b).op == .Frame { b = l.array_bound(b, a) }
+                } else if tests_stack { l.compared_tops.push((a, i.addr)) }
+            }
             let flags = l.f.flags_sub(a, b, ir.NONE)
             l.set_flags(flags)
-            if name == "cmp" {
-                if to is .Reg(r) && r.class == .Gpr && r.num.to_u32() == l.convention.stack_pointer { l.compared_tops.push((a, i.addr)) }
-                return true
-            }
+            if name == "cmp" { return true }
             if l.is_check(from, b) { l.put_check(i, bits); return true }
             let r = l.f.bin(.Sub, bits, a, b)
             l.put(i, to, r)
@@ -1098,6 +1121,15 @@ pub fn Lifter.grow_stack(mut l: Lifter, before: u32, addr: u64) {
     let array = l.typed_helper("__builtin_alloca", [size], l.convention.word)
     if is_foreign { l.foreign_tops.push(array) }
     l.arrays.push(array)
+    if (l.convention.style == .SystemV || l.convention.style == .Windows) && n.op == .Sub {
+        let top = l.f.node(start)
+        // A store below the old stack pointer can already have initialized part of the
+        // array. Keep its fixed address: a fresh alloca would not have that value.
+        if top.op == .Frame && l.below_stack < top.imm.to_i64() { l.lost_stack.push(addr) }
+        else if top.op == .Frame || (top.op == .Phi && l.f.phis[top.imm].variable == l.convention.stack_pointer) {
+            l.array_ends.push((array, start))
+        }
+    }
     if !l.moves_up(now) { l.lost_stack.push(addr) }
     // Copies of the new stack pointer are pointers to the array. Another path may make room for its
     // own array of the same size, at the same address.
@@ -1164,11 +1196,170 @@ fn Lifter.is_top(l: Lifter, id: u32) -> bool {
     false
 }
 
+/// `offset` bytes past the old stack pointer, now the end of `array`.
+priv fn ir.Func.from_end(mut f: ir.Func, array: u32, offset: i64) -> u32 {
+    let top = f.bin(.Add, 64, array, f.array_size(array))
+    f.bin(.Add, 64, top, f.constant(64, offset.to_u64()))
+}
+
+/// A displacement from a saved stack pointer. In a loop that allocates again on each
+/// turn, the end is a phi rather than a fixed address in the frame.
+priv fn ir.Func.end_offset(f: ir.Func, at: u32, end: u32) -> Option<i64> {
+    let n = f.node(at)
+    let top = f.node(end)
+    if n.op == .Frame && top.op == .Frame { return .Some(n.imm.to_i64() - top.imm.to_i64()) }
+    if f.resolve(at) == f.resolve(end) { return .Some(0) }
+    if n.op == .Add && f.resolve(n.a) == f.resolve(end) { return .Some(f.as_const(n.b)?.to_i64()) }
+    .None
+}
+
+/// Decide before slot promotion, and only for this use. The same address can hold a
+/// local before the allocation or after the stack pointer has been restored.
+fn Lifter.array_operand(mut l: Lifter, at: u32, bytes: u64, addr: u64) -> u32 {
+    if l.array_ends.is_empty() || bytes == 0 { return at }
+    let n = l.f.node(at)
+    if n.op != .Frame && n.op != .Phi && !(n.op == .Add && (l.f.node(n.a).op == .Frame || l.f.node(n.a).op == .Phi)) { return at }
+    let sp = l.read_in(l.block, l.convention.stack_pointer)
+    let top = l.f.node(sp)
+    if top.op == .Frame { return at }
+    // What is above every array is one of the fixed variables, whatever a loop does to the stack pointer. Settle that now,
+    // while the variable can still be seen as one.
+    if n.op == .Frame {
+        // For an array in a loop the end is still open, but the first one starts at the lowest fixed place.
+        let limit = l.deepest
+        for (_, end) in l.array_ends { if l.f.node(end).op == .Frame { limit = std.num.max(limit, l.f.node(end).imm.to_i64()) } }
+        if n.imm.to_i64() >= limit { return at }
+    }
+    // The incoming stack pointer and induction variables can still be open.
+    if top.op == .Phi || n.op == .Phi || (n.op == .Add && l.f.as_const(n.b).is_none()) {
+        let place = l.f.unknown(64)
+        l.pending_places.push((place, at, sp, bytes, addr))
+        return place
+    }
+    l.array_place(at, sp, bytes, addr)
+}
+
+priv fn Lifter.array_place(mut l: Lifter, at: u32, sp: u32, bytes: u64, addr: u64) -> u32 {
+    if l.f.node(sp).op == .Frame { return at }
+    let is_lost = false
+    for (array, end) in l.array_ends {
+        if l.f.end_offset(at, end) is .Some(offset) {
+            if offset >= 0 { continue }
+            if sp == array && bytes <= (0u64).wrapping_sub(offset.to_u64()) { return l.f.from_end(array, offset) }
+            is_lost = true
+        } else if l.f.node(at).op == .Add && l.f.resolve(l.f.node(at).a) == l.f.resolve(end) {
+            let scaled = l.f.node(at).b
+            if l.f.negative_index(scaled, array, bytes) is .Some(inside) {
+                if inside && sp == array { return l.f.bin(.Add, 64, l.f.from_end(array, 0), scaled) }
+                is_lost = true
+            }
+        } else if sp == array {
+            // The cursor can stop on a count instead of comparing with the base.
+            let _ = l.f.walks_down(array, end, at, bytes)
+        }
+    }
+    if is_lost && !l.lost_stack.contains(addr) { l.lost_stack.push(addr) }
+    at
+}
+
+/// A scaled index starts at -length, optionally counting up to -1. Only move it
+/// if the accesses fit the allocation. None means no negative index.
+priv fn ir.Func.negative_index(mut f: ir.Func, scaled: u32, array: u32, bytes: u64) -> Option<bool> {
+    let n = f.node(scaled)
+    let index = if n.op == .Mul { f.resolve(n.a) } else { f.resolve(scaled) }
+    let scale = if n.op == .Mul { f.as_const(n.b)? } else { 1u64 }
+    let start = f.node(index)
+    if start.op == .Phi {
+        let (phi, k, by) = f.array_cursor(index)?
+        let block = f.phis[phi].block
+        start = f.node(f.phis[phi].args[k])
+        if start.op != .Neg { return .None }
+        let .Branch { cond, yes, no } = f.blocks[block].end else { return .Some(false) }
+        if by != 1 || (yes != block && no != block) { return .Some(false) }
+        let next = f.bin(.Add, 64, index, f.constant(64, 1))
+        if f.resolve(cond) != f.bin(if yes == block { .Ne } else { .Eq }, 1, next, f.constant(64, 0)) { return .Some(false) }
+    }
+    if start.op != .Neg { return .None }
+    let size = f.array_size(array)
+    let element = f.node(size)
+    let width = if element.op == .Mul && f.resolve(element.a) == f.resolve(start.a) { f.as_const(element.b) ?? 0 } else if size == f.resolve(start.a) { 1u64 } else { 0u64 }
+    .Some(bytes <= scale && scale <= width && width.to_i64() > 0)
+}
+
+/// Only the comparison gets a new upper bound; the saved register still restores the stack.
+priv fn Lifter.array_bound(mut l: Lifter, end: u32, cursor: u32) -> u32 {
+    let id = if l.f.distance_below(cursor) < 0 { l.f.node(cursor).a } else { cursor }
+    if l.f.node(id).op != .Phi { return end }
+    let place = l.f.unknown(64)
+    l.pending_bounds.push((place, end, cursor))
+    place
+}
+
+/// A loop variable or the next value of it: the phi, the index of its initial value and its stride.
+priv fn ir.Func.array_cursor(f: ir.Func, value: u32) -> Option<(u64, u64, i64)> {
+    let id = f.resolve(value)
+    let cursor = if f.distance_below(id) != 0 { f.resolve(f.node(id).a) } else { id }
+    let n = f.node(cursor)
+    if n.op != .Phi || f.phis[n.imm].args.len() != 2 { return .None }
+    for k in 0..2u64 {
+        let step = f.resolve(f.phis[n.imm].args[k])
+        let by = -f.distance_below(step)
+        if (id == cursor || id == step) && by != 0 && f.resolve(f.node(step).a) == cursor { return .Some((n.imm, 1 - k, by)) }
+    }
+    .None
+}
+
+/// A pointer that starts at the old stack pointer and walks down to the new one is a cursor
+/// in the array. Change its initial value, not the frame pointer or any of its other uses.
+priv fn ir.Func.walks_down(mut f: ir.Func, array: u32, end: u32, cursor: u32, bytes: u64 = 0) -> bool {
+    let .Some((p, k, by)) = f.array_cursor(cursor) else { return false }
+    if by >= 0 { return false }
+    let .Some(offset) = f.end_offset(f.phis[p].args[k], end) else { return false }
+    if offset > 0 { return false }
+    // Without a comparison to the base, the first access must already be wholly below the end.
+    let below = (0u64).wrapping_sub(offset.to_u64()) + f.distance_below(cursor).to_u64()
+    if bytes > below { return false }
+    // The comparison alone does not say whether the array already existed on entry to this loop.
+    let entry = f.blocks[f.phis[p].block].preds[k]
+    let .Some((_, without)) = f.blocks_without(array) else { return false }
+    if without[entry] { return false }
+    let top = f.from_end(array, offset)
+    f.phis[p].args[k] = top
+    true
+}
+
+priv fn Lifter.settle_ends(mut l: Lifter) {
+    for (place, end, cursor) in std.mem.take(mut l.pending_bounds) {
+        let value = end
+        if l.f.array_cursor(cursor) is .Some((p, k, by)) && by > 0 {
+            let start = l.f.resolve(l.f.phis[p].args[k])
+            for (array, top) in l.array_ends {
+                if start == array && l.f.resolve(top) == end { value = l.f.from_end(array, 0); break }
+            }
+        }
+        l.f.replace(place, value)
+    }
+    for (a, b, addr, tests_stack) in std.mem.take(mut l.array_tests) {
+        let found = false
+        for (array, end) in l.array_ends {
+            if l.f.resolve(a) == array { found = l.f.walks_down(array, end, b) }
+            if l.f.resolve(b) == array { found = l.f.walks_down(array, end, a) }
+            if found { break }
+        }
+        if !found && tests_stack { l.compared_tops.push((a, addr)) }
+    }
+    for (place, at, sp, bytes, addr) in std.mem.take(mut l.pending_places) {
+        let value = l.array_place(l.f.resolve(at), l.f.resolve(sp), bytes, addr)
+        l.f.replace(place, value)
+    }
+}
+
 /// Replaces the address of an array as the code computed it by the array, and brings all to its simplest form. Loads of
 /// what the program cannot change can only show as such then: in a loop, an address is not known before the end of it.
 pub fn Lifter.settle(mut l: Lifter, w: World) {
     // Equal addresses only show as such once everything is settled.
     if l.grown.len() > 0 { l.find_arrays_again(); l.f.settle() }
+    if !l.array_ends.is_empty() { l.settle_ends() }
     let chosen: Vec<(u32, u32, u64)> = []
     for (from, array, at) in l.grown {
         if !l.f.is_behind(array, from) { continue }
@@ -1624,7 +1815,7 @@ priv fn ir.Func.frees_stack(mut f: ir.Func, id: u32) -> bool {
 }
 
 /// The size of the array that the call `id` makes room for, or `ir.NONE` if it does something else.
-priv fn ir.Func.array_size(f: ir.Func, id: u32) -> u32 {
+fn ir.Func.array_size(f: ir.Func, id: u32) -> u32 {
     let n = f.node(id)
     if n.op != .Call { return ir.NONE }
     let call: view ir.Call = f.calls[n.imm]
@@ -1674,7 +1865,7 @@ fn Lifter.push_stack(mut l: Lifter, value: u32) {
     l.write(x86.RSP.to_u32(), new)
     l.store(new, value)
     // Below an array of variable length, C has no memory for this. A call may take it from here.
-    if l.f.node(new).op != .Frame { l.pushed.push((new, l.f.resolve(value))) }
+    if l.f.node(new).op != .Frame { l.pushed.push((new, l.f.resolve(value))) } else { let _ = l.pushes.insert(l.f.node(new).imm.to_i64()) }
 }
 
 /// The value of `bits` that the last statement stored at `at`, the top of the stack. As it is about to be popped, and

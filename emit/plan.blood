@@ -98,6 +98,8 @@ priv struct Planner {
     early: Set<u32>
     reads_local: Set<u32>
     is_stored: Set<Point>
+    /// Calls inside of an expression that something else there reads memory after, which they don't change.
+    passes_loads: Set<u32>
     /// The phi of the program's variable that each of these values is computed into.
     made_for: Map<u32, u32>
     /// See `Plan.floating`.
@@ -118,7 +120,7 @@ priv fn collect_sites(f: ir.Func, flow: Flow, live: Vec<bool>, inline_only: Set<
         has_extras: Set.new(), traps: Map.new(),
         sites: [], stands: Vec.filled(count, NOWHERE), has_risks: Vec.filled(count, false), evaluated: Vec.filled(count, NOWHERE),
         repeated: Vec.filled(count, false), named: Vec.filled(count, false), depth: Vec.filled(count, 0), computed: [],
-        inline_only: inline_only.clone(), early: Set.new(), reads_local: Set.new(), is_stored: Set.new(), made_for: Map.new(), floating: find_floating(f, live),
+        inline_only: inline_only.clone(), early: Set.new(), reads_local: Set.new(), is_stored: Set.new(), passes_loads: Set.new(), made_for: Map.new(), floating: find_floating(f, live),
     }
     for _ in 0..count { p.sites.push([]) }
     for b in flow.order {
@@ -226,7 +228,7 @@ priv fn writes_between(f: ir.Func, live: Vec<bool>, place: Option<ir.Place>, fro
 }
 
 /// Whether a call can be written inside the expression that uses its result.
-priv fn call_can_move(f: ir.Func, p: Planner, live: Vec<bool>, id: u32, to: Point) -> bool {
+priv fn call_can_move(f: ir.Func, mut p: Planner, live: Vec<bool>, id: u32, to: Point) -> bool {
     let from = p.stands[id]
     if to.block != from.block || p.sites[id].len() != 1 || writes_between(f, live, .None, from, to) { return false }
     // Between getting ready for a guarded call and making it, there must be no other. The same goes for one
@@ -235,11 +237,42 @@ priv fn call_can_move(f: ir.Func, p: Planner, live: Vec<bool>, id: u32, to: Poin
         let n = f.node(user)
         if f.calls[n.imm].guard != ir.NONE || n.a != ir.NONE { return false }
     }
+    if !p.always_used(f, id, to) { return false }
+    // What needs the result of the call.
+    let around: Vec<u32> = []
+    let at = id
+    while p.sites[at][0] is .Inside(user) { around.push(user); at = user }
+    // C only allows `setjmp` alone or compared with a constant. What else is in the expression could have changed when it
+    // comes back.
+    let returns_twice = f.calls[f.nodes[id].imm].returns_twice
+    if returns_twice {
+        if to.index.to_u64() < f.blocks[to.block].stmts.len() { return false }
+        for user in around {
+            let n = f.nodes[user]
+            let is_test = n.op.is_comparison() && (f.as_const(n.a) is .Some(_) || f.as_const(n.b) is .Some(_))
+            if !is_test && n.op != .LogicalNot && n.op != .Trunc && n.op != .Zext && n.op != .Sext { return false }
+        }
+    }
+    let is_quiet = f.calls[f.nodes[id].imm].is_quiet
+    // It runs right before the call that it is an argument of, wherever that has moved to.
+    let is_carried = to.index.to_u64() < f.blocks[to.block].stmts.len() && f.blocks[to.block].stmts[to.index] is .Call(user) && p.passes_loads.contains(f.resolve(user))
+    if is_carried && !is_quiet { return false }
+    let passes = is_carried
     for i in (from.index + 1)..to.index {
         if i.to_u64() >= f.blocks[from.block].stmts.len() { break }
-        if f.blocks[from.block].stmts[i] is .Load(other) && live[f.resolve(other)] { return false }
+        let .Load(raw) = f.blocks[from.block].stmts[i] else { continue }
+        let other = f.resolve(raw)
+        if !live[other] { continue }
+        if returns_twice { return false }
+        // Without optimization, the source has this in one expression, or the result would be in a variable. But C leaves
+        // open whether it reads something else in there before the call, so that must not make a difference.
+        if !f.is_plain { return false }
+        if around.contains(other) || local_at(f, f.nodes[other].a) != ir.NONE { continue }
+        if !is_quiet { return false }
+        passes = true
     }
-    p.always_used(f, id, to)
+    if passes { p.passes_loads.insert(id) }
+    true
 }
 
 /// Follow a single use to the statement that evaluates it. Neither a copy on one edge nor a
@@ -402,7 +435,7 @@ priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, 
         .Call => {
             let from = p.stands[id]
             p.evaluated[id] = from
-            if !p.make_for_local(f, live, id, Point { index: from.index + 1, ..from }, false) { p.named[id] = p.has_extras.contains(id) || p.depth[id] >= DEEPEST || !call_can_move(f, p, live, id, at) }
+            if !p.make_for_local(f, live, id, Point { index: from.index + 1, ..from }, false) { p.named[id] = p.has_extras.contains(id) || p.depth[id] >= DEEPEST || !call_can_move(f, mut p, live, id, at) }
         }
         _ => {
             if p.make_for_local(f, live, id, at, false) { p.evaluated[id] = at; p.computed.push((at, id)); return }
@@ -631,7 +664,8 @@ priv struct Event { reads: Vec<u32>, writes: u32 }
 
 priv struct Liveness {
     events: Vec<Vec<Event>>
-    /// The bit of each named value in a set of them.
+    /// The bit of each named value in a set of them. Those that no event defines have none: they are part of a variable of the
+    /// program already, and nobody asks where else they are needed.
     bit: Vec<u32>
     /// How many words such a set takes.
     words: u64
@@ -699,10 +733,6 @@ priv fn Plan.liveness(p: Plan, f: ir.Func, flow: Flow) -> Liveness {
     let count = f.nodes.len()
     let l = Liveness { events: [], bit: Vec.filled(count, ir.NONE), words: 0, after: [], defined: Vec.filled(count, NOWHERE), last_reads: Vec.filled(f.blocks.len(), []) }
     for b in 0..f.blocks.len() { l.events.push(if flow.rank[b] != ir.NONE { p.events_of(f, b.to_u32()) } else { [] }) }
-    let bits: u32 = 0
-    for i in 0..count { if p.named[i] { l.bit[i] = bits; bits += 1 } }
-    l.words = (bits.to_u64() + 63) / 64
-    l.after = Vec.filled(l.words * f.blocks.len(), 0)
     for i in 0..count {
         if !p.live[i] || f.resolve(i.to_u32()) != i.to_u32() { continue }
         if f.nodes[i].op == .Input { l.defined[i] = Point { block: 0, index: 0 } }
@@ -726,12 +756,15 @@ priv fn Plan.liveness(p: Plan, f: ir.Func, flow: Flow) -> Liveness {
         reads.dedup_by { x, y => x.0 == y.0 }
         l.last_reads[b] = reads
     }
+    let bits: u32 = 0
+    for i in 0..count { if p.named[i] && l.defined[i].block != ir.NONE { l.bit[i] = bits; bits += 1 } }
+    l.words = (bits.to_u64() + 63) / 64
+    l.after = Vec.filled(l.words * f.blocks.len(), 0)
     // What each block defines, and what it needs from before it.
     let defines: Vec<u64> = Vec.filled(l.after.len(), 0)
     let before: Vec<u64> = Vec.filled(l.after.len(), 0)
     for i in 0..count {
-        let block = l.defined[i].block
-        if l.bit[i] != ir.NONE && block != ir.NONE { set_bit(mut defines, block.to_u64() * l.words, l.bit[i]) }
+        if l.bit[i] != ir.NONE { set_bit(mut defines, l.defined[i].block.to_u64() * l.words, l.bit[i]) }
     }
     for b in flow.order {
         for (x, _) in l.last_reads[b] { if l.bit[x] != ir.NONE && l.defined[x].block != b { set_bit(mut before, b.to_u64() * l.words, l.bit[x]) } }
@@ -805,7 +838,7 @@ priv fn has_bit(words: Vec<u64>, bit: u32) -> bool { bit != ir.NONE && (words[bi
 priv fn Liveness.neighbors(l: Liveness) -> Neighbors {
     let words = (l.events.len() + 63) / 64
     let n = Neighbors { blocks: Vec.filled(l.words * 64 * words, 0), words, reads: Vec.filled(l.bit.len(), []), defines: Vec.filled(l.events.len(), []) }
-    for x in 0..l.bit.len() { if l.bit[x] != ir.NONE && l.defined[x].block != ir.NONE { n.defines[l.defined[x].block].push(x.to_u32()) } }
+    for x in 0..l.bit.len() { if l.bit[x] != ir.NONE { n.defines[l.defined[x].block].push(x.to_u32()) } }
     for b in 0..l.events.len() {
         for (x, last) in l.last_reads[b] { n.reads[x].push(Point { block: b.to_u32(), index: last }) }
         for w in 0..l.words {

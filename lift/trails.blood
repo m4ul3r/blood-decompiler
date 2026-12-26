@@ -22,6 +22,8 @@ pub enum Purpose {
     /// It wrote the register along with something else that has a use: the flags, or another register. Or it copied
     /// the register, although that could have been used directly.
     Maybe
+    /// On ARM64 a fresh temporary took another argument register instead of the first one.
+    Spared
 }
 
 /// What a block does with one register, apart from returning it.
@@ -93,13 +95,37 @@ fn Lifter.note_origin(mut l: Lifter, variable: u32, value: u32, before: [u32; 2]
     let c = l.convention
     if c.is_narrow() || (variable != c.result && variable != c.high) { return }
     let k = if variable == c.result { FIRST_WORD } else { SECOND_WORD }
-    if l.f.node(value).op == .Sext && l.f.node(value).bits == 64 { l.origin[k] = EXTENDED }
+    let n = l.f.node(value)
+    if n.op == .Sext && n.bits == 64 { l.origin[k] = EXTENDED }
+    if k == FIRST_WORD && n.op == .Zext {
+        let low = l.f.node(n.a)
+        if low.op == .Trunc && low.bits == 32 { l.note_word_cut(low.a) }
+    }
     for from in l.looked_at {
         if from >= FLAGS || from == variable || !(l.leaves_in(l.block, from) is .Some(held) && l.f.resolve(held) == l.f.resolve(value)) { continue }
         l.origin[k] = from
         // Going back to where it came from is what a copy can be there for.
         let other = if from == c.result { FIRST_WORD } else if from == c.high { SECOND_WORD } else { continue }
         if before[other] == variable { l.trails[l.block][other].look() }
+    }
+}
+
+/// A move between argument and result registers can just copy an int. Clearing the high
+/// half in place, or after copying a whole word to a temporary, has a different purpose.
+/// Keep this distinction before `mov eax,eax` after a call and a round trip through a
+/// 32-bit temporary become the same SSA expression.
+priv fn Lifter.note_word_cut(mut l: Lifter, id: u32) {
+    let source = l.f.node(id)
+    if source.bits != 64 || !(source.op == .Call || (source.op == .Input && source.imm < 64)) { return }
+    for r in l.looked_at {
+        if r >= FLAGS || (source.op == .Input && r != l.convention.result && r.to_u64() == source.imm) { continue }
+        // Compilers save all of `rax` or `x0` over another call, also when the result is an int and `mov eax,ebx` just returns it.
+        if source.op == .Call && l.convention.is_preserved(r.to_u64()) { continue }
+        if l.leaves_in(l.block, r) is .Some(held) && l.f.resolve(held) == l.f.resolve(id) {
+            if source.op == .Call { l.f.calls[source.imm].cut_to_result = true }
+            else { l.cut_inputs |= 1u64 << source.imm }
+            return
+        }
     }
 }
 
@@ -221,6 +247,20 @@ fn Lifter.leaves(l: Lifter, purpose: Purpose, counts_all: bool) -> ([bool; 6], [
     (direct, passed)
 }
 
+/// Did a temporary spare x0 after its last use? Require a read here or in the block leading here,
+/// not just somewhere on another arm of a branch. A later read in this block clears `last`;
+/// `way_out` checks the successors, including loop back edges.
+fn Lifter.spares_x0(l: Lifter) -> bool {
+    for b in 1..l.f.blocks.len() {
+        let t = l.trails[b][FIRST_WORD]
+        if t.last != .Spared { continue }
+        let read = t.first == .Read
+        for p in l.f.blocks[b].preds { if l.trails[p][FIRST_WORD].first == .Read { read = true; break } }
+        if read && l.way_out(b.to_u32(), FIRST_WORD, true).0 { return true }
+    }
+    false
+}
+
 /// Whether what `block` leaves in register `k` gets to a return without anything reading it, and whether every way there
 /// calls some function.
 priv fn Lifter.way_out(l: Lifter, block: u32, k: u64, counts_all: bool) -> (bool, bool) {
@@ -261,6 +301,8 @@ priv fn World.handed_on(w: World, f: ir.Func) -> HandedOn {
         match n.op {
             .Phi => for a in f.phis[n.imm].args { work.push(a) }
             .Select => { work.push(n.b); work.push(n.c) }
+            // One half of a vector.
+            .FloatWord => work.push(n.a)
             .Call => out.word = out.word || !(if f.calls[n.imm].callee is .Direct(to) && w.signature(to) is .Some(s) { s.result == .Void || s.result.is_float() } else { w.is_unknown_number(f, n.imm, mut numbers) })
             .CallExtra => if f.calls[n.call_index()].callee is .Direct(to) && w.signature(to) is .Some(s) {
                 match ir.extra_of(n) {
@@ -325,4 +367,32 @@ pub fn Lifter.float_lead(l: Lifter) -> i64 {
         }
     }
     lead
+}
+
+/// What the current block has done with the general registers so far.
+fn Lifter.touched_until(l: Lifter, call: u64) -> Touches {
+    let fresh: u32 = 0
+    for r in 0..FLAGS { if l.unread[r] { fresh |= 1u32 << r } }
+    Touches { block: l.block, call, any: l.touches, fresh }
+}
+
+/// Every register holds something else now that no instruction has put there, or the callee has seen it.
+fn Lifter.forget_touched(mut l: Lifter) {
+    l.unread = ALL_READ
+    l.touches = std.u32.MAX
+}
+
+/// Fills in `ir.Call.made` once every block is known.
+fn Lifter.note_made(mut l: Lifter) {
+    if l.before_calls.is_empty() { return }
+    let starts: Vec<u32> = Vec.filled(l.f.blocks.len(), 0)
+    let work: Vec<u32> = [b.to_u32() for b in 0..l.f.blocks.len()]
+    while (try work.pop()).ok() is .Some(b) {
+        let left = (starts[b] & ~l.ends[b].any) | l.ends[b].fresh
+        for to in l.f.blocks[b].end.targets() { if left & ~starts[to] != 0 { starts[to] |= left; work.push(to) } }
+    }
+    for t in l.before_calls {
+        let fresh = (starts[t.block] & ~t.any) | t.fresh
+        for k in 0..l.convention.int_count { if (fresh >> l.convention.ints[k]) & 1 != 0 { l.f.calls[t.call].made |= 1u64 << k } }
+    }
 }

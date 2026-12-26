@@ -26,7 +26,7 @@ enum Skipped {
     // Units
     Split, CPlusPlus, Language, TypeUnit, Version, TooLarge, Damaged
     // Functions
-    Pieces, Elsewhere, InTypeUnit, Types, Names, Reference, TooMany
+    Pieces, Elsewhere, InTypeUnit, Types, Names, Reference, TooMany, Places
     /// It has nothing to read, so nothing is lost.
     Bare
 }
@@ -49,6 +49,7 @@ pub fn Info.notice(info: Info) -> str {
         (.InTypeUnit, "function", "with types in type units"), (.Types, "function", "with types that are not supported, such as function pointers and unions"),
         (.Names, "function", "whose name, or that of a parameter, is missing or not plain C"), (.Reference, "function", "with damaged references"),
         (.TooMany, "function", "beyond the limit for the size"),
+        (.Places, "function", "whose parameter locations could not be compared with the prototype"),
     ]
     let parts: Vec<str> = []
     for (why, what, how) in reasons {
@@ -56,7 +57,14 @@ pub fn Info.notice(info: Info) -> str {
     }
     if parts.is_empty() { "" } else { "some debug information was not used: ${std.text.join(parts, ", ")}" }
 }
-pub struct Function { pub name: str, pub result: Type, pub params: Vec<Param>, pub variadic: bool }
+pub struct Function {
+    pub name: str
+    pub result: Type
+    pub params: Vec<Param>
+    pub variadic: bool
+    /// Clang marked a changed convention, but no missing or constant parameter explains the mark.
+    pub check_result: bool = false
+}
 @derive(Copy, Eq)
 pub enum EntryPlace { Default, Omitted, Register(u32), Vector(u32) }
 pub struct Param { pub name: str, pub type_: Type, pub entry: EntryPlace = .Default }
@@ -68,7 +76,8 @@ pub struct Type {
     pub size: u64
     pub name: str
     pub record: u64
-    /// A tag needed for the declarator but not a layout at this address (e.g. `struct T **`).
+    /// A tag needed for the declarator but not a layout at this address (e.g. `struct T **`). It can be the DIE of a
+    /// declaration, which has no record.
     indirect: u64 = 0
     /// The class and size of what an array has several of, or of what a pointer points to if C can count in it.
     pub element: Option<(Kind, u64)> = .None
@@ -94,7 +103,7 @@ pub fn Type.pointee(t: Type, pointers: u64, word: u64) -> Option<(Kind, u64)> {
 priv fn is_needed(name: str) -> bool {
     let start: u64 = if name.starts_with(".z") { 2 } else { 1 }
     match name[start..] {
-        "debug_info" | "debug_abbrev" | "debug_str" | "debug_str_offsets" | "debug_addr" | "debug_line_str" | "debug_types" | "debug_ranges" | "debug_rnglists" => true
+        "debug_info" | "debug_abbrev" | "debug_str" | "debug_str_offsets" | "debug_addr" | "debug_line_str" | "debug_types" | "debug_ranges" | "debug_rnglists" | "debug_loc" | "debug_loclists" => true
         _ => false
     }
 }
@@ -116,9 +125,10 @@ pub fn read(image: elf.Image) -> Info {
         strings: section(image, ".debug_str"), offsets: section(image, ".debug_str_offsets"),
         addresses: section(image, ".debug_addr"), line_strings: section(image, ".debug_line_str"),
         ranges: section(image, ".debug_ranges"), range_lists: section(image, ".debug_rnglists"),
+        locations: section(image, ".debug_loc"), location_lists: section(image, ".debug_loclists"),
         big: image.big_endian,
     }
-    let info = decode(s, image.machine == .Arm32) { pc => image.is_code(pc) }
+    let info = decode(s, image.convention()) { pc => image.is_code(pc) }
     for s in image.debug_sections {
         if s.compressed && is_needed(s.name) { info.skip(.Compressed) }
         if s.name == ".debug_info" && !s.in_file { info.skip(.Damaged) }
@@ -255,6 +265,7 @@ priv fn Unit.resolve(u: Unit, target: u64, field: bool, mut why: Skipped) -> Opt
             0x13 => {
                 if e.declaration && pointers > 0 && identifier(e.name) {
                     t.name = "struct ${e.name}"
+                    t.indirect = e.id
                     break
                 }
                 let name = u.record_name(e)?
@@ -276,7 +287,7 @@ priv fn Unit.resolve(u: Unit, target: u64, field: bool, mut why: Skipped) -> Opt
             t.name.push("*")
             if k + 1 < pointers && constant & (1u64 << (pointers - k - 1)) != 0 { t.name.push(" const ") }
         }
-        if pointers > 1 { t.indirect = t.record; t.record = 0 }
+        if pointers > 1 && t.record != 0 { t.indirect = t.record; t.record = 0 }
     }
     .Some(t)
 }
@@ -312,7 +323,7 @@ priv fn Unit.source(u: Unit, i: u64, mut why: Skipped) -> Option<u64> {
 }
 
 /// Without a result, `why` says what is in the way.
-priv fn Unit.signature(u: Unit, i: u64, mut work: u64, mut why: Skipped) -> Option<Function> {
+priv fn Unit.signature(u: Unit, i: u64, c: abi.Convention, mut work: u64, mut why: Skipped) -> Option<Function> {
     why = .Reference
     let source = u.source(i, mut why)?
     let e = u.entries[source]
@@ -320,6 +331,30 @@ priv fn Unit.signature(u: Unit, i: u64, mut work: u64, mut why: Skipped) -> Opti
     why = .Types
     let result = u.resolve(e.target, false, mut why)?
     let params: Vec<Param> = []
+    let nocall = !u.entries[i].declaration && (e.nocall || u.entries[i].nocall)
+    let concrete: Map<u64, Location> = Map.new()
+    let compare = !u.entries[i].declaration && c.int_count != 0 && simple_slot(c, result)
+    if (nocall || compare) && i != source {
+        let at = i + 1
+        while at < u.entries[i].next {
+            if u.entries[at].tag == 0x05 {
+                let .Some(original) = u.source(at, mut why) else {
+                    if nocall { return .None }
+                    compare = false
+                    break
+                }
+                concrete.insert(original, u.entries[at].location)
+            }
+            at = u.entries[at].next
+        }
+    }
+    let has_constant = false
+    let is_unclear = false
+    let is_lost = false
+    let has_lost_pointer = false
+    let may_shift = false
+    let check_stack = i != source && u.entries[i].cfa_frame && (c.style == .SystemV || c.style == .Aapcs64)
+    let stack = StackSlots { free: [c.int_count, c.float_count] }
     let variadic = false
     let child = source + 1
     while child < e.next {
@@ -330,11 +365,30 @@ priv fn Unit.signature(u: Unit, i: u64, mut work: u64, mut why: Skipped) -> Opti
         child = u.entries[index].next
         match u.entries[index].tag {
             0x05 => {
-                let p = u.entries[u.source(index, mut why)?]
+                let original = u.source(index, mut why)?
+                let p = u.entries[original]
                 if variadic || (!identifier(p.name) && !(u.entries[i].declaration && p.name.is_empty())) { why = if p.named_elsewhere { .Elsewhere } else if variadic { .Types } else { .Names }; return .None }
                 let type_ = u.resolve(p.target, true, mut why)?
                 if type_.kind == .Void { return .None }
-                params.push(Param { name: p.name.clone(), type_ })
+                let entry: EntryPlace = .Default
+                if nocall || compare {
+                    let place: Location = if i == source { u.entries[index].location } else { concrete.get_cloned(original) ?? .Absent }
+                    if nocall {
+                        if place == .Constant { has_constant = true }
+                        if place == .Absent { is_lost = true; if type_.kind == .Pointer { has_lost_pointer = true } }
+                        entry = incoming(place, c)
+                    } else {
+                        // Clang can promote a pointer to zero or several integer slots.
+                        // GCC can specialize an abstract parameter to a constant.
+                        if !simple_slot(c, type_) { compare = false }
+                        if check_stack { note_slot(mut stack, type_, place) }
+                        if type_.kind == .Pointer || (i != source && place is .Absent | .Constant) { may_shift = true }
+                        if may_shift { entry = argument_register(place, c) }
+                    }
+                }
+                // Without a register at the entry, this parameter can be the reason for the mark, too.
+                if entry is .Default | .Omitted { is_unclear = true }
+                params.push(Param { name: p.name.clone(), type_, entry })
             }
             0x18 => {
                 if variadic || params.is_empty() { return .None }
@@ -344,7 +398,9 @@ priv fn Unit.signature(u: Unit, i: u64, mut work: u64, mut why: Skipped) -> Opti
         }
     }
     if e.target == 0 && params.is_empty() && !u.has_types { why = .Bare; return .None }
-    .Some(Function { name: e.name.clone(), result, params, variadic })
+    if nocall && !project_parameters(c, mut params, has_constant, is_lost, has_lost_pointer) { why = .Places; return .None }
+    if compare && may_shift && !variadic && (stack.shifted || !agrees(c, params, false)) { why = .Places; return .None }
+    .Some(Function { name: e.name.clone(), result, params, variadic, check_result: nocall && !has_constant && !is_unclear })
 }
 
 /// Imports use the calling convention, not a particular unit's spelling or DIE offsets.
@@ -365,7 +421,8 @@ priv fn Info.same_prototype(info: Info, a: Function, b: Function, mut work: u64)
     true
 }
 
-fn Unit.collect(u: Unit, thumb: bool, is_code: u64 -> bool, mut out: Info, mut conflicts: Set<str>, mut work: u64) {
+fn Unit.collect(u: Unit, c: abi.Convention, is_code: u64 -> bool, mut out: Info, mut conflicts: Set<str>, mut work: u64) {
+    let thumb = c.style == .Aapcs32
     // A declaration can refer forward to a record, including one passed by value.
     for i in 0..u.entries.len() {
         if u.entries[i].tag == 0x13 && u.record(i) is .Some(record) { out.records.insert(u.entries[i].id, record) }
@@ -378,7 +435,7 @@ fn Unit.collect(u: Unit, thumb: bool, is_code: u64 -> bool, mut out: Info, mut c
             // `f()` is not `f(void)`. Require an explicit prototype even when
             // there are no formal DIEs. A linkage override isn't a plain C name.
             if !e.prototyped || e.has_location || e.has_linkage_name || e.origin != 0 || conflicts.contains(e.name) { continue }
-            let .Some(f) = u.signature(i, mut work, mut why) else { continue }
+            let .Some(f) = u.signature(i, c, mut work, mut why) else { continue }
             if out.declarations.get_view(e.name) is .Some(old) {
                 if out.same_prototype(old, f, mut work) { continue }
             } else {
@@ -395,7 +452,7 @@ fn Unit.collect(u: Unit, thumb: bool, is_code: u64 -> bool, mut out: Info, mut c
             if at == std.u64.MAX { out.skip(.Reference) } else if is_code(start) && !out.functions.contains(start) { out.unread.insert(start, .Pieces) }
         }
         if pc == 0 || !is_code(pc) || out.functions.contains(pc) { continue }
-        if u.signature(i, mut work, mut why) is .Some(f) {
+        if u.signature(i, c, mut work, mut why) is .Some(f) {
             out.functions.insert(pc, f)
             let _ = out.names.remove(pc)
             let _ = out.unread.remove(pc)

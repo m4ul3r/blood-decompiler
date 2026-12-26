@@ -30,6 +30,8 @@ pub struct Printer {
     pub layouts: Map<u64, RecordLayout>
     pub records: view Map<u64, dwarf.Record>
     pub argument_addresses: Map<u64, str>
+    /// Input nodes that are unmodified words of a named `long double`.
+    priv extended_inputs: Map<u32, u64> = Map.new()
     pub names: Vec<str>
     /// Variables that some expression reads.
     pub used: Vec<bool>
@@ -42,6 +44,8 @@ pub struct Printer {
     pub quads: Vec<bool>
     /// See `abi.Signature.place`. The function has a variable `result` of that size then.
     pub place: u64
+    /// Preserve x8 through a single untyped call without changing the function's return type.
+    forwards_place: bool = false
     /// The function takes variable arguments, and `rest` stands for them.
     pub is_variadic: bool
     /// The expression being printed counts from an address down. See `Printer.counts_down`.
@@ -76,6 +80,8 @@ pub struct Printer {
     pub hints: view Prototypes
     /// Functions and globals the output mentions, with their declarations.
     pub externs: Map<str, str>
+    /// Declarations needed even in `decompile` to say how a call passes its arguments.
+    register_callees: Vec<str> = []
     /// The variables among them.
     pub data: Map<u64, Global>
     /// Helper functions the output calls.
@@ -101,6 +107,11 @@ pub struct Printer {
     noted: Set<diagnostic.Problem> = Set.new()
     /// The addresses of the calls that have a note about their result, in whatever words.
     doubtful: Set<u64> = Set.new()
+    /// The addresses in the code that it has come across, and whether they hold constants. See `World.is_among_code`, which
+    /// looks at a whole function: a register can have the same address in every case of a `switch`.
+    among_code: Map<u64, bool> = Map.new()
+    /// Those that are inside a function, and need no other note.
+    inside: Set<u64> = Set.new()
 }
 
 priv const NAME: u8 = 16
@@ -253,6 +264,14 @@ priv fn Printer.jumps_to(p: Printer, at: u64) -> bool {
     false
 }
 
+/// The same as for `w`, but only works it out once for each address.
+priv fn Printer.is_among_code(mut p: Printer, w: lift.World, at: u64) -> bool {
+    if p.among_code.get_cloned(at) is .Some(known) { return known }
+    let is_constant = w.is_among_code(at)
+    p.among_code.insert(at, is_constant)
+    is_constant
+}
+
 /// The address of something in the image: a string, a function or a variable.
 pub fn Printer.address_of(mut p: Printer, w: lift.World, at: u64) -> Expr {
     let outside: Option<u64> = .None
@@ -265,10 +284,10 @@ pub fn Printer.address_of(mut p: Printer, w: lift.World, at: u64) -> Expr {
         let shown = if distance < 0 { "- ${(0i64).wrapping_sub(distance).to_u64()}" } else { "+ $distance" }
         return plain("(uint8_t *)${base.at(UNARY)} $shown", p.pointer(.Uint, 8), PLUS)
     }
-    let is_constant = w.is_among_code(at)
+    let is_constant = p.is_among_code(w, at)
     if !is_constant && w.image.is_code(at) && w.image.function_at(at) is .Some(f) && f.addr != at {
         // C has no address for this, but any number does to tell such places apart.
-        if !p.jumps_to(at) { p.note(.IncompleteAnalysis, at, "this uses the address of the code at 0x${elf.hex(at)}, which is inside a function") }
+        if p.inside.insert(at) && !p.jumps_to(at) { p.note(.IncompleteAnalysis, at, "this uses the address of the code at 0x${elf.hex(at)}, which is inside a function") }
         return plain("0x${elf.hex(at)}${if p.f.word == 64 { "LL" } else { "" }}", p.word(), NAME)
     }
     if !is_constant && w.is_function(at) {
@@ -279,7 +298,8 @@ pub fn Printer.address_of(mut p: Printer, w: lift.World, at: u64) -> Expr {
             p.externs.insert(name.clone(), "extern void $name(void) __asm__(\"${w.symbol(at)}\");")
             return plain(name, p.pointer(.Void, 0), NAME)
         }
-        p.declare_function(w, at, name, p.word())
+        // Another function may call it, and there is one declaration for the whole file.
+        p.declare_function(w, at, name, p.agreed_result(w, at))
         p.pointed_at.insert("$name")
         return Expr { record: "()", ..plain(name, p.pointer(.Void, 0), NAME) }
     }
@@ -334,23 +354,9 @@ pub fn link_name(w: lift.World, at: u64, name: str) -> str {
     if symbol == name { "" } else { " __asm__(\"$symbol\")" }
 }
 
-/// Functions that can return a second time, and then find what the code did in between. GCC knows them by name. Clang
-/// only does without `-fno-builtin`, and otherwise puts two variables in one place although both are still needed.
-priv const RETURNS_TWICE: [str; 11] = [
-    "setjmp", "_setjmp", "__setjmp", "sigsetjmp", "_sigsetjmp", "__sigsetjmp", "__sigsetjmp_cancel", "savectx", "vfork", "__vfork", "getcontext",
-]
-
-priv fn returns_twice(w: lift.World, at: u64) -> bool {
-    let .Some(name) = w.name_of(at) else { return false }
-    // In static programs, the name can have a version.
-    let plain = name[..name.find("@") ?? name.len()]
-    for known in RETURNS_TWICE { if plain == known { return true } }
-    false
-}
-
 /// Declares a function that the output calls or takes the address of.
 ///
-/// `result` is the type to declare when the signature is not known.
+/// `result` is the type to declare when the signature is not known. Without one, that is a word.
 pub fn Printer.declare_function(mut p: Printer, w: lift.World, at: u64, name: str, result: Type) {
     if !p.is_exact && w.aggregates.get_view(at) is .Some(agg) {
         let header = header_named(agg.source, name)
@@ -363,15 +369,31 @@ pub fn Printer.declare_function(mut p: Printer, w: lift.World, at: u64, name: st
         return
     }
     let params = ""
-    let known = result
-    let shown = result.declare("")
+    let known = if result == VOID { p.word() } else { result }
+    let convention = ""
+    let shown = known.declare("")
     if w.signature(at) is .Some(s) {
+        if s.registers != 0 && (!p.is_exact || !w.printed.contains(at)) {
+            let attribute = register_attribute(w, at, s)
+            if attribute.is_empty() {
+                let layout = register_comment(w, s)
+                convention = " /* $layout */"
+                if !w.printed.contains(at) {
+                    p.note(.Arguments, at, "$name has $layout, but this declaration passes them on the stack")
+                }
+            } else if !p.hints.fragment_entry(w, at) { convention = " $attribute" }
+            if !p.is_exact && !w.fragments && !p.externs.contains(name) { p.register_callees.push(name.clone()) }
+        }
         if s.place > 0 && !p.is_exact { p.helpers.insert("bytes${s.place}") }
         let index: u64 = 0
+        let layout: Option<view Vec<ExtendedWord>> = if p.hints.extended_target(w, at) is .Some(addr) { p.hints.extended.get_view(addr) } else { .None }
         for position in 0..s.params.len() {
             let k = s.params[position]
             if position == 0 && s.has_place_first(p.convention) { index += 1; continue }
+            let part = extended_word(layout, position)
+            if part == .Rest || part == .Unused { index += 1; continue }
             if params.len() > 0 { params.push(", ") }
+            if part == .First { params.push("long double"); index += 1; continue }
             let t = p.hints.parameter(at, position, if p.convention.style == .Windows { position } else { index }, p.f.word, type_of_kind(k, p.f.word))
             params.push(if p.hints.main == .Some(at) { main_parameter(position).clone() } else { t.name() })
             if !k.is_float() { index += 1 }
@@ -386,8 +408,8 @@ pub fn Printer.declare_function(mut p: Printer, w: lift.World, at: u64, name: st
     }
     if known.helper().len() > 0 { p.helpers.insert(known.helper()) }
     let weak = if w.image.extern_at(at) is .Some(e) && e.is_weak { " __attribute__((weak))" } else { "" }
-    let twice = if (p.is_exact || w.fragments) && returns_twice(w, at) { " __attribute__((returns_twice))" } else { "" }
-    let line = "extern $shown$name($params)${link_name(w, at, name)}$weak$twice;"
+    let twice = if (p.is_exact || w.fragments) && w.returns_twice(at) { " __attribute__((returns_twice))" } else { "" }
+    let line = "extern $shown$name($params)${link_name(w, at, name)}$weak$twice$convention;"
     p.externs.insert("$name", if p.is_exact { settle_pointers(line, true) } else { line })
 }
 
@@ -459,9 +481,12 @@ pub fn Printer.written(mut p: Printer, w: lift.World, id: u32, hint: Type) -> Ex
         .Const | .Address => p.constant(w, n, hint)
         .Input => plain("in_${n.imm}", int_type(n.bits), NAME)
         .Undef | .Unknown => {
-            if n.left_by() is .Some((_, call)) {
+            if n.left_by() is .Some((r, call)) {
                 let at = p.f.calls[call].addr
-                if !p.doubtful.contains(at) { p.note(.AmbiguousResult, at, "a caller reads a register that the call leaves undefined", false) }
+                if p.f.calls[call].callee is .Direct(to) && w.found.get_view(to) is .Some(s) && r < lift.FLAGS && (s.clobbered >> r) & 1 != 0 {
+                    let name = input_name(p.convention, [], r)
+                    p.note(.AmbiguousResult, at, "this reads $name after the call to `${w.label(to)}` at 0x${elf.hex(at)}, which may not restore it; the value is unknown")
+                } else if !p.doubtful.contains(at) { p.note(.AmbiguousResult, at, "a caller reads a register that the call leaves undefined", false) }
             } else {
                 p.note(.IncompleteAnalysis, p.f.blocks[0].addr, "an undefined value is used", false)
             }
@@ -705,6 +730,7 @@ pub fn Printer.written(mut p: Printer, w: lift.World, id: u32, hint: Type) -> Ex
             plain("${name}_f${n.bits}(${a.text})", float_type(n.bits), NAME)
         }
         .FloatWords => {
+            if n.bits == 128 && p.f.input_number(n.a, n.b) is .Some(k) && k < p.quads.len() && p.quads[k] { return plain("q${k + 1}", float_type(128), NAME) }
             let what = if n.bits == 128 { "float128_of" } else { "long_double_of" }
             p.helpers.insert("$what")
             let low = p.integer(w, n.a, uint_type(64)).trimmed()
@@ -1033,7 +1059,7 @@ pub fn Printer.constant_as(mut p: Printer, w: lift.World, id: u32, t: Type) -> E
 /// address in between, as on ARM64, that is also where the local variables end.
 priv fn Printer.counts_down(p: Printer, base: u32, index: u32) -> bool {
     let n = p.f.node(base)
-    p.is_variadic && n.op == .Frame && n.imm == 0 && index != ir.NONE && lift.counts_from_below(p.f, index)
+    p.is_variadic && n.op == .Frame && n.imm == 0 && index != ir.NONE && (lift.counts_from_below(p.f, index) || lift.counts_from_end(p.f, lift.list_offsets(p.convention, p.f), index))
 }
 
 /// The stack address `offset` bytes from the entry stack pointer.
@@ -1146,6 +1172,7 @@ pub fn Printer.object_name(p: Printer, k: u64) -> str {
 
 /// Memory at address `id`, as something of type `t` that can be read or assigned.
 pub fn Printer.memory(mut p: Printer, w: lift.World, id: u32, t: Type) -> Expr {
+    if p.is_exact && t == float_type(80) && p.extended_access(id) is .Some(label) { return plain(label, t, NAME) }
     // Unmapped fixed addresses on Cortex-M can be peripheral registers.
     if device_base(w, p.f, id) is .Some((at, index)) {
         let base = "0x${elf.hex(at)}u"
@@ -1294,23 +1321,34 @@ pub fn part_of_four(text: str, k: u64, bits: u8) -> Expr {
     if k % 2 == 0 { plain("(int32_t)$half", int_type(32), UNARY) } else { plain("(int32_t)($half >> 32)", int_type(32), UNARY) }
 }
 
+/// Whether assembly can have `name` as it is. C has no letters for some of that.
+priv fn is_plain_symbol(name: str) -> bool {
+    let letters: [u8] = name
+    for c in letters { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$') { return false } }
+    true
+}
+
 /// How far a thread-local variable is from the thread pointer, which only the linker knows.
 priv fn Printer.thread_offset(mut p: Printer, w: lift.World, slot: elf.ThreadSlot) -> Expr {
     p.helpers.insert("thread_offset")
     if w.image.defines_for_threads(slot.name) { p.helpers.insert("threads") }
-    let start = plain("thread_offset(\"${if slot.name.len() == 0 { "thread_data" } else { lift.identifier(slot.name) }}\")", p.word(), NAME)
+    let start = plain("thread_offset(\"${if slot.name.len() == 0 { "thread_data" } else if is_plain_symbol(slot.name) { slot.name } else { lift.identifier(slot.name) }}\")", p.word(), NAME)
     if slot.is_negative { return if slot.offset == 0 { plain("-${start.text}", p.word(), UNARY) } else { plain("${slot.offset} - ${start.text}", p.word(), PLUS) } }
     if slot.offset == 0 { return start }
     plain("${start.text} + ${slot.offset}", p.word(), PLUS)
 }
 
+/// Whether this is the function of the C library that finds a thread-local variable. The one with three underscores is for i386.
+pub fn finds_thread_variable(name: str) -> bool { name == "__tls_get_addr" || name == "___tls_get_addr" }
+
 /// The thread-local variable that `__tls_get_addr` finds for the pair of slots at `at`.
 priv fn Printer.thread_variable(mut p: Printer, w: lift.World, at: u64, slot: elf.ThreadSlot) -> Expr {
     let size = p.convention.bytes()
-    let offset = w.word_at(at + size) ?? 0
-    let name = if slot.name.len() == 0 { "thread_data" } else { lift.identifier(slot.name) }
+    let offset = (w.word_at(at + size) ?? 0).wrapping_add(slot.offset)
+    let name = if slot.name.len() == 0 { "thread_data" } else { w.thread_label(slot.name) }
     if w.image.defines_for_threads(slot.name) { p.helpers.insert("threads") }
-    p.externs.insert("$name", "extern __thread uint8_t $name[];")
+    let link = if w.fragments || slot.name.len() == 0 || slot.name == name { "" } else { " __asm__(\"${slot.name}\")" }
+    p.externs.insert("$name", "extern __thread uint8_t $name[]$link;")
     plain("(${p.word().name()})&$name[$offset]", p.word(), UNARY)
 }
 
@@ -1353,15 +1391,17 @@ priv fn Printer.sized(mut p: Printer, e: Expr, bits: u8) -> Expr {
     e.clone()
 }
 
+/// What the function at `to` returns in its declaration, which all callers have to agree on. `VOID` if none uses it.
+priv fn Printer.agreed_result(p: Printer, w: lift.World, to: u64) -> Type {
+    if w.signature(to) is .Some(s) && s.four { return FOUR_WORDS }
+    let .Some(shape) = w.result_at(to) else { return VOID }
+    let t = type_of_shape(shape.kind, shape.pair, std.num.max(shape.numbers, 2).to_u32(), shape.real, p.convention)
+    if shape.pair || shape.real != .Void { t } else { p.hints.result(to, p.f.word, t) }
+}
+
 /// What a call without a known signature returns, going by which register is read afterwards.
 pub fn Printer.guessed_result(p: Printer, w: lift.World, id: u32) -> Type {
-    if p.f.calls[p.f.nodes[id].imm].callee is .Direct(to) {
-        // All callers have to agree on one declaration.
-        if w.signature(to) is .Some(s) && s.four { return FOUR_WORDS }
-        let .Some(shape) = w.result_at(to) else { return VOID }
-        let t = type_of_shape(shape.kind, shape.pair, std.num.max(shape.numbers, 2).to_u32(), shape.real, p.convention)
-        return if shape.pair || shape.real != .Void { t } else { p.hints.result(to, p.f.word, t) }
-    }
+    if p.f.calls[p.f.nodes[id].imm].callee is .Direct(to) { return p.agreed_result(w, to) }
     // Those helpers are functions of ours, which return a structure on each machine.
     if p.returns_pair(w, id) { return if p.f.calls[p.f.nodes[id].imm].callee is .Helper(_) { PAIR } else { pair_type(p.f.word) } }
     // What is on the register stack of the x87 unit has to come off again, even if nothing uses it.
@@ -1386,6 +1426,51 @@ fn Printer.extra_arguments(mut p: Printer, w: lift.World, to: u64, s: abi.Signat
     out
 }
 
+/// One structure with everything that the call `index` has on the stack, and its type. That starts with word `next` and number `floats`
+/// of its arguments. There is none if some of it `is_named` by the callee.
+priv fn Printer.aligned_words(mut p: Printer, w: lift.World, index: u64, next: u64, floats: u64, is_named: bool) -> Option<(str, str)> {
+    if is_named { return .None }
+    let unit = p.f.calls[index].stack_unit
+    let (word, number) = (next, floats)
+    // The words since the last `long double`, which is a member of its own.
+    let run: Vec<str> = []
+    let count: u64 = 0
+    let name = "struct aligned${unit}"
+    let members = ""
+    let values: Vec<str> = []
+    let on_stack = p.f.calls[index].on_stack.clone()
+    for k in 0..=on_stack.len() {
+        let whole = ir.NONE
+        if k < on_stack.len() {
+            let parts: Vec<u32> = []
+            if on_stack[k] {
+                whole = p.f.resolve(p.f.calls[index].floats[number])
+                number += 1
+                let n = p.f.nodes[whole]
+                if n.op == .FloatWords { parts = [n.a, n.b] } else if n.bits != 80 { return .None }
+            } else { parts = [p.f.calls[index].args[word]]; word += 1 }
+            for id in parts { run.push("${p.integer(w, id, int_type(64)).trimmed().at(CHOICE)}"); count += 1 }
+            if !parts.is_empty() { continue }
+        }
+        if !run.is_empty() {
+            name.push("_words${run.len()}")
+            members.push(" int64_t word${if members.is_empty() { "" } else { "$count" }}[${run.len()}];")
+            values.push("{${std.text.join(run, ", ")}}")
+            run = []
+        }
+        if whole != ir.NONE {
+            name.push("_long")
+            // C leaves out a word before it as well where that is needed.
+            count += count % 2
+            members.push(" long double number$count;")
+            values.push("${p.floating(w, whole, 80).at(CHOICE)}")
+            count += 2
+        }
+    }
+    p.externs.insert(name.clone(), "$name {$members } __attribute__((aligned($unit)));")
+    .Some(("($name){${std.text.join(values, ", ")}}", name))
+}
+
 /// A call, with its arguments converted to what the callee takes.
 pub fn Printer.call(mut p: Printer, w: lift.World, id: u32) -> Expr {
     let call = p.f.nodes[id].imm
@@ -1399,14 +1484,16 @@ pub fn Printer.call(mut p: Printer, w: lift.World, id: u32) -> Expr {
     match p.f.calls[call].callee {
         .Direct(to) => {
             name = w.label(to)
-            if name == "__tls_get_addr" && p.f.calls[call].args.len() > 0 && p.f.as_fixed(p.f.calls[call].args[0]) is .Some(at) && w.image.relocations.threads.get_view(at) is .Some(slot) && slot.is_pair { return p.thread_variable(w, at, slot) }
-            p.declare_function(w, to, name, if result == VOID { p.word() } else { result })
+            if finds_thread_variable(name) && p.f.calls[call].args.len() > 0 && p.f.as_fixed(p.f.calls[call].args[0]) is .Some(at) && w.image.relocations.threads.get_view(at) is .Some(slot) && slot.is_pair { return p.thread_variable(w, at, slot) }
+            p.declare_function(w, to, name, result)
             if w.aggregates.get_view(to) is .Some(agg) && p.aggregate_call(w, agg, name, call) is .Some(e) { return e }
             known = w.signature(to)
         }
         .Pointer(target) => {
             name = p.value(w, target, p.pointer(.Void, 0)).at(UNARY)
             is_pointer = true
+            // Keep the same order of mixed integer and floating slots that the lifter used for a known formatter.
+            if p.convention.style == .Windows && w.shape_of(p.f, p.f.calls[call].callee) is .Some(s) && s.registers == 0 && (s.format > 0 || s.forwards_rest) { known = .Some(s) }
         }
         .Helper(at) => {
             name = "${p.f.asms[at]}"
@@ -1421,6 +1508,7 @@ pub fn Printer.call(mut p: Printer, w: lift.World, id: u32) -> Expr {
     if result == float_type(80) { result = float_type(p.convention.extended) }
     let extra = if known is .Some(s) { w.format_kinds(s, p.f, p.f.calls[call]) ?? [] } else { [] }
     if known is .Some(s) && s.result == .Void && is_used { p.note(.AmbiguousResult, p.f.calls[call].addr, "$name does not seem to return anything, but a caller uses its result") }
+    if p.f.calls[call].callee is .Direct(to) && w.resuming.contains(w.image.target_of(to)) { p.note(.AmbiguousResult, p.f.calls[call].addr, "$name goes on in a saved context and may never come back here: what follows the call may not belong to it") }
     let written: Vec<str> = []
     let types: Vec<str> = []
     let floats: u64 = 0
@@ -1431,20 +1519,36 @@ pub fn Printer.call(mut p: Printer, w: lift.World, id: u32) -> Expr {
     // How many words of 32 bits those on the stack take up.
     let words: u64 = 0
     let in_registers = args + vector - std.num.min(args + vector, p.f.calls[call].on_stack.len())
+    let projected = if p.f.calls[call].callee is .Direct(to) { p.hints.extended_target(w, to) } else { Option<u64>.None }
     // Follow the prototype's order, then the variadic arguments. Without either, those on the stack
     // come last, in the order they have there.
     let skipped: u64 = 0
+    let named = if known is .Some(s) { s.params.len() } else { 0 }
     for k in 0..args + vector {
         if skipped > 0 { skipped -= 1; continue }
+        // With one structure that has all the words on the stack, a compiler puts them at a multiple of the same number.
+        let unit = p.f.calls[call].stack_unit
+        if unit > 0 && k == in_registers {
+            if p.aligned_words(w, call, next, floats, named > k) is .Some((value, type_)) {
+                written.push(value)
+                types.push(type_)
+                skipped = args + vector
+                floats = vector
+                next = args
+                continue
+            }
+            p.note(.Arguments, p.f.calls[call].addr, "the callee of the call at 0x${elf.hex(p.f.calls[call].addr)} may look for an argument at a multiple of $unit, and here none of them is sure to be at one")
+        }
         // Under O32, numbers in registers of their own are the first arguments.
         let on_stack: view Vec<bool> = p.f.calls[call].on_stack
         let parameter = argument_kind(known, extra, k)
-        let is_float = if parameter is .Some(t) { t.is_float() } else if p.convention.is_o32() { floats < vector } else if on_stack.len() > 0 && k >= in_registers { on_stack[k - in_registers] } else {
+        let is_float = if parameter is .Some(t) { t.is_float() } else if k < p.f.calls[call].places.len() { p.f.calls[call].places[k] } else if p.convention.is_o32() { floats < vector } else if on_stack.len() > 0 && k >= in_registers { on_stack[k - in_registers] } else {
             next >= args || (on_stack.len() > 0 && next >= p.convention.int_count)
         }
         // Words that the registers have room for only stay on the stack as part of a large structure.
+        // A whole number after the last ARM64 vector register is a scalar instead.
         let group: u64 = 0
-        if is_float && parameter.is_none() { while floats + group < vector && k + group >= in_registers && k + group - in_registers < on_stack.len() && on_stack[k + group - in_registers] && p.f.node(p.f.calls[call].floats[floats + group]).op == .FloatWords { group += 1 } }
+        if is_float && parameter.is_none() && p.convention.extended != 128 { while floats + group < vector && k + group >= in_registers && k + group - in_registers < on_stack.len() && on_stack[k + group - in_registers] && p.f.node(p.f.calls[call].floats[floats + group]).op == .FloatWords { group += 1 } }
         if group > 1 || (group == 1 && k + 1 == args + vector) {
             let values: Vec<str> = []
             for more in 0..group {
@@ -1471,6 +1575,16 @@ pub fn Printer.call(mut p: Printer, w: lift.World, id: u32) -> Expr {
         if next >= args { continue }
         let arg = p.f.calls[call].args[next]
         let kind = next_word(known, extra, mut position)
+        let part = if projected is .Some(to) { extended_word(p.hints.extended.get_view(to), k) } else { ExtendedWord.Ordinary }
+        if part != .Ordinary {
+            if part == .First {
+                written.push(p.extended_argument(w, call, next))
+                types.push("long double")
+                words += 3
+            }
+            next += 1
+            continue
+        }
         let bits = p.f.node(arg).bits
         let t = if kind is .Some(word) { type_of_kind(word, p.f.word) } else { int_type(bits) }
         let port = if p.convention.style == .Windows { k } else { next }
@@ -1537,14 +1651,22 @@ pub fn Printer.call(mut p: Printer, w: lift.World, id: u32) -> Expr {
         written = written.slice(1, written.len())
     }
     let is_placed = p.is_exact && place != ir.NONE
-    if is_placed {
-        name = "PLACED($name, ${p.value(w, place, p.pointer(.Uint, 8)).at(CHOICE)})"
+    if is_placed || p.forwards_place {
+        let address = if is_placed { p.value(w, place, p.pointer(.Uint, 8)).at(CHOICE) } else { "placed.at" }
+        name = "PLACED($name, $address)"
         is_pointer = true
         if known is .Some(s) && s.place > 0 { result = VOID }
         place = ir.NONE
         p.helpers.insert("places")
     }
     let is_guarded = p.is_exact && p.f.calls[call].guard != ir.NONE
+    // A type with all parameters does not say how many registers for numbers there are, but a list can depend on that.
+    if known is .None && p.f.calls[call].vectors is .Some(n) && vector > 0 && types.len() > 0 {
+        let first: u64 = 0
+        while first < vector && p.f.node(p.f.calls[call].floats[first]).bits != 32 { first += 1 }
+        if first == vector { types.truncate(1); types.push("...") }
+            else if first >= n { p.note(.Arguments, p.f.calls[call].addr, "$name may take a list of arguments, and then it does not get all of them here") }
+    }
     if is_guarded {
         // More words than there are do no harm.
         let c = p.convention
@@ -1554,27 +1676,33 @@ pub fn Printer.call(mut p: Printer, w: lift.World, id: u32) -> Expr {
         if vector > c.float_count { words += vector - c.float_count }
         for v in p.f.calls[call].floats { if p.f.node(v).bits > 64 { words += 3 } }
         // The number of vector registers goes along only if the type says that there can be more arguments.
-        if known is .Some(s) && p.f.calls[call].callee is .Direct(_) && (s.format > 0 || s.open) && s.params.len() > 0 && s.params.len() <= types.len() {
-            types.truncate(s.params.len())
-            types.push("...")
+        if known is .Some(s) && p.f.calls[call].callee is .Direct(_) && (s.format > 0 || s.open) {
+            let named = s.params.len()
+            if projected is .Some(to) && p.hints.extended.get_view(to) is .Some(layout) {
+                for part in layout.view_of() { if part == .Rest || part == .Unused { named -= 1 } }
+            }
+            if named > 0 && named <= types.len() { types.truncate(named); types.push("...") }
         }
         name = "GUARD(${p.f.calls[call].guard}, $name, $words)"
         is_pointer = true
         p.guards.insert(p.f.calls[call].guard)
         p.helpers.insert("exceptions")
     }
-    // On x86-64, whoever calls a function with a list of arguments says how many registers for numbers it uses. Without any, that
-    // would be none, although some may have been missed. Then it is better not to say anything.
-    if vector > 0 && p.f.calls[call].callee is .Pointer(_) && p.convention.style == .SystemV && w.shape_of(p.f, p.f.calls[call].callee) is .Some(s) && s.open && s.params.len() > 0 && s.params.len() <= types.len() && types[types.len() - 1] != "..." {
-        types.truncate(s.params.len())
-        types.push("...")
+    // With floating variadic arguments, x86-64 passes a register count on System V and copies into general registers
+    // on Windows. A fixed prototype through a pointer would do neither.
+    if vector > 0 && p.f.calls[call].callee is .Pointer(_) {
+        let sig = if p.convention.style == .SystemV { w.shape_of(p.f, p.f.calls[call].callee) } else { known }
+        if sig is .Some(s) && (s.open || s.format > 0) && s.params.len() > 0 && s.params.len() <= types.len() && types[types.len() - 1] != "..." {
+            types.truncate(s.params.len())
+            types.push("...")
+        }
     }
     // What takes arguments off the stack does not do what C expects of a function with these parameters. The code that
     // catches exceptions puts the stack pointer back itself. Where the original does not tell, a unit is ready for both.
     // Elsewhere, that is for functions that get an address on the stack first, or the one that this one has for its own result.
     let may_pop = p.f.calls[call].may_pop && (p.is_exact || (args > 0 && (p.f.node(p.f.calls[call].args[0]).op == .Frame || w.takes_place(p.f.blocks[0].addr))))
     let pops = (p.is_exact || p.fragments) && !is_guarded && (p.f.calls[call].removed == 4 || may_pop) && place == ir.NONE && w.image.format != .Pe
-    if p.f.calls[call].callee is .Direct(to) && (w.printed.contains(to) || (known is .Some(s) && s.registers != 0)) { pops = false }
+    if p.f.calls[call].callee is .Direct(to) && ((w.printed.contains(to) && w.jump_of(to) is .None) || (known is .Some(s) && s.registers != 0)) { pops = false }
     if pops {
         p.helpers.insert("popping_call")
         let all_types: Vec<str> = ["void *", "int"]

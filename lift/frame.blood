@@ -161,7 +161,7 @@ pub fn World.survey(w: World, g: cfg.Graph) -> Survey {
             for o in i.operands { if is_wide(o) { s.is_wide = true } }
             if w.tables.name(i.name) != "call" { continue }
             if i.operands[0] is .Target(stub) {
-                if w.tables.is_i386 && stub == i.end() { continue }
+                if w.tables.is_i386 && i.asks_address() { continue }
                 let to = w.code_behind(w.image.target_of(stub))
                 if seen.insert(to) { s.callees.push(to) }
             } else { s.is_open = true }
@@ -459,11 +459,11 @@ pub fn frame_offsets(w: World, g: cfg.Graph) -> Vec<[i64; 32]> {
     while (try work.pop()).ok() is .Some(b) {
         let state = out[b.to_u64() + 1]
         step_through(w, g.blocks[b], mut state)
-        if g.blocks[b].start >= cfg.HANDLERS {
+        if cfg.is_handler(g.blocks[b].start) {
             state[w.convention.result] = UNKNOWN
             state[w.convention.high] = UNKNOWN
             let sp = w.convention.stack_pointer
-            if state[sp] != UNKNOWN { state[sp] += (g.blocks[b].start - cfg.HANDLERS).to_i64() / cfg.DROPPED.to_i64() }
+            if state[sp] != UNKNOWN { state[sp] += ((g.blocks[b].start - cfg.HANDLERS) / cfg.DROPPED).to_i64() }
         }
         for to in g.blocks[b].exit.targets() {
             let .Some(next) = g.index.get_cloned(to) else { continue }
@@ -492,6 +492,94 @@ priv fn whole_reg(t: x86.Tables, o: x86.Operand) -> Option<u64> {
     if o is .Reg(r) && r.class == .Gpr && r.size == (if t.is_i386 { 4 } else { 8 }) { .Some(r.num.to_u64()) } else { .None }
 }
 
+/// The block that steps down and stores, for either position of a fill loop's comparison.
+priv fn fill_body(g: cfg.Graph, head: u32) -> Option<u32> {
+    let b: view cfg.Block = g.blocks[head]
+    let .Branch { cc, taken, next } = b.exit else { return .None }
+    if cc == 5 && taken == b.start && b.insns.len() == 4 { return .Some(head) }
+    if cc != 4 || b.insns.len() != 2 { return .None }
+    let body = g.index.get_cloned(next)?
+    if g.blocks[body].insns.len() != 3 || !(g.blocks[body].exit is .Jump(back) && back == b.start) { return .None }
+    .Some(body)
+}
+
+/// When a branch can skip a stack fill, give the entrance its own block. The allocation
+/// belongs only on that edge: the other one may have a negative size or use the old stack.
+priv fn split_fill_entries(t: x86.Tables, mut g: cfg.Graph) {
+    for n in 0..g.blocks.len() {
+        let .Branch { cc, taken, next } = g.blocks[n].exit else { continue }
+        if taken == next { continue }
+        for to in [next, taken] {
+            let .Some(head) = g.index.get_cloned(to) else { continue }
+            let .Some(stores) = fill_body(g, head) else { continue }
+            if stores.to_u64() == n { continue }
+            let step = g.blocks[stores].insns[0]
+            if t.name(step.name) != "sub" || gpr64(step.operands[0]) != .Some(4) { continue }
+            // A byte inside the step cannot itself be a block unless code overlaps there.
+            let entry = step.addr + 1
+            if g.index.contains(entry) { continue }
+            g.index.insert(entry, g.blocks.len().to_u32())
+            g.blocks.push(cfg.Block { start: entry, insns: [], words: [], narrow: [], exit: .Next(to) })
+            g.blocks[n].exit = if to == next { .Branch { cc, taken, next: entry } } else { .Branch { cc, taken: entry, next } }
+            break
+        }
+    }
+}
+
+/// A loop that makes room for an array one element at a time needs one allocation, not one per turn:
+/// the C stack does not put successive allocations next to each other. At the only entrance, reserve
+/// the whole array. Keep the loop, walking a cursor down it, and leave both registers at its start.
+/// `fills` gives the comparison flags for each loop header and marks a separate store block with NONE.
+fn Lifter.stack_fill(mut l: Lifter, t: x86.Tables, g: cfg.Graph, to: u64, mut fills: Map<u32, u32>) {
+    let .Some(n) = g.index.get_cloned(to) else { return }
+    let head: view cfg.Block = g.blocks[n]
+    let .Some(body) = fill_body(g, n) else { return }
+    let first = body != n
+    if first {
+        let incoming: view Vec<u32> = l.f.blocks[body + 1].preds
+        if incoming.len() != 1 || incoming[0] != n + 1 { return }
+    }
+    let preds: view Vec<u32> = l.f.blocks[n + 1].preds
+    if preds.len() != 2 || !preds.contains(l.block) || !preds.contains(body + 1) || l.block == body + 1 { return }
+    let enters_first = preds[0] == l.block
+    let step = g.blocks[body].insns[0]
+    let store = g.blocks[body].insns[1]
+    let cmp = head.insns[head.insns.len() - 2]
+    for i in [step, store, cmp] { if i.lock || i.evex.is_some() || i.count != 2 { return } }
+    if t.name(step.name) != "sub" || gpr64(step.operands[0]) != .Some(4) || t.name(store.name) != "mov" || t.name(cmp.name) != "cmp" { return }
+    let .Mem(m) = store.operands[0] else { return }
+    if m.base != x86.RSP || m.index != x86.NO_REG || m.seg != x86.SEG_NONE || m.addr32 || m.addr16 || m.disp != 0 { return }
+    let .Imm { value, .. } = store.operands[1] else { return }
+    if !(step.operands[1] is .Imm { value: by, .. } && by == m.size.to_i64()) { return }
+    let left = cmp.operands[0] == step.operands[0]
+    if !left && cmp.operands[1] != step.operands[0] { return }
+    let .Some(reg) = gpr64(if left { cmp.operands[1] } else { cmp.operands[0] }) else { return }
+    if reg == 4 || reg >= x86.FIRST_NEW.to_u64() { return }
+    let sp = l.convention.stack_pointer
+    let before = l.read_in(l.block, sp)
+    let limit = l.read_in(l.block, reg.to_u32())
+    let end = l.f.node(limit)
+    if l.f.node(before).op != .Frame || end.op != .Sub || l.f.resolve(end.a) != before { return }
+    let size = l.f.resolve(end.b)
+    if l.f.possible_bits(size, 4) & (m.size.to_u64() - 1) != 0 { return }
+    for id in l.f.parts_of(size) { if id == limit || l.f.nodes[id].op == .Frame { return } }
+    l.write(sp, limit)
+    l.grow_stack(before, step.addr)
+    let array = l.read(sp)
+    let top = l.f.bin(.Add, 64, array, size)
+    let cursor = l.f.phi(n + 1, reg.to_u32(), 64)
+    let stride = l.f.constant(64, m.size.to_u64())
+    let lower = l.f.bin(.Sub, 64, cursor, stride)
+    let p = l.f.node(cursor).imm
+    l.f.phis[p].args = if enters_first { [top, lower] } else { [lower, top] }
+    let item = l.f.constant(m.size * 8, value.to_u64())
+    l.f.blocks[body + 1].stmts.push(.Store { addr: lower, value: item })
+    let compared = if first { cursor } else { lower }
+    let flags = if left { l.f.flags_sub(compared, array, ir.NONE) } else { l.f.flags_sub(array, compared, ir.NONE) }
+    fills.insert(n + 1, flags)
+    if first { fills.insert(body + 1, ir.NONE) }
+}
+
 /// Whether `touch` only makes sure that the page which `step` went down by is there. GCC does that with `or`, Clang and
 /// Rust store a zero, which does not clear an array either: the rest of the page stays as it is.
 priv fn probes_page(t: x86.Tables, step: x86.Insn, touch: x86.Insn) -> bool {
@@ -501,6 +589,90 @@ priv fn probes_page(t: x86.Tables, step: x86.Insn, touch: x86.Insn) -> bool {
     let .Mem(m) = touch.operands[0] else { return false }
     m.base == x86.RSP && m.index == x86.NO_REG && m.seg == x86.SEG_NONE && m.addr32 == t.is_i386 && !m.addr16
         && (m.disp == 0 || m.disp == 4096 - m.size.to_i64())
+}
+
+/// A spill slot in Clang's unoptimized frame, independent of rsp.
+priv fn probe_slot(o: x86.Operand) -> bool {
+    let .Mem(m) = o else { return false }
+    m.size == 8 && m.base == x86.RBP && m.index == x86.NO_REG && m.seg == x86.SEG_NONE && !m.addr32 && !m.addr16 && m.disp < 0
+}
+
+/// The loop can overshoot by almost a page. The exit must set rsp to the exact limit before using rsp, and
+/// must not use the flags left by the last comparison. At -O0 Clang reloads the limit, even into another register.
+priv fn sets_probe_limit(t: x86.Tables, g: cfg.Graph, exit: cfg.Block, limit: x86.Operand, slot: x86.Operand) -> bool {
+    let source = if slot is .None { limit } else { x86.Operand.None }
+    let set = false
+    loop (at: u64 = exit.start) {
+        let .Some(n) = g.index.get_cloned(at) else { return false }
+        for i in g.blocks[n].insns {
+            if set {
+                match t.name(i.name) {
+                    "add" | "sub" | "cmp" | "test" | "and" | "or" | "xor" | "call" | "ret" => return true
+                    "lea" | "pop" | "push" | "leave" | "nop" | "shl" | "shr" | "sar" | "inc" | "dec" | "not" | "imul" | "xorps" | "pxor" | "jmp" => continue
+                    _ => if t.name(i.name).starts_with("mov") { continue } else { return false }
+                }
+            }
+            if t.name(i.name) != "mov" || i.lock { return false }
+            if source is .None {
+                let .Some(to) = gpr64(i.operands[0]) else { return false }
+                if to == x86.RSP || to == x86.RBP || !probe_slot(i.operands[1]) { return false }
+                if i.operands[1] == slot { source = i.operands[0] }
+            } else {
+                if i.operands[1] != source { return false }
+                if gpr64(i.operands[0]) == .Some(4) { set = true }
+                else if slot is .None || !probe_slot(i.operands[0]) { return false }
+            }
+        }
+        // A loop through the new array can start at the very next block.
+        let next = match g.blocks[n].exit { .Next(to) => to, .Jump(to) => to, _ => return false }
+        if !set || next <= at { return false }
+        continue(next)
+    }
+}
+
+/// Clang probes *before* stepping down: `cmp limit,rsp; jge done; xor qword [rsp],0; sub rsp,4096`.
+/// It either jumps back to the test or repeats the comparison and jumps on less.
+priv fn clang_probe(t: x86.Tables, g: cfg.Graph, head: cfg.Block, body: cfg.Block, exit: cfg.Block) -> bool {
+    let count = head.insns.len()
+    if count < 2 || body.insns.len() < 3 { return false }
+    let cmp = head.insns[count - 2]
+    let limit = cmp.operands[0]
+    let .Some(reg) = gpr64(limit) else { return false }
+    if reg == x86.RSP || reg >= x86.FIRST_NEW || t.name(cmp.name) != "cmp" || gpr64(cmp.operands[1]) != .Some(4) { return false }
+    let touch = body.insns[0]
+    let step = body.insns[1]
+    for i in [cmp, touch, step] { if i.lock || i.evex.is_some() || i.count != 2 { return false } }
+    if t.name(touch.name) != "xor" || !(touch.operands[1] is .Imm { value: 0, .. }) { return false }
+    let .Mem(m) = touch.operands[0] else { return false }
+    if m.size != 8 || m.base != x86.RSP || m.index != x86.NO_REG || m.seg != x86.SEG_NONE || m.addr32 || m.addr16 || m.disp != 0 { return false }
+    if t.name(step.name) != "sub" || step.operands[0] != cmp.operands[1] || !(step.operands[1] is .Imm { value: 4096, .. }) { return false }
+    let slot = x86.Operand.None
+    match body.exit {
+        .Branch { cc: 12, taken, next } if taken == body.start && next == exit.start && body.insns.len() == 4 => {
+            let again = body.insns[2]
+            if again.name != cmp.name || again.operands != cmp.operands || again.lock || again.evex.is_some() { return false }
+        }
+        .Jump(back) if back == head.start && body.insns.len() == 3 => {
+            if count == 3 {
+                let load = head.insns[0]
+                if reg == x86.RBP || t.name(load.name) != "mov" || load.lock || load.operands[0] != limit || !probe_slot(load.operands[1]) { return false }
+                slot = load.operands[1]
+            } else if count != 2 { return false }
+        }
+        _ => return false
+    }
+    if !sets_probe_limit(t, g, exit, limit, slot) || g.entry == body.start { return false }
+    for b in g.blocks {
+        if b.start == head.start || b.start == body.start { continue }
+        match b.exit {
+            .Jump(to) | .Next(to) => if to == body.start { return false }
+            .Branch { taken, next, .. } => if taken == body.start || next == body.start { return false }
+            .Guarded { pad, next } => if pad == body.start || next == body.start { return false }
+            .Table(targets) => if targets.contains(body.start) { return false }
+            _ => ()
+        }
+    }
+    true
 }
 
 /// Compilers touch each page of a large stack frame as they reserve it, in a loop that ends when
@@ -537,13 +709,37 @@ priv fn skip_probes(t: x86.Tables, mut g: cfg.Graph) {
     }
     // The loop is skipped if the limit is already reached, which changes nothing.
     for n in 0..g.blocks.len() {
-        let .Branch { cc: 4, taken, next } = g.blocks[n].exit else { continue }
+        let .Branch { cc, taken, next } = g.blocks[n].exit else { continue }
         let count = g.blocks[n].insns.len()
         if count < 2 { continue }
-        let limit = g.blocks[n].insns[count - 2]
-        if t.name(limit.name) != "cmp" || whole_reg(t, limit.operands[0]) != .Some(4) || !probes.contains((next, taken, limit.operands[1])) { continue }
+        if cc == 4 {
+            let limit = g.blocks[n].insns[count - 2]
+            if t.name(limit.name) != "cmp" || whole_reg(t, limit.operands[0]) != .Some(4) || !probes.contains((next, taken, limit.operands[1])) { continue }
+            g.blocks[n].insns.truncate(count - 2)
+            g.blocks[n].exit = .Next(next)
+            continue
+        }
+        // Clang already has the move to the exact limit. Keep it and bypass just the page walk.
+        if cc != 13 || t.is_i386 { continue }
+        let .Some(body) = g.index.get_cloned(next) else { continue }
+        let .Some(exit) = g.index.get_cloned(taken) else { continue }
+        if !clang_probe(t, g, g.blocks[n], g.blocks[body], g.blocks[exit]) { continue }
+        if count == 3 && g.blocks[body].exit is .Jump(_) {
+            // The spill is already a use of the array address. Allocate before it, not in another block
+            // after it. Keep the store and both reloads: the address may be used again.
+            if n == 0 || !(g.blocks[n - 1].exit is .Next(to) && to == g.blocks[n].start) { continue }
+            let len = g.blocks[n - 1].insns.len()
+            if len == 0 { continue }
+            let spill = g.blocks[n - 1].insns[len - 1]
+            let load = g.blocks[n].insns[0]
+            if spill.name != mov || spill.lock || spill.operands[0] != load.operands[1] || spill.operands[1] != load.operands[0] { continue }
+            let rsp = g.blocks[n].insns[1].operands[1]
+            g.blocks[n - 1].insns[len - 1].operands[0] = rsp
+            g.blocks[n - 1].insns.push(spill)
+        }
         g.blocks[n].insns.truncate(count - 2)
-        g.blocks[n].exit = .Next(next)
+        g.blocks[n].exit = .Next(taken)
+        g.blocks[body].exit = .Stop
     }
 }
 
