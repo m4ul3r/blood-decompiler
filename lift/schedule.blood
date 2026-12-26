@@ -9,6 +9,142 @@ namespace lift
 /// only ever added, so this is for results that keep changing around a cycle of calls.
 priv const MOST_ROUNDS: u64 = 8
 
+/// The dependency graph, query scope and pending work persist between calls to `learn`.
+/// The wait list for a single exploration does not.
+pub struct Scheduler {
+    /// Functions that will be analyzed, but are not yet.
+    priv busy: Set<u64> = Set.new()
+    /// The place of each function in an order that has callees first, where they do not call each other in
+    /// a circle.
+    priv order: Map<u64, u64> = Map.new()
+    /// Some witness was analyzed like any other function after all, so `order` does not hold any more.
+    priv is_disordered: bool = false
+    /// Which analyzed functions call each function directly.
+    priv callers: Map<u64, Vec<u64>> = Map.new()
+    /// The ones that look at a function because of a pointer to it. See `Lifted.models`.
+    priv followers: Map<u64, Vec<u64>> = Map.new()
+    /// Which analyzed functions call each import that has no known signature.
+    priv importers: Map<u64, Set<u64>> = Map.new()
+    /// The functions with a jump to each of these for which that matters. See `Lifter.open_jumps`.
+    priv jumpers: Map<u64, Vec<u64>> = Map.new()
+    /// Functions that are only analyzed for what their calls show about others. See `World.learn_from`.
+    priv witnesses: Set<u64> = Set.new()
+    /// Those among them that lead to functions which are not analyzed. See `World.is_partial`.
+    priv partial: Set<u64> = Set.new()
+    /// The functions that witnesses are there for: those in question, and those that only pass a call on to them.
+    priv subjects: Set<u64> = Set.new()
+    /// The functions that a query is about, and all whose callers are witnesses.
+    priv in_question: Set<u64> = Set.new()
+    priv asked: Set<u64> = Set.new()
+    /// Witnesses consulted only for the parameters or second results of the functions in `asked`.
+    priv limited_witnesses: Set<u64> = Set.new()
+    /// The witnesses that `World.learn_first` adds are of that kind.
+    priv is_asking: bool = false
+    /// Functions to analyze again because a callee or caller turned out different from what they were told.
+    priv stale: Vec<u64> = []
+    priv stale_set: Set<u64> = Set.new()
+    /// Functions that are being analyzed with what was known a moment ago.
+    priv running: Set<u64> = Set.new()
+    /// Counts the changes to what callers are told, and has the last one for each function.
+    priv clock: u64 = 0
+    priv changed: Map<u64, u64> = Map.new()
+}
+
+pub fn World.has_callers(w: World, addr: u64) -> bool { w.scheduler.callers.contains(addr) }
+
+/// Analyzed direct callers, in discovery order.
+pub fn World.direct_callers(w: World, addr: u64) -> Option<view Vec<u64>> { w.scheduler.callers.get_view(addr) }
+
+pub fn World.is_busy(w: World, addr: u64) -> bool { w.scheduler.busy.contains(addr) }
+
+/// The function at `addr`, if it still has to be analyzed and nothing has been done about that.
+pub fn World.unstudied(w: World, addr: u64) -> Option<elf.Function> {
+    if w.failed.contains(addr) { return .None }
+    if w.found.contains(addr) || w.is_busy(addr) || (!w.declared.contains(addr) && w.signature(addr) is .Some(_)) { return .None }
+    let f = w.image.function_at(addr)?
+    if f.addr != addr { return .None }
+    .Some(f.to_owned())
+}
+
+/// Those of `callees` that have to be analyzed before the function at `addr`, which calls them.
+fn World.missing(w: World, addr: u64, callees: Vec<u64>) -> Vec<u64> {
+    if w.scheduler.witnesses.contains(addr) { return [] }
+    [to for to in callees if w.scheduler.witnesses.contains(to) || w.unstudied(to) is .Some(_)]
+}
+
+/// Whether the function at `addr` is not analyzed, or leads to one that is not. It may take more than its signature shows,
+/// return something else, never return, or leave more registers alone. Only witnesses call such functions, so that goes
+/// for nothing that is printed, but it must not count as evidence about others either.
+fn World.is_partial(w: World, addr: u64) -> bool { w.scheduler.partial.contains(addr) || (w.scheduler.witnesses.len() > 0 && w.unstudied(addr) is .Some(_)) }
+
+/// Whether what the function at `from` does counts for the one at `to`. A few callers that were looked at for one function
+/// call others as well, and would show something about these that nobody has asked.
+fn World.has_a_say(w: World, from: u64, to: u64) -> bool {
+    !w.scheduler.limited_witnesses.contains(from) || !w.scheduler.witnesses.contains(from) || w.scheduler.asked.contains(to) || w.scheduler.limited_witnesses.contains(to)
+}
+
+/// Notes that callers of the function at `addr` are told something else about it from now on.
+pub fn Scheduler.touch(mut s: Scheduler, addr: u64) {
+    s.clock += 1
+    s.changed.insert(addr, s.clock)
+}
+
+/// A cached result and a report just produced by a parallel batch have the same
+/// dependencies. A change at the snapshot itself was already visible to the lift.
+pub fn Scheduler.changed_since(s: Scheduler, f: Lifted, at: u64) -> bool {
+    for to in f.callees { if (s.changed.get_cloned(to) ?? 0) > at { return true } }
+    for to in f.models { if (s.changed.get_cloned(to) ?? 0) > at { return true } }
+    for to in f.imports { if (s.changed.get_cloned(to) ?? 0) > at { return true } }
+    false
+}
+
+/// A first caller can disprove a result inferred for an uncalled function.
+priv fn Scheduler.record_caller(mut s: Scheduler, to: u64, from: u64) -> bool {
+    let first = true
+    if s.callers.get_view(to) is .Some(callers) {
+        if callers.contains(from) { return false }
+        first = false
+    }
+    s.callers.push_entry(to, from)
+    first
+}
+
+pub fn World.add_caller(mut w: World, to: u64, from: u64) {
+    if !w.scheduler.record_caller(to, from) { return }
+    let kept_word = w.mode == .Fragments && w.image.machine == .Arm64 && w.kept.get_view(to) is .Some(kept) && kept.contains(w.convention.result)
+    if (w.found.get_view(to) is .Some(s) && (s.pair || (kept_word && s.result == .Long))) || w.trusting.contains(to) { w.mark_stale(to) }
+}
+
+/// An unstudied function will see the new facts on its first lift. A running
+/// one is already using an older snapshot. Keep the first invalidation's order.
+priv fn Scheduler.invalidate(mut s: Scheduler, addr: u64, analyzed: bool) {
+    if (analyzed || s.running.contains(addr)) && s.stale_set.insert(addr) { s.stale.push(addr) }
+}
+
+pub fn World.mark_stale(mut w: World, addr: u64) { w.scheduler.invalidate(addr, w.found.contains(addr)) }
+
+/// Keep the reverse edges of a lift even when a later pass no longer needs
+/// them: a subsequent change can make those dependencies visible again.
+pub fn Scheduler.register_uses(mut s: Scheduler, addr: u64, f: Lifted) {
+    for to in f.models { if !(s.followers.get_view(to) is .Some(known) && known.contains(addr)) { s.followers.push_entry(to, addr) } }
+    for to in f.open_jumps { if !(s.jumpers.get_view(to) is .Some(known) && known.contains(addr)) { s.jumpers.push_entry(to, addr) } }
+    for to in f.imports {
+        let _ = s.importers.update_or_insert(to, { =>
+            let users: Set<u64> = Set.new()
+            users.insert(addr)
+            users
+        }, { mut users => let _ = users.insert(addr) })
+    }
+    let _ = s.busy.remove(addr)
+}
+
+/// Only the callers of a function and the users of its address depend on its signature.
+pub fn World.tell_callers(mut w: World, addr: u64) {
+    w.scheduler.touch(addr)
+    if w.scheduler.callers.get_view(addr) is .Some(callers) { for caller in callers.view_of() { w.mark_stale(caller) } }
+    if w.scheduler.followers.get_view(addr) is .Some(users) { for from in users.view_of() { w.mark_stale(from) } }
+}
+
 /// Hears which functions are being worked on, so that somebody else can tell which one ended the program.
 pub shareable service Progress {
     fn begin(addr: u64);
@@ -59,25 +195,23 @@ priv fn World.survey_at(w: World, addr: u64) -> Survey { if w.image.function_at(
 
 /// Functions call each other in circles, so somewhere in each circle a call has to be left out of the
 /// order. That is the one that leads back to a function which waits for this one already.
-priv struct Schedule {
+priv struct WaitList {
     /// How many functions each one still waits for.
-    open: Map<u64, u64>
+    open: Map<u64, u64> = Map.new()
     /// The functions that wait for each one.
-    waiting: Map<u64, Vec<u64>>
+    waiting: Map<u64, Vec<u64>> = Map.new()
     /// The ones that do not wait for anything.
-    ready: Vec<u64>
+    ready: Vec<u64> = []
 }
 
-priv fn Schedule.new() -> Schedule { Schedule { open: Map.new(), waiting: Map.new(), ready: [] } }
-
 /// Lets the function at `addr` wait for the one at `callee`.
-priv fn Schedule.wait_for(mut s: Schedule, addr: u64, callee: u64) {
+priv fn WaitList.wait_for(mut s: WaitList, addr: u64, callee: u64) {
     s.open.insert(addr, (s.open.get_cloned(addr) ?? 0) + 1)
     s.waiting.push_entry(callee, addr)
 }
 
 /// The function at `addr` has been analyzed.
-priv fn Schedule.finish(mut s: Schedule, addr: u64) {
+priv fn WaitList.finish(mut s: WaitList, addr: u64) {
     for other in s.waiting.remove(addr) ?? [] {
         let left = (s.open.get_cloned(other) ?? 1) - 1
         s.open.insert(other, left)
@@ -86,7 +220,7 @@ priv fn Schedule.finish(mut s: Schedule, addr: u64) {
 }
 
 /// The function at `addr` and all that wait for it, or for one that does.
-priv fn Schedule.above(s: Schedule, addr: u64) -> Set<u64> {
+priv fn WaitList.above(s: WaitList, addr: u64) -> Set<u64> {
     let out: Set<u64> = Set.new()
     let work: Vec<u64> = [addr]
     while (try work.pop()).ok() is .Some(at) {
@@ -101,7 +235,7 @@ priv fn Schedule.above(s: Schedule, addr: u64) -> Set<u64> {
 priv fn World.explore(mut w: World, starts: Vec<u64>) -> Set<u64> needs { std.tasks.Tasks, Progress } {
     let out: Set<u64> = Set.new()
     let next: Vec<u64> = []
-    for to in starts { if w.unstudied(to) is .Some(_) { w.busy.insert(to); next.push(to) } }
+    for to in starts { if w.unstudied(to) is .Some(_) { w.scheduler.busy.insert(to); next.push(to) } }
     while next.len() > 0 {
         let wave = std.mem.take(mut next)
         let surveys = also_alone(wave, std.tasks.par_map_dynamic(wave.view_of(), 8, { addr => w.survey_watched(addr) }), { k => w.survey_at(wave[k]) })
@@ -110,7 +244,7 @@ priv fn World.explore(mut w: World, starts: Vec<u64>) -> Set<u64> needs { std.ta
             let addr = wave[k]
             k += 1
             out.insert(addr)
-            for to in w.missing(addr, survey.callees) { if w.unstudied(to) is .Some(_) { w.busy.insert(to); next.push(to) } }
+            for to in w.missing(addr, survey.callees) { if w.unstudied(to) is .Some(_) { w.scheduler.busy.insert(to); next.push(to) } }
             w.surveys.insert(addr, survey)
         }
     }
@@ -119,13 +253,13 @@ priv fn World.explore(mut w: World, starts: Vec<u64>) -> Set<u64> needs { std.ta
 
 /// Adds the functions in `starts`, and all new ones that they lead to. None of them waits for those in
 /// `above`, which wait for them.
-priv fn Schedule.add(mut s: Schedule, mut w: World, starts: Vec<u64>, above: Set<u64>) needs { std.tasks.Tasks, Progress } {
+priv fn WaitList.add(mut s: WaitList, mut w: World, starts: Vec<u64>, above: Set<u64>) needs { std.tasks.Tasks, Progress } {
     let new = w.explore(starts)
     s.connect(mut w, starts, new, above)
 }
 
 /// The same for functions in `new`, whose code `World.explore` has looked at already.
-priv fn Schedule.connect(mut s: Schedule, mut w: World, starts: Vec<u64>, new: Set<u64>, above: Set<u64>) {
+priv fn WaitList.connect(mut s: WaitList, mut w: World, starts: Vec<u64>, new: Set<u64>, above: Set<u64>) {
     // Whether the callees of a function are done. Until then, it is on the path to the one in question.
     let is_past: Map<u64, bool> = Map.new()
     for start in starts {
@@ -139,15 +273,15 @@ priv fn Schedule.connect(mut s: Schedule, mut w: World, starts: Vec<u64>, new: S
             let Some(to) = callee else {
                 path.truncate(top)
                 is_past.insert(addr, true)
-                let place = w.order.len()
-                w.order.insert(addr, place)
+                let place = w.scheduler.order.len()
+                w.scheduler.order.insert(addr, place)
                 if (s.open.get_cloned(addr) ?? 0) == 0 { s.ready.push(addr) }
                 continue
             }
             path[top] = (addr, k + 1)
             if w.has_a_say(addr, to) { w.add_caller(to, addr) }
             if !new.contains(to) {
-                if w.busy.contains(to) && !above.contains(to) { s.wait_for(addr, to) }
+                if w.is_busy(to) && !above.contains(to) { s.wait_for(addr, to) }
                 continue
             }
             match is_past.get_cloned(to) {
@@ -164,17 +298,17 @@ priv fn Schedule.connect(mut s: Schedule, mut w: World, starts: Vec<u64>, new: S
 }
 
 /// Lets the function at `addr` wait for functions that only turned up while it was lifted.
-priv fn Schedule.postpone(mut s: Schedule, mut w: World, addr: u64, callees: Vec<u64>) needs { std.tasks.Tasks, Progress } {
+priv fn WaitList.postpone(mut s: WaitList, mut w: World, addr: u64, callees: Vec<u64>) needs { std.tasks.Tasks, Progress } {
     let above = s.above(addr)
     s.add(mut w, callees, above)
-    for to in callees { if w.busy.contains(to) && !above.contains(to) { s.wait_for(addr, to) } }
+    for to in callees { if w.is_busy(to) && !above.contains(to) { s.wait_for(addr, to) } }
     if (s.open.get_cloned(addr) ?? 0) == 0 { s.ready.push(addr) }
 }
 
 /// Analyzes the functions at `batch`, all with what is known now.
 priv fn World.study_all(mut w: World, batch: Vec<u64>) -> Vec<Report> needs { std.tasks.Tasks, Progress } {
-    w.running = Set.new()
-    for addr in batch { w.running.insert(addr) }
+    w.scheduler.running = Set.new()
+    for addr in batch { w.scheduler.running.insert(addr) }
     also_alone(batch, std.tasks.par_map_dynamic(batch.view_of(), 1, { addr => w.study_watched(addr) }), { k => w.study(batch[k]) })
 }
 
@@ -193,7 +327,7 @@ pub fn World.learn_from(mut w: World, starts: Vec<u64>, callers: Vec<u64>) needs
 /// The same for a caller that has to know when something goes wrong.
 pub fn World.learn_watched(mut w: World, starts: Vec<u64>, callers: Vec<u64>) needs { std.tasks.Tasks, Progress } {
     if !w.mode.is_exact() && w.mentions.is_empty() { w.find_mentions() }
-    if w.asks_about_seconds() { for addr in starts { w.in_question.insert(addr); w.asked.insert(addr) } }
+    if w.asks_about_seconds() { for addr in starts { w.scheduler.in_question.insert(addr); w.scheduler.asked.insert(addr) } }
     w.learn_first(starts, callers)
     w.settle()
     while w.open_jumps() || w.ask_about_seconds() { w.settle() }
@@ -203,12 +337,12 @@ pub fn World.learn_watched(mut w: World, starts: Vec<u64>, callers: Vec<u64>) ne
         w.settle()
     }
     // These are a few of many callers. What types they have for something would count as if all agreed.
-    for addr in std.mem.take(mut w.limited_witnesses).items_view() { if w.witnesses.contains(addr) { w.finished.remove(addr); w.surveys.remove(addr); w.found.remove(addr) } }
+    for addr in std.mem.take(mut w.scheduler.limited_witnesses).items_view() { if w.scheduler.witnesses.contains(addr) { w.finished.remove(addr); w.surveys.remove(addr); w.found.remove(addr) } }
 }
 
 /// Whether this is a query where only callers can tell that a function returns two words. On i386, the code itself does, and
 /// with 64 bits, few results have a second one.
-fn World.asks_about_seconds(w: World) -> bool { !w.mode.is_exact() && w.subjects.len() > 0 && w.convention.is_narrow() && w.convention.style != .Cdecl }
+fn World.asks_about_seconds(w: World) -> bool { !w.mode.is_exact() && w.scheduler.subjects.len() > 0 && w.convention.is_narrow() && w.convention.style != .Cdecl }
 
 priv const MOST_ASKED: u64 = 4
 /// For each function that the query is about.
@@ -222,10 +356,10 @@ priv const MOST_READ: u64 = 8192
 priv fn World.ask_about_parameters(mut w: World) needs { std.tasks.Tasks, Progress } {
     let callers: Set<u64> = Set.new()
     for to in w.parameter_checks.keys_view() {
-        if !w.finished.contains(to) || w.witnesses.contains(to) || w.parameter_checks.get_cloned(to) is .Some(.Suffix(_)) { continue }
+        if !w.finished.contains(to) || w.scheduler.witnesses.contains(to) || w.parameter_checks.get_cloned(to) is .Some(.Suffix(_)) { continue }
         let more = w.missing_callers(to, MOST_ASKED, MOST_READ)
         if more.is_empty() { continue }
-        w.asked.insert(to)
+        w.scheduler.asked.insert(to)
         for caller in more { callers.insert(caller) }
     }
     if callers.is_empty() { return }
@@ -245,24 +379,24 @@ priv fn World.ask_about_seconds(mut w: World) -> bool needs { std.tasks.Tasks, P
     let new: Vec<u64> = []
     for (to, from, is_returned) in w.open_seconds.items_view() {
         if w.pairs.contains(to) || w.single.contains(to) || !(w.undecided.get_cloned(to) ?? Undecided {}).fills { continue }
-        if (if is_returned { w.asked.contains(from) } else { w.in_question.contains(from) }) && !w.asked.contains(to) { new.push(to) }
-        if is_returned && w.asked.contains(to) && !w.asked.contains(from) { new.push(from) }
+        if (if is_returned { w.scheduler.asked.contains(from) } else { w.scheduler.in_question.contains(from) }) && !w.scheduler.asked.contains(to) { new.push(to) }
+        if is_returned && w.scheduler.asked.contains(to) && !w.scheduler.asked.contains(from) { new.push(from) }
     }
-    if new.is_empty() || w.asked.len() >= MOST_QUESTIONS * w.in_question.len() { return false }
+    if new.is_empty() || w.scheduler.asked.len() >= MOST_QUESTIONS * w.scheduler.in_question.len() { return false }
     // The order in a set is not always the same.
     new.sort()
     new.dedup()
-    new.truncate(MOST_QUESTIONS * w.in_question.len() - w.asked.len())
+    new.truncate(MOST_QUESTIONS * w.scheduler.in_question.len() - w.scheduler.asked.len())
     let callers: Vec<u64> = []
     for addr in new {
-        w.asked.insert(addr)
+        w.scheduler.asked.insert(addr)
         // That none of these few uses the result does not mean that nobody does.
         if !w.sees_callers(addr) { w.unsure.insert(addr) }
         let rest: Vec<(u64, u64)> = []
         for caller in w.callers_of([addr]).0 {
             if w.unstudied(caller) is .Some(f) && f.size <= MOST_READ { rest.push((f.size, caller)) }
             // It was looked at for another function, and what it showed about this one did not count then.
-            if w.limited_witnesses.contains(caller) && w.found.contains(caller) { w.mark_stale(caller) }
+            if w.scheduler.limited_witnesses.contains(caller) && w.found.contains(caller) { w.mark_stale(caller) }
         }
         rest.sort()
         for (_, caller) in rest[..std.num.min(rest.len(), MOST_ASKED)] { callers.push(caller) }
@@ -272,9 +406,9 @@ priv fn World.ask_about_seconds(mut w: World) -> bool needs { std.tasks.Tasks, P
 }
 
 priv fn World.ask_callers(mut w: World, callers: Vec<u64>) needs { std.tasks.Tasks, Progress } {
-    w.is_asking = true
+    w.scheduler.is_asking = true
     w.learn_first([], callers)
-    w.is_asking = false
+    w.scheduler.is_asking = false
 }
 
 /// Lets each function that only jumps on to an unknown one hand on all that its callers have for it. See `World.passes_all`. The
@@ -285,10 +419,10 @@ priv fn World.open_jumps(mut w: World) -> bool {
     let new: Vec<u64> = []
     let numbers: Vec<u64> = []
     if w.mode.is_exact() && hands_on_held(w.convention) {
-        new = w.held_words.update(w.callers, w.opened, w.convention.int_count)
-        numbers = w.held_numbers.update(w.callers, w.opened_numbers, w.convention.float_count)
+        new = w.held_words.update(w.scheduler.callers, w.opened, w.convention.int_count)
+        numbers = w.held_numbers.update(w.scheduler.callers, w.opened_numbers, w.convention.float_count)
         for addr in w.held_back_numbers.items_view() {
-            if !w.opened_numbers.contains(addr) && w.held_numbers.limit(w.callers, addr, w.convention.float_count) > (w.given_numbers.get_cloned(addr) ?? 0) { numbers.push(addr) }
+            if !w.opened_numbers.contains(addr) && w.held_numbers.limit(w.scheduler.callers, addr, w.convention.float_count) > (w.given_numbers.get_cloned(addr) ?? 0) { numbers.push(addr) }
         }
     }
     for addr in w.held_back.items_view() { if !w.opened.contains(addr) { new.push(addr) } }
@@ -303,22 +437,22 @@ priv fn World.open_jumps(mut w: World) -> bool {
 /// Has those of `callees` that so far are only witnesses analyzed like any other function.
 priv fn World.enlist(mut w: World, callees: Vec<u64>) {
     for to in callees {
-        if !w.witnesses.remove(to) { continue }
-        w.partial.remove(to)
-        w.is_disordered = true
-        if !w.busy.contains(to) { w.found.remove(to) }
+        if !w.scheduler.witnesses.remove(to) { continue }
+        w.scheduler.partial.remove(to)
+        w.scheduler.is_disordered = true
+        if !w.is_busy(to) { w.found.remove(to) }
     }
 }
 
 priv fn World.learn_first(mut w: World, starts: Vec<u64>, callers: Vec<u64>) needs { std.tasks.Tasks, Progress } {
-    let s = Schedule.new()
+    let s = WaitList {}
     w.enlist(starts)
     s.add(mut w, starts, Set.new())
     let tier = callers.clone()
     let witnesses: Set<u64> = Set.new()
     for _ in 0..2u64 {
         let next: Vec<u64> = []
-        for addr in tier { if w.unstudied(addr) is .Some(_) { w.witnesses.insert(addr); if w.is_asking { w.limited_witnesses.insert(addr) }; next.push(addr) } }
+        for addr in tier { if w.unstudied(addr) is .Some(_) { w.scheduler.witnesses.insert(addr); if w.scheduler.is_asking { w.scheduler.limited_witnesses.insert(addr) }; next.push(addr) } }
         for addr in w.explore(next).items() { witnesses.insert(addr) }
         tier = []
         for addr in next { if w.surveys.get_view(addr) is .Some(survey) { for to in survey.callees { tier.push(to) } } }
@@ -330,7 +464,7 @@ priv fn World.learn_first(mut w: World, starts: Vec<u64>, callers: Vec<u64>) nee
         for r in move reports {
             let Report { addr, jumps, is_witness, outcome } = move r
             w.jumps.insert(addr, jumps)
-            if is_witness && !w.witnesses.contains(addr) { s.ready.push(addr); continue }
+            if is_witness && !w.scheduler.witnesses.contains(addr) { s.ready.push(addr); continue }
             match move outcome {
                 .Waits(callees) => { w.enlist(callees); s.postpone(mut w, addr, callees) }
                 .Done(finding) => { w.apply(addr, move finding); s.finish(addr) }
@@ -339,59 +473,65 @@ priv fn World.learn_first(mut w: World, starts: Vec<u64>, callers: Vec<u64>) nee
     }
 }
 
-/// Fills `World.order` again. What a witness leads to only turned up after its callers, and got places behind them.
+/// Fills `Scheduler.order` again. What a witness leads to only turned up after its callers, and got places behind them.
 /// Then nothing holds back a caller until all of its callees are done, and it is analyzed again for each of them, which
 /// `MOST_ROUNDS` ends too early.
-priv fn World.restore_order(mut w: World) {
-    w.order = Map.new()
+priv fn Scheduler.restore_order(mut s: Scheduler, surveys: Map<u64, Survey>) {
+    s.order = Map.new()
     let seen: Set<u64> = Set.new()
-    for start in w.surveys.keys() {
+    for start in surveys.keys_view() {
         if !seen.insert(start) { continue }
         let path: Vec<(u64, u64)> = [(start, 0)]
         while path.len() > 0 {
             let top = path.len() - 1
             let (addr, k) = path[top]
-            let callee = if w.surveys.get_view(addr) is .Some(survey) && k < survey.callees.len() { Option.Some(survey.callees[k]) } else { Option<u64>.None }
+            let callee = if surveys.get_view(addr) is .Some(survey) && k < survey.callees.len() { Option.Some(survey.callees[k]) } else { Option<u64>.None }
             let Some(to) = callee else {
                 path.truncate(top)
-                let place = w.order.len()
-                w.order.insert(addr, place)
+                let place = s.order.len()
+                s.order.insert(addr, place)
                 continue
             }
             path[top] = (addr, k + 1)
-            if w.surveys.contains(to) && seen.insert(to) { path.push((to, 0)) }
+            if surveys.contains(to) && seen.insert(to) { path.push((to, 0)) }
         }
     }
-    w.is_disordered = false
+    s.is_disordered = false
+}
+
+/// Do not spend another round on a caller until its invalidated callees
+/// have had their turn. Calls in a cycle use the established traversal order.
+priv fn Scheduler.next_batch(mut s: Scheduler, surveys: Map<u64, Survey>, mut rounds: Map<u64, u64>) -> Vec<u64> {
+    if s.is_disordered { s.restore_order(surveys) }
+    let all = std.mem.take(mut s.stale)
+    let late: Set<u64> = Set.new()
+    for addr in all {
+        let place = s.order.get_cloned(addr) ?? 0
+        let .Some(callers) = s.callers.get_view(addr) else { continue }
+        for caller in callers.view_of() { if s.stale_set.contains(caller) && (s.order.get_cloned(caller) ?? 0) > place { late.insert(caller) } }
+    }
+    let batch: Vec<u64> = []
+    for addr in all {
+        if late.contains(addr) { s.stale.push(addr); continue }
+        s.stale_set.remove(addr)
+        let count = (rounds.get_cloned(addr) ?? 0) + 1
+        if count > MOST_ROUNDS { continue }
+        rounds.insert(addr, count)
+        batch.push(addr)
+    }
+    batch
 }
 
 /// Analyzes functions again until all of them agree with what their callees and callers show.
 priv fn World.settle(mut w: World) needs { std.tasks.Tasks, Progress } {
     let rounds: Map<u64, u64> = Map.new()
-    while w.stale.len() > 0 {
-        if w.is_disordered { w.restore_order() }
-        let all = std.mem.take(mut w.stale)
-        // What changes about a function can change its callers, so those come later.
-        let late: Set<u64> = Set.new()
-        for addr in all {
-            let place = w.order.get_cloned(addr) ?? 0
-            let .Some(callers) = w.callers.get_view(addr) else { continue }
-            for caller in callers.view_of() { if w.stale_set.contains(caller) && (w.order.get_cloned(caller) ?? 0) > place { late.insert(caller) } }
-        }
-        let batch: Vec<u64> = []
-        for addr in all {
-            if late.contains(addr) { w.stale.push(addr); continue }
-            w.stale_set.remove(addr)
-            let count = (rounds.get_cloned(addr) ?? 0) + 1
-            if count > MOST_ROUNDS { continue }
-            rounds.insert(addr, count)
-            batch.push(addr)
-        }
+    while w.scheduler.stale.len() > 0 {
+        let batch = w.scheduler.next_batch(w.surveys, mut rounds)
         let reports = w.study_all(batch)
         for r in move reports {
             let Report { addr, jumps, is_witness, outcome } = move r
             w.jumps.insert(addr, jumps)
-            if is_witness && !w.witnesses.contains(addr) { w.mark_stale(addr); continue }
+            if is_witness && !w.scheduler.witnesses.contains(addr) { w.mark_stale(addr); continue }
             match move outcome {
                 .Waits(callees) => {
                     w.learn_first(callees, [])
@@ -404,7 +544,7 @@ priv fn World.settle(mut w: World) needs { std.tasks.Tasks, Progress } {
 }
 
 test "functions wait for those they call, except around a circle" {
-    let s = Schedule.new()
+    let s = WaitList {}
     // 1 calls 2 and 3, and 2 calls 3.
     s.wait_for(1, 2)
     s.wait_for(1, 3)

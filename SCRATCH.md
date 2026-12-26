@@ -388,7 +388,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   functions. It may only do so once everything has settled without it (`World.open_jumps`): before all callers are known,
   that would be all registers, the callers would hand them on as well, and functions that call each other in a circle
   would keep them for good. In SQLite, five functions had six parameters that way. In a query by name, only the callers
-  are analyzed, and not what calls those (`World.witnesses`). So what a caller was called with itself counts as a leftover
+  are analyzed, and not what calls those (`Scheduler.witnesses`). So what a caller was called with itself counts as a leftover
   there if something else calls it, and there is a note.
 - A function that is nothing but a jump to one of another library (`World.passes_on`) hands on all that it was called with, and
   no C function can say that unless the other one's parameters are known. So a `unit` has the jump itself (`emit.jump_output`),
@@ -922,7 +922,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   and what else those call, but not what that leads to in turn: from a few callers, this is most of a large program. So
   the types that a caller has from further away are missing in the answer, and `decompile FILE` can show more. It can
   also show less, where it finds uses of a record that do not fit together.
-- Callers and what else they call are witnesses (`World.witnesses`): nothing prints them, and what the signature of a
+- Callers and what else they call are witnesses (`Scheduler.witnesses`): nothing prints them, and what the signature of a
   witness leaves out is no evidence. If it calls something that nobody analyzed, it may take more than it shows, keep
   more registers or never return (`World.is_partial`). So a call of it can have further arguments. Wherever the answer
   would depend on what is not known there, the witness is analyzed with all that it leads to after all, since neither
