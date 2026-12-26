@@ -23,6 +23,8 @@ pub struct Variadic {
     words_left: Option<i64> = .None
     /// It reads everything from fixed places, all of which are parameters. See `abi.Signature.beyond`.
     is_fixed: bool = false
+    /// A promoted register list selected by tests of a named argument.
+    selects_words: bool = false
     /// It never saves the registers for numbers, so its list has none, whatever callers say.
     has_no_numbers: bool = false
 }
@@ -1045,6 +1047,39 @@ priv fn arm_cursor(g: cfg.Graph, f: ir.Func) -> Option<i64> {
     .None
 }
 
+/// On O32 and ARM, saving the whole suffix *and* storing its address in a
+/// local are evidence for a list even when promotion removes the cursor.
+priv fn saved_row(c: abi.Convention, f: ir.Func) -> Option<Variadic> {
+    let .Jump(entry) = f.blocks[0].end else { return .None }
+    let saved: u64 = 0
+    for s in f.blocks[entry].stmts {
+        if s is .Store { addr, value } && c.saved_register(f, addr, value) is .Some(k) { saved |= 1u64 << k }
+    }
+    if saved >> (c.int_count - 2) != 3 { return .None }
+    // The cursor may be initialized after an early exit test. A store
+    // in the entry block wins: later writes advance that same cursor.
+    let first = c.int_count
+    for i in 0..f.blocks.len() {
+        for s in f.blocks[i].stmts {
+            let .Store { addr, value } = s else { continue }
+            let a = f.node(addr)
+            let v = f.node(value)
+            if a.op != .Frame || a.imm.to_i64() >= c.row_start() || v.op != .Frame { continue }
+            let at = v.imm.to_i64()
+            if at <= c.row_start() || at >= c.stack_start || at % 4 != 0 { continue }
+            let k = ((at - c.row_start()) / 4).to_u64()
+            if first != c.int_count && first != k { return .None }
+            first = k
+        }
+        if i == entry.to_u64() && first != c.int_count { break }
+    }
+    if first + 1 >= c.int_count || (saved >> first) != (1u64 << (c.int_count - first)) - 1 { return .None }
+    // A local can also point into a fixed parameter or a structure. Where
+    // O32 spilled named words as well, require an actual cursor advance.
+    if c.is_o32() && (saved & ((1u64 << first) - 1)) != 0 && !walked_addresses(f).contains(c.row_start() + (first * c.bytes()).to_i64()) { return .None }
+    .Some(Variadic { ints: first, floats: 0, on_stack: 0, area: c.row_start(), vectors: NOWHERE })
+}
+
 /// Recover a promoted list only if the cursor escaped to a real call and
 /// every register it covers was used exclusively for its matching spill.
 priv fn forwarded_list(c: abi.Convention, f: ir.Func, start: i64) -> Option<Variadic> {
@@ -1524,6 +1559,167 @@ priv fn listed_rest(f: ir.Func, floats: u64) -> Option<Variadic> {
         }
     }
     .None
+}
+
+/// A named register, possibly truncated to the width of a selector.
+priv fn list_key(c: abi.Convention, f: ir.Func, v: Variadic, end: ir.End) -> Option<(u64, u8)> {
+    let id = match end {
+        .Branch { cond, .. } => {
+            let n = f.node(cond)
+            if (n.op != .Eq && n.op != .Ne) || f.as_const(n.b).is_none() { return .None }
+            n.a
+        }
+        .Switch { value, .. } => value
+        _ => return .None
+    }
+    let a = f.node(id)
+    let input = if a.op == .Trunc { f.node(a.a) } else { a }
+    if input.op != .Input { return .None }
+    let k = c.int_index(input.imm)?
+    if k >= v.ints { return .None }
+    .Some((k, a.bits))
+}
+
+/// Only consider a promoted save area for this inference when a named
+/// parameter actually controls which part of the list the function reads.
+priv fn tests_list(c: abi.Convention, f: ir.Func, v: Variadic) -> bool {
+    if v.floats != 0 || v.ints == 0 || v.ints + 1 >= c.int_count { return false }
+    for b in f.blocks { if list_key(c, f, v, b.end).is_some() { return true } }
+    false
+}
+
+/// Count words on paths possible for this selector. Include calls, results,
+/// addresses and both sides of any test we cannot resolve. A save by itself
+/// does not read an argument; a load from the saved word does. If its address
+/// escapes, the rest of the list is unknown.
+priv fn selected_words(c: abi.Convention, lifted: Lifted, v: Variadic, key: (u64, u8), choice: Option<u64>) -> Option<u64> {
+    let f: view ir.Func = lifted.f
+    let reached = Vec.filled(f.blocks.len(), false)
+    let blocks: Vec<u32> = [0]
+    let work: Vec<u32> = []
+    let returns: Vec<u32> = []
+    while (try blocks.pop()).ok() is .Some(i) {
+        if reached[i] { continue }
+        reached[i] = true
+        for s in f.blocks[i].stmts {
+            match s {
+                .Store { addr, value } => {
+                    let n = f.node(value)
+                    if n.op == .Input && n.bits == c.word && c.int_index(n.imm) is .Some(k) && k >= v.ints && f.is_frame(addr, v.area + (k * c.bytes()).to_i64()) { continue }
+                    work.push(addr)
+                    work.push(value)
+                }
+                .Call(id) => work.push(id)
+                .Load(_) => ()
+                .Asm(_) => return .None
+            }
+        }
+        match f.blocks[i].end {
+            .Jump(to) => blocks.push(to)
+            .Branch { cond, yes, no } => {
+                work.push(cond)
+                if list_key(c, f, v, f.blocks[i].end) == .Some(key) {
+                    let n = f.node(cond)
+                    blocks.push(if (f.as_const(n.b) == choice) == (n.op == .Eq) { yes } else { no })
+                } else { blocks.push(yes); blocks.push(no) }
+            }
+            .Switch { value, cases, default } => {
+                work.push(value)
+                if list_key(c, f, v, f.blocks[i].end) == .Some(key) {
+                    let to = default
+                    for case in cases { if choice == .Some(case.value) { to = case.block; break } }
+                    if to == ir.NONE { return .None }
+                    blocks.push(to)
+                } else {
+                    for case in cases { blocks.push(case.block) }
+                    if default != ir.NONE { blocks.push(default) }
+                }
+            }
+            .Return { value, float, high, rest } => for id in [value, float, high, rest] { if id != ir.NONE { returns.push(id) } }
+            .Stop => ()
+            _ => return .None
+        }
+    }
+    let seen = Vec.filled(f.nodes.len(), false)
+    let words = v.ints
+    let start = v.area + (v.ints * c.bytes()).to_i64()
+    // A return register can hold the cursor itself. Its address does not
+    // depend on the contents. Visit all effects first so a call that gets
+    // that same address still disqualifies the proof.
+    let result = false
+    while !work.is_empty() || !returns.is_empty() {
+        if work.is_empty() { work = std.mem.take(mut returns); result = true }
+        let .Some(raw) = (try work.pop()).ok() else { break }
+        let id = f.resolve(raw)
+        if seen[id] { continue }
+        seen[id] = true
+        let n = f.nodes[id]
+        if n.op == .Input && place_of_argument(c, lifted.slots, f, id) is .Some(k) { words = std.num.max(words, k + 1) }
+        if n.op == .Frame && !result { return .None }
+        if n.op == .Load {
+            let from = f.node(n.a)
+            let last = frame_offset(f, n.a)
+            // Clang can share the last load among cases with different cursors.
+            if from.op == .Phi && f.may_be_on_stack(n.a) {
+                let p: view ir.Phi = f.phis[from.imm]
+                for k in 0..p.args.len() {
+                    if !reached[f.blocks[p.block].preds[k]] { continue }
+                    let at = frame_offset(f, p.args[k])?
+                    last = .Some(std.num.max(last ?? at, at))
+                }
+            }
+            if last is .Some(at) {
+                let end = at + (n.bits / 8).to_i64()
+                if end > start { words = std.num.max(words, (end - v.area - 1).to_u64() / c.bytes() + 1) }
+                continue
+            }
+            if result && !from.is_fixed() { return .None }
+        }
+        if n.op == .Phi {
+            let p: view ir.Phi = f.phis[n.imm]
+            for k in 0..p.args.len() { if reached[f.blocks[p.block].preds[k]] { work.push(p.args[k]) } }
+        } else if n.op == .Call || n.op == .CallExtra {
+            for a in f.operands(id) { work.push(a) }
+        } else { for a in [n.a, n.b, n.c] { if a != ir.NONE { work.push(a) } } }
+    }
+    .Some(words)
+}
+
+priv fn select_list(c: abi.Convention, lifted: Lifted, v: Variadic, mut s: abi.Signature) {
+    let f: view ir.Func = lifted.f
+    if !f.consumed.is_empty() { return }
+    if c.is_in_a_row() && s.reads == 0 && is_address_used(f, v.area + (v.ints * c.bytes()).to_i64()) { s.reads = c.int_count - v.ints }
+    if s.reads == 0 { return }
+    let most = v.ints + s.reads
+    if most < c.int_count && selected_words(c, lifted, v, (0, 0), .None) == .Some(most) {
+        s.selected.push((0, 0, .None, most))
+    }
+    // Follow one selector at a time. The default is only valid after we
+    // have accounted for every constant tested against this register.
+    let keys: Map<(u64, u8), Set<u64>> = Map.new()
+    let left: u64 = 32
+    for b in f.blocks {
+        let .Some(key) = list_key(c, f, v, b.end) else { continue }
+        let values = keys.remove(key) ?? Set.new()
+        match b.end {
+            .Branch { cond, .. } => { values.insert(f.as_const(f.node(cond).b) ?? 0) }
+            .Switch { cases, .. } => for item in cases { values.insert(item.value) }
+            _ => ()
+        }
+        keys.insert(key, move values)
+    }
+    for key in keys.keys_view() {
+        let .Some(values) = keys.get_view(key) else { continue }
+        let other = selected_words(c, lifted, v, key, .None) ?? most
+        for value in values.items_view() {
+            if left == 0 { return }
+            left -= 1
+            // An unresolved case must not fall through to a shorter default.
+            let .Some(count) = selected_words(c, lifted, v, key, .Some(value)) else { other = most; continue }
+            if count < most || other < most { s.selected.push((key.0, key.1, .Some(value), count)) }
+        }
+        if other < most { s.selected.push((key.0, key.1, .None, other)) }
+    }
 }
 
 /// Whether the function has the parameters with a name that the signature `s` says. Callers go by that, and `va_start` skips as
