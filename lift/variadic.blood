@@ -752,16 +752,26 @@ priv fn arm_cursor(g: cfg.Graph, f: ir.Func) -> Option<i64> {
 priv fn saved_row(c: abi.Convention, f: ir.Func) -> Option<Variadic> {
     let .Jump(entry) = f.blocks[0].end else { return .None }
     let saved: u64 = 0
-    let first = c.int_count
     for s in f.blocks[entry].stmts {
-        let .Store { addr, value } = s else { continue }
-        if c.saved_register(f, addr, value) is .Some(k) { saved |= 1u64 << k; continue }
-        let a = f.node(addr)
-        let v = f.node(value)
-        if a.op != .Frame || a.imm.to_i64() >= c.row_start() || v.op != .Frame { continue }
-        let at = v.imm.to_i64()
-        if at <= c.row_start() || at >= c.stack_start || at % 4 != 0 { continue }
-        first = ((at - c.row_start()) / 4).to_u64()
+        if s is .Store { addr, value } && c.saved_register(f, addr, value) is .Some(k) { saved |= 1u64 << k }
+    }
+    if saved >> (c.int_count - 2) != 3 { return .None }
+    // The cursor may be initialized after an early exit test. A store
+    // in the entry block wins: later writes advance that same cursor.
+    let first = c.int_count
+    for i in 0..f.blocks.len() {
+        for s in f.blocks[i].stmts {
+            let .Store { addr, value } = s else { continue }
+            let a = f.node(addr)
+            let v = f.node(value)
+            if a.op != .Frame || a.imm.to_i64() >= c.row_start() || v.op != .Frame { continue }
+            let at = v.imm.to_i64()
+            if at <= c.row_start() || at >= c.stack_start || at % 4 != 0 { continue }
+            let k = ((at - c.row_start()) / 4).to_u64()
+            if first != c.int_count && first != k { return .None }
+            first = k
+        }
+        if i == entry.to_u64() && first != c.int_count { break }
     }
     if first + 1 >= c.int_count || (saved >> first) != (1u64 << (c.int_count - first)) - 1 { return .None }
     // A local can also point into a fixed parameter or a structure. Where
@@ -1181,25 +1191,30 @@ priv fn short_arm_save(f: ir.Func) -> Option<Variadic> {
     .None
 }
 
-/// Equality with a constant in a named register, possibly truncated to the
-/// width of the source selector.
-priv fn list_test(c: abi.Convention, f: ir.Func, v: Variadic, cond: u32) -> Option<(u64, u8, u64)> {
-    let n = f.node(cond)
-    if n.op != .Eq && n.op != .Ne { return .None }
-    let value = f.as_const(n.b)?
-    let a = f.node(n.a)
+/// A named register, possibly truncated to the width of a selector.
+priv fn list_key(c: abi.Convention, f: ir.Func, v: Variadic, end: ir.End) -> Option<(u64, u8)> {
+    let id = match end {
+        .Branch { cond, .. } => {
+            let n = f.node(cond)
+            if (n.op != .Eq && n.op != .Ne) || f.as_const(n.b).is_none() { return .None }
+            n.a
+        }
+        .Switch { value, .. } => value
+        _ => return .None
+    }
+    let a = f.node(id)
     let input = if a.op == .Trunc { f.node(a.a) } else { a }
     if input.op != .Input { return .None }
     let k = c.int_index(input.imm)?
     if k >= v.ints { return .None }
-    .Some((k, a.bits, value))
+    .Some((k, a.bits))
 }
 
 /// Only consider a promoted save area for this inference when a named
 /// parameter actually controls which part of the list the function reads.
 priv fn tests_list(c: abi.Convention, f: ir.Func, v: Variadic) -> bool {
     if v.floats != 0 || v.ints == 0 || v.ints + 1 >= c.int_count { return false }
-    for b in f.blocks { if b.end is .Branch { cond, .. } && list_test(c, f, v, cond).is_some() { return true } }
+    for b in f.blocks { if list_key(c, f, v, b.end).is_some() { return true } }
     false
 }
 
@@ -1207,7 +1222,8 @@ priv fn tests_list(c: abi.Convention, f: ir.Func, v: Variadic) -> bool {
 /// addresses and both sides of any test we cannot resolve. A save by itself
 /// does not read an argument; a load from the saved word does. If its address
 /// escapes, the rest of the list is unknown.
-priv fn selected_words(c: abi.Convention, f: ir.Func, v: Variadic, selector: (u64, u8, u64)) -> Option<u64> {
+priv fn selected_words(c: abi.Convention, lifted: Lifted, v: Variadic, key: (u64, u8), choice: Option<u64>) -> Option<u64> {
+    let f: view ir.Func = lifted.f
     let reached = Vec.filled(f.blocks.len(), false)
     let blocks: Vec<u32> = [0]
     let work: Vec<u32> = []
@@ -1232,9 +1248,22 @@ priv fn selected_words(c: abi.Convention, f: ir.Func, v: Variadic, selector: (u6
             .Jump(to) => blocks.push(to)
             .Branch { cond, yes, no } => {
                 work.push(cond)
-                if list_test(c, f, v, cond) is .Some(t) && t.0 == selector.0 && t.1 == selector.1 {
-                    blocks.push(if (t.2 == selector.2) == (f.node(cond).op == .Eq) { yes } else { no })
+                if list_key(c, f, v, f.blocks[i].end) == .Some(key) {
+                    let n = f.node(cond)
+                    blocks.push(if (f.as_const(n.b) == choice) == (n.op == .Eq) { yes } else { no })
                 } else { blocks.push(yes); blocks.push(no) }
+            }
+            .Switch { value, cases, default } => {
+                work.push(value)
+                if list_key(c, f, v, f.blocks[i].end) == .Some(key) {
+                    let to = default
+                    for case in cases { if choice == .Some(case.value) { to = case.block; break } }
+                    if to == ir.NONE { return .None }
+                    blocks.push(to)
+                } else {
+                    for case in cases { blocks.push(case.block) }
+                    if default != ir.NONE { blocks.push(default) }
+                }
             }
             .Return { value, float, high, rest } => for id in [value, float, high, rest] { if id != ir.NONE { returns.push(id) } }
             .Stop => ()
@@ -1255,13 +1284,13 @@ priv fn selected_words(c: abi.Convention, f: ir.Func, v: Variadic, selector: (u6
         if seen[id] { continue }
         seen[id] = true
         let n = f.nodes[id]
-        if n.op == .Input && c.int_index(n.imm) is .Some(k) { words = std.num.max(words, k + 1) }
+        if n.op == .Input && place_of_argument(c, lifted.slots, f, id) is .Some(k) { words = std.num.max(words, k + 1) }
         if n.op == .Frame && !result { return .None }
         if n.op == .Load {
             let from = f.node(n.a)
             let last = frame_offset(f, n.a)
             // Clang can share the last load among cases with different cursors.
-            if from.op == .Phi {
+            if from.op == .Phi && f.may_be_on_stack(n.a) {
                 let p: view ir.Phi = f.phis[from.imm]
                 for k in 0..p.args.len() {
                     if !reached[f.blocks[p.block].preds[k]] { continue }
@@ -1286,23 +1315,40 @@ priv fn selected_words(c: abi.Convention, f: ir.Func, v: Variadic, selector: (u6
     .Some(words)
 }
 
-priv fn select_list(c: abi.Convention, f: ir.Func, v: Variadic, mut s: abi.Signature) {
-    if !f.consumed.is_empty() || s.reads + v.ints > c.int_count { return }
+priv fn select_list(c: abi.Convention, lifted: Lifted, v: Variadic, mut s: abi.Signature) {
+    let f: view ir.Func = lifted.f
+    if !f.consumed.is_empty() { return }
     if c.is_in_a_row() && s.reads == 0 && is_address_used(f, v.area + (v.ints * c.bytes()).to_i64()) { s.reads = c.int_count - v.ints }
     if s.reads == 0 { return }
-    if v.ints + s.reads < c.int_count && selected_words(c, f, v, (0, 0, 0)) is .Some(all) && all == v.ints + s.reads {
-        s.selected.push((0, 0, 0, all))
+    let most = v.ints + s.reads
+    if most < c.int_count && selected_words(c, lifted, v, (0, 0), .None) == .Some(most) {
+        s.selected.push((0, 0, .None, most))
     }
-    // Bound the number of walks even in a large dispatch function.
+    // Follow one selector at a time. The default is only valid after we
+    // have accounted for every constant tested against this register.
+    let keys: Map<(u64, u8), Set<u64>> = Map.new()
     let left: u64 = 32
     for b in f.blocks {
-        let .Branch { cond, .. } = b.end else { continue }
-        let .Some(t) = list_test(c, f, v, cond) else { continue }
-        if left == 0 { break }
-        left -= 1
-        if selected_words(c, f, v, t) is .Some(count) && count < v.ints + s.reads {
-            s.selected.push((t.0, t.1, t.2, count))
+        let .Some(key) = list_key(c, f, v, b.end) else { continue }
+        let values = keys.remove(key) ?? Set.new()
+        match b.end {
+            .Branch { cond, .. } => { values.insert(f.as_const(f.node(cond).b) ?? 0) }
+            .Switch { cases, .. } => for item in cases { values.insert(item.value) }
+            _ => ()
         }
+        keys.insert(key, move values)
+    }
+    for key in keys.keys_view() {
+        let .Some(values) = keys.get_view(key) else { continue }
+        let other = selected_words(c, lifted, v, key, .None) ?? most
+        for value in values.items_view() {
+            if left == 0 { return }
+            left -= 1
+            // An unresolved case must not fall through to a shorter default.
+            let .Some(count) = selected_words(c, lifted, v, key, .Some(value)) else { other = most; continue }
+            if count < most || other < most { s.selected.push((key.0, key.1, .Some(value), count)) }
+        }
+        if other < most { s.selected.push((key.0, key.1, .None, other)) }
     }
 }
 
