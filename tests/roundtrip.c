@@ -6,6 +6,8 @@
 //   str                          a random NUL-terminated string in a writable buffer
 //   text                         a result that points to a constant string
 // After a line `//@only x86-64` come functions that other architectures cannot compile.
+// A line `//@lost add x86-64 gcc -O[23]` says that the decompiled `add` is known to lose its result, or a part of
+// it, in the builds that match. Such a function is no failure there, but it is one if that is all right again.
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdarg.h>
