@@ -1058,6 +1058,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   with a pointer to a function, a union or an enum without a name in the prototype. One line on standard error counts
   what was left out, for each reason (`Info.notice`). It says nothing about fields, which are gaps in their record,
   prototypes of imports, copies that the compiler made of a function (`.constprop`), or debug files elsewhere.
+- When GCC removes an argument on the stack in a copy of a function, the next argument can still get the name
+  and type of the missing one, without a note. The check for shifted slots misses i386 and 32-bit ARM, a function
+  that realigns its own stack, and `.isra` copies that receive what a pointer points to on the stack instead of
+  the pointer, with the following words moved up.
 - No separate dSYM, legacy PDB or OMAP address translation. Public symbols
   and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
