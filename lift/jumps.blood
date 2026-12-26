@@ -22,6 +22,8 @@ pub struct Jumps {
     short_tables: Set<u64> = Set.new()
     /// The cases of each jump that can belong to the table behind its own, because it is not known where that starts.
     extra_cases: Map<u64, Vec<u64>> = Map.new()
+    /// Those of them for which that is so because the other table seems to start in front of their own.
+    covered_tables: Set<u64> = Set.new()
     /// Those whose register with the address of the table can have something else on some way, and that address.
     assumed_tables: Map<u64, u64> = Map.new()
     /// Those with an entry that only a later one speaks for. Its code looks like a part of the function from then on.
@@ -123,7 +125,7 @@ priv fn World.entry_of(w: World, t: JumpTable, index: i64) -> Option<u64> {
         let to = w.image.code_address(at)
         return if w.starts_insn(to) { .Some(to) } else { .None }
     }
-    let entry = w.read_only(at, t.width * 8)?
+    let entry = w.listed(at, t.width * 8)?
     if t.base == 0 && w.image.machine == .Arm32 {
         if w.image.microcontroller && entry & 1 == 0 && !t.is_marked && !w.image.relocations.pointers.contains(at) { return .None }
         return .Some(w.image.code_address(entry))
@@ -158,24 +160,102 @@ priv fn World.first_index(w: World, t: JumpTable, places: Set<u64>, is_exact: bo
     .None
 }
 
-/// Whether the code of `g`, which is for i386, shows that Clang has made it. GCC takes what the lowest case is, or a part of
-/// that, from the address of a table instead of the index, so that the table seems to start in front of its first entry.
+/// Whether `index` has 64 bits, and the code has added a number to it when it had 32. A compiler cannot take that from the
+/// address of the table instead, so the lowest case is not in there either.
+fn ir.Func.is_made_smaller(f: ir.Func, index: u32) -> bool {
+    if index == ir.NONE || f.node(index).op != .Zext { return false }
+    let n = f.node(f.node(index).a)
+    n.bits == 32 && n.op == .Add && f.as_const(n.b) is .Some(_)
+}
+
+/// Whether the code of `g`, which is for x86, shows that Clang has made it. GCC takes what the lowest case is, or a part of
+/// that, from the address of a table instead of the index, so that the table seems to start in front of its first entry. For
+/// x86-64, it does that if the index has 64 bits.
 ///
-/// Clang asks for its own address with `call` and `pop` in the function itself, where GCC calls another function. And it adds a
-/// negative number where GCC subtracts. GCC only adds -1, for the carry, and -128, which is shorter than 128.
-priv fn World.is_from_clang(w: World, g: cfg.Graph) -> bool {
+/// Clang asks for its own address with `call` and `pop` in the function itself, where GCC calls another function. On i386, it
+/// saves `ebx` before `edi` and `esi`, and GCC saves it last. MSVC does it like Clang, so that only counts in ELF files. And Clang
+/// adds a negative number to a register where GCC subtracts. GCC only adds -1, -128, which is shorter than 128, the lowest number,
+/// which has no positive counterpart, an address, and any number if it needs the carry or the overflow of the sum, as for numbers
+/// of 64 bits. For half a register or a byte, it can add others.
+fn World.is_from_clang(w: World, g: cfg.Graph) -> bool {
+    if w.image.maker != .Unknown { return w.image.maker == .Clang }
+    if w.image.machine == .I386 && w.image.format == .Elf && w.saves_rbx_first(g) { return true }
     for b in g.blocks {
         for k in 0..b.insns.len() {
             let i: view x86.Insn = b.insns[k]
             let name: view str = w.tables.name(i.name)
             if name == "call" && i.operands[0] is .Target(to) && to == i.end() && k + 1 < b.insns.len() && w.tables.name(b.insns[k + 1].name) == "pop" { return true }
-            if name == "add" && i.operands[0] is .Reg(_) && i.operands[1] is .Imm { value, .. } {
-                let n = ir.signed(value.to_u64() & 0xffff_ffff, 32)
-                if n < -1 && n != -128 { return true }
+            if name == "add" && i.operands[0] is .Reg(r) && r.size >= 4 && i.operands[1] is .Imm { value, .. } {
+                let at = value.to_u64() & ir.mask(w.convention.word)
+                let n = if r.size == 4 { ir.signed(at, 32) } else { value }
+                if n < -1 && n != -128 && n != -0x8000_0000 && w.image.segment_at(at) is .None && !w.takes_carry(b, k + 1) { return true }
             }
         }
     }
     false
+}
+
+/// Whether the function saves `ebx` when it starts, and `edi` or `esi` only then.
+priv fn World.saves_rbx_first(w: World, g: cfg.Graph) -> bool {
+    let is_saved = false
+    for b in g.blocks {
+        if b.start != g.entry { continue }
+        for i in b.insns {
+            let name: view str = w.tables.name(i.name)
+            if name == "call" { break }
+            if name != "push" || !(i.operands[0] is .Reg(_)) { continue }
+            let .Reg(r) = i.operands[0] else { continue }
+            if r.num == x86.RBX { is_saved = true }
+            // Later ones can be arguments.
+            if r.num == x86.RSI || r.num == x86.RDI { return is_saved }
+        }
+    }
+    false
+}
+
+/// Whether the instructions of `b` from `first` on look at the carry or the overflow of what is before them.
+priv fn World.takes_carry(w: World, b: cfg.Block, first: u64) -> bool {
+    for k in first..b.insns.len() {
+        let name: view str = w.tables.name(b.insns[k].name)
+        // Equal or not, the sign and the parity need neither.
+        for start in ["j", "set", "cmov"] { if cfg.condition_code(name, start) is .Some(cc) && !(cc == 4 || cc == 5 || (cc >= 8 && cc < 12)) { return true } }
+        for one in ["adc", "sbb", "rcl", "rcr", "cmc", "lahf", "pushf", "pushfd"] { if name == one { return true } }
+        for one in ["add", "sub", "cmp", "test", "and", "or", "xor", "neg", "mul", "imul", "call"] { if name == one { return false } }
+    }
+    false
+}
+
+/// The first entry of `t` from `low` on that leads into the function at `entry`. The lowest cases may be missing, since a
+/// compiler lets the table seem to start in front of its first entry then, where something else is. No table of functions can be
+/// there, as this could be a call through it, and nothing that the program can change. Neither can one of `starts`, where another
+/// table starts: that one has the entries behind it.
+priv fn World.first_label(w: World, t: JumpTable, low: i64, entry: u64, starts: Set<u64>) -> Option<i64> {
+    if t.code || t.index == ir.NONE { return .None }
+    for k in low..low + FAR_ENOUGH {
+        let place = w.entry_place(t, k)
+        if k > low && starts.contains(place) { return .None }
+        let .Some(to) = w.entry_of(t, k) else {
+            if w.image.segment_at(place) is .Some(s) && s.writable { return .None }
+            continue
+        }
+        if to == entry { return .None }
+        if same_function(w, entry, to) { return .Some(k) }
+        if w.image.function_at(to) is .Some(f) && f.addr == to && !f.is_part { return .None }
+        if t.base == 0 && w.image.extern_at(to) is .Some(_) { return .None }
+    }
+    .None
+}
+
+/// Whether the entry of `t` for the lowest number in `range` belongs to the table of a function other than the one with the graph
+/// `g`. A part of this one that is elsewhere leads back to it, and a table with an entry for each number starts with the first.
+priv fn World.may_start_early(w: World, g: cfg.Graph, t: JumpTable, range: Range) -> bool {
+    if t.code || t.index == ir.NONE || w.image.machine == .Arm32 || w.image.machine == .Arm64 { return false }
+    let .Some(to) = w.entry_of(t, range.low) else { return false }
+    if !w.image.is_code(to) || same_function(w, g.entry, to) || w.is_part(to) { return false }
+    let .Some(other) = w.image.function_at(to) else { return false }
+    let is_whole = true
+    for k in range.low..range.high { if !(w.entry_of(t, k) is .Some(at) && w.image.is_code(at)) { is_whole = false; break } }
+    !is_whole && !w.pieces_of(t, range, g.entry).contains(other.addr)
 }
 
 /// Which entry of `t` is at `place`, if it is one.
@@ -1081,9 +1161,10 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
     let jumps: Vec<(u32, u32, Option<JumpTable>, Option<Range>, bool)> = []
     let full: Map<Dispatch, u64> = Map.new()
     let starts: Set<u64> = Set.new()
-    // Where tables start at the earliest.
-    let earliest: Set<u64> = Set.new()
-    let is_exact = w.image.machine == .X86 || w.image.machine == .I386 && w.is_from_clang(g)
+    // Where tables start at the earliest, each with the address that the code has for it.
+    let earliest: Set<(u64, u64)> = Set.new()
+    // This looks at all of the code, so it has to wait for a table.
+    let is_from_clang = Option<bool>.None
     let places = if w.image.machine == .Arm64 { addresses_in(g) } else { Set.new<u64>() }
     for b in 1..f.blocks.len() {
         if g.blocks[b - 1].count() == 0 || !reachable[b] { continue }
@@ -1129,10 +1210,19 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
                     }
                 }
             }
-            let start = if t.index == ir.NONE { Option<i64>.None } else { w.first_index(t, places, is_exact, g.blocks[b - 1]) }
+            if is_from_clang is .None { is_from_clang = .Some((w.image.machine == .X86 || w.image.machine == .I386) && w.is_from_clang(g)) }
+            let start = if t.index == ir.NONE { Option<i64>.None } else { w.first_index(t, places, (is_from_clang ?? false) || f.is_made_smaller(t.index), g.blocks[b - 1]) }
             if start is .Some(k) && !checked && range is .Some(r) && k > r.low && k < r.high { range = .Some(Range { low: k, high: r.high }) }
+            // GCC's code can also seem to start in the table of another function.
+            if range is .Some(r) && !checked && start is .None && w.may_start_early(g, t, r) && w.first_label(t, r.low, g.entry, starts) is .Some(k) && k < r.high {
+                range = .Some(Range { low: k, high: r.high })
+            }
             let low = if range is .Some(r) { r.low } else { start ?? 0 }
             let entry = w.entry_of(t, low)
+            if entry is .None && range is .None && start is .None {
+                low = w.first_label(t, low, g.entry, starts) ?? low
+                entry = w.entry_of(t, low)
+            }
             // Whole addresses that are further apart belong to structures. Most of those are of functions.
             let word = w.convention.bytes()
             let is_label = t.width.to_u64() != word || t.step == word || entry is .Some(to) && to != g.entry && same_function(w, g.entry, to)
@@ -1148,7 +1238,7 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
             } else if t.index != ir.NONE {
                 // If it is a guess, the first cases can be missing, and this is still in the table before it.
                 let is_sure = checked || is_known && !j.guessed_tables.contains(g.blocks[b - 1].last_addr())
-                if is_sure { starts.insert(w.entry_place(t, low)) } else { earliest.insert(w.entry_place(t, low)) }
+                if is_sure { starts.insert(w.entry_place(t, low)) } else { earliest.insert((w.entry_place(t, if range is .Some(r) { r.low } else { 0 }), t.at)) }
             }
         }
         jumps.push((b.to_u32(), target, table, range, checked))
@@ -1166,13 +1256,23 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
         // Whether the first of the cases has another number than in the last round.
         let is_shifted = false
         if table is .Some(t) {
-            let first = if range is .Some(r) { r.low } else { w.first_index(t, places, is_exact, from) ?? 0 }
+            let first = if range is .Some(r) { r.low } else { w.first_index(t, places, (is_from_clang ?? false) || f.is_made_smaller(t.index), from) ?? 0 }
             let is_guess = false
             // A call through a table of functions is no `switch`, although one of them can be this one.
             let holds_functions = w.holds_functions(t, first, if range is .Some(r) { r.high } else { FAR_ENOUGH }, g.entry)
             if !holds_functions { targets = w.read_table(g, from, starts, t, range, first, checked, mut is_guess) }
-            // Assembly may leave out the case that never happens.
-            if targets.len() == 0 && range is .None && !holds_functions { first += 1; targets = w.read_table(g, from, starts, t, range, first, false, mut is_guess) }
+            // The cases that never happen may be missing.
+            if targets.len() == 0 && range is .None && !holds_functions && w.first_label(t, first, g.entry, starts) is .Some(k) {
+                first = k
+                targets = w.read_table(g, from, starts, t, range, first, false, mut is_guess)
+            }
+            // If the last round went on into a table that nobody knew yet, what came from there is no code. It can overlap what the
+            // entries before it lead to, but says nothing against them.
+            if !checked && known.len() > targets.len() && j.first_cases.get_cloned(jump) == .Some(first.to_u64()) {
+                for k in targets.len()..known.len() {
+                    if k > 0 && starts.contains(w.entry_place(t, first + k.to_i64())) { targets = known.slice(0, k); break }
+                }
+            }
             let is_whole = range is .Some(r) && targets.len().to_i64() == r.high - r.low
             // What an index is computed with is no check. A table that does not have an entry for the first of its
             // values begins where the entries start to lead into this function.
@@ -1186,8 +1286,15 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
             }
             if is_guess { let _ = j.doubted_tables.insert(jump) }
             j.extra_cases.remove(jump)
+            // GCC can take so much from the address of a table that it seems to start in front of the one before it. Then only the
+            // first entry here is no part of that.
+            let is_covered = false
+            for (at, table) in earliest.items_view() { if table != t.at && at <= w.entry_place(t, first) { is_covered = true } }
+            if is_covered { j.covered_tables.insert(jump) } else { j.covered_tables.remove(jump) }
             for k in 1..targets.len() {
-                if !earliest.contains(w.entry_place(t, first + k.to_i64())) { continue }
+                let starts_here = is_covered
+                for (at, _) in earliest.items_view() { if at == w.entry_place(t, first + k.to_i64()) { starts_here = true } }
+                if !starts_here { continue }
                 let before = targets.slice(0, k)
                 j.extra_cases.insert(jump, [to for to in targets.slice(k, targets.len()) if !before.contains(to)])
                 break
@@ -1260,38 +1367,71 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
 /// Takes away what the function found in a register when it started from the ways that lead from a jump to cases which can be
 /// those of another table. The code there takes what the way from the right jump has set. If it seemed to look at the
 /// register itself, that would count as a parameter, or as the second word of a result.
-fn Lifter.forget_at_extra_cases(mut l: Lifter, g: cfg.Graph, j: Jumps) {
-    if l.convention.style != .Cdecl { return }
-    let ways: Set<(u32, u32)> = Set.new()
+///
+/// Not if the rest of the function needs what was in the register. That makes it a parameter anyway, and then it is one on
+/// these ways, too: such a case may well belong to its jump. If the other table seems to start in front of the right one, nearly
+/// no case is certain. Then the register is only forgotten if it cannot be a parameter.
+fn Lifter.forget_at_extra_cases(mut l: Lifter, w: World, g: cfg.Graph, j: Jumps, slots: Vec<Slot>) {
+    // Each way, and whether the table of its jump is covered.
+    let ways: Map<(u32, u32), bool> = Map.new()
     for n in 0..g.blocks.len() {
         if g.blocks[n].count() == 0 { continue }
-        let .Some(extra) = j.extra_cases.get_cloned(g.blocks[n].last_addr()) else { continue }
-        for to in extra { if g.index.get_cloned(to) is .Some(block) { ways.insert((n.to_u32() + 1, block + 1)) } }
+        let jump = g.blocks[n].last_addr()
+        let .Some(extra) = j.extra_cases.get_cloned(jump) else { continue }
+        for to in extra { if g.index.get_cloned(to) is .Some(block) { ways.insert((n.to_u32() + 1, block + 1), j.covered_tables.contains(jump)) } }
     }
-    if ways.is_empty() { return }
+    if ways.len() == 0 { return }
+    // Each argument of a phi that was taken away, with what it was, and whether its table is covered.
+    let taken: Vec<(u64, u64, u32, bool)> = []
     for p in 0..l.f.phis.len() {
         let to = l.f.phis[p].block
         for k in 0..l.f.phis[p].args.len() {
             let arg = l.f.phis[p].args[k]
-            if !ways.contains((l.f.blocks[to].preds[k], to)) || !l.f.has_unset(arg) { continue }
+            let .Some(is_covered) = ways.get_cloned((l.f.blocks[to].preds[k], to)) else { continue }
+            if l.f.unset_in(l.convention, arg).is_empty() { continue }
+            taken.push((p, k, arg, is_covered))
             let gone = l.f.undef(l.f.node(arg).bits)
             l.f.phis[p].args[k] = gone
         }
     }
+    if taken.is_empty() { return }
+    let live = l.f.live()
+    let users = l.f.users(live)
+    let idle = idle_uses(l.f, users, w.outside.contains(l.f.blocks[0].addr))
+    // The registers that are parameters, or could be.
+    let registers: Set<u64> = Set.new()
+    let takes_stack = false
+    for i in 0..l.f.nodes.len() {
+        let n = l.f.nodes[i]
+        if !live[i] || n.op != .Input { continue }
+        if n.imm < 3 && w.has_purpose(l.f, slots, users, idle, i.to_u32()) { registers.insert(n.imm) }
+        if n.imm >= SLOTS.to_u64() && n.imm < FS_BASE.to_u64() && slots[n.imm - SLOTS.to_u64()].offset >= l.convention.stack_start { takes_stack = true }
+    }
+    for (_, _, arg, _) in taken { for id in l.f.unset_in(l.convention, arg) { registers.insert(l.f.nodes[id].imm) } }
+    // Compilers for i386 only put a word on the stack when all three registers have one.
+    let has_none = l.convention.style == .Cdecl && (w.outside.contains(l.f.blocks[0].addr) || takes_stack && registers.len() < 3)
+    for (p, k, arg, is_covered) in taken {
+        let is_needed = true
+        for id in l.f.unset_in(l.convention, arg) { if !w.has_purpose(l.f, slots, users, idle, id) { is_needed = false } }
+        if is_needed || (is_covered && !has_none) { l.f.phis[p].args[k] = arg }
+    }
 }
 
-/// Whether `id` is what `eax`, `ecx` or `edx` had when the function started, at least on some way.
-priv fn ir.Func.has_unset(f: ir.Func, id: u32) -> bool {
+/// What `id` can be that a register for arguments had when the function started. On i386, any that callers can change may be one.
+priv fn ir.Func.unset_in(f: ir.Func, c: abi.Convention, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
     let work: Vec<u32> = [id]
     let seen: Set<u32> = Set.new()
     while (try work.pop()).ok() is .Some(raw) {
         let at = f.resolve(raw)
         if !seen.insert(at) { continue }
         let n = f.nodes[at]
-        if n.op == .Input && n.imm < 3 { return true }
+        if n.op == .Input && (if c.style == .Cdecl { n.imm < 3 } else { c.int_index(n.imm) is .Some(_) }) { out.push(at) }
+        // The other half of a register may not be needed.
+        if n.op == .Zext || n.op == .Trunc { work.push(n.a) }
         if n.op == .Phi { for a in f.phis[n.imm].args { work.push(a) } }
     }
-    false
+    out
 }
 
 /// Lets jumps of the same kind share the `switch` of the first one, and returns whether anything is new.
