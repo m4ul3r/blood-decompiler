@@ -574,8 +574,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   value that was popped, which is a short way to move the stack pointer.
 - On Windows x64, one place is a register for a word or one for a number, not both. Which one a callee without a prototype
   takes shows when the function is complete (`World.choose_places`): what was set right before the call, or a number that
-  was made for this call alone, on every way to it (`is_made_for`). One that is also stored, calculated with or at hand for
-  another call can be left over, so then it is the word, with a note. If both have the same bits, that is for a list, whose
+  was made for this call alone (`is_number_for`): every way from where it was made comes to the call, nothing else uses it,
+  not even what looks unneeded, and it is not in one of these registers at a call of a function that is known, since that
+  can hand a number on without showing it. Otherwise it can be left over, so then it is the word, with a note. If both have the same bits, that is for a list, whose
   callee looks at the word. A function that calculates with what it was given in one of the two has no other parameter in
   that place. That it reaches the end shows nothing: on a way without a call, `xmm0` still has what the function was given.
 - On ARM64, a vector register is a number, the lower half of one with 128 bits, or eight bytes. It
