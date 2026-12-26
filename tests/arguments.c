@@ -148,3 +148,11 @@ KEEP long takes_aligned(int n, struct three_words s) { return s.a * 100 + s.b * 
 KEEP long (*volatile to_aligned)(int, struct three_words) = takes_aligned;
 //@ i64 pass_aligned i64 i32
 KEEP long pass_aligned(long x, int n) { struct three_words s = {x, 5, n}; return to_aligned(n, s) + 1; }
+
+// The callee is not known, so only the register behind it shows that the result before it is a number.
+KEEP double two_numbers_in(double a, double b) { return a * 3 + b; }
+KEEP double one_number_out(int k) { return k * 1.25; }
+double (*volatile to_two)(double, double) = two_numbers_in;
+double (*volatile to_one)(int) = one_number_out;
+//@ f64 numbers_after_result i32 i32
+KEEP double numbers_after_result(int k, int x) { double r = to_one(k); return to_two(to_one(x), k) + to_two(x, to_one(k)) + (r > x ? to_two(r, x) : r); }
