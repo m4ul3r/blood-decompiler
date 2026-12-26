@@ -354,7 +354,8 @@ static void check(const struct function *f, void *original, void *rebuilt, uint3
 }
 
 static void *load(const char *path, const char *version) {
-    void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    // As in Native.load, a fragment's own dependencies precede the runner's libc.
+    void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
     if (library) return library;
     fprintf(stderr, "the %s library does not load: %s\n", version, dlerror());
     exit(2);

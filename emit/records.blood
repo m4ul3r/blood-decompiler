@@ -74,44 +74,60 @@ priv fn observed_layout(mut accesses: Vec<Access>, addr: u64, variable: u64) -> 
     record_from(mut accesses, "record_${elf.hex(addr)}_$variable")
 }
 
-/// Treats repeated accesses to one place as one. Widths that clash there, an index, or places that overlap rule out a
-/// record, and so do elements of one width and kind, or nothing but the first one, which an array can have as well.
+/// Of two accesses to one place, what both together show. Widths and kinds that clash show nothing, but the sign does not
+/// matter: code also compares numbers with a sign as if they had none.
+priv fn meeting(a: Access, b: Access) -> Option<Access> {
+    if a.bits != b.bits || a.scale != 0 || b.scale != 0 { return .None }
+    let sort = a.sort
+    // A store does not say what it stores, and a pointer can lead to text.
+    if sort == .Void { sort = b.sort }
+    else if b.sort != .Void && b.sort != sort {
+        sort = match (sort, b.sort) {
+            (.Text, .Pointer) | (.Pointer, .Text) => .Pointer
+            (.Int, .Uint) | (.Uint, .Int) => .Int
+            _ => return .None
+        }
+    }
+    .Some(Access { sort, recursive: a.recursive || b.recursive, leads: a.leads || b.leads, seems_link: a.seems_link || b.seems_link, ..a })
+}
+
+/// One access for each place, in order. An index, places that overlap, or accesses that clash rule that out.
+priv fn places_of(mut accesses: Vec<Access>) -> Option<Vec<Access>> {
+    for a in mut accesses { if a.recursive { a.sort = .Pointer } }
+    accesses.sort_by { a, b => a.offset.cmp(b.offset) }
+    let out: Vec<Access> = []
+    let end: i64 = 0
+    for a in accesses {
+        if a.offset < 0 || a.offset > 65535 || a.scale != 0 || (a.bits != 8 && a.bits != 16 && a.bits != 32 && a.bits != 64) { return .None }
+        if out.len() > 0 && out[out.len() - 1].offset == a.offset { out[out.len() - 1] = meeting(out[out.len() - 1], a)?; continue }
+        if a.offset < end { return .None }
+        out.push(a)
+        end = a.offset + a.bits.to_i64() / 8
+    }
+    .Some(out)
+}
+
+/// The record with a field for each place, see `places_of`. Elements of one width and kind are none, nor is nothing but
+/// the first one: an array can have these as well.
 priv fn record_from(mut accesses: Vec<Access>, move tag: str) -> Option<dwarf.Record> {
     if accesses.len() < 2 { return .None }
-    let width = accesses[0].bits
+    let places = places_of(mut accesses)?
+    let width = places[0].bits
     let is_mixed = false
     let has_link = false
     let family: Sort = .Void
-    for a in mut accesses {
-        if a.recursive { a.sort = .Pointer }
+    for a in accesses {
         if a.bits != width { is_mixed = true }
         let here: Sort = if a.sort == .Uint { .Int } else { a.sort }
         if here == .Void { continue }
         if family != .Void && here != family { is_mixed = true }
         family = here
     }
-    accesses.sort_by { a, b => a.offset.cmp(b.offset) }
     let fields: Vec<dwarf.Field> = []
     let end: u64 = 0
-    let k: u64 = 0
-    while k < accesses.len() {
-        let a = accesses[k]
-        if a.offset < 0 || a.offset > 65535 || a.scale != 0 || (a.bits != 8 && a.bits != 16 && a.bits != 32 && a.bits != 64) { return .None }
+    for a in mut places {
         let offset = a.offset.to_u64()
         let size = a.bits.to_u64() / 8
-        if offset < end { return .None }
-        k += 1
-        while k < accesses.len() && accesses[k].offset == a.offset {
-            let b = accesses[k]
-            if b.scale != 0 || b.bits != a.bits { return .None }
-            if b.recursive { a.recursive = true }
-            if b.leads { a.leads = true }
-            if b.seems_link { a.seems_link = true }
-            if a.sort == .Void || (a.sort == .Text && b.sort == .Pointer) { a.sort = b.sort }
-            // A store does not say what it stores, and a pointer can lead to text.
-            if b.sort != .Void && a.sort != b.sort && !(a.sort == .Pointer && b.sort == .Text) { return .None }
-            k += 1
-        }
         // One of many functions can seem to have a link where the others show a number.
         if a.seems_link && (a.sort == .Void || a.sort == .Pointer) { a.sort = .Pointer; a.recursive = true }
         if a.recursive { has_link = true }
@@ -178,17 +194,92 @@ fn Inference.alike_variables(inf: Inference, f: ir.Func, plan: Plan, alike: Alik
     out
 }
 
+/// The group of variables for the first value of each group of alike ones.
+priv fn groups_by_root(f: ir.Func, plan: Plan, alike: Alike, groups: Vec<Vec<u64>>) -> Map<u32, u64> {
+    let out: Map<u32, u64> = Map.new()
+    for g in 0..groups.len() {
+        for v in groups[g] {
+            if is_choice(plan, alike, v) { continue }
+            for id in plan.variables[v].members { if plan.live[id] && f.resolve(id) == id && may_lead(f, id) { out.insert(alike.root(id), g) } }
+        }
+    }
+    out
+}
+
+/// All accesses through the variables of a group.
+fn Inference.accesses_of(inf: Inference, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, group: Vec<u64>) -> Vec<Access> {
+    let out: Vec<Access> = []
+    for v in group {
+        for a in inf.evidence[v].accesses {
+            let sort = if a.sort == .Void && a.bits == f.word && is_address(f, plan, users, types, a.value) { Sort.Pointer } else { a.sort }
+            out.push(Access { recursive: a.is_link, sort, ..a })
+        }
+    }
+    out
+}
+
+/// Joins the groups that come from the same field of things that are alike, unless something does not fit: then the
+/// field is one of a union. If each shows something that the other does not, nobody knows.
+fn Inference.join_fields(inf: Inference, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, groups: Vec<Vec<u64>>, alike: Alike) -> Vec<Vec<u64>> {
+    let group_at = groups_by_root(f, plan, alike, groups)
+    let same: Map<(u32, i64), Vec<u64>> = Map.new()
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        if !plan.live[i] || f.resolve(id) != id || f.nodes[i].op != .Load || f.nodes[i].bits != f.word { continue }
+        let .Some(g) = group_at.get_cloned(alike.root(id)) else { continue }
+        let .Some((base, distance)) = fixed_place(f, f.nodes[i].a) else { continue }
+        if !may_lead(f, base) { continue }
+        let place = (alike.root(base), distance)
+        if same.get_view(place) is .Some(known) && known.contains(g) { continue }
+        same.push_entry(place, g)
+    }
+    let into: Vec<u64> = [g for g in 0..groups.len()]
+    let shown: Map<u64, Vec<Access>> = Map.new()
+    for place in same.keys() {
+        let known = same.get_cloned(place) ?? []
+        if known.len() < 2 { continue }
+        let roots: Vec<u64> = []
+        for g in known {
+            let root = g
+            while into[root] != root { root = into[root] }
+            if roots.contains(root) { continue }
+            roots.push(root)
+            if !shown.contains(root) { shown.insert(root, inf.accesses_of(f, plan, users, types, groups[root])) }
+        }
+        let all: Vec<Access> = []
+        for root in roots { for a in shown.get_cloned(root) ?? [] { all.push(a) } }
+        if roots.len() < 2 || places_of(mut all).is_none() { continue }
+        roots.sort()
+        for k in 1..roots.len() {
+            let (first, second) = (shown.get_cloned(roots[0]) ?? [], shown.get_cloned(roots[k]) ?? [])
+            if places_of(mut first) is .Some(x) && places_of(mut second) is .Some(y) && (has_places(x, y) || has_places(y, x)) {
+                into[roots[k]] = roots[0]
+                shown.insert(roots[0], all_places(x, y) ?? x)
+            }
+        }
+    }
+    let out: Vec<Vec<u64>> = [[] for _ in groups]
+    for g in 0..groups.len() {
+        let root = g
+        while into[root] != root { root = into[root] }
+        for v in groups[g] { out[root].push(v) }
+    }
+    out.retain { group => group.len() > 0 }
+    for group in mut out { group.sort() }
+    out
+}
+
 /// For each group, the record that several functions share, if all agree that get or return something of it.
 priv fn agreed_records(w: lift.World, f: ir.Func, plan: Plan, alike: Alike, slots: Vec<lift.Slot>, groups: Vec<Vec<u64>>) -> Map<u64, u64> {
     let out: Map<u64, u64> = Map.new()
     if w.record_at.len() == 0 { return out }
-    let group_at: Map<u32, u64> = Map.new()
-    for g in 0..groups.len() { for v in groups[g] { if is_choice(plan, alike, v) { continue }; for id in plan.variables[v].members { if plan.live[id] && f.resolve(id) == id && may_lead(f, id) { group_at.insert(alike.root(id), g) } } } }
+    let group_at = groups_by_root(f, plan, alike, groups)
     let shown: Vec<(u64, u64)> = []
     for i in 0..f.nodes.len() {
         let id = i.to_u32()
         if !plan.live[i] || f.resolve(id) != id { continue }
         if group_at.get_cloned(alike.root(id)) is .Some(g) && direct_port(w, f, slots, id) is .Some(key) && w.record_at.get_cloned(key) is .Some(r) { shown.push((g, r)) }
+        if f.nodes[i].op == .Load && f.nodes[i].bits == f.word && group_at.get_cloned(alike.root(id)) is .Some(g) && field_at(w, f, slots, f.nodes[i].a) is .Some((field, _, _)) && w.record_at.get_cloned(field) is .Some(r) { shown.push((g, r)) }
         if f.nodes[i].op != .Call { continue }
         let call: view ir.Call = f.calls[f.nodes[i].imm]
         let .Direct(to) = call.callee else { continue }
@@ -210,7 +301,7 @@ priv fn has_fields(r: dwarf.Record, accesses: Vec<Access>) -> bool {
 }
 
 /// The records that variables point to, by variable.
-fn Inference.records(mut inf: Inference, w: lift.World, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, groups: Vec<Vec<u64>>, alike: Alike, slots: Vec<lift.Slot>) -> Map<u64, RecordLayout> {
+fn Inference.records(mut inf: Inference, w: lift.World, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, move groups: Vec<Vec<u64>>, alike: Alike, slots: Vec<lift.Slot>) -> Map<u64, RecordLayout> {
     let out: Map<u64, RecordLayout> = Map.new()
     for v in 0..types.len() {
         if types[v].sort != .Pointer || inf.evidence[v].text || inf.evidence[v].accesses.len() < 2 { continue }
@@ -219,15 +310,10 @@ fn Inference.records(mut inf: Inference, w: lift.World, f: ir.Func, plan: Plan, 
         }
         if observed_layout(mut inf.evidence[v].accesses, f.blocks[0].addr, v) is .Some(r) { out.insert(v, .Observed(r)) }
     }
+    groups = inf.join_fields(f, plan, users, types, groups, alike)
     let agreed = agreed_records(w, f, plan, alike, slots, groups)
     for g in 0..groups.len() {
-        let all: Vec<Access> = []
-        for v in groups[g] {
-            for a in inf.evidence[v].accesses {
-                let sort = if a.sort == .Void && a.bits == f.word && is_address(f, plan, users, types, a.value) { Sort.Pointer } else { a.sort }
-                all.push(Access { recursive: a.is_link, sort, ..a })
-            }
-        }
+        let all = inf.accesses_of(f, plan, users, types, groups[g])
         if agreed.get_cloned(g) is .Some(id) && w.debug.records.get_view(id) is .Some(r) && has_fields(r, all) {
             for v in groups[g] { out.insert(v, .Source(id)) }
         } else if groups[g].len() > 1 && observed_layout(mut all, f.blocks[0].addr, groups[g][0]) is .Some(r) {
