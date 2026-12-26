@@ -84,3 +84,8 @@ APART int64_t all_wide(int n, ...) { va_list l; va_start(l, n); __int128 s = 0; 
 //@ i64 t_all_wide i64 i64
 int64_t t_all_wide(int64_t x, int64_t y) { return all_wide(5, (__int128)x << 64 | (uint64_t)y, (__int128)y, (__int128)5, (__int128)x * y, (__int128)7); }
 #endif
+#ifdef __aarch64__
+APART double row_of_numbers(int n, double a, double b, double c, ...) { va_list l; va_start(l, c); double s = n + a * 3 + b * 5 + c; s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); s = s * 2 + va_arg(l, double); va_end(l); return s; }
+//@ f64 t_row_of_numbers i32 i32
+double t_row_of_numbers(int x, int y) { return row_of_numbers(x, y, 1.5, x, (double)y, 2.5, (double)x, 3.5, 4.5, (double)y, 5.5, (double)x); }
+#endif
