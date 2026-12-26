@@ -49,7 +49,8 @@ KINDS = [
 
 def rows():
     """The variants in the maps after the one-byte one, with the shorthands written out."""
-    text = open(TABLES).read()
+    with open(TABLES) as table:
+        text = table.read()
     for name in ["MAP_0F", "MAP_0F38", "MAP_0F3A", "GROUPS"]:
         body = re.search(rf'{name}: str = r#"\n(.*?)"#', text, re.S)[1]
         for line in body.splitlines():
