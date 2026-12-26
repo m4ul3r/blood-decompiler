@@ -155,4 +155,6 @@ KEEP double one_number_out(int k) { return k * 1.25; }
 double (*volatile to_two)(double, double) = two_numbers_in;
 double (*volatile to_one)(int) = one_number_out;
 //@ f64 numbers_after_result i32 i32
-KEEP double numbers_after_result(int k, int x) { double r = to_one(k); return to_two(to_one(x), k) + to_two(x, to_one(k)) + (r > x ? to_two(r, x) : r); }
+KEEP double numbers_after_result(int k, int x) { return to_two(to_one(x), k) + to_two(x, to_one(k)); }
+//@ f64 more_after_result i32 i32
+KEEP double more_after_result(int k, int x) { double r = to_one(k); return r > x ? to_two(r, x) : r; }
