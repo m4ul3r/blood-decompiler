@@ -73,8 +73,9 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM and i386 (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `inside` (calls into a function's own middle, on x86); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
+| `lift/mips*` | The same for MIPS32: `mips` (delay slots), `_integer`, `_memory` (also `lwl` with `lwr`), `_float` (coprocessor 1), `_frame`. Arguments under O32 are in `arm32_arguments` (`Taken.leads`) |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records`, `alike` and `propagate` (structures, which values of a function lead to the same one, and which functions share them), `aggregates` (structures by value on ARM32), `tables` (addresses that are more than those of texts), `texts` (parameters that are texts up to the zero), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `stackargs.c` what calls pass on the stack, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `noreturn.c` functions of the program that are called `err` or `error`, `x87.c` what calls and returns leave on the x87 register stack, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
+| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `stackargs.c` what calls pass on the stack, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `complex.c` complex results with callers that the decompiler does not get to see, `noreturn.c` functions of the program that are called `err` or `error`, `x87.c` what calls and returns leave on the x87 register stack, `arm64_*.c` what only ARM64 has, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
 | `tools/` | The checks below |
 
 ## Checks
@@ -109,6 +110,13 @@ has 32 bits, so a description that says `i64` is wrong for it:
 
 ```sh
 tools/roundtrip.py --arch i386 target/bloodcomp tests/i386.c tests/fields.c tests/flags.c
+```
+
+For MIPS32 with O32 and hard float, in either byte order, with `gcc-mips-linux-gnu`, `gcc-mipsel-linux-gnu` and
+`qemu-mips`, `qemu-mipsel`. No other check runs these, so do it after any change to `mips/` or `lift/mips*`:
+
+```sh
+tools/roundtrip.py --arch mips --builds 'gcc -O0,gcc -O2' target/bloodcomp tests/mips.c tests/complex.c     # also --arch mipsel
 ```
 
 For ARM64, these need `gcc-aarch64-linux-gnu`, Clang and `qemu-aarch64`:
@@ -492,6 +500,34 @@ proves correct behavior. For timing and peak memory, run one input per process.
   written as `long double`, and all other numbers have the precision of their type. With its defaults, `gcc -m32` would
   calculate those with 64 bits, and the last bits would differ. Clang ignores the pragma and needs `-msse2`.
 - ARM64 units need `-fsigned-char -ffp-contract=off`, which their first lines say, too.
+- Coprocessor 1 of MIPS32 has 32 registers of 32 bits under O32. A number of 64 bits is in an even one and the
+  next, so the pair is one variable, as a `d` register of 32-bit ARM is (`Lifter.d`, `Lifter.s`). That also fits code
+  for any size of register (`-mfpxx`), which reaches the upper half with `mthc1` or through memory. Code for
+  registers of 64 bits (`-mfp64`, as `.MIPS.abiflags` says) uses the odd ones on their own, and has no model.
+- Under O32 the first two arguments are in `$f12` and `$f14` if they are numbers, and stand for the words that they
+  would take in `a0` to `a3`. So a signature lists them first, and the general registers count from the word after
+  them (`Taken.leads`, `number_places`). A call without a prototype cannot pass both `$f12` and `a0`: what the block
+  has set decides, then what the function computed, then what it was called with (`o32_guess_numbers`). If a block
+  sets `$f12` and the callee is not known to take it, a note says so, and also if the function has made what is in both,
+  in other blocks. In a program without `.MIPS.abiflags`, as older linkers make it, arithmetic of coprocessor 1 anywhere
+  in the code decides (`Image.keeps_floats_in_pairs`).
+- The second number, in `$f2`, only comes back with a `_Complex`. GCC and Clang return a structure in memory under O32, even one
+  with a single `double`, so `unit` cannot use one for it. After a call of such a function `$f2` still has the second
+  part, and `z += 1` is the same code as `creal(z) + 1`. That counts as one number, with a note unless a caller in the file shows more
+  (`World.hands_on`, `World.finish`).
+- What a function of another library returns only shows in its callers. One that hands it on cannot tell a word from
+  a number, so it is worth nothing against one that calculates with a number, and is analyzed again when there is one
+  (`World.is_number_import`). Not on x86-64, where both can come back.
+- C passes a `float` as a `double` if there is no prototype. So a call with a `float` for a function that nothing is known about
+  goes through a pointer whose type says so.
+- Under O32 a result is in `v0` or in `$f0`, never in both. Clang leaves the global pointer or an unused zero in `v0`, so
+  if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
+- What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
+  drop the argument, and nothing there would say so. System calls are left out: how many arguments they have depends on the
+  number, so callers of functions such as `munmap` in a static program still drop them.
+- `lwl` and `lwr`, or `swl` and `swr`, are one word at any address. The second can be anywhere later in the block if
+  nothing in between uses the register or changes memory (`mips_partner`). `unit` reads and writes four bytes there,
+  because a C compiler takes the address of a word for a multiple of four. Output for reading shows the word.
 - Nodes that nothing needs become 0, so nothing may find them by their old content (`Func.forget`).
 - Code adds numbers near the ends of the 64-bit range to addresses, for example to check a length. The offset of a `.Frame`
   always is a place that can be on the stack (`ir.is_near`): `Func.frame_after` makes a sum of any other, and whoever adds up
@@ -784,6 +820,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `main`. It passes `UNDEFINED` (`World.settle_extra`). That goes for registers that a callee has to restore, and for
   system calls: a stub that does not know the number passes as many arguments as there can be (`abi.Extra.is_spare`),
   and one with a known number can have an argument that only matters for some of its uses (`reboot`).
+- MIPS32: no model for integers of 64 bits in coprocessor 1 (`trunc.l`, `cvt.d.l`), its control register (`cfc1`,
+  `ctc1`), `recip`, `rsqrt`, `luxc1`, `suxc1`, pairs of singles and MSA. A half of `lwl` and `lwr` whose other half is
+  in another block, or behind a store that may be the same memory, has none either. `decompile` and `fragments`
+  show `*(uint32_t *)` for such a word, which a compiler for MIPS would load with `lw`, and say so.
 - On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in the
   libraries of Windows, a `long double` is a `double` (`Image.has_short_doubles`). A format that only
   shows once the whole function is lifted has the function lifted again, since it says how many words each argument has.
