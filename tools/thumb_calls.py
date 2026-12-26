@@ -302,7 +302,7 @@ def run(corpus, base, text, folder):
 
 
 def run_program(command, folder, own, results):
-    """Require a runs/result pair for every copy. Only a crash or hang during a call can be resumed."""
+    """Require a runs/result pair for every copy. Only what ends the program during a call can be resumed."""
     at = 0
     while len(results) < len(own):
         try:
@@ -319,8 +319,9 @@ def run_program(command, folder, own, results):
             if next(lines, None) != f"{k} runs":
                 raise RuntimeError(f"{folder}: expected {command[0]} to run {name}")
             row = next(lines, None)
-            if row is None and end:
-                results[name] = end
+            if row is None:
+                # It can also end the program without a crash.
+                results[name] = end or "left"
                 at = k + 1
                 break
             number, _, what = (row or "").partition(" ")
