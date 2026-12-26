@@ -378,7 +378,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   entry of the table (`World.starts_with`). Another one can come later and take more, so a function that only jumps there
   (`is_only_jump`) has a note if a register is left. If nothing is in there, or only a function that never returns, such a
   function hands on all it gets, up to the first register that some caller leaves with nothing. `unit` always does that,
-  and also at a jump to a function of another file without a prototype, if there is no other call. Reading has a note for
+  and also at a call of a function of another file without a prototype, if there is no other call. Reading has a note for
   the latter, again only where the function does nothing else: in libssl, 15 of those 28 calls did lose an argument, but
   only 2 of 199 others. Counting what a caller has set in another block as an argument was tried, too, and cost 93 clean
   functions. It may only do so once everything has settled without it (`World.open_jumps`): before all callers are known,
@@ -391,6 +391,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   section for data. What an earlier call left in a register ends what is handed on (`World.left_over`), with a note. If a
   function that the file exports has no caller in it, nothing shows whether numbers go along, and there is a note for that
   (`Trimmed.unseen_numbers`). Those that only a table leads to have none: in SQLite, that would be 4 notes, all of them wrong.
+- A number that a function only hands on to one without a prototype shows nowhere but in its register. That the function also
+  calculates with it or stores it (`own_number_widths`) says that the number is there, but not that the callee gets it: after
+  `p->x = x; notify(p);` it is in the same register. So reading has a note that names the register, at most one for each
+  function, and only if the function has numbers or does nothing but jump on. Without that limit, 160 of 784 functions in Pango
+  had one. Passing the number in such places was tried: of 1063 calls in generated functions, 127 more were right, but
+  52 more got too many. In `unit`, one argument too many does no harm, so it hands on all that every caller has
+  something in (`lift/held.blood`), and all eight if nothing in the file calls the function. As with the words, that comes
+  only when all callers are known (`World.open_jumps`). Without the limit, callers had to pass registers that a call had
+  emptied: 117 more `UNDEFINED` in Pango when words had none. What is handed on that way does not show that a function
+  returns a number.
 - On 32-bit machines but i386, a function also returns two words if all its callers only return both, up to callers that
   nothing here calls (`World.only_hands_on`). Each return has to have a second word that is there for nothing else
   (`fills_second`): behind a system call, the register can still have an argument.
