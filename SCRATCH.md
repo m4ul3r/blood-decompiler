@@ -392,6 +392,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   another name (`World.stands_for`): what callers do with the result counts for the import, and what the jump itself does with it
   counts for nothing. `Lifter.is_as_given` decides about "nothing but": registers for stubs and for the linker's tables may change,
   arguments and the stack may not. For MIPS and for PE files, a unit has the C function and the note as well.
+- A function that changes one register and jumps to an import can pass on stack arguments without ever reading them:
+  the code can be identical for one argument and ten. Without a prototype or a caller to show how many there are,
+  `unit` can lose those arguments; reading mentions them only when it already warns about a register left untouched.
 - The function in the variable also says what such a call returns (`World.shape_of`): that a number goes in shows nothing. In
   `[rdi + 0x3000]`, the number is the place of a member, so an address counts only by itself or beside an index, and in a
   section for data. What an earlier call left in a register ends what is handed on (`World.left_over`), with a note. If a
@@ -527,6 +530,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
   for one that never returns ends each of its callers at the call, without a note. A function that takes the stack
   pointer from memory elsewhere on every way out does not return to its caller either (`Lifter.switches_stack`), as
   `longjmp`, unless it keeps the place of its own stack, as a switch between threads does, or takes its way back along.
+- One word on the stack, right where the stack pointer is, only counts as padding if a `push` put it there. After a `mov`, it
+  is an argument if all registers are in use for the call. If not, there is a note, since Clang stores a parameter that
+  nothing needs in the same place at `-O0`, with the same code.
+- A function that only jumps to an unknown one leaves its own words on the stack to it, and nothing in the code shows that. Nine of
+  ten such functions have none, so there is only a note if something speaks for it: a word that it reads or writes itself or
+  gets from a caller, a word at all other calls of the callee, or a C++ name (`abi.words_by_name`). Otherwise the arguments
+  after the registers are lost without a note. That goes for all machines, and where more than four registers hold arguments
+  there is no note at all.
+- On 64-bit Windows, the linker puts `jmp [slot]` next to the code for an import that was not declared as one (`pe_stubs`).
+  Compilers end functions like that, too, but with a prefix. On i386 there is none, and the stubs still are functions: a
+  function that hands on its arguments through one shows how many only by its callers, which nothing keeps for an import, and
+  the address of a stub is a plain number in the code, which would have to become the import.
 - The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
   A program can have an `err`, an `error` or an `exit` of its own, so the code decides for a function of the image,
   also for those of the C library in a program that is linked statically. Names that C reserves (`__stack_chk_fail`,
@@ -770,6 +785,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
   finished function (`World.find_late_calls`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
   guess: nothing says how many words it takes. So such calls can still show words that are no arguments.
+- Such a function prints or scans (`abi.Reader`). The name of the library's function says which, and else what the reader
+  does: only one that scans calls `ungetc` or stores where the words of the list point (`way_of_reading`). If that shows
+  nothing, the format or the arguments of the call can (`Lifter.tell_format`), and what is left gets a note.
 - What a call left in a register is no result if it only fills the stack before another call for i386, or the rest of a
   register of which a part is new (`World.is_used_here`).
 - Under AAPCS32, a number of 64 bits starts at an even register or word, and the one before that may never be
@@ -883,6 +901,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   further parameter (`World.open_limits`). On i386, the former is so for any call, since a compiler can choose `eax` and
   `edx` for arguments, and nothing guesses that. A value that was moved into an argument register is there for the call,
   with all bits that were moved. A witness that a function in question turns out to call is analyzed like that, too.
+- On 32-bit ARM and MIPS, only callers show that a function returns two words. A query knows few callers of what the
+  function in question calls. So where that leaves its second word in the register in which the next call finds an
+  argument, or hands on both words, a few callers of the other function are looked at as well (`World.ask_about_seconds`),
+  and the callers of one that only hands both on. Without that, `sqrt` with soft float returned 32 bits. These callers
+  have no say in anything else, not even about other functions that they call (`World.has_a_say`), since they are only a
+  few of many: with one that has an `int *`, `malloc` returned one. That none of them uses a result at all is no reason to
+  drop it, either (`World.unsure`). That the next callee reads the register itself is no evidence. It was tried, and in
+  one libc, functions with an invented second parameter convinced each other that `free` and `getenv` return 64 bits.
 - What one caller passes says nothing about the others, and neither does what it does with a result. A parameter only
   becomes a structure of the C library if all analyzed callers agree, and a result only if the function itself shows
   it. What one caller finds out stays with its call (`HERE` in `emit/prototypes`). Calls to itself do not count.
@@ -1018,6 +1044,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   with a pointer to a function, a union or an enum without a name in the prototype. One line on standard error counts
   what was left out, for each reason (`Info.notice`). It says nothing about fields, which are gaps in their record,
   prototypes of imports, copies that the compiler made of a function (`.constprop`), or debug files elsewhere.
+- When GCC removes an argument on the stack in a copy of a function, the next argument can still get the name
+  and type of the missing one, without a note. The check for shifted slots misses i386 and 32-bit ARM, a function
+  that realigns its own stack, and `.isra` copies that receive what a pointer points to on the stack instead of
+  the pointer, with the following words moved up.
 - No separate dSYM, legacy PDB or OMAP address translation. Public symbols
   and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
@@ -1063,7 +1093,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   show `*(uint32_t *)` for such a word, which a compiler for MIPS would load with `lw`, and say so.
 - On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in
   the Microsoft C runtime, a `long double` is a `double`. On 64-bit Windows, MinGW's own `printf` family instead takes
-  the address of an extended-precision copy for `%Lf`. A format that only shows once the whole function is lifted has
+  the address of an extended-precision copy for `%Lf`, and on i386 all of the number. Without symbols, only the code of
+  the call shows which it is (`ir.Call.long_double`). A format that only shows once the whole function is lifted has
   the function lifted again, since it says how many words each argument has.
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
