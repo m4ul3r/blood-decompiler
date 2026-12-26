@@ -386,6 +386,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   would keep them for good. In SQLite, five functions had six parameters that way. In a query by name, only the callers
   are analyzed, and not what calls those (`World.witnesses`). So what a caller was called with itself counts as a leftover
   there if something else calls it, and there is a note.
+- A function that changes one register and jumps to an import can pass on stack arguments without ever reading them:
+  the code can be identical for one argument and ten. Without a prototype or a caller to show how many there are,
+  `unit` can lose those arguments; reading mentions them only when it already warns about a register left untouched.
 - The function in the variable also says what such a call returns (`World.shape_of`): that a number goes in shows nothing. In
   `[rdi + 0x3000]`, the number is the place of a member, so an address counts only by itself or beside an index, and in a
   section for data. What an earlier call left in a register ends what is handed on (`World.left_over`), with a note. If a
