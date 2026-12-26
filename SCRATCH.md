@@ -407,6 +407,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   On x86-64, only a function with variable arguments tests `al` before it stores vector registers. That test shows them also if
   nothing is left of the list (`skips_numbers`), and the output stores the registers without it, since C has no name for `al`. If the
   function saves only those, the area begins below them, on the other side of the stack cookie (`saved_numbers`).
+  Code without vector registers, as in a kernel, does not set `al` for a call either. A function of the file that never saves them
+  (`Variadic.has_no_numbers`) gets none, whatever `al` says.
 - A `long double` in a list is at a multiple of 16. If the list is gone, the rounded address of an argument on the stack is all that shows
   which one it is, and `settle_rounded` puts in the place that it always has. On ARM64, those of 128 bits still come out wrong.
 - Many library functions with variable arguments say in the others how many there are: `abi.variadic_limits` has the most that
