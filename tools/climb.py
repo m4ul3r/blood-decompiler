@@ -6,7 +6,8 @@
 A program is a pair of files that we compiled ourselves: NAME without debug information, which the tool gets,
 and NAME.dbg with DWARF, which says what is true. Without --programs, tests/*.c are built that way with the
 compilers that are there (gcc and clang for x86-64, aarch64-linux-gnu-gcc, each with -O0 and -O2), and
-`roundtrip.py --readable` says what each of their functions does. --tests adds them to --programs.
+the readable round trip checks the very definitions from `fragments FILE` for the functions marked `//@`.
+--tests adds them to --programs. Programs supplied by path are never executed.
 
 A function is clean if its text in `fragments FILE`
   1. behaves like the original, where the round trip can call it (WRONG fails; a function that it cannot call
@@ -24,13 +25,16 @@ The score is the number of clean functions. Below it are the functions that fail
 largest group first with three examples: what to work on next. With --base the same is measured for an older
 binary, and the exit status is 1 if a function is WRONG that was not, if a result that the source has is
 dropped that was not, if a file fails or takes more than three times as long (and a second more), or if
-fewer functions are clean. The rule of check_types.py is a gate as well: more numbers became pointers than the
-other way round.
+fewer functions are clean. Losing comparisons, turning a match into a partial result, or reducing the number
+of verified clean functions also fails. The rule of check_types.py is a gate as well: more numbers became
+pointers than the other way round.
 
 --metrics also prints lines `METRIC name=value`: clean, wrong, dropped_results, extra_results,
 parameters_off (functions with another number of parameters), gotos, notes, unmodelled, undefined_inputs
 (all four as the output has them), functions (those with a signature to compare), seconds (of the tool) and
-wrong_types.
+wrong_types. verified_clean requires a successful comparison; static_clean has no behavioral verdict.
+behavior_coverage is behavior_compared / behavior_eligible among functions with a signature. analysis_failures
+counts failed or incomplete programs. With --base: new_wrong, new_partial, new_unchecked and lost_clean.
 """
 import argparse
 import collections
@@ -52,6 +56,7 @@ except ImportError:
     sys.exit("climb.py reads DWARF with pyelftools: `python3 -m pip install pyelftools`, or use a Python that has it")
 # Reads types from debug information and compares them with those of the output.
 import check_types
+import roundtrip
 
 AXES = ["shown", "behavior", "signature", "shape", "admitted"]
 # For each machine: its name for roundtrip.py, the builds, and what has to be there apart from the compiler.
@@ -243,36 +248,42 @@ class Truth:
 def read_output(text, mask):
     """What `fragments` shows for each function, by address. A result and the parameters are the text of their types,
     as check_types.py wants them. A parameter is None if its text does not end with its name."""
-    parts = re.split(r"^(?=// Function: )", text, flags=re.M)[1:]
+    preamble, *parts = re.split(r"^(?=// Function: )", text, flags=re.M)
     known = {MARKER.match(part)[1] for part in parts if MARKER.match(part)}
     # A note can name a function. Words of the notes themselves stay, even if a function has that name.
     known = re.compile(r"\b(?:" + "|".join(sorted(map(re.escape, (name for name in known if not re.fullmatch("[a-z]+", name))), key=len, reverse=True)) + r")\b") if known else None
-    shown = {}
+    shown, seen = {}, set()
     for part in parts:
         marker = MARKER.match(part)
         if not marker:
             continue
+        address = int(marker[2], 16) & mask
+        if address in seen:
+            # Neither of two definitions at one address can stand as evidence for the other.
+            shown.pop(address, None)
+            continue
+        seen.add(address)
         lines = part.split("\n")
         head = next((HEAD.match(ATTRIBUTE.sub("", line).strip()) for line in lines[1:] if not line.startswith("//")), None)
         body = code_of("\n".join(line for line in lines if not line.startswith("    extern ")))
         notes = [re.sub(r"0x[0-9a-f]+|\b\d+\b", "#", known.sub("NAME", note) if known else note) for note in re.findall(r"^// Note: (.*)", part, re.M)]
         one = dict(name=marker[1], text=part, gotos=len(GOTO.findall(body)), notes=notes, unmodelled=[u.split()[0] if u.split() else "?" for u in re.findall(r'UNMODELLED\("([^"]*)"', part)],
                    undefined=len(set(re.findall(r"\bunknown_\w+", part))), result=None, parameters=[], variadic=False)
-        if head:
+        if head and head[2] == marker[1]:
             given = [] if head[3].strip() in ("void", "") else [p.strip() for p in re.split(r",(?![^()]*\))", head[3])]
             names = [re.fullmatch(r"(.*?)\b\w+", p) for p in given if p != "..."]
             one.update(result=head[1].strip(), parameters=[name and name[1].strip() for name in names], variadic="..." in given)
-        shown[int(marker[2], 16) & mask] = one
-    return shown
+        shown[address] = one
+    return preamble, shown
 
 
 def judge(want, got, behavior, distance, word):
     """What is wrong with a function: for each axis that it fails the causes, and the numbers for the totals."""
     fails = collections.defaultdict(list)
     one = dict(name=want["name"], apart=want["apart"], fails=fails, result=None, parameters=None, types={}, gotos=0, allowed=want["gotos"], notes=0, unmodelled=0,
-               undefined=0, behavior=behavior[0] if behavior else None)
-    if behavior and behavior[0] == "WRONG":
-        fails["behavior"].append(next(cause or found[0] for found, cause in ((re.search(mark, behavior[1]), cause) for mark, cause in WRONG) if found))
+               undefined=0, behavior=behavior["outcome"] if behavior else "unchecked", compared=bool(behavior and behavior["compared"]))
+    if one["behavior"] == "WRONG":
+        fails["behavior"].append(next(cause or found[0] for found, cause in ((re.search(mark, behavior["message"]), cause) for mark, cause in WRONG) if found))
     if got is None:
         fails["shown"].append("no text")
         return one
@@ -359,26 +370,69 @@ def run_tool(tool, path):
     return text, status, error, round(time.perf_counter() - start, 2)
 
 
+def prepare_test(job):
+    """Both tools see the same original library. Only the static axes require a matching debug build."""
+    path, debug = job["path"], job["debug"]
+    command = roundtrip.build_readable(job["target"], job["source"], job["build"], path)
+    # Bind the calls to exported entries, never to source names (which may also occur at other addresses).
+    with open(path, "rb") as file:
+        exports = ELFFile(file).get_section_by_name(".dynsym")
+        places, used = {}, set()
+        for name, _, _ in job["specs"]:
+            addresses = {s["st_value"] for s in exports.get_symbol_by_name(name) or () if s["st_shndx"] != "SHN_UNDEF"}
+            if len(addresses) != 1 or name in places or not addresses.isdisjoint(used):
+                raise ValueError(f"{job['label']}: expected one unique exported entry for {name}")
+            used.update(addresses)
+            places[name] = addresses.pop()
+    command[command.index("-o") + 1] = debug
+    build = subprocess.run([*command, "-g"], capture_output=True)
+    problem = "does not compile" if build.returncode else "has other code" if not same_code(path, debug) else ""
+    return places, problem
+
+
+def check_behavior(job, tool, prefix, places, preamble, shown):
+    """Record even the functions with no debug information and the comparisons we could not make."""
+    specs = [s for s in job["specs"] if places[s[0]] in shown and shown[places[s[0]]]["result"] is not None]
+    outcomes, compared = {}, set()
+    if specs:
+        _, _, outcomes, compared = roundtrip.compare_readable(
+            job["target"], tool, job["path"], specs, job["trials"], prefix, job["label"], False,
+            lambda name: preamble + shown[places[name]]["text"])
+    behavior = {}
+    for name, address in places.items():
+        if name in outcomes:
+            outcome, message = outcomes[name]
+        else:
+            outcome, message = "unchecked", "missing or ambiguous fragment" if address not in shown else "missing outcome or invalid header"
+        behavior[address] = dict(name=name, outcome=outcome, message=message, compared=name in compared)
+    return behavior
+
+
 def measure(job):
     """Everything about one program, for each of the tools."""
-    truth = Truth(job["debug"], job["sources"])
+    places, problem = prepare_test(job) if "specs" in job else ({}, "")
+    truth = Truth(job["debug"], job["sources"]) if not problem else None
+    wanted = truth.functions if truth else {}
     runs, graphs = [], {}
-    for tool, behavior in zip(job["tools"], job["behavior"]):
+    for index, tool in enumerate(job["tools"]):
         text, status, error, seconds = run_tool(tool, job["path"])
-        shown = read_output(text, truth.mask)
-        distances = graphs_of(job, truth.functions, shown, graphs) if job["graphs"] else {}
-        functions = {f"{address:x}": judge(want, shown.get(address), behavior.get(want["name"]), distances.get(address), truth.word) for address, want in truth.functions.items()}
-        # The round trip also calls functions that the debug information leaves out.
-        wrong = sorted(name for name, (outcome, _) in behavior.items() if outcome == "WRONG")
+        preamble, shown = read_output(text if status == 0 else "", truth.mask if truth else ~0)
+        distances = graphs_of(job, wanted, shown, graphs) if job["graphs"] and wanted else {}
+        behavior = check_behavior(job, tool, f"{job['path']}-{index}", places, preamble, shown) if places else {}
+        functions = {f"{address:x}": judge(want, shown.get(address), behavior.get(address), distances.get(address), truth.word) for address, want in wanted.items()}
+        wrong = sorted(item["name"] for item in behavior.values() if item["outcome"] == "WRONG")
+        incomplete = any(address not in shown or shown[address]["result"] is None for address in wanted)
+        incomplete |= any(item["outcome"] == "unchecked" for item in behavior.values())
         runs.append(dict(status=status, error=error, seconds=seconds, functions=functions, wrong=wrong, shown=len(shown),
-                         unknown=sum(want["gotos"] is None for want in truth.functions.values())))
+                         incomplete=incomplete, debug_error=problem, behavior={f"{address:x}": item for address, item in behavior.items()},
+                         unknown=sum(want["gotos"] is None for want in wanted.values())))
     return job["label"], runs
 
 
 def pairs(folder):
     """The programs of a directory, or the one that a path names."""
     paths = [folder] if os.path.isfile(folder) else sorted(glob.glob(os.path.join(folder, "*")))
-    return [dict(label=os.path.basename(path), path=path, debug=path + ".dbg", behavior=None, preprocess=["cc"]) for path in paths if os.path.isfile(path + ".dbg")]
+    return [dict(label=os.path.basename(path), path=os.path.abspath(path), debug=path + ".dbg", preprocess=["cc"]) for path in paths if os.path.isfile(path + ".dbg")]
 
 
 def same_code(path, other):
@@ -391,49 +445,45 @@ def same_code(path, other):
     return texts[0] == texts[1]
 
 
-def own_programs(tools, work, jobs):
-    """Builds tests/*.c, twice each: as the round trip does, and with debug information. Returns the programs
-    with what the round trip says about their functions for each tool, and the builds that were left out."""
+def own_programs(work, pool):
+    """Schedule trusted sources only. The worker builds each original once, then checks both tools in place."""
     here = os.path.dirname(os.path.abspath(__file__))
     sources = sorted(glob.glob(os.path.join(here, "..", "tests", "*.c")))
-    calls, missing = [], []
+    programs, missing = [], []
     for machine, builds, needed in OWN:
         there = [b for b in builds if shutil.which(CROSS.get(machine, "") + b.split()[0])] if machine != "x86-64" or platform.machine() in ("x86_64", "AMD64") else []
         there = there if all(shutil.which(n) for n in needed) else []
         missing += [f"{machine} {b}" for b in builds if b not in there]
-        for n, tool in enumerate(tools if there else []):
-            report = os.path.join(work, f"{machine}-{n}.json")
-            calls.append((machine, n, report, [sys.executable, os.path.join(here, "roundtrip.py"), "--readable", "--arch", machine, "--builds", ",".join(there),
-                                               "--keep", os.path.join(work, f"{machine}-{n}"), "--report", report, tool, *sources]))
-    with concurrent.futures.ThreadPoolExecutor(max(1, min(jobs, 2))) as pool:
-        said = list(pool.map(lambda call: subprocess.run(call[3], capture_output=True, text=True, errors="replace"), calls))
-    reports = {}
-    for (machine, n, report, _), done in zip(calls, said):
-        if not os.path.exists(report):
-            sys.exit(f"the round trip for {machine} gave no report: {(done.stderr or done.stdout).strip()[-600:]}")
-        reports[machine, n] = {(entry["build"], entry["source"]): entry for entry in json.load(open(report))}
-    programs = []
-    for (machine, n), entries in reports.items():
-        for key, entry in entries.items() if n == 0 else ():
-            path = entry["command"][entry["command"].index("-o") + 1]
-            command = [path + ".dbg" if word == path else word for word in entry["command"]] + ["-g"]
-            build = subprocess.run(command, capture_output=True, text=True)
-            if build.returncode or not same_code(path, path + ".dbg"):
-                missing.append(f"{os.path.basename(path)} for {machine}: {'does not compile' if build.returncode else 'has other code'} with -g")
+        if not there:
+            continue
+        folder = os.path.join(work, machine)
+        os.makedirs(folder, exist_ok=True)
+        target = roundtrip.TARGETS[machine]()
+        trials = roundtrip.Trials(roundtrip.DEFAULT_TRIALS, 1, target.nan)
+        # Readable comparisons generate calls one function at a time. Only the runner is shared.
+        target.prepare(pool, folder, {}, trials)
+        for source in sources:
+            specs, outside, elsewhere = roundtrip.read_specs(source, machine)
+            if elsewhere and not (specs or outside):
                 continue
-            behavior = [reports[machine, k].get(key, {}).get("functions", {}) for k in range(len(tools))]
-            programs.append(dict(label=f"{machine}/{os.path.basename(path)[:-3]}", path=path, debug=path + ".dbg", behavior=behavior, preprocess=command[:1]))
+            for build in there:
+                tag = os.path.basename(source)[:-2] + "-" + build.replace(" ", "")
+                path = os.path.join(folder, tag + ".so")
+                programs.append(dict(label=f"{machine}/{tag}", path=path, debug=path + ".dbg", build=build,
+                                     source=source, specs=specs, trials=trials, target=target, preprocess=target.compiler(build.split()[0])))
     return programs, missing
 
 
 def totals(runs):
     """The numbers of one tool over all programs."""
-    total = collections.Counter()
-    for label, run in runs.items():
+    total = collections.Counter(clean=0, functions=0, verified_clean=0, static_clean=0, behavior_compared=0)
+    for run in runs.values():
         total["seconds"] += run["seconds"]
         total["failed"] += run["status"] != 0
         total["wrong"] += len(run["wrong"])
         total["unknown"] += run["unknown"]
+        total["unchecked_tests"] += sum(not item["compared"] for item in run["behavior"].values())
+        total["analysis_failures"] += bool(run["status"] or run["debug_error"] or run["incomplete"])
         for one in run["functions"].values():
             fails = [axis for axis in AXES if one["fails"].get(axis)]
             total["dropped_results"] += one["result"] == "dropped"
@@ -449,10 +499,15 @@ def totals(runs):
                 continue
             total["functions"] += 1
             total["clean"] += not fails
+            total["verified_clean"] += not fails and one["compared"] and one["behavior"] == "same"
+            total["static_clean"] += not fails and not one["compared"]
+            total["behavior_compared"] += one["compared"]
             total["parameters_off"] += bool(one["parameters"])
             total["one step"] += len(fails) == 1
             for axis in fails:
                 total["fails " + axis] += 1
+    total["behavior_eligible"] = total["functions"]
+    total["behavior_coverage"] = total["behavior_compared"] / total["functions"] if total["functions"] else 0
     total["seconds"] = round(total["seconds"], 1)
     return total
 
@@ -465,20 +520,42 @@ def groups(runs):
     """The functions that fail one axis only, by axis and causes, the largest group first."""
     found = collections.defaultdict(list)
     for label, run in sorted(runs.items()):
-        for one in run["functions"].values():
+        for address, one in run["functions"].items():
             fails = [axis for axis in AXES if one["fails"].get(axis)]
             if len(fails) == 1 and not one["apart"]:
-                found[fails[0], "; ".join(one["fails"][fails[0]])].append(f"{label}:{one['name']}")
+                found[fails[0], "; ".join(one["fails"][fails[0]])].append(f"{label}:{one['name']}@0x{address}")
     return sorted(found.items(), key=lambda group: (-len(group[1]), group[0]))
 
 
-def gates(new, base, retime):
+def changes(new, base):
+    """Compare entries, not spellings. Behavioral evidence need not have a DWARF counterpart."""
+    changed = {name: [] for name in ("new_wrong", "new_partial", "new_unchecked", "lost_clean", "gained_clean")}
+    for label, run in new.items():
+        old = base[label]
+        for address, before in old["behavior"].items():
+            after = run["behavior"].get(address)
+            name = f"{label}:{before['name']}@0x{address}"
+            if before["compared"] and not (after and after["compared"]):
+                changed["new_unchecked"].append(name)
+            if after and after["outcome"] == "WRONG" and before["outcome"] != "WRONG":
+                changed["new_wrong"].append(name)
+            if after and after["outcome"] == "partial" and before["outcome"] == "same":
+                changed["new_partial"].append(name)
+        for address, one in run["functions"].items():
+            was = is_clean(old["functions"][address])
+            if was != is_clean(one):
+                changed["lost_clean" if was else "gained_clean"].append(f"{label}:{one['name']}@0x{address}")
+    return {key: sorted(names) for key, names in changed.items()}
+
+
+def gates(new, base, changed, retime):
     """Why the new tool may not replace the base, if it may not."""
     said = []
-    wrong = sorted(f"{label}:{name}" for label, run in new.items() for name in set(run["wrong"]) - set(base[label]["wrong"]))
-    if wrong:
-        said.append(f"{len(wrong)} more WRONG ({', '.join(wrong[:6])})")
-    dropped = sorted(f"{label}:{one['name']}" for label, run in new.items() for address, one in run["functions"].items()
+    for key, reason in (("new_wrong", "more WRONG"), ("new_partial", "matches became partial"), ("new_unchecked", "comparisons lost")):
+        names = changed[key]
+        if names:
+            said.append(f"{len(names)} {reason} ({', '.join(names[:6])})")
+    dropped = sorted(f"{label}:{one['name']}@0x{address}" for label, run in new.items() for address, one in run["functions"].items()
                      if one["result"] == "dropped" and base[label]["functions"][address]["result"] != "dropped")
     if dropped:
         said.append(f"{len(dropped)} more results dropped ({', '.join(dropped[:6])})")
@@ -490,9 +567,10 @@ def gates(new, base, retime):
     slow = sorted(label for label in slow if (lambda old, now: now > max(3 * old, old + 1))(*retime(label)))
     if slow:
         said.append(f"{len(slow)} files take more than three times as long ({', '.join(slow[:6])})")
-    before, after = totals(base)["clean"], totals(new)["clean"]
-    if after < before:
-        said.append(f"fewer clean functions ({before} -> {after})")
+    before, after = totals(base), totals(new)
+    for key in ("clean", "verified_clean"):
+        if after[key] < before[key]:
+            said.append(f"fewer {key} functions ({before[key]} -> {after[key]})")
     # The rule of check_types.py. Its other one, about results that got lost, is the second gate above for each function.
     turned = collections.Counter()
     for label, run in new.items():
@@ -530,30 +608,33 @@ def main():
         if not os.access(tool, os.X_OK):
             sys.exit(f"{tool} is not a program")
     with tempfile.TemporaryDirectory() as temporary:
-        work = options.keep or temporary
-        os.makedirs(work, exist_ok=True)
-        programs, missing = [p for folder in options.programs for p in pairs(folder)], []
-        if options.tests or not options.programs:
-            own, missing = own_programs(tools, work, options.jobs)
-            programs += own
-        if not programs:
-            sys.exit("no programs: a directory for --programs has pairs NAME and NAME.dbg, and tests/*.c need gcc or clang")
+        work = os.path.abspath(options.keep or temporary)
+        # An overlapping pair of --programs directories must not count one file twice. Use full paths
+        # for collisions even when the basenames of their parent directories are also identical.
+        programs = list({p["path"]: p for folder in options.programs for p in pairs(folder)}.values())
         labels = collections.Counter(p["label"] for p in programs)
-        sources = Sources(options.sources)
         for p in programs:
             if labels[p["label"]] > 1:
-                p["label"] = os.path.join(os.path.basename(os.path.dirname(p["path"])), p["label"])
-            p.update(tools=tools, sources=sources, graphs=options.graphs, behavior=p["behavior"] or [{} for _ in tools])
-        # The large ones first, so that the last worker is not left alone with one of them.
+                p["label"] = p["path"]
         programs.sort(key=lambda p: -os.path.getsize(p["path"]))
+        sources, missing = Sources(options.sources), []
         with concurrent.futures.ProcessPoolExecutor(max(1, options.jobs)) as pool:
+            if options.tests or not options.programs:
+                own, missing = own_programs(work, pool)
+                programs += own
+            if not programs:
+                sys.exit("no programs: a directory for --programs has pairs NAME and NAME.dbg, and tests/*.c need gcc or clang")
+            for p in programs:
+                p.update(tools=tools, sources=sources, graphs=options.graphs)
             measured = dict(pool.map(measure, programs))
         new = {label: runs[0] for label, runs in measured.items()}
         base = {label: runs[1] for label, runs in measured.items()} if options.base else None
         paths = {p["label"]: p["path"] for p in programs}
+        changed = changes(new, base) if base else {}
         failures = [f"{label} fails: {run['status']} {run['error']}" for label, run in sorted(new.items()) if run["status"] != 0] if not base else gates(
-            new, base, lambda label: [min(run_tool(tool, paths[label])[3] for _ in range(2)) for tool in reversed(tools)])
+            new, base, changed, lambda label: [min(run_tool(tool, paths[label])[3] for _ in range(2)) for tool in reversed(tools)])
     total, before = totals(new), totals(base) if base else None
+    total.update({key: len(names) for key, names in changed.items()})
 
     def both(name):
         return f"{before[name]} -> {total[name]}" if before and before[name] != total[name] else f"{total[name]}"
@@ -561,7 +642,13 @@ def main():
     print(f"{len(new)} programs, {both('functions')} functions with a signature to compare, {both('seconds')} s")
     for build in missing:
         print(f"left out: {build}")
+    for label, run in new.items():
+        if run["debug_error"]:
+            print(f"behavior only: {label} {run['debug_error']} with -g")
     print(f"clean: {both('clean')}" + (f" ({100 * total['clean'] / total['functions']:.1f} %)" if total["functions"] else ""))
+    print(f"verified clean {both('verified_clean')}, static clean {both('static_clean')}, "
+          f"behavior compared {both('behavior_compared')} of {both('behavior_eligible')}, "
+          f"tests without comparison {both('unchecked_tests')}, analysis failures {both('analysis_failures')}")
     print("fail: " + ", ".join(f"{axis} {both('fails ' + axis)}" for axis in AXES[1:]) + f", no text {both('fails shown')}")
     print(f"apart: {both('apart')} ({', '.join(f'{name[7:]} {both(name)}' for name in sorted(total) if name.startswith('apart: '))}), "
           f"clean on the other axes {both('apart clean')}")
@@ -579,8 +666,7 @@ def main():
     for (axis, cause), names in listed[:options.top]:
         print(f"{len(names):6}  {axis}: {cause[:150]}\n            {', '.join(names[::max(1, len(names) // 3)][:3])}")
     if base:
-        lost = sorted(f"{label}:{one['name']}" for label, run in new.items() for address, one in run["functions"].items() if not is_clean(one) and is_clean(base[label]["functions"][address]))
-        gained = sorted(f"{label}:{one['name']}" for label, run in new.items() for address, one in run["functions"].items() if is_clean(one) and not is_clean(base[label]["functions"][address]))
+        lost, gained = changed["lost_clean"], changed["gained_clean"]
         print(f"\nagainst the base: {len(gained)} functions became clean, {len(lost)} are no longer")
         for word, names in (("became clean", gained), ("no longer clean", lost)):
             if names:
@@ -588,10 +674,11 @@ def main():
     if options.json:
         with open(options.json, "w") as out:
             json.dump(dict(totals=total, groups=[dict(axis=axis, cause=cause, functions=names) for (axis, cause), names in listed], programs=new,
-                           base=base and dict(totals=before, programs=base), failures=failures), out)
+                           base=base and dict(totals=before, programs=base), changes=changed, failures=failures), out)
     print("\nGATE: " + ("FAIL: " + "; ".join(failures) if failures else "pass"))
     if options.metrics:
-        for name in ("clean", "wrong", "dropped_results", "extra_results", "parameters_off", "gotos", "notes", "unmodelled", "undefined_inputs", "functions", "seconds"):
+        for name in ("clean", "verified_clean", "static_clean", "behavior_coverage", "behavior_compared", "behavior_eligible", "analysis_failures",
+                     "unchecked_tests", *changed, "wrong", "dropped_results", "extra_results", "parameters_off", "gotos", "notes", "unmodelled", "undefined_inputs", "functions", "seconds"):
             print(f"METRIC {name}={total[name]}")
         print(f"METRIC wrong_types={total['types wrong']}")
     sys.exit(1 if failures else 0)
