@@ -62,7 +62,7 @@ def selections(text, every):
     common = {"bits_to_float", "rotate", "mul_high", "early_divide", "wide_divide", "atomic", "atomic_access", "atomic_limit"}
     shared = {"raw_syscall", "thread_offset", "fma", "round"}
     narrow = {"rest_in_a_row"}
-    arm32 = {"four_words", "read_fpscr", "write_fpscr"}
+    arm32 = {"arm32_code", "four_words", "read_fpscr", "write_fpscr"}
     mips32 = {"mips_trap_if_overflow"}
     # The ARM64 vector section follows the last of the shared lane operations.
     names = list(every)
