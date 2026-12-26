@@ -1,20 +1,61 @@
-/// Calls that only ask how far a variable of threads is from the thread pointer, as `-mtls-dialect=gnu2` makes them on x86.
+/// Calls that find a variable of threads and leave nearly every register alone. One kind only asks how far the variable is from the
+/// thread pointer, as `-mtls-dialect=gnu2` makes them on x86. The other is that of `___tls_get_addr` on i386.
 namespace cfg
 
 /// Where a value is: in a register, or on the stack at `disp` from what a register holds.
 @derive(Copy, Eq)
 priv enum Holder { Register(u8), Stack(u8, i64) }
 
+/// A value that is `by` less than what we look for, and where it is.
+@derive(Copy, Eq)
+priv struct Sought { at: Holder, by: i64 }
+
+/// What a call reads the address of its target from.
+@derive(Copy, Eq)
+priv enum Slot { Offset, Function }
+
+/// Whether a call reads from such a slot. `Open` if that depends on how much another call takes off the stack.
+@derive(Copy, Eq)
+priv enum Answer { Yes, No, Open }
+
+/// More places than this for one address at the same point of the code mean that the stack pointer moves in a way that was not understood.
+priv const MOST_PLACES: u64 = 16
+
 /// Puts a load in place of each `call [rax]` for which `rax` is the address of a slot with such an offset. The loader puts a
 /// function there that takes that address, returns the offset in `rax` and changes no other register, so nothing but `rax` is
 /// different after it. What the slot holds stands for the offset, see `elf.ThreadSlot`.
-fn Graph.load_offsets(mut g: Graph, im: elf.Image, t: x86.Tables) {
-    if im.relocations.threads.is_empty() { return }
+///
+/// Calls of `___tls_get_addr` are marked. `removed` has what functions of i386 take off the stack once that `is_settled`. Returns the
+/// calls that wait for that. They are marked as well, since they say nothing about the stack either if they are what they look like.
+pub fn Graph.load_offsets(mut g: Graph, im: elf.Image, t: x86.Tables, is_settled: bool = false, removed: Map<u64, i64> = Map.new()) -> Vec<u64> {
+    let open: Vec<u64> = []
+    if im.relocations.threads.is_empty() { return open }
     let found: Vec<(u64, u64)> = []
+    let before: Vec<Vec<u64>> = []
+    let table: u64 = 0
     for b in 0..g.blocks.len() {
         for k in 0..g.blocks[b].insns.len() {
             let i = g.blocks[b].insns[k]
-            if t.name(i.name) == "call" && i.operands[0] is .Mem(m) && m.base == x86.RAX && m.index == x86.NO_REG && m.disp == 0 && g.has_descriptor(im, t, b, k) { found.push((b, k)) }
+            if t.name(i.name) != "call" { continue }
+            if i.operands[0] is .Target(to) {
+                if t.is_i386 { g.blocks[b].insns[k].is_lookup = is_finder(im, im.target_of(to)) }
+                continue
+            }
+            let .Mem(m) = i.operands[0] else { continue }
+            if m.index != x86.NO_REG { continue }
+            let slot: Slot = if m.base == x86.RAX && m.disp == 0 { .Offset } else { .Function }
+            if slot == .Function {
+                if !t.is_i386 { continue }
+                if i.absolute(m) is .Some(at) { g.blocks[b].insns[k].is_lookup = is_slot(im, at, slot); continue }
+                if table == 0 { table = im.global_table() }
+                // Most calls through memory go somewhere else, whatever the register has.
+                if !is_slot(im, table.wrapping_add(m.disp.to_u64()) & 0xffff_ffff, slot) { continue }
+            }
+            if before.is_empty() { before = g.predecessors() }
+            let answer = g.reads_slot(im, t, before, (b, k), Sought { at: .Register(m.base), by: m.disp }, slot, is_settled, removed)
+            g.blocks[b].insns[k].is_lookup = answer != .No
+            if answer == .Open { open.push(i.addr) }
+            if answer == .Yes && slot == .Offset { found.push((b, k)) }
         }
     }
     let load = t.known("mov")
@@ -23,77 +64,126 @@ fn Graph.load_offsets(mut g: Graph, im: elf.Image, t: x86.Tables) {
         i.operands = [.Reg(x86.Reg { class: .Gpr, num: x86.RAX, size: i.size }), i.operands[0], .None, .None]
         i.name = load
         i.count = 2
+        i.is_lookup = false
         g.blocks[b].insns[k] = i
     }
+    open
 }
 
-/// Whether `rax` has the address of such a slot before instruction `k` of block `b`, whichever way the code gets there. Compilers
-/// find that address once and keep it in another register or on the stack.
-priv fn Graph.has_descriptor(g: Graph, im: elf.Image, t: x86.Tables, b: u64, k: u64) -> bool {
-    let work: Vec<(u64, u64, Holder)> = [(b, k, .Register(x86.RAX))]
-    let seen: Vec<(u64, Holder)> = []
-    while (try work.pop()).ok() is .Some((block, end, at)) {
-        let holder = at
-        let is_found = false
+/// Whether the function at `at` is the one of the C library that finds a variable of threads for code of i386. Its argument is in `eax`.
+pub fn is_finder(im: elf.Image, at: u64) -> bool { im.extern_at(at) is .Some(e) && e.name[..e.name.find("@") ?? e.name.len()] == "___tls_get_addr" }
+
+priv fn is_slot(im: elf.Image, at: u64, slot: Slot) -> bool {
+    match slot {
+        .Offset => im.relocations.threads.get_view(at) is .Some(s) && !s.is_pair
+        .Function => im.relocations.pointers.get_cloned(at) is .Some(to) && is_finder(im, to)
+    }
+}
+
+/// The blocks that lead to each block.
+priv fn Graph.predecessors(g: Graph) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..g.blocks.len() { out.push([]) }
+    for b in 0..g.blocks.len() { for to in g.blocks[b].exit.targets() { if g.index.get_cloned(to) is .Some(n) { out[n].push(b) } } }
+    out
+}
+
+/// Whether `wanted` is the address of a `slot` before the instruction at `from`, whichever way the code gets there. Compilers find
+/// that address once and keep it in another register or on the stack.
+priv fn Graph.reads_slot(g: Graph, im: elf.Image, t: x86.Tables, before: Vec<Vec<u64>>, from: (u64, u64), wanted: Sought, slot: Slot, is_settled: bool, removed: Map<u64, i64>) -> Answer {
+    let work: Vec<(u64, u64, Sought)> = [(from.0, from.1, wanted)]
+    let seen: Map<u64, Vec<Sought>> = Map.new()
+    let answer: Answer = .Yes
+    while (try work.pop()).ok() is .Some((block, end, start)) {
+        let sought = start
+        let is_done = false
         for back in 0..end {
             let i = g.blocks[block].insns[end - 1 - back]
-            match came_from(t, i, holder) {
-                .Address(m) => {
-                    if !is_offset_slot(im, t, i, m) { return false }
-                    is_found = true
-                    break
+            match came_from(im, t, i, sought, is_settled, removed) {
+                .Address(at) => {
+                    if !is_slot(im, if t.is_i386 { at & 0xffff_ffff } else { at }, slot) { return .No }
+                    is_done = true
                 }
-                .Held(from) => holder = from
-                .Unknown => return false
+                .Held(from) => sought = from
+                .Unknown => return .No
+                .Open => { answer = .Open; is_done = true }
             }
+            if is_done { break }
         }
-        if is_found { continue }
+        if is_done { continue }
         // Nothing has put it there when the function starts.
-        if g.blocks[block].start == g.entry { return false }
-        for p in 0..g.blocks.len() {
-            if !g.blocks[p].exit.targets().contains(g.blocks[block].start) || seen.contains((p, holder)) { continue }
-            seen.push((p, holder))
-            work.push((p, g.blocks[p].insns.len(), holder))
+        if g.blocks[block].start == g.entry || before[block].is_empty() { return .No }
+        for p in before[block].view_of() {
+            let known = seen.get_cloned(p) ?? []
+            if known.contains(sought) { continue }
+            if known.len() == MOST_PLACES { return .No }
+            known.push(sought)
+            seen.insert(p, known)
+            work.push((p, g.blocks[p].insns.len(), sought))
         }
     }
-    true
-}
-
-priv fn is_offset_slot(im: elf.Image, t: x86.Tables, i: x86.Insn, m: x86.Mem) -> bool {
-    // Code for i386 counts from the global offset table, which some register has.
-    let at = i.absolute(m) ?? (if t.is_i386 { im.global_table().wrapping_add(m.disp.to_u64()) & 0xffff_ffff } else { 0 })
-    im.relocations.threads.get_view(at) is .Some(s) && !s.is_pair
+    answer
 }
 
 /// Where a value comes from.
 @derive(Copy)
-priv enum Origin { Address(x86.Mem), Held(Holder), Unknown }
+priv enum Origin { Address(u64), Held(Sought), Unknown, Open }
 
-/// Where the value that is in `holder` after `i` is before it, or which address it is.
-priv fn came_from(t: x86.Tables, i: x86.Insn, holder: Holder) -> Origin {
+/// Where the value that `sought` leads to after `i` is before it, or which address it is.
+priv fn came_from(im: elf.Image, t: x86.Tables, i: x86.Insn, sought: Sought, is_settled: bool, removed: Map<u64, i64>) -> Origin {
     let name: view str = t.name(i.name)
     let word: u8 = if t.is_i386 { 4 } else { 8 }
-    match holder {
+    let pushes_next = t.is_i386 && name == "call" && i.operands[0] == .Target(i.end() & 0xffff_ffff)
+    let thunk: Option<u32> = if t.is_i386 && name == "call" && !pushes_next && i.operands[0] is .Target(to) && im.bytes_at(to) is .Some(bytes) { lift.i386_thunk(bytes) } else { .None }
+    match sought.at {
         .Register(r) => {
-            if name == "call" { return if r == x86.RAX { .Unknown } else { .Held(holder) } }
-            if !(i.operands[0] is .Reg(to) && to.class == .Gpr && to.num == r) { return .Held(holder) }
-            if name == "lea" && i.operands[1] is .Mem(m) { return .Address(m) }
-            if name == "mov" && held_by(i.operands[1], word) is .Some(from) { return .Held(from) }
+            if thunk == .Some(r.to_u32()) { return .Address(i.end().wrapping_add(sought.by.to_u64())) }
+            if name == "call" { return if r == x86.RAX && !pushes_next && thunk.is_none() { .Unknown } else { .Held(sought) } }
+            if name == "push" || name == "cmp" || name == "test" { return .Held(sought) }
+            if name == "xchg" && held_by(i.operands[1], word) == .Some(sought.at) { return if held_by(i.operands[0], word) is .Some(from) { .Held(Sought { at: from, ..sought }) } else { .Unknown } }
+            if !(i.operands[0] is .Reg(to) && to.class == .Gpr && to.num == r) { return .Held(sought) }
+            if held_by(i.operands[0], word).is_none() { return .Unknown }
+            match name {
+                "pop" => return .Held(Sought { at: .Stack(x86.RSP, 0), by: sought.by })
+                "mov" | "xchg" => if held_by(i.operands[1], word) is .Some(from) { return .Held(Sought { at: from, by: sought.by }) } else if i.operands[1] is .Imm { value, .. } { return .Address(value.wrapping_add(sought.by).to_u64()) }
+                "add" => if i.operands[1] is .Imm { value, .. } { return .Held(Sought { by: sought.by.wrapping_add(value), ..sought }) }
+                "sub" => if i.operands[1] is .Imm { value, .. } { return .Held(Sought { by: sought.by.wrapping_sub(value), ..sought }) }
+                "lea" => if i.operands[1] is .Mem(m) {
+                    if i.absolute(m) is .Some(at) { return .Address(at.wrapping_add(sought.by.to_u64())) }
+                    if m.index == x86.NO_REG && m.base != x86.RSP { return .Held(Sought { at: .Register(m.base), by: sought.by.wrapping_add(m.disp) }) }
+                }
+                _ => ()
+            }
             .Unknown
         }
         .Stack(base, disp) => {
-            if name == "mov" && held_by(i.operands[0], word) == .Some(holder) { return if held_by(i.operands[1], word) is .Some(from) { .Held(from) } else { .Unknown } }
-            let is_moved = i.operands[0] is .Reg(to) && to.class == .Gpr && to.num == base
-            if base == x86.RSP {
-                let step = word.to_i64()
-                if name == "push" { return if disp < step { .Unknown } else { .Held(.Stack(base, disp - step)) } }
-                if name == "pop" { return .Held(.Stack(base, disp + step)) }
-                if is_moved && i.operands[1] is .Imm { value, .. } {
-                    if name == "sub" { return .Held(.Stack(base, disp - value)) }
-                    if name == "add" { return .Held(.Stack(base, disp + value)) }
-                }
+            let step = word.to_i64()
+            let moved = Option<i64>.None
+            let only_reads = name == "push" || name == "cmp" || name == "test" || name == "call"
+            if !only_reads && held_by(i.operands[0], word) == .Some(sought.at) { return if name == "mov" && held_by(i.operands[1], word) is .Some(from) { .Held(Sought { at: from, by: sought.by }) } else { .Unknown } }
+            let is_changed = !only_reads && i.operands[0] is .Reg(to) && to.class == .Gpr && to.num == base
+            if base != x86.RSP { return if is_changed || name == "leave" || name == "enter" { .Unknown } else { .Held(sought) } }
+            if pushes_next || name == "push" {
+                if disp == 0 { return if pushes_next { .Address(i.end().wrapping_add(sought.by.to_u64())) } else if held_by(i.operands[0], word) is .Some(from) { .Held(Sought { at: from, by: sought.by }) } else { .Unknown } }
+                return if disp < step { .Unknown } else { .Held(Sought { at: .Stack(base, disp - step), by: sought.by }) }
             }
-            if is_moved { .Unknown } else { .Held(holder) }
+            if name == "call" && t.is_i386 && thunk.is_none() {
+                if !is_settled { return .Open }
+                if i.may_remove { return .Unknown }
+                moved = .Some(if i.operands[0] is .Target(to) { removed.get_cloned(to) ?? (removed.get_cloned(im.target_of(to)) ?? i.removes.to_i64()) } else { i.removes.to_i64() })
+            }
+            if name == "pop" { moved = .Some(step) }
+            if name == "leave" || name == "enter" { return .Unknown }
+            if is_changed {
+                match name {
+                    "sub" => if i.operands[1] is .Imm { value, .. } { moved = .Some(-value) }
+                    "add" => if i.operands[1] is .Imm { value, .. } { moved = .Some(value) }
+                    "lea" => if i.operands[1] is .Mem(m) && m.base == x86.RSP && m.index == x86.NO_REG { moved = .Some(m.disp) }
+                    _ => ()
+                }
+                if moved.is_none() { return .Unknown }
+            }
+            .Held(Sought { at: .Stack(base, disp + (moved ?? 0)), by: sought.by })
         }
     }
 }
@@ -102,7 +192,7 @@ priv fn came_from(t: x86.Tables, i: x86.Insn, holder: Holder) -> Origin {
 priv fn held_by(o: x86.Operand, word: u8) -> Option<Holder> {
     match o {
         .Reg(r) if r.class == .Gpr && r.size == word => .Some(.Register(r.num))
-        .Mem(m) if (m.base == x86.RSP || m.base == x86.RBP) && m.index == x86.NO_REG => .Some(.Stack(m.base, m.disp))
+        .Mem(m) if (m.base == x86.RSP || m.base == x86.RBP) && m.index == x86.NO_REG && m.seg == x86.SEG_NONE => .Some(.Stack(m.base, m.disp))
         _ => .None
     }
 }

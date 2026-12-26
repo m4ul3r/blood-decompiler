@@ -478,7 +478,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump.
 - Variables of threads: `call [rax]` with a descriptor in `rax` (`-mtls-dialect=gnu2`) becomes a load from the slot in the graph
   (`Graph.load_offsets`), since the function there changes nothing else. Compilers keep the descriptor's address in other
-  registers or on the stack, so the search follows it back over all ways to the call. On i386, `___tls_get_addr` takes its
+  registers or on the stack, so the search follows it back over all ways to the call. For i386, it goes on to the start of the
+  global table: only the distance from any register would be the same for a member of a structure. Where a call in between may take
+  a structure's address off the stack, `World.settle_calls` finds that out first. On i386, `___tls_get_addr` takes its
   argument in `eax`, and GCC counts on it to leave the registers of the x87 unit and `xmm0` to `xmm7` alone
   (`World.keeps_all_numbers`).
 - i386: `call` of the next instruction with a `pop` right behind it sets the register and leaves the stack alone,
