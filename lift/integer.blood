@@ -18,7 +18,11 @@ priv fn segment_base(c: abi.Convention, seg: u8) -> u32 {
 /// The address of a memory operand, including its segment.
 pub fn Lifter.place(mut l: Lifter, i: x86.Insn, m: x86.Mem) -> u32 {
     let at = l.address(i, m)
-    if m.seg != x86.SEG_FS && m.seg != x86.SEG_GS { return at }
+    if m.seg != x86.SEG_FS && m.seg != x86.SEG_GS {
+        if l.array_ends.is_empty() || l.f.node(at).op != .Frame { return at }
+        let sp = l.read_in(l.block, l.convention.stack_pointer)
+        return l.array_place(at, sp, m.size, i.addr, true)
+    }
     let word = l.convention.word
     let base = l.f.input(segment_base(l.convention, m.seg), word)
     l.f.bin(.Add, word, base, at)
@@ -728,7 +732,10 @@ pub fn Lifter.integer(mut l: Lifter, w: World, i: x86.Insn, name: str) -> bool {
             let flags = l.f.flags_sub(a, b, ir.NONE)
             l.set_flags(flags)
             if name == "cmp" {
-                if to is .Reg(r) && r.class == .Gpr && r.num.to_u32() == l.convention.stack_pointer { l.compared_tops.push((a, i.addr)) }
+                let tests_stack = to is .Reg(r) && r.class == .Gpr && r.num.to_u32() == l.convention.stack_pointer
+                if !l.array_ends.is_empty() && bits == 64 && to is .Reg(_) && from is .Reg(_) {
+                    l.array_tests.push((a, b, i.addr, tests_stack))
+                } else if tests_stack { l.compared_tops.push((a, i.addr)) }
                 return true
             }
             if l.is_check(from, b) { l.put_check(i, bits); return true }
@@ -1118,6 +1125,12 @@ pub fn Lifter.grow_stack(mut l: Lifter, before: u32, addr: u64) {
     let array = l.typed_helper("__builtin_alloca", [size], l.convention.word)
     if is_foreign { l.foreign_tops.push(array) }
     l.arrays.push(array)
+    if (l.convention.style == .SystemV || l.convention.style == .Windows) && l.f.node(start).op == .Frame && n.op == .Sub {
+        // A store below the old stack pointer can already have initialized part of the
+        // array. Keep its fixed address: a fresh alloca would not have that value.
+        let end = l.f.node(start).imm.to_i64()
+        if l.below_stack < end { l.lost_stack.push(addr) } else { l.array_ends.push((array, end)) }
+    }
     if !l.moves_up(now) { l.lost_stack.push(addr) }
     // Copies of the new stack pointer are pointers to the array. Another path may make room for its
     // own array of the same size, at the same address.
@@ -1184,11 +1197,81 @@ fn Lifter.is_top(l: Lifter, id: u32) -> bool {
     false
 }
 
+/// `offset` bytes past the old stack pointer, now the end of `array`.
+priv fn ir.Func.from_end(mut f: ir.Func, array: u32, offset: i64) -> u32 {
+    let top = f.bin(.Add, 64, array, f.array_size(array))
+    f.bin(.Add, 64, top, f.constant(64, offset.to_u64()))
+}
+
+/// Decide before slot promotion, and only for this use. The very same frame address can hold
+/// a local before the allocation or after the stack pointer has been restored.
+priv fn Lifter.array_place(mut l: Lifter, at: u32, sp: u32, bytes: u8, addr: u64, may_wait: bool) -> u32 {
+    let top = l.f.node(sp)
+    if top.op == .Frame { return at }
+    let offset = l.f.node(at).imm.to_i64()
+    let is_lost = false
+    for (array, end) in l.array_ends {
+        if offset >= end { continue }
+        if sp == array && offset + bytes.to_i64() <= end { return l.f.from_end(array, offset - end) }
+        // Inside a loop the stack pointer often still looks like a choice until the back edge is known.
+        if may_wait && top.op == .Phi {
+            let place = l.f.unknown(64)
+            l.pending_places.push((place, at, sp, bytes, addr))
+            return place
+        }
+        // A mixed stack pointer or an access straddling the end cannot name a single object in C. And if the stack pointer
+        // is at another array, or at room below this one, it does not show whether this one is still there.
+        is_lost = true
+    }
+    if is_lost && !l.lost_stack.contains(addr) { l.lost_stack.push(addr) }
+    at
+}
+
+/// A pointer that starts at the old stack pointer and walks down to the new one is a cursor
+/// in the array. Change its initial value, not the frame pointer or any of its other uses.
+priv fn ir.Func.walks_down(mut f: ir.Func, array: u32, end: i64, compared: u32) -> bool {
+    let id = f.resolve(compared)
+    let cursor = if f.distance_below(id) > 0 { f.resolve(f.node(id).a) } else { id }
+    let n = f.node(cursor)
+    if n.op != .Phi || f.phis[n.imm].args.len() != 2 { return false }
+    for k in 0..2u64 {
+        let step = f.resolve(f.phis[n.imm].args[k])
+        if (id != cursor && id != step) || f.distance_below(step) <= 0 || f.resolve(f.node(step).a) != cursor { continue }
+        let start = f.node(f.phis[n.imm].args[1 - k])
+        if start.op != .Frame || start.imm.to_i64() > end { continue }
+        // The comparison alone does not say whether the array already existed on entry to this loop.
+        let entry = f.blocks[f.phis[n.imm].block].preds[1 - k]
+        let .Some((_, without)) = f.blocks_without(array) else { return false }
+        if without[entry] { return false }
+        let top = f.from_end(array, start.imm.to_i64() - end)
+        f.phis[n.imm].args[1 - k] = top
+        return true
+    }
+    false
+}
+
+priv fn Lifter.settle_ends(mut l: Lifter) {
+    for (place, at, sp, bytes, addr) in std.mem.take(mut l.pending_places) {
+        let value = l.array_place(at, l.f.resolve(sp), bytes, addr, false)
+        l.f.replace(place, value)
+    }
+    for (a, b, addr, tests_stack) in std.mem.take(mut l.array_tests) {
+        let found = false
+        for (array, end) in l.array_ends {
+            if l.f.resolve(a) == array { found = l.f.walks_down(array, end, b) }
+            if l.f.resolve(b) == array { found = l.f.walks_down(array, end, a) }
+            if found { break }
+        }
+        if !found && tests_stack { l.compared_tops.push((a, addr)) }
+    }
+}
+
 /// Replaces the address of an array as the code computed it by the array, and brings all to its simplest form. Loads of
 /// what the program cannot change can only show as such then: in a loop, an address is not known before the end of it.
 pub fn Lifter.settle(mut l: Lifter, w: World) {
     // Equal addresses only show as such once everything is settled.
     if l.grown.len() > 0 { l.find_arrays_again(); l.f.settle() }
+    if !l.array_ends.is_empty() { l.settle_ends() }
     let chosen: Vec<(u32, u32, u64)> = []
     for (from, array, at) in l.grown {
         if !l.f.is_behind(array, from) { continue }
