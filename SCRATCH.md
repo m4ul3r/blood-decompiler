@@ -403,7 +403,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - A number that a function only hands on to one without a prototype shows nowhere but in its register. That the function also
   calculates with it or stores it (`own_number_widths`) says that the number is there, but not that the callee gets it: after
   `p->x = x; notify(p);` it is in the same register. So reading has a note that names the register, at most one for each
-  function, and only if the function has numbers or does nothing but jump on. Without that limit, 160 of 784 functions in Pango
+  function, and only if the function has numbers itself. Functions that only jump on to an import had one, too, and about 44 in six
+  libraries were all wrong. The helpers of compilers for complex numbers and for 128 bits say how many they take
+  (`numbers_of_helper`). Without the limit, 160 of 784 functions in Pango
   had one. Passing the number in such places was tried: of 1063 calls in generated functions, 127 more were right, but
   52 more got too many. In `unit`, one argument too many does no harm, so it hands on all that every caller has
   something in (`lift/held.blood`), and all eight if nothing in the file calls the function. As with the words, that comes
