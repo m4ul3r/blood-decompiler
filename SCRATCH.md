@@ -730,15 +730,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
   So the forms that APX adds are called `{ndd} add`, `{nf} add` or `{evex} add` in the tables, and a far call `{far} call`, and the
   printer drops what objdump does not show. The 16 registers of APX have no variables: whoever reads one gets `UNDEFINED`.
 - After an instruction without a model, nothing that it can have written keeps its old value. What the operands do not
-  show of that is in `x86/effects` (`implied_registers`, `writes_through`) and `Insn.writes_through` for ARM, so a new row in
-  the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
-  `Lifter.may_write` puts `ir.Op.Unknown` in a variable. `Undef` would be wrong there: everything takes that for a register
-  that nobody set, so results lose their upper half and calls their arguments. Registers that such an instruction writes
-  still get `Undef`. What it reads from a variable is in `ir.Func.consumed` and counts as used until the last `compact`
-  before the text: otherwise parameters and results that only such an instruction gets would be missing, or narrower than
-  what it gets. An analysis that goes through statements for the uses of a value has to look there as well.
-  `x86.reads_first` has the instructions that read what they write. If such an instruction reads an address on the stack, its result can be that address, so
-  what it leads to stays in memory (`Lifter.let_out`).
+  show of that is in `x86/effects` (`implied_registers`, `writes_through`) and `Insn.writes_through` for ARM, so a new row
+  in the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
+  `Lifter.may_write` puts `ir.Op.Unknown` in a variable. `Undef` would be wrong there: everything takes that for a
+  register that nobody set, so results lose their upper half and calls their arguments. Registers that it names as its
+  result, or that hold its answer (`x86.answers`), get the same with the width of the operand. All that it only may change
+  gets `Undef`: a call for a hypervisor or an instruction that nobody knows would pass every register on to the next call.
+  In `fragments`, the comment behind `UNDEFINED` says which instruction it was (`Node.made_by`). What it reads from a
+  variable is in `ir.Func.consumed` and counts as used until the last `compact` before the text: otherwise parameters and
+  results that only such an instruction gets would be missing, or narrower than what it gets. An analysis that goes
+  through statements for the uses of a value has to look there as well. `x86.reads_first` has the instructions that read
+  what they write. If such an instruction reads an address on the stack, its result can be that address, so what it leads
+  to stays in memory (`Lifter.let_out`).
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
   Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
