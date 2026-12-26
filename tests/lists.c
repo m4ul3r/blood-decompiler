@@ -73,3 +73,8 @@ double t_after_number(int x, int y) { return after_number(x, (double)y); }
 //@ f64 t_after_both i32 i32
 double t_after_both(int x, int y) { return after_both(x, 2, (double)y, 1.5, (int64_t)x - y); }
 #endif
+#ifdef __aarch64__
+APART int64_t all_wide(int n, ...) { va_list l; va_start(l, n); __int128 s = 0; for (int i = 0; i < n; i++) s = s * 3 + va_arg(l, __int128); va_end(l); return (int64_t)(s >> 64) * 5 + (int64_t)s; }
+//@ i64 t_all_wide i64 i64
+int64_t t_all_wide(int64_t x, int64_t y) { return all_wide(5, (__int128)x << 64 | (uint64_t)y, (__int128)y, (__int128)5, (__int128)x * y, (__int128)7); }
+#endif
