@@ -359,6 +359,20 @@ double call_mixed(double x, int n, double y) { return mix_all("dididddddddd", x,
 static KEEP int log_to(char *out, const char *format, ...) { va_list ap; va_start(ap, format); int n = vsnprintf(out, 60, format, ap); va_end(ap); return n + 1; }
 //@ i32 logging u8* i32 f64
 int logging(char *out, int v, double d) { return log_to(out, "%d/%.2f/%s", v, d, v & 1 ? "odd" : "even"); }
+// The list is part of a structure that starts out as zeros, or has the place of an earlier variable, and of a later one.
+static KEEP int log_zeroed(char *out, const char *format, ...) { struct { long sum; va_list ap; int n; } s = { 0 }; va_start(s.ap, format); s.n = vsnprintf(out, 60, format, s.ap); va_end(s.ap); return s.n + s.sum; }
+static KEEP long mix_words(long *p) { long r = p[0] * 3 + p[1] * 5 + p[2]; p[0] = p[1] = p[2] = p[3] = 1; return r; }
+static KEEP long log_reused(char *out, const char *format, ...) {
+    long r;
+    { long v[4] = { out[0], 2, 3, 4 }; r = mix_words(v); }
+    { va_list ap; va_start(ap, format); r += vsnprintf(out, 60, format, ap); va_end(ap); }
+    { long v[4] = { r, out[1], 3, 4 }; r += mix_words(v); }
+    return r;
+}
+//@ i32 logging_zeroed u8* i32 f64
+int logging_zeroed(char *out, int v, double d) { return log_zeroed(out, "%d/%.2f/%s", v, d, v & 1 ? "odd" : "even"); }
+//@ i64 logging_reused u8* i32 f64
+long logging_reused(char *out, int v, double d) { return log_reused(out, "%d/%.2f/%s", v, d, v & 1 ? "odd" : "even"); }
 // On x86-64 only one integer register remains. The whole pair goes on the stack and the
 // promoted byte still fits the register. The float is promoted independently.
 static KEEP int unpack_pair(long *words, double *number, ...) {
