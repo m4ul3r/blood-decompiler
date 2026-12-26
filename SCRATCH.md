@@ -564,10 +564,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
   gets from a caller, a word at all other calls of the callee, or a C++ name (`abi.words_by_name`). Otherwise the arguments
   after the registers are lost without a note. That goes for all machines, and where more than four registers hold arguments
   there is no note at all.
-- On 64-bit Windows, the linker puts `jmp [slot]` next to the code for an import that was not declared as one (`pe_stubs`).
-  Compilers end functions like that, too, but with a prefix. On i386 there is none, and the stubs still are functions: a
-  function that hands on its arguments through one shows how many only by its callers, which nothing keeps for an import, and
-  the address of a stub is a plain number in the code, which would have to become the import.
+- On Windows, the linker puts `jmp [slot]` next to the code for an import that was not declared as one (`pe_stubs`). Compilers
+  end functions like that, too: for x86-64 with a prefix, for i386 without. There, a symbol with a name of its own keeps the function,
+  and without symbols, what comes before and behind the jump decides. A wrong guess does no harm: `cfg.leave_out_stubs` only ends a
+  function before a stub if the code before that never goes on to it, and one that only is that jump means the same as the import.
+- i386 code shows how many words an import gets only by all its calls (`World.called_with`), and a jump leaves some of them in their place.
+  A call through a stub gets as many as the longest one, as far as something was put there that no call has used up since
+  (`Outgoing.fresh`). One call that finds nothing at all shows that there are none (`World.wordless`): `_errno` is often called
+  between the arguments of another function. What a call only seems to take that way must not count as a use of the place
+  (`Lifter.touched`), or the call that it is for loses it.
 - The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
   A program can have an `err`, an `error` or an `exit` of its own, so the code decides for a function of the image,
   also for those of the C library in a program that is linked statically. Names that C reserves (`__stack_chk_fail`,
