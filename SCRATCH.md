@@ -709,6 +709,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   The code can also contradict itself: no function returns a `float` on one path and a `double` on another. Only widths
   that it shows itself count for that (`Candidate.is_mixed`). The result of an unknown function is as wide as the others.
 - Whoever uses a result also uses what others returned for it, so that goes down the chain (`World.heed`, `.Used`).
+- `xor eax,eax` before the return is `return 0`, unless compilers were asked to clear the registers that were in use. So it
+  only counts where the number next to it, if there is one, is what a call left (`ir.Func.leaves_call_number`).
   A jump to a function that never returns says nothing about the result of the one that jumps. But it shows that the other
   one has that result as well, as far as C is concerned: `return luaL_error(...)` next to `return 0` (`World.dead_returns`).
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
