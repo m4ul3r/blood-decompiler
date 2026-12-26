@@ -1,20 +1,39 @@
 """Compare the pull request with its base, not with a fixed count of known findings.
 
+    python3 ci/regressions.py base BASE_DIRECTORY OUTPUT
     python3 ci/regressions.py lint BASE_DIRECTORY
     python3 ci/regressions.py roundtrip OLD_TOOL NEW_TOOL SOURCE... [ROUNDTRIP_OPTIONS]
 """
 import collections
 import json
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 
 
+def blood(directory, *args, **options):
+    # Before the manifest pin, both the source and the binfmt lock required 0.0.19.
+    # Never overwrite the base's manifest or lock with the candidate's dependencies.
+    lock = pathlib.Path(directory) / "package.lock"
+    env = None
+    if lock.is_file() and 'ref: "refs/tags/v0.0.19"' in lock.read_text():
+        env = dict(os.environ, BLOOD_TOOLCHAIN="0.0.19")
+    return subprocess.run(["blood", *args], cwd=directory, env=env, **options)
+
+
 def lint(directory):
     # Moving code changes both spans and expression ids. Count repetitions within each definition.
-    done = subprocess.run(["blood", "lint", "--json"], cwd=directory, stdout=subprocess.PIPE)
-    report = json.loads(done.stdout)
+    done = blood(directory, "lint", "--json", stdout=subprocess.PIPE)
+    try:
+        report = json.loads(done.stdout)
+    except json.JSONDecodeError as error:
+        sys.exit(f"{directory}: blood lint exited {done.returncode} without a JSON report: {error}")
+    if not {"warnings", "advice", "findings"} <= report.keys():
+        # A failed compilation also returns JSON and exits 1, but is not a lint verdict.
+        diagnostics = "\n".join(report.get("diagnostics", [])) or str(report)
+        sys.exit(f"{directory}: blood lint failed before reporting findings:\n{diagnostics}")
     # Warnings exit 1 even when they were present on the base; advice alone exits 0.
     if done.returncode != bool(report["warnings"]):
         sys.exit(f"{directory}: inconsistent lint status {done.returncode}")
@@ -57,6 +76,13 @@ def compare_roundtrip(base, head, *args):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["base"] and len(sys.argv) == 4:
+        base, output = sys.argv[2:]
+        blood(base, "pkg", "fetch", check=True)
+        if compare_lint(base, "."):
+            sys.exit(1)
+        blood(base, "build", "-o", os.path.abspath(output), check=True)
+        sys.exit(0)
     if sys.argv[1:2] == ["lint"] and len(sys.argv) == 3:
         sys.exit(compare_lint(sys.argv[2], "."))
     if sys.argv[1:2] == ["roundtrip"] and len(sys.argv) >= 5:

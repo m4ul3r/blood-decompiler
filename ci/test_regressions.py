@@ -25,6 +25,12 @@ class Regressions(unittest.TestCase):
         (self.head / "main.blood").write_text(original.replace("answer();", "answer(); answer();"))
         self.assertTrue(regressions.compare_lint(self.base, self.head))
 
+    def test_compiler_rejection_is_not_a_lint_verdict(self):
+        (self.base / "package.blood").write_text('Package { name: "sample" }\n')
+        (self.base / "main.blood").write_text('pub fn main() -> u8 { missing_function() }\n')
+        with self.assertRaisesRegex(SystemExit, "missing_function"):
+            regressions.lint(self.base)
+
     def test_one_fix_does_not_excuse_a_new_wrong_function(self):
         source = self.base.parent / "calls.c"
         text = """//@ i32 first i32
@@ -39,6 +45,14 @@ int second(int n) { return n & 3; }
         self.assertFalse(regressions.compare_roundtrip(self.base, self.head, *args))
         (self.head / source.name).write_text(text.replace("n & 3", "-1"))
         self.assertTrue(regressions.compare_roundtrip(self.base, self.head, *args))
+
+
+def load_tests(loader, tests, pattern):
+    # Collect both suites in one invocation. A branch with no tools tests must
+    # still exercise the gates above, and failures in either suite stop CI.
+    tools = str(pathlib.Path(__file__).resolve().parents[1] / "tools")
+    tests.addTests(loader.discover(tools, pattern="test_*.py", top_level_dir=tools))
+    return tests
 
 
 if __name__ == "__main__":
