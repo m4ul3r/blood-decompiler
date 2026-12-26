@@ -53,26 +53,36 @@ priv fn World.dropped_result(w: World, pc: u64, source: dwarf.Function) -> bool 
     !survey.is_partial && !survey.is_open && survey.callees.is_empty() && (survey.written >> register) & 1 == 0
 }
 
+/// The number of known parameters before a missing suffix, or the first floating-point register
+/// that the source prototype cannot account for.
+@derive(Copy)
+pub enum ParameterCheck { Suffix(u64), Pointee(u64) }
+
 /// Only marked DWARF definitions have omitted parameters. A trailing omission shifts no register, so
 /// unlike a gap in the middle it needs evidence from the code. Require a known register for every
 /// survivor, and room in registers for the entire source prototype. A missing pointer may have been
 /// replaced by what it pointed to, not removed.
-priv fn before_missing(c: abi.Convention, source: dwarf.Function, s: abi.Signature) -> Option<u64> {
+priv fn parameter_check(c: abi.Convention, source: dwarf.Function, s: abi.Signature) -> Option<ParameterCheck> {
     let n = source.params.len()
-    if n == 0 || source.params[n - 1].entry != .Omitted || s.open { return .None }
-    if (c.style != .SystemV && c.style != .Aapcs64) || s.named_words(c) > c.int_count { return .None }
+    if n == 0 || s.open || (c.style != .SystemV && c.style != .Aapcs64) { return .None }
+    if !source.check_pointer && source.params[n - 1].entry != .Omitted { return .None }
+    let words = s.named_words(c)
+    if words > c.int_count { return .None }
+    if source.check_pointer {
+        return if n - words < c.float_count { .Some(.Pointee(n - words)) } else { .None }
+    }
     while n > 0 && source.params[n - 1].entry == .Omitted {
         if source.params[n - 1].type_.kind == .Pointer { return .None }
         n -= 1
     }
     if n == 0 { return .None }
     for k in 0..n { if entry_variable(source.params[k].entry).is_none() { return .None } }
-    .Some(n)
+    .Some(.Suffix(n))
 }
 
 /// A lost result also earns the mark. Require a use of the result if there was one, and check both
-/// sides of the call: nobody sets the extra registers, and the function reads exactly the known prefix.
-priv fn World.can_omit(w: World, addr: u64, count: u64) -> bool {
+/// sides of the call before changing the prototype.
+priv fn World.contradicts_source(w: World, addr: u64, check: ParameterCheck) -> bool {
     let .Some(callers) = w.callers.get_view(addr) else { return false }
     if !w.sees_callers(addr) { return false }
     let .Some(survey) = w.surveys.get_view(addr) else { return false }
@@ -81,16 +91,29 @@ priv fn World.can_omit(w: World, addr: u64, count: u64) -> bool {
     if !done.lifted.problems.is_empty() || done.lifted.variadic.is_some() { return false }
     let .Some(source) = w.debug.functions.get_view(addr) else { return false }
     let used = source.result.kind == .Void || w.word_results.contains(addr) || w.float_results.contains(addr)
+    let given = false
     for from in callers.view_of() {
         let .Some(caller) = w.finished.get_view(from) else { return false }
         if w.surveys.get_view(from) is .Some(s) && s.is_partial { return false }
         // A wrapper with a known result can return it directly without computing with it.
         if from != addr && w.declared.contains(from) && (caller.hands_on.words.contains(addr) || caller.hands_on.numbers.contains(addr)) { used = true }
+        if check is .Pointee(at) && from != addr && !given {
+            for call in caller.lifted.f.calls {
+                if !(call.callee is .Direct(to) && to == addr) { continue }
+                if call.written_floats > at { given = true; break }
+                // A wrapper can forward a declared number in its incoming register.
+                if call.passed_floats > at && w.declared.get_view(from) is .Some(s) && s.params.len() - s.named_words(w.convention) > at { given = true; break }
+            }
+        }
     }
     if !used { return false }
     // The finished IR has already discarded unused nodes, including other possible result registers.
     let inputs = ALL_READ
     for n in done.lifted.f.nodes { if n.op == .Input && n.imm < inputs.len() { inputs[n.imm] = true } }
+    // A promoted record can still fill the pointer's integer slot. What contradicts the source
+    // is a number that the caller supplies and the callee reads beyond its declared numbers.
+    if check is .Pointee(at) { return given && inputs[XMM_LOW.to_u64() + at] }
+    let .Suffix(count) = check else { return false }
     let ints: u64 = 0
     for k in 0..count {
         let .Some(r) = entry_variable(source.params[k].entry) else { return false }
@@ -107,17 +130,25 @@ priv fn World.can_omit(w: World, addr: u64, count: u64) -> bool {
 
 /// Change the source declaration and its ABI together. The usual change of signature then updates
 /// calls, including in functions whose code has already been analyzed.
-fn World.omit_unused(mut w: World) {
-    for addr in w.before_missing.keys() {
-        let .Some(count) = w.before_missing.get_cloned(addr) else { continue }
-        if !w.can_omit(addr, count) { continue }
+fn World.check_parameters(mut w: World) {
+    for addr in w.parameter_checks.keys() {
+        let .Some(check) = w.parameter_checks.get_cloned(addr) else { continue }
+        if !w.contradicts_source(addr, check) { continue }
         let .Some(source) = w.debug.functions.remove(addr) else { continue }
-        source.params.truncate(count)
-        w.debug.functions.insert(addr, source)
         let .Some(s) = w.declared.remove(addr) else { continue }
-        s.params.truncate(count)
-        w.declared.insert(addr, s)
-        w.before_missing.remove(addr)
+        match check {
+            .Suffix(count) => {
+                source.params.truncate(count)
+                w.debug.functions.insert(addr, source)
+                s.params.truncate(count)
+                w.declared.insert(addr, s)
+            }
+            .Pointee(_) => {
+                w.debug.names.insert(addr, source.name)
+                w.debug.unread.insert(addr, .Places)
+            }
+        }
+        w.parameter_checks.remove(addr)
         w.mark_stale(addr)
     }
 }
@@ -154,7 +185,7 @@ pub fn World.use_debug(mut w: World, move external: Option<dwarf.Info>) {
                 w.locations.insert(f.addr, places)
             }
         } else if prototype(w.convention, source) is .Some(s) {
-            if !info.from_pdb && before_missing(w.convention, source, s) is .Some(n) { w.before_missing.insert(f.addr, n) }
+            if !info.from_pdb && parameter_check(w.convention, source, s) is .Some(check) { w.parameter_checks.insert(f.addr, check) }
             w.declared.insert(f.addr, s)
         } else if w.convention.style == .Aapcs32 && !source.variadic && arm32_projection(w.convention, info, source) is .Some(agg) {
             w.declared.insert(f.addr, agg.signature.clone())

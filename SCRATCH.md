@@ -1045,6 +1045,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   and type of the missing one, without a note. The check for shifted slots misses i386 and 32-bit ARM, a function
   that realigns its own stack, and `.isra` copies that receive what a pointer points to on the stack instead of
   the pointer, with the following words moved up.
+- Clang can pass what a pointer points to without changing the prototype in the debug information. The output can
+  still silently use the pointer when two functions hand the value on, when a pointer to two `long` fields becomes
+  two words, or when removing an unused number makes room for the new one in the same register.
 - No separate dSYM, legacy PDB or OMAP address translation. Public symbols
   and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
