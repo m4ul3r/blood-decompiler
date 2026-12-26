@@ -774,6 +774,7 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
     // On Windows, numbers and words share their places.
     let numbers = if c.style == .Windows { call.floats.len() } else { 0 }
     let named = call.floats.len()
+    let words_named = call.args.len()
     let most_places = c.int_count
     if c.style == .Windows && !is_open { most_places = l.guess_places(w, unread, mut call) }
     for index in call.args.len() + numbers..c.int_count {
@@ -837,6 +838,18 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
                 continue
             }
         }
+        // On x86-64, a callee that goes through a list can take all of the register. What is left over in the upper half shows once
+        // the function is known: see `World.narrow_numbers`.
+        if c.style == .SystemV && (is_open || count is .Some(_)) && !n.makes_number() {
+            let upper = l.read(XMM_HIGH + k.to_u32())
+            let above = l.f.node(upper)
+            if above.op != .Undef && above.op != .CallExtra && !(above.op == .Const && above.imm == 0) && (above.op != .Input || l.f.input_number(value, upper) is .Some(_)) {
+                call.floats.push(l.f.float_words(128, value, upper))
+                call.widened |= 1u32 << k.to_u32()
+                if count is .Some(_) || unread[XMM_LOW.to_u64() + k] { call.certain_floats = k + 1 }
+                continue
+            }
+        }
         let is_single = (n.op == .Insert || n.op == .Zext) && n.imm == 0 && l.f.node(if n.op == .Insert { n.b } else { n.a }).bits == 32
         call.floats.push(l.f.trunc(if is_single { 32 } else { 64 }, value))
         if count is .Some(_) || unread[XMM_LOW.to_u64() + k] { call.certain_floats = k + 1 }
@@ -869,7 +882,23 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
     // Without optimization, Clang copies a `long double` to its place through a register that has its address. The register
     // does not hold an argument, but it looks as if the place was a variable.
     let is_through_copy = false
-    if c.style == .SystemV && !is_open { for r in c.ints { if !unread[r] && l.f.resolve(l.read(r)) == l.f.resolve(sp) { is_through_copy = l.holds_extended(sp) } } }
+    // GCC does the same with a structure that is aligned to 16 bytes. The register stays an argument for a callee that takes a list,
+    // since one too many does no harm. A count of zero in `al` shows such a callee as well.
+    let takes_list = is_open || (c.vector_count is .Some(r) && unread[r] && l.f.as_const(l.f.trunc(8, l.read(r))) is .Some(n) && n <= c.float_count)
+    let unit = l.alignment.to_u64()
+    if takes_list && c.style == .SystemV && unit > c.alignment.0 && start < BELOW_ARRAYS && (start + c.alignment.1.to_i64()) % unit.to_i64() == 0 { call.stack_unit = unit }
+    let is_filled = takes_list && l.outgoing.doubtful.contains((l.block, start)) && l.outgoing.written.contains((call.addr, start))
+    // Whether that register comes after all that hold an argument for certain, as this is done before those are set.
+    let is_copied = false
+    if c.style == .SystemV && (is_filled || !is_open) {
+        for k in 0..c.int_count {
+            if unread[c.ints[k]] { is_copied = false }
+            if unread[c.ints[k]] || l.f.resolve(l.read(c.ints[k])) != l.f.resolve(sp) { continue }
+            if is_filled && k >= words_named { is_copied = true }
+            if !is_open && l.holds_extended(sp) { is_through_copy = true }
+        }
+    }
+    if is_copied { is_through_copy = true }
     let ints_full = call.args.len() + numbers >= c.int_count && most_places == c.int_count && (call.certain + numbers >= c.int_count || is_set || handed > k)
     if ints_full && call.certain + numbers < c.int_count { call.certain = c.int_count - numbers }
     // The registers for numbers that are certain to be in use. What comes after them on the stack does not make the
@@ -894,11 +923,13 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
         let Some(size) = if is_left { l.outgoing_size(call.addr, from, at) } else { Option<u8>.None } else {
             // Next to the other words, it is one of them. One too many does no harm, and one too few does.
             let is_doubtful = is_left && (k > first || is_beyond || (is_through_copy && k == 0)) && l.outgoing.doubtful.contains((l.block, at))
-            if !ints_full && is_through_copy && is_doubtful && l.outgoing.doubtful.contains((l.block, at + word)) {
+            // The last word of a structure can be alone. What comes after it starts at a multiple of 16.
+            let is_pair = l.outgoing.doubtful.contains((l.block, at + word))
+            if !ints_full && is_through_copy && is_doubtful && (is_pair || (is_copied && k > 0 && k % 2 == 0)) {
                 let place = l.above(sp, k)
                 let low = l.load(place, 64)
                 let above = l.above(sp, k + 1)
-                let high = l.load(above, 64)
+                let high = if is_pair { l.load(above, 64) } else { l.f.constant(64, 0) }
                 call.floats.push(l.f.intern(ir.Node { op: .FloatWords, bits: 80, a: l.f.resolve(low), b: l.f.resolve(high), c: ir.NONE, imm: 0 }))
                 call.on_stack.push(true)
                 call.certain_floats = call.floats.len()
@@ -938,7 +969,8 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
             // A structure can have members that are not set.
             let goes_on = false
             if is_beyond { for more in 1..=MOST_UNSET { if l.outgoing.words.contains((l.block, at + more.to_i64() * word)) { goes_on = true } } }
-            if k > first && l.goes_on_after(call.addr, at) { goes_on = true }
+            // Behind a parameter with a name on the stack, that can also be the first one of the list.
+            if (k > first || (is_open && first > 0)) && l.goes_on_after(call.addr, at) { goes_on = true }
             if goes_on && !ints_full && pairs > 0 && k % 2 == 0 {
                 // Nor has a structure that is on the stack although registers are free.
                 let above = l.above(sp, k + 1)
@@ -1469,6 +1501,24 @@ priv fn padding_input(w: World, f: ir.Func, call: ir.Call) -> Option<u64> {
     c.int_index(n.imm)
 }
 
+/// Leaves only the lower half of each number in `ir.Call.widened` if nothing was ever put in the upper half. If it is a register as the
+/// function was given it, all of it stays if the function has a use for the upper half somewhere else.
+priv fn World.narrow_numbers(w: World, mut f: ir.Func) {
+    // Which call, which of its numbers, the register that the function was given it in, and all of what is in there.
+    let given: Vec<(u64, u64, u64, u32)> = []
+    for c in 0..f.calls.len() {
+        for k in 0..f.calls[c].floats.len() {
+            let n = f.node(f.calls[c].floats[k])
+            if k >= 32 || (f.calls[c].widened >> k.to_u32()) & 1 == 0 || n.op != .FloatWords || !f.is_never_set(n.b) { continue }
+            if f.input_number(n.a, n.b) is .Some(own) { given.push((c, k, own, f.resolve(f.calls[c].floats[k]))) }
+            f.calls[c].floats[k] = f.resolve(n.a)
+        }
+    }
+    if given.is_empty() { return }
+    let whole = w.whole_inputs(f, input_widths(f), true)
+    for (c, k, own, all) in given { if whole.contains(own) { f.calls[c].floats[k] = all } }
+}
+
 /// Decides which guessed arguments to keep.
 ///
 /// Missing one would make the output wrong, while an extra one does no harm to the call. So
@@ -1482,6 +1532,7 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
     let is_jump = is_only_jump(g)
     let out = Trimmed { used: 0, dropped: false, trusted: false, drops_numbers: false, unseen: [], unseen_numbers: [], holds_back: false }
     if w.convention.style == .Windows { w.drop_second_words(mut f) }
+    w.narrow_numbers(mut f)
     if w.convention.style == .Windows {
         let alive = f.live()
         let users = f.users(alive)
@@ -2113,6 +2164,14 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     let bits = if c.is_narrow() && ((result.is_float() && !l.taken.is_soft) || (c.bits(result) < 64 && result != .Extended)) { c.word } else { 64 }
     let node = l.f.fresh(ir.Node { op: .Call, bits, a: place, b: ir.NONE, c: ir.NONE, imm: index })
     call.node = node
+    // A pointer handed to the callee can point back from the saved end of an array.
+    // Change the argument, not the register: it may still be used to restore the stack.
+    if !l.array_ends.is_empty() {
+        for k in 0..call.args.len() {
+            let arg = call.args[k]
+            if l.f.node(arg).op == .Frame { call.args[k] = l.array_operand(arg, 1, addr) }
+        }
+    }
     l.note_filled(w, call)
     l.f.calls.push(call)
     l.before_calls.push(before)
