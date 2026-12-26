@@ -679,8 +679,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   itself, unless something in the file uses it. `roundtrip.py --interfaces` finds one such function in about 500 on
   x86-64 and ARM64 and in about 3,000 on ARM32, all among those that only another library calls.
 - On i386, `decompile` and `fragments` show a result of 64 bits if something goes to `edx` right before a return, or if
-  callers use what is there, unless it is certain that nothing is (`World.has_second`): a return finds nothing there, or
-  what a function leaves for which that is known. What the code shows goes on to all that hand the result on
+  callers use what is there (`World.has_second`). The first does not count if a return certainly finds nothing there, or
+  what a function leaves for which that is known. Callers are only wrong if no return finds anything, since a word of a
+  structure can be left unset on some ways. What the code shows goes on to all that hand the result on
   (`World.shows_second`). What a caller says only counts for the function that it calls, since callers can be wrong: they
   push any register to align the stack. In one libc, one such guess about the function that sets `errno` turned about 100
   system calls into 64 bits. An address in the image is no upper half, but callers can still say that it is the second
