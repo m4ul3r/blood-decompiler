@@ -410,6 +410,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   only when all callers are known (`World.open_jumps`). Without the limit, callers had to pass registers that a call had
   emptied: 117 more `UNDEFINED` in Pango when words had none. What is handed on that way does not show that a function
   returns a number.
+  A call through a pointer passes none for that reason alone: in a kernel, no function takes any (`untouched_tests`).
 - Compilers make a number that goes to several places of a call once and copy it, so `unit` passes one that is the same as an
   argument before it. What is left from exchanging two registers or from a calculation looks the same: `__mulsc3` got up to six
   numbers instead of four. So reading only does that for a constant right after the same one, if nothing else in the function
