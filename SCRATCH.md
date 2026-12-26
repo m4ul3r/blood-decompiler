@@ -1136,6 +1136,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On ARM64, `x8 = sp` can be a temporary for the ninth number or the address of a result: a read of another
   unwritten field in the same block counts for a result, but a copy to the stack does not, and a read after
   another call, in another block, of just the first field, or of a word also written later can still be missed.
+- A function can also leave `x8` as it found it, and then nothing shows that a call gets it. If the function reads a word of its
+  own result afterwards that it has not written, the call has (`Lifter.find_filled_place`).
 - On i386, `decompile` and `fragments` show a result of 64 bits if something goes to `edx` right before a return, or if
   callers use what is there (`World.has_second`). The first does not count if a return certainly finds nothing there, or
   what a function leaves for which that is known. Callers are only wrong if no return finds anything, since a word of a
