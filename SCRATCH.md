@@ -805,9 +805,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - No model for AVX-512, SHA-512, most of MMX, shadow stacks, `lahf`, `rcl`/`rcr` by `cl`, `fptan`,
   `fsincos` and BCD.
 - Vectors on x86: `_mm_add_sd` and the like look the same as calculating with one `double`, so the upper half that they keep is not
-  returned. Neither is one that a load cleared, nor one in a function that also stores what it returns. Calls of imports without a prototype pass and return the lower
-  half. Vectors of 32 bytes only have their first half, with a note. On i386, none is a parameter or a result, and only reading one
-  leads to a note. On Windows, only the lower half comes back, mostly with a note.
+  returned. Neither is one that a load cleared, nor one in a function that also stores what it returns. Calls of imports without a
+  prototype pass and return the lower half. Also without a note, and also in `unit`, only half is returned if a loop reads the register
+  again after the last write (sums and ciphers), by `pshuflw` or `movhlps` alone, by a call through a pointer, and by a function
+  that is not exported and whose callers only hand its result on. `cmpps` between `xmm0` and `xmm1` gives a structure of two numbers. For
+  reading, square roots and conversions of all parts give `double`. Vectors of 32 bytes only have their first half, with a note. On i386, none is a
+  parameter or a result, and only reading one leads to a note. On Windows, only the lower half comes back, mostly with a note.
 - Structures by value with more than 16 bytes that callers copy with AVX (they print a note).
 - x87: no model for arithmetic while the unit rounds another way than to the nearest number (the functions of
   the math library that narrow a result, like `faddl` and `dsqrtl`), and none for a control word that another block
