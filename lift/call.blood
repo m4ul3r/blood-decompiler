@@ -509,6 +509,8 @@ priv fn World.used_places(w: World, f: ir.Func, users: Vec<Vec<u32>>, kept: Set<
         for at in 0..c.args.len() {
             let n = f.nodes[f.bare(c.args[at])]
             if n.op == .Input && w.convention.int_index(n.imm) is .Some(k) && (c.set_places is .None || k != at) { words |= 1 << k }
+            // A callee that takes a list gets the bits of a number as a word, and only the code can have moved them there.
+            if is_number_input(n) { numbers |= 1 << (n.imm - XMM_LOW.to_u64()) }
         }
         for at in 0..c.floats.len() {
             let n = f.nodes[f.bare(c.floats[at])]
@@ -520,12 +522,42 @@ priv fn World.used_places(w: World, f: ir.Func, users: Vec<Vec<u32>>, kept: Set<
     (words, numbers)
 }
 
+/// The parameters that the function calculates with as a `float`, although a call that nobody knows may get the whole register, a
+/// bit for each. It has to be asked before the first call is decided.
+priv fn used_floats(f: ir.Func, users: Vec<Vec<u32>>, kept: Set<u32>) -> u64 {
+    let out: u64 = 0
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if !is_number_input(n) || f.forward[i] != i.to_u32() { continue }
+        let (is_float, is_whole) = (false, false)
+        let work: Vec<u32> = [i.to_u32()]
+        let seen: Set<u32> = Set.new()
+        while !is_whole && (try work.pop()).ok() is .Some(at) {
+            if !seen.insert(at) { continue }
+            if kept.contains(at) { is_whole = true }
+            for u in users[at] {
+                if u == ir.NONE { continue }
+                let user = f.nodes[u]
+                match user.op {
+                    .Call => { let c: view ir.Call = f.calls[user.imm]; if c.set_places.is_none() || (c.args.any { a => f.bare(a) == at }) { is_whole = true } }
+                    .CallExtra => ()
+                    .Trunc if user.bits <= 32 => if is_float_like(f, users, u) { is_float = true }
+                    .Phi => work.push(u)
+                    _ => is_whole = true
+                }
+            }
+        }
+        if is_float && !is_whole { out |= 1 << (n.imm - XMM_LOW.to_u64()) }
+    }
+    out
+}
+
 /// Chooses between the two registers that each of the first arguments of call `c` can be in on 64-bit Windows. `own` is
-/// from `used_places`. Returns the places for which that could also be the other one.
+/// from `used_places`, `narrow` from `used_floats`. Returns the places for which that could also be the other one.
 ///
 /// What was set for the call and what the function made for nothing else are arguments. A number that it also stores,
 /// calculates with or has for another call can only be left over, so then it is the word, if there is one.
-priv fn World.choose_places(w: World, mut f: ir.Func, users: Vec<Vec<u32>>, kept: Set<u32>, own: (u64, u64), c: u64) -> Vec<u64> {
+priv fn World.choose_places(w: World, mut f: ir.Func, users: Vec<Vec<u32>>, kept: Set<u32>, own: (u64, u64), narrow: u64, c: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     let .Some((words, numbers, restored)) = f.calls[c].set_places else { return out }
     f.calls[c].set_places = .None
@@ -559,7 +591,8 @@ priv fn World.choose_places(w: World, mut f: ir.Func, users: Vec<Vec<u32>>, kept
         if b == 1 && (restored >> k) & 1 != 0 { b = 2 }
         // Only one of the two can be a parameter.
         let (is_word_used, is_number_used) = ((own.0 >> k) & 1 != 0, (own.1 >> k) & 1 != 0)
-        if a == 1 && is_number_used && !is_word_used { a = 0; is_partial = false }
+        let is_own_word = f.nodes[f.bare(word)].op == .Input && f.nodes[f.bare(word)].imm == w.convention.ints[k].to_u64()
+        if (a == 1 || is_own_word) && is_number_used && !is_word_used { a = 0; is_partial = false }
         if b == 1 && (is_word_used || (a == 0 && !is_number_used)) { b = 0 }
         let is_moved = is_number_input(f.nodes[f.bare(number)])
         let is_taken = taken.contains(f.bare(number))
@@ -578,6 +611,8 @@ priv fn World.choose_places(w: World, mut f: ir.Func, users: Vec<Vec<u32>>, kept
         // Only what was set for the call says that there is something in the places before.
         let is_next = for at in last..k { if !found[at].2 { break false } } else { true }
         if a == 3 || b == 3 || ((is_sure_word || is_sure_number || is_likelier) && is_next) || (is_sure && last == k) { last = std.num.max(last, k + 1) }
+        let source = f.nodes[f.bare(number)]
+        if is_number && is_number_input(source) && f.node(number).bits == 64 && (narrow >> (source.imm - XMM_LOW.to_u64())) & 1 != 0 { number = f.trunc(32, number) }
         let value = if is_number { number } else if a > 0 { word } else { f.undef(w.convention.word) }
         found.push((value, is_number, a > 0 || b > 0, is_unsure))
         partial.push(is_partial && !is_number)
@@ -1308,7 +1343,8 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
     if w.convention.style == .Windows {
         let kept = kept_values(f)
         let own = w.used_places(f, users, kept)
-        for c in 0..f.calls.len() { let places = w.choose_places(mut f, users, kept, own, c); if !places.is_empty() { out.unsure.push((f.calls[c].addr, places)) } }
+        let narrow = used_floats(f, users, kept)
+        for c in 0..f.calls.len() { let places = w.choose_places(mut f, users, kept, own, narrow, c); if !places.is_empty() { out.unsure.push((f.calls[c].addr, places)) } }
     }
     f.share_certainty()
     if !w.is_exact {
