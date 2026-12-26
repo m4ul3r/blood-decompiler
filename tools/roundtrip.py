@@ -24,11 +24,13 @@ import mmap
 import os
 import random
 import re
+import shutil
 import signal
 import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 # Newer systems pack the relocations of their files, which most of these do not.
 BUILDS = ["gcc -O0", "gcc -O1", "gcc -O2", "gcc -O3 -Wl,-z,pack-relative-relocs", "gcc -Os", "clang -O0", "clang -O1", "clang -O2", "clang -O3", "clang -Os"]
@@ -41,6 +43,7 @@ COUNT = 24
 # What is said about a function if every trial had to be skipped.
 NOTHING = "nothing to compare with, since the original crashed or did not finish every time"
 PR_SET_DUMPABLE = 4
+NEITHER, ORIGINAL, REBUILT, DONE = range(4)
 # How long all trials of one function may take: on the processor, and on the clock.
 SECONDS, REAL_SECONDS = 10, 600
 # The original arithmetic wraps, addresses are just numbers, and memory has no types.
@@ -59,17 +62,18 @@ def read_specs(source, arch):
     names of those that exist on another architecture only. A line `//@only x86-64` or `//@outside` speaks for
     all functions after it."""
     specs, outside, elsewhere, only, is_outside = [], [], [], arch, False
-    for line in open(source):
-        if line.strip() == "//@outside":
-            is_outside = True
-        elif line.startswith("//@"):
-            result, name, *args = line[3:].split()
-            if result == "only":
-                only = name
-            elif only == arch:
-                (outside if is_outside else specs).append((name, result, args))
-            else:
-                elsewhere.append(name)
+    with open(source) as lines:
+        for line in lines:
+            if line.strip() == "//@outside":
+                is_outside = True
+            elif line.startswith("//@"):
+                result, name, *args = line[3:].split()
+                if result == "only":
+                    only = name
+                elif only == arch:
+                    (outside if is_outside else specs).append((name, result, args))
+                else:
+                    elsewhere.append(name)
     return specs, outside, elsewhere
 
 
@@ -371,9 +375,9 @@ def compare(original, rebuilt, spec, inputs, skip, progress):
     for k, args in enumerate(inputs):
         if k in skip:
             continue
-        struct.pack_into("iBi", progress, 0, k, 1, calls + 1)
+        struct.pack_into("iBi", progress, 0, k, ORIGINAL, calls + 1)
         want = call(theirs, result, kinds, args)
-        struct.pack_into("iBi", progress, 0, k, 2, calls + 2)
+        struct.pack_into("iBi", progress, 0, k, REBUILT, calls + 2)
         calls += 2
         got = call(ours, result, kinds, args)
         if want != got:
@@ -383,19 +387,23 @@ def compare(original, rebuilt, spec, inputs, skip, progress):
 
 def isolated(original, rebuilt, spec, trials):
     """What is wrong with a function, or "", and how many calls and skipped trials there were."""
-    progress, skip, rng = mmap.mmap(-1, 12), set(), trials.random(spec[0])
+    skip, rng = set(), trials.random(spec[0])
     inputs = [make_args(rng, spec[2]) for _ in range(trials.count)]
-    while True:
-        message, k = attempt(original, rebuilt, spec, inputs, skip, progress)
-        if k is not None:
+    with mmap.mmap(-1, struct.calcsize("iBi")) as progress:
+        while len(skip) < trials.count:
+            message, k = attempt(original, rebuilt, spec, inputs, skip, progress)
+            if k is None:
+                break
             skip.add(k)
-            continue
-        calls = struct.unpack_from("iBi", progress)[2]
-        return (NOTHING if len(skip) == trials.count else message), calls, len(skip)
+        else:
+            message = NOTHING
+        return message, struct.unpack_from("iBi", progress)[2], len(skip)
 
 
 def attempt(original, rebuilt, spec, inputs, skip, progress):
     """What is wrong, and the trial that has to be skipped if the original does not survive one."""
+    # Reset the active trial after a retry, keeping the cumulative call count.
+    struct.pack_into("iB", progress, 0, 0, NEITHER)
     read, write = os.pipe()
     child = os.fork()
     if child == 0:
@@ -411,20 +419,25 @@ def attempt(original, rebuilt, spec, inputs, skip, progress):
             message = compare(original, rebuilt, spec, inputs, skip, progress)
         except BaseException as error:
             message = f"raised {type(error).__name__}: {error}"
-        finally:
+        try:
             os.write(write, message.encode(errors="replace")[:2000])
+            # An empty pipe and exit status zero can also mean the function called exit(0).
+            struct.pack_into("iB", progress, 0, 0, DONE)
+        finally:
             os._exit(1 if message else 0)
     os.close(write)
     message = os.read(read, 4000).decode(errors="replace")
     os.close(read)
     _, status = os.waitpid(child, 0)
+    k, version, _ = struct.unpack_from("iBi", progress)
+    if version == ORIGINAL:
+        # The compiler can break the original for these arguments. GCC turns `-(x / (y + 1))` into
+        # `x / ~y`, for example, which can overflow.
+        return "", k
     if os.WIFSIGNALED(status):
-        k, version, _ = struct.unpack_from("iBi", progress)
-        if version == 1:
-            # The compiler broke the original for these arguments. GCC turns `-(x / (y + 1))` into
-            # `x / ~y`, for example, which can overflow.
-            return "", k
         return describe_end(spec[0], os.WTERMSIG(status)), None
+    if version != DONE:
+        return f"{spec[0]}: left the process (exit {os.WEXITSTATUS(status)})", None
     return message, None
 
 
@@ -626,7 +639,7 @@ def compile_unit(compiler, text, unit_path, rebuilt_path, libraries):
     """Compiles a unit, dropping functions with errors until the rest compiles and has all that it calls. Returns those."""
     dropped = {}
     while True:
-        open(unit_path, "w").write(text)
+        Path(unit_path).write_text(text)
         # The unit has what the original took from the compiler's own library, which can come with other parts of that again.
         done = subprocess.run([*compiler, *STRICT, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,muldefs,-z,defs", "-o", rebuilt_path, unit_path, *libraries, "-lm"], capture_output=True, text=True)
         if done.returncode == 0:
@@ -665,7 +678,7 @@ def replacement(folder, source):
     """What `--tool-is-source` takes for the decompiled code: the file of the same name in `folder`, or
     else the source itself."""
     path = os.path.join(folder, os.path.basename(source))
-    return open(path if os.path.exists(path) else source).read()
+    return Path(path if os.path.exists(path) else source).read_text()
 
 
 def compare_outside(target, source, libraries, specs, trials, dropped):
@@ -702,14 +715,14 @@ def works_alone(target, compiler, unit, names, spec, original_path, path, trials
     for name, (first, last) in sorted(split_functions(unit).items(), key=lambda found: found[1], reverse=True):
         if name not in names:
             lines[first:last + 1] = [lines[first].removeprefix("static ").removesuffix(" {") + ";"]
-    open(path + ".c", "w").write("\n".join([*lines, ""]))
+    Path(path + ".c").write_text("\n".join([*lines, ""]))
     twin = Twin(original_path, path + "-twin.so")
     rebuild = [*compiler, "-O1", *target.flags, *STRICT, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
     built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
     missing = set(re.findall(r"undefined reference to `(\w+)'", built.stderr))
     found = {name: place for name in missing if (place := twin.find(name))}
     if missing and len(found) == len(missing):
-        open(path + ".twin.c", "w").write(twin.pointers(found, [], False))
+        Path(path + ".twin.c").write_text(twin.pointers(found, [], False))
         built = subprocess.run([*rebuild, *(f"-D{name}=(*original_{name})" for name in found), "-D_GNU_SOURCE", path + ".twin.c", "-Wl,--no-as-needed", twin.path, "-lm"], capture_output=True, text=True)
     return built.returncode == 0 and not target.compare_one(original_path, path + ".so", spec, trials)
 
@@ -808,8 +821,7 @@ class Twin:
 
     def __init__(self, original_path, path):
         self.path, self.places = path, collections.defaultdict(set)
-        with open(path, "wb") as out:
-            out.write(open(original_path, "rb").read())
+        shutil.copyfile(original_path, path)
         listed = subprocess.run(["readelf", "-sW", path], capture_output=True, text=True, check=True).stdout
         for line in listed.splitlines():
             word = line.split()
@@ -876,7 +888,7 @@ def compile_helpers(compiler, tool, original_path, path):
     done = subprocess.run([*compiler, "-c", "-fPIC", "-w", "-aux-info", path + ".h", "-o", path + ".o", path + ".c"], capture_output=True, text=True)
     if done.returncode:
         return None, {}
-    return path + ".o", {found[1]: found[0] for found in re.finditer(r"extern [^;]*?(\w+) \([^;]*\);", open(path + ".h").read())}
+    return path + ".o", {found[1]: found[0] for found in re.finditer(r"extern [^;]*?(\w+) \([^;]*\);", Path(path + ".h").read_text())}
 
 
 def check_readable(target, tool, source, specs, build, trials, work, show_partial):
@@ -906,7 +918,7 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
         rename = [f"-D{shown[1]}={spec[0]}"] if shown and shown[1] != spec[0] else []
         caller, renames = ("", []) if rename else as_c_calls(header, spec[1])
         rename += renames
-        open(path + ".c", "w").write(text + caller)
+        Path(path + ".c").write_text(text + caller)
         rebuild = [*target.compiler("gcc"), "-O1", *target.flags, *STRICT, *rename, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
         built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
         missing, bare = sorted(set(re.findall(r"undefined reference to `(\w+)'", built.stderr))), []
@@ -919,9 +931,9 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
             if not rest or helpers[0]:
                 # Without a declaration, C takes a function to return an `int`.
                 bare = [name for name in rest if name in helpers[1] and not re.search(rf"^\s*extern\b.*\b{name}\(", text, re.M)]
-                open(path + ".twin.c", "w").write(twin.pointers(found, unknown, "thread_offset" in missing))
+                Path(path + ".twin.c").write_text(twin.pointers(found, unknown, "thread_offset" in missing))
                 lines = [helpers[1][name] for name in bare] + ["intptr_t thread_offset(const char *);"] * ("thread_offset" in missing)
-                open(path + ".h", "w").write("\n".join(["#include <stdint.h>", *(f"struct {tag};" for tag in sorted(set(re.findall(r"struct (\w+)", " ".join(lines))))), *lines, ""]))
+                Path(path + ".h").write_text("\n".join(["#include <stdint.h>", *(f"struct {tag};" for tag in sorted(set(re.findall(r"struct (\w+)", " ".join(lines))))), *lines, ""]))
                 more = [*(f"-D{name}=(*original_{name})" for name in found), "-include", path + ".h", "-D_GNU_SOURCE", path + ".twin.c", *([helpers[0]] if rest else []), "-Wl,--no-as-needed"]
                 built = subprocess.run([*rebuild, *more, twin.path, "-lm"], capture_output=True, text=True)
         if made.returncode:
