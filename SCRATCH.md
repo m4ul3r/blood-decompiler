@@ -529,8 +529,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   gets from a caller, a word at all other calls of the callee, or a C++ name (`abi.words_by_name`). Otherwise the arguments
   after the registers are lost without a note. That goes for all machines, and where more than four registers hold arguments
   there is no note at all.
-- On Windows, the linker puts `jmp [slot]` next to the code for an import that was not declared as one (`pe_stubs`). Compilers
-  end functions like that, too: with a prefix on x86-64, but not on i386, where a symbol of another name keeps the function.
+- On 64-bit Windows, the linker puts `jmp [slot]` next to the code for an import that was not declared as one (`pe_stubs`).
+  Compilers end functions like that, too, but with a prefix. On i386 there is none, and the stubs still are functions: a
+  function that hands on its arguments through one shows how many only by its callers, which nothing keeps for an import, and
+  the address of a stub is a plain number in the code, which would have to become the import.
 - The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
   A program can have an `err`, an `error` or an `exit` of its own, so the code decides for a function of the image,
   also for those of the C library in a program that is linked statically. Names that C reserves (`__stack_chk_fail`,
