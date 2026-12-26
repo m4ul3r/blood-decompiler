@@ -464,11 +464,17 @@ class Native:
     def prepare(self, pool, work, specs, trials):
         pass
 
+    @staticmethod
+    def load(path):
+        # Look in this library's dependencies before the host process. In particular,
+        # calls from a fragment must reach its twin even when libc exports the same name.
+        return ctypes.CDLL(path, mode=os.RTLD_LOCAL | os.RTLD_DEEPBIND)
+
     def compare(self, source, original_path, rebuilt_path, specs, trials, dropped):
         """What is wrong with each function, or "", and counts for the summary."""
-        original = ctypes.CDLL(original_path)
+        original = self.load(original_path)
         try:
-            rebuilt = ctypes.CDLL(rebuilt_path)
+            rebuilt = self.load(rebuilt_path)
         except OSError as problem:
             raise Unusable(f"the rebuilt library does not load: {problem}")
         found = {spec[0]: isolated(original, rebuilt, spec, trials) for spec in specs if spec[0] not in dropped}
@@ -476,7 +482,7 @@ class Native:
         return {name: message for name, (message, _, _) in found.items()}, counts
 
     def compare_one(self, original_path, rebuilt_path, spec, trials):
-        return isolated(ctypes.CDLL(original_path), ctypes.CDLL(rebuilt_path), spec, trials)[0]
+        return isolated(self.load(original_path), self.load(rebuilt_path), spec, trials)[0]
 
 
 def element_layout(kind):
