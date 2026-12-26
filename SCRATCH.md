@@ -320,6 +320,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   words on the stack are all that differs. So a place that the function never reads itself holds an argument as soon as one
   path writes it (`Lifter.is_room`), and what one path puts in a register is one if an argument with a name differs, too
   (`World.differs_by_path`).
+- A call through a variable takes at least what the function takes whose address is in there at the start, or in the first entry of
+  the table (`World.starts_with`). Another one can come later and take more, so a function that only jumps there (`is_only_jump`) has
+  a note if a register is left. If nothing is in there, or only a function that never returns, such a function hands on all it
+  gets, up to the first register that some caller leaves with nothing. `unit` always does that, and also at a jump to a function of
+  another file without a prototype, if there is no other call. Reading has a note for the latter, again only where the function does nothing else: in libssl,
+  15 of those 28 calls did lose an argument, but only 2 of 199 others. Counting what a caller has set in another block as an
+  argument was tried, too, and cost 93 clean functions.
+- On 32-bit machines, a function also returns two words if all its callers only return both, up to callers that nothing here
+  calls (`World.only_hands_on`). Each return has to have a second word that is there for nothing else (`fills_second`): behind a system
+  call, `edx` still has an argument, and without this, 85 functions like `chown` of the i386 C library returned 64 bits.
 - Where ways through a function meet before a call that is guessed, a register holds no argument if one way leaves in it
   what the function was called with, every other way only what it needs for itself, and a caller leaves that register
   with whatever another call left in it (`World.limits`). It counts like the untouched register then (`held_input`),

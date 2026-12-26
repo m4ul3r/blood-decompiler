@@ -89,7 +89,9 @@ UNDECLARED = {"__memcpy_chk": "p p p z z", "__memmove_chk": "p p p z z", "__memp
               "__cxa_thread_atexit_impl": "i p p p", "__stack_chk_fail": "v", "__chk_fail": "v", "__assert_fail": "v s s u s", "__tls_get_addr": "p p",
               "_Znwm": "p z", "_Znam": "p z", "_ZdlPv": "v p", "_ZdaPv": "v p", "_ZdlPvm": "v p z", "__cxa_allocate_exception": "p z",
               "__cxa_free_exception": "v p", "__cxa_throw": "v p p p", "__cxa_begin_catch": "p p", "__cxa_end_catch": "v", "__cxa_rethrow": "v",
-              "__cxa_guard_acquire": "i p", "__cxa_guard_release": "v p", "__cxa_guard_abort": "v p", "__cxa_pure_virtual": "v", "_Unwind_Resume": "v p"}
+              "__cxa_guard_acquire": "i p", "__cxa_guard_release": "v p", "__cxa_guard_abort": "v p", "__cxa_pure_virtual": "v", "_Unwind_Resume": "v p",
+              "__gmon_start__": "v", "_ITM_deregisterTMCloneTable": "v p", "_ITM_registerTMCloneTable": "v p z", "__libc_start_main": "i p i p p p p p",
+              "__gettimeofday64": "i p p", "__nanosleep64": "i p p", "__utimes64": "i s p"}
 
 # What the pointers of those point to, where that is not in the table above.
 POINTEES = {"strchr": "i8 - -", "strrchr": "i8 - -", "strchrnul": "i8 - -", "strstr": "i8 - -", "strcasestr": "i8 - -", "strpbrk": "i8 - -", "index": "i8 - -",
