@@ -90,3 +90,11 @@ int32_t calls_in_conditions(int32_t a, int32_t b) {
     for (int32_t i = 0; i < 4 && (change(i) & 7) != (seen & 3); i++) r = r * 3 + seen;
     return r;
 }
+
+//@ i32 reads_after_a_step i32 i32
+int32_t reads_after_a_step(int32_t a, int32_t b) {
+    register int32_t r = change(a++);
+    r = weigh(a, r, b);
+    register int32_t s = change(b--);
+    return b * 5 < s ? r + b : r - s;
+}
