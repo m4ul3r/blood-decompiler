@@ -806,6 +806,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the callers show (`World.note_arguments`), if they set a later one. That one has to be for the call: GCC knows which
   registers a function in the same file leaves alone, and keeps its own values there. If the caller reads such a register again
   before it writes it, it says nothing (`ir.Call.keeps`).
+- It does not set its place on the stack either, and an argument of an earlier call can still be there. So the bits of
+  `Signature.ignored` go on after the registers with the words on the stack, and `Lifter.is_leftover` passes 0 for such a word if
+  nothing was stored there for the call. A load would take the store away from the earlier call. A word counts as
+  used if some pointer of the callee can lead there (`stack_uses`), also by an index. Under O32, the bits count from the first word behind the
+  numbers in registers of their own (`Taken.leading`).
 - Where a function hands on its last named argument together with that list, the former counts as a format, but only if the
   function that gets them can read one (`World.reads_format`): it compares a character with `%` or has one looked for, or it
   hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
@@ -814,11 +819,6 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Such a function prints or scans (`abi.Reader`). The name of the library's function says which, and else what the reader
   does: only one that scans calls `ungetc` or stores where the words of the list point (`way_of_reading`). If that shows
   nothing, the format or the arguments of the call can (`Lifter.tell_format`), and what is left gets a note.
-- It does not set its place on the stack either, and an argument of an earlier call can still be there. So the bits of
-  `Signature.ignored` go on after the registers with the words on the stack, and `Lifter.is_leftover` passes 0 for such a word if
-  nothing was stored there for the call. A load would take the store away from the earlier call. A word counts as
-  used if some pointer of the callee can lead there (`stack_uses`), also by an index. Under O32, the bits count from the first word behind the
-  numbers in registers of their own (`Taken.leading`).
 - What a call left in a register is no result if it only fills the stack before another call for i386, or the rest of a
   register of which a part is new (`World.is_used_here`).
 - Under AAPCS32, a number of 64 bits starts at an even register or word, and the one before that may never be
