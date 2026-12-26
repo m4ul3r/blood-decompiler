@@ -461,7 +461,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   instruction has a `switch` of all instructions in each of them. A shared jump that has lost its index, or reads two tables
   then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump.
 - i386: `call` of the next instruction with a `pop` right behind it sets the register and leaves the stack alone,
-  since nothing keeps what is below the stack pointer. The base of the global tables that position-independent
+  since nothing keeps what is below the stack pointer. It asks for an address only if the code behind it takes that off the
+  stack again, or if no function is known to start there: compilers for size also put a function right behind the call of it
+  (`x86.Insn.asks_address`, `takes_address` in `cfg/discover`). The base of the global tables that position-independent
   code stores on the stack is private like a control word of the x87 unit (`Lifter.private`), so it stays a
   variable above an array whose address is passed on.
 - The loader needs no section headers, so if there are none, or the file says that there is code outside of what they
