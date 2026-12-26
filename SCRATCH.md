@@ -559,6 +559,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   run in any case (`is_plain_arm`). To check a change, compare `funcs` and `modes` of stripped files
   with `$a`, `$t`, `$d` and the functions of the same files with symbols, on armel, armhf and Cortex-M: a rule that
   helps one of them easily hurts another.
+- In stripped A32 files, a jump through a fixed table indexed by an unsigned byte can reach labels of the
+  function that made the jump. Only follow the table inside a function of known size, and only if a target
+  needs a register or stack frame set up by that function. Stop at the next named object or a target outside
+  the function. Otherwise keep the usual function-pointer search. A static or hidden interpreter often has
+  no size left after stripping and can still split into separate functions. This rule does not cover signed
+  or wider indices, `*q & 3`, an offset before the table, or the unoptimized dispatch in #259.
 - Processors without long branches (`has_long`, Cortex-M0) use `bl` for jumps that go far, after a function has saved
   `lr`. The target is a label if the code there takes more from the stack than it put there (`lift.is_part_arm32`).
   Never take a function for one, or the code after each call of it is lost without a note: data behind a call that
