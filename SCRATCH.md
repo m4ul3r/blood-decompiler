@@ -555,8 +555,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   with up to three numbers its code is the same for both.
 - `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. On ARM, so are
   `return a` and `return` for the first argument. Such a function only returns nothing if there are callers and none
-  of them looks. Dropping a result is worse than showing one too many. The same goes for numbers (`leaves_no_number`),
-  where the code can also contradict itself: no function returns a `float` on one path and a `double` on another.
+  of them looks. Dropping a result is worse than showing one too many. Numbers are more
+  careful (`World.shows_unwanted`): one goes once all callers were analyzed with it, and none of them looks at it or hands
+  it on. Words do not have that yet, so `static int f()` behind `int g() { return f(); }` can still end up without a result.
+  The code can also contradict itself: no function returns a `float` on one path and a `double` on another. Only widths
+  that it shows itself count for that (`Candidate.is_mixed`). The result of an unknown function is as wide as the others.
+- Whoever uses a result also uses what others returned for it, so that goes down the chain (`World.heed`, `.Used`).
   A jump to a function that never returns says nothing about the result of the one that jumps. But it shows that the other
   one has that result as well, as far as C is concerned: `return luaL_error(...)` next to `return 0` (`World.dead_returns`).
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
