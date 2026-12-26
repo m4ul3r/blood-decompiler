@@ -70,7 +70,7 @@ def selections(text, every):
     arm64 = set(names[names.index("lanes_of_one"):names.index("shl_each_u32x2")])
     arm64.update(("places", "rest_arm64", "mirror_bits"))
     wide = {"atomic_compare_swap128", "exceptions", "rest", "shadow_stack", "read_pid", "read_fsbase", "read_gsbase",
-            "do_wrfsbase", "do_wrgsbase", "do_incsspq", "crc32_u64", "float128_of", "float128_word"}
+            "do_wrfsbase", "do_wrgsbase", "do_incsspq", "do_warn", "crc32_u64", "float128_of", "float128_word"}
     table = text.split("const TARGET_HELPERS:", 1)[1].split("\n]", 1)[0]
     variants = {target: {} for target in TARGETS}
     for machine, name, group in re.findall(r'\(\.(\w+),\s*"(\w+)",\s*"(\w+)"\)', table):
@@ -79,7 +79,7 @@ def selections(text, every):
             raise ValueError(f"{machine}: duplicate or unknown helper {name} -> {group}")
         row[name] = group
     intel = set(every) - i386 - arm32 - arm64 - mips32 - narrow - {group for row in variants.values() for group in row.values()}
-    for target, roots in (("x86", intel), ("i386", intel - wide | i386 | narrow), ("arm64", arm64 | shared | {"atomic_compare_swap128"}),
+    for target, roots in (("x86", intel), ("i386", intel - wide | i386 | narrow), ("arm64", arm64 | shared | {"atomic_compare_swap128", "do_warn"}),
                           ("arm32", arm32 | shared | narrow), ("mips32", mips32 | narrow | {"round"})):
         yield target, {name: variants[target].get(name, name) for name in sorted(roots | common)}
 
