@@ -300,8 +300,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   or compares the address with another one or subtracts them. An index that only picks single bytes, and a
   comparison of two addresses that the function has itself, count in that function alone: many loops read a text that way,
   and in `git` one of them would take `"refs/heads/"` from all others.
-  Not seen yet: what a function does with an address that it gets (`sum("word", (char *)g_2008)`, where the second one is
-  the end of the first), one byte at a fixed place behind the text, and the size that a call names (`memcpy(x, "A", 160)`).
+  When a call passes two fixed addresses in the same text, up to and including its terminating zero, the caller
+  keeps both addresses. A callee can walk from one to the other, and a separate literal would change the distance.
+  Not seen yet: one byte at a fixed place behind the text, and the size that a call names (`memcpy(x, "A", 160)`).
 - An argument of one letter or none is a literal only if the callee reads a text there: a library function or a format says
   so, or a function of the file hands it to one of these, or gets a longer text in another call (`emit/texts`). That
   function must not do anything else with the address: no store, no return, no index, no loop over the bytes, no
