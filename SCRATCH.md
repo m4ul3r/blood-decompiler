@@ -988,7 +988,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   show `*(uint32_t *)` for such a word, which a compiler for MIPS would load with `lw`, and say so.
 - On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in
   the Microsoft C runtime, a `long double` is a `double`. On 64-bit Windows, MinGW's own `printf` family instead takes
-  the address of an extended-precision copy for `%Lf`. A format that only shows once the whole function is lifted has
+  the address of an extended-precision copy for `%Lf`, and on i386 all of the number. Without symbols, only the code of
+  the call shows which it is (`ir.Call.long_double`). A format that only shows once the whole function is lifted has
   the function lifted again, since it says how many words each argument has.
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
