@@ -1,0 +1,111 @@
+namespace lift
+
+test "udf ends an ARM64 block even when the next instruction would return" {
+    // udf #1234; ret
+    let w = code_only(.Arm64, b"\xd2\x04\x00\x00\xc0\x03\x5f\xd6", [0x1000])?
+    let g = cfg.build(w.image, w.tables, w.image.functions[0], Set.new(), cfg.Hints.new())
+    assert g.problems.is_empty() && g.blocks.len() == 1
+    let b = g.blocks[0]
+    assert b.words.len() == 1 && b.words[0].class == .Undefined && b.exit is .Stop && !b.is_open
+}
+
+/// Lift a straight line with the stack at its entry address.
+priv fn arm64_line(words: [u32]) -> Lifter fails { elf.Unsupported } {
+    let bytes = std.bytes.Bytes.new()
+    for word in words { bytes.push_u32_le(word) }
+    let w = code_only(.Arm64, bytes.view_of(), [0x1000])?
+    let block = ir.Block { addr: 0x1000, stmts: [], end: .Stop, preds: [] }
+    let offsets = [UNKNOWN; 32]
+    offsets[SP_ARM64] = 0
+    let l = Lifter.new([block], [], [offsets], w.convention)
+    for k in 0..words.len() { l.arm64_insn(w, arm64.decode(words[k], 0x1000 + k * 4)) }
+    l
+}
+
+test "the zero register does not suppress pre- or post-indexed stack writeback" {
+    // str xzr, [sp, #-16]!; mov x0, sp; str xzr, [sp], #16
+    let l = arm64_line([0xf81f_0fff, 0x9100_03e0, 0xf801_07ff])?
+    let slot = l.f.frame(-16)
+    assert l.read(0) == slot && l.read(SP_ARM64) == l.f.frame(0)
+    assert l.f.blocks[0].stmts.len() == 2
+    for s in l.f.blocks[0].stmts { assert s is .Store { addr, value } && addr == slot && l.f.is_const(value, 0) }
+}
+
+test "ordered unscaled accesses keep the address, memory width and destination extension" {
+    // ldapursb x0, [x1, #-1]; stlurb w0, [x1, #1]; ldapursh w0, [x1, #-2]; stlurh w0, [x1, #2]
+    let l = arm64_line([0x199f_f020, 0x1900_1020, 0x59df_e020, 0x5900_2020])?
+    assert l.f.asms == ["atomic_load8", "atomic_store8", "atomic_load16", "atomic_store16"]
+    let base = l.read(1)
+    let offsets = [-1i64, 1, -2, 2]
+    for k in 0..4u64 {
+        let addr = l.f.bin(.Add, 64, base, l.f.constant(64, offsets[k].to_u64()))
+        assert l.f.calls[k].args[0] == addr
+    }
+    let half = l.f.trunc(16, l.f.calls[2].node)
+    let signed = l.f.sext(32, half)
+    assert l.read(0) == l.f.zext(64, signed)
+    // ldapursw x0, [x1, #4]; stlur x0, [x1, #8]
+    let wide = arm64_line([0x9980_4020, 0xd900_8020])?
+    assert wide.f.asms == ["atomic_load32", "atomic_store64"]
+    let word = wide.f.trunc(32, wide.f.calls[0].node)
+    assert wide.f.calls[1].args[1] == wide.f.sext(64, word)
+}
+
+test "an ordered stack push and a discarded acquire still access the same address" {
+    // stlr x1, [sp, #-8]!; ldapr xzr, [sp], #8
+    let l = arm64_line([0xd980_0be1, 0xd9c0_0bff])?
+    assert l.f.asms == ["atomic_store64", "atomic_load64"]
+    let at = l.f.frame(-8)
+    assert l.f.calls[0].args[0] == at && l.f.calls[1].args[0] == at && l.read(SP_ARM64) == l.f.frame(0)
+}
+
+test "exclusive acquires stay visible and supply the expected value for the release" {
+    // ldaxr w0, [x1]; stlxr w2, w3, [x1]
+    let l = arm64_line([0x885f_fc20, 0x8802_fc23])?
+    assert l.f.asms == ["atomic_load32", "atomic_compare_swap32"]
+    let expected = l.read(0)
+    assert l.f.calls[1].args[1] == expected && l.f.calls[0].args[0] == l.f.calls[1].args[0]
+    let pair = arm64_line([0x887f_8440])? // ldaxp w0, w1, [x2]
+    assert pair.f.asms == ["atomic_load64"]
+    let discarded = arm64_line([0xc85f_fc3f])? // ldaxr xzr, [x1]
+    assert discarded.f.asms == ["atomic_load64"]
+    let unmatched = arm64_line([0x8802_fc23])?
+    assert unmatched.f.blocks[0].stmts.len() == 1 && unmatched.f.blocks[0].stmts[0] is .Asm(_)
+}
+
+test "only register cache operations become cache helpers" {
+    // dc zva, x0; ic ivau, x1; ic iallu; at s1e1r, x2; sysl x0, #3, C7, C4, #1
+    let l = arm64_line([0xd50b_7420, 0xd50b_7521, 0xd508_751f, 0xd508_7802, 0xd52b_7420])?
+    assert l.f.calls.len() == 2 && l.f.asms[0] == "do_dc_zva" && l.f.asms[1] == "do_ic_ivau"
+    assert l.f.calls[0].args[0] == l.f.input(0, 64) && l.f.calls[1].args[0] == l.f.input(1, 64)
+    assert l.f.asms[2] == "ic\tiallu" && l.f.asms[3] == "at\ts1e1r, x2" && l.f.asms[4].starts_with("sysl")
+}
+
+test "a lane load preserves its neighbour while a replicate fills both halves" {
+    let l = arm64_line([0x4ddf_8400])? // ld1 {v0.d}[1], [x0], #8
+    let .Load(word) = l.f.blocks[0].stmts[0] else { assert false; return }
+    assert l.half(0, true) == word && l.half(0, false) == l.f.input(XMM_LOW, 64)
+    let pair = arm64_line([0x4dff_cc1f])? // ld2r {v31.2d, v0.2d}, [x0], #16
+    for k in 0..2u64 {
+        let .Load(value) = pair.f.blocks[0].stmts[k] else { assert false; return }
+        let n = ((31 + k) & 31).to_u8()
+        assert pair.half(n, false) == value && pair.half(n, true) == value
+    }
+}
+
+test "structure transfers interleave the right halves across the wrap from v31 to v0" {
+    // ld4 followed by st1, then ld1 followed by st4, with {v30.2d-v1.2d} in both cases.
+    let cases: [(u32, u32, [u64; 8]); 2] = [
+        (0x4c40_0c1e, 0x4c00_2c3e, [0, 4, 1, 5, 2, 6, 3, 7]),
+        (0x4c40_2c1e, 0x4c00_0c3e, [0, 2, 4, 6, 1, 3, 5, 7]),
+    ]
+    for (load, store, order) in cases {
+        let l = arm64_line([load, store])?
+        let stmts = l.f.blocks[0].stmts
+        assert stmts.len() == 16
+        for k in 0..8u64 {
+            let .Load(from) = stmts[order[k]] else { assert false; return }
+            assert stmts[8 + k] is .Store { value, .. } && value == from
+        }
+    }
+}
