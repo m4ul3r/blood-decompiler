@@ -80,10 +80,142 @@ pub fn World.takes_place(w: World, addr: u64) -> bool {
 @derive(Copy, Eq)
 priv enum Behind { Nothing, Public, Unknown }
 
+/// Ends the blocks of `g` at calls of functions that never return, where nothing is known about the function but the stack pointer shows it:
+/// the code behind the call is also reached from elsewhere, and goes on with another stack pointer there than the call would leave. A
+/// function that returns leaves it as it was, takes one address, see `find_removed`, or takes all of its arguments, as `stdcall` says.
+fn World.end_at_calls(w: World, mut g: cfg.Graph) {
+    if w.image.machine != .I386 || w.image.format == .Pe { return }
+    // The blocks that go on behind such a call, how many instructions they have with it, and where they go on.
+    let open: Vec<(u64, u64, u64)> = []
+    for b in 0..g.blocks.len() {
+        let .Next(to) = g.blocks[b].exit else { continue }
+        let count = g.blocks[b].insns.len()
+        while count > 0 && cfg.is_filler(w.tables, g.blocks[b].insns[count - 1]) { count -= 1 }
+        if count > 0 && w.behind(g.blocks[b].insns[count - 1]) == .Unknown { open.push((b, count, to)) }
+    }
+    if open.is_empty() { return }
+    let states = frame_offsets(w, g)
+    let differs = false
+    for (_, _, to) in open { if g.index.get_cloned(to) is .Some(k) && states[k.to_u64() + 1][x86.RSP] == UNKNOWN { differs = true } }
+    if !differs { return }
+    // Without any of these ways, what is left says where the stack pointer has to be. A way is back if it fits, or if nothing else
+    // leads there.
+    for (b, _, _) in open { g.blocks[b].exit = .Stop }
+    let is_new = true
+    while is_new {
+        is_new = false
+        states = frame_offsets(w, g)
+        let reached = reached_blocks(g)
+        for (b, _, to) in open {
+            if !(g.blocks[b].exit is .Stop) || !reached[b] { continue }
+            let leads_on = g.index.get_cloned(to) is .Some(next) && reached[next]
+            // This changes what others have to fit.
+            if !leads_on && is_new { continue }
+            let state = states[b + 1]
+            step_through(w, g.blocks[b], mut state)
+            let after = state[x86.RSP]
+            let wanted = if leads_on && g.index.get_cloned(to) is .Some(next) { states[next.to_u64() + 1][x86.RSP] } else { UNKNOWN }
+            // With less on the stack than elsewhere, it is the other way that has made room again for what its callee took.
+            if after != UNKNOWN && wanted != UNKNOWN && wanted > after + 4 && w.most_taken_before(g, b, to) < wanted - after { continue }
+            g.blocks[b].exit = .Next(to)
+            is_new = true
+            if !leads_on { break }
+        }
+    }
+    // What never returns once never does. Of blocks that nothing leads to, nobody knows.
+    let reached = reached_blocks(g)
+    let endless: Set<u64> = Set.new()
+    for (b, count, _) in open { if reached[b] && g.blocks[b].exit is .Stop && g.blocks[b].insns[count - 1].operands[0] is .Target(to) { endless.insert(to) } }
+    for (b, count, _) in open { if g.blocks[b].insns[count - 1].operands[0] is .Target(to) && endless.contains(to) { g.blocks[b].exit = .Stop } }
+    for (b, count, to) in open {
+        if !(g.blocks[b].exit is .Stop) { continue }
+        if reached[b] { g.blocks[b].insns.truncate(count); g.blocks[b].ends_unsaid = true } else { g.blocks[b].exit = .Next(to) }
+    }
+}
+
+/// How many bytes the calls on the way to the end of block `at` can have taken off the stack without a sign of it, where only that way leads there
+/// and not to `to`. What is before both cannot make a difference.
+priv fn World.most_taken_before(w: World, g: cfg.Graph, at: u64, to: u64) -> i64 {
+    let begins = false
+    let own: view Vec<x86.Insn> = g.blocks[at].insns
+    let count = own.len()
+    while count > 0 && w.tables.name(own[count - 1].name) != "call" { count -= 1 }
+    for k in 1..count { if w.tables.name(own[k - 1].name) == "call" || (w.tables.name(own[k - 1].name) != "push" && moves_stack_i386(w.tables, own[k - 1])) { begins = true } }
+    // What it has for the call can be from anywhere.
+    if !begins { return std.i64.MAX }
+    let to_end = leading_to(g, g.blocks[at].start)
+    let elsewhere = leading_to(g, to)
+    let out: i64 = 0
+    for b in 0..g.blocks.len() { if b == at || (to_end[b] && !elsewhere[b]) { out += w.most_taken_in(g.blocks[b]) } }
+    out
+}
+
+/// The same for the calls in `b`. A function can take what is pushed for it, also where the code then raises the stack pointer further. A
+/// register that is pushed twice at the top only moves the stack pointer, which the function does not know about. Where the code lowers the
+/// stack pointer right behind a call, that can be the room that the function took.
+priv fn World.most_taken_in(w: World, b: cfg.Block) -> i64 {
+    let out: i64 = 0
+    let pushed: i64 = 0
+    // How much of `out` is for the call right before, if nothing has moved the stack pointer since.
+    let last = Option<i64>.None
+    let top: x86.Operand = .None
+    for i in b.insns {
+        let name: view str = w.tables.name(i.name)
+        if name == "call" {
+            if i.asks_address() { continue }
+            last = if w.behind(i) == .Unknown { .Some(pushed) } else { .None }
+            out += last ?? 0
+            pushed = 0
+            top = .None
+        } else if name == "push" {
+            last = .None
+            if pushed == i.size.to_i64() && i.operands[0] == top && i386_whole(top) is .Some(r) && r < 3 { pushed = 0 } else { pushed += i.size.to_i64() }
+            top = i.operands[0]
+        } else if moves_stack_i386(w.tables, i) {
+            if last is .Some(counted) && name == "sub" && i.operands[1] is .Imm { value, .. } && value > counted { out += value - counted }
+            last = .None
+        }
+    }
+    out + pushed
+}
+
+/// Whether `i` changes the stack pointer, apart from calls.
+priv fn moves_stack_i386(t: x86.Tables, i: x86.Insn) -> bool { t.name(i.name) != "call" && stack_change_i386(t, i) != .Some(0) }
+
+/// Which blocks of `g` can lead to the one at `to`.
+priv fn leading_to(g: cfg.Graph, to: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(g.blocks.len(), false)
+    let is_new = true
+    while is_new {
+        is_new = false
+        for n in 0..g.blocks.len() {
+            let b = g.blocks.len() - 1 - n
+            if out[b] { continue }
+            if g.blocks[b].start == to { out[b] = true; is_new = true; continue }
+            for next in g.blocks[b].exit.targets() { if g.index.get_cloned(next) is .Some(k) && out[k] { out[b] = true; is_new = true; break } }
+        }
+    }
+    out
+}
+
+/// Which blocks of `g` something leads to from its start.
+priv fn reached_blocks(g: cfg.Graph) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(g.blocks.len(), false)
+    let work: Vec<u64> = [g.entry]
+    while (try work.pop()).ok() is .Some(at) {
+        let .Some(b) = g.index.get_cloned(at) else { continue }
+        if out[b] { continue }
+        out[b] = true
+        for to in g.blocks[b].exit.targets() { work.push(to) }
+    }
+    out
+}
+
 /// Finds the searches for variables of threads in `g`. For i386, this first finds what calls take off the stack, and with that the searches for variables of threads whose address was on the
 /// stack over such a call. Compilers do not have the stack pointer at a multiple of 16 for those, so they must not count as calls here.
 fn World.settle_calls(w: World, mut g: cfg.Graph) {
     let open = g.load_offsets(w.image, w.tables)
+    w.end_at_calls(mut g)
     let count = g.problems.len()
     w.find_removed(mut g)
     if open.is_empty() { return }
@@ -187,14 +319,15 @@ priv fn World.leaves_less(w: World, g: cfg.Graph, at: u64, k: u64, state: [i64; 
     step_i386(w.tables, g.blocks[at].insns[k], mut less, 4)
     let work: Vec<(u64, u64, [i64; 32], [i64; 32])> = [(at, k + 1, kept, less)]
     let dropped = Option<bool>.None
-    while (try work.pop()).ok() is .Some((b, from, one, other)) {
+    while (try work.pop()).ok() is .Some((b, from, kept_there, less_there)) {
+        let (one, other) = (kept_there, less_there)
         let is_over = false
         for m in from..g.blocks[b].insns.len() {
             let i = g.blocks[b].insns[m]
             let leaves = w.tables.name(i.name) == "ret" || (m + 1 == g.blocks[b].insns.len() && (g.blocks[b].exit is .Tail(_) || g.blocks[b].exit is .Indirect))
             if leaves { return if other[x86.RSP] == 0 { .Some(true) } else if one[x86.RSP] == 0 { .Some(false) } else { .None } }
             // Where the program ends, compilers no longer care.
-            let behind = if g.blocks[b].exit is .Stop { Behind.Nothing } else { w.behind(i) }
+            let behind = if g.blocks[b].exit is .Stop && !g.blocks[b].ends_unsaid { Behind.Nothing } else { w.behind(i) }
             if behind != .Nothing && is_even { return only_one(is_even_stack(one[x86.RSP]), is_even_stack(other[x86.RSP])) }
             if behind == .Unknown { is_over = true; break }
             let last = (one[x86.RSP], other[x86.RSP])
@@ -229,7 +362,7 @@ priv fn World.is_balanced(w: World, g: cfg.Graph, keeps_even: bool) -> bool {
             let sp = state[x86.RSP]
             let is_end = w.tables.name(i.name) == "ret"
             if sp == UNKNOWN { if is_end && !keeps_even { return false } }
-            else if (is_end && sp != 0) || (keeps_even && !(g.blocks[b].exit is .Stop) && w.behind(i) != .Nothing && !is_even_stack(sp)) { return false }
+            else if (is_end && sp != 0) || (keeps_even && !(g.blocks[b].exit is .Stop && !g.blocks[b].ends_unsaid) && w.behind(i) != .Nothing && !is_even_stack(sp)) { return false }
             step_i386(w.tables, i, mut state, w.removed_by(i))
         }
     }
