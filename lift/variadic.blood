@@ -652,7 +652,8 @@ fn World.note_forwarder(w: World, slots: Vec<Slot>, f: ir.Func, v: Variadic, mut
         let .Direct(to) = call.callee else { continue }
         let mingw = c.style == .Windows && w.name_of(to) is .Some(name) &&
             (name == "__mingw_pformat" || (name.starts_with("__mingw_v") && w.library.get_view(name) is .Some(lib) && lib.indirect_extended))
-        if !mingw && !w.takes_format(to) { continue }
+        let reader: abi.Reader = if mingw { .Prints } else { w.takes_format(to) }
+        if reader == .Nothing { continue }
         for k in 1..call.args.len() {
             if !f.is_frame(call.args[k], start) { continue }
             let format = call.args[k - 1]
@@ -664,6 +665,9 @@ fn World.note_forwarder(w: World, slots: Vec<Slot>, f: ir.Func, v: Variadic, mut
             } else if mingw { s.params[named - 1] = .Text }
             s.forwards_rest = true
             s.indirect_extended = mingw
+            s.scans = reader == .Scans
+            s.is_mixed = reader == .Mixed
+            s.is_unsure = reader == .Unsure || s.is_mixed
             return
         }
     }
@@ -700,36 +704,187 @@ priv fn World.list_of(w: World, call: ir.Call) -> Option<u64> {
     if count > 0 && w.image.extern_at(to) is .Some(e) && abi.takes_list(e.name) { .Some(count - 1) } else { .None }
 }
 
-/// Whether the function at `to` is known to read a format.
-priv fn World.takes_format(w: World, to: u64) -> bool {
-    if w.image.extern_at(w.image.target_of(to)) is .Some(e) { return e.name.contains("printf") || e.name.contains("scanf") || e.name.contains("syslog") }
-    w.found.get_view(to) is .Some(s) && s.reads_format
+/// Whether the function at `to` is known to read a format, and how.
+priv fn World.takes_format(w: World, to: u64) -> abi.Reader {
+    if w.image.extern_at(w.image.target_of(to)) is .Some(e) { return match abi.reader_called(e.name) { .Unsure => .Nothing, found => found } }
+    let .Some(s) = w.found.get_view(to) else { return .Nothing }
+    // Its name shows nothing by itself, but can say which of the two it is.
+    if (s.reads_format == .Unsure || s.reads_format == .Mixed) && w.name_of(to) is .Some(name) {
+        let named = abi.reader_called(name)
+        if named != .Unsure { return named }
+    }
+    s.reads_format
 }
 
 /// Whether the function can read a format: see `abi.Signature.reads_format`. A text can have a percent sign for other
 /// reasons, so only this shows that it says something about the arguments after it.
-fn World.reads_format(w: World, slots: Vec<Slot>, f: ir.Func) -> bool {
+fn World.reads_format(w: World, slots: Vec<Slot>, f: ir.Func) -> abi.Reader {
     let c = w.convention
-    if !c.is_in_a_row() { return false }
+    if !c.is_in_a_row() { return .Nothing }
+    for call in f.calls {
+        let .Direct(to) = call.callee else { continue }
+        let reader = w.takes_format(to)
+        if reader == .Nothing { continue }
+        for k in 1..call.args.len() { if place_of_argument(c, slots, f, call.args[k - 1]) is .Some(text) && place_of_argument(c, slots, f, call.args[k]) == .Some(text + 1) { return reader } }
+    }
+    if looks_for(f, PERCENT) { w.way_of_reading(f) } else { .Nothing }
+}
+
+/// Whether the function compares characters with `sign`, or has something of the library look for it.
+priv fn looks_for(f: ir.Func, sign: u64) -> bool {
     let live = f.live()
     for i in 0..f.nodes.len() {
         let n = f.nodes[i]
         if !live[i] || f.forward[i] != i.to_u32() || !n.op.is_comparison() { continue }
-        for (x, sign) in [(n.a, n.b), (n.b, n.a)] {
-            if f.as_const(sign) == .Some(PERCENT) && is_character(f, x) { return true }
+        for (x, other) in [(n.a, n.b), (n.b, n.a)] {
+            // The bound of a jump table can be the same number, but that is no character.
+            if (n.op == .Eq || n.op == .Ne) && f.as_const(other) == .Some(sign) && is_character(f, x) { return true }
             // Before a `switch` that has the percent sign as its first case.
             let from = f.node(x)
-            if from.op == .Add && f.as_const(from.b) == .Some((std.u64.MAX - PERCENT + 1) & ir.mask(from.bits)) && is_character(f, from.a) { return true }
+            if from.op == .Add && f.as_const(from.b) == .Some((std.u64.MAX - sign + 1) & ir.mask(from.bits)) && is_character(f, from.a) { return true }
         }
     }
-    for call in f.calls {
-        // As in `strchr(format, '%')`.
-        if call.args.len() > 1 && f.as_const(call.args[1]) == .Some(PERCENT) { return true }
-        let .Direct(to) = call.callee else { continue }
-        if !w.takes_format(to) { continue }
-        for k in 1..call.args.len() { if place_of_argument(c, slots, f, call.args[k - 1]) is .Some(text) && place_of_argument(c, slots, f, call.args[k]) == .Some(text + 1) { return true } }
+    // As in `strchr(format, '%')`.
+    for call in f.calls { if call.args.len() > 1 && f.as_const(call.args[1]) == .Some(sign) { return true } }
+    false
+}
+
+/// Whether a `switch` over characters has a case of its own for `sign`. A jump table has all characters in between as well, and most
+/// of its cases lead to where the others go.
+priv fn has_case(f: ir.Func, sign: u64) -> bool {
+    let live = f.live()
+    for b in 0..f.blocks.len() {
+        let .Switch { value, cases, default } = f.blocks[b].end else { continue }
+        // The jump table can start with another character.
+        let from = f.node(value)
+        let by = if from.op == .Add && f.as_const(from.b) is .Some(k) { k } else { 0u64 }
+        if !is_character(f, if by == 0 { value } else { from.a }) { continue }
+        for c in cases {
+            if c.block == default || c.value != ((sign + by) & ir.mask(from.bits)) { continue }
+            let same: u64 = 0
+            for other in cases { if are_same_cases(f, live, c.block, other.block) { same += 1 } }
+            if same * 4 < cases.len() { return true }
+        }
     }
     false
+}
+
+/// Whether two cases lead to the same. The tables of 32-bit ARM can be made of jumps, and then each case has a block for its own.
+priv fn are_same_cases(f: ir.Func, live: Vec<bool>, x: u32, y: u32) -> bool {
+    if x == y { return true }
+    if !f.blocks[x].stmts.is_empty() || !f.blocks[y].stmts.is_empty() { return false }
+    let .Jump(to) = f.blocks[x].end else { return false }
+    if !(f.blocks[y].end is .Jump(other) && other == to) { return false }
+    let (first, second) = (f.incoming(x, to), f.incoming(y, to))
+    for i in 0..first.len() { if live[f.phis[first[i].0].node] && f.resolve(first[i].1) != f.resolve(second[i].1) { return false } }
+    true
+}
+
+/// Whether a function that looks for percent signs is like `printf` or like `scanf`. Only one that reads characters gives one back,
+/// and that one writes none.
+priv fn World.way_of_reading(w: World, f: ir.Func) -> abi.Reader {
+    let (gives_back, writes) = w.uses_characters(f)
+    if gives_back { return .Scans }
+    // A scanner can write its messages itself, so the list says more than that.
+    let by_list = way_of_using(w.convention, f)
+    if by_list == .Prints || by_list == .Scans { return by_list }
+    if writes { return .Prints }
+    for call in f.calls {
+        let .Direct(to) = call.callee else { continue }
+        let .Some(last) = w.finished.get_view(to) else { continue }
+        let (one, other) = w.uses_characters(last.lifted.f)
+        if one { gives_back = true }
+        if other { writes = true }
+    }
+    if gives_back != writes { return if gives_back { .Scans } else { .Prints } }
+    // Only `scanf` has sets of characters, and only `printf` has this flag.
+    let (has_sets, has_flags) = (looks_for(f, 91) || has_case(f, 91), looks_for(f, 35) || has_case(f, 35))
+    if has_sets != has_flags { return if has_sets { .Scans } else { .Prints } }
+    if has_sets || by_list == .Mixed { .Mixed } else { .Unsure }
+}
+
+/// The same by what the function does with the words of the list, which is a parameter that it goes through word by word. `printf`
+/// calculates with some of them, or reads where they point. `scanf` only stores there. A `printf` with `%n` stores as well, so if the
+/// function also hands other words on as they are, it can be either.
+priv fn way_of_using(c: abi.Convention, f: ir.Func) -> abi.Reader {
+    let users = f.users(f.live())
+    let stored: Set<u32> = Set.new()
+    let values: Set<u32> = Set.new()
+    for b in f.blocks { for s in b.stmts { if s is .Store { addr, value } { stored.insert(f.resolve(addr)); values.insert(f.resolve(value)) } } }
+    let has_places = false
+    let hands_on = false
+    for i in 0..f.nodes.len() {
+        if f.nodes[i].op != .Input || f.forward[i] != i.to_u32() || users[i].is_empty() { continue }
+        let cursor = f.moved_from(users, i.to_u32())
+        // Only a list goes on by whole words in a loop.
+        let is_list = false
+        for id in cursor.items_view() {
+            let n = f.nodes[id]
+            if n.op == .Add && f.as_const(n.b) == .Some(c.bytes()) { for u in users[id] { if u != ir.NONE && f.nodes[u].op == .Phi { is_list = true } } }
+        }
+        if !is_list { continue }
+        for id in cursor.items_view() {
+            for u in users[id] {
+                if u == ir.NONE || f.nodes[u].op != .Load { continue }
+                let word = f.nodes[u]
+                if word.bits < 32 { continue }
+                if word.bits != c.word { return .Prints }
+                let is_place = false
+                let is_read = false
+                let is_handed_on = values.contains(u)
+                for at in f.moved_from(users, u).items_view() {
+                    if stored.contains(at) { is_place = true; has_places = true }
+                    for by in users[at] {
+                        if by == ir.NONE { continue }
+                        if f.nodes[by].makes_number() || is_sum(f, by) { return .Prints }
+                        if f.nodes[by].op == .Call { is_handed_on = true }
+                        if f.nodes[by].op == .Load && f.resolve(f.nodes[by].a) == at { is_read = true }
+                    }
+                }
+                if is_place { continue }
+                if is_read { return .Prints }
+                if is_handed_on { hands_on = true }
+            }
+        }
+    }
+    if !has_places { .Unsure } else if hands_on { .Mixed } else { .Scans }
+}
+
+/// Whether node `id` calculates or compares by size, as nobody does with an address.
+priv fn is_sum(f: ir.Func, id: u32) -> bool { match f.nodes[id].op { .Mul | .Sdiv | .Udiv | .Srem | .Urem | .Neg | .Sar | .Slt | .Sle | .MulHighU | .MulHighS | .IntToFloat | .Sext => true, _ => false } }
+
+/// The values that are `id` plus a constant, also around a loop or as one of two.
+priv fn ir.Func.moved_from(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    let work: Vec<u32> = [id]
+    while (try work.pop()).ok() is .Some(at) {
+        if !out.insert(at) { continue }
+        for u in users[at] {
+            if u == ir.NONE { continue }
+            let n = f.nodes[u]
+            match n.op {
+                .Phi => work.push(u)
+                .Add | .And if f.as_const(n.b) is .Some(_) => work.push(u)
+                .Select if f.resolve(n.a) != at => work.push(u)
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+/// Whether the function calls something of the library that gives a character back, and something that writes one.
+priv fn World.uses_characters(w: World, f: ir.Func) -> (bool, bool) {
+    let out = (false, false)
+    for call in f.calls {
+        let .Direct(to) = call.callee else { continue }
+        let .Some(e) = w.image.extern_at(w.image.target_of(to)) else { continue }
+        let base: view str = e.name
+        while base.starts_with("_") { base = base[1..] }
+        if base.ends_with("_nolock") { base = base[..base.len() - 7] }
+        match base { "ungetc" | "ungetwc" => out.0 = true, "fputc" | "putc" | "putchar" | "fputwc" | "putwc" | "fwrite" => out.1 = true, _ => () }
+    }
+    out
 }
 
 priv const PERCENT: u64 = 37
@@ -753,10 +908,115 @@ priv fn format_at(s: abi.Signature, f: ir.Func, call: ir.Call) -> Option<u64> {
 /// use a read-only literal with actual conversions, never an arbitrary tag.
 pub fn World.format_kinds(w: World, s: abi.Signature, f: ir.Func, call: ir.Call) -> Option<Vec<abi.Kind>> {
     let text = w.text_at(format_at(s, f, call)?)?
-    let kinds = s.format_slots(w.convention, text)?
+    // Programs have many printers of their own and hardly a scanner, so it prints if neither the function nor the call says otherwise.
+    let scans = if s.is_mixed { call.scans? } else if s.is_unsure { call.scans ?? false } else { s.scans }
+    let kinds = s.format_slots(w.convention, text, scans, call.long_double)?
     if s.format == 0 && kinds.is_empty() { return .None }
     .Some(kinds)
 }
+
+/// Notes what the code itself shows about the arguments that a format describes, before the call takes them: which of the two
+/// runtimes for Windows gets a `long double`, and whether the format is one for `scanf` if the callee does not say.
+///
+/// On 64-bit Windows, a number is in both kinds of registers, and MinGW's functions take a `long double` by its address. So nothing
+/// is in the register for numbers then. On i386, it takes three words instead of two.
+fn Lifter.tell_format(mut l: Lifter, w: World, s: abi.Signature, sp: u32, mut call: ir.Call) {
+    let c = l.convention
+    if !c.is_in_a_row() { return }
+    let .Some(at) = format_at(s, l.f, call) else { return }
+    let .Some(text) = w.text_at(at) else { return }
+    let .Some(kinds) = c.format_slots(text, false, .Double) else { if s.is_unsure && abi.format_shows(text) == .Scans { call.scans = .Some(true) }; return }
+    // Those that are a `long double` are not the same here.
+    let marked = c.format_slots(text, false, .Extended) ?? kinds.clone()
+    if !s.is_unsure && (s.indirect_extended || marked == kinds) { return }
+    let words: u64 = 0
+    let most: u64 = 0
+    for kind in marked { most += c.stack_words(c.bits(kind)) }
+    let shows = abi.format_shows(text)
+    let is_open = false
+    for k in 0..kinds.len() {
+        let is_long = marked[k] != kinds[k]
+        let is_number = kinds[k].is_float()
+        let is_word = !is_number && kinds[k] != .Text && kinds[k] != .Pointer
+        if is_word || is_number { is_open = true }
+        let seen = if c.style == .Windows { l.shown_argument(sp, call.args.len() + call.floats.len() + k) } else if c.style == .Cdecl { l.shown_word(sp, l.stack_used + words) } else { Shown {} }
+        if is_long && !s.indirect_extended && call.long_double.is_none() {
+            if c.style == .Windows {
+                if seen.is_address || seen.has_no_number { call.long_double = .Some(.Pointer) } else if seen.is_number { call.long_double = .Some(.Double) }
+            } else if c.style == .Cdecl && w.image.format == .Pe && s.format == 0 {
+                // What the DLL of the system takes is known.
+                let place = l.above(sp, l.stack_used + words)
+                if l.holds_extended(place) || l.has_pushed(sp, l.stack_used + most - 1) { call.long_double = .Some(.Extended) }
+            }
+        }
+        // `scanf` gets nothing but addresses, and `printf` has no use for that of a number. Only a `long double` can come by its address.
+        if shows == .Nothing && (is_word || is_number) {
+            if seen.is_number || (is_word && seen.is_small) { shows = .Prints } else if !is_long && (seen.is_address || (is_number && seen.has_no_number)) { shows = .Scans }
+        }
+        words += c.stack_words(c.bits(if is_long { call.long_double ?? c.long_double() } else { kinds[k] }))
+    }
+    if !s.is_unsure { return }
+    if shows == .Nothing && !s.is_mixed { return }
+    // In 32-bit code, a word is a word.
+    if shows == .Nothing && (!is_open || (c.is_narrow() && !kinds.any { k => c.bits(k) > 32 })) { shows = .Prints }
+    if shows == .Nothing { l.notes.push(diagnostic.at(.Arguments, call.addr, "whether the call at 0x${elf.hex(call.addr)} passes numbers or where to put them was not found: its format can be one for `printf` or for `scanf`")) } else { call.scans = .Some(shows == .Scans) }
+}
+
+/// What the code has put where a call passes an argument.
+@derive(Copy)
+priv struct Shown {
+    /// Of something on the stack of the function, or of a variable.
+    is_address: bool = false
+    is_number: bool = false
+    /// There is a word, but no number, which on 64-bit Windows would be in a register of its own as well.
+    has_no_number: bool = false
+    /// Its upper half is empty, although an address has one.
+    is_small: bool = false
+}
+
+/// The same for argument `k` of a call on 64-bit Windows.
+priv fn Lifter.shown_argument(mut l: Lifter, sp: u32, k: u64) -> Shown {
+    let c = l.convention
+    let value = if k < c.int_count { l.read_in(l.block, c.ints[k]) } else { l.put_at(l.above(sp, k - c.int_count)) }
+    if value == ir.NONE { return Shown {} }
+    let bits = l.f.possible_bits(value, 6)
+    let out = Shown { is_address: l.is_address(value), is_small: bits != 0 && (bits >> 32) == 0 }
+    if k >= c.int_count { out.is_number = l.f.node(value).makes_number(); return out }
+    // The code can also take the word from the register for numbers, and that one is read then.
+    let number = l.f.bare(l.read_in(l.block, XMM_LOW + k.to_u32()))
+    out.is_number = l.unread[XMM_LOW.to_u64() + k] || l.f.node(value).makes_number() || (l.unread[c.ints[k]] && l.f.bare(value) == number)
+    out.has_no_number = l.unread[c.ints[k]] && !out.is_number
+    out
+}
+
+/// The same for word `k` of the arguments on i386.
+priv fn Lifter.shown_word(mut l: Lifter, sp: u32, k: u64) -> Shown {
+    let place = l.above(sp, k)
+    let value = l.put_at(place)
+    if value == ir.NONE { return Shown { is_number: l.holds_extended(place) } }
+    let n = l.f.node(value)
+    Shown { is_address: l.is_address(value), is_number: n.bits > 32 || n.makes_number() }
+}
+
+/// Whether the code has pushed word `k` above `sp` for the call. A `long double` can be copied like that, and then only their number
+/// shows how many words it has.
+priv fn Lifter.has_pushed(mut l: Lifter, sp: u32, k: u64) -> bool {
+    let place = l.f.resolve(l.above(sp, k))
+    for (addr, _) in l.pushed { if l.f.resolve(addr) == place { return true } }
+    frame_offset(l.f, place) is .Some(at) && l.outgoing.words.contains((l.block, at))
+}
+
+/// What this block has put at `place` on the stack last, or `NONE`.
+priv fn Lifter.put_at(mut l: Lifter, place: u32) -> u32 {
+    if l.slot_for(place, l.convention.bytes()) is .Some((s, 0)) { return l.f.resolve(l.read_slot(s)) }
+    let stmts: view Vec<ir.Stmt> = l.f.blocks[l.block].stmts
+    let at = l.f.resolve(place)
+    for back in 0..stmts.len() { if stmts[stmts.len() - 1 - back] is .Store { addr, value } && l.f.resolve(addr) == at { return l.f.resolve(value) } }
+    ir.NONE
+}
+
+/// Whether `id` is the address of something on the stack of the function, or of a variable.
+priv fn Lifter.is_address(l: Lifter, id: u32) -> bool { id != ir.NONE && match l.f.node(id).op { .Frame | .Address => true, _ => false } }
 
 /// Which argument register a store puts where a function with variable arguments saves it.
 priv fn abi.Convention.saved_register(c: abi.Convention, f: ir.Func, addr: u32, value: u32) -> Option<u64> {
