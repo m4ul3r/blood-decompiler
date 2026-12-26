@@ -89,3 +89,8 @@ APART double row_of_numbers(int n, double a, double b, double c, ...) { va_list 
 //@ f64 t_row_of_numbers i32 i32
 double t_row_of_numbers(int x, int y) { return row_of_numbers(x, y, 1.5, x, (double)y, 2.5, (double)x, 3.5, 4.5, (double)y, 5.5, (double)x); }
 #endif
+#ifdef __aarch64__
+APART double unread_name(int n, ...) { va_list l; va_start(l, n); double v = va_arg(l, double), w = va_arg(l, double); va_end(l); return v * 5 + w; }
+//@ f64 t_unread_name i32 i32
+double t_unread_name(int x, int y) { return unread_name(3, (double)((long double)x + y), 1.5); }
+#endif
