@@ -1,5 +1,5 @@
 // Calls trusted original and rebuilt functions with identical inputs under
-// qemu-arm (AAPCS32 hard float) or qemu-aarch64, for tools/roundtrip.py.
+// qemu-arm (AAPCS32 hard float), qemu-aarch64, qemu-mips or qemu-mipsel, or on i386, for tools/roundtrip.py.
 //
 //   arm_runner DESCRIPTION ORIGINAL.so REBUILT.so
 //
@@ -8,7 +8,7 @@
 // 8 bytes. Standard output gets one line for each function:
 //
 //   NAME CALLS SKIPPED same
-//   NAME CALLS SKIPPED differs TRIAL WANTED GOT MEMORY   results in hexadecimal, MEMORY is 1 if it differs
+//   NAME CALLS SKIPPED differs TRIAL WANTED GOT MEMORY   results in hexadecimal or SIGFPE, MEMORY is 1 if it differs
 //   NAME CALLS SKIPPED ended SIGNAL                      the rebuilt version crashed, did not finish, or
 //                                                        left the process, which is signal 0
 //   NAME 0 0 missing VERSION                             a library lacks the function
@@ -67,9 +67,6 @@ struct registers { uint64_t whole[REGISTERS]; double real[REGISTERS]; uint64_t s
 #else
 #define PARAMETERS CORE_TYPES, EIGHT(double), EIGHT(uint64_t), EIGHT(uint64_t)
 #endif
-typedef uint64_t (*returns_whole)(PARAMETERS);
-typedef double (*returns_real)(PARAMETERS);
-typedef float (*returns_single)(PARAMETERS);
 #ifdef __i386__
 #define PASS(r) EIGHT_OF(r->stack, 0), EIGHT_OF(r->stack, 8)
 #else
@@ -128,6 +125,12 @@ static size_t trial_size(const struct function *f) {
 // with a fresh trial in the child. Offsets and widths are in bytes.
 static struct slot { size_t offset, width; } slots[4 + 16 + 2 * STACK];
 
+#ifdef __mips__
+#include "mips_runner.h"
+#else
+#define CALL_AS(T) ((T (*)(PARAMETERS))function)(PASS(r))
+#endif
+
 #ifdef __arm__
 static struct slot arm32_slot(struct kind kind, size_t *core, unsigned *lanes, size_t *stack) {
     size_t width = kind.bits == 64 ? 8 : 4;
@@ -167,6 +170,9 @@ static void check_function(const struct function *f, uint32_t trials) {
         if (kind.class == 'b') memory += padded(kind.size) + 2 * SLACK;
 #ifdef __arm__
         slots[i] = arm32_slot(kind, &whole, &real, &on_stack);
+#elif defined __mips__
+        (void)real;
+        slots[i] = mips_slot(kind, &whole, &on_stack);
 #elif defined __i386__
         (void)whole, (void)real;
         size_t width = kind.bits == 64 ? 8 : 4;
@@ -207,8 +213,8 @@ static size_t place_arguments(const struct function *f, const uint8_t *values, u
             memory += padded(kind.size) + 2 * SLACK;
         } else {
             memcpy(&value, values, 8);
-#if defined __arm__ || defined __i386__
-            // AAPCS32 extends narrow integral arguments to a full word.
+#if defined __arm__ || defined __i386__ || defined __mips__
+            // Extend narrow integral arguments to a full word.
             if (kind.class == 's' && kind.bits < 32 && (value & (1u << (kind.bits - 1))))
                 value |= UINT32_MAX << kind.bits;
 #else
@@ -217,30 +223,46 @@ static size_t place_arguments(const struct function *f, const uint8_t *values, u
         }
         values += argument_size(kind);
         struct slot dest = slots[i - 1];
-        memcpy((uint8_t *)to + dest.offset, &value, dest.width);
+        if (dest.width == 4) {
+            uint32_t word = value;
+            memcpy((uint8_t *)to + dest.offset, &word, sizeof word);
+        } else memcpy((uint8_t *)to + dest.offset, &value, sizeof value);
     }
     return memory;
 }
 
 // Calls one version. A string that the result points to is copied right here, so that a wrong pointer
 // counts as a crash of this version, and `text` stays empty for other results.
-static uint64_t call(void *function, struct kind result, const struct registers *r, size_t memory, char **text) {
+static uint64_t call(void *function, const struct function *f, const struct registers *r, size_t memory, char **text, int *trapped) {
+    struct kind result = f->kinds[0];
     uint64_t value;
     memcpy(arena, fresh, memory);
     progress->calls++;
+    *text = 0;
+    *trapped = 0;
+#ifdef __mips__
+    if (sigsetjmp(overflow, 1)) { *trapped = 1; return 0; }
+    union core_words a;
+    memcpy(&a, r->whole, sizeof a);
+    unsigned first = leading_float(f, 1), second = leading_float(f, 2);
+#endif
     if (result.class == 'f' && result.bits == 32) {
-        float real = ((returns_single)function)(PASS(r));
+        float real = CALL_AS(float);
         // Which "not a number" it is depends on the order of operands, which C leaves open.
         if (real != real) real = __builtin_nanf("");
         uint32_t bits;
         memcpy(&bits, &real, sizeof bits);
         value = bits;
     } else if (result.class == 'f') {
-        double real = ((returns_real)function)(PASS(r));
+        double real = CALL_AS(double);
         if (real != real) real = __builtin_nan("");
         memcpy(&value, &real, 8);
-    } else value = ((returns_whole)function)(PASS(r));
-    *text = 0;
+#ifdef __mips__
+    } else if (result.bits < 64 || result.class == 't') {
+        // On big-endian O32, v0 is the high word of a pair, but the only word of a narrow result.
+        value = CALL_AS(uint32_t);
+#endif
+    } else value = CALL_AS(uint64_t);
     if (result.class == 'v') return 0;
     if (result.class == 't') {
         value = (uintptr_t)value;
@@ -254,7 +276,8 @@ static void begin_line(const struct function *f, const char *outcome) {
     fprintf(report, "%s %llu %u %s", function_name(f), (unsigned long long)progress->calls, progress->skipped, outcome);
 }
 
-static void print_result(uint64_t value, const char *text) {
+static void print_result(uint64_t value, const char *text, int trapped) {
+    if (trapped) { fputs(" SIGFPE", report); return; }
     if (!text) { fprintf(report, " %llx", (unsigned long long)value); return; }
     fputs(" \"", report);
     for (; *text; text++) fprintf(report, "%02x", (uint8_t)*text);
@@ -264,22 +287,26 @@ static void print_result(uint64_t value, const char *text) {
 static void compare(const struct function *f, void *original, void *rebuilt, uint32_t trials, const uint8_t *skip) {
     struct registers registers;
     const uint8_t *values = first_trial(f);
+#ifdef __mips__
+    if (signal(SIGFPE, on_overflow) == SIG_ERR) fail("cannot catch MIPS overflow");
+#endif
     for (uint32_t k = 0; k < trials; k++, values += trial_size(f)) {
         if (skip[k]) continue;
         size_t memory = place_arguments(f, values, k, &registers);
         char *wanted_text, *text;
+        int wanted_trap, trap;
         progress->trial = k;
         progress->version = ORIGINAL;
-        uint64_t wanted = call(original, f->kinds[0], &registers, memory, &wanted_text);
+        uint64_t wanted = call(original, f, &registers, memory, &wanted_text, &wanted_trap);
         memcpy(wanted_memory, arena, memory);
         progress->version = REBUILT;
-        uint64_t got = call(rebuilt, f->kinds[0], &registers, memory, &text);
+        uint64_t got = call(rebuilt, f, &registers, memory, &text, &trap);
         int other_memory = memcmp(wanted_memory, arena, memory) != 0;
-        if (wanted != got || other_memory || (text && strcmp(wanted_text, text) != 0)) {
+        if (wanted_trap != trap || wanted != got || other_memory || (text && strcmp(wanted_text, text) != 0)) {
             begin_line(f, "differs");
             fprintf(report, " %u", k);
-            print_result(wanted, wanted_text);
-            print_result(got, text);
+            print_result(wanted, wanted_text, wanted_trap);
+            print_result(got, text, trap);
             fprintf(report, " %d\n", other_memory);
             return;
         }
