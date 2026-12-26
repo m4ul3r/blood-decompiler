@@ -16,3 +16,33 @@ int64_t t_restart(int64_t x, int64_t y) { return restart(2, x, y) + restart(7, x
 int t_pick(int a, int b) { return pick(&a, 0) + pick(0, 1, a) * 3 + pick(0, 2, a, b) * 5 + pick(&b, 3, b, a, 4) + pick(0, 9); }
 //@ i64 t_mid i64 i64
 int64_t t_mid(int64_t x, int64_t y) { return copy_mid(3, x, y, x ^ y); }
+// Lists of numbers. A `long double` is on the stack at a multiple of 16, and if nothing else reads the list, its address is all
+// that is left of it. For the others, the test of how many registers the caller has filled stays.
+APART double long_ones(int n, ...) { va_list l; va_start(l, n); long double a = va_arg(l, long double), b = va_arg(l, long double); va_end(l); return (double)(a * 3 - b) + n; }
+APART double word_and_long(int n, ...) { va_list l; va_start(l, n); int64_t k = va_arg(l, int64_t); long double v = va_arg(l, long double); int64_t j = va_arg(l, int64_t); va_end(l); return (double)v * k + j + n; }
+APART double number_and_long(int n, ...) { va_list l; va_start(l, n); double k = va_arg(l, double); long double v = va_arg(l, long double); double j = va_arg(l, double); va_end(l); return (double)v * k + j + n; }
+APART double after_eight(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h, ...) { va_list l; va_start(l, h); long double v = va_arg(l, long double); double w = va_arg(l, double); va_end(l); return (double)v + w * 3 + a + b + c + d + e + f + g * 5 + h; }
+APART double after_seven(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, ...) { va_list l; va_start(l, g); long double v = va_arg(l, long double); va_end(l); return (double)v + a + b + c + d + e + f + g * 3; }
+APART double one_number(int n, ...) { va_list l; va_start(l, n); double v = va_arg(l, double); va_end(l); return v * 2 + n; }
+APART double all_long(int n, ...) { va_list l; double s = 0; va_start(l, n); for (int i = 0; i < n; i++) s = s * 2 + (double)va_arg(l, long double); va_end(l); return s; }
+//@ f64 t_long_ones i32 i32
+double t_long_ones(int x, int y) { return long_ones(2, (long double)x, (long double)y); }
+//@ f64 t_word_and_long i32 i32
+double t_word_and_long(int x, int y) { return word_and_long(2, (int64_t)x, (long double)y, (int64_t)y - x); }
+//@ f64 t_number_and_long i32 i32
+double t_number_and_long(int x, int y) { return number_and_long(1, (double)x, (long double)y, y * 0.5); }
+//@ f64 t_after_eight i32 i32
+double t_after_eight(int x, int y) { return after_eight(1, 2, 3, x, 5, 6, y, 8, (long double)x, (double)y); }
+//@ f64 t_after_seven i32 i32
+double t_after_seven(int x, int y) { return after_seven(1, 2, 3, x, 5, 6, y, (long double)x); }
+//@ f64 t_one_number i32
+double t_one_number(int x) { return one_number(7, (double)x); }
+//@ f64 t_all_long i32 i32
+double t_all_long(int x, int y) { return all_long(3, (long double)x, (long double)y, 1.5L); }
+// Only the registers for numbers are saved here, and what the list takes for the start of that area is below the stack cookie.
+APART double many_numbers(int a, int b, int c, int d, int e, int n, ...) { va_list l; double s = 0; va_start(l, n); for (int i = 0; i < n; i++) s = s * 2 + va_arg(l, double); va_end(l); return s + a + b * 2 + e; }
+APART double after_two_numbers(double x, double y, int n, ...) { va_list l; va_start(l, n); double s = n ? x : y; s += va_arg(l, double) * 3; va_end(l); return s; }
+//@ f64 t_many_numbers i32 i32
+double t_many_numbers(int x, int y) { return many_numbers(1, x, 3, 4, y, 10, 1.5, (double)x, 3.5, (double)y, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5); }
+//@ f64 t_after_two_numbers i32 i32
+double t_after_two_numbers(int x, int y) { return after_two_numbers(x, y, x & 1, y * 0.5); }
