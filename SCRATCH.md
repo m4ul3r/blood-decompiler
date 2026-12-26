@@ -1011,6 +1011,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   least distance at which the function uses an address for more than to load or store there.
 - A frame that is too large for one instruction comes from a number in a register (`mov x13, #4816`, `sub sp, sp, x13`).
   `lift/arm64_frame` follows such numbers within a block, so that the stack pointer is known in loops as well.
+- Thumb code tests a bit by shifting it to the top, and a shift by a constant is a multiplication here. `Func.restore_bit_tests`
+  makes `(x & 32) != 0` of `x * 0x4000000 < 0`, but only right before the output. The shift leaves its result in a register, and
+  that the comparison reads it says that the function does not return it: done in `ir/simplify`, two functions of libgomp returned
+  something all at once. Low bits against zero count if at most half are left: `x * 2 == 0` tests a `float` in a word for zero.
 
 ## Known gaps
 
