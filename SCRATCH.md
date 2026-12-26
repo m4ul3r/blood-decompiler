@@ -435,6 +435,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - A number that a call left is a result unless the code wrote the register again. If every way to a return puts a word in
   the other register after that call, and looks at it, either can be the result. Where a caller that nobody knows could
   ask (`World.may_be_asked`), `unit` returns both on x86-64. C cannot do that elsewhere, so there the number gets a note.
+  What the call itself got does not count as such a word: without optimization, numbers pass through `rax` on their way.
+- Whoever puts a number back that a call left, and has none of its own, shows that the call returned one, even if the callee
+  seems to return a word (`note_put_back`). That has to be noted before `World.finish`, which keeps only the result.
+- With what GCC knows about functions in the same file, a number can stay in `d0` over a call: `double r = p(x); add(r);
+  return r;` is the same code as `return add(p(x));`. The word is returned then, with a note (`World.may_mean_number`).
 - Being an argument of a call shows little about what the call before it left in that register. It says nothing about a
   number unless a prototype asks for one (`World.is_given_number`), and a word that only a call to an unknown function
   may find (`World.lies_there`) is a result only as far as nothing shows that a number is.
