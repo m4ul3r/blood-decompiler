@@ -68,7 +68,7 @@ def selections(text, every):
     names = list(every)
     arm64 = set(names[names.index("lanes_of_one"):names.index("shl_each_u32x2")])
     arm64.update(("places", "rest_arm64", "mirror_bits"))
-    wide = {"atomic_compare_swap128", "exceptions", "rest", "shadow_stack", "read_rand", "read_pid", "read_fsbase", "read_gsbase",
+    wide = {"atomic_compare_swap128", "exceptions", "rest", "shadow_stack", "read_pid", "read_fsbase", "read_gsbase",
             "do_wrfsbase", "do_wrgsbase", "do_incsspq", "crc32_u64", "float128_of", "float128_word"}
     table = text.split("const TARGET_HELPERS:", 1)[1].split("\n]", 1)[0]
     variants = {target: {} for target in TARGETS}
