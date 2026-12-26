@@ -1198,6 +1198,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   number. In a unit, the call gets `x8` anyway if nothing shows a number: neither what `f` does with it, nor what callers do
   with the result of `f` or of `g` (`World.open_places`). There is no note, since most of those return none. The text needs a
   variable of the thread for it, which a static program does not have when it starts, so there it is not done.
+  Such a call by name jumps to the name (`HANDS_PLACE`), so what a signal handler leaves in that variable cannot send it elsewhere.
+  A call through a pointer still can be, if the handler calls through one as well. A query by name does not see the callers, so it
+  hands `x8` on in more functions than the whole file does.
 - On i386, `decompile` and `fragments` show a result of 64 bits if something goes to `edx` right before a return, or if
   callers use what is there (`World.has_second`). The first does not count if a return certainly finds nothing there, or
   what a function leaves for which that is known. Callers are only wrong if no return finds anything, since a word of a
