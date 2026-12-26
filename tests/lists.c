@@ -93,6 +93,10 @@ struct small { float a, b, c; };
 APART double small_numbers(int n, ...) { va_list l; va_start(l, n); struct small s = va_arg(l, struct small); va_end(l); return s.a + s.b * 3 + s.c * 5 + n; }
 //@ f64 t_small_numbers i32 i32
 double t_small_numbers(int x, int y) { return small_numbers(x, (struct small){y, 8.5f, x}); }
+struct unread { int64_t a, b, c; };
+APART double unread_words(double a, struct unread s, int c, int d, ...) { va_list l; va_start(l, d); double r = a + c * 2 + d * 3; r = r * 2 + va_arg(l, int); r = r * 2 + va_arg(l, int64_t); r = r * 2 + va_arg(l, double); r = r * 2 + va_arg(l, int64_t); r = r * 2 + va_arg(l, double); r = r * 2 + va_arg(l, int64_t); r = r * 2 + va_arg(l, int64_t); r = r * 2 + va_arg(l, int64_t); va_end(l); return r; }
+//@ f64 t_unread_words i32 i32
+double t_unread_words(int x, int y) { return unread_words(x, (struct unread){y, y, y}, 1, 2, 3, (int64_t)y, 12.5, (int64_t)y, 2.5, (int64_t)x + y, (int64_t)x + y, (int64_t)y); }
 //@only arm64
 #ifdef __aarch64__
 APART double after_number(double x, ...) { va_list l; va_start(l, x); double v = va_arg(l, double); va_end(l); return v * 3 - x; }
