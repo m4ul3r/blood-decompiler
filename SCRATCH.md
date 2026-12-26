@@ -748,6 +748,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   since one wrong `double` result would then give a parameter to every function down the chain. Nor is a number that the
   function uses for anything else, since it only is left in the register then: `sqlite3_bind_double` saves its number over a call
   that does not take it, and from there, it went to `sqlite3_mutex_enter` and 1,300 other functions.
+  Nor are those that a function saves for its variable arguments (`numbers_before_list`): they are for whoever goes through the list.
 - Words on the stack while registers for integers are free belong to a `long double` or to a structure that is too large
   for registers. Such a structure has any number of words: an odd last one is passed along with a zero, and what
   `rep movs` copied there counts in pieces of any size (`Lifter.guess_arguments`).
@@ -870,10 +871,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Which of two "not a number" values an operation returns can differ, since C leaves it open.
 - Large functions get notes about left-over registers that mean nothing.
 - A pointer that goes down in a loop, from the end of an array on the stack, still gives wrong code without a note in some
-  builds. Clang for ARM64 has the end of the array where the first argument on the stack would be, so with `-O1` and `-Os` the
-  function seems to have variable arguments. A step that is a variable is wrong in a unit even for code without optimization.
-  `tests/known_wrong/locals_down.c` has seven such functions. `tests/*.c` leaves them out, and `--readable` gets the builds
-  with `-O0` right.
+  builds. Clang for ARM64 has the end of the array where the first argument on the stack would be. If each step is a number that shows
+  in the code, that is an array (`goes_down`). With a step that is a variable, the function seems to have variable arguments with `-O1` and `-Os`,
+  and a unit is wrong even for code without optimization.
+  `tests/known_wrong/locals_down.c` has such a function. `tests/*.c` leaves it out, and `--readable` gets the builds with `-O0`
+  right.
 - A caller still counts on the registers that a callee seems to leave alone in these cases: a table without
   a check whose next entry leads neither into the function nor to the start of another one; any table of whole addresses
   without a check, since a table of pointers to functions can follow it; a table entry
