@@ -994,6 +994,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   like `argv` and a pointer that moves (`moving_values`) make no record either, nor do such places between functions:
   they never clash, so what gets different things would look like one. `fragments` leaves all of these records out,
   since each access has a cast there.
+- Where one function finds several widths or kinds at one place, there is a union, or the compiler has read a part of a field, or
+  written several at once. The record then has a gap there, and the accesses keep their casts (`clear_layout`). Not so for numbers
+  that can be an array, for constants, which can go into a buffer, for a pointer that moves, and for a single place beside such a
+  gap, which can be the second half of a number. Between functions, such places still count as a clash: without that, `TString` and
+  `Table` in Lua had one record, and what `sqlite3Malloc` returns got one.
 - Records and other pointer types spread across calls in two steps: `emit/propagate` finds out which parameters and
   results are the same record, and `emit/prototypes` everything else. In a declaration, a structure of the C library
   goes before a record, and that before an element type.
