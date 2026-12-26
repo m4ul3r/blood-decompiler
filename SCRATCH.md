@@ -534,6 +534,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   describe, `elf/outline` makes some up from the segments and the dynamic table, before anything else reads the file. What
   the relocations show, `.got` and `.plt`, it adds after those. Nothing else has to know. The names of sections are what
   readers go by, so what is made up has the usual ones.
+- On ARM, up to four numbers come back in registers. Of a function that nothing is known about, only what the code does with
+  them after the call shows how many (`World.find_numbers`): it calculates with one, stores it, or puts it somewhere else and
+  back. That another call could find it, or that it is still there at the end, says nothing, and neither does any of them if the
+  code uses the word that the call returned.
 - What is in `xmm0` or `v0` when a function returns only counts as its result if somebody has put it there (`World.can_fill_vector`):
   the function on some way, a caller that gives it a number, or something unknown that it calls on every way. That a caller reads the
   register is not enough. In Linux 5.15, one function reads `xmm0` after `kernel_fpu_begin`, on a way that never happens, and what
