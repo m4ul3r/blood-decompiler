@@ -62,7 +62,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 
 | Path | What it does |
 | --- | --- |
-| `x86/` | Opcode maps as text (`tables`, with AMD's FMA4 and XOP; `evex` for AVX-512), decoder, Intel-syntax printer, and what instructions change apart from their operands (`effects`) |
+| `x86/` | Opcode maps as text (`tables`, with AMD's FMA4, XOP and 3DNow!; `evex` for AVX-512; `apx`), decoder, Intel-syntax printer, and what instructions change apart from their operands (`effects`) |
 | `arm64/` | ARM64 decoder, printer, and which registers an instruction reads and writes |
 | `arm32/`, `mips/` | ARM/Thumb and MIPS32 instruction decoders and printers |
 | `elf/` | ELF, PE and Mach-O loading, sections, symbols, relocations, imports and function bounds |
@@ -410,7 +410,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   returns, in a jump to one, in an instruction that stops (`hlt`, `ud2`, `brk`, and for x86-64 the system calls `exit`, `exit_group` and
   `rt_sigreturn`), or in a loop without a way out (`lift.returns`, `World.stops`). A way out through code that was not
   lifted may return: a jump that nobody could follow, an instruction that cannot be decoded, a branch or a case of a
-  switch that leads out of what the function has (`cfg.Block.is_open`, `lift.leaves_lifted`). To take such a function
+  switch that leads out of what the function has (`cfg.Block.is_open`, `lift.leaves_lifted`), a far jump, or a far or
+  interrupt return, since the address that it takes from the stack can be the caller's (`cfg.Block.leads_away`). To take such a function
   for one that never returns ends each of its callers at the call, without a note. A function that takes the stack
   pointer from memory elsewhere on every way out does not return to its caller either (`Lifter.switches_stack`), as
   `longjmp`, unless it keeps the place of its own stack, as a switch between threads does, or takes its way back along.
@@ -517,8 +518,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - A vector instruction with a VEX or EVEX prefix that the maps have no row for is stepped over as `(vector)`:
   the next extension should cost one instruction without a model, not the rest of the function. Among
   bytes that are no code this takes many for an instruction, which objdump calls `(bad)`. XOP gets no
-  new instructions, so there an unknown one is not decoded. Neither are the instructions on general registers that APX
-  gives an EVEX prefix (`Decoder.evex_insn`), because an old value would stay in what they write.
+  new instructions, so there an unknown one is not decoded.
+- An instruction must not have the name of another one that does something else, since most of the program goes by names.
+  So the forms that APX adds are called `{ndd} add`, `{nf} add` or `{evex} add` in the tables, and a far call `{far} call`, and the
+  printer drops what objdump does not show. The 16 registers of APX have no variables: whoever reads one gets `UNDEFINED`.
 - After an instruction without a model, nothing that it can have written keeps its old value. What the operands do not
   show of that is in `x86/effects` (`implied_registers`, `writes_through`) and `Insn.writes_through` for ARM, so a new row in
   the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
@@ -526,7 +529,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that nobody set, so results lose their upper half and calls their arguments. Registers that such an instruction writes
   still get `Undef`. What it reads from a variable is in `ir.Func.consumed` and counts as used until `compact`: otherwise
   parameters and results that only such an instruction gets would be missing. `x86.reads_first` has the instructions that
-  read what they write.
+  read what they write. If such an instruction reads an address on the stack, its result can be that address, so
+  what it leads to stays in memory (`Lifter.let_out`).
 - A call into a function's own middle can be the way that the function returns: with `-mfunction-return=thunk-inline`, or
   in code that switches stacks. It can also be a call or jump through a pointer (`-mindirect-branch=thunk-inline`), or only ask for
   the address behind it. `lift/inside` follows such code with the return addresses that are on the stack, for functions
@@ -838,10 +842,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Cortex-M0, in files without symbols: the search for functions does not follow a `switch` whose table has its address on
   the stack, or one of Clang's that ends with `add pc, rN`. Its cases can then count as functions of their own.
 - What the decoders do not know ends a block with the note "cannot decode the instruction", and the code
-  behind it is missing: APX, 3DNow!, PadLock, Key Locker, `getsec`, `senduipi`, `umonitor`, `umwait`, `tpause`, what
-  hypervisors use for encrypted memory (`pvalidate`, `tdcall`, `seamcall` and the like), `eretu`, `erets`, `rdmsrlist`,
-  `wrmsrlist`, `xsusldtrk`, `mcommit`, and far calls and jumps of i386 on x86, SVE and SME with vector registers on ARM64,
-  and on Cortex-M what ARMv8.1-M added (`dls` and `le` for loops, which GCC writes for a Cortex-M55, and MVE).
+  behind it is missing: on x86 what comes from other processors than those of Intel, AMD and VIA, and moves of the test
+  registers of a 486; SVE and SME with vector registers on ARM64; and on Cortex-M what ARMv8.1-M added (`dls` and `le`
+  for loops, which GCC writes for a Cortex-M55, and MVE).
+- Code for APX comes out only as far as it uses REX2 with the old registers, `pushp`, `popp`, `push2`, `pop2` and `jmpabs`.
+  Everything with a new register, a result of its own, `{nf}`, `ccmp`, `ctest` or `cfcmov` has no model. The same goes for 3DNow!,
+  PadLock, Key Locker and far calls.
 - `tools/compare_objdump.py` only finds what the files have. Generated instructions (words of real code with
   a few bits flipped for ARM, random prefixes and opcodes for x86) find more, and no tool for that is
   in here yet.
