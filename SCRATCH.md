@@ -738,6 +738,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
   finished function (`World.find_late_calls`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
   guess: nothing says how many words it takes. So such calls can still show words that are no arguments.
+- It does not set its place on the stack either, and an argument of an earlier call can still be there. So the bits of
+  `Signature.ignored` go on after the registers with the words on the stack, and `Lifter.is_leftover` passes 0 for such a word if
+  nothing was stored there for the call. A load would take the store away from the earlier call. If the callee hands out the
+  address of a parameter, that one and all after it count as used. Under O32, the bits count from the first word behind the
+  numbers in registers of their own (`Taken.leading`).
 - What a call left in a register is no result if it only fills the stack before another call for i386, or the rest of a
   register of which a part is new (`World.is_used_here`).
 - Under AAPCS32, a number of 64 bits starts at an even register or word, and the one before that may never be
