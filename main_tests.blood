@@ -6,9 +6,119 @@ priv fn printed(command: str, move im: elf.Image) -> str needs { std.sys.Stdio, 
 /// The same with debug information.
 priv fn printed_with(command: str, move im: elf.Image, move info: Option<dwarf.Info>) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { Exit, std.Malformed } {
     let out = std.bytes.Bytes.new()
-    let notice = ""
-    provide { lift.Unwatched } { render([command.clone(), "file"], move im, move info, mut out, mut notice, Trouble.none())? }
+    let delivery = Delivery {}
+    provide { lift.Unwatched } { render(options([command.clone(), "file"])?, move im, move info, mut out, mut delivery, Trouble.none())? }
     out.to_str()?
+}
+
+test "commands validate selectors before reading a file and -- quotes symbol names" {
+    provide { std.sys.Stdio.Capture } {
+        assert (try options(["ir", "image"])) is .Err(Exit { code: 2 })
+        assert (try options(["funcs", "image", "extra"])) is .Err(Exit { code: 2 })
+        assert (try options(["fragments", "image", "--pdb", "debug"])) is .Err(Exit { code: 2 })
+        assert (try options(["ir", "image", "0xzz"])) is .Err(Exit { code: 1 })
+        assert (try options(["decompile", "image", "--no-pdb", "--pdb=other"])) is .Err(Exit { code: 2 })
+        let r = options(["--pdb=sample.pdb", "decompile", "--no-cache", "image", "0x10", "--", "--pdb"])?
+        assert r.command == .Decompile && !r.uses_cache && r.symbols is .Explicit("sample.pdb")
+        assert r.selectors.len() == 2 && r.selectors[0].address == .Some(16) && r.selectors[1].text == "--pdb"
+    }
+}
+
+test "mixed fragment selectors preserve the exact missing-entry warning without caching it" {
+    provide { std.sys.Stdio.Capture } {
+        let im = elf.image_to_search(.X86, b"\x90\xc3", [0x1000], [], false)
+        let r = options(["fragments", "image", "0x1001", "0x1000", "0x1000"])?
+        let delivery = Delivery {}
+        let selected = pick_functions(im, r, mut delivery)?
+        assert selected.len() == 1 && selected[0].addr == 0x1000
+        assert delivery.missing_entry && std.sys.Stdio.Capture.stderr_text()? == "bloodcomp: no entry at 0x1001\n"
+    }
+}
+
+test "completed batches reach the reader in order and failed writes are never replayed" {
+    let b = std.bytes.Bytes.new()
+    provide { std.sys.Stdio.Capture } {
+        b.push_str("first\n")
+        assert flush_batch(mut b)? && b.is_empty()
+        b.push_str("second\n")
+        assert write_result(b, 0) == 0 && std.sys.Stdio.Capture.stdout_text()? == "first\nsecond\n"
+    }
+    provide { FailingOutput(.BrokenPipe) } { assert !flush_batch(mut b)? && b.is_empty() }
+    b.push_str("last")
+    provide { FailingOutput(.Other { code: 28 }) } {
+        assert (try flush_batch(mut b)) is .Err(Exit { code: 1 }) && b.is_empty()
+    }
+}
+
+@derive(std.Json)
+priv struct Issue { function: str, entry: str, address: str, category: str, detail: str }
+
+test "diagnostics report jump sites through emission without changing the note about the block" {
+    // test rsi,rsi; je +6; push rbx; mov rax,[rdi]; jmp rax; ret
+    let code = b"\x48\x85\xf6\x74\x06\x53\x48\x8b\x07\xff\xe0\xc3"
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let im = elf.image_to_search(.X86, code, [0x1000], [], false)
+        let text = printed("decompile", im.clone())?
+        let issue: Issue = std.json.decode(printed("diagnostics", move im)?)?
+        assert issue.function == "sub_1000" && issue.entry == "0x1000"
+        assert issue.address == "0x1009" && issue.category == "unresolved_jump"
+        assert issue.detail == "the jump at the end of block 0x1005 has unknown targets"
+        assert text.contains("// Note: ${issue.detail}.\n")
+    }
+}
+
+test "diagnostics keep separate instruction sites, but not modelled traps or duplicate C notes" {
+    // rdpkru; rdpkru; ud2
+    let im = elf.image_to_search(.X86, b"\x0f\x01\xee\x0f\x01\xee\x0f\x0b", [0x1000], [], false)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let text = printed("decompile", im.clone())?
+        assert text.contains("UNMODELLED(\"rdpkru\");") && text.contains("__builtin_trap();") && !text.contains("// Note:")
+        let lines = printed("diagnostics", move im)?.lines()
+        assert lines.len() == 2
+        for i in 0..lines.len() {
+            let issue: Issue = std.json.decode(lines[i])?
+            assert issue.category == "unsupported_instruction" && issue.detail == "rdpkru"
+            assert issue.address == (if i == 0 { "0x1000" } else { "0x1003" })
+        }
+    }
+}
+
+test "diagnostics keep both stack changes even when the reader needs only one explanation" {
+    // Two vfork calls, each mov eax,58; syscall.
+    let im = elf.image_to_search(.X86, b"\xb8\x3a\x00\x00\x00\x0f\x05\xb8\x3a\x00\x00\x00\x0f\x05\xc3", [0x1000], [], false)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let text = printed("decompile", im.clone())?
+        assert text.split("// Note: the system call vfork goes on with another stack").len() == 2
+        let lines = printed("diagnostics", move im)?.lines()
+        assert lines.len() == 2
+        let first: Issue = std.json.decode(lines[0])?
+        let second: Issue = std.json.decode(lines[1])?
+        assert first.category == "stack" && second.category == "stack"
+        assert first.address == "0x1005" && second.address == "0x100c"
+    }
+}
+
+test "diagnostics include an ambiguous result discovered only while printing its use" {
+    // push rbx; mov rbx,rsi; call free; mov [rbx],rax; pop rbx; ret. The stub is at 0x100e.
+    let im = elf.image_to_search(.X86, b"\x53\x48\x89\xf3\xe8\x05\x00\x00\x00\x48\x89\x03\x5b\xc3\xc3", [0x1000], [], false)
+    im.relocations.externs.push(elf.Extern { name: "free", is_function: true, is_weak: false, resolver: 0, like: 0 })
+    im.stubs.insert(0x100e, im.place_of("free"))
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let text = printed("decompile", im.clone())?
+        let issue: Issue = std.json.decode(printed("diagnostics", move im)?)?
+        assert issue.category == "ambiguous_result" && issue.address == "0x1004"
+        assert text.contains("free(") && text.contains("UNDEFINED")
+    }
+}
+
+test "diagnostics distinguish a missing instruction from a fallthrough into missing code" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (bytes, category, at) in [(b"\x48\x8d\x7f\x01\x06".to_vec(), "unsupported_instruction", "0x1004"), (b"\x48\x8d\x7f\x01".to_vec(), "incomplete_analysis", "0x1000")] {
+            let issue: Issue = std.json.decode(printed("diagnostics", elf.image_to_search(.X86, bytes, [0x1000], [], false))?)?
+            assert issue.category == category && issue.address == at
+        }
+        assert printed("diagnostics", elf.image_to_search(.X86, b"\xc3", [0x1000], [], false))?.is_empty()
+    }
 }
 
 test "a file without functions has no fragments, and that is no error" {
@@ -29,6 +139,34 @@ test "the first register of a result of two words has the upper half on big-endi
     }
 }
 
+test "MIPS tests a wide library result once after choosing which call to make" {
+    // Big-endian O32: each call tests the low word (v1) against -1. Only then does the
+    // shared check compare v0 with v1. Return zero for -1 and print the sum of the words otherwise.
+    // addiu sp,sp,-24; sw ra,20(sp); beqz a0,other; nop
+    // jal __mktime64; nop; li t0,-1; bne v1,t0,valid; lw ra,20(sp)
+    // check: bne v0,v1,valid; nop; li v0,0; jr ra; addiu sp,sp,24
+    // valid: jal putchar; addu a0,v0,v1; lw ra,20(sp); jr ra; addiu sp,sp,24
+    // other: jal __time64; nop; li t0,-1; beq v1,t0,check; lw ra,20(sp); b valid; nop
+    let words: Vec<u32> = [
+        0x27bd_ffe8, 0xafbf_0014, 0x1080_0010, 0,
+        0x0c00_0440, 0, 0x2408_ffff, 0x1468_0006, 0x8fbf_0014,
+        0x1443_0004, 0, 0x2402_0000, 0x03e0_0008, 0x27bd_0018,
+        0x0c00_0442, 0x0043_2021, 0x8fbf_0014, 0x03e0_0008, 0x27bd_0018,
+        0x0c00_0441, 0, 0x2408_ffff, 0x1068_fff2, 0x8fbf_0014, 0x1000_fff5, 0,
+    ]
+    let .Some(im) = lift.mips_image(words, true) else { assert false; return }
+    for (at, name) in [(0x1100u64, "__mktime64"), (0x1104, "__time64"), (0x1108, "putchar")] {
+        im.relocations.externs.push(elf.Extern { name: "$name", is_function: true, is_weak: false, resolver: 0, like: 0 })
+        im.stubs.insert(at, im.place_of(name))
+    }
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("fragments", move im)? }
+    for name in ["__mktime64", "__time64"] {
+        assert text.contains("extern int64_t $name(void *);") && text.split(" = $name(").len() == 2
+    }
+    assert !text.contains("goto ") && (text.contains(" == -1 && ") || text.contains(" != -1 || "))
+    assert text.contains("return 0;") && text.split("return putchar(").len() == 2
+}
+
 test "a function that can return twice says so where a unit declares it" {
     // call other; ret. other: xor eax,eax; ret
     let bytes = b"\xe8\x0b\x00\x00\x00\xc3\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\x31\xc0\xc3"
@@ -43,8 +181,8 @@ test "a function that can return twice says so where a unit declares it" {
         let im = elf.foreign_image(.Elf, .X86, bytes.to_vec(), 0x1000, false, [code], [text], move symbols, [])?
         for command in ["unit", "fragments"] {
             let out = std.bytes.Bytes.new()
-            let notice = ""
-            provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } { render(["$command", "file", "caller"], im.clone(), .None, mut out, mut notice, Trouble.none())? }
+            let delivery = Delivery {}
+            provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } { render(options(["$command", "file", "caller"])?, im.clone(), .None, mut out, mut delivery, Trouble.none())? }
             assert out.to_str()?.contains(") __attribute__((returns_twice));") == is_marked
         }
     }
@@ -633,10 +771,10 @@ test "the reader is told about compressed debug information, but not in the outp
     im.debug_sections.push(elf.Section { name: ".debug_info", addr: 0, size: 1, offset: 0, executable: false, in_file: true, holds_variables: false, compressed: true })
     for command in ["decompile", "signatures", "structs", "fragments", "unit"] {
         let out = std.bytes.Bytes.new()
-        let notice = ""
-        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } { render([command.clone(), "file"], im.clone(), .None, mut out, mut notice, Trouble.none())? }
+        let delivery = Delivery {}
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } { render(options([command.clone(), "file"])?, im.clone(), .None, mut out, mut delivery, Trouble.none())? }
         // The last two never look at debug information.
-        assert notice.contains("it is compressed") == (command != "fragments" && command != "unit") && !out.to_str()?.contains("compressed")
+        assert delivery.notice.contains("it is compressed") == (command != "fragments" && command != "unit") && !out.to_str()?.contains("compressed")
     }
 }
 
@@ -1091,4 +1229,85 @@ test "whoever only hands on the result of an unknown function says nothing again
     assert text.contains("extern double number();") && text.contains("\ndouble sub_1030(") && !text.contains("(number(")
     // C passes a `float` as a `double` if no prototype says that it is one.
     assert text.contains("(*)(float") && text.contains("))word)(x1 + x1")
+}
+
+/// What `command` prints for A32 code at 0x1000.
+priv fn printed_a32(command: str, code: [u8]) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { Exit, std.Malformed } {
+    let im = elf.image_to_search(.Arm32, code, [0x1000], [], false)
+    im.modes = [(0x1000, .Arm)]
+    printed(command, move im)?
+}
+
+test "dropping a frame with `ldm sp, {fp, sp, pc}` returns, also behind a loop, and switching to another stack does not" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // mov ip,sp; push {r4,r5,fp,ip,lr,pc}; sub fp,ip,#4; mov r4,r0; mov r5,#0; again: cmp r4,#0; bgt more
+        // mov r0,r5; ldm sp,{r4,r5,fp,sp,pc}; more: mov r0,r4; sub r4,r4,#1; add r5,r5,r0; b again
+        let text = printed_a32("decompile", b"\x0d\xc0\xa0\xe1\x30\xd8\x2d\xe9\x04\xb0\x4c\xe2\x00\x40\xa0\xe1\x00\x50\xa0\xe3\x00\x00\x54\xe3\x01\x00\x00\xca\x05\x00\xa0\xe1\x30\xa8\x9d\xe8\x04\x00\xa0\xe1\x01\x40\x44\xe2\x00\x50\x85\xe0\xf7\xff\xff\xea")?
+        assert text.contains("return v1;") && !text.contains("goto") && !text.contains("Note")
+        // push {r4,r5,r6,lr}; str sp,[r0]; ldm r1,{r4,r5,sp,pc}
+        let text = printed_a32("decompile", b"\x70\x40\x2d\xe9\x00\xd0\x80\xe5\x30\xa0\x91\xe8")?
+        assert text.contains("has unknown targets") && text.contains("goto *(void *)")
+    }
+}
+
+/// What `command` prints for ARM64 code at 0x1000.
+priv fn printed_a64(command: str, words: [u32]) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { Exit, std.Malformed } {
+    let code = std.bytes.Bytes.new()
+    for word in words { code.push_u32_le(word) }
+    printed(command, elf.image_to_search(.Arm64, code.view_of(), [0x1000], [], false))?
+}
+
+test "memory on the stack that atomic helpers get stays aligned" {
+    // ldp x9,x8,[x0]; tst x1,#1; stp x9,x8,[sp,#-16]!; csel x9,x1,x9,eq; mov x10,sp; again: ldaxp x11,x12,[x10]
+    // cmp x11,x9; b.ne out; cmp x12,x8; b.ne out; stlxp w11,x1,x2,[x10]; cbnz w11,again; ldp x8,x9,[sp],#16
+    // add x8,x8,x8,lsl #1; add x0,x8,x9; ret; out: clrex; str x11,[x0]; mov x0,#-1; add sp,sp,#16; ret
+    let words: [u32] = [0xa940_2009, 0xf240_003f, 0xa9bf_23e9, 0x9a89_0029, 0x9100_03ea, 0xc87f_b14b, 0xeb09_017f, 0x5400_0121, 0xeb08_019f, 0x5400_00e1, 0xc82b_8941,
+        0x35ff_ff4b, 0xa8c1_27e8, 0x8b08_0508, 0x8b09_0100, 0xd65f_03c0, 0xd503_3f5f, 0xf900_000b, 0x9280_0000, 0x9100_43ff, 0xd65f_03c0]
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed_a64("decompile", words)? }
+    assert text.contains("char frame_10[16] __attribute__((aligned(16)));")
+}
+
+test "popping an address that the code has pushed into `pc` is a jump, to where that is known" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // push {r4,lr}; cmp r0,#0; add r3,pc,#12; addeq r3,pc,#16; push {r3}; pop {pc}; nop
+        // mov r0,#5; pop {r4,pc}; add r0,r1,#9; pop {r4,pc}
+        let text = printed_a32("decompile", b"\x10\x40\x2d\xe9\x00\x00\x50\xe3\x0c\x30\x8f\xe2\x10\x30\x8f\x02\x04\x30\x2d\xe5\x04\xf0\x9d\xe4\x00\xf0\x20\xe3\x05\x00\xa0\xe3\x10\x80\xbd\xe8\x09\x00\x81\xe2\x10\x80\xbd\xe8")?
+        assert text.contains("return 5;") && text.contains("return a2 + 9;")
+        // push {r4,lr}; ldr r3,[r0]; push {r3}; pop {pc}
+        let text = printed_a32("decompile", b"\x10\x40\x2d\xe9\x00\x30\x90\xe5\x04\x30\x2d\xe5\x04\xf0\x9d\xe4")?
+        assert text.contains("has unknown targets")
+        // push {r3,ip}; mov r0,sp; blx r1; ldr r1,[sp,#4]; add r1,r1,#4; str r1,[sp,#4]; pop {r3,pc}
+        let text = printed_a32("decompile", b"\x08\x10\x2d\xe9\x0d\x00\xa0\xe1\x31\xff\x2f\xe1\x04\x10\x9d\xe5\x04\x10\x81\xe2\x04\x10\x8d\xe5\x08\x80\xbd\xe8")?
+        assert text.contains(")local_8[1])(")
+    }
+}
+
+test "writing only the GE flags does nothing unless `sel` or reading the status shows them" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // cmp r0,r1; msr CPSR_s,r2; movlt r0,#1; movge r0,#2; bx lr
+        let text = printed_a32("decompile", b"\x01\x00\x50\xe1\x02\xf0\x24\xe1\x01\x00\xa0\xb3\x02\x00\xa0\xa3\x1e\xff\x2f\xe1")?
+        assert text.contains("return a2 <= a1 ? 2 : 1;") && !text.contains("UNMODELLED")
+        // msr CPSR_s,r2; sel r0,r0,r1; bx lr
+        let text = printed_a32("decompile", b"\x02\xf0\x24\xe1\xb1\x0f\x80\xe6\x1e\xff\x2f\xe1")?
+        assert text.contains("UNMODELLED(\"msr\\tCPSR_s, r2\")")
+    }
+}
+
+test "an ordered access says what its address points to" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // again: ldaxr x2,[x0]; sub x2,x2,x1; stlxr w3,x2,[x0]; cbnz w3,again; mov x0,x2; ret
+        assert printed_a64("decompile", [0xc85f_fc02, 0xcb01_0042, 0xc803_fc02, 0x35ff_ffa3, 0xaa02_03e0, 0xd65f_03c0])?.contains("(int64_t *a1, int64_t a2)")
+        // stlrh w1,[x0]; ret
+        assert printed_a64("decompile", [0x489f_fc01, 0xd65f_03c0])?.contains("(int16_t *a1, ")
+    }
+}
+
+test "registers that `pop` loads on the way to another function are its arguments" {
+    // push {r0,r1,r2}; ldr r0,[pc,#8]; mov r1,pc; adds r0,r0,r1; str r0,[sp,#8]; pop {r0,r1,pc}; .word 25
+    // 0x1020: subs r0,r0,r1; bx lr
+    let code = b"\x07\xb4\x02\x48\x79\x46\x40\x18\x02\x90\x03\xbd\x19\x00\x00\x00\xc0\x46\xc0\x46\xc0\x46\xc0\x46\xc0\x46\xc0\x46\xc0\x46\xc0\x46\x40\x1a\x70\x47"
+    let im = elf.image_to_search(.Arm32, code, [0x1000, 0x1020], [], false)
+    im.modes = [(0x1000, .Thumb), (0x100c, .Data), (0x1010, .Thumb)]
+    let text = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { printed("decompile", move im)? }
+    assert text.contains("sub_1020(a1, a2);") && !text.contains("UNDEFINED")
 }

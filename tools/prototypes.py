@@ -2,7 +2,7 @@
 """Writes abi/library.blood: how to call every function that this system's C headers declare.
 
 The compiler lists the functions, and a C++ program that includes the same headers classifies the
-types of each one, so nothing here has to parse C.
+types of each one. Keep GCC's spelling of long: on LP64 it can be a typedef like size_t.
 """
 import collections
 import os
@@ -207,7 +207,7 @@ class Narrow:
         self.target, self.gcc, self.run, self.readelf, self.relocation, self.long_double, self.only = target, gcc, run, readelf, relocation, long_double, only
 
     def narrow(self, signature):
-        return signature.replace("l", "i").replace("z", "u").replace("D", self.long_double)
+        return signature.translate(str.maketrans("lzLUD", "iuiu" + self.long_double))
 
 
 ARM32 = Narrow("--target=arm-linux-gnueabihf", ["arm-linux-gnueabihf-gcc"], ["qemu-arm"], "arm-linux-gnueabihf-readelf", "R_ARM_ABS32", "d", ARM32_ONLY)
@@ -265,6 +265,29 @@ def different(machine, wide, includes, d):
     return out
 
 
+def declarations(includes, d):
+    """Result and argument spellings, before C++ loses the distinction between long and size_t."""
+    names = {}
+    for fortify in ("", "#define _FORTIFY_SOURCE 3\n"):
+        open(f"{d}/a.c", "w").write(fortify + DEFINES + includes)
+        subprocess.run(["gcc", "-O2", "-w", "-aux-info", f"{d}/a.txt", "-c", "-o", "/dev/null", f"{d}/a.c"], check=True)
+        for line in open(f"{d}/a.txt"):
+            if m := re.search(r"\*/ (?:extern|static)(.*?)(\w+) \(", line):
+                args = line[m.end():].split(")", 1)[0]
+                names.setdefault(m[2], [m[1].strip(), *args.split(", ")])
+    return names
+
+
+def mark_longs(signature, types):
+    letters = signature.split()
+    for i, (letter, spelling) in enumerate(zip(letters, types)):
+        if letter == "l" and spelling == "long int":
+            letters[i] = "L"
+        elif letter == "z" and spelling == "long unsigned int":
+            letters[i] = "U"
+    return " ".join(letters)
+
+
 def finished(found):
     """Leaves out what cannot be described, marks formats, and adds the names that the headers give some functions."""
     for name, signature in list(found.items()):
@@ -294,18 +317,22 @@ def table(found):
     return "\n".join(lines)
 
 
+def write_narrow(out, arm, i386):
+    # Both headers agree on the fixed-width types of the ILP32 library, also used by MIPS O32.
+    # Keep D in the common signature: the target determines the precision of long double.
+    common = {n: s for n, s in i386.items() if arm.get(n) == s.replace("D", "d")}
+    for tag, functions in [("ILP32", common), ("ARM32", arm), ("I386", i386)]:
+        # On a 32-bit target an eight-byte integer is unambiguously 64 bits, not a machine word.
+        entries = {n: s.replace("l", "q").replace("z", "Q") for n, s in functions.items() if tag == "ILP32" or n not in common}
+        out.write(f'\npriv const LIBRARY_{tag}: str = r#"\n{table(entries)}\n"#\n')
+
+
 def main():
     with tempfile.TemporaryDirectory() as d:
         includes = available(HEADERS)
-        names = set()
-        for fortify in ("", "#define _FORTIFY_SOURCE 3\n"):
-            open(f"{d}/a.c", "w").write(fortify + DEFINES + includes)
-            subprocess.run(["gcc", "-O2", "-w", "-aux-info", f"{d}/a.txt", "-c", "-o", "/dev/null", f"{d}/a.c"], check=True)
-            for line in open(f"{d}/a.txt"):
-                if m := re.search(r"\*/ (?:extern|static).*?(\w+) \(", line):
-                    names.add(m[1])
+        types = declarations(includes, d)
         # Names that end like these exist only while compiling.
-        names = sorted(n for n in names if n not in OVERLOADED and not re.search(r"^__builtin|_(alias|warn|nulldst|missing_mode|too_many_args|missing_mode_and_attr|wrong_number_of_args)$", n))
+        names = sorted(n for n in types if n not in OVERLOADED and not re.search(r"^__builtin|_(alias|warn|nulldst|missing_mode|too_many_args|missing_mode_and_attr|wrong_number_of_args)$", n))
         found, pointees, sizes = {}, {}, {}
         for fortify in ("", "#define _FORTIFY_SOURCE 3\n"):
             left = list(names)
@@ -323,7 +350,7 @@ def main():
                 sys.exit(done.stderr[:2000])
             for line in subprocess.run([f"{d}/b"], capture_output=True, text=True, check=True).stdout.splitlines():
                 name, signature, targets = line.split("\t")
-                found[name] = signature
+                found[name] = mark_longs(signature, types[name])
                 pointees[name] = []
                 for target in targets.split():
                     kind, size, target = target.split("|")
@@ -344,11 +371,9 @@ def main():
         out.write("/// How to call the functions of the C library, written by tools/prototypes.py.\nnamespace abi\n\n/// `result parameters: names`, in the letters of `kind_of`: `~` after the last named\n/// parameter of a variadic function, and `F` or `S` for a format like that of printf or scanf.\npriv const LIBRARY: str = r#\"\n")
         out.write(table(found) + "\n\"#\n")
         write_pointees(out, {n: p for n, p in pointees.items() if n in found}, c_names(includes, sizes), sizes)
-        out.write("\n/// The ones that 32-bit ARM has, or that are not the same there with 32 bits for each `long`.\npriv const LIBRARY_ARM32: str = r#\"\n")
-        out.write(table(other) + "\n\"#\n")
-        out.write("\n/// The same for i386, where a `long double` has 80 bits.\npriv const LIBRARY_I386: str = r#\"\n")
-        out.write(table(i386) + "\n\"#\n")
+        write_narrow(out, other, i386)
     print(f"{len(found)} functions, {len(other)} of their own for 32-bit ARM, {len(i386)} for i386")
 
 
-main()
+if __name__ == "__main__":
+    main()
