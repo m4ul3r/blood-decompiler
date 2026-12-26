@@ -386,6 +386,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   what the function was called with, every other way only what it needs for itself, and a caller leaves that register
   with whatever another call left in it (`World.limits`). It counts like the untouched register then (`held_input`),
   but not for `unit`. Without such a caller it stays: the other way may have set a real parameter anew.
+  Behind a register that a caller shows to be empty, only what some way has put in its register and not read again since
+  (`ir.Call.made`, from `Lifter.note_made`) is still an argument. That goes by registers and not by values, because one
+  node stands for a constant wherever the code uses it.
 - Slots can stand for every field of a `va_list`, so that only saved registers and the stores that fill in the list are
   left of a function with variable arguments. `partial_save` (x86-64, also where Clang stores both offsets at once) and
   `saved_rest` (ARM64) recognize it by those.
