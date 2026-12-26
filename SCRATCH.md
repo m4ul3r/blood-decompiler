@@ -521,7 +521,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   and nobody knows whether it comes back. That is so for a jump and for a `ret`, also where ARM returns through a register that was
   loaded from there. A result that comes separately is an argument of the saved code. If the block behind such a call leads to the
   call, and both are reached on other ways, the call does not come back (`World.cut_false_loops`): a compiler that knew it put
-  something else there, and a loop that begins at two places is in no source.
+  something else there, and loops in the source begin at one place. A `switch` in a loop can look the same with GCC, and is cut, too.
 - In a linked Linux image for x86-64 or ARM64, `__bug_table` says which `ud2` or `brk #0x800` only warn.
   `do_warn()` runs the instruction and the code goes on. `elf/warnings` checks every entry, with or without file
   and line, with relative or absolute addresses. Without other signs of a kernel there is a note. A broken or
