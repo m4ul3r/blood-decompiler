@@ -1071,8 +1071,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   functions can show that they pass a number instead if one caller supplies it, the others leave it in the same
   register and the last one reads it. A query by name checks up to four more callers, each at most 8,192 bytes.
   When a pointer to a pair of `long` fields becomes two words, the loads of consecutive fields must agree with
-  the words that the callee uses. The output can still silently use the pointer if the callers cannot all be seen
-  or if removing another number frees the register for the new one.
+  the words that the callee uses. A `double` replacing an unused `float` in the same register needs a matching
+  load by the caller and a calculation with the full number in the callee. If the callers cannot all be seen
+  or the two numbers have the same width, the output can still silently use the pointer.
 - No separate dSYM, legacy PDB or OMAP address translation. Public symbols
   and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
