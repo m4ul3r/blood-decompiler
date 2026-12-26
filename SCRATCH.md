@@ -722,6 +722,21 @@ proves correct behavior. For timing and peak memory, run one input per process.
   Rounding can be right by chance, so the array is made as large as all of these steps together may need. A place that is computed
   from the stack pointer before the array, with an index or with what the function has kept on the stack, gets a note if it
   cannot be told apart from what was there before. So does a loop that lowers the stack pointer each time.
+- Code hands values to functions of its own file in registers that the convention has no argument for: assembly (`al` in
+  GMP, `rbx` in OpenSSL, `ip` and `r4` to `r6` in the stub for system calls in glibc's Thumb code) and GCC, whose nested
+  functions find the variables around them through `r10`, `x18` or `ip`. `lift/extra_registers.blood` finds them by the
+  same rules as the arguments in registers on i386. They come behind all other parameters (`Signature.extra`,
+  `Call.extra`) and keep names like `in_rax`: these conventions have registers of their own, and in front of those they
+  would move every argument that C code outside of the file passes. A parameter needs an instruction that reads the
+  register by itself. If it only meets other values where paths come together, that is a variable that one path leaves
+  unset, which compiled code is full of, unless a caller has set the register right before the call (`World.handed`).
+  Functions with a variable number of arguments, or with structures that debug information describes, and vector
+  registers get a note instead (`Lifted.unset`), and so do calls in a fragment, which reach the original function.
+- A function that only hands on what it found in such a register does not take it, or one function that stores all
+  registers (`setjmp`, `getcontext`, a garbage collector) would give parameters to everyone who leads to it, up to
+  `main`. It passes `UNDEFINED` (`World.settle_extra`). That goes for registers that a callee has to restore, and for
+  system calls: a stub that does not know the number passes as many arguments as there can be (`abi.Extra.is_spare`),
+  and one with a known number can have an argument that only matters for some of its uses (`reboot`).
 - On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in the
   libraries of Windows, a `long double` is a `double` (`Image.has_short_doubles`). A format that only
   shows once the whole function is lifted has the function lifted again, since it says how many words each argument has.
