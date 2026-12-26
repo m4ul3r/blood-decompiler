@@ -57,6 +57,48 @@ pub fn step_arm64(i: arm64.Insn, mut s: [i64; 32]) {
     }
 }
 
+/// Applies the instructions of a block to the known offsets.
+///
+/// A frame that is too large for the number in one instruction is made with a register: `mov x13, #4816` and
+/// then `sub sp, sp, x13`. So this also follows the numbers that the block itself puts in registers.
+pub fn step_words(words: Vec<arm64.Insn>, mut s: [i64; 32]) {
+    // The registers that hold such a number, a bit for each.
+    let known: u32 = 0
+    let numbers: [u64; 32] = [0; 32]
+    for i in words {
+        let d = i.rd().to_u32()
+        let m = i.rm().to_u32()
+        if i.class == .MoveWide && d != 31 {
+            if i.wide_value() is .Some(value) {
+                numbers[d] = value
+                known |= 1u32 << d
+            } else if (known >> d) & 1 != 0 {
+                // `movk` replaces 16 bits of it.
+                let shift = i.bits(21, 2).to_u64() * 16
+                let value = (numbers[d] & ~(0xffffu64 << shift)) | (i.bits(5, 16).to_u64() << shift)
+                numbers[d] = if i.is_wide() { value } else { value & 0xffff_ffff }
+            }
+            step_arm64(i, mut s)
+            continue
+        }
+        // The whole register, not shifted, is added to `sp` or taken from it.
+        let moves_stack = i.class == .AddSubExtended && i.is_wide() && !i.bit(29) && d == 31 && i.rn() == 31 && i.bits(13, 3) == 3 && i.bits(10, 3) == 0
+        if moves_stack && m != 31 && (known >> m) & 1 != 0 && numbers[m] < MOST_FRAME && s[31] != UNKNOWN {
+            let by = numbers[m].to_i64()
+            s[31] = if i.bit(30) { s[31] - by } else { s[31] + by }
+            continue
+        }
+        match i.flow() {
+            .Call(_) | .CallRegister => known = 0
+            _ => known &= ~i.written()
+        }
+        step_arm64(i, mut s)
+    }
+}
+
+/// No frame is as large as this.
+priv const MOST_FRAME: u64 = 1 << 31
+
 /// By how much an instruction moves the stack pointer, if that can be told from it alone.
 priv fn stack_change_arm64(i: arm64.Insn) -> Option<i64> {
     if (i.written() >> 31) & 1 == 0 { return .Some(0) }
@@ -64,6 +106,56 @@ priv fn stack_change_arm64(i: arm64.Insn) -> Option<i64> {
     if i.class == .AddSubImmediate { return .Some(added_by(i)) }
     let moves = writeback_of(i)
     if moves != 0 { .Some(moves) } else { .None }
+}
+
+/// How far above the start of its arrays of variable length the function keeps room for what calls take from the
+/// stack. GCC has the stack pointer at the start, the words for calls after it, and the array itself behind them: at
+/// the least distance at which the function uses an address for more than to load or store there.
+pub fn ir.Func.room_above(f: ir.Func) -> u64 {
+    let arrays: Vec<u64> = []
+    for k in 0..f.calls.len() { if f.calls[k].callee is .Helper(name) && f.asms[name] == "__builtin_alloca" { arrays.push(k) } }
+    if arrays.len() == 0 { return 0 }
+    let users = f.users(f.live())
+    // An address that is stored or returned is in use as a pointer.
+    let kept: Set<u32> = Set.new()
+    for b in f.blocks {
+        for s in b.stmts { if s is .Store { value, .. } { kept.insert(f.resolve(value)) } }
+        if b.end is .Return { value, .. } && value != ir.NONE { kept.insert(f.resolve(value)) }
+    }
+    let most: u64 = 0
+    for k in arrays {
+        let room = f.first_offset(users, kept, f.resolve(f.calls[k].node))
+        // Too much is on the safe side: a word of the array may count as an argument then, but no argument is lost.
+        if room > MOST_ROOM_ABOVE { room = MOST_ROOM_ABOVE }
+        if room > most { most = room }
+    }
+    most
+}
+
+/// No function passes more bytes on the stack from where it also has an array.
+pub const MOST_ROOM_ABOVE: u64 = 4096
+
+/// The least number that is added to `id` for an address that something does more with than to load or store there, or
+/// the largest number if there is none. What is only loaded or stored can be a word for a call, and an index need not
+/// start at zero.
+priv fn ir.Func.first_offset(f: ir.Func, users: Vec<Vec<u32>>, kept: Set<u32>, id: u32) -> u64 {
+    let least = std.u64.MAX
+    for u in users[id] {
+        // Statements that store there are only seen as such.
+        if u == ir.NONE { continue }
+        let n = f.nodes[u]
+        // A call that takes the first word from there.
+        if n.op == .Load && f.resolve(n.a) == id { continue }
+        if n.op != .Add && n.op != .Sub { return 0 }
+        let .Some(by) = f.as_const(n.b) else { continue }
+        let is_pointer = kept.contains(u)
+        for more in users[u] {
+            if more == ir.NONE || (f.nodes[more].op == .Load && f.resolve(f.nodes[more].a) == u) { continue }
+            is_pointer = true
+        }
+        if is_pointer && by < least { least = by }
+    }
+    least
 }
 
 test "stack addresses through a prologue and an epilogue" {
@@ -76,6 +168,25 @@ test "stack addresses through a prologue and an epilogue" {
     assert s[0] == UNKNOWN && s[31] == 0 && s[29] == UNKNOWN
     assert stack_change_arm64(arm64.decode(0xd100_43ff, 0)) == .Some(-16)
     assert stack_change_arm64(arm64.decode(0xa9be_7bfd, 0)) == .Some(-32)
+}
+
+test "a frame whose size is in a register" {
+    let s: [i64; 32] = [UNKNOWN; 32]
+    s[31] = 0
+    // stp x29, x30, [sp, #-96]!; mov x13, #4816; mov x29, sp; sub sp, sp, x13; add x0, sp, #16
+    step_words([arm64.decode(0xa9ba_7bfd, 0), arm64.decode(0xd282_5a0d, 0), arm64.decode(0x9100_03fd, 0), arm64.decode(0xcb2d_63ff, 0), arm64.decode(0x9100_43e0, 0)], mut s)
+    assert s[31] == -4912 && s[29] == -96 && s[0] == -4896
+    // mov x13, #4816; add sp, sp, x13
+    step_words([arm64.decode(0xd282_5a0d, 0), arm64.decode(0x8b2d_63ff, 0)], mut s)
+    assert s[31] == -96
+    // mov x13, #0x2d0; movk x13, #1, lsl #16; sub sp, sp, x13
+    step_words([arm64.decode(0xd280_5a0d, 0), arm64.decode(0xf2a0_002d, 0), arm64.decode(0xcb2d_63ff, 0)], mut s)
+    assert s[31] == -96 - 0x102d0
+    // A call may change the register. bl; sub sp, sp, x13
+    let t: [i64; 32] = [UNKNOWN; 32]
+    t[31] = 0
+    step_words([arm64.decode(0xd282_5a0d, 0), arm64.decode(0x9400_0000, 0), arm64.decode(0xcb2d_63ff, 0)], mut t)
+    assert t[31] == UNKNOWN
 }
 
 test "only the stack pointer is at a fixed place after rounding it down to more than its alignment" {

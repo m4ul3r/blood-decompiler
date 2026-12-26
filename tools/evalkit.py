@@ -21,6 +21,19 @@ import sys
 MARKER = re.compile(r"^// Function: (\w+) @ (0x[0-9a-fA-F]+)$", re.MULTILINE)
 
 
+def arm32(binary):
+    """Only 32-bit ARM can have a Thumb bit on an entry address."""
+    with open(binary, "rb") as f:
+        head = f.read(64)
+        if head.startswith(b"\x7fELF"):
+            return int.from_bytes(head[18:20], "big" if head[5:6] == b"\x02" else "little") == 40
+        if head.startswith(b"MZ") and len(head) == 64:
+            f.seek(int.from_bytes(head[60:64], "little"))
+            pe = f.read(6)
+            return pe[:4] == b"PE\0\0" and int.from_bytes(pe[4:], "little") in (0x1c0, 0x1c2, 0x1c4)
+    return False
+
+
 def decompile(tool, binary, addresses, timeout):
     targets = {int(a, 16) if isinstance(a, str) else a for a in addresses}
     try:
@@ -30,18 +43,27 @@ def decompile(tool, binary, addresses, timeout):
         return None, f"timeout after {timeout}s"
     if run.returncode:
         return None, run.stderr.strip() or f"exit status {run.returncode}"
-    # Never relabel a containing function as the requested entry point.
+    return definitions(binary, targets, run.stdout)
+
+
+def definitions(binary, targets, code):
+    # The decompiler checks Thumb mode and prints the code address. Submit the kit's
+    # original selector, but never relabel a containing function as the requested entry.
+    thumb = any(a & 1 for a in targets) and arm32(binary)
     names = {}
-    for name, value in MARKER.findall(run.stdout):
-        addr = int(value, 16)
-        if addr not in targets or name in names:
+    for name, value in MARKER.findall(code):
+        addr = int(value, 16) & (~1 if thumb else ~0)
+        selector = addr | 1 if thumb and addr not in targets else addr
+        if selector not in targets or name in names:
             return None, f"unexpected or duplicate definition {name} at {value}"
-        targets.remove(addr)
-        names[name] = value
+        targets.remove(selector)
+        if thumb:
+            targets.discard(addr | 1)
+        names[name] = hex(selector)
     if not names:
         return None, "no function definitions"
     error = "missing " + ", ".join(map(hex, sorted(targets))) if targets else None
-    return (names, run.stdout), error
+    return (names, code), error
 
 
 def main():
