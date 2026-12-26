@@ -327,6 +327,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   another file without a prototype, if there is no other call. Reading has a note for the latter, again only where the function does nothing else: in libssl,
   15 of those 28 calls did lose an argument, but only 2 of 199 others. Counting what a caller has set in another block as an
   argument was tried, too, and cost 93 clean functions.
+- The function in the variable also says what such a call returns (`World.shape_of`): that a number goes in shows nothing. In
+  `[rdi + 0x3000]`, the number is the place of a member, so an address counts only by itself or beside an index, and in a
+  section for data. What an earlier call left in a register ends what is handed on (`World.left_over`), with a note. Nothing
+  shows whether numbers go along where the callee is unknown, so that has a note of its own (`Trimmed.unseen_numbers`).
 - On 32-bit machines, a function also returns two words if all its callers only return both, up to callers that nothing here
   calls (`World.only_hands_on`). Each return has to have a second word that is there for nothing else (`fills_second`): behind a system
   call, `edx` still has an argument, and without this, 85 functions like `chown` of the i386 C library returned 64 bits.
