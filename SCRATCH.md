@@ -759,10 +759,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
   it on. Words do not have that yet, so `static int f()` behind `int g() { return f(); }` can still end up without a result.
   The code can also contradict itself: no function returns a `float` on one path and a `double` on another. Only widths
   that it shows itself count for that (`Candidate.is_mixed`). The result of an unknown function is as wide as the others.
-- Whoever uses a result also uses what others returned for it, so that goes down the chain (`World.heed`, `.Used`).
+- Whoever uses a word also uses what others returned for it, so that goes down the chain (`World.pass_use`), up to a
+  function that has made a number itself. It does not settle that a function has a word: on ARM, what a call leaves in
+  `r0` is also where the next one finds its first argument (`World.used_words`).
+- On 32-bit ARM, `s0` is half of `d0`. What an unknown call left there only is a `float` if that call certainly got a
+  number, or if another path returns one, and never if the function itself puts a word into `r0` for the return.
 - `xor eax,eax` before the return can be `return 0`, but compilers also clear the registers that were in use if they are
   asked to (`-fzero-call-used-regs=used`). Next to a number that a call left, nothing in the function tells the two apart.
-  A jump to a function that never returns says nothing about the result of the one that jumps. But it shows that the other
+  Next to a value that is there for nothing but the return, a jump to a function that never returns says nothing about
+  the result. Otherwise, it is a way out like any other (`World.candidate`). It also shows that the other
   one has that result as well, as far as C is concerned: `return luaL_error(...)` next to `return 0` (`World.dead_returns`).
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `lift/mentions` finds every call, jump and address of a function without analyzing the code around it, and
