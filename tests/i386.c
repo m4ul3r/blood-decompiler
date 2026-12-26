@@ -117,6 +117,86 @@ int32_t scales_signed(int32_t a, int32_t b, int32_t d) {
     return q ^ rest * 3;
 }
 
+// Functions that return a structure. On i386, they take the address for it off the stack, and on other machines, only
+// the larger ones get an address at all. Other files have to find them like that, too, so these are tested by callers
+// that take the function from the original.
+#define APART __attribute__((noinline))
+struct words { int32_t a, b, c; };
+struct small { int32_t only; };
+struct large { int32_t at[40]; };
+APART struct words makes_words(int32_t x, int32_t y) { return (struct words){ x + y, x - y, x * 3 ^ y }; }
+APART struct words mixes_words(struct words w, int32_t by) { return (struct words){ w.b * by, w.c - by, w.a + by }; }
+APART struct small makes_small(int32_t x) { return (struct small){ x * 5 + 1 }; }
+APART struct words hands_on(int32_t x, int32_t y) { return makes_words(y, x + 1); }
+APART struct large makes_large(int32_t x) { struct large l; for (int32_t k = 0; k < 40; k++) l.at[k] = x + k * k; return l; }
+APART struct words makes_nothing(int32_t x) { struct words w = { 0, 0, 0 }; if (x & 1) w.b = x; return w; }
+APART struct words widens_words(int64_t x, float y, double z) { return (struct words){ (int32_t)(x >> 7), y < 3 ? 1 : 2, z < 5 ? 3 : 4 }; }
+//@ i32 uses_words i32 i32
+int32_t uses_words(int32_t x, int32_t y) { struct words w = makes_words(x, y); return w.a * 7 + w.b * 3 + w.c; }
+//@ i32 uses_mixed i32 i32
+int32_t uses_mixed(int32_t x, int32_t y) { struct words w = mixes_words(makes_words(x, y), y); w = mixes_words(w, x); return w.a * 7 + w.b * 3 + w.c; }
+//@ i32 uses_small i32
+int32_t uses_small(int32_t x) { return makes_small(x).only ^ makes_small(x + 1).only * 3; }
+//@ i32 uses_handed i32 i32
+int32_t uses_handed(int32_t x, int32_t y) { struct words w = hands_on(x, y); return w.a * 7 + w.b * 3 + w.c; }
+//@ i32 uses_large i32 u8
+int32_t uses_large(int32_t x, uint8_t k) { struct large l = makes_large(x); return l.at[k % 40] * 3 + l.at[39]; }
+//@ i32 uses_nothing i32
+int32_t uses_nothing(int32_t x) { struct words w = makes_nothing(x); return w.a + w.b * 3 + w.c; }
+//@ i32 uses_widened i64 f32 f64
+int32_t uses_widened(int64_t x, float y, double z) { struct words w = widens_words(x, y, z); return w.a * 100 + w.b * 10 + w.c; }
+
+// The same through pointers. Only the code around a call shows what the function does to the stack.
+struct words (*volatile makers[])(int32_t, int32_t) = { makes_words, hands_on };
+struct words (*volatile mixer)(struct words, int32_t) = mixes_words;
+int32_t (*volatile adder)(int32_t, int32_t) = adds;
+//@ i32 uses_makers i32 i32 u8
+int32_t uses_makers(int32_t x, int32_t y, uint8_t k) { struct words w = makers[k & 1](x, y); return w.a * 7 + w.b * 3 + w.c; }
+//@ i32 uses_mixer i32 i32 u8
+int32_t uses_mixer(int32_t x, int32_t y, uint8_t k) {
+    struct words v = makers[k & 1](x, y), w = mixer(v, adder(x, k));
+    w = mixer(w, adder(v.a, y));
+    return adder(w.a * 7 + w.b * 3, w.c ^ v.c);
+}
+//@ i32 loops_makers i32 u8
+int32_t loops_makers(int32_t x, uint8_t n) { int32_t sum = 0; for (int32_t k = 0; k < (n & 15); k++) { struct words w = makers[k & 1](x, sum); sum = adder(sum, w.a ^ w.c); } return sum; }
+
+// One word that a function of another kind takes off the stack.
+#ifdef __i386__
+#define TAKES_ALL __attribute__((stdcall))
+#else
+#define TAKES_ALL
+#endif
+APART TAKES_ALL int32_t triples(int32_t x) { return x * 3 + 1; }
+//@ i32 uses_triples i32
+int32_t uses_triples(int32_t x) { return triples(x) - triples(x ^ 5); }
+TAKES_ALL int32_t (*volatile tripler)(int32_t) = triples;
+//@ i32 uses_tripler i32 i32
+int32_t uses_tripler(int32_t x, int32_t y) { return tripler(x) + adder(x, y) + tripler(y); }
+// It returns its argument, and what it leaves alone there stays as it was.
+int32_t sets_second = 1;
+APART TAKES_ALL int32_t *may_set(int32_t *p) { if (sets_second) p[1] = 7; return p; }
+//@ i32 uses_may_set i32 i32
+int32_t uses_may_set(int32_t x, int32_t y) { int32_t two[2] = { x, y }; sets_second = x & 1; int32_t *p = may_set(two); return p[0] * 3 + p[1]; }
+
+// Numbers come back in the x87 unit. Through a pointer, only what the code does with them shows that a call returns one.
+APART double blends(double a, int32_t k, double b) { return a * k + b; }
+APART double blends_back(double a, int32_t k, double b) { return b - a / (k | 1); }
+APART int64_t flips(int64_t a) { return a ^ 5; }
+APART double blends_twice(double (*f)(double, int32_t, double), double a, double b, int32_t k) { return f(a, k, b) + f(b, k + 1, a); }
+//@ f64 uses_blends i32 f64 f64
+double uses_blends(int32_t k, double a, double b) { return blends_twice(k & 1 ? blends : blends_back, a, b, k); }
+double (*volatile blender)(double, int32_t, double) = blends;
+int64_t (*volatile flipper)(int64_t) = flips;
+struct either { union { int64_t whole; double number; } u; int32_t is_number; };
+APART struct either makes_either(int32_t k, int64_t a, double b) {
+    struct either e;
+    if (k & 1) { e.u.number = blender(b, k, b); e.is_number = 1; } else { e.u.whole = flipper(a); e.is_number = 0; }
+    return e;
+}
+//@ i64 uses_either i32 i64 f64
+int64_t uses_either(int32_t k, int64_t a, double b) { struct either e = makes_either(k, a, b); return e.is_number ? e.u.number < 100 : e.u.whole; }
+
 //@only x86-64
 #ifdef __x86_64__
 // The same with 128 bits: `__udivti3`, `__umodti3`, `__divti3` and `__modti3` divide two words of 64 bits by one.
@@ -148,3 +228,23 @@ uint64_t scales_wide_unsigned(uint64_t a, uint64_t b, uint64_t d) {
     return low ^ high * 3;
 }
 #endif
+
+//@only i386
+// Other machines return these structures in two registers. There, the output loses the second one where only an unknown
+// function gets it or hands it on.
+//@ i32 ends_with_pointer i32 i32
+int32_t ends_with_pointer(int32_t x, int32_t y) { struct words w = makers[1](x, y); return adder(w.a + w.b, w.c); }
+
+// A function that hands the address for its result on to one behind a pointer.
+struct source { struct words (*get)(struct source *self, int32_t k); int32_t base; };
+APART struct words gets_words(struct source *self, int32_t k) { return (struct words){ self->base + k, self->base - k, k }; }
+struct source some_source = { gets_words, 40 };
+struct source *volatile current_source = &some_source;
+APART struct words forwards_words(struct source *from, int32_t k) { return from->get(from, k); }
+//@ i32 uses_forwarded i32 i32
+int32_t uses_forwarded(int32_t x, int32_t k) { struct words w = forwards_words(current_source, x); return w.a + w.b * 3 + w.c * 5 + k; }
+// Functions of both kinds in turn, which only the end tells apart if the stack is not kept at a multiple of 16.
+APART int32_t follows(int32_t x) { return x + 1; }
+int32_t (*volatile follower)(int32_t) = follows;
+//@ i32 mixes_kinds i32 i32
+int32_t mixes_kinds(int32_t x, int32_t y) { struct words w = makers[0](x, y); int32_t r = follower(w.a); w = makers[1](r, w.b); return adder(w.a, w.c) + follower(w.b); }

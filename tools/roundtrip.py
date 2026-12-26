@@ -11,6 +11,7 @@ not excuse what the function calls, and a function that nothing could be compare
 
 With `--arch arm32` or `--arch arm64`, cross compilers build the two libraries, and arm_runner.c calls
 them under qemu-arm (hard float) or qemu-aarch64. `--arch i386` does the same with `-m32`, without an emulator.
+`--arch mips` and `--arch mipsel` are for MIPS32 with O32 and hard float in either byte order.
 `--readable` checks the output for reading instead of
 the one for compiling, one function at a time: what a function calls or reads is a second copy of the original.
 """
@@ -598,6 +599,131 @@ class I386(Arm):
         return [name, "-m32"]
 
 
+class Mips:
+    """MIPS32 with O32, in either byte order. Where an argument goes depends on those before it there, so a C
+    program with the right prototypes calls the functions, once for each library, under qemu-mips or qemu-mipsel.
+    `QEMU_LD_PREFIX` tells QEMU where the libraries are if /usr/TRIPLE does not exist."""
+
+    # Numbers at the edges: the arguments for other machines have none of these.
+    SPECIAL = [math.nan, math.inf, -math.inf, -0.0, 0.0, 0.5, -0.5, 1.5, 2.5, -2.5, 5e-324, 1e308, 2147483647.5, 2147483648.0, -2147483649.0, 4294967296.0, 1e19, 16777217.0]
+    C_TYPES = {"i8": "int8_t", "u8": "uint8_t", "i16": "int16_t", "u16": "uint16_t", "i32": "int32_t", "u32": "uint32_t", "i64": "int64_t", "u64": "uint64_t", "f32": "float", "f64": "double", "n": "int32_t", "void": "void", "text": "const char *"}
+
+    def __init__(self, triple, emulator, order):
+        self.triple = triple
+        self.emulator = emulator
+        self.order = order
+
+    # `madd.d` rounds the product as well, but the compilers here do not make one without being asked.
+    flags = [*FLAGS, "-ffp-contract=off"]
+    machine = (32, 8)
+    nan = math.nan
+
+    def compiler(self, name):
+        if name == "gcc":
+            return [self.triple + "-gcc"]
+        return [name, "--target=" + self.triple, "-march=mips32r2"] if name == "clang" else [name]
+
+    def arguments(self, spec, trials):
+        """The arguments of each trial: scalars as their bits, buffers as bytes in the target's order."""
+        name, _, kinds = spec
+        rng, edges = trials.random(name), trials.random("edges of " + name)
+        out = []
+        for _ in range(trials.count):
+            row = []
+            for kind, value in zip(kinds, make_args(rng, kinds)):
+                if kind.endswith("*") and kind != "str":
+                    code = {"i8": "b", "u8": "B", "i16": "h", "u16": "H", "i32": "i", "u32": "I", "i64": "q", "u64": "Q", "f32": "f", "f64": "d"}[kind[:-1]]
+                    value = struct.pack(f"{self.order}{len(value) // struct.calcsize(code)}{code}", *struct.unpack(f"{len(value) // struct.calcsize(code)}{code}", value))
+                elif kind[0] == "f":
+                    if edges.random() < 0.3:
+                        value = edges.choice(self.SPECIAL)
+                    value = struct.unpack("<I" if kind == "f32" else "<Q", struct.pack("<f", ctypes.c_float(value).value) if kind == "f32" else struct.pack("<d", value))[0]
+                row.append(value)
+            out.append(row)
+        return out
+
+    def driver(self, listed, trials):
+        """A C program and the arguments that it reads: `driver LIBRARY NAME DATA PLACE` calls that function for each
+        trial and prints the result as bits, with a sum of the buffers and the bytes around them. The arguments of its
+        first call are at `PLACE`, and `places` has that for each function."""
+        lines = ["#include <dlfcn.h>", "#include <stdint.h>", "#include <stdio.h>", "#include <stdlib.h>", "#include <string.h>", "",
+                 "static uint8_t arena[1 << 16], row[1 << 16];",
+                 "static uint32_t sum(const uint8_t *p, unsigned n) { uint32_t h = 2166136261u; while (n--) h = (h ^ *p++) * 16777619u; return h; }",
+                 "static uint64_t bits(double x) { uint64_t b; memcpy(&b, &x, 8); return x != x ? 0x7ff8000000000000ull : b; }",
+                 "static uint64_t single_bits(float x) { uint32_t b; memcpy(&b, &x, 4); return x != x ? 0x7fc00000u : b; }",
+                 "static uint64_t text_bits(const char *s) { return s ? 1ull << 32 | sum((const uint8_t *)s, strlen(s)) : 0; }",
+                 "static uint64_t word(unsigned at) { uint64_t b; memcpy(&b, row + at, 8); return b; }",
+                 "static double number(unsigned at) { double x; memcpy(&x, row + at, 8); return x; }",
+                 "static float single(unsigned at) { float x; uint32_t b = word(at); memcpy(&x, &b, 4); return x; }", ""]
+        body, data, places = [], bytearray(), {}
+        for name, result, kinds in listed:
+            rows = self.arguments((name, result, kinds), trials)
+            places[name] = len(data)
+            for row in rows:
+                data += b"".join(v if isinstance(v, bytes) else struct.pack(self.order + "Q", v & (1 << 64) - 1) for v in row)
+            types, values, setup, size, at = [], [], [], 0, 0
+            for k, kind in enumerate(kinds):
+                if kind == "str" or kind.endswith("*"):
+                    width = len(rows[0][k])
+                    setup.append(f"memset(arena + {size}, 0x5a, 64); memcpy(arena + {size + 64}, row + {at}, {width}); memset(arena + {size + 64 + width}, 0xa5, 64);")
+                    types.append("void *")
+                    values.append(f"arena + {size + 64}")
+                    size += width + 128
+                    at += width
+                else:
+                    types.append(self.C_TYPES[kind])
+                    values.append(f"number({at})" if kind == "f64" else f"single({at})" if kind == "f32" else f"({self.C_TYPES[kind]})word({at})")
+                    at += 8
+            call = f"(({self.C_TYPES[result]} (*)({', '.join(types) or 'void'}))f)({', '.join(values)})"
+            shown = {"void": f"({call}, 0)", "f64": f"bits({call})", "f32": f"single_bits({call})", "text": f"text_bits({call})"}.get(result, f"(uint64_t){call}")
+            body.append(f"    if (!strcmp(argv[2], \"{name}\")) for (int t = 0; t < {trials.count}; t++) {{ fread(row, 1, {at}, data); {' '.join(setup)} uint64_t r = {shown}; "
+                        f"printf(\"%016llx %08x\\n\", (unsigned long long)r, sum(arena, {size})); fflush(stdout); }}")
+        return "\n".join([*lines, "int main(int argc, char **argv) {", "    void *library = dlopen(argv[1], RTLD_NOW);", "    void *f = library ? dlsym(library, argv[2]) : 0;",
+                          "    if (!f) { puts(\"missing\"); return 0; }", "    FILE *data = fopen(argv[3], \"rb\");", "    fseek(data, atol(argv[4]), SEEK_SET);",
+                          *body, "    return 0;", "}", ""]), data, places
+
+    def prepare(self, pool, work, specs, trials):
+        self.drivers = {}
+        for (path, is_outside), listed in specs.items():
+            driver = os.path.join(work, f"{os.path.basename(path)[:-2]}{'_outside' if is_outside else ''}_driver")
+            text, data, places = self.driver(listed, trials)
+            open(driver + ".c", "w").write(text)
+            open(driver + ".data", "wb").write(data)
+            subprocess.run([*self.compiler("gcc"), "-O1", "-w", "-o", driver, driver + ".c", "-ldl", "-Wl,--no-as-needed", "-lm"], check=True)
+            for spec in listed:
+                self.drivers[str(spec)] = [driver, spec[0], driver + ".data", str(places[spec[0]])]
+
+    def run(self, library, spec):
+        root = "/usr/" + self.triple
+        driver, *rest = self.drivers[str(spec)]
+        command = [self.emulator, *(["-L", root] if os.path.isdir(root) else []), driver, os.path.abspath(library), *rest]
+        try:
+            done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
+        except subprocess.TimeoutExpired as late:
+            return (late.stdout or b"").decode(errors="replace").splitlines()[:-1], "did not finish"
+        return done.stdout.splitlines(), "" if done.returncode == 0 else f"ended with {done.returncode}: {done.stderr.strip()[-200:]}"
+
+    def compare_one(self, original_path, rebuilt_path, spec, trials):
+        name, result, kinds = spec
+        (wanted, _), (got, end) = self.run(original_path, spec), self.run(rebuilt_path, spec)
+        if "missing" in wanted + got:
+            return f"{name}: the {'rebuilt' if 'missing' in got else 'original'} library lacks it"
+        # `--readable` can ask for less of the result than the function has.
+        mask = (1 << ctypes.sizeof(SCALARS[result]) * 8) - 1 if result[0] in "iun" else (1 << 64) - 1
+        for t, (a, b) in enumerate(zip(wanted, got)):
+            (want, memory), (have, other) = a.split(), b.split()
+            if int(want, 16) & mask != int(have, 16) & mask or memory != other:
+                args = [v if isinstance(v, bytes) else struct.unpack("<f" if kind == "f32" else "<d", struct.pack("<I" if kind == "f32" else "<Q", v))[0] if kind[0] == "f" else v for kind, v in zip(kinds, self.arguments(spec, trials)[t])]
+                return describe_difference(name, args, want, have, memory == other)
+        if not wanted:
+            return NOTHING
+        # Trials that the original does not get through are left out.
+        return f"{name}: {end} in trial {len(got)}" if len(got) < len(wanted) else ""
+
+    def compare(self, key, original_path, rebuilt_path, specs, trials, dropped):
+        return {spec[0]: self.compare_one(original_path, rebuilt_path, spec, trials) for spec in specs if spec[0] not in dropped}, {}
+
+
 RUNTIME = {"_init", "_fini", "_start", "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux", "frame_dummy", "call_weak_fn"}
 
 
@@ -719,7 +845,7 @@ def compile_original(target, command, path, build):
     subprocess.run(command, check=True)
     with open(path, "rb") as made:
         head = made.read(20)
-    if (32 * head[4], int.from_bytes(head[18:20], "little")) != target.machine:
+    if (32 * head[4], int.from_bytes(head[18:20], "little" if head[5] == 1 else "big")) != target.machine:
         sys.exit(f"`{build}` makes code for another machine than --arch says.")
 
 
@@ -961,6 +1087,8 @@ TARGETS = {
     "arm32": lambda: Arm("arm-linux-gnueabihf", "qemu-arm", (32, 40)),
     "arm64": lambda: Arm("aarch64-linux-gnu", "qemu-aarch64", (64, 183)),
     "i386": I386,
+    "mips": lambda: Mips("mips-linux-gnu", "qemu-mips", ">"),
+    "mipsel": lambda: Mips("mipsel-linux-gnu", "qemu-mipsel", "<"),
 }
 
 
@@ -1005,7 +1133,7 @@ def main():
             options.sources.append(path)
         specs = {}
         for source in options.sources:
-            found, outside, elsewhere = read_specs(source, options.arch)
+            found, outside, elsewhere = read_specs(source, "mips" if options.arch == "mipsel" else options.arch)
             if elsewhere:
                 print(f"{source}: skipped, not for {options.arch}: {', '.join(elsewhere)}")
             # A source with nothing but such functions does not even compile.
