@@ -28,8 +28,8 @@ pub struct Jumps {
     doubted_tables: Set<u64> = Set.new()
     /// The jumps that `Hints.copies` leads to.
     shared_jumps: Set<u64>
-    /// Those of them that have an entry for each byte, by what they read.
-    full_jumps: Map<str, u64> = Map.new()
+    /// What each shared jump with an entry for every byte read when it began to stand for others.
+    full_jumps: Map<u64, Dispatch> = Map.new()
     /// Jumps that cannot stand for others, because nobody finds the index then.
     lone_jumps: Set<u64> = Set.new()
     /// Those that seemed to have one for each byte until more of the function was known.
@@ -55,6 +55,7 @@ pub fn Jumps.new() -> Jumps {
 }
 
 /// A table of code addresses, indexed by `index`.
+@derive(Copy, Eq, Hash)
 priv struct JumpTable {
     /// Where the first entry is.
     at: u64
@@ -79,6 +80,34 @@ priv struct JumpTable {
     /// The register with `base` has something else on some way to the jump.
     is_assumed: bool = false
 }
+
+/// Different paths have different nodes for the index, even when they read the same entries the same way.
+priv fn JumpTable.layout(t: JumpTable) -> JumpTable { JumpTable { index: ir.NONE, ..t } }
+
+/// What the jump itself reads. On ARM64 the branch word includes the target register and, if present, the modifier.
+@derive(Copy, Eq, Hash)
+priv enum Through {
+    Arm64(u32)
+    Register { num: u8, size: u8 }
+    Memory { base: u8, index: u8, scale: u8, disp: i64, seg: u8, size: u8, addr32: bool, addr16: bool }
+}
+
+priv fn cfg.Block.through(b: cfg.Block) -> Option<Through> {
+    if !b.words.is_empty() { return .Some(.Arm64(b.words[b.words.len() - 1].word)) }
+    if b.insns.is_empty() { return .None }
+    let i = b.insns[b.insns.len() - 1]
+    match i.operands[0] {
+        .Reg(r) => .Some(.Register { num: r.num, size: r.size })
+        .Mem(m) => {
+            let disp = if m.base == x86.RIP { i.end().wrapping_add(m.disp.to_u64()).to_i64() } else { m.disp }
+            .Some(.Memory { base: m.base, index: m.index, scale: m.scale, disp, seg: m.seg, size: m.size, addr32: m.addr32, addr16: m.addr16 })
+        }
+        _ => .None
+    }
+}
+
+@derive(Eq, Hash)
+priv struct Dispatch { layout: JumpTable, low: i64, high: i64, first: i64, through: Through }
 
 /// Where the entry of `t` for `index` is. An address of 32 bits wraps, as that of a table does whose lowest case is far
 /// from 0.
@@ -382,7 +411,7 @@ priv fn ir.Func.common_table(f: ir.Func, target: u32, block: u32, mut ways: Vec<
         }
         let t = match_table(f, at)?
         if is_marked { t.is_marked = true }
-        if t.index == ir.NONE || (found is .Some(other) && (other.at != t.at || other.width != t.width || other.base != t.base || other.step != t.step)) { return .None }
+        if t.index == ir.NONE || (found is .Some(other) && other.layout() != t.layout()) { return .None }
         ways.push((from, t.index))
         if found is .None { found = .Some(t) }
     }
@@ -407,15 +436,16 @@ priv fn range_on_ways(f: ir.Func, table: JumpTable, ways: Vec<(u32, u32)>, mut c
     if all.fits_table() { .Some(all) } else { .None }
 }
 
-/// Whether the index of the table that `target`, which `block` jumps to, comes from has no more values than a byte.
-priv fn ir.Func.has_byte(f: ir.Func, target: u32, block: u32) -> bool {
+/// Whether every path to a shared jump still reads within the table that it started with.
+priv fn ir.Func.still_reads(f: ir.Func, target: u32, block: u32, kind: Dispatch) -> bool {
     let ways: Vec<(u32, u32)> = []
     let checked = false
     let table = match_table(f, target)
     if table is .None { table = f.common_table(target, block, mut ways) }
     let .Some(t) = table else { return false }
+    if t.index == ir.NONE || t.layout() != kind.layout { return false }
     let range = if ways.len() > 0 { range_on_ways(f, t, ways, mut checked) } else { range_of(f, t, block, mut checked) }
-    range is .Some(r) && r.high - r.low <= 256
+    range is .Some(r) && r.low >= kind.low && r.high <= kind.high
 }
 
 /// The places in the function that starts at `entry` whose addresses `target` can be, in order, if it
@@ -472,6 +502,16 @@ priv fn Range.narrowed(a: Range, b: Range) -> Range { let both = a.meet(b); if b
 /// The range of `x + k` if this is the range of `x`.
 priv fn Range.plus(r: Range, k: i64) -> Range { if r.low >= r.high { r } else { Range { low: r.low.saturating_add(k), high: r.high.saturating_add(k) } } }
 
+/// A zero extension takes the low `bits` bits. A range that wraps around zero needs both ends of the unsigned range.
+priv fn Range.zero_extended(r: Range, bits: u8) -> Range {
+    if bits == 0 || r.low >= r.high { return r }
+    let mask = ir.mask(bits)
+    let low = r.low.to_u64() & mask
+    let last = (r.high - 1).to_u64() & mask
+    if low > last || r.high.wrapping_sub(r.low).to_u64() > mask { return Range { low: 0, high: (mask + 1).to_i64() } }
+    Range { low: low.to_i64(), high: last.to_i64() + 1 }
+}
+
 /// Whether a table can have an entry for each value.
 priv fn Range.fits_table(r: Range) -> bool { r.high > r.low && r.high.wrapping_sub(r.low).to_u64() <= MOST_ENTRIES }
 
@@ -504,9 +544,15 @@ priv fn Bounds.of_part(mut s: Bounds, block: u32, index: u32) -> Option<Range> {
 ///
 /// Compilers copy the check into each predecessor when that saves a jump.
 priv fn Bounds.of(mut s: Bounds, block: u32, index: u32) -> Option<Range> {
+    let whole = s.f.node(index)
+    let bits = if whole.op == .Zext { s.f.node(whole.a).bits } else { 0 }
     let wanted = strip(s.f, index)
     let n = s.f.node(wanted)
-    if n.op == .Const { let k = ir.signed(n.imm, n.bits); return .Some(Range { low: k, high: k + 1 }) }
+    if n.op == .Const {
+        let k = ir.signed(n.imm, n.bits)
+        if k == std.i64.MAX { return .None }
+        return .Some(Range { low: k, high: k + 1 }.zero_extended(bits))
+    }
     // Even a value with few bits can have checks that allow less than those.
     let own: Option<Range> = .None
     // Whether that is all because of what the value is computed with, and not of a check of its parts.
@@ -514,11 +560,7 @@ priv fn Bounds.of(mut s: Bounds, block: u32, index: u32) -> Option<Range> {
     // That a value is half a word says no more about a table than its other half would: it is the width of a type.
     if n.op == .And && s.f.as_const(n.b) is .Some(m) && m < MOST_ENTRIES - 1 { own = .Some(Range { low: s.f.certain_bits(wanted, 4).to_i64(), high: m.to_i64() + 1 }) }
     if n.bits == 1 { own = .Some(Range { low: 0, high: 2 }) }
-    // Interpreters go to `targets[*code++]` without any check, because the table covers every byte.
-    let whole = s.f.node(index)
-    let is_any_byte = own is .None && whole.op == .Zext && s.f.node(whole.a).bits == 8
-    if is_any_byte { own = .Some(Range { low: 0, high: 256 }) }
-    if n.op == .Select && s.of_part(block, n.b) is .Some(a) && s.of_part(block, n.c) is .Some(b) { own = .Some(a.join(b)); is_computed = false }
+    if n.op == .Select && s.of_part(block, n.b) is .Some(a) && s.of_part(block, n.c) is .Some(b) { own = .Some(a.zero_extended(bits).join(b.zero_extended(bits))); is_computed = false }
     if n.op == .HighBit { own = .Some(Range { low: 0, high: n.bits.to_i64() }) }
     if n.op == .Sub { own = s.difference(block, n); is_computed = false }
     // `x >> k` leaves few bits, or `x` was checked.
@@ -529,8 +571,11 @@ priv fn Bounds.of(mut s: Bounds, block: u32, index: u32) -> Option<Range> {
             is_computed = false
         }
     }
-    let checked = s.on_paths(block, wanted, own)
-    if checked is .None && own is .None && n.op == .Add && s.f.as_const(n.b) is .Some(k) { return .Some(s.of_part(block, n.a)?.plus(ir.signed(k, n.bits))) }
+    // Interpreters go to `targets[*code++]` without any check, because the table covers every byte.
+    if own is .Some(r) { own = .Some(r.zero_extended(bits)) }
+    else if bits == 8 { own = .Some(Range { low: 0, high: 256 }); is_computed = true }
+    let checked = s.on_paths(block, index, wanted, own, bits)
+    if checked is .None && own is .None && n.op == .Add && s.f.as_const(n.b) is .Some(k) { return .Some(s.of_part(block, n.a)?.plus(ir.signed(k, n.bits)).zero_extended(bits)) }
     let .Some(a) = own else { return checked }
     // A check that only rules out low numbers tells where the table starts. Compilers split a large `switch` like that.
     let left = s.f.left_before(a, block, wanted)
@@ -637,7 +682,7 @@ priv fn ir.Func.certain_bits(f: ir.Func, id: u32, depth: u64) -> u64 {
 }
 
 /// What the branches on every path to `block` leave for `wanted`, which cannot leave `own` anyway.
-priv fn Bounds.on_paths(mut s: Bounds, block: u32, wanted: u32, own: Option<Range>) -> Option<Range> {
+priv fn Bounds.on_paths(mut s: Bounds, block: u32, index: u32, wanted: u32, own: Option<Range>, bits: u8) -> Option<Range> {
     let n = s.f.node(wanted)
     if !s.seen.insert((block, wanted)) { return .Some(NOTHING) }
     if s.budget == 0 || s.f.blocks[block].preds.len() == 0 { return .None }
@@ -646,8 +691,9 @@ priv fn Bounds.on_paths(mut s: Bounds, block: u32, wanted: u32, own: Option<Rang
     let merged = n.op == .Phi && s.f.phis[n.imm].block == block
     for k in 0..s.f.blocks[block].preds.len() {
         let from = s.f.blocks[block].preds[k]
-        let value = if merged { strip(s.f, s.f.phis[n.imm].args[k]) } else { wanted }
-        all = all.join(s.f.checked_on(from, block, value, own) ?? s.of(from, value)?)
+        let value = if merged { s.f.phis[n.imm].args[k] } else { index }
+        let part = s.f.checked_on(from, block, if merged { strip(s.f, value) } else { wanted }, own) ?? s.of(from, value)?
+        all = all.join(part.zero_extended(bits))
     }
     .Some(all)
 }
@@ -1030,6 +1076,7 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
     let learned = false
     let reachable = f.reachable()
     let jumps: Vec<(u32, u32, Option<JumpTable>, Option<Range>, bool)> = []
+    let full: Map<Dispatch, u64> = Map.new()
     let starts: Set<u64> = Set.new()
     // Where tables start at the earliest.
     let earliest: Set<u64> = Set.new()
@@ -1044,7 +1091,10 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
         let shared = g.blocks[b - 1].last_addr()
         if j.shared_jumps.contains(shared) {
             if !f.has_index(target) && match_steps(f, target, b.to_u32()) is .None { let _ = j.lone_jumps.insert(shared) }
-            if j.is_full(shared) && !f.has_byte(target, b.to_u32()) { let _ = j.wide_jumps.insert(shared); j.shared_size = 0 }
+            if j.full_jumps.get_cloned(shared) is .Some(kind) {
+                if f.still_reads(target, b.to_u32(), kind) { full.insert(kind, shared) }
+                else { j.full_jumps.remove(shared); let _ = j.wide_jumps.insert(shared); j.shared_size = 0 }
+            }
             continue
         }
         let table = match_table(f, target)
@@ -1059,10 +1109,8 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
         if table is .Some(t) {
             range = if ways.len() > 0 { range_on_ways(f, t, ways, mut checked) } else { range_of(f, t, b.to_u32(), mut checked) }
             if range is .Some(r) && r.low < 0 && r.high > 0 {
-                // No check says so, but the index cannot be below the table: widening made such numbers
-                // large, or there is no code to go to.
-                let is_wide = t.index != ir.NONE && f.node(t.index).op == .Zext
-                if is_wide || !(w.entry_of(t, r.low) is .Some(to) && w.image.is_code(to)) { range = .Some(Range { low: 0, high: r.high }) }
+                // No check says so, but there is no code to go to below the table.
+                if !(w.entry_of(t, r.low) is .Some(to) && w.image.is_code(to)) { range = .Some(Range { low: 0, high: r.high }) }
             }
             if range is .Some(r) && !checked && !t.code && w.entry_of(t, r.low) is .None {
                 // Where the cases do not start at 0, the first numbers can lead in front of all that the file has there. Whole
@@ -1098,7 +1146,7 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
         }
         jumps.push((b.to_u32(), target, table, range, checked))
     }
-    let kinds: Vec<(str, u64)> = []
+    let kinds: Vec<(Dispatch, u64)> = []
     // Whether some target of the last round was none. The code there can be no code at all, or start in the middle of an
     // instruction, and what other jumps looked like with it says nothing.
     let is_misled = false
@@ -1145,19 +1193,19 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
             is_shifted = j.first_cases.get_cloned(jump) != .Some(first.to_u64())
             j.first_cases.insert(jump, first.to_u64())
             // Jumps that read the same entries through the same registers do the same. Each had its own check before it.
-            if range is .Some(r) && !t.code && targets.len() > 0 && from.risc.len() == 0 && from.narrow.len() == 0 {
-                let through = if from.words.len() > 0 { "x${from.words[from.words.len() - 1].rn()}" } else { w.tables.text(from.insns[from.insns.len() - 1]) }
-                let kind = "${elf.hex(t.at)} ${r.low} ${r.high} $through"
-                // Nothing that shows up later adds an entry to a table that has one for every byte, or `has_byte` finds that out.
+            if range is .Some(r) && !t.code && targets.len() > 0 && from.through() is .Some(through) {
+                let kind = Dispatch { layout: t.layout(), low: r.low, high: r.high, first, through }
+                // A complete byte table can be shared immediately. Recheck its layout and bounds in later rounds.
                 if is_whole && targets.len() == 256 && !j.lone_jumps.contains(jump) && !j.wide_jumps.contains(jump) {
-                    let other = j.full_jumps.get_cloned(kind) ?? jump
-                    if other == jump || !j.is_full(other) { j.full_jumps.insert("$kind", jump) } else {
+                    if full.get_cloned(kind) is .Some(other) {
                         j.hints.tables.insert(jump, targets)
                         j.hints.copies.insert(jump, other)
                         j.shared_jumps.insert(other)
+                        j.full_jumps.insert(other, kind)
                         learned = true
                         continue
                     }
+                    full.insert(kind.clone(), jump)
                 }
                 kinds.push((kind, jump))
             }
@@ -1200,14 +1248,6 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
     }
     if is_misled { j.pointer_tails = Set.new() }
     j.share(g, move kinds, learned)
-}
-
-/// Whether others share the `switch` of `jump` from the start, because its table has an entry for each byte.
-priv fn Jumps.is_full(j: Jumps, jump: u64) -> bool {
-    if j.lone_jumps.contains(jump) || j.wide_jumps.contains(jump) { return false }
-    let found = false
-    j.full_jumps.for_each { _, other => if other == jump { found = true } }
-    found
 }
 
 /// Takes away what the function found in a register when it started from the ways that lead from a jump to cases which can be
@@ -1253,26 +1293,24 @@ priv fn ir.Func.has_unset(f: ir.Func, id: u32) -> bool {
 /// small, and a shared jump is not looked at again: its other cases would be lost. If more of the function shows up
 /// after that, each jump gets its own `switch` back. The same goes for a jump that has lost its index: compilers can
 /// compute the address of the entry before the jump, and then different ones meet there.
-priv fn Jumps.share(mut j: Jumps, g: cfg.Graph, move kinds: Vec<(str, u64)>, learned: bool) -> bool {
+priv fn Jumps.share(mut j: Jumps, g: cfg.Graph, move kinds: Vec<(Dispatch, u64)>, learned: bool) -> bool {
     // A copy has lost its jump.
     let size = j.hints.copies.len()
     for b in g.blocks { size += b.count() }
-    let full: Set<u64> = Set.new()
-    j.full_jumps.for_each { _, jump => if j.is_full(jump) { let _ = full.insert(jump) } }
     let is_lone = false
     let is_early = false
-    for jump in j.shared_jumps.items_view() { if j.lone_jumps.contains(jump) { is_lone = true } else if !full.contains(jump) { is_early = true } }
+    for jump in j.shared_jumps.items_view() { if j.lone_jumps.contains(jump) { is_lone = true } else if !j.full_jumps.contains(jump) { is_early = true } }
     if is_lone || is_early {
         if !is_lone && !learned && size <= j.shared_size { return false }
         for (jump, other) in [(jump, j.hints.copies.get_cloned(jump) ?? 0) for jump in j.hints.copies.keys()] {
-            if !full.contains(other) { let _ = j.hints.copies.remove(jump); let _ = j.shared_jumps.remove(other) }
+            if !j.full_jumps.contains(other) { let _ = j.hints.copies.remove(jump); let _ = j.shared_jumps.remove(other) }
         }
         if !is_lone { j.splits += 1 }
         return true
     }
     // Sharing itself can change what is known about another jump, and that must not go on forever.
     if learned || j.splits > 2 { return learned }
-    let first: Map<str, u64> = Map.new()
+    let first: Map<Dispatch, u64> = Map.new()
     let is_new = false
     for (kind, jump) in move kinds {
         if j.lone_jumps.contains(jump) { continue }
@@ -1487,8 +1525,13 @@ test "an index has a byte only if it has on every way to the jump" {
         ir.Block { addr: 0x1010, stmts: [.Load(entries[0])], end: .Jump(3), preds: [0] },
         ir.Block { addr: 0x1020, stmts: [.Load(entries[1])], end: .Jump(3), preds: [0] },
         ir.Block { addr: 0x1030, stmts: [], end: .Unknown(target), preds: [1, 2] }]
-    assert f.has_byte(target, 3)
-    // Code that shows up later can bring an index with more values.
+    let .Some(t) = match_table(f, entries[0]) else { assert false; return }
+    let kind = Dispatch { layout: t.layout(), low: 0, first: 0, high: 256, through: .Register { num: 0, size: 8 } }
+    assert f.still_reads(target, 3, kind)
+    // Code that shows up later can bring an index with more values, or the same number starting elsewhere.
     f.phis[f.nodes[target].imm].args = [entries[0], entries[1]]
-    assert !f.has_byte(target, 3)
+    assert !f.still_reads(target, 3, kind)
+    let shifted = f.bin(.Add, 64, byte, f.constant(64, 1))
+    let next = f.load(f.bin(.Add, 64, f.bin(.Mul, 64, shifted, eight), base), 64)
+    assert !f.still_reads(next, 2, kind)
 }
