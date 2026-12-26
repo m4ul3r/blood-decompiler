@@ -627,9 +627,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
   what it leads to stays in memory (`Lifter.let_out`).
 - A call into a function's own middle can be the way that the function returns: with `-mfunction-return=thunk-inline`, or
   in code that switches stacks. It can also be a call or jump through a pointer (`-mindirect-branch=thunk-inline`), or only ask for
-  the address behind it. `lift/inside` follows such code with the return addresses that are on the stack, for functions
-  that otherwise never return. A caller loses the code behind a call that is wrongly taken to never return, so where the
-  way gets lost, the function returns, with a note.
+  the address behind it. `lift/inside` follows such code with the return addresses that are on the stack. A caller loses
+  the code behind a call that is wrongly taken to never return, so where the way gets lost, a function without a return
+  returns, with a note. In one that has a return, most of these places are ordinary functions, so there it only counts if
+  nothing behind the call leads out of the function and the stack pointer is known. It is not after a loop that pushes: a
+  walk that tries all numbers of rounds finds one that fits, and ordinary code that prints a number seems to leave the
+  function. The code stays as it is, and callers trust no register of the function. In a file that does not say how long
+  functions are, the place looks like the start of the next one, so what counts is which piece has the call. One thing can
+  still go wrong, with a note too many: the place calls a function that never returns, and that one is analyzed first
+  because it leads back.
 - Of SVE and SME, ARM64 decodes what works on general registers alone (`arm64.Class.Scalable`: `cntd`,
   `rdvl`, `addvl`, `smstart`, `smstop`, `ldr` and `str` of `za`), because code without vectors has those
   too, as the unwinder in libgcc. They have no model, so each prints as `UNMODELLED` where it is.
