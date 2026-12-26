@@ -73,6 +73,9 @@ int64_t t_takes_four(int64_t x, int y) { struct four_words v = {x, 2, y, 4}; ret
 APART double all_named(int64_t i, int64_t j, int64_t k, int64_t l, int64_t m, int64_t n, int64_t o, int64_t p, double a, double b, double c, double d, double e, double f, double g, double h, ...) { va_list r; va_start(r, h); double v = va_arg(r, double); va_end(r); return i + j * 2 + k + l * 3 + m + n + o * 5 + p + a + b * 2 + c * 3 + d * 5 + e * 7 + f * 9 + g * 11 + h * 13 + v * 17; }
 //@ f64 t_all_named i32 i32
 double t_all_named(int x, int y) { return all_named(1, x, 3, y, 5, 6, x, 8, x, y, 1.5, x, 2.5, y, 3.5, x, (double)y); }
+APART double nine_in_a_row(int n, ...) { va_list l; va_start(l, n); double s = 0; for (int i = 0; i < 9; i++) s = s * 2 + va_arg(l, double); va_end(l); return s + n; }
+//@ f64 t_nine_in_a_row i32 i32
+double t_nine_in_a_row(int x, int y) { return nine_in_a_row(x, (double)y, 1.5, (double)x, 2.5, (double)y, 3.5, (double)x, 4.5, (double)y); }
 //@only arm64
 #ifdef __aarch64__
 APART double after_number(double x, ...) { va_list l; va_start(l, x); double v = va_arg(l, double); va_end(l); return v * 3 - x; }
