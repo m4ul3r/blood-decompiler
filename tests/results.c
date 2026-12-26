@@ -68,6 +68,15 @@ KEEP double flagged_number(int64_t *p) { int16_t flags = *p; if (flags & 8) retu
 KEEP double part_of_number(int64_t *p, int32_t k) { return parts[k & 1](flagged_number(p)); }
 KEEP double twice_number(int64_t *p) { return flagged_number(p) * 2; }
 
+// Such a call says that there is a word where the number is only what the call before the word has left.
+KEEP int32_t flips_word(int32_t x) { return x ^ 0x155; }
+static KEEP int32_t cuts_word(int32_t x) { return x & 0xffff; }
+static int32_t (*const volatile changes[])(int32_t) = { flips_word, cuts_word };
+KEEP int32_t loads_or_calls(double *p, int32_t *word) { raises(p); if (*word & 1) return *word; return flips_word(word[1]); }
+KEEP int32_t loads_or_asks(double *p, int32_t *word) { raises(p); if (*word & 1) return *word; return changes[word[1] & 1](word[1]); }
+KEEP int32_t changes_called(double *p, int32_t *word, int32_t k) { return changes[k & 1](loads_or_calls(p, word)); }
+KEEP int32_t changes_asked(double *p, int32_t *word, int32_t k) { return changes[k & 1](loads_or_asks(p, word)); }
+
 #else
 //@outside
 struct two_numbers sum_and_difference(double a, double b);
@@ -92,6 +101,8 @@ int64_t *finds_place(int64_t *p, int32_t k);
 double flagged_number(int64_t *p);
 double part_of_number(int64_t *p, int32_t k);
 double twice_number(int64_t *p);
+int32_t changes_called(double *p, int32_t *word, int32_t k);
+int32_t changes_asked(double *p, int32_t *word, int32_t k);
 
 // Whole numbers, so that no calculation gives "not a number".
 #define NUMBER(x) ((double)(int16_t)(x) / 4)
@@ -131,6 +142,8 @@ double uses_raises_and_tests(int32_t a, int32_t *flag) { double x = NUMBER(a); r
 int64_t uses_found_place(int64_t a, int64_t b, int32_t k) { int64_t p[3] = { a & 15, b & 15, 5 }; return *finds_place(p, k) + 16 * (finds_place(p, k + 1) - p); }
 //@ void uses_flagged_number i64 i64 f64*
 void uses_flagged_number(int64_t a, int64_t b, double *to) { int64_t p[2] = { a, b }; to[0] = flagged_number(p); to[1] = twice_number(p); to[2] = part_of_number(p, a >> 5); }
+//@ i32 uses_changed_words i32 i32 i32
+int32_t uses_changed_words(int32_t a, int32_t b, int32_t k) { double x = NUMBER(k); int32_t word[2] = { a, b }; return changes_called(&x, word, k) ^ changes_asked(&x, word, k); }
 
 // On ARM64, C has no result that is in both registers. The number is shown there, with a note.
 //@only x86-64
