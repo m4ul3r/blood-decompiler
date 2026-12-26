@@ -914,7 +914,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - i386 uses cdecl, and arguments in `eax`, `edx` and `ecx` for functions whose code reads them without setting them
   (`lift/i386_registers.blood`). A parameter that the function never uses doesn't show, a number of 64 bits in two of
   them shows as two parameters, and which register came first in the source is a guess: `eax`, `edx`, `ecx`, or `ecx`,
-  `edx` if there is nothing in `eax`. A register that is only pushed to move the stack pointer can still look like a
+  `edx` if there is nothing in `eax`. What a function finds in `eax` and only gives back on some way, as in
+  `y < 0 ? x : 1`, is a parameter if a caller puts something there for nothing but the call, with an instruction that writes no other
+  register, and nothing but calls in the file leads to the function (`World.given_back`). Without that, it shows as `in_eax`. A register that is only pushed to move the stack pointer can still look like a
   parameter, most of all before a call with any number of arguments and no format. In SQLite with GCC at `-Os`, that
   happens to 12 of 1,970 functions. Their callers pass something for it that means nothing. Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models. If the header of a file names one of
