@@ -786,6 +786,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   function uses for anything else, since it only is left in the register then: `sqlite3_bind_double` saves its number over a call
   that does not take it, and from there, it went to `sqlite3_mutex_enter` and 1,300 other functions.
   Nor are those that a function saves for its variable arguments (`numbers_before_list`): they are for whoever goes through the list.
+- On ARM64, a number that is handed on has 128 bits if the function saved all of the register and put it back for the call, or if a
+  caller has both halves of one number there (`World.wide_numbers`). That both halves are what the function was given shows
+  nothing: where paths meet, that is so for every register that nobody touched, and 1,700 functions of SQLite got a `_Float128`.
+  Nor does what a call left there, unless its signature is certain and nothing else uses it (`World.is_wide`): `total += x` leaves
+  the sum in `q0`, and Lua with `long double` got 300 such parameters.
 - Words on the stack while registers for integers are free belong to a `long double` or to a structure that is too large
   for registers. Such a structure has any number of words: an odd last one is passed along with a zero, and what
   `rep movs` copied there counts in pieces of any size (`Lifter.guess_arguments`).
