@@ -22,6 +22,10 @@ target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug
 target/bloodcomp ir FILE NAME...             # the form in between, for debugging
 ```
 
+`package.blood` names the version of Blood, and an installed Blood fetches and runs that one by itself. It keeps a database
+of 1 to 2 GB for each checkout in `~/.cache/blood` and does not delete it with the checkout. `BLOOD_CACHE_DIR` moves all of
+them, and `BLOOD_DB` one of them; both have to be outside of the checkout.
+
 `funcs` and named `decompile`, `fragments`, `signatures`, `structs`, `disasm` and `ir` queries reuse a disk cache
 when `/proc/self/exe` is available. It keeps the x86-64 and ARM64 discovery scan per
 image, and answers per command and ordered list of names: asking for a caller as well can change a
