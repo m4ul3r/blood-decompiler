@@ -476,6 +476,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the ways to a jump are missing, and its range is too small. Without that, an interpreter with a jump at the end of each
   instruction has a `switch` of all instructions in each of them. A shared jump that has lost its index, or reads two tables
   then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump.
+- Variables of threads: `call [rax]` with a descriptor in `rax` (`-mtls-dialect=gnu2`) becomes a load from the slot in the graph
+  (`Graph.load_offsets`), since the function there changes nothing else. Compilers keep the descriptor's address in other
+  registers or on the stack, so the search follows it back over all ways to the call. On i386, `___tls_get_addr` takes its
+  argument in `eax`, and GCC counts on it to leave the registers of the x87 unit and `xmm0` to `xmm7` alone
+  (`World.keeps_all_numbers`).
 - i386: `call` of the next instruction with a `pop` right behind it sets the register and leaves the stack alone,
   since nothing keeps what is below the stack pointer. The base of the global tables that position-independent
   code stores on the stack is private like a control word of the x87 unit (`Lifter.private`), so it stays a
