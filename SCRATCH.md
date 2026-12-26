@@ -399,6 +399,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Slots can stand for every field of a `va_list`, so that only saved registers and the stores that fill in the list are
   left of a function with variable arguments. `partial_save` (x86-64, also where Clang stores both offsets at once) and
   `saved_rest` (ARM64) recognize it by those.
+  On x86-64, only a function with variable arguments tests `al` before it stores vector registers. That test shows them also if
+  nothing is left of the list (`skips_numbers`), and the output stores the registers without it, since C has no name for `al`. If the
+  function saves only those, the area begins below them, on the other side of the stack cookie (`saved_numbers`).
+- A `long double` in a list is at a multiple of 16. If the list is gone, the rounded address of an argument on the stack is all that shows
+  which one it is, and `settle_rounded` puts in the place that it always has. On ARM64, those of 128 bits still come out wrong.
 - That code shows a result by what it leaves: an instruction that writes a register which nothing reads again on the way
   to a return is there for the caller (`lift/trails`). A copy counts, too, if the code could have read the register that
   it came from, and so does a sign extension to 64 bits when only the lower half is read. What was put in a register
@@ -835,8 +840,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   results are the same record, and `emit/prototypes` everything else. In a declaration, a structure of the C library
   goes before a record, and that before an element type.
 - `roundtrip.py --readable` tests these guesses, one function at a time. Compare the failures with those of the last
-  version. Expected ones: on ARM64, functions that return their first argument, because they look as if they returned
-  nothing (`gives_back`). On ARM32, use sources with fixed-width types.
+  version. An ARM64 leaf can return its first argument without writing `x0` (`gives_back`). With no known caller,
+  `fragments` keeps the whole word only when the leaf tests that scalar, stores through another address, leaves
+  `x0` unchanged and uses another argument register (`x1` to `x7`) for a fresh temporary after the last use of `x0`.
+  It cannot tell whether the caller wants just the low word. Clang often uses `x8` and up even for `void` functions.
+  Without other evidence the output then says `void`, which can lose a result (`gives_back`, `gives_back_part`,
+  `gives_back_after_fill`). On ARM32, use sources with fixed-width types.
 - A function in that check calls and reads a second copy of the original library (`Twin` in `roundtrip.py`), so that
   a failure blames one function and both versions change variables of their own. What the library does not export
   and what only has an address (`g_8c78`) is reached through pointers that a generated file fills in when the copy
@@ -924,7 +933,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - i386 uses cdecl, and arguments in `eax`, `edx` and `ecx` for functions whose code reads them without setting them
   (`lift/i386_registers.blood`). A parameter that the function never uses doesn't show, a number of 64 bits in two of
   them shows as two parameters, and which register came first in the source is a guess: `eax`, `edx`, `ecx`, or `ecx`,
-  `edx` if there is nothing in `eax`. A register that is only pushed to move the stack pointer can still look like a
+  `edx` if there is nothing in `eax`. What a function finds in `eax` and only gives back on some way, as in
+  `y < 0 ? x : 1`, is a parameter if a caller puts something there for nothing but the call, with an instruction that writes no other
+  register, and nothing but calls in the file leads to the function (`World.given_back`). Without that, it shows as `in_eax`. A register that is only pushed to move the stack pointer can still look like a
   parameter, most of all before a call with any number of arguments and no format. In SQLite with GCC at `-Os`, that
   happens to 12 of 1,970 functions. Their callers pass something for it that means nothing. Windows x64 uses positional registers, and MIPS32 uses O32. Other conventions,
   MIPS16, microMIPS and Release 6 are outside the current instruction and ABI models. If the header of a file names one of
