@@ -396,6 +396,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   what the function was called with, every other way only what it needs for itself, and a caller leaves that register
   with whatever another call left in it (`World.limits`). It counts like the untouched register then (`held_input`),
   but not for `unit`. Without such a caller it stays: the other way may have set a real parameter anew.
+  Behind a register that a caller shows to be empty, only what some way has put in its register and not read again since
+  (`ir.Call.made`, from `Lifter.note_made`) is still an argument. That goes by registers and not by values, because one
+  node stands for a constant wherever the code uses it.
 - Slots can stand for every field of a `va_list`, so that only saved registers and the stores that fill in the list are
   left of a function with variable arguments. `partial_save` (x86-64, also where Clang stores both offsets at once) and
   `saved_rest` (ARM64) recognize it by those.
@@ -404,6 +407,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   function saves only those, the area begins below them, on the other side of the stack cookie (`saved_numbers`).
 - A `long double` in a list is at a multiple of 16. If the list is gone, the rounded address of an argument on the stack is all that shows
   which one it is, and `settle_rounded` puts in the place that it always has. On ARM64, those of 128 bits still come out wrong.
+- Many library functions with variable arguments say in the others how many there are: `abi.variadic_limits` has the most that
+  one looks at and which argument decides, and `abi.variadic_uses` what that means on Linux. `execl` has a null pointer, and
+  `syscall` the number. What the last instructions put in a register for nothing but the call stays, as the 0644 of
+  `open(p, O_RDONLY, 0644)`, up to the most there can be (`World.end_arguments`). A command that makes the kernel ask
+  whether the others are zero needs all of them, or the call fails when it is rebuilt.
+  Only files that are surely for Linux get this (`elf.Image.is_linux`), since 0x200 creates a file on FreeBSD and only cuts it here;
+  `execl` and `makecontext` are the same everywhere. On 32-bit ARM, a guess that can be an address on the stack stays with all
+  the others: only that it goes to a call shows a list of arguments that a function starts for itself (`forwarded_list`).
 - That code shows a result by what it leaves: an instruction that writes a register which nothing reads again on the way
   to a return is there for the caller (`lift/trails`). A copy counts, too, if the code could have read the register that
   it came from, and so does a sign extension to 64 bits when only the lower half is read. What was put in a register
