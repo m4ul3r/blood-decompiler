@@ -560,6 +560,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   gets from a caller, a word at all other calls of the callee, or a C++ name (`abi.words_by_name`). Otherwise the arguments
   after the registers are lost without a note. That goes for all machines, and where more than four registers hold arguments
   there is no note at all.
+  In a chain (`f` calls `g`, `g` does something and calls such a function), 32-bit ARM takes its call for one of the import, with and
+  without registers for numbers (`World.stands_for`). The words on the stack are then as many as any caller seems to have, so calls
+  can show some that were only left there. x86-64 and ARM64 do not do that, and `decompile` shows too few of them.
 - On 64-bit Windows, the linker puts `jmp [slot]` next to the code for an import that was not declared as one (`pe_stubs`).
   Compilers end functions like that, too, but with a prefix. On i386 there is none, and the stubs still are functions: a
   function that hands on its arguments through one shows how many only by its callers, which nothing keeps for an import, and
