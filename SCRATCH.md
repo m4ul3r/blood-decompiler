@@ -1200,8 +1200,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
     second word right before it, as in `if (!a) return -1; return ext(a);`.
   - The function also uses the second word for something else, and the code does not show that the two registers have the
     halves of one number (`World.returns_halves` knows sums, differences, products, words next to each other in memory and
-    bit operations on those). A shift is missing there, and a loop that Clang multiplies in with `umlal`. On i386, that rule
-    does not count, so `*p = a; return a;` with an `int64_t *p` loses the upper word.
+    bit operations on those). A shift is missing there, and a loop that Clang multiplies in with `umlal`. On i386 and
+    big-endian MIPS, that rule does not count, so `*p = a; return a;` with an `int64_t *p` loses the upper word.
   - A caller in the file that uses the second word corrects this, unless all that the function returns comes from a function
     of another file: then the caller has `UNDEFINED` for that word.
 - A jump shows as `goto *` if nothing says where it can go: to an address that the function works out (`jmp r10` after
