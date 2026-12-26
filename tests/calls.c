@@ -255,6 +255,9 @@ KEEP long below_zero(long a, long b) { switch (a) { case -7: return b + 1; case 
 //@ u64 wide_result i64 i32 i32
 KEEP u64 wide_result(long a, int b, int c) { u32 v = (u32)(a >> (b & 63)); return c ? v << (b & 31) : v; }
 
+//@ u64 shifted_low i64 i32 i32
+KEEP u64 shifted_low(long a, int b, int c) { return (u32)(a >> (b & 63)) >> (c & 31); }
+
 // What is loaded here only changes bits that get lost, going around in circles until then.
 //@ u32 lost_bits i32* u32
 KEEP u32 lost_bits(const int *p, u32 a) {

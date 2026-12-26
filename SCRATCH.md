@@ -22,6 +22,10 @@ target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug
 target/bloodcomp ir FILE NAME...             # the form in between, for debugging
 ```
 
+`package.blood` names the version of Blood, and an installed Blood fetches and runs that one by itself. It keeps a database
+of 1 to 2 GB for each checkout in `~/.cache/blood` and does not delete it with the checkout. `BLOOD_CACHE_DIR` moves all of
+them, and `BLOOD_DB` one of them; both have to be outside of the checkout.
+
 `funcs` and named `decompile`, `fragments`, `signatures`, `structs`, `disasm` and `ir` queries reuse a disk cache
 when `/proc/self/exe` is available. It keeps the x86-64 and ARM64 discovery scan per
 image, and answers per command and ordered list of names: asking for a caller as well can change a
@@ -1011,6 +1015,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   least distance at which the function uses an address for more than to load or store there.
 - A frame that is too large for one instruction comes from a number in a register (`mov x13, #4816`, `sub sp, sp, x13`).
   `lift/arm64_frame` follows such numbers within a block, so that the stack pointer is known in loops as well.
+- Thumb code tests a bit by shifting it to the top, and a shift by a constant is a multiplication here. `Func.restore_bit_tests`
+  makes `(x & 32) != 0` of `x * 0x4000000 < 0`, but only right before the output. The shift leaves its result in a register, and
+  that the comparison reads it says that the function does not return it: done in `ir/simplify`, two functions of libgomp returned
+  something all at once. Low bits against zero count if at most half are left: `x * 2 == 0` tests a `float` in a word for zero.
 
 ## Known gaps
 
@@ -1192,11 +1200,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On ARM32 and MIPS32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, without a note. A unit has
   both words.
   - One return hands on what a call left, and nothing shows that this has a second word: mostly with functions of other
-    files, and with `__aeabi_ldivmod` and similar helpers. Then it does not count, either, that another return writes the
+    files. Then it does not count, either, that another return writes the
     second word right before it, as in `if (!a) return -1; return ext(a);`.
-  - The function also uses the second word for something else: `*p = a; return a;` with an `int64_t *p` (on i386 as well),
-    and on ARM32 a loop that goes on with the number, or `random_58` and `random_127` of
-    `--arch arm32 --readable --random 200 --seed 1`.
+  - The function also uses the second word for something else, and the code does not show that the two registers have the
+    halves of one number (`World.returns_halves` knows sums, differences, products, words next to each other in memory and
+    bit operations on those). A shift is missing there, and a loop that Clang multiplies in with `umlal`. On i386 and
+    big-endian MIPS, that rule does not count, so `*p = a; return a;` with an `int64_t *p` loses the upper word.
   - A caller in the file that uses the second word corrects this, unless all that the function returns comes from a function
     of another file: then the caller has `UNDEFINED` for that word.
 - A jump shows as `goto *` if nothing says where it can go: to an address that the function works out (`jmp r10` after
