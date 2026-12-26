@@ -1,0 +1,88 @@
+namespace lift
+
+/// Lift a single function with its actual control flow, before optimization.
+fn intel_code(code: [u8]) -> ir.Func {
+    let w = World.new(elf.image_to_search(.X86, code, [0x1000], [], false))
+    let g = w.graph_of(w.image.functions[0])
+    let l = translate(w, g, [], Outgoing.new(), Jumps.new(), w.survey(g))
+    l.f
+}
+
+test "lock or with zero tests the word that the atomic operation read" {
+    // lock or dword [rdi],0; sete al; movzx eax,al; ret
+    let f = intel_code(b"\xf0\x83\x0f\x00\x0f\x94\xc0\x0f\xb6\xc0\xc3")
+    let .Return { value, .. } = f.blocks[1].end else { assert false; return }
+    let .Call(id) = f.blocks[1].stmts[0] else { assert false; return }
+    let call = f.calls[f.node(id).imm]
+    assert call.callee is .Helper(name) && f.asms[name] == "atomic_or32"
+    assert call.args[0] == f.input(7, 64) && f.is_const(call.args[1], 0)
+    let old = f.trunc(32, id)
+    let empty = f.bin(.Eq, 1, old, f.constant(32, 0))
+    assert f.trunc(1, value) == empty
+}
+
+test "xadd writes back to the address formed before replacing its source register" {
+    // xadd [rdi+rsi*4],esi; mov eax,esi; ret
+    let f = intel_code(b"\x0f\xc1\x34\xb7\x89\xf0\xc3")
+    let .Load(old) = f.blocks[1].stmts[0] else { assert false; return }
+    let .Store { addr, value } = f.blocks[1].stmts[1] else { assert false; return }
+    assert addr == f.node(old).a
+    let index = f.trunc(32, f.input(6, 64))
+    assert value == f.bin(.Add, 32, old, index)
+    assert f.blocks[1].end is .Return { value: result, .. } && f.trunc(32, result) == old
+    // mov eax,7; xadd eax,eax; ret
+    let doubled = intel_code(b"\xb8\x07\x00\x00\x00\x0f\xc1\xc0\xc3")
+    assert doubled.blocks[1].end is .Return { value: result, .. } && doubled.is_const(result, 14)
+}
+
+test "insertps reads just one lane from memory even if the selector names the fourth" {
+    // (v)insertps xmm0, [xmm1,] [rdi],0xce; movd eax,xmm0; ret
+    for code in [b"\x66\x0f\x3a\x21\x07\xce\x66\x0f\x7e\xc0\xc3", b"\xc4\xe3\x71\x21\x07\xce\x66\x0f\x7e\xc0\xc3"] {
+        let f = intel_code(code)
+        let .Load(id) = f.blocks[1].stmts[0] else { assert false; return }
+        assert f.node(id).bits == 32 && f.node(id).a == f.input(7, 64)
+        assert f.blocks[1].end is .Return { value, .. } && f.trunc(32, value) == id
+    }
+}
+
+test "only a page probe can be dropped from either shape of stack loop" {
+    let cases: Vec<([u8], bool)> = [
+        // sub rsp,8; mov qword [rsp],0, then the same with a whole page.
+        (b"\x48\x83\xec\x08\x48\xc7\x04\x24\x00\x00\x00\x00", false),
+        (b"\x48\x81\xec\x00\x10\x00\x00\x48\xc7\x04\x24\x00\x00\x00\x00", false),
+        // sub rsp,8; or qword [rsp],0. A page step with an indexed or locked access is not a probe either.
+        (b"\x48\x83\xec\x08\x48\x83\x0c\x24\x00", false),
+        (b"\x48\x81\xec\x00\x10\x00\x00\x48\x83\x0c\x8c\x00", false),
+        (b"\x48\x81\xec\x00\x10\x00\x00\xf0\x48\x83\x0c\x24\x00", false),
+        // sub rsp,4096; or qword [rsp],0 (or the same at [rsp+4088])
+        (b"\x48\x81\xec\x00\x10\x00\x00\x48\x83\x0c\x24\x00", true),
+        (b"\x48\x81\xec\x00\x10\x00\x00\x48\x83\x8c\x24\xf8\x0f\x00\x00\x00", true),
+    ]
+    for (body, probe) in cases {
+        for first in [false, true] {
+            let code = std.bytes.Bytes.new()
+            // mov rax,rsp; lea rdx,[rsp-12288]; loop: [cmp rsp,rdx; je done]; body; jmp loop or cmp rsp,rdx; jne loop
+            code.push_bytes(b"\x48\x89\xe0\x48\x8d\x94\x24\x00\xd0\xff\xff")
+            if first { code.push_bytes(b"\x48\x39\xd4\x74"); code.push_byte((body.len() + 2).to_u8()) }
+            code.push_bytes(body)
+            if first { code.push_byte(0xeb) } else { code.push_bytes(b"\x48\x39\xd4\x75") }
+            code.push_byte((256 - body.len() - (if first { 7 } else { 5 })).to_u8())
+            code.push_bytes(b"\x48\x89\xc4\xc3") // done: mov rsp,rax; ret
+            let w = World.new(elf.image_to_search(.X86, code.view_of(), [0x1000], [], false))
+            let g = w.graph_of(w.image.functions[0])
+            skip_probes(w.tables, mut g)
+            let loops = false
+            for b in g.blocks { if b.exit is .Branch { .. } { loops = true } }
+            assert loops != probe
+        }
+    }
+}
+
+test "a small stack clearing loop on ARM64 is not a page probe either" {
+    // sub x12,sp,#48; loop: sub sp,sp,#16; str xzr,[sp]; cmp sp,x12; b.ne loop; add sp,sp,#48; ret
+    let code: [u8] = b"\xec\xc3\x00\xd1\xff\x43\x00\xd1\xff\x03\x00\xf9\xff\x63\x2c\xeb\xa1\xff\xff\x54\xff\xc3\x00\x91\xc0\x03\x5f\xd6"
+    let w = World.new(elf.image_to_search(.Arm64, code, [0x1000], [], false))
+    let g = w.graph_of(w.image.functions[0])
+    skip_probes_arm64(mut g)
+    assert g.blocks[g.index.get(0x1004)?].exit is .Branch { taken: 0x1004, .. }
+}
