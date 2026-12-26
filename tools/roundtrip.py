@@ -1008,7 +1008,7 @@ def compare_readable(target, tool, original_path, specs, trials, prefix, label, 
         else:
             message = target.compare_one(original_path, path + ".so", spec, trials)
             # Count matches and observed mismatches, not skipped trials or runner errors.
-            if message == "" or message.startswith((spec[0] + "(", spec[0] + ": crashed with ", spec[0] + ": did not finish")):
+            if message == "" or message.startswith((spec[0] + "(", spec[0] + ": crashed with ", spec[0] + ": did not finish", spec[0] + ": left the process")):
                 compared.add(spec[0])
         if message == "":
             tally["same"] += 1
