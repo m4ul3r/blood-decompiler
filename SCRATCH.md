@@ -636,6 +636,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   what it leads to stays in memory (`Lifter.let_out`).
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
+  Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
   Dropping the address instead is a return, or a jump to what was pushed just before. A plain `jmp` through an argument
   register still calls a parameter unless a symbol names the register's thunk. Only a `ret` named `__x86_return_thunk`
   counts as a return at a jump to an otherwise empty function.
