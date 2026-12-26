@@ -1,6 +1,7 @@
 // MIPS32 with O32 and hard float: coprocessor 1, numbers as arguments and results, and words that are
 // not aligned. For `tools/roundtrip.py --arch mips` and `--arch mipsel`.
 #include <math.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -330,3 +331,32 @@ ASSEMBLY(indexed_single, "andi $5,$5,31\nsll $5,$5,2", "lwxc1 $f0,$5($4)");
 ASSEMBLY(indexed_store, "andi $5,$5,31\nsll $5,$5,3\nmtc1 $7,$f0\nmthc1 $6,$f0", "sdxc1 $f0,$5($4)");
 //@ void indexed_single_store f32* u32 f32
 ASSEMBLY(indexed_single_store, "andi $5,$5,31\nsll $5,$5,2\nmtc1 $6,$f0", "swxc1 $f0,$5($4)");
+
+// Lists of arguments behind a number that is the only one with a name.
+__attribute__((noinline)) double three_more(double first, ...) {
+    va_list list; va_start(list, first);
+    for (int i = 0; i < 3; i++) first = first * 2 + va_arg(list, double);
+    va_end(list); return first;
+}
+__attribute__((noinline)) double as_many(double count, ...) {
+    double sum = 0; va_list list; va_start(list, count);
+    for (int i = 0; i < (int)count; i++) sum = sum * 2 + va_arg(list, double);
+    va_end(list); return sum;
+}
+//@ f64 list_after_number f64 f64
+double list_after_number(double a, double b) { return three_more(a, b, a + 1, b * 2) + as_many(5, a, b, 3.0, a, b) + as_many(1, b); }
+
+// The words on the stack for a call that comes after a store at an unknown place, and a structure among them.
+struct words { int word[37]; };
+__attribute__((noinline)) int all_of(const int *p) { int h = 0; for (int i = 0; i < 37; i++) h = h * 31 + p[i]; return h; }
+__attribute__((noinline)) int with_words(int a, int b, struct words s) { return all_of(s.word) * a + s.word[20] - b; }
+__attribute__((noinline)) int six(int a, int b, int c, int d, int e, int f) { return a - b * 3 + c * 5 - d * 7 + e * 11 - f * 13; }
+//@ i32 behind_a_store i32* u32
+int behind_a_store(const int *p, unsigned k) {
+    struct words s;
+    for (int i = 0; i < 37; i++) s.word[i] = p[i & 7] + i;
+    int h = with_words(3, k, s);
+    s.word[k % 37] += 5;
+    h = six(h, s.word[1], s.word[2], h + 1, s.word[k % 5], 9);
+    return with_words(h, 4, s);
+}
