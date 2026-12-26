@@ -371,7 +371,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   only 2 of 199 others. Counting what a caller has set in another block as an argument was tried, too, and cost 93 clean
   functions. It may only do so once everything has settled without it (`World.open_jumps`): before all callers are known,
   that would be all registers, the callers would hand them on as well, and functions that call each other in a circle
-  would keep them for good. In SQLite, five functions had six parameters that way.
+  would keep them for good. In SQLite, five functions had six parameters that way. In a query by name, only the callers
+  are analyzed, and not what calls those (`World.witnesses`). So what a caller was called with itself counts as a leftover
+  there if something else calls it, and there is a note.
 - The function in the variable also says what such a call returns (`World.shape_of`): that a number goes in shows nothing. In
   `[rdi + 0x3000]`, the number is the place of a member, so an address counts only by itself or beside an index, and in a
   section for data. What an earlier call left in a register ends what is handed on (`World.left_over`), with a note. If a
