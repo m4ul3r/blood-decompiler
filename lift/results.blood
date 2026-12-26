@@ -44,7 +44,7 @@ fn World.decide_result(w: World, lifted: Lifted, place: u64) -> Shape {
     let kind = w.without_leftovers(lifted, w.result_kind(lifted, w.callers.contains(entry), int, float), int, float)
     if w.results.contains(entry) {
         if kind == .Void || kind.is_float() { kind = w.convention.word_kind() }
-    } else if !kind.is_float() && w.float_results.get_cloned(entry) is .Some(float) { kind = float }
+    } else if !kind.is_float() && w.float_results.get_cloned(entry) is .Some(float) && w.can_fill_vector(entry, w.leftover(lifted)) { kind = float }
     if kind == .Int && !w.convention.is_narrow() {
         let is_wide = w.wide_results.contains(entry)
         let keep_upper = w.is_exact || int.cuts_word
@@ -1138,16 +1138,55 @@ priv fn World.leaves_vector_constant(w: World, f: ir.Func) -> bool {
 /// Whether `id` is what was in the first vector register on entry.
 priv fn ir.Func.is_first_number(f: ir.Func, id: u32) -> bool { f.node(id).op == .Input && f.node(id).imm == XMM_LOW.to_u64() }
 
-/// Whether the function puts something in `rdx` that only a second result can explain.
+/// Whether the function puts something in the second word register that only a result can explain.
 ///
 /// This is for functions that nothing here calls. Otherwise the callers know better.
 priv fn World.leaves_pair(w: World, lifted: Lifted) -> bool {
     let high = w.candidate(lifted, .High)
     if high.kind == .Void || high.missing { return false }
     if lifted.leaves[SECOND_WORD] { return true }
-    if !high.made || !high.all_dedicated { return false }
+    if !high.made || !high.all_dedicated {
+        // Big-endian O32 puts the low word in v1. A carry into v0 is part of the result, even when
+        // the loop header reads both words again before it decides whether to return them.
+        return w.convention.style == .O32Big && lifted.f.returns_with_carry()
+    }
     for v in high.values { if lifted.flagged.contains(v) { return false } }
     true
+}
+
+/// Match the two words on the same path, including the initial and updated values of a sum in a loop.
+/// A store of the low word, for instance, already explains why it was calculated.
+priv fn ir.Func.returns_with_carry(f: ir.Func) -> bool {
+    let effects: Vec<bool> = []
+    for b in f.blocks {
+        let .Return { value, high, .. } = b.end else { continue }
+        for (upper, lower) in f.together(value, high) {
+            let top = f.nodes[upper]
+            let low = f.nodes[lower]
+            if top.op == .Const && low.op == .Const { continue }
+            // Addition moves a constant to the outside, as in (hi + carry) - 1.
+            if top.op == .Add && f.node(top.b).op == .Const { top = f.node(top.a) }
+            if top.op != .Add && top.op != .Sub { return false }
+            if !f.carries_from(top.op, top.b, lower) && !(top.op == .Add && f.carries_from(top.op, top.a, lower)) { return false }
+            // Adding the carry back into the sum itself is a one-word checksum.
+            if f.resolve(top.a) == lower || f.resolve(top.b) == lower { return false }
+            if effects.is_empty() { effects = f.needed_for([]) }
+            if effects[lower] || effects[upper] { return false }
+        }
+    }
+    !effects.is_empty()
+}
+
+/// `sltu` checks for a wrapped sum (sum < addend) or difference (minuend < difference).
+priv fn ir.Func.carries_from(f: ir.Func, op: ir.Op, bit: u32, lower: u32) -> bool {
+    let extended = f.node(bit)
+    if extended.op != .Zext { return false }
+    let less = f.node(extended.a)
+    let low = f.nodes[lower]
+    if op == .Sub && low.op == .Neg { return less.op == .Ne && f.is_const(less.b, 0) && f.resolve(less.a) == f.resolve(low.a) }
+    if less.op != .Ult { return false }
+    if op == .Sub { return low.op == .Sub && f.resolve(less.a) == f.resolve(low.a) && f.resolve(less.b) == lower }
+    low.op == .Add && f.resolve(less.a) == lower && (f.resolve(less.b) == f.resolve(low.a) || f.resolve(less.b) == f.resolve(low.b))
 }
 
 /// Whether the function takes, compares or computes floating-point numbers. With variable arguments, it saves
@@ -1266,6 +1305,7 @@ priv fn World.candidate_beside(w: World, lifted: Lifted, from: Carrier, dead: Ma
     // Callers in this file that only take the low word show an `int`. One that takes all of it shows that the upper half
     // matters, and there can be more like it outside.
     let check_cut = from == .Int && !w.is_exact && !w.convention.is_narrow() && (!w.callers.contains(entry) || w.wide_results.contains(entry))
+    let cut_calls: u64 = 0
     let same: Map<u32, u64> = Map.new()
     let users: Vec<Vec<u32>> = []
     let meanings = Meanings {}
@@ -1339,7 +1379,7 @@ priv fn World.candidate_beside(w: World, lifted: Lifted, from: Carrier, dead: Ma
             if source.bits == 64 && f.possible_bits(wide, 6) >> 32 != 0 {
                 // Inputs, call results and joins have the width of the register even for an int.
                 // A whole-word store can still establish their width below.
-                c.cuts_word = match source.op {
+                let cuts = match source.op {
                     .Input if source.imm < 64 && lifted.cut_inputs & (1u64 << source.imm) != 0 => true
                     .Input | .Load => {
                         if !elsewhere[wide] { source.op == .Load }
@@ -1348,11 +1388,24 @@ priv fn World.candidate_beside(w: World, lifted: Lifted, from: Carrier, dead: Ma
                             if source.op == .Input { !is_cut_everywhere(f, wide, without_leftovers_for_calls(f, wide, users[wide])) } else { !is_cut_everywhere(f, wide, users[wide]) }
                         }
                     }
-                    .Call | .CallExtra | .Phi => false
+                    .Call => {
+                        let call: view ir.Call = f.calls[source.imm]
+                        // Atomic helpers return the old value at the access width. For a real
+                        // call require a move that cleared the upper half, or another use of
+                        // those bits (e.g. a comparison). Stores are checked below.
+                        if call.callee is .Helper(_) { call.atomic_bits == 64 }
+                        else if call.cut_to_result { true }
+                        else {
+                            if users.is_empty() { users = f.users(f.live()) }
+                            uses_upper_half(f, users, Set.new(), wide)
+                        }
+                    }
+                    .CallExtra | .Phi => false
                     // Counts and bit positions fit in the low word even with a 64-bit operand.
                     .LowBit | .HighBit | .PopCount => false
                     _ => true
                 }
+                if cuts && source.op == .Call { cut_calls += 1 } else { c.cuts_word = cuts }
             }
         }
         if is_float && (f.possible_bits(id, 6) >> 32) != 0 { has_upper = true }
@@ -1370,7 +1423,11 @@ priv fn World.candidate_beside(w: World, lifted: Lifted, from: Carrier, dead: Ma
         if !is_elsewhere || (is_fixed && !is_float) { c.any_dedicated = true } else if !is_fixed { c.all_dedicated = false }
         if !is_elsewhere && !is_fixed && op != .Input && op != .Call && !(from == .High && w.is_by_product(f, f.nodes[at])) { c.made = true }
     }
-    if check_cut && !c.cuts_word && c.kind == .Int { c.cuts_word = f.cuts_stored_word(c.values) }
+    if check_cut && !c.cuts_word && c.kind == .Int {
+        // A wrapper may check a wide count but return an int on success and e.g. -1 on failure.
+        // A call cut alone must explain every alternative unless a caller needs the upper half.
+        c.cuts_word = (cut_calls > 0 && (cut_calls == c.values.len() || w.wide_results.contains(entry))) || f.cuts_stored_word(c.values)
+    }
     // The first argument may be in the same register. If some path returns that, the result is as wide.
     if returned != ir.NONE && from == .Int {
         if users.len() == 0 { users = f.users(f.live()) }
