@@ -473,9 +473,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
   `Lifter.may_write` puts `ir.Op.Unknown` in a variable. `Undef` would be wrong there: everything takes that for a register
   that nobody set, so results lose their upper half and calls their arguments. Registers that such an instruction writes
-  still get `Undef`. What it reads from a variable counts as used (`Lifter.consumed`), as evidence for what callees return.
-  If such an instruction reads an address on the stack, its result can be that address, so what it leads to stays in
-  memory (`Lifter.let_out`).
+  still get `Undef`. What it reads from a variable is in `ir.Func.consumed` and counts as used until `compact`: otherwise
+  parameters and results that only such an instruction gets would be missing. `x86.reads_first` has the instructions that
+  read what they write. If such an instruction reads an address on the stack, its result can be that address, so
+  what it leads to stays in memory (`Lifter.let_out`).
 - A call into a function's own middle can be the way that the function returns: with `-mfunction-return=thunk-inline`, or
   in code that switches stacks. It can also be a call or jump through a pointer (`-mindirect-branch=thunk-inline`), or only ask for
   the address behind it. `lift/inside` follows such code with the return addresses that are on the stack, for functions
