@@ -478,6 +478,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the ways to a jump are missing, and its range is too small. Without that, an interpreter with a jump at the end of each
   instruction has a `switch` of all instructions in each of them. A shared jump that has lost its index, or reads two tables
   then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump.
+- A library or a PIE for i386 that was compiled without `-fPIC` has addresses in its instructions, which the loader puts in
+  (`Image.apply_to_code`). The image has them as well from the start, so that calls lead to where they do in memory. A number
+  is an address if it is at such a place (`Relocations.in_code`), and the offset of a variable of threads is a load from the
+  place itself, which prints as `thread_offset`. Whatever else the loader changes there is noted (`other_changes`).
 - i386: `call` of the next instruction with a `pop` right behind it sets the register and leaves the stack alone,
   since nothing keeps what is below the stack pointer. The base of the global tables that position-independent
   code stores on the stack is private like a control word of the x87 unit (`Lifter.private`), so it stays a
