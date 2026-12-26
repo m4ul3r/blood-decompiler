@@ -69,6 +69,11 @@ pub struct Block {
     /// The function ends with the block, and most likely control does, too, but nothing shows that: its last instruction
     /// is a call, a system call or a trap that may come back. `exit` is `.Stop` then.
     pub is_unsure: bool = false
+    /// Where the instruction is that could not be decoded, if the code goes on in one.
+    pub undecoded: u64 = 0
+    /// The last instruction goes to an address that nobody follows, and that can be behind the call of this function: a far
+    /// jump, or a return that takes more from the stack than the address. `exit` is `.Stop` then.
+    pub leads_away: bool = false
 }
 
 /// How many instructions the block has.
@@ -107,6 +112,19 @@ pub struct Hints {
 
 pub fn Hints.new() -> Hints { Hints { tables: Map.new(), copies: Map.new() } }
 
+/// What the reader has to know about the code that follows `b`, if `g` does not have it. Nothing that could be printed
+/// says what the program does there.
+pub fn Graph.gap_behind(g: Graph, b: Block) -> Option<str> {
+    if b.exit is .Jump(to) && !g.index.contains(to) { return .Some("the jump at 0x${elf.hex(b.last_addr())} goes to code that was not found") }
+    // A handler that is not found is part of another function.
+    if !b.is_open || b.start >= HANDLERS { return .None }
+    if b.undecoded != 0 { return .Some("cannot decode the instruction at 0x${elf.hex(b.undecoded)}") }
+    if b.count() == 0 { return .Some("the code goes on at 0x${elf.hex(b.start)}, outside of this function") }
+    // What has no name in an instruction set is printed as such.
+    if b.risc.len() > 0 && b.risc[b.risc.len() - 1].op == .Unknown { return .None }
+    .Some("the code at 0x${elf.hex(b.last_addr())} runs past the end of the function")
+}
+
 /// The addresses control can reach from `exit` inside the function.
 pub fn Exit.targets(exit: Exit) -> Vec<u64> {
     match exit {
@@ -115,7 +133,18 @@ pub fn Exit.targets(exit: Exit) -> Vec<u64> {
         .Table(targets) => {
             let out: Vec<u64> = []
             let seen: Set<u64> = Set.new()
-            for i in 0..targets.len() { if (i == 0 || targets[i] != targets[i - 1]) && seen.insert(targets[i]) { out.push(targets[i]) } }
+            // A long table can still have only a handful of destinations.
+            for i in 0..targets.len() {
+                let to = targets[i]
+                if i > 0 && to == targets[i - 1] { continue }
+                if out.len() < 8 {
+                    if out.contains(to) { continue }
+                } else {
+                    if seen.is_empty() { for t in out { seen.insert(t) } }
+                    if !seen.insert(to) { continue }
+                }
+                out.push(to)
+            }
             out
         }
         .Guarded { pad, next } => if next == 0 { [pad] } else { [pad, next] }
@@ -187,7 +216,7 @@ pub fn import_slot(im: elf.Image, i: x86.Insn) -> Option<view str> {
 }
 
 /// Where the call `i` goes, if the instruction or a slot that only the loader writes says so.
-priv fn callee_of(im: elf.Image, i: x86.Insn) -> Option<u64> {
+pub fn callee_of(im: elf.Image, i: x86.Insn) -> Option<u64> {
     if i.operands[0] is .Target(to) { return .Some(to) }
     if i.operands[0] is .Mem(m) && i.absolute(m) is .Some(slot) && im.relocations.bound.contains(slot) { return im.relocations.pointers.get_cloned(slot) }
     .None
@@ -201,10 +230,13 @@ priv fn can_end(t: x86.Tables, insns: Vec<x86.Insn>) -> bool {
     while k > 0 && is_filler(t, insns[k - 1]) { k -= 1 }
     if k == 0 { return false }
     match t.name(insns[k - 1].name) {
-        "call" | "syscall" | "sysenter" | "int" | "iret" | "iretd" | "iretq" | "sysretd" | "sysretq" | "sysexit" | "retf" | "rsm" => true
+        "call" | "syscall" | "sysenter" | "int" | "iret" | "iretd" | "iretq" | "sysretd" | "sysretq" | "sysexit" | "retf" | "rsm" | "eretu" | "erets" | "uiret" | "seamret" | "{far} call" => true
         _ => false
     }
 }
+
+/// See `Block.leads_away`. Returns to code with fewer rights do not come back to the caller.
+priv fn leads_away(name: str) -> bool { match name { "{far} jmp" | "retf" | "iret" | "iretd" | "iretq" | "uiret" | "erets" => true, _ => false } }
 
 /// Where the call goes that is the last instruction of `b`, apart from filler.
 pub fn Block.last_call(b: Block, t: x86.Tables) -> Option<u64> {
@@ -298,8 +330,8 @@ pub fn Walk.inside(w: Walk, addr: u64) -> bool {
     false
 }
 
-/// Takes in a branch target. Returns false when it belongs to another function.
-priv fn follow(mut w: Walk, im: elf.Image, f: elf.Function, target: u64) -> bool {
+/// Takes in the range of a branch target. Returns false when it belongs to another function.
+priv fn Walk.include(mut w: Walk, im: elf.Image, target: u64) -> bool {
     if !w.inside(target) {
         let .Some(g) = im.function_at(target) else { return false }
         // A jump into the middle of another function goes to code that the two share, because calls
@@ -307,12 +339,28 @@ priv fn follow(mut w: Walk, im: elf.Image, f: elf.Function, target: u64) -> bool
         if !g.is_part && target == g.addr { return false }
         w.ranges.push((g.addr, g.addr + g.size))
     }
-    if w.leaders.insert(target) { w.pending.push(target) }
     true
 }
 
-/// Whether a function begins at `to`. A case of a `switch` that leads there calls it and returns.
-fn starts_function(im: elf.Image, to: u64) -> bool { im.function_at(to) is .Some(g) && g.addr == to }
+priv fn Walk.schedule(mut w: Walk, target: u64) {
+    if w.leaders.insert(target) { w.pending.push(target) }
+}
+
+priv fn follow(mut w: Walk, im: elf.Image, f: elf.Function, target: u64) -> bool {
+    if !w.include(im, target) { return false }
+    w.schedule(target)
+    true
+}
+
+/// A case that jumps into the middle of another function makes its code shared. Decide that
+/// before scheduling any case: an earlier one may jump to the start of the same function.
+fn Walk.follow_table(mut w: Walk, im: elf.Image, hints: Hints, at: u64, mut tails: Set<u64>) {
+    let .Some(targets) = hints.tables.get_view(at) else { return }
+    for to in targets.view_of() { let _ = w.include(im, to) }
+    for to in targets.view_of() {
+        if w.inside(to) { w.schedule(to) } else if im.function_at(to) is .Some(g) && g.addr == to { tails.insert(to) }
+    }
+}
 
 /// Builds the graph of `f`.
 pub fn build(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hints: Hints) -> Graph {
@@ -356,7 +404,7 @@ priv fn trace(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hi
     w.leaders.insert(f.addr)
     let tails: Set<u64> = Set.new()
     loop {
-        if w.pending.len() == 0 && !recheck_ends(mut w) { break }
+        if w.pending.len() == 0 && !recheck_ends(mut w, im, t, f) { break }
         let .Some(start) = (try w.pending.pop()).ok() else { break }
         let at = start
         // The last instruction that put a number in the first argument register, and the number.
@@ -375,8 +423,8 @@ priv fn trace(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hi
             if name == "call" {
                 if status.1 != 0 && ends_for_status(im, i) { w.ends.insert(at, status.0); break }
                 status = (0, 0)
-            } else if i.operands[0] is .Reg(r) && r.class == .Gpr && r.num == x86.RDI && name != "cmp" && name != "test" {
-                status = if name == "mov" && i.operands[1] is .Imm { value, .. } { (at, value) } else { (0, 0) }
+            } else if im.machine == .X86 && im.format != .Pe && i.operands[0] is .Reg(r) && r.class == .Gpr && r.num == x86.RDI && name != "cmp" && name != "test" {
+                status = if name == "mov" && i.operands[1] is .Imm { value, .. } { (at, value & 0xffff_ffff) } else { (0, 0) }
             }
             if name == "syscall" {
                 if number.1 == EXIT || number.1 == EXIT_GROUP || number.1 == RT_SIGRETURN { w.ends.insert(at, number.0); break }
@@ -393,9 +441,7 @@ priv fn trace(im: elf.Image, t: x86.Tables, f: elf.Function, stops: Set<u64>, hi
                 follow(mut w, im, f, i.end())
                 break
             } else if name == "jmp" {
-                if hints.tables.get_cloned(at) is .Some(targets) {
-                    for to in targets { if !follow(mut w, im, f, to) && starts_function(im, to) { tails.insert(to) } }
-                }
+                w.follow_table(im, hints, at, mut tails)
                 break
             } else if is_stop(name) || name == "ret" {
                 break
@@ -442,7 +488,7 @@ priv const EXIT_GROUP: i64 = 231
 /// The one that goes on where a signal arrived. It does not come back either.
 priv const RT_SIGRETURN: i64 = 15
 
-priv fn is_stop(name: str) -> bool { name == "hlt" || name == "ud2" || name == "int3" || name == "ud0" || name == "ud1" }
+priv fn is_stop(name: str) -> bool { name == "hlt" || name == "ud2" || name == "int3" || name == "ud0" || name == "ud1" || name == "{far} jmp" }
 
 /// Whether a call goes to a function that ends the program if its first argument is not zero.
 priv fn ends_for_status(im: elf.Image, i: x86.Insn) -> bool { callee_of(im, i) is .Some(to) && reports_error_at(im, to) }
@@ -454,13 +500,15 @@ priv fn reports_error_at(im: elf.Image, target: u64) -> bool { import_at(im, tar
 
 /// Follows the code after a call in `ends` after all if some path gets there with another argument.
 /// Returns whether there is more to do.
-priv fn recheck_ends(mut w: Walk) -> bool {
+priv fn recheck_ends(mut w: Walk, im: elf.Image, t: x86.Tables, f: elf.Function) -> bool {
     for (call, from) in [(k, w.ends.get_cloned(k) ?? 0) for k in w.ends.keys()] {
         let is_joined = false
         for l in w.leaders.items_view() { if l > from && l <= call { is_joined = true } }
         if !is_joined { continue }
         w.ends.remove(call)
-        if w.insns.get_cloned(call) is .Some(i) { w.pending.push(i.end()) }
+        let .Some(i) = w.insns.get_cloned(call) else { continue }
+        // A guarded call ends its block even when it returns.
+        if t.name(i.name) == "call" && handler_after(im, i).is_some() { let _ = follow(mut w, im, f, i.end()) } else { w.pending.push(i.end()) }
     }
     w.pending.len() > 0
 }
@@ -471,7 +519,7 @@ priv fn collect(im: elf.Image, t: x86.Tables, w: Walk, stops: Set<u64>, hints: H
     let at = start
     loop {
         let .Some(i) = w.insns.get_cloned(at) else {
-            return Block { start, insns, words: [], narrow: [], exit: .Stop, is_open: w.bad.contains(at) || !can_end(t, insns), is_unsure: !w.bad.contains(at) && can_end(t, insns) }
+            return Block { start, insns, words: [], narrow: [], exit: .Stop, is_open: w.bad.contains(at) || !can_end(t, insns), is_unsure: !w.bad.contains(at) && can_end(t, insns), undecoded: if w.bad.contains(at) { at } else { 0 }, leads_away: !w.bad.contains(at) && insns.len() > 0 && leads_away(t.name(insns[insns.len() - 1].name)) }
         }
         insns.push(i)
         let end = i.end()
@@ -504,7 +552,7 @@ priv fn collect(im: elf.Image, t: x86.Tables, w: Walk, stops: Set<u64>, hints: H
         } else if name == "ret" {
             return Block { start, insns, words: [], narrow: [], exit: .Return }
         } else if is_stop(name) {
-            return Block { start, insns, words: [], narrow: [], exit: .Stop }
+            return Block { start, insns, words: [], narrow: [], exit: .Stop, leads_away: leads_away(name) }
         }
         if w.leaders.contains(end) { return Block { start, insns, words: [], narrow: [], exit: .Next(end) } }
         at = end
