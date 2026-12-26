@@ -67,6 +67,8 @@ priv enum Note {
     Handed { to: u64, registers: u32 }
     /// The same for the registers for numbers.
     GivenNumbers { to: u64, count: u64 }
+    /// A caller puts a number of 128 bits in register `k`.
+    WideNumber { to: u64, k: u64 }
     /// It has nothing in the argument register after the first `count`.
     Limit { to: u64, count: u64 }
     /// It only has what another call left in the argument register after the first `count`, or what a function that is not
@@ -650,6 +652,7 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
             w.handed.insert(to, registers | known)
             w.mark_stale(to)
         }
+        .WideNumber { to, k } => if w.wide_numbers.insert((to, k)) { w.mark_stale(to) }
         .GivenNumbers { to, count } => {
             if count <= (w.given_numbers.get_cloned(to) ?? 0) { return }
             w.given_numbers.insert(to, count)
@@ -996,6 +999,68 @@ priv fn World.is_left_over(w: World, lifted: Lifted, id: u32, mut doubts: Vec<u6
     true
 }
 
+/// Whether nothing uses the number `id`, whole or in halves, but the call `node`.
+priv fn is_left_for(f: ir.Func, users: Vec<Vec<u32>>, id: u32, node: u32) -> bool {
+    let work: Vec<u32> = [f.resolve(id)]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        for u in users[at] {
+            if u == ir.NONE { return false }
+            match f.nodes[u].op {
+                .FloatWord | .FloatWords | .Trunc | .Zext | .Phi => work.push(f.resolve(u))
+                _ => if f.resolve(u) != f.resolve(node) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// What the address `id` adds a known number to, and that number.
+priv fn ir.Func.base_and_offset(f: ir.Func, id: u32) -> (u32, i64) {
+    let n = f.node(id)
+    if n.op == .Frame { return (ir.NONE, n.imm.to_i64()) }
+    if n.op == .Address || n.op == .Const { return (ir.NONE - 1, n.imm.to_i64()) }
+    // An element of a global array.
+    if n.op == .Add { for (part, other) in [(n.a, n.b), (n.b, n.a)] { if f.node(part).op == .Address { return (f.resolve(other), f.node(part).imm.to_i64()) } } }
+    if n.op == .Add && f.as_const(n.b) is .Some(k) { (f.resolve(n.a), ir.signed(k, n.bits)) } else { (f.resolve(id), 0) }
+}
+
+/// Whether `low` and `high` are the halves of one number of 128 bits, on some path. If they were loaded side by side, that has to
+/// be for the call `node`: copies of structures use the same registers. What an earlier call returned is only left there, unless
+/// the function put it there again, or its result is known and nothing else uses it.
+priv fn World.is_wide(w: World, f: ir.Func, users: Vec<Vec<u32>>, low: u32, high: u32, is_new: bool, node: u32) -> bool {
+    let found = false
+    let work: Vec<(u32, u32)> = [(f.resolve(low), f.resolve(high))]
+    let seen: Set<(u32, u32)> = Set.new()
+    while (try work.pop()).ok() is .Some((a, b)) {
+        if a == ir.NONE || b == ir.NONE { return false }
+        if !seen.insert((a, b)) { continue }
+        let (x, y) = (f.nodes[a], f.nodes[b])
+        // The upper half is zero after any smaller number was loaded.
+        if x.op == .Const && y.op == .Const { if is_new && y.imm != 0 { found = true }; continue }
+        if x.op == .FloatWord && y.op == .FloatWord {
+            if f.resolve(x.a) != f.resolve(y.a) || x.imm != 0 || y.imm != 8 { return false }
+            if !is_new {
+                let by = f.node(x.a)
+                if by.op != .CallExtra || !(f.calls[by.call_index()].callee is .Direct(from) && w.is_certain_signature(from)) || !is_left_for(f, users, x.a, node) { return false }
+            }
+            found = true
+            continue
+        }
+        if x.op == .Phi && y.op == .Phi && f.phis[x.imm].block == f.phis[y.imm].block && f.phis[x.imm].args.len() == f.phis[y.imm].args.len() {
+            for k in 0..f.phis[x.imm].args.len() { work.push((f.resolve(f.phis[x.imm].args[k]), f.resolve(f.phis[y.imm].args[k]))) }
+            continue
+        }
+        if x.op != .Load || y.op != .Load || !is_new || x.bits != 64 || y.bits != 64 { return false }
+        let (from, at) = f.base_and_offset(x.a)
+        let (other, above) = f.base_and_offset(y.a)
+        if from != other || above != at + 8 { return false }
+        found = true
+    }
+    found
+}
+
 /// Whether nothing but the call `node` uses the value `id`.
 priv fn is_only_for(f: ir.Func, users: Vec<Vec<u32>>, id: u32, node: u32) -> bool {
     if id == ir.NONE { return true }
@@ -1077,6 +1142,12 @@ priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec
         // The result of the last call is for this one if nothing else uses it.
         if numbers == 0 && c.left_float != ir.NONE && users[f.resolve(c.left_float)].is_empty() { numbers = 1 }
         if numbers > 0 { notes.push(.GivenNumbers { to, count: numbers }) }
+        for k in 0..c.halves.len() {
+            let (low, high, is_new) = c.halves[k]
+            let own = f.input_number(low, high)
+            let is_wide = if own is .Some(n) { n == k && w.wide_numbers.contains((addr, n)) && is_only_for(f, users, f.resolve(low), c.node) } else { w.is_wide(f, users, low, high, is_new, c.node) }
+            if is_wide && !w.wide_numbers.contains((to, k)) { notes.push(.WideNumber { to, k }) }
+        }
     }
     is_starved
 }
@@ -1453,8 +1524,13 @@ fn World.whole_inputs(w: World, f: ir.Func, widths: Map<u64, u8>) -> Set<u64> {
     for i in 0..users.len() {
         let n = f.nodes[i]
         if n.op != .Input || n.imm < XMM_HIGH.to_u64() || n.imm >= XMM_HIGH.to_u64() + w.convention.float_count || f.forward[i] != i.to_u32() { continue }
-        if w.has_purpose(f, [], users, Set.new(), i.to_u32()) { out.insert(n.imm - XMM_HIGH.to_u64()) }
+        // The numbers in it can also be needed one by one.
+        let has_part = false
+        for u in users[i] { if u != ir.NONE && f.nodes[u].op == .Shr && w.has_purpose(f, [], users, Set.new(), u) { has_part = true } }
+        if has_part || w.has_purpose(f, [], users, Set.new(), i.to_u32()) { out.insert(n.imm - XMM_HIGH.to_u64()) }
     }
+    // What a call hands on whole was given whole.
+    for c in f.calls { for id in c.floats { if f.node(id).op == .FloatWords && f.node(id).bits == 128 && f.input_number(f.node(id).a, f.node(id).b) is .Some(k) { out.insert(k) } } }
     out
 }
 
