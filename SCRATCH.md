@@ -745,9 +745,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   results are the same record, and `emit/prototypes` everything else. In a declaration, a structure of the C library
   goes before a record, and that before an element type.
 - `roundtrip.py --readable` tests these guesses, one function at a time. Compare the failures with those of the last
-  version. Expected ones: `minus_quotient` and `quotient_times`, because GCC turns `-(x / y)` into `x / -y`, which
-  overflows for the smallest `x`, and on ARM64 functions that return their first argument, because they look as if
-  they returned nothing (`gives_back`). On ARM32, use sources with fixed-width types.
+  version. Check the smallest signed number divided by one before a negation (`minus_quotient`, `quotient_times`):
+  negating the divisor instead can trap. On ARM64 a leaf can return its first argument without writing `x0`
+  (`gives_back`). With no caller to show the width, preserving the whole register also preserves a result that
+  uses only its low word. On ARM32, use sources with fixed-width types.
 - A function in that check calls and reads a second copy of the original library (`Twin` in `roundtrip.py`), so that
   a failure blames one function and both versions change variables of their own. What the library does not export
   and what only has an address (`g_8c78`) is reached through pointers that a generated file fills in when the copy
