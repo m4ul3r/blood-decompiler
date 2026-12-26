@@ -29,7 +29,7 @@ other way round.
 
 --metrics also prints lines `METRIC name=value`: clean, wrong, dropped_results, extra_results,
 parameters_off (functions with another number of parameters), gotos, notes, unmodelled, undefined_inputs
-(all four as the output has them), functions (those with a signature to compare), seconds (of the tool) and
+(all four as the output has them), functions (those with a signature to compare), seconds (user time of the tool) and
 wrong_types.
 """
 import argparse
@@ -40,11 +40,12 @@ import json
 import os
 import platform
 import re
+import resource
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
+from pathlib import Path
 
 try:
     from elftools.elf.elffile import ELFFile
@@ -101,13 +102,14 @@ class Sources:
         if path not in self.files:
             found, self.files[path] = self.locate(path), None
             if found:
-                text = open(found, errors="replace").read()
+                text = Path(found).read_text(errors="replace")
                 code = code_of(text)
                 starts = [0, *(at.end() for at in re.finditer("\n", code))]
                 bodies, macros = DEFINE.findall(code), {}
                 for header in re.findall(r'^[ \t]*#[ \t]*include[ \t]+"([^"\n]+)"', text, re.M):
                     header = os.path.join(os.path.dirname(found), header)
-                    bodies += DEFINE.findall(code_of(open(header, errors="replace").read())) if os.path.isfile(header) else []
+                    if os.path.isfile(header):
+                        bodies.extend(DEFINE.findall(code_of(Path(header).read_text(errors="replace"))))
                 # Twice more for macros that use each other.
                 for _ in range(3):
                     counts = [(name, len(GOTO.findall(body)) + sum(macros.get(word, 0) for word in re.findall(r"\w+", body))) for name, body in bodies]
@@ -314,7 +316,6 @@ def graphs_of(job, truth, shown, sources):
     """With --graphs: how far the graph of each function is from the one of its source, by address. A function is
     left out if its source does not go through the preprocessor, or if another one has its name. `sources` keeps
     the graphs of each source file for the next tool."""
-    from pathlib import Path
     from decbench.metrics.ged import GEDMetric
     from decbench.models.decompilation import DecompilationResult, DecompilerMetadata, FunctionDecompilation
     from decbench.utils.cfg import extract_cfgs_from_decompilation, extract_cfgs_from_source
@@ -347,8 +348,10 @@ def graphs_of(job, truth, shown, sources):
 
 
 def run_tool(tool, path):
-    """The text of `fragments` for a whole file, how it ended, and how long it took."""
-    start = time.perf_counter()
+    """The text of `fragments` for a whole file, how it ended, and the seconds that it kept a processor busy. Those hardly
+    depend on what else runs. The new tool goes first, while all the workers have something to do, so by the clock it
+    looked slower than the old one even if both were the same."""
+    before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
     try:
         made = subprocess.run([tool, "--no-cache", "fragments", path], capture_output=True, timeout=900)
         status, error, text = made.returncode, made.stderr.decode(errors="replace").strip()[-300:], made.stdout.decode(errors="replace")
@@ -356,7 +359,8 @@ def run_tool(tool, path):
         status, error, text = "did not finish", "", ""
     except OSError as problem:
         status, error, text = "did not start", str(problem), ""
-    return text, status, error, round(time.perf_counter() - start, 2)
+    # Nothing else that this process has started ends meanwhile.
+    return text, status, error, round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before, 2)
 
 
 def measure(job):
@@ -411,7 +415,8 @@ def own_programs(tools, work, jobs):
     for (machine, n, report, _), done in zip(calls, said):
         if not os.path.exists(report):
             sys.exit(f"the round trip for {machine} gave no report: {(done.stderr or done.stdout).strip()[-600:]}")
-        reports[machine, n] = {(entry["build"], entry["source"]): entry for entry in json.load(open(report))}
+        with open(report) as data:
+            reports[machine, n] = {(entry["build"], entry["source"]): entry for entry in json.load(data)}
     programs = []
     for (machine, n), entries in reports.items():
         for key, entry in entries.items() if n == 0 else ():
@@ -558,7 +563,7 @@ def main():
     def both(name):
         return f"{before[name]} -> {total[name]}" if before and before[name] != total[name] else f"{total[name]}"
 
-    print(f"{len(new)} programs, {both('functions')} functions with a signature to compare, {both('seconds')} s")
+    print(f"{len(new)} programs, {both('functions')} functions with a signature to compare, {both('seconds')} s of user time")
     for build in missing:
         print(f"left out: {build}")
     print(f"clean: {both('clean')}" + (f" ({100 * total['clean'] / total['functions']:.1f} %)" if total["functions"] else ""))
