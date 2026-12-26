@@ -814,9 +814,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   goes before a record, and that before an element type.
 - `roundtrip.py --readable` tests these guesses, one function at a time. Compare the failures with those of the last
   version. An ARM64 leaf can return its first argument without writing `x0` (`gives_back`). With no known caller,
-  `fragments` keeps the whole word when the leaf tests that scalar, writes through another address and leaves
-  `x0` unchanged on every return. It cannot tell whether the caller wants just the low word. On ARM32, use sources
-  with fixed-width types.
+  `fragments` keeps the whole word only when the leaf tests that scalar, stores through another address, leaves
+  `x0` unchanged and uses another argument register (`x1` to `x7`) for a fresh temporary after the last use of `x0`.
+  It cannot tell whether the caller wants just the low word. Clang often uses `x8` and up even for `void` functions.
+  Without other evidence the output then says `void`, which can lose a result (`gives_back`, `gives_back_part`,
+  `gives_back_after_fill`). On ARM32, use sources with fixed-width types.
 - A function in that check calls and reads a second copy of the original library (`Twin` in `roundtrip.py`), so that
   a failure blames one function and both versions change variables of their own. What the library does not export
   and what only has an address (`g_8c78`) is reached through pointers that a generated file fills in when the copy
