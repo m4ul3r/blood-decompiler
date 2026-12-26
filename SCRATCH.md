@@ -567,6 +567,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that asks for the machine itself is rare outside `lift/arm64*`, `arm64/` and `cfg/arm64`.
 - `ldxr` and `stxr` have no counterpart in C. `stxr` is a compare-and-swap with the value that the last
   `ldxr` loaded, which differs only if another thread changes the value and then puts it back.
+- On x86-64, `al` is the number of vector registers that a call uses, if the callee takes a list or has no prototype where
+  it is called. If the code sets it to more than zero and nobody knows the callee (`ir.Call.vectors`), that many numbers
+  are arguments, also if the function did not touch them, and through a pointer the type ends in `...`, so that the
+  compiler sets `al` again. Zero says nothing: GCC also clears `eax` after it has stored the stack guard. Neither does a
+  value that was popped, which is a short way to move the stack pointer.
 - On ARM64, a vector register is a number, the lower half of one with 128 bits, or eight bytes. It
   counts as a whole one if a function made both halves or uses both, not if it passes them on:
   functions that call each other in circles would convince each other.
