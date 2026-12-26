@@ -989,7 +989,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   of one width further behind or with a gap make a record (`is_apart`). In Lua, SQLite and zlib, 20 of 8,205 such
   parameters lead to a number, a text or an array. But in eleven programs with more arithmetic, like cglm and libjpeg,
   260 of 1,620 lead to numbers. So numbers from the first place on stay an array. That gives back all 164 that were right
-  before, and costs 271 of 3,358 structures in the first three and 48 of 1,350 in the others. Bytes, an array of texts
+  before, and costs 271 of 3,358 structures in the first three and 48 of 1,350 in the others. Single bytes are only fields
+  behind the first eight, and if none is next to another (`are_flags`). An array of texts
   like `argv` and a pointer that moves (`moving_values`) make no record either, nor do such places between functions:
   they never clash, so what gets different things would look like one. `fragments` leaves all of these records out,
   since each access has a cast there.
