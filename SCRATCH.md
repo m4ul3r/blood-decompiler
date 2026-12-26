@@ -509,7 +509,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Coprocessor 1 of MIPS32 has 32 registers of 32 bits under O32. A number of 64 bits is in an even one and the
   next, so the pair is one variable, as a `d` register of 32-bit ARM is (`Lifter.d`, `Lifter.s`). That also fits code
   for any size of register (`-mfpxx`), which reaches the upper half with `mthc1` or through memory. Code for
-  registers of 64 bits (`-mfp64`, as `.MIPS.abiflags` says) uses the odd ones on their own, and has no model.
+  registers of 64 bits (`-mfp64`, as `.MIPS.abiflags` says) uses the odd ones on their own, and has no model. Nothing
+  shows that in a function which only hands on a number, so there is a message for the whole file (`elf.has_other_floats`).
 - Under O32 the first two arguments are in `$f12` and `$f14` if they are numbers, and stand for the words that they
   would take in `a0` to `a3`. So a signature lists them first, and the general registers count from the word after
   them (`Taken.leads`, `number_places`). A call without a prototype cannot pass both `$f12` and `a0`: what the block
