@@ -802,6 +802,8 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
     let most = if count is .Some(n) && n <= c.float_count { n } else { c.float_count }
     // There, a callee that is open looks for all of them among the words, and the registers for numbers hold copies.
     if c.style == .Windows { most = 0 }
+    let copied: u32 = 0
+    let has_whole = false
     for k in call.floats.len()..most {
         let value = l.read(XMM_LOW + k.to_u32())
         let n = l.f.node(value)
@@ -813,14 +815,24 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
             let upper = l.read(XMM_HIGH + k.to_u32())
             // One that the function did not touch is whole if callers show that, or if it saved all of it and put it back for the call.
             let is_new = unread[XMM_LOW.to_u64() + k] && unread[XMM_HIGH.to_u64() + k]
-            if l.f.input_number(value, upper) is .Some(own) && (is_new || w.wide_numbers.contains((l.f.blocks[0].addr, own))) {
+            // What was copied to an earlier register can have come back from the stack to this one.
+            let own = l.f.input_number(value, upper)
+            let is_source = own is .Some(from) && from != k && (copied >> from.to_u32()) & 1 != 0
+            if own is .Some(from) && (is_new || is_source || w.wide_numbers.contains((l.f.blocks[0].addr, from))) {
                 call.floats.push(l.f.float_words(128, value, upper))
-                if is_new { call.reloaded |= 1u32 << k.to_u32(); call.certain_floats = k + 1 }
+                if is_new || is_source {
+                    copied |= 1u32 << from.to_u32()
+                    call.reloaded |= 1u32 << k.to_u32()
+                    call.certain_floats = k + 1
+                    has_whole = true
+                }
                 continue
             }
-            if match l.f.node(upper).op { .Const | .Undef | .Input | .CallExtra => false, _ => true } {
+            let high = l.f.node(upper)
+            if match high.op { .Const => is_new && n.op == .Const && high.imm != 0, .Undef | .Input | .CallExtra => false, _ => true } {
                 call.floats.push(l.f.float_words(128, value, upper))
-                if n.op == .Load && l.f.node(upper).op == .Load { call.reloaded |= 1u32 << k.to_u32() }
+                if is_new { has_whole = true }
+                if n.op == .Load && high.op == .Load { call.reloaded |= 1u32 << k.to_u32() }
                 if unread[XMM_LOW.to_u64() + k] { call.certain_floats = k + 1 }
                 continue
             }
@@ -828,6 +840,18 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
         let is_single = (n.op == .Insert || n.op == .Zext) && n.imm == 0 && l.f.node(if n.op == .Insert { n.b } else { n.a }).bits == 32
         call.floats.push(l.f.trunc(if is_single { 32 } else { 64 }, value))
         if count is .Some(_) || unread[XMM_LOW.to_u64() + k] { call.certain_floats = k + 1 }
+    }
+    // A whole copy also shows the width of the original in the same call, which can have come back from the stack to another
+    // register. For an untouched argument beside another whole number, a different call of this import can show it.
+    if has_whole && call.certain_floats > named + 1 {
+        for k in named..call.certain_floats {
+            let low = call.floats[k]
+            if l.f.node(low).op != .Input { continue }
+            let high = l.read_in(l.block, XMM_HIGH + k.to_u32())
+            let .Some(own) = l.f.input_number(low, high) else { continue }
+            let is_known = own == k && call.callee is .Direct(to) && w.wide_numbers.contains((to, k)) && w.image.extern_at(to).is_some()
+            if (copied >> own.to_u32()) & 1 != 0 || is_known { call.floats[k] = l.f.float_words(128, low, high) }
+        }
     }
     // Once the registers for one kind of argument are full, the rest of that kind is on the stack.
     // Then what this block puts there for the call shows that all registers are used, too.
@@ -1001,6 +1025,20 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
             continue
         }
         if v.op == .Undef || (v.op == .Input && !l.is_argument(v.imm)) { break }
+        // A store of a whole ARM64 register makes two words. Its upper half is not an
+        // argument on its own, but belongs with the lower one after the eighth number.
+        if c.extended == 128 && in_registers == c.float_count && k % 2 == 1 && size == 8
+            && v.op == .Input && v.imm >= XMM_LOW.to_u64() && v.imm < XMM_HIGH.to_u64() && l.outgoing_size(call.addr, from, at + word) == .Some(8) {
+            let above = l.above(sp, k)
+            let high = l.load(above, 64)
+            if l.f.input_number(value, high).is_some() {
+                call.floats.push(l.f.float_words(128, value, high))
+                call.on_stack.push(true)
+                call.certain_floats = call.floats.len()
+                k += 1
+                continue
+            }
+        }
         call.on_stack.push(!ints_full)
         if ints_full { call.args.push(l.f.zext(c.word, value)); call.certain += 1 } else { call.floats.push(value); call.certain_floats += 1 }
     }
@@ -2067,7 +2105,10 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     // A function that is still being analyzed passes itself nothing yet: `World.learn` comes back
     // with the parameters it uses otherwise.
     let index = l.f.calls.len()
-    let result = if signature is .Some(s) { s.result } else { c.word_kind() }
+    // Another caller may have used all of v0 without telling us what arguments the import takes.
+    let result = if signature is .Some(s) { s.result }
+        else if c.style == .Aapcs64 && callee is .Direct(to) && w.is_number_import(to) && w.imports.get_view(to) is .Some(s) && s.result == .Quad { s.result }
+        else { c.word_kind() }
     // Two words of 32 bits are one value if a prototype says so.
     let bits = if c.is_narrow() && ((result.is_float() && !l.taken.is_soft) || (c.bits(result) < 64 && result != .Extended)) { c.word } else { 64 }
     let node = l.f.fresh(ir.Node { op: .Call, bits, a: place, b: ir.NONE, c: ir.NONE, imm: index })
@@ -2456,8 +2497,13 @@ priv fn use_of(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> Use {
     if is_argument { .Argument } else { .Guesses }
 }
 
-/// Whether `n` is what an unknown function left in the register for words, although callers show that it returns a number.
-fn World.is_beside_number(w: World, f: ir.Func, n: ir.Node) -> bool { n.op == .Call && f.calls[n.imm].callee is .Direct(to) && w.is_number_import(to) }
+/// Whether `n` is only left in the register for words beside a number. In particular, passing on
+/// a whole v0 to an unknown function must not convince its producer that it returned x0 instead.
+fn World.is_beside_number(w: World, f: ir.Func, n: ir.Node) -> bool {
+    if n.op != .Call { return false }
+    let .Direct(to) = f.calls[n.imm].callee else { return false }
+    w.is_number_import(to) || (w.convention.style == .Aapcs64 && w.signature(to) is .Some(s) && s.result == .Quad)
+}
 
 /// Whether `n` is a number that a function is known to return.
 fn World.is_float_result(w: World, f: ir.Func, n: ir.Node) -> bool {
