@@ -46,8 +46,8 @@ ELF files need no section headers (`elf/outline`).
 Use `signatures` and `structs` with a function name to see what was recovered for that
 function. `structs` without a name also lists unreferenced source records. Fixed accesses
 at compatible offsets can establish an inferred prefix, not a complete size or original
-member names. `gap_` bytes are unknown. Indexed arrays and conflicting accesses are not
-evidence of a record. These are reading aids, not a promise of recompilation on new targets.
+member names. `gap_` bytes are unknown. Indexed arrays, places in a row of one width and
+conflicting accesses are not evidence of a record. These are reading aids, not a promise of recompilation on new targets.
 
 On PE files, `funcs`, `disasm`, `signatures`, `structs`, `ir` and `decompile` look for
 the CodeView file name and then `IMAGE.pdb` alongside `IMAGE.exe` or `IMAGE.dll`. The
@@ -880,6 +880,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   it also gets what has no port, like the address of a variable, it can be for a counter, and takes none. A
   field adds nothing to the record of a parameter, and says nothing if it goes to parameters with different records:
   the types of a union often start with the same fields (`Shapes.connect_fields`).
+- Code that has an array mostly looks at its elements from the first one on and without a gap. So in one function, places
+  of one width further behind or with a gap make a record (`is_apart`). In Lua, SQLite and zlib, 20 of 8,205 such
+  parameters lead to a number, a text or an array. But in eleven programs with more arithmetic, like cglm and libjpeg,
+  260 of 1,620 lead to numbers. So numbers from the first place on stay an array. That gives back all 164 that were right
+  before, and costs 271 of 3,358 structures in the first three and 48 of 1,350 in the others. Bytes, an array of texts
+  like `argv` and a pointer that moves (`moving_values`) make no record either, nor do such places between functions:
+  they never clash, so what gets different things would look like one. `fragments` leaves all of these records out,
+  since each access has a cast there.
 - Records and other pointer types spread across calls in two steps: `emit/propagate` finds out which parameters and
   results are the same record, and `emit/prototypes` everything else. In a declaration, a structure of the C library
   goes before a record, and that before an element type.
