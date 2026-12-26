@@ -68,6 +68,8 @@ pub struct Type {
     pub size: u64
     pub name: str
     pub record: u64
+    /// A tag needed for the declarator but not a layout at this address (e.g. `struct T **`).
+    indirect: u64 = 0
     /// The class and size of what an array has several of, or of what a pointer points to if C can count in it.
     pub element: Option<(Kind, u64)> = .None
 }
@@ -76,6 +78,10 @@ pub struct Type {
 pub enum Kind { Void, Int, Uint, Float, Pointer, Record, Other }
 
 pub fn Info.provenance(info: Info) -> str { if info.from_pdb { "PDB" } else { "DWARF" } }
+
+pub fn Type.definition(t: Type) -> u64 { if t.record == 0 { t.indirect } else { t.record } }
+
+pub fn Type.is_text(t: Type) -> bool { t.kind == .Pointer && (t.name == "char *" || t.name == "const char *") }
 
 /// The `element` of a pointer that is `pointers` steps away from a `t`, on a machine whose addresses have `word` bytes.
 /// How large a record is belongs to the record.
@@ -132,15 +138,19 @@ priv fn identifier(name: str) -> bool {
     true
 }
 
+priv fn encoding_kind(encoding: u64) -> Option<Kind> {
+    match encoding {
+        0x05 | 0x06 => .Some(.Int)
+        0x02 | 0x07 | 0x08 => .Some(.Uint)
+        0x04 => .Some(.Float)
+        _ => .None
+    }
+}
+
 priv fn primitive(e: Entry) -> Option<Type> {
     // GCC and Clang spell the same C type in different orders. Don't just use
     // width: long and long long can have identical size and encoding.
-    let kind: Kind = match e.encoding {
-        0x05 | 0x06 => .Int
-        0x02 | 0x07 | 0x08 => .Uint
-        0x04 => .Float
-        _ => return .None
-    }
+    let kind = encoding_kind(e.encoding)?
     let name = match e.name {
         "_Bool" | "bool" if e.encoding == 2 && e.size == 1 => "_Bool"
         "char" if (e.encoding == 6 || e.encoding == 8) && e.size == 1 => "char"
@@ -180,6 +190,26 @@ priv fn Unit.find(u: Unit, id: u64, mut why: Skipped) -> Option<u64> {
     found
 }
 
+/// DW_AT_encoding can be on the enumeration, on its base type, or on both.
+priv fn Unit.enum_kind(u: Unit, e: Entry, mut why: Skipped) -> Option<Kind> {
+    let encoding = e.encoding
+    if e.target != 0 {
+        let id = e.target
+        for depth in 0..64 {
+            let base = u.entries[u.find(id, mut why)?]
+            if base.tag == 0x24 {
+                if base.size != e.size || (encoding != 0 && encoding_kind(encoding) != encoding_kind(base.encoding)) { return .None }
+                encoding = base.encoding
+                break
+            }
+            if depth == 63 || base.tag != 0x16 { return .None }
+            id = base.target
+        }
+    }
+    let kind = encoding_kind(encoding)?
+    if kind == .Float { .None } else { .Some(kind) }
+}
+
 /// Resolve the spelling without descending into a record's fields. The walk is
 /// bounded even for a cycle of typedefs, qualifiers or pointer DIEs.
 priv fn Unit.resolve(u: Unit, target: u64, field: bool, mut why: Skipped) -> Option<Type> {
@@ -198,11 +228,10 @@ priv fn Unit.resolve(u: Unit, target: u64, field: bool, mut why: Skipped) -> Opt
             0x01 if field && pointers == 1 => {
                 let array = u.array_field(index, mut why)?
                 let at = (try array.name.find("[")).ok()?
-                return .Some(Type { kind: .Pointer, name: "${array.name[..at]} (*)${array.name[at..]}", size: u.address_size, record: 0 })
+                return .Some(Type { kind: .Pointer, name: "${array.name[..at]} (*)${array.name[at..]}", size: u.address_size, record: 0, indirect: array.record })
             }
             0x04 if identifier(e.name) && (e.size == 1 || e.size == 2 || e.size == 4 || e.size == 8) => {
-                let unsigned = if u.indices.get_cloned(e.target) is .Some(base) { u.entries[base].encoding == 7 } else { e.encoding == 7 }
-                t = Type { kind: if unsigned { .Uint } else { .Int }, name: "enum ${e.name}", size: e.size, record: 0 }
+                t = Type { kind: u.enum_kind(e, mut why)?, name: "enum ${e.name}", size: e.size, record: 0 }
                 break
             }
             0x01 if field && pointers == 0 => return u.array_field(index, mut why)
@@ -237,7 +266,7 @@ priv fn Unit.resolve(u: Unit, target: u64, field: bool, mut why: Skipped) -> Opt
             t.name.push("*")
             if k + 1 < pointers && constant & (1u64 << (pointers - k - 1)) != 0 { t.name.push(" const ") }
         }
-        if pointers > 1 { t.record = 0 }
+        if pointers > 1 { t.indirect = t.record; t.record = 0 }
     }
     .Some(t)
 }
@@ -308,19 +337,32 @@ priv fn Unit.signature(u: Unit, i: u64, mut work: u64, mut why: Skipped) -> Opti
     .Some(Function { name: e.name.clone(), result, params, variadic })
 }
 
-priv fn same_prototype(a: Function, b: Function) -> bool {
-    if a.result != b.result || a.variadic != b.variadic || a.params.len() != b.params.len() { return false }
+/// Imports use the calling convention, not a particular unit's spelling or DIE offsets.
+priv fn Info.same_argument(info: Info, a: Type, b: Type, mut work: u64) -> bool {
+    if a.kind != b.kind || a.size != b.size { return false }
+    match a.kind {
+        .Pointer => a.is_text() == b.is_text()
+        .Record | .Other => a.name == b.name && a.element == b.element && same_layout(info.records, a.record, b.record, mut work)
+        _ => true
+    }
+}
+
+priv fn Info.same_prototype(info: Info, a: Function, b: Function, mut work: u64) -> bool {
+    if a.variadic != b.variadic || a.params.len() != b.params.len() || !info.same_argument(a.result, b.result, mut work) { return false }
     for i in 0..a.params.len() {
-        if a.params[i].type_ != b.params[i].type_ { return false }
+        if !info.same_argument(a.params[i].type_, b.params[i].type_, mut work) { return false }
     }
     true
 }
 
 fn Unit.collect(u: Unit, thumb: bool, is_code: u64 -> bool, mut out: Info, mut conflicts: Set<str>, mut work: u64) {
+    // A declaration can refer forward to a record, including one passed by value.
+    for i in 0..u.entries.len() {
+        if u.entries[i].tag == 0x13 && u.record(i) is .Some(record) { out.records.insert(u.entries[i].id, record) }
+    }
     let why: Skipped = .Types
     for i in 0..u.entries.len() {
         let e = u.entries[i]
-        if e.tag == 0x13 && u.record(i) is .Some(record) { out.records.insert(e.id, record) }
         if e.tag != 0x2e { continue }
         if e.declaration {
             // `f()` is not `f(void)`. Require an explicit prototype even when
@@ -328,7 +370,7 @@ fn Unit.collect(u: Unit, thumb: bool, is_code: u64 -> bool, mut out: Info, mut c
             if !e.prototyped || e.has_location || e.has_linkage_name || e.origin != 0 || conflicts.contains(e.name) { continue }
             let .Some(f) = u.signature(i, mut work, mut why) else { continue }
             if out.declarations.get_view(e.name) is .Some(old) {
-                if same_prototype(old, f) { continue }
+                if out.same_prototype(old, f, mut work) { continue }
             } else {
                 out.declarations.insert(e.name.clone(), f)
                 continue
