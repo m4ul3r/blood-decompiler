@@ -810,6 +810,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the callers show (`World.note_arguments`), if they set a later one. That one has to be for the call: GCC knows which
   registers a function in the same file leaves alone, and keeps its own values there. If the caller reads such a register again
   before it writes it, it says nothing (`ir.Call.keeps`).
+- A function that only jumps to one with a list hands on the stack it was called with, and nothing in it shows how much. So
+  `lift/list_reads.blood` goes through the callee with the numbers that the jump leaves in the registers and counts what it
+  reads above the stack pointer. Numbers count as known only if nothing else can change them: constants, constant memory, and
+  what the callee itself stored where nobody else has the address. For anything else it goes both ways, and what it has seen
+  until it gives up is never the answer. Then a constant text for the last named argument bounds the list, unless more was
+  read than that allows and nothing there looks for `%`. If there is no such text either, the function gets a note.
 - Where a function hands on its last named argument together with that list, the former counts as a format, but only if the
   function that gets them can read one (`World.reads_format`): it compares a character with `%` or has one looked for, or it
   hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
@@ -1086,9 +1092,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   functions can show that they pass a number instead if one caller supplies it, the others leave it in the same
   register and the last one reads it. A query by name checks up to four more callers, each at most 8,192 bytes.
   When a pointer to a pair of `long` fields becomes two words, the loads of consecutive fields must agree with
-  the words that the callee uses. That only works for a callee that just calculates: one that loads, stores, calls
-  or hands the pointer on, has a `double` beside it, or gets a structure whose fields a caller has in registers
-  still shows the pointer, without a note. A `double` replacing an unused `float` in the same register needs a
+  the words that the callee uses. Unrelated memory accesses and calls with declared integer parameters are
+  fine, and so is a field as an index into an array of larger elements. If either word is a part of an address
+  otherwise, or the callee calls an unknown function, keep the pointer.
+  A `double` beside the record or a caller with the fields already in registers can still leave a wrong pointer
+  without a note. A `double` replacing an unused `float` in the same register needs a
   caller that has set the whole number and a calculation with it in the callee; the pointer itself is no longer
   passed, so where it is says nothing. If the callers cannot all be seen or the two numbers have the same width,
   the output can still silently use the pointer.
@@ -1196,6 +1204,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On ARM64, `x8 = sp` can be a temporary for the ninth number or the address of a result: a read of another
   unwritten field in the same block counts for a result, but a copy to the stack does not, and a read after
   another call, in another block, of just the first field, or of a word also written later can still be missed.
+- A function can also leave `x8` as it found it, and then nothing shows that a call gets it. If the function reads a word of its
+  own result afterwards that it has not written, the call has (`Lifter.find_filled_place`).
+- Mostly there is not even that: `struct s f(long a, long b) { return g(b, a); }` has the same code as one that returns a
+  number. In a unit, the call gets `x8` anyway if nothing shows a number: neither what `f` does with it, nor what callers do
+  with the result of `f` or of `g` (`World.open_places`). There is no note, since most of those return none. The text needs a
+  variable of the thread for it, which a static program does not have when it starts, so there it is not done.
+  Such a call by name jumps to the name (`HANDS_PLACE`), so what a signal handler leaves in that variable cannot send it elsewhere.
+  A call through a pointer still can be, if the handler calls through one as well. A query by name does not see the callers, so it
+  hands `x8` on in more functions than the whole file does.
 - On i386, `decompile` and `fragments` show a result of 64 bits if something goes to `edx` right before a return, or if
   callers use what is there (`World.has_second`). The first does not count if a return certainly finds nothing there, or
   what a function leaves for which that is known. Callers are only wrong if no return finds anything, since a word of a
