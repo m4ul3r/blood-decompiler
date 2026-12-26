@@ -3,7 +3,7 @@ namespace lift
 
 /// How many words this block has put on the stack as arguments for the call at `addr`, which is made with the stack
 /// pointer at `sp`.
-priv fn Lifter.words_at(mut l: Lifter, addr: u64, sp: u32) -> u64 {
+priv fn Lifter.words_at(mut l: Lifter, w: World, addr: u64, sp: u32) -> u64 {
     let arrays: Set<u32> = Set.new()
     for a in l.arrays { arrays.insert(l.f.resolve(a)) }
     let .Some(start) = stack_place(l.convention, l.f, arrays, sp) else { return 0 }
@@ -63,8 +63,33 @@ priv fn Lifter.words_at(mut l: Lifter, addr: u64, sp: u32) -> u64 {
         let size = l.outgoing.written.get_cloned((addr, at)) ?? (l.outgoing.words.get_cloned((l.block, at)) ?? 1)
         count += c.stack_words(size * 8)
     }
-    // Pushing whatever is in some register is a short way to align the stack.
-    if count == 1 && computed == 0 { l.lone_push = !l.idle.contains(start); 0 } else { count }
+    if count != 1 || computed > 0 || (!l.pushes.contains(start) && l.fills_registers(w, last)) { return count }
+    // Pushing whatever is in some register is a short way to align the stack. And without optimization, Clang stores a parameter that it
+    // does not need in the same place as an argument.
+    l.lone_push = !l.idle.contains(start)
+    0
+}
+
+/// Whether the name of a C++ function says that its parameters do not fit into the registers for words.
+priv fn is_long(c: abi.Convention, name: str) -> bool { (abi.words_by_name(name, c.style == .Windows) ?? 0) > c.int_count }
+
+/// Whether the name of `callee`, or of the function at `addr`, which jumps to it, says that there are more parameters than registers.
+priv fn World.names_more_words(w: World, addr: u64, callee: ir.Callee) -> bool {
+    let c = w.convention
+    if w.image.symbol_at(addr) is .Some(s) && is_long(c, s.name) { return true }
+    let .Direct(to) = callee else { return false }
+    (w.image.extern_at(to) is .Some(e) && is_long(c, e.name)) || (w.image.symbol_at(to) is .Some(s) && is_long(c, s.name))
+}
+
+/// Whether all registers for arguments are in use for a call that also gets `word`, a parameter of this function, on the stack: the code
+/// has set the last one, it is the parameter that goes on, or the callers of this function have put something there.
+priv fn Lifter.fills_registers(mut l: Lifter, w: World, word: u32) -> bool {
+    let c = l.convention
+    if c.int_count == 0 || word == ir.NONE { return true }
+    let register = c.ints[c.int_count - 1]
+    let last = l.read(register)
+    let n = l.f.node(last)
+    n.op != .Input || n.imm != register.to_u64() || l.f.bare(word) == l.f.bare(last) || (w.given.get_cloned(l.f.blocks[0].addr) ?? 0) >= c.int_count
 }
 
 /// Whether what the function has written at `at` can still be for the call at `addr`. On Windows, the words that a call gets
@@ -1659,6 +1684,22 @@ priv fn is_untouched(c: abi.Convention, f: ir.Func, id: u32, k: u64) -> bool {
     k < c.int_count && n.op == .Input && n.imm == c.ints[k].to_u64()
 }
 
+/// A wrapper with no known callers can pass on stack words without reading them. For an import this only qualifies
+/// an existing note about registers. For a local list, look for a register argument handed on right up to the stack.
+fn Lifter.may_forward_stack(l: Lifter, w: World, g: cfg.Graph) -> bool {
+    let c = l.convention
+    if c.style != .SystemV && c.style != .Aapcs64 && c.style != .Aapcs32 { return false }
+    if !is_only_jump(g) || l.f.calls.len() != 1 || l.tops.len() != 1 || frame_offset(l.f, l.tops[0].1) != .Some(c.stack_start) { return false }
+    if w.callers.contains(g.entry) || l.own_words > 0 || (w.declared.get_view(g.entry) is .Some(s) && !s.open) { return false }
+    let call: view ir.Call = l.f.calls[0]
+    let .Direct(to) = call.callee else { return false }
+    let .Some(s) = w.signature(to) else { return w.image.extern_at(to).is_some() }
+    let last = c.int_count - 1
+    s.open && s.format == 0 && !s.forwards_rest && call.on_stack.is_empty() && call.args.len() == c.int_count
+        && s.named_words(c) + s.reads <= last && is_untouched(c, l.f, call.args[last], last)
+        && w.reads_list_stack(w.code_behind(to))
+}
+
 /// Whether the second result of a call that `n` stands for is known to exist.
 fn World.returns_pair(w: World, f: ir.Func, n: ir.Node) -> bool {
     f.calls[n.call_index()].callee is .Direct(to) && w.signature(to) is .Some(s) && s.pair && !s.result.is_float()
@@ -1980,12 +2021,25 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
         if is_wanted { place = l.read(r) }
     }
     if tail && call.args.len() >= c.int_count && !(signature is .Some(s) && !s.open) { l.hands_over = true }
+    // What only hands on its arguments finds the ones after the registers where this function got its own.
+    let hands_on = callee is .Direct(to) && w.hands_over.contains(to) && !w.is_foreign(to)
+    // Unless callers show them all, there can be more than this function looks at. Few functions have any, though, so something has to
+    // speak for it. What only looks like a word for one call of the callee is missing at others, and if this one passes as many as
+    // they do, nothing is open.
+    let is_open = tail && c.int_count == 4 && (signature is .None || hands_on) && call.args.len() >= c.int_count && !w.given.contains(l.f.blocks[0].addr)
+    let shown = if callee is .Direct(to) && !w.wordless.contains(to) { w.called_with.get_cloned(to) ?? 0 } else { 0 }
+    let passed = if call.on_stack.len() > 0 { call.on_stack.len() } else if call.args.len() > c.int_count { call.args.len() - c.int_count } else { 0 }
+    let is_settled = shown > 0 && passed >= shown
+    if is_open && callee is .Direct(to) { l.open_jumps.push(to) }
+    if is_open && !is_settled && (handed > 0 || !call.on_stack.is_empty() || shown > 0 || w.names_more_words(l.f.blocks[0].addr, callee)) { l.hidden_words.push(addr) }
     let unread = l.unread
     l.lone_push = false
-    call.words = l.words_at(addr, sp)
+    call.words = l.words_at(w, addr, sp)
+    if c.int_count == 4 && !tail && !l.lone_push { call.has_words = .Some(call.words > 0) }
     // It could also be the first argument after the registers, and this callee would only hand that on.
     if l.lone_push && callee is .Direct(to) && w.hands_over.contains(to) && !w.words.contains(to) && signature is .Some(s) && !s.open && w.convention.fits_registers(s) { l.lost_arguments.push(addr) }
     // A jump leaves the words where they are. What returns a `long double` often takes one, too, and always from there.
+    if tail && c.style == .Windows && hands_on && handed > call.words { call.words = handed }
     if tail && c.style == .SystemV && handed > call.words && (l.left_on_stack(addr) > 0 || (signature is .Some(s) && s.result == .Extended)) { call.words = handed }
     l.unread = unread
     // A function that is still being analyzed passes itself nothing yet: `World.learn` comes back
