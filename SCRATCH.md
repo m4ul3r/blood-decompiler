@@ -826,13 +826,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Whoever uses a word also uses what others returned for it, so that goes down the chain (`World.pass_use`), up to a
   function that has made a number itself. It does not settle that a function has a word: on ARM, what a call leaves in
   `r0` is also where the next one finds its first argument (`World.shown_words`).
-- None of this applies to 32-bit ARM yet (`tells_leftovers`). Only its instructions with a condition go by `Lifter.chosen`,
-  too, which writes a few choices in another way that means the same. A word that is still in `r0` when the next call
-  comes counts as a sure use there and beats a number for good, and `s0` is a register of its own, in which any call can
-  have left something. With these rules, more functions were right, but some that were right before became an `int32_t`,
-  such as `float r = gi ? -y : ef(y); gf = y * 2; return r;` with `-marm -Os`.
+- That one says nothing by itself (`World.lies_there`), unless the callee does more with it than to leave it there for yet
+  another call (`Finished.reads_first`), or nobody knows the callee and the code has put a word into another register for
+  it. The other way round, a number that another call left, or that went to memory, is no argument if the code has put words
+  in place for the call (`CallFacts.was_there`). Without both, a `float` or an `int` far away changes with every call that
+  hands its registers on.
+- A function of another file returns a word if a caller looks at one and none calculates with a number, and the other way
+  round (`World.is_word_import`, `World.is_number_import`). On x86-64, a structure can have both.
+- On 32-bit ARM, an instruction with a condition leaves something on one way only if its block ends with a branch on the same
+  condition (`Lifter.chosen` for the value, `Trail.only_to` for whether it is there for a return).
 - A number that is only handed on is as wide as what callers want of the function that does so. The register alone says
-  64 bits, and one such claim makes a `double` of every `float` further down (`World.note_results`).
+  64 bits, and one such claim makes a `double` of every `float` further down (`World.note_results`). Whoever calculates with
+  the lower half alone wants a `float`, also if the upper one stays where the next call may look.
 - `xor eax,eax` before the return can be `return 0`, but compilers also clear the registers that were in use if they are
   asked to (`-fzero-call-used-regs=used`). Next to a number that a call left, nothing in the function tells the two apart.
   Next to a value that is there for nothing but the return, a jump to a function that never returns says nothing about
@@ -930,11 +935,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 
 ## Known gaps
 
-- Results that are only left over still count as arguments of the next call, on every machine where both are in the same
-  register, and that decides what the first function returns. With `h` handing its registers on to an unknown function,
-  `float f(void) { ev(gi); return gf + 1; }` and `float g(int a) { float r = f(); h(); return r; }` give a `void *f` for
-  ARM64 with `-O1`. The other way round, `int e(int a) { d(); int r = ei(a); gi = 2; return r; }` is a `double` if `d`
-  returns one, on x86-64 as well: that number seems to go to `ei`, so `ei` seems to return one.
+- A number that a call left still counts as an argument of the next one if only some of the ways there put a word in place:
+  `int e(int a) { if (gi) d(); int r = ei(a); gi = 2; return r; }` is a `double` for x86-64 with `-O2` if `d` returns one.
 - Files without section headers: a static program has no dynamic table, so its stubs for functions that it picks when it
   starts have no names. If such a file has constants in the same segment as its code and no `.fini` of the linker before
   them, they count as code. `.gcc_except_table` and `.ARM.extab` count as constants of the program.
