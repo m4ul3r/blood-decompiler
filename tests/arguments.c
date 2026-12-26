@@ -141,3 +141,10 @@ KEEP double (*volatile to_pair)(int, double, double, double, double, double, dou
 KEEP double pass_numbers(int x, int y) { struct four_numbers s = {x, y, 1.5, x}; return to_numbers(x, y, 2.5, x, y, 3.5, s); }
 //@ f64 pass_pair i32 i32
 KEEP double pass_pair(int x, int y) { struct two_numbers s = {y, 1.5}; return to_pair(x, y, 2.5, x, y, 3.5, x, 4.5, s, y); }
+
+// GCC copies this to the stack through a register if it does not optimize.
+struct __attribute__((aligned(16))) three_words { long a, b, c; };
+KEEP long takes_aligned(int n, struct three_words s) { return s.a * 100 + s.b * 10 + s.c + n; }
+KEEP long (*volatile to_aligned)(int, struct three_words) = takes_aligned;
+//@ i64 pass_aligned i64 i32
+KEEP long pass_aligned(long x, int n) { struct three_words s = {x, 5, n}; return to_aligned(n, s) + 1; }
