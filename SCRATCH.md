@@ -352,13 +352,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   words on the stack are all that differs. So a place that the function never reads itself holds an argument as soon as one
   path writes it (`Lifter.is_room`), and what one path puts in a register is one if an argument with a name differs, too
   (`World.differs_by_path`).
-- A call through a variable takes at least what the function takes whose address is in there at the start, or in the first entry of
-  the table (`World.starts_with`). Another one can come later and take more, so a function that only jumps there (`is_only_jump`) has
-  a note if a register is left. If nothing is in there, or only a function that never returns, such a function hands on all it
-  gets, up to the first register that some caller leaves with nothing. `unit` always does that, and also at a jump to a function of
-  another file without a prototype, if there is no other call. Reading has a note for the latter, again only where the function does nothing else: in libssl,
-  15 of those 28 calls did lose an argument, but only 2 of 199 others. Counting what a caller has set in another block as an
-  argument was tried, too, and cost 93 clean functions.
+- A call through a variable takes at least what the function takes whose address is in there at the start, or in the first
+  entry of the table (`World.starts_with`). Another one can come later and take more, so a function that only jumps there
+  (`is_only_jump`) has a note if a register is left. If nothing is in there, or only a function that never returns, such a
+  function hands on all it gets, up to the first register that some caller leaves with nothing. `unit` always does that,
+  and also at a jump to a function of another file without a prototype, if there is no other call. Reading has a note for
+  the latter, again only where the function does nothing else: in libssl, 15 of those 28 calls did lose an argument, but
+  only 2 of 199 others. Counting what a caller has set in another block as an argument was tried, too, and cost 93 clean
+  functions. It may only do so once everything has settled without it (`World.open_jumps`): before all callers are known,
+  that would be all registers, the callers would hand them on as well, and functions that call each other in a circle
+  would keep them for good. In SQLite, five functions had six parameters that way.
 - The function in the variable also says what such a call returns (`World.shape_of`): that a number goes in shows nothing. In
   `[rdi + 0x3000]`, the number is the place of a member, so an address counts only by itself or beside an index, and in a
   section for data. What an earlier call left in a register ends what is handed on (`World.left_over`), with a note. If a
