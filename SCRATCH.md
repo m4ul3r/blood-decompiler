@@ -531,8 +531,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   number at all, so the `switch` stops with `UNMODELLED("goto *")`. If some way has no table, the note says that cases are
   missing (`open_jumps`).
 - A jump through a slice of a table does not end the table for another jump that reads it and others. The rest of its
-  bounded range still counts if it leads to instructions of the same function (`complete_slice`). The size of a named
-  table can show how far to read, but not which indexes occur. Where the range of one part is uncertain, the switch
+  bounded range still counts if it leads to instructions of the same function (`complete_slice`). What `|`, `^` or a factor
+  leave of the bits only says which entries a jump takes, not that a table starts with them (`takes_part`). None starts in the
+  middle of a variable that the file names either, and the table ends with that variable, but the name does not say which indexes
+  occur. No table ends behind its first entry, because no compiler makes one for a single case: that is a jump which leaves this entry out.
+  Without these rules, the jump from the front loses entries, or reads on into the table of another function, and the false ways
+  from there can hide what the other jumps read. Where the range of one part is uncertain, the switch
   checks each index against its own part before using the combined case number. An index
   outside that part stops with `UNMODELLED("goto *")`, not a case of the next table. This also applies where the sign
   bit can survive a mask: a negative index must not go back into the preceding table's cases.

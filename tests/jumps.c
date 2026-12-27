@@ -298,6 +298,26 @@ stop: return sum + 1000;
 fail: return -sum;
 }
 
+// One table for four jumps. The first one takes any entry. The bits of the others only leave some, which start in the middle of it.
+static volatile u32 entry;
+//@ u32 parts_of_a_table u32 u32 u32
+KEEP u32 parts_of_a_table(u32 which, u32 i, u32 x) {
+    static const void *const p[] = { &&p0, &&p1, &&p2, &&p3, &&p4, &&p5, &&p6, &&p7 };
+    entry = i % 8;
+    if ((which & 3) == 0) goto *p[entry];
+    if ((which & 3) == 1) goto *p[(i & 1) | 2];
+    if ((which & 3) == 2) goto *p[4 + ((i & 3) ^ 1)];
+    goto *(p + 8)[(i32)(i | ~3u)];
+p0: return x + 10;
+p1: return x * 11;
+p2: return x ^ 12;
+p3: return 13 - x;
+p4: return x * 14 + i;
+p5: return x * 15 - i;
+p6: return (x + 16) ^ i;
+p7: return x * 17;
+}
+
 // Some rare cases, which GCC moves into a part of its own. The first of them comes after other code there.
 static volatile i32 warnings;
 static __attribute__((noinline, cold)) void note_rare(i32 k) { warnings += k; }
