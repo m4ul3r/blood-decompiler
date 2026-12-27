@@ -78,3 +78,16 @@ int state_loop(int *p, int n) {
     case 8: r += p[1]; s = r & 7; break; default: s = p[2] & 7; }
     return r;
 }
+
+// Clang leaves the entry of the table in the register for the upper half of a result. Far from 0, that is a read in front of the table.
+//@ i32 far_cases i32 i32
+int far_cases(int k, int x) {
+    switch (k & 7 | 0x30000) {
+    case 0x30000: return x * 3; case 0x30001: return x ^ 5; case 0x30002: return x - 7; case 0x30003: return x * 9; case 0x30004: return x + 11; }
+    return x;
+}
+//@ i64 wide_cases i32 i64 i64*
+int64_t wide_cases(int k, int64_t x, const int64_t *p) {
+    switch (k & 7) { case 0: return x * 3; case 1: return k; case 2: return p[k & 3]; case 3: return x >> 9; case 4: return -5; case 5: return x; }
+    return p[1] ^ x;
+}
