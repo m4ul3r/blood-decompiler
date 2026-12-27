@@ -7,12 +7,12 @@
 #define APART __attribute__((noinline))
 
 // One bit of the low byte of a sum that is also used whole.
-//@ i64 bit_of_sum i64 i64 i32
+//@ long bit_of_sum long long i32
 long bit_of_sum(long a, long b, int n) { long d = a - b + (long)n * 16 + 16; if (d & 0x10) return d >> 4; return d + 3; }
-//@ i64 bits_of_sums i64 i64 i64*
+//@ long bits_of_sums long long long*
 long bits_of_sums(long a, long b, long *out) { long s = a * 5 + b; long t = s - a + 7; out[0] = s; out[1] = t; return (s & 0x80 ? 3 : 5) + (t & 0x4000 ? 7 : 11) + ((unsigned char)s > (unsigned char)t); }
 // The same where the whole sum goes around a loop: the narrow copy must not move the next value before the last use.
-//@ i64 bytes_of_counter u8* i64
+//@ long bytes_of_counter u8* long
 long bytes_of_counter(unsigned char *out, long from) { long i = from; for (int k = 0; k < 9; k++) { out[k] = (unsigned char)(i * 3 + 1); i = i * 3 + 1; } return i; }
 
 // Arithmetic below `int`, where only the last result is cut.
@@ -20,18 +20,18 @@ long bytes_of_counter(unsigned char *out, long from) { long i = from; for (int k
 int small_sums(int a, int b, int c) { signed char x = (signed char)(a * 16 + b - c + 16); short y = (short)(x * 300 - (short)b * 7 + c); unsigned char z = (unsigned char)(~(y ^ a) | (b & 0x55)); return x + (y >> 2) + z / 3 + ((signed char)(a + b) < (signed char)(c - 1)) + ((unsigned short)(a - b) > 40000); }
 //@ i32 small_products i32 i32 i32
 int small_products(int a, int b, int c) { unsigned short p = (unsigned short)((unsigned short)(a * b) * (unsigned short)(b * c + 1)); signed char q = (signed char)((signed char)(a + c) * (signed char)(b - 3)); return p % 1000 + (q << 3) + (unsigned char)(-(signed char)(p + q)); }
-//@ i64 small_stores u8* i32 i32
+//@ long small_stores u8* i32 i32
 long small_stores(unsigned char *out, int a, int b) { out[0] = (unsigned char)(a + b * 3 - 1); out[1] = (unsigned char)((a ^ b) + (a >> 3)); ((short *)out)[2] = (short)(a * b - 77); return (signed char)out[0] + ((short *)out)[2]; }
 
 // The cut sum where C would look above its type: an index, the count of a shift, a number with a point, a division.
-//@ i64 sums_in_use i64 i64 i32
+//@ long sums_in_use long long i32
 long sums_in_use(long a, long b, int c) {
     static const short table[256] = { 5, -9, 300, 77, [100] = 41, [200] = -3000, [255] = 12 };
     unsigned char at = (unsigned char)((a + b) * 3 - c); signed char by = (signed char)((a ^ b) + c); short part = (short)(a * b * c + 9);
     return table[at] + (c << (by & 31)) + (long)((double)part * 0.5) + part / 7 + (by >> 3) + (at < part) + -by;
 }
 // The whole sum is on another path than the cut, and memory changes between the two.
-//@ i64 sums_apart i64* i64 i32
+//@ long sums_apart long* long i32
 long sums_apart(long *p, long a, int c) {
     long r = 0, first = p[0];
     if (c & 1) { p[0] = a + 5; r = (signed char)(first * 5 + a - p[1]) >> 1; } else { r = first * 5 + a - p[1]; p[1] = r; }
@@ -47,7 +47,7 @@ unsigned cut_in_loop(unsigned seed, unsigned key, unsigned char *p) {
     do { seed = seed * 1103515245 + 12345; c = p[seed >> 28]; p[seed >> 28] = c ^ i; i--; } while (i != (unsigned char)sum);
     return c;
 }
-//@ i32 cut_of_memory i64 i64 u8*
+//@ i32 cut_of_memory long long u8*
 int cut_of_memory(long x, long y, unsigned char *p) {
     long whole = p[0] * y + x * 3; int n = 0, s = 0;
     *(long *)(p + 16) = whole;
@@ -57,13 +57,15 @@ int cut_of_memory(long x, long y, unsigned char *p) {
 
 // Arguments that the declaration of the callee cuts or widens.
 APART int takes_small(short a, unsigned char b, int c) { return a * 3 + b - c; }
-//@ i32 cut_arguments i64 i64 i64
+//@ i32 cut_arguments long long long
 int cut_arguments(long a, long b, long c) { return takes_small((short)(a + b), (unsigned char)(b * 3), (int)(c >> 4)) + takes_small((short)a, (unsigned char)b, (int)c); }
-//@ u64 turned u64 u64 i32
+#ifdef __SIZEOF_INT128__
+//@ ulong turned ulong ulong i32
 unsigned long turned(unsigned long a, unsigned long b, int n) { long x = (long)(a ^ b); unsigned low = (unsigned)(a + (unsigned long)n); return ((unsigned long)x << 13 | (unsigned long)x >> 51) + (low << 7 | low >> 25) + (unsigned long)(((unsigned __int128)(unsigned long)x * b) >> 64); }
+#endif
 
 // What a format of the C library reads as an `int`, behind the named parameters.
-//@ i32 printed u8* i32 u32 i64 i8
+//@ i32 printed u8* i32 u32 long i8
 int printed(char *out, int a, unsigned b, long c, signed char d) { return snprintf(out, 60, "%d %u %c %x %ld %hd %5d", a, b, (d & 31) + 64, (unsigned)c, c, (short)(a + 1), 77); }
 // The same for a function of the program, of which nothing says what it reads.
 APART long take(const char *format, ...) {
@@ -78,7 +80,7 @@ APART long take(const char *format, ...) {
     va_end(ap);
     return s;
 }
-//@ i64 narrow_rest i32 u32 i64 i8
+//@ long narrow_rest i32 u32 long i8
 long narrow_rest(int a, unsigned b, long c, signed char d) { return take("%d %u %ld %c %x %d", a, b, c, d, (unsigned)c, 77) + take("%ld %d", (long)a, a + (int)c); }
 // This one reads a word for `%d`, as no `printf` does. The caller widens its numbers for it, and an `int` in their
 // place would leave the upper half of the register open.
@@ -88,5 +90,5 @@ APART long take_words(const char *format, ...) {
     va_end(ap);
     return s;
 }
-//@ i64 wide_rest i32 u32 i64
+//@ long wide_rest i32 u32 long
 long wide_rest(int a, unsigned b, long c) { return take_words("%d %d %d %d %d", (long)a, (long)b, c, (long)(a + 1), (long)(unsigned)(c >> 3)); }
