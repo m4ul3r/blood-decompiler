@@ -550,6 +550,7 @@ pub fn prepare(w: lift.World, move fun: elf.Function, move lifted: lift.Lifted, 
     if !hints.extended.is_empty() { hints.drop_unused_registers(w, mut lifted.f) }
     if !w.mode.is_exact() { lifted.f.find_switches() }
     if !w.mode.is_exact() && !is_plain { lifted.f.restore_labels() }
+    if w.image.machine == .Arm32 && !w.image.relocations.threads.is_empty() { select_thread_slots(w, mut lifted.f) }
     lifted.f.tidy()
     // Diagnose the same walks as a unit, before readable output moves a
     // loop test to the top or replaces it by a different counter.
@@ -661,12 +662,107 @@ priv fn extra_variables(f: ir.Func, plan: Plan, s: abi.Signature) -> Vec<u64> {
     vars
 }
 
+/// The two paths of a conditional choice. For a phi, require both
+/// incoming edges to be the arms of one branch, in their actual order.
+priv fn thread_paths(f: ir.Func, id: u32) -> Option<(u32, u32, u32)> {
+    let n = f.node(id)
+    if n.op == .Select { return .Some((f.resolve(n.a), n.b, n.c)) }
+    if n.op != .Phi { return .None }
+    let phi: view ir.Phi = f.phis[n.imm]
+    let preds: view Vec<u32> = f.blocks[phi.block].preds
+    if preds.len() != 2 || phi.args.len() != 2 { return .None }
+    let left: view ir.Block = f.blocks[preds[0]]
+    let right: view ir.Block = f.blocks[preds[1]]
+    if left.preds.len() != 1 || right.preds.len() != 1 || left.preds[0] != right.preds[0] { return .None }
+    let .Branch { cond, yes, no } = f.blocks[left.preds[0]].end else { return .None }
+    if yes == preds[0] && no == preds[1] { return .Some((f.resolve(cond), phi.args[0], phi.args[1])) }
+    if yes == preds[1] && no == preds[0] { return .Some((f.resolve(cond), phi.args[1], phi.args[0])) }
+    .None
+}
+
+/// The other spelling of `!(x < n)` is `n-1 < x`. The two comparisons
+/// must use the same signedness, and there must be a predecessor of n.
+priv fn adjacent_limits(f: ir.Func, a: ir.Node, b: ir.Node) -> bool {
+    if a.op != b.op || (a.op != .Slt && a.op != .Ult) || f.resolve(a.a) != f.resolve(b.b) { return false }
+    let .Some(upper) = f.as_const(a.b) else { return false }
+    let .Some(lower) = f.as_const(b.a) else { return false }
+    let bits = f.node(a.a).bits
+    if a.op == .Ult { return upper > 0 && lower == upper - 1 }
+    let high = ir.signed(upper, bits)
+    high > std.i64.MIN && ir.signed(lower, bits) == high - 1
+}
+
+/// GCC can choose the displacement first, then add a different PC on
+/// each path. Use only the displacement selected by that same condition.
+priv fn thread_arm(f: ir.Func, id: u32, cond: u32, taken: bool) -> Option<u64> {
+    if f.as_fixed(id) is .Some(at) { return .Some(at) }
+    let sum = f.node(id)
+    if sum.op != .Add { return .None }
+    let (base, offset) = if f.as_fixed(sum.a).is_some() { (sum.a, sum.b) } else { (sum.b, sum.a) }
+    let (other, yes, no) = thread_paths(f, offset)?
+    if other != cond && !f.is_opposite(other, cond) && !adjacent_limits(f, f.node(other), f.node(cond)) && !adjacent_limits(f, f.node(cond), f.node(other)) { return .None }
+    let delta = f.as_fixed(if taken == (cond == other) { yes } else { no })?
+    .Some((f.as_fixed(base)? + delta) & 0xffff_ffff)
+}
+
+/// Several branches can share the same call. Fold sibling paths from
+/// the leaves up, never guessing an order from the order of the phi.
+priv fn thread_tree(w: lift.World, mut f: ir.Func, phi: u64) -> Option<u32> {
+    let block = f.phis[phi].block
+    let count = f.phis[phi].args.len()
+    if count > 8 || f.blocks[block].preds.len() != count { return .None }
+    let pending: Map<u32, u32> = Map.new()
+    for k in 0..count {
+        let value = f.phis[phi].args[k]
+        let _ = thread_pair(w, f.as_fixed(value)?)?
+        let from = f.blocks[block].preds[k]
+        if !(f.blocks[from].end is .Jump(to) && to == block) { return .None }
+        pending.insert(from, value)
+    }
+    while pending.len() > 1 {
+        let joined = false
+        for from in pending.keys() {
+            if f.blocks[from].preds.len() != 1 { continue }
+            let parent = f.blocks[from].preds[0]
+            let .Branch { cond, yes, no } = f.blocks[parent].end else { continue }
+            if yes == no || !pending.contains(yes) || !pending.contains(no) || pending.contains(parent) { continue }
+            let a = pending.remove(yes)?
+            let b = pending.remove(no)?
+            pending.insert(parent, f.select(cond, a, b))
+            joined = true
+            break
+        }
+        if !joined { return .None }
+    }
+    pending.get_cloned(pending.keys_view()[0])
+}
+
+priv fn select_thread_slots(w: lift.World, mut f: ir.Func) {
+    for k in 0..f.calls.len() {
+        let .Direct(to) = f.calls[k].callee else { continue }
+        if f.calls[k].args.is_empty() || !(w.name_of(to) is .Some(name) && finds_thread_variable(name)) { continue }
+        let arg = f.node(f.calls[k].args[0])
+        if arg.op == .Phi && f.phis[arg.imm].args.len() > 2 {
+            if thread_tree(w, mut f, arg.imm) is .Some(value) { f.calls[k].args[0] = value }
+            continue
+        }
+        let .Some((cond, a, b)) = thread_paths(f, f.calls[k].args[0]) else { continue }
+        let .Some(yes) = thread_arm(f, a, cond, true) else { continue }
+        let .Some(no) = thread_arm(f, b, cond, false) else { continue }
+        if thread_pair(w, yes).is_none() || thread_pair(w, no).is_none() { continue }
+        f.calls[k].args[0] = f.select(cond, f.address(32, yes), f.address(32, no))
+    }
+}
+
 /// Whether the function touches variables of which each thread has its own, at places that only work if
 /// they are the same as before.
 priv fn uses_thread_data(w: lift.World, f: ir.Func, plan: Plan) -> bool {
     if w.image.thread_data is .None { return false }
     if !w.image.is_program {
-        for c in f.calls { if c.callee is .Direct(to) && finds_thread_variable(w.label(to)) && !(c.args.len() > 0 && f.as_fixed(c.args[0]) is .Some(at) && w.image.relocations.threads.contains(at)) { return true } }
+        for c in f.calls {
+            if !(c.callee is .Direct(to) && finds_thread_variable(w.label(to))) { continue }
+            if c.args.is_empty() || !thread_argument(w, f, c.args[0]) { return true }
+        }
         return false
     }
     for i in 0..plan.live.len() { if plan.live[i] && f.nodes[i].op == .Input && f.nodes[i].imm == lift.FS_BASE.to_u64() { return true } }
