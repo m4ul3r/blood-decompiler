@@ -136,8 +136,8 @@ KEEP long before_pointer(const int *p, int k) { const int *q = p + 9; long s = 0
 //@ long wrapping_index i32* u32
 KEEP long wrapping_index(const int *p, u32 k) { u32 at = 4 - (k & 3); return p[(u32)(at - 1)] - p[at + 5] + p[(u64)at * 2]; }
 
-//@ long sign_bits long
-KEEP long sign_bits(long v) { return ((signed char)v >> 7) + ((long)(short)(v >> 8) >> 15) * 3 + ((long)((u64)v << 40) >> 63) * 5; }
+//@ i64 sign_bits i64
+KEEP int64_t sign_bits(int64_t v) { return ((signed char)v >> 7) + ((int64_t)(short)(v >> 8) >> 15) * 3 + ((int64_t)((u64)v << 40) >> 63) * 5; }
 //@ long double_minus i32 long
 KEEP long double_minus(int k, long v) { long t = -(long)(k < 1); return v - -t; }
 
@@ -443,7 +443,6 @@ static KEEP struct number read_number(int k, long a, double d) {
     if (k & 1) { n.u.d = number_of(d); n.kind = 2; } else { n.u.l = integer_of(a); n.kind = 1; }
     return n;
 }
-//@wrong either_number arm32 gcc -O[123s].* #409
 //@ long either_number i32 long f64
 KEEP long either_number(int k, long a, double d) {
     struct number n = read_number(k, a, d);
@@ -554,6 +553,11 @@ KEEP double number_picked(double a, double b) { return picks_number(a > 1) + b; 
 KEEP double numbers_handed_on(double a, double b) { return hands_on_two(b, 0.25) + swaps_two(a, b); }
 //@ f64 number_after_word f64 f64
 KEEP double number_after_word(double a, double b) { return hands_on_later(a, b > 1 ? 3 : 4) + b; }
-//@wrong numbers_handed_on_twice arm32 gcc -O[23].* #409
 //@ f64 numbers_handed_on_twice f64 f64
 KEEP double numbers_handed_on_twice(double a, double b) { return hands_on_twice(b, a) + a; }
+// Through a pointer, a number that is only handed on goes along if the callers have one there. The pointer has no value in the file.
+static KEEP double less_half(double a, double b) { return a - b * 0.5; }
+static double (*volatile less_of)(double, double);
+KEEP double hands_to_pointer(double a, double b) { return less_of(a, b); }
+//@ f64 numbers_to_pointer f64 f64
+KEEP double numbers_to_pointer(double a, double b) { less_of = less_half; if (a * 4 < b) return b; return hands_to_pointer(a, b) * 2; }

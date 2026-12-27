@@ -147,3 +147,16 @@ static long (*volatile with_aligned)(long, long, long, long, long, long, long, _
 //@ long aligned_on_stack long long
 KEEP long aligned_on_stack(long a, long b) { return with_aligned(a, b, 3, 4, 5, 6, a ^ b, (__int128)a * b, b - a) + 1; }
 #endif
+
+// Clang copies these through a register that has the address of their place, which is part of the frame.
+struct six { long v[6]; } __attribute__((aligned(16)));
+static KEEP long takes_six(struct six s, long k, struct six t) { return s.v[0] + s.v[1] * 3 + s.v[5] * 5 + k * 7 + t.v[0] * 11 + t.v[4] * 13; }
+static long (*volatile with_six)(struct six, long, struct six) = takes_six;
+//@wrong six_by_value arm32 clang -O[23].* #459
+//@ long six_by_value long* long
+KEEP long six_by_value(const long *p, long a) {
+    struct six s, t;
+    for (int i = 0; i < 6; i++) { s.v[i] = p[i] ^ a; t.v[i] = p[i] + i; }
+    long first = with_six(s, a, t);
+    return first ^ with_six(t, first, s);
+}

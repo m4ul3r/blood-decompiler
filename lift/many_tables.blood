@@ -1,0 +1,727 @@
+/// Jumps that read more than one table: compilers let every `goto *` of a function end in the same jump. Each way there has an
+/// entry of its own table, or a fixed address.
+namespace lift
+
+/// One way through a value that depends on where the function comes from: which argument of the phi or of the choice `node`. All
+/// phis of a block go the same way, as do choices that test the same value, but only
+/// in the same evaluation. `before` identifies the turn through which this value came.
+@derive(Copy, Eq, Hash)
+priv struct Turn { node: u32, arm: u64, before: u64 }
+
+/// What a jump goes to on some of the ways to it: a table, here without its index, or one place, with no width.
+@derive(Copy, Eq)
+pub struct JumpPart {
+    pub table: JumpTable
+    /// The index of the first entry, and how many there are.
+    pub low: i64
+    pub count: u64
+    /// What the numbers of the cases are more than the indexes, so that no two parts have the same.
+    pub shift: u64
+    /// The index could leave this part and land in the cases of another.
+    pub incomplete: bool = false
+}
+
+/// How a way gets to a jump: with an entry of this table. `block` and `index` say where the index comes from on this way, if that
+/// is closer than what the code computes with it.
+@derive(Copy)
+priv struct JumpWay {
+    table: JumpTable
+    from: u32
+    block: u32
+    index: u32
+    /// Width before a zero extension over the phi that supplied `index`.
+    zero_bits: u8 = 0
+    /// One past the mask if this way chooses it. A full halfword is no limit, as in `Bounds.of`.
+    limit: u16 = 0
+}
+
+/// The ways to a jump, or whether there is one that has no table and no address.
+priv struct JumpWays { ways: Vec<JumpWay>, is_open: bool }
+
+/// A number for the cases. `index` has to be added to `rest` if it is not `ir.NONE`. `depth` turns lead there.
+@derive(Copy)
+priv struct CaseNumber {
+    index: u32
+    depth: u64
+    rest: u32
+    /// When the index is shared, choose its bounds with the shift, not before the index exists.
+    low: u32 = ir.NONE
+    count: u32 = ir.NONE
+}
+
+/// What `case_number` goes by.
+pub struct Numbering {
+    /// See `Jumps.parts`. Without any, there is one table, and the first way tells which.
+    pub parts: Vec<JumpPart>
+    /// A value outside all cases for indexes outside their own part, or NONE if all are in bounds.
+    pub outside: u32 = ir.NONE
+    /// The number that goes with each phi for a target.
+    pub made: Map<u32, u32> = Map.new()
+    /// A scaled index can merge independently of the table that it indexes.
+    pub indexes: Map<u32, u32> = Map.new()
+    /// How many ways may still be looked at.
+    pub left: u64 = MOST_WAYS
+}
+
+/// How many turns there can be between a jump and its table.
+priv const MOST_TURNS: u64 = 8
+/// How many ways to a jump are looked at.
+priv const MOST_WAYS: u64 = 4096
+/// How many tables and places a jump can have.
+priv const MOST_PARTS: u64 = 64
+
+/// Whether the entries are the same. How the code marks an address does not matter.
+pub fn JumpTable.is_same(t: JumpTable, o: JumpTable) -> bool {
+    JumpTable { is_marked: false, is_assumed: false, ..t.layout() } == JumpTable { is_marked: false, is_assumed: false, ..o.layout() }
+}
+
+/// Whether it is the address that some way has, not one that a table has.
+pub fn JumpTable.is_place(t: JumpTable) -> bool { t.width == 0 && !t.code }
+
+/// What `id` is on the way that `turns` describe, from the one after the first `depth` on. Each of them counts only once: what
+/// a phi leads to has the values from before.
+pub fn ir.Func.taken(f: ir.Func, turns: Vec<Turn>, mut depth: u64, id: u32) -> u32 {
+    let at = f.resolve(id)
+    for k in depth..turns.len() {
+        let t = turns[k]
+        // A turn reached through the loop header describes the preceding iteration.
+        if t.before != depth { continue }
+        let n = f.nodes[at]
+        let turn = f.nodes[t.node]
+        if n.op == .Phi && turn.op == .Phi && f.phis[n.imm].block == f.phis[turn.imm].block {
+            at = f.resolve(f.phis[n.imm].args[t.arm])
+        } else if n.op == .Select && turn.op == .Select && f.resolve(n.a) == f.resolve(turn.a) {
+            at = f.resolve(if t.arm == 0 { n.b } else { n.c })
+        } else { continue }
+        depth = k + 1
+    }
+    at
+}
+
+/// The same for something that does not lead to the index.
+pub fn ir.Func.along(f: ir.Func, turns: Vec<Turn>, depth: u64, id: u32) -> u32 {
+    let own = depth
+    f.taken(turns, mut own, id)
+}
+
+pub fn ir.Func.fixed_on(f: ir.Func, turns: Vec<Turn>, depth: u64, id: u32) -> Option<u64> { f.kept_fixed(f.along(turns, depth, id)) }
+
+/// The values that the phi or the choice `at` can have.
+pub fn ir.Func.arms(f: ir.Func, at: u32) -> Vec<u32> {
+    let n = f.nodes[at]
+    if n.op == .Phi { f.phis[n.imm].args.clone() } else { [n.b, n.c] }
+}
+
+/// Which values of `at` say something. One that is the phi itself does not: a jump straight back to its own block leaves it as it is.
+priv fn ir.Func.new_arms(f: ir.Func, at: u32) -> Vec<u64> {
+    let arms = f.arms(at)
+    [k for k in 0..arms.len() if f.resolve(arms[k]) != at]
+}
+
+/// What a way that ends in `target` jumps to, if that is an entry of a table or an address. See `match_on`.
+pub fn ir.Func.way_end(f: ir.Func, target: u32, turns: Vec<Turn>, mut depth: u64) -> Option<JumpTable> {
+    if match_on(f, target, turns, mut depth) is .Some(t) { return .Some(t) }
+    depth = 0
+    let at = f.sum_of_fixed(turns, 0, target, 8)?
+    .Some(JumpTable { at, width: 0, base: 0, scale: 1, is_signed: false, index: ir.NONE, step: 0 })
+}
+
+/// What `id` comes to if it is computed from addresses and numbers alone. For a label that is counted from another one, GCC takes
+/// that one away and adds it again, and it sets the lowest bit for Thumb.
+priv fn ir.Func.sum_of_fixed(f: ir.Func, turns: Vec<Turn>, before: u64, id: u32, height: u64) -> Option<u64> {
+    let depth = before
+    let at = f.taken(turns, mut depth, id)
+    if f.as_fixed(at) is .Some(k) { return .Some(k) }
+    if height == 0 { return .None }
+    let n = f.nodes[at]
+    let value = match n.op {
+        .Add => f.sum_of_fixed(turns, depth, n.a, height - 1)?.wrapping_add(f.sum_of_fixed(turns, depth, n.b, height - 1)?)
+        .Sub => f.sum_of_fixed(turns, depth, n.a, height - 1)?.wrapping_sub(f.sum_of_fixed(turns, depth, n.b, height - 1)?)
+        .Or => f.sum_of_fixed(turns, depth, n.a, height - 1)? | f.sum_of_fixed(turns, depth, n.b, height - 1)?
+        .Zext | .Trunc => f.sum_of_fixed(turns, depth, n.a, height - 1)?
+        .Sext => ir.signed(f.sum_of_fixed(turns, depth, n.a, height - 1)?, f.node(n.a).bits).to_u64()
+        _ => return .None
+    }
+    .Some(value & ir.mask(n.bits))
+}
+
+/// The phi or choice that decides which table `target` reads. One that has the address of a table goes first, then one with what was
+/// loaded from different tables, then one with an index that is already multiplied.
+pub fn ir.Func.next_turn(f: ir.Func, target: u32, turns: Vec<Turn>) -> Option<(u32, u64)> {
+    let found = Option<(u32, u64)>.None
+    let best: u64 = 0
+    // Each with how many turns lead there, and whether that is still outside of the entry.
+    let work: Vec<(u32, u64, bool)> = [(target, 0, true)]
+    let count: u64 = 0
+    while (try work.pop()).ok() is .Some((id, before, is_outside)) {
+        count += 1
+        if count > 32 { break }
+        let depth = before
+        let at = f.taken(turns, mut depth, id)
+        let n = f.nodes[at]
+        match n.op {
+            .Phi | .Select => {
+                let rank: u64 = 0
+                for a in f.arms(at) { rank = std.num.max(rank, f.table_rank(a, is_outside)) }
+                if rank > best { best = rank; found = .Some((at, depth)) }
+            }
+            .Add | .Or | .Sub => { work.push((n.a, depth, is_outside)); work.push((n.b, depth, is_outside)) }
+            .Mul | .Zext | .Sext | .Trunc if is_outside => work.push((n.a, depth, is_outside))
+            .Load if is_outside => work.push((n.a, depth, false))
+            _ => ()
+        }
+    }
+    found
+}
+
+/// How much `id` looks like a part of the way to an entry. See `next_turn`.
+priv fn ir.Func.table_rank(f: ir.Func, id: u32, is_outside: bool) -> u64 {
+    let n = f.node(id)
+    if n.op == .Address || n.op == .Add && (f.node(n.a).op == .Address || f.node(n.b).op == .Address) { return 3 }
+    // How far a table is from the global ones, which the large memory model adds later. No index is that large.
+    if n.op == .Const && n.imm >= MOST_ENTRIES { return 1 }
+    // The distance of a label from another one is computed from two addresses.
+    if is_outside && !n.is_fixed() && f.sum_of_fixed([], 0, id, 6).is_some() { return 2 }
+    if n.op == .Sext || n.op == .Zext { n = f.node(n.a) }
+    if n.op == .Load && is_outside { return 2 }
+    if n.op == .Mul || n.op == .Add || n.op == .Phi || n.op == .Select { 1 } else { 0 }
+}
+
+/// An independent choice of mask allows both values on either way to the table. Compilers
+/// also spell it as `(b & 1) * 4 + 3` or `(b ? 0 : -4) + 7`, with wrapping arithmetic.
+priv fn ir.Func.mask_bound(f: ir.Func, turns: Vec<Turn>, before: u64, id: u32) -> u64 {
+    let depth = before
+    let at = f.taken(turns, mut depth, id)
+    if f.nodes[at].op == .Zext { at = f.taken(turns, mut depth, f.nodes[at].a) }
+    let n = f.nodes[at]
+    if n.op != .Add || f.as_const(n.b).is_none() { return f.possible_bits(at, 4) }
+    let k = f.node(n.b).imm
+    let value = f.along(turns, depth, n.a)
+    let x = f.nodes[value]
+    if x.op == .Const { return x.imm.wrapping_add(k) & ir.mask(n.bits) }
+    if x.op == .Select && f.as_const(x.b) is .Some(a) && f.as_const(x.c) is .Some(b) {
+        return std.num.max(a.wrapping_add(k) & ir.mask(n.bits), b.wrapping_add(k) & ir.mask(n.bits))
+    }
+    f.possible_bits(value, 4).saturating_add(k)
+}
+
+/// The index takes the same arm as the address of the table. Narrowing can move a widening
+/// out of all the arms of a phi. Clang can also choose the mask first and apply it after the phi.
+priv fn ir.Func.index_on_way(f: ir.Func, turns: Vec<Turn>, mut depth: u64, mut way: JumpWay) {
+    if way.index == ir.NONE { return }
+    way.index = f.taken(turns, mut depth, way.index)
+    let n = f.nodes[way.index]
+    if n.op == .Zext || n.op == .Sext {
+        let before = depth
+        let part = f.taken(turns, mut depth, n.a)
+        if depth > before {
+            way.index = part
+            if n.op == .Zext { way.zero_bits = f.nodes[part].bits }
+        }
+        if n.op == .Sext { return }
+        n = f.nodes[part]
+    }
+    if n.op != .And { return }
+    if f.as_const(n.b) is .Some(mask) {
+        // The mask can follow the merge while a test of the bits it leaves
+        // precedes it. Use only the predecessor that supplied this table.
+        let before = depth
+        let value = f.taken(turns, mut depth, n.a)
+        if depth == before { return }
+        for (cond, holds) in f.known_at(f.turned_block(turns, depth, way.from)) {
+            if f.mask_check(f.node(cond), holds, value, mask) is .Some(r) && r.high < MOST_ENTRIES.to_i64() {
+                way.limit = r.high.to_u16()
+                break
+            }
+        }
+        return
+    }
+    let m = std.num.min(f.mask_bound(turns, depth, n.a), f.mask_bound(turns, depth, n.b))
+    if m < MOST_ENTRIES - 1 { way.limit = m.to_u16() + 1 }
+}
+
+/// The table may come from the preceding iteration, along with a tag. A test
+/// of that tag now can exclude an arm of the index. Compare only after going
+/// back over the same phi edge as the table, not against this iteration's tag.
+priv fn ir.Func.excludes_arm(f: ir.Func, turns: Vec<Turn>, before: u64, block: u32) -> bool {
+    for (cond, holds) in f.known_at(block) {
+        let c = f.nodes[cond]
+        if !(c.op is .Eq | .Ne) || f.node(c.a).op != .Phi || f.as_const(c.b).is_none() { continue }
+        let depth = before
+        let value = f.taken(turns, mut depth, c.a)
+        if depth == before { continue }
+        for t in turns {
+            if f.nodes[t.node].op != .Select { continue }
+            let at = t.before
+            while at > depth && f.nodes[turns[at - 1].node].op == .Select { at = turns[at - 1].before }
+            if at != depth { continue }
+            let other = f.node(f.nodes[t.node].a)
+            if !(other.op is .Eq | .Ne) || f.resolve(other.a) != value || f.resolve(other.b) != f.resolve(c.b) { continue }
+            if (holds == (c.op == .Eq)) != ((t.arm == 0) == (other.op == .Eq)) { return true }
+        }
+    }
+    false
+}
+
+priv fn ir.Func.guarded_arm(f: ir.Func, turns: Vec<Turn>, depth: u64, mut way: JumpWay) {
+    if way.index == ir.NONE || depth == turns.len() || way.limit != 0 { return }
+    let n = f.node(way.index)
+    if n.op != .Phi { return }
+    let phi: view ir.Phi = f.phis[n.imm]
+    if phi.block != way.block || phi.args.len() > MOST_PARTS { return }
+    if !(turns.any { t => f.nodes[t.node].op == .Select }) { return }
+    let only = ir.NONE
+    for k in 0..phi.args.len() {
+        if f.excludes_arm(turns, depth, f.blocks[phi.block].preds[k]) { continue }
+        if only != ir.NONE { return }
+        only = k.to_u32()
+    }
+    if only != ir.NONE {
+        way.index = f.resolve(phi.args[only])
+        way.block = f.blocks[phi.block].preds[only]
+    }
+}
+
+/// All ways to the jump at the end of `block`, which goes to `target`.
+pub fn ir.Func.ways_to(f: ir.Func, target: u32, block: u32) -> JumpWays {
+    let out = JumpWays { ways: [], is_open: false }
+    let work: Vec<(u32, u32, Vec<Turn>, bool)> = [(block, target, [], false)]
+    let seen: Set<(u32, u32)> = Set.new()
+    let count: u64 = 0
+    while (try work.pop()).ok() is .Some((from, raw, turns, is_marked)) {
+        count += 1
+        if count > MOST_WAYS { out.is_open = true; break }
+        let at = f.resolve(raw)
+        let n = f.nodes[at]
+        if turns.is_empty() {
+            if !seen.insert(if n.op == .Phi { (ir.NONE, at) } else { (from, at) }) { continue }
+            if f.is_marked(n) { work.push((from, n.a, [], true)); continue }
+            if n.op == .Phi {
+                let phi: view ir.Phi = f.phis[n.imm]
+                for k in 0..phi.args.len() { work.push((f.blocks[phi.block].preds[k], phi.args[k], [], is_marked)) }
+                continue
+            }
+            if n.op == .Select { work.push((from, n.b, [], is_marked)); work.push((from, n.c, [], is_marked)); continue }
+        }
+        let depth: u64 = 0
+        if f.way_end(at, turns, mut depth) is .Some(t) {
+            // The index is known best where it was still one of several.
+            let way = JumpWay { table: t, from: f.turned_block(turns, depth, from), block: 0, index: t.index }
+            if is_marked { way.table.is_marked = true }
+            f.index_on_way(turns, mut depth, mut way)
+            way.block = f.turned_block(turns, depth, from)
+            f.guarded_arm(turns, depth, mut way)
+            out.ways.push(way)
+            continue
+        }
+        let next = if turns.len() < MOST_TURNS { f.next_turn(at, turns) } else { Option<(u32, u64)>.None }
+        let .Some((node, before)) = next else { out.is_open = true; continue }
+        for arm in f.new_arms(node) {
+            let more = turns.clone()
+            more.push(Turn { node, arm, before })
+            work.push((from, at, more, is_marked))
+        }
+    }
+    out
+}
+
+/// The block that the last phi among the first `depth` of `turns` is entered from, or `from` if there is none.
+pub fn ir.Func.turned_block(f: ir.Func, turns: Vec<Turn>, depth: u64, from: u32) -> u32 {
+    let k = depth
+    while k > 0 {
+        k -= 1
+        let n = f.nodes[turns[k].node]
+        if n.op == .Phi { return f.blocks[f.phis[n.imm].block].preds[turns[k].arm] }
+        k = turns[k].before
+    }
+    from
+}
+
+/// The tables and places in `ways`, each with the ways that lead there, from the lowest address up. Entries that are read
+/// without an index come last: they can be in one of the tables.
+priv fn grouped(ways: Vec<JumpWay>) -> Vec<(JumpTable, Vec<JumpWay>)> {
+    let out: Vec<(JumpTable, Vec<JumpWay>)> = []
+    for is_last in [false, true] {
+        let some: Vec<(JumpTable, Vec<JumpWay>)> = []
+        for way in ways {
+            if (way.table.index == ir.NONE && !way.table.is_place()) != is_last { continue }
+            let is_known = false
+            for k in 0..some.len() {
+                if some[k].0.is_same(way.table) { some[k].1.push(way); is_known = true; break }
+            }
+            if !is_known { some.push((way.table, [way])) }
+        }
+        some.sort_by { a, b => a.0.at.cmp(b.0.at) }
+        out.append_move(some)
+    }
+    out
+}
+
+/// The range to read and whether it can also be used without a check when numbering cases.
+pub struct PartTable {
+    pub table: JumpTable
+    pub range: Option<Range>
+    pub checked: bool
+    pub signed_index: bool = false
+    /// A probable end from a store, not a bound on the index read back.
+    pub probe: Option<u64> = .None
+}
+
+/// Bounds derived from the bits of a mask can be unsigned even when the jump
+/// sign-extends that mask. Check the actual index before adding another table's
+/// case count. An offset can move the sign extension inside a larger expression.
+priv fn ir.Func.signs_index(f: ir.Func, id: u32, mut left: u64) -> bool {
+    if id == ir.NONE { return false }
+    if left == 0 { return true }
+    left -= 1
+    let n = f.node(id)
+    match n.op {
+        .Sext => f.possible_bits(n.a, 4) & (1u64 << (f.node(n.a).bits - 1).to_u64()) != 0
+        .Zext | .Trunc => f.signs_index(n.a, mut left)
+        .Add | .Sub => f.signs_index(n.a, mut left) || f.signs_index(n.b, mut left)
+        .Select => f.signs_index(n.b, mut left) || f.signs_index(n.c, mut left)
+        .Phi => {
+            for a in f.phis[n.imm].args { if f.signs_index(a, mut left) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// An unsigned check before a sign extension suffices if it rules out the sign bit
+/// and the whole interval fits this part. A check of only the low byte does not.
+priv fn ir.Func.checks_signed_index(f: ir.Func, block: u32, index: u32, r: Range) -> bool {
+    let n = f.node(index)
+    if n.op != .Sext || r.low != 0 || r.high <= 0 { return false }
+    let source = f.resolve(n.a)
+    let limit = std.num.min(r.high.to_u64(), 1u64 << (f.nodes[source].bits - 1).to_u64())
+    for (cond, holds) in f.known_at(block) {
+        let c = f.nodes[cond]
+        if c.op != .Ult { continue }
+        let (value, bound) = if holds { (c.a, c.b) } else { (c.b, c.a) }
+        if f.resolve(value) != source && f.resolve(value) != f.resolve(index) { continue }
+        if f.as_const(bound) is .Some(k) && (k < limit || (holds && k == limit)) { return true }
+    }
+    false
+}
+
+/// A remainder stored immediately before reloading the index suggests where
+/// to stop reading offsets. It does not prove what the load will return.
+pub fn ir.Func.stored_limit(f: ir.Func, block: u32, index: u32) -> Option<u64> {
+    if index == ir.NONE { return .None }
+    let id = strip(f, index)
+    let load = f.node(id)
+    if load.op != .Load || f.node(load.a).op != .Address { return .None }
+    let last = Option<u32>.None
+    for s in f.blocks[block].stmts {
+        if s is .Load(other) && f.resolve(other) == id {
+            let stored = last?
+            if f.node(stored).bits != load.bits { return .None }
+            let count = f.remainder_limit(stored)?
+            return if count < MOST_ENTRIES { .Some(count) } else { .None }
+        }
+        last = if s is .Store { addr, value } && f.resolve(addr) == f.resolve(load.a) { .Some(value) } else { .None }
+    }
+    .None
+}
+
+/// The tables and places that the jump at the end of block `b` goes to on its `ways`, each with which indexes it can read there
+/// and whether the code makes sure of that. Nothing if one of the ways has an index, but none of the tables is one. `is_open`
+/// becomes true if one of them is none.
+pub fn World.place_all(w: World, g: cfg.Graph, f: ir.Func, b: u32, ways: Vec<JumpWay>, mut all: Tables, mut j: Jumps, mut is_open: bool) -> Vec<PartTable> {
+    let out: Vec<PartTable> = []
+    // Without an index, only places are certain: an entry that is always the same one may still turn out to be one of several.
+    let has_index = false
+    let has_entry = false
+    for way in ways { if way.table.index != ir.NONE { has_index = true } else if !way.table.is_place() { has_entry = true } }
+    if !has_index && (has_entry || is_open) { return out }
+    let from: view cfg.Block = g.blocks[b - 1]
+    let old = j.parts.get_cloned(from.last_addr()) ?? []
+    let is_table = !has_index
+    let groups = grouped(ways)
+    if groups.len() > MOST_PARTS { return out }
+    for (t, some) in groups {
+        if t.is_place() {
+            let to = w.image.code_address(t.at)
+            if w.image.is_code(to) && to != g.entry && same_function(w, g.entry, to) { out.push(PartTable { table: t, range: .None, checked: true }) } else { is_open = true }
+            continue
+        }
+        let table = t
+        if keeps_thumb(from) { table.is_marked = true }
+        let checked = false
+        let range = range_of_ways(f, table, some, mut checked)
+        let is_known = false
+        for p in old { if p.table.is_same(table) { is_known = true } }
+        if w.place_table(g, f, from, table, range, checked, is_known, mut all, mut j) is .Some((r, is_sure)) {
+            let signed_index = some.any { way =>
+                let left: u64 = 32
+                f.signs_index(way.table.index, mut left) && !(r is .Some(bounds) && f.checks_signed_index(way.from, way.table.index, bounds))
+            }
+            let probe = Option<u64>.None
+            if !is_sure && table.base != 0 && some.len() == 1 {
+                probe = f.stored_limit(some[0].block, some[0].index)
+            }
+            out.push(PartTable { table, range: r, checked: is_sure, signed_index, probe })
+            if table.index != ir.NONE { is_table = true }
+        } else { is_open = true }
+    }
+    if !is_table || (!has_index && is_open) { [] } else { out }
+}
+
+/// An object or section end limits the read. So does another table that the same jump reads, but only if the index has no range or
+/// just that of a whole byte.
+priv fn World.read_limit(w: World, part: PartTable, tables: Vec<PartTable>) -> Option<i64> {
+    let t = part.table
+    if t.code || t.index == ir.NONE || t.step != t.width.to_u64() { return .None }
+    let first = if part.range is .Some(r) { r.low } else { 0 }
+    let at = w.entry_place(t, first)
+    let end = w.image.section_end(at)
+    if w.image.object_at(at) is .Some(s) {
+        end = std.num.min(end, s.addr.saturating_add(s.size))
+    } else if !part.checked {
+        if part.probe is .Some(n) { end = std.num.min(end, t.at.saturating_add(n * t.step)) }
+        if part.range.is_none() || part.range is .Some(r) && r.low == 0 && r.high == 256 {
+            for other in tables {
+                let next = other.table
+                if next.code || next.index == ir.NONE || next.at == t.at || next.at <= at || next.at >= end { continue }
+                // With a range, it can well be a slice of this table. Its cases are there anyway, and an address that leads elsewhere
+                // ends the read. Without the rest of the table, the jump would stop there.
+                if t.base == 0 && next.step % t.step == 0 && other.range is .Some(r) && !(r.low == 0 && r.high == 256) { continue }
+                end = next.at
+            }
+        }
+    }
+    if end <= at { return .None }
+    let count = (end - at) / t.step
+    if count == 0 || count > MOST_ENTRIES { return .None }
+    .Some(first + count.to_i64())
+}
+
+/// Gives the jump at the end of `from` the cases of all its `tables`, and returns whether that is anything new. Without a case
+/// in any of them, `.None`. `known` has the cases of the last round.
+pub fn World.read_several(w: World, f: ir.Func, g: cfg.Graph, spans: Vec<Span>, from: cfg.Block, all: Tables, tables: Vec<PartTable>, is_open: bool, known: Vec<u64>, mut j: Jumps) -> Option<bool> {
+    let jump = from.last_addr()
+    let parts: Vec<JumpPart> = []
+    let targets: Vec<u64> = []
+    let lacks_way = is_open
+    let is_whole = true
+    let is_short = false
+    // The number of the first case is the index that it has.
+    let start: u64 = 0
+    for part in tables {
+        let t = part.table
+        let range = part.range
+        let low: i64 = 0
+        let more: Vec<u64> = []
+        let incomplete = false
+        if t.is_place() { more.push(w.image.code_address(t.at)) } else {
+            if t.index == ir.NONE && number_of(parts, t) is .Some(_) { continue }
+            let read = range
+            let limited = false
+            let limit = w.read_limit(part, tables)
+            if limit is .Some(end) && range is .Some(r) && r.high > end {
+                read = .Some(Range { low: r.low, high: end })
+                limited = true
+            }
+            let found = w.cases_in(f, g, spans, from, all, t, read, part.checked, [], .None, limit)
+            if !found.is_whole { complete_slice(w, g, spans, all, t, read, mut found) }
+            if found.targets.is_empty() { lacks_way = true; continue }
+            incomplete = limited || !found.is_whole || part.signed_index
+            if incomplete || found.is_guess { is_whole = false }
+            if found.is_short { is_short = true }
+            low = found.first
+            more = found.targets
+        }
+        if parts.is_empty() { start = low.to_u64() }
+        parts.push(JumpPart { table: t.layout(), low, count: more.len(), shift: start.wrapping_add(targets.len()).wrapping_sub(low.to_u64()), incomplete })
+        targets.append_move(more)
+    }
+    if targets.is_empty() || (lacks_way && known.is_empty()) { return .None }
+    let old = j.parts.get_cloned(jump) ?? []
+    let same = targets == known && old == parts
+    if !same {
+        // A new table only adds cases. Anything else can go in circles.
+        let is_more = parts.len() > old.len()
+        for to in known { if !targets.contains(to) { is_more = false } }
+        if !is_more {
+            let changes = j.table_changes.get_cloned(jump) ?? 0
+            j.table_changes.insert(jump, changes + 1)
+            if changes >= 8 { j.lost_jumps.insert(jump); j.guessed_tables.insert(jump); return .Some(false) }
+        }
+    }
+    if lacks_way { j.open_jumps.insert(jump) } else { j.open_jumps.remove(jump) }
+    if is_whole && !j.doubted_tables.contains(jump) { j.guessed_tables.remove(jump) } else { j.guessed_tables.insert(jump) }
+    if is_short || needs_bounds(parts) { j.short_tables.insert(jump) } else { j.short_tables.remove(jump) }
+    j.extra_cases.remove(jump)
+    j.covered_tables.remove(jump)
+    if same { return .Some(false) }
+    let _ = j.label_jumps.remove(jump)
+    j.first_cases.insert(jump, start)
+    j.hints.tables.insert(jump, targets)
+    j.parts.insert(jump, parts)
+    .Some(true)
+}
+
+/// The number of the case that `t`, which has no index, always goes to.
+priv fn number_of(parts: Vec<JumpPart>, t: JumpTable) -> Option<u64> {
+    for p in parts { if p.table.is_same(t) && p.count == 1 { return .Some(p.low.to_u64().wrapping_add(p.shift)) } }
+    if t.is_place() { return .None }
+    for p in parts { if p.entry_at(t) is .Some(k) { return .Some(k.wrapping_add(p.shift)) } }
+    .None
+}
+
+/// Which entry of this part the one is that `t` always reads.
+priv fn JumpPart.entry_at(p: JumpPart, t: JumpTable) -> Option<u64> {
+    if p.table.is_place() || t.is_place() || p.table.step == 0 || !p.table.is_same(JumpTable { at: p.table.at, step: p.table.step, ..t }) { return .None }
+    let distance = t.at.wrapping_sub(p.table.at).to_i64()
+    if distance % p.table.step.to_i64() != 0 { return .None }
+    let k = distance / p.table.step.to_i64()
+    if k >= p.low && k < p.low + p.count.to_i64() { .Some(k.to_u64()) } else { .None }
+}
+
+/// `Jumps.parts`, by the block of each jump in the lifted function.
+pub fn Jumps.parts_in(j: Jumps, g: cfg.Graph) -> Map<u32, Vec<JumpPart>> {
+    let out: Map<u32, Vec<JumpPart>> = Map.new()
+    if j.parts.len() == 0 { return out }
+    for k in 0..g.blocks.len() {
+        if g.blocks[k].count() > 0 && j.parts.get_cloned(g.blocks[k].last_addr()) is .Some(own) { out.insert(k.to_u32() + 1, own) }
+    }
+    out
+}
+
+/// An unproven index must stop outside its own part, even when it is the only part.
+priv fn needs_bounds(parts: Vec<JumpPart>) -> bool { parts.any { p => p.incomplete } }
+
+/// Add the trap only after the passes that pair each IR block with its machine code.
+priv fn guard_switches(j: Jumps, g: cfg.Graph, mut f: ir.Func) {
+    if j.short_tables.is_empty() && j.guessed_tables.is_empty() && j.open_jumps.is_empty() { return }
+    for k in 0..g.blocks.len() {
+        let b = k + 1
+        if !needs_guard(j, g.blocks[k]) { continue }
+        if !(f.blocks[b].end is .Switch { default, .. } && default == ir.NONE) { continue }
+        let text = f.asms.len().to_u32()
+        let trap = f.blocks.len().to_u32()
+        f.asms.push("goto *")
+        let end = std.mem.replace(mut f.blocks[b].end, ir.End.Stop)
+        f.blocks[b].end = match move end {
+            .Switch { value, cases, .. } => .Switch { value, cases, default: trap }
+            other => other
+        }
+        f.blocks.push(ir.Block { addr: f.blocks[b].addr, stmts: [.Asm(text)], end: .Stop, preds: [b.to_u32()] })
+    }
+}
+
+priv fn finish_number(mut f: ir.Func, n: CaseNumber, outside: u32) -> u32 {
+    if n.index == ir.NONE { return n.rest }
+    let value = f.bin(.Add, f.word, n.index, n.rest)
+    if outside == ir.NONE { return value }
+    let offset = f.bin(.Sub, f.word, n.index, n.low)
+    f.select(f.bin(.Ult, 1, offset, n.count), value, outside)
+}
+
+/// What the `switch` compares with its cases instead of `target`: the index, and if there are several tables, one number for
+/// the cases of all of them.
+priv fn case_number(mut f: ir.Func, target: u32, mut known: Numbering) -> Option<u32> {
+    let at = f.resolve(target)
+    let n = f.nodes[at]
+    if match_table(f, at) is .None {
+        if f.is_marked(n) { return case_number(mut f, n.a, mut known) }
+        if n.op == .Phi {
+            if known.made.get_cloned(at) is .Some(done) { return .Some(done) }
+            let node = f.phi(f.phis[n.imm].block, f.phis[n.imm].variable, f.word)
+            known.made.insert(at, node)
+            let args: Vec<u32> = []
+            for a in f.phis[n.imm].args.clone() { args.push(case_number(mut f, a, mut known)?) }
+            f.phis[f.nodes[node].imm].args = args
+            return .Some(node)
+        }
+        if n.op == .Select {
+            let yes = case_number(mut f, n.b, mut known)?
+            let no = case_number(mut f, n.c, mut known)?
+            return .Some(f.select(n.a, yes, no))
+        }
+    }
+    let number = number_on(mut f, at, [], mut known)?
+    .Some(finish_number(mut f, number, known.outside))
+}
+
+/// What takes the place of the phi or choice `node` if its `new_arms` have these values.
+priv fn on_turn(mut f: ir.Func, node: u32, values: Vec<u32>) -> u32 {
+    let first = values[0]
+    if !(values.any { v => v != first }) { return first }
+    let n = f.nodes[node]
+    if n.op == .Select { return f.select(n.a, first, values[1]) }
+    let merged = f.phi(f.phis[n.imm].block, f.phis[n.imm].variable, f.word)
+    let args: Vec<u32> = [merged for _ in f.phis[n.imm].args]
+    let arms = f.new_arms(node)
+    for k in 0..arms.len() { args[arms[k]] = values[k] }
+    f.phis[f.nodes[merged].imm].args = args
+    merged
+}
+
+/// The same for the ways that begin with `turns`. An index that they all share stays outside of the phi, since it can be
+/// computed behind it.
+priv fn number_on(mut f: ir.Func, target: u32, turns: Vec<Turn>, mut known: Numbering) -> Option<CaseNumber> {
+    if known.left == 0 { return .None }
+    known.left -= 1
+    let depth: u64 = 0
+    if f.way_end(target, turns, mut depth) is .Some(t) {
+        if known.parts.is_empty() && t.index != ir.NONE { known.parts.push(JumpPart { table: t.layout(), low: 0, count: 0, shift: 0 }) }
+        if t.index == ir.NONE { return .Some(CaseNumber { index: ir.NONE, depth: 0, rest: f.constant(f.word, number_of(known.parts, t)?) }) }
+        for p in known.parts {
+            if !p.table.is_same(t) { continue }
+            let index = if f.nodes[t.index].bits == f.word { t.index } else { f.zext(f.word, t.index) }
+            let number = CaseNumber { index, depth, rest: f.constant(f.word, p.shift) }
+            if known.outside != ir.NONE {
+                number.low = f.constant(f.word, p.low.to_u64())
+                number.count = f.constant(f.word, p.count)
+            }
+            return .Some(number)
+        }
+        return .None
+    }
+    if turns.len() >= MOST_TURNS { return .None }
+    let (node, before) = f.next_turn(target, turns)?
+    let found: Vec<CaseNumber> = []
+    for arm in f.new_arms(node) {
+        let more = turns.clone()
+        more.push(Turn { node, arm, before })
+        found.push(number_on(mut f, target, more, mut known)?)
+    }
+    // Nothing leads to a block that only comes from itself.
+    if found.is_empty() { return .None }
+    let first = found[0]
+    let is_shared = first.index != ir.NONE && first.depth <= turns.len()
+    // A phi of scaled offsets can belong to the current iteration even while the
+    // table comes from the last one. Merge just the indexes here; the table's shift
+    // belongs to the other phi. Never push the index back through that phi.
+    if !is_shared && before < turns.len() {
+        for one in found {
+            if one.index == ir.NONE || one.depth != turns.len() + 1 || one.rest != first.rest || one.low != first.low || one.count != first.count { return .None }
+        }
+        let indexes = [one.index for one in found]
+        let index = ir.NONE
+        if known.indexes.get_cloned(node) is .Some(done) {
+            if [f.arms(done)[arm] for arm in f.new_arms(node)] != indexes { return .None }
+            index = done
+        } else {
+            index = on_turn(mut f, node, indexes)
+            if f.nodes[index].op == .Phi && f.nodes[node].op == .Phi && index != first.index { known.indexes.insert(node, index) }
+        }
+        return .Some(CaseNumber { index, depth: before, ..first })
+    }
+    let values: Vec<u32> = []
+    for one in found {
+        if is_shared && one.index != first.index { return .None }
+        if !is_shared && one.index != ir.NONE && one.depth <= turns.len() { return .None }
+        values.push(if is_shared { one.rest } else { finish_number(mut f, one, known.outside) })
+    }
+    let rest = on_turn(mut f, node, values)
+    if !is_shared { return .Some(CaseNumber { index: ir.NONE, depth: 0, rest }) }
+    let number = CaseNumber { rest, ..first }
+    if known.outside != ir.NONE {
+        number.low = on_turn(mut f, node, [one.low for one in found])
+        number.count = on_turn(mut f, node, [one.count for one in found])
+    }
+    .Some(number)
+}
