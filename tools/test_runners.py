@@ -182,14 +182,14 @@ double around(double a) {
                 self.assertEqual(self.outcomes(arch, self.PAIRS, self.REBUILT_PAIRS), {"uses_words": "WRONG", "uses_numbers": "WRONG"})
 
     def test_known_losses(self):
-        known = self.ORIGINAL + "//@lost word x86-64 gcc -O1\n//@lost nothing x86-64 gcc .*\n//@lost half x86-64 clang .*\n"
+        known = self.ORIGINAL + "//@lost word x86-64 gcc -O1 #397\n//@lost nothing x86-64 gcc .*\n//@lost half x86-64 clang .*\n"
         found = self.outcomes("x86-64", known, self.REBUILT.replace("*(volatile int32_t *)&x = x * 3;", 'register int32_t r __asm__("eax") = x * 3; __asm__ volatile("" :: "r"(r));'))
         self.assertEqual((found["word"], found["nothing"], found["half"]), ("lost", "same", "WRONG"))
 
     def test_known_faults(self):
         original = "//@ i32 right i32\nint right(int a) { return a; }\n//@ i32 wrong i32\nint wrong(int a) { return a; }\n"
         rebuilt = "int right(int a) { return a; }\nint wrong(int a) { return a + 1; }\n"
-        for builds, expected in (("gcc -O1", "known"), ("gcc -O2", "WRONG")):
+        for builds, expected in (("gcc -O1", "known"), ("gcc -O2", "WRONG"), ("gcc -O1 #393", "known"), ("gcc -O2 #393", "WRONG")):
             found = self.outcomes("x86-64", f"//@wrong wrong x86-64 {builds}\n" + original, rebuilt)
             self.assertEqual(found, {"right": "same", "wrong": expected})
 

@@ -72,7 +72,7 @@ def read_specs(source, arch):
     names of those that exist on another architecture only. A line `//@only x86-64` or `//@outside` speaks for
     all functions after it. Last come the lines `//@lost NAME ARCH BUILDS`: a function whose decompiled version is
     known to lose its result, or a part of it, in the builds that match this regular expression. `//@wrong` has the
-    same form and names faults of other kinds.
+    same form and names faults of other kinds. Both can end with the issue for the fault, such as `#393`.
 
     `long` and `ulong` have as many bits as an address. Functions between `#ifdef __SIZEOF_INT128__` and `#endif` are
     for 64 bits only."""
@@ -92,7 +92,8 @@ def read_specs(source, arch):
                     only = name
                 elif result in ("lost", "wrong"):
                     if args[0] == arch:
-                        lost.append((result, name, " ".join(args[1:])))
+                        issue = f" ({args.pop()})" if re.fullmatch(r"#\d+", args[-1]) else ""
+                        lost.append((result, name, " ".join(args[1:]), issue))
                 elif (only == arch or (only == "mips" and arch == "mipsel")) and (bits == 64 or not is_wide):
                     result, *args = [re.sub(r"^(u?)long\b", lambda m: f"{m[1] or 'i'}{bits}", kind) for kind in (result, *args)]
                     (outside if is_outside else specs).append((name, result, args))
@@ -951,8 +952,8 @@ def check_build(target, tool, source, specs, outside, lost, build, trials, work,
             messages.update(more)
             tally.update(counts)
         # Functions that are known to lose their result are excused if nothing else is wrong.
-        known = {name for kind, name, builds in lost if kind == "wrong" and re.fullmatch(builds, build)}
-        lost = {name for kind, name, builds in lost if kind == "lost" and re.fullmatch(builds, build)}
+        known = {name: issue for kind, name, builds, issue in lost if kind == "wrong" and re.fullmatch(builds, build)}
+        lost = {name: issue for kind, name, builds, issue in lost if kind == "lost" and re.fullmatch(builds, build)}
         excused, wrong = set(), [spec for spec in [*specs, *outside] if spec[0] in lost and messages.get(spec[0])]
         if wrong:
             kept_path = f"{rebuilt_path[:-3]}_kept.so"
@@ -988,21 +989,21 @@ def check_build(target, tool, source, specs, outside, lost, build, trials, work,
         elif spec[0] in excused:
             tally["lost"] += 1
             if show_partial:
-                failures.append(f"{label} known to lose its result: {message}")
+                failures.append(f"{label} known to lose its result{lost[spec[0]]}: {message}")
         elif spec[0] in known:
             tally["known"] += 1
             if show_partial:
-                failures.append(f"{label} known to be wrong: {message}")
+                failures.append(f"{label} known to be wrong{known[spec[0]]}: {message}")
         else:
             tally["WRONG"] += 1
             failures.append(f"{label} {message}")
         outcomes[spec[0]] = (next(iter(tally - before)), message)
         if spec[0] in lost and outcomes[spec[0]][0] in ("same", "partial"):
             tally["found"] += 1
-            failures.append(f"{label} no longer loses its result: {spec[0]}. Its line //@lost can go, or name fewer builds")
+            failures.append(f"{label} no longer loses its result: {spec[0]}{lost[spec[0]]}. Its line //@lost can go, or name fewer builds")
         if spec[0] in known and outcomes[spec[0]][0] in ("same", "partial"):
             # No failure: what is not there can be right by chance.
-            failures.append(f"{label} no longer wrong: {spec[0]}. Its line //@wrong can go, or name fewer builds")
+            failures.append(f"{label} no longer wrong: {spec[0]}{known[spec[0]]}. Its line //@wrong can go, or name fewer builds")
     return tally, failures, dict(build=build, source=source, command=command, functions=outcomes)
 
 

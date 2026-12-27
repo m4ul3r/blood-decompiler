@@ -8,7 +8,8 @@
 // After a line `//@only x86-64` come functions that other architectures cannot compile.
 // A line `//@lost add x86-64 gcc -O[23]` says that the decompiled `add` is known to lose its result, or a part of
 // it, in the builds that match. Such a function is no failure there, but it is one if that is all right again.
-// A line `//@wrong` in the same form is for a function that is known to be wrong in another way.
+// A line `//@wrong` in the same form is for a function that is known to be wrong in another way. Both can end with the
+// issue for the fault, as in `#393`.
 // `long` and `ulong` have 32 bits where addresses do. What `#ifdef __SIZEOF_INT128__` encloses is for 64 bits only.
 #include <stdint.h>
 #include <stdlib.h>
