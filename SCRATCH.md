@@ -1284,9 +1284,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
     another pair, including the unchanged argument. A loop that Clang multiplies in with `umlal` can still lose a word.
     On i386 and big-endian MIPS, that rule does not count, so `*p = a; return a;` with an
     `int64_t *p` loses the upper word.
-  - On 32-bit ARM, a call that returns two words can leave the upper one behind. Changing bits of the lower one can be
-    the same code for either width. Replacing it altogether or cutting it down looks like a one-word result unless the
-    code puts the upper half back. A call that hands on what is in both registers can look wide even if it returns an `int`.
+  - On 32-bit ARM, a call that returns two words can leave the upper one behind. Where the callee's code alone
+    shows the second word, that does not count for a caller unless it hands on both words unchanged. An exclusive
+    doubleword load (`ldrexd`) needs both registers even for a one-word result. An ordinary `ldrd` of a volatile
+    value can look just like a two-word result even when the function returns only the lower word.
   - A caller in the file that uses the second word corrects this, unless all that the function returns comes from a function
     of another file: then the caller has `UNDEFINED` for that word.
 - A jump shows as `goto *` if nothing says where it can go: to an address that the function works out (`jmp r10` after

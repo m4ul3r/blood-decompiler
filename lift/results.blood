@@ -410,15 +410,6 @@ priv fn World.has_second(w: World, lifted: Lifted, kind: abi.Kind) -> bool {
     if w.returns_pairs_in_memory() { return false }
     // Callers that do not want it say nothing about those outside of the file.
     if w.mode.is_exact() && (lifted.leaves[SECOND_WORD] || (w.hands_on_second(lifted) && !w.candidate(lifted, .High).is_lost) || ((is_alone || w.gets_second(entry)) && w.changes_part(lifted.f))) { return true }
-    // Code for 32-bit ARM that works out an upper half which nothing reads does that for the result, also if no caller here wants it.
-    if w.convention.style == .Aapcs32 {
-        if lifted.high_evidence == .Against { return false }
-        // Use the ordinary caller rule before `returns_halves` looks through
-        // a cut of the low word and mistakes it for the original pair.
-        if lifted.high_evidence == .Mixed { return w.loses_second(lifted) }
-        if lifted.high_evidence == .For && w.leaves_pair(lifted) { return true }
-        if lifted.leaves[SECOND_WORD] && w.returns_halves(lifted.f, true) { return true }
-    }
     w.loses_second(lifted)
 }
 
@@ -448,42 +439,34 @@ priv fn World.seems_to_leave_second(w: World, lifted: Lifted) -> bool {
     w.leaves_pair(lifted) || (w.convention.is_narrow() && (w.returns_halves(lifted.f, false) || (w.fills_second(lifted) && w.hands_on_second(lifted) && !w.candidate(lifted, .High).is_lost)))
 }
 
-@derive(Copy, Eq)
-pub enum HighEvidence {
-    For, Neither, Against
-    /// Another path writes both registers but does not explain this call's high word.
-    Mixed
+/// A reason in the function itself to return two words, even if its callers here only use one.
+/// Record this before `finish` drops r1, but do not change what any caller sees during inference.
+pub fn World.makes_pair(w: World, lifted: Lifted) -> bool {
+    (lifted.high_evidence == .For && w.leaves_pair(lifted)) || (lifted.leaves[SECOND_WORD] && w.returns_halves(lifted.f, true))
 }
 
 /// A call's upper half beside a replacement low word needs an explanation. The same high can stay in r1
 /// on one way and be put back on another, even when the replacement lows differ. Returning the original
 /// pair elsewhere, or restoring the result of another call to the same function, does not explain it.
-pub fn World.high_evidence(w: World, l: Lifter, g: cfg.Graph) -> HighEvidence {
+pub fn World.high_evidence(w: World, l: Lifter, g: cfg.Graph) -> Evidence {
     let f: view ir.Func = l.f
     let needed: Set<u32> = Set.new()
     let written: Vec<u32> = []
-    let built = false
     for b in 0..f.blocks.len() {
         let .Return { value, high, .. } = f.blocks[b].end else { continue }
         if value == ir.NONE || high == ir.NONE { continue }
         if f.node(value).is_fixed() && l.high_was_temporary(g, b.to_u32(), f.node(high)) { return .Against }
-        if f.calls.is_empty() { continue }
+        if f.calls.is_empty() && l.exclusive_pairs.is_empty() { continue }
         for (first, second) in f.together(value, high) {
+            // LDREXD has to load both words, even for a one-word result. An exchange
+            // can still return that same load after the STREXD retry loop.
+            if !l.exclusive_pairs.is_empty() && f.is_upper_half(second) is .Some(whole) && l.exclusive_pairs.contains(whole) { return .Against }
             let next = f.nodes[second]
             // `together` has already stripped the truncation of a wide call shifted by 32.
             let call = if next.op == .CallExtra && ir.extra_of(next) == .High { f.resolve(f.calls[next.call_index()].node) }
                 else if f.is_upper_half(second) is .Some(whole) && f.nodes[whole].op == .Call { whole }
                 else {
-                    let argument = next.op == .Input && next.imm != w.convention.high.to_u64() && w.convention.int_index(next.imm).is_some()
-                    if !(argument || next.op.is_pure()) || next.is_fixed() || !l.writes_word(b.to_u32(), (value, high), (first, second), SECOND_WORD) { continue }
-                    if !argument { written.push(second) }
-                    // A fresh pair can be one calculation, or two explicit writes from the inputs.
-                    // Neither an unchanged argument in r1 nor a different call's result counts.
-                    if !built && !next.op.is_comparison() {
-                        built = (!argument && f.are_halves(first, second, 0))
-                            || (l.writes_word(b.to_u32(), (value, high), (first, second), FIRST_WORD)
-                                && f.is_from_entry(second, false) && f.is_from_entry(first, false))
-                    }
+                    if next.op.is_pure() && !next.is_fixed() && l.restores_high(b.to_u32(), (value, high), (first, second)) { written.push(second) }
                     continue
                 }
             let whole = if f.bare(value) == first { f.resolve(value) } else { first }
@@ -493,13 +476,15 @@ pub fn World.high_evidence(w: World, l: Lifter, g: cfg.Graph) -> HighEvidence {
                 if !c.args.is_empty() && f.resolve(c.args[0]) == whole && c.callee is .Direct(to)
                     && w.kept.get_view(to) is .Some(kept) && kept.contains(w.convention.result) && w.returns_pair(f, next) { continue }
             }
-            let op = f.nodes[whole].op
-            if op != .Zext && op != .Sext && f.possible_bits(whole, 6) & 0x8000_0000 != 0 && f.has_bits_of(whole, call, 0) {
-                if g.blocks[b - 1].drops_high_copy() { return .Against }
+            if whole == call || (f.nodes[call].bits == 64 && f.uncut(whole) == call) {
+                // A copy of r1 that the code reads and discards leaves the same SSA
+                // value as an untouched handoff. Only the latter can pass on a new pair.
+                let trail = l.trails[b][SECOND_WORD]
+                if !trail.is_passed && trail.first != .Untouched && trail.last == .No { return .Against }
                 continue
             }
             needed.insert(second)
-            if l.writes_word(b.to_u32(), (value, high), (first, second), SECOND_WORD) { written.push(second) }
+            if l.restores_high(b.to_u32(), (value, high), (first, second)) { written.push(second) }
         }
     }
     if needed.len() == 0 { return .Neither }
@@ -518,15 +503,7 @@ pub fn World.high_evidence(w: World, l: Lifter, g: cfg.Graph) -> HighEvidence {
             if n.c != ir.NONE { written.push(f.resolve(n.c)) }
         }
     }
-    // A different exit can construct a pair, but it can also leave scratch
-    // bits from a multiply or a test in r1. Defer to callers only if each
-    // remaining high really came from a two-word result.
-    if !built { return .Against }
-    for id in needed.items_view() {
-        let n = f.nodes[id]
-        if n.op == .CallExtra && !w.returns_pair(f, n) { return .Against }
-    }
-    .Mixed
+    .Against
 }
 
 /// Two constants after simplification need not have been put there together. Follow the final moves into r0
@@ -577,77 +554,10 @@ priv fn Lifter.high_was_temporary(l: Lifter, g: cfg.Graph, block: u32, high: ir.
     false
 }
 
-/// Without optimization GCC can copy a call's pair to two temporaries and immediately overwrite
-/// the second with a different word, which alone makes its way back into r0. A copy back to r1 wins.
-priv fn cfg.Block.drops_high_copy(b: cfg.Block) -> bool {
-    let code = b.arm32_code() ?? []
-    let from = 0u8
-    for k in 0..code.len() {
-        let n = code.len() - k - 1
-        let i = code[n]
-        let writes = i.written()
-        if i.class == .BranchLink || i.class == .BranchLinkExchange || writes & 2 != 0 { return false }
-        if writes & 1 != 0 {
-            if from != 0 || i.is_conditional() { return false }
-            from = i.copied() ?? 0
-            if from < 2 { return false }
-        }
-        if from == 0 || n == 0 || writes != 1u32 << from.to_u32() || i.is_conditional() || i.copied() != .Some(1) { continue }
-        if code[n - 1].is_conditional() || code[n - 1].copied() != .Some(0) { return false }
-        let next = code[n + 1]
-        if next.is_conditional() || next.written() != writes { return false }
-        return next.moved_constant().is_some() || (next.copied() is .Some(r) && r != from && r != 1)
-            || (next.class == .LoadStoreImmediate && next.access().is_load && next.access().rn != from)
-    }
-    false
-}
-
-/// Whether `id` is the first word of `call`, or that with some bits changed.
-priv fn ir.Func.has_bits_of(f: ir.Func, id: u32, call: u32, depth: u64) -> bool {
-    let at = f.uncut(id)
-    if at == call { return true }
-    if depth > 5 { return false }
-    let n = f.node(at)
-    match n.op {
-        .And | .Or | .Xor => f.has_bits_of(n.a, call, depth + 1) || f.has_bits_of(n.b, call, depth + 1)
-        .Add if n.bits == 32 => {
-            // Carries inside the changed field are fine. Only a carry out of the word would need an ADC.
-            let a = f.word_limit(n.a, 5)
-            let b = f.word_limit(n.b, 5)
-            a + b <= 0xffff_ffff && (a | b) & 0x8000_0000 != 0 && (f.has_bits_of(n.a, call, depth + 1) || f.has_bits_of(n.b, call, depth + 1))
-        }
-        .Mul | .Shl if n.bits == 32 => {
-            // Shifting right and back by the same amount clears the low bits, also on cores without BFC.
-            let right = f.node(n.a)
-            let by = if n.op == .Shl { f.as_const(n.b) ?? 32 } else if f.as_const(n.b) is .Some(k) && k.popcount() == 1 { k.trailing_zeros() } else { 32 }
-            by < 32 && (right.op == .Shr || right.op == .Sar) && f.is_const(right.b, by) && f.has_bits_of(right.a, call, depth + 1)
-        }
-        .Not => f.has_bits_of(n.a, call, depth + 1)
-        .Insert => {
-            // A halfword pack can also put the top of the call's word back at the same offset.
-            let part = f.node(f.uncut(n.b))
-            f.has_bits_of(n.a, call, depth + 1) || (part.op == .Shr && f.is_const(part.b, n.imm) && f.has_bits_of(part.a, call, depth + 1))
-        }
-        .Zext if f.node(n.a).bits == 32 => f.has_bits_of(n.a, call, depth + 1)
-        .Select => f.has_bits_of(n.b, call, depth + 1) && f.has_bits_of(n.c, call, depth + 1)
-        .Phi => { for a in f.phis[n.imm].args { if a != at && !f.has_bits_of(a, call, depth + 1) { return false } }; true }
-        _ => false
-    }
-}
-
-/// An upper bound on a 32-bit addend. The sum can have a carry, so do not wrap it or treat it as a bit mask.
-priv fn ir.Func.word_limit(f: ir.Func, id: u32, depth: u64) -> u64 {
-    let n = f.node(id)
-    if depth > 0 && n.op == .Add && n.bits == 32 {
-        return std.num.min(0xffff_ffff, f.word_limit(n.a, depth - 1) + f.word_limit(n.b, depth - 1))
-    }
-    f.possible_bits(id, depth) & 0xffff_ffff
-}
-
-/// Whether an unread write of `word` reaches this return with this pair. Across a join, only a predecessor
+/// Whether an unread write of r1 reaches this return with this pair. Across a join, only a predecessor
 /// that supplies both words can show a write. A call leaving the register untouched shows nothing.
-priv fn Lifter.writes_word(l: Lifter, block: u32, returned: (u32, u32), pair: (u32, u32), word: u64) -> bool {
-    let last = l.trails[block][word]
+priv fn Lifter.restores_high(l: Lifter, block: u32, returned: (u32, u32), pair: (u32, u32)) -> bool {
+    let last = l.trails[block][SECOND_WORD]
     if last.is_passed || last.first != .Untouched { return !last.is_passed && last.last == .Yes }
     let f: view ir.Func = l.f
     let work: Vec<(u32, (u32, u32))> = [(block, (f.bare(returned.0), f.bare(returned.1)))]
@@ -656,7 +566,7 @@ priv fn Lifter.writes_word(l: Lifter, block: u32, returned: (u32, u32), pair: (u
         if !seen.insert((at, words)) { continue }
         for k in 0..f.blocks[at].preds.len() {
             let from = f.blocks[at].preds[k]
-            let t = l.trails[from][word]
+            let t = l.trails[from][SECOND_WORD]
             if t.is_passed || (t.only_to != ir.NONE && t.only_to != at) { continue }
             let low = f.word_before(words.0, at, k)
             let high = f.word_before(words.1, at, k)
@@ -721,21 +631,20 @@ priv fn World.returns_halves(w: World, f: ir.Func, is_unread: bool) -> bool {
         }
         if a.is_fixed() && b.is_fixed() {
             // Two constants, of which the code writes the second one for nobody else.
-            if w.convention.style == .Aapcs32 && is_unread { is_shown = true }
+            if is_unread { is_shown = true }
             continue
         }
         // A conditional move keeps what was there for a way that does not come here. No result is in a register for something else.
-        if w.convention.style == .Aapcs32 && a.op == .Input && b.op == .Input && a.imm > 3 && b.imm > 3 { continue }
+        if is_unread && a.op == .Input && b.op == .Input && a.imm > 3 && b.imm > 3 { continue }
         if !f.are_halves(first, second, 0) {
-            // These are only certain for 32-bit ARM, where the results of many functions were compared with their debug information.
-            if w.convention.style != .Aapcs32 { return false }
+            if !is_unread { return false }
             // A sign extension fits a pair on another path, including the unchanged argument. On its own it does
             // not settle whether anyone wants both words.
-            if is_unread && b.op == .Sar && b.bits == 32 && f.resolve(b.a) == first && f.is_const(b.b, 31) {
+            if b.op == .Sar && b.bits == 32 && f.resolve(b.a) == first && f.is_const(b.b, 31) {
                 extends_word = true
                 continue
             }
-            if !(is_unread && (w.takes_high(f, first, second) || f.shifts_across(first, second))) && !f.are_beside(first, second) { return false }
+            if !w.takes_high(f, first, second) && !f.shifts_across(first, second) && !f.are_beside(first, second) { return false }
         }
         is_shown = true
     }
@@ -876,13 +785,14 @@ priv fn ir.Func.carries_on(f: ir.Func, low: u32, high: u32) -> bool {
 }
 
 /// What the two registers `a` and `b` hold together at the end of a return, one pair for each way to get there.
-pub fn ir.Func.together(f: ir.Func, a: u32, b: u32) -> Vec<(u32, u32)> {
+/// Keep cuts when a caller must return the original words, not just a part of each.
+pub fn ir.Func.together(f: ir.Func, a: u32, b: u32, keep_cuts: bool = false) -> Vec<(u32, u32)> {
     let out: Vec<(u32, u32)> = []
     let work: Vec<(u32, u32)> = [(a, b)]
     let seen: Set<(u32, u32)> = Set.new()
     while (try work.pop()).ok() is .Some((x, y)) {
         if x == ir.NONE || y == ir.NONE { continue }
-        let pair = (f.bare(x), f.bare(y))
+        let pair = if keep_cuts { (f.resolve(x), f.resolve(y)) } else { (f.bare(x), f.bare(y)) }
         if !seen.insert(pair) { continue }
         let first = f.nodes[pair.0]
         let second = f.nodes[pair.1]
@@ -995,10 +905,7 @@ pub fn World.fills_second(w: World, lifted: Lifted) -> bool {
         for (first, second) in f.together(value, high) {
             if first == ir.NONE || second == ir.NONE { return false }
             let next = f.nodes[second]
-            // A saved high can also be an argument to a call before it is restored. It still lets
-            // the other exit pass on a whole pair, including through a jump to the actual callee.
-            if next.op == .CallExtra && ir.extra_of(next) == .High && (f.resolve(f.calls[next.call_index()].node) == first
-                || (lifted.high_evidence == .For && w.returns_pair(f, next))) { continue }
+            if next.op == .CallExtra && ir.extra_of(next) == .High && f.resolve(f.calls[next.call_index()].node) == first { continue }
             if next.op == .Input || next.op == .Undef || lifted.popped.contains(second) || (elsewhere[second] && !next.is_fixed()) { return false }
         }
     }
@@ -1871,7 +1778,7 @@ priv fn World.uses_floats(w: World, lifted: Lifted) -> bool {
 }
 
 @derive(Copy, Eq)
-priv enum Evidence { For, Neither, Against }
+pub enum Evidence { For, Neither, Against }
 
 /// Whether the way a value was made shows that it is a floating-point number.
 priv fn float_evidence(f: ir.Func, id: u32, depth: u64) -> Evidence {
