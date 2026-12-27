@@ -828,9 +828,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   store out only if the address is exactly where the words for a call begin and the place is above it: a call that has such words cannot get their own address as an argument, but any other address in an unread place may be one.
 - A structure by value on 32-bit ARM can start in registers and go on on the stack. The function stores those registers right below, and
   goes through both (`continues_registers`). How many words there are only shows in the calls and in loops that end at a fixed address
-  (`words_to_end`); otherwise there is a note. In C, that takes an array with a copy of all of them. In a unit, i386 gets one as well if
-  calls show the number: nothing in C keeps parameters next to each other, and GCC with a stack protector moves the ones whose address is
-  in use. The registers that a compiler for i386 chooses have no place in the row.
+  (`words_to_end`); otherwise there is a note. In C, that takes an array with a copy of all of them. In a unit, a private i386 function
+  can use a copy too: nothing in C keeps parameters next to each other. A visible call cannot limit the copy for an export or callback.
+  What looks like a structure there can be a `va_list` that another caller makes longer. Registers chosen by the compiler for i386
+  have no place in the row.
 - On i386, MIPS32 and Windows x64, all arguments are in a row as well (`Convention.is_in_a_row`), but the address of one
   can also be that of a parameter, as in `f(int a, int b) { g(&b); }`, and on i386 no prologue tells them apart. It counts
   as a list if the function goes through it in a loop or stores the address, if callers pass more words than it uses by

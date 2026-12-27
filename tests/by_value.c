@@ -6,6 +6,7 @@
 typedef uint8_t u8; typedef uint32_t u32;
 #define KEEP __attribute__((noinline))
 
+#ifndef OUTSIDE
 struct eight_words { int32_t w[8]; }; struct five_words { int32_t w[5]; }; struct eleven_bytes { u8 w[11]; };
 static KEEP int32_t goes_up(struct eight_words s) { u32 t = 0; for (int i = 0; i < 8; i++) t = t * 2 + (u32)s.w[i]; return (int32_t)t; }
 //@ i32 walks_up i32 i32
@@ -26,3 +27,29 @@ KEEP int32_t gives_words(int32_t a, u32 k) { return gives((struct eight_words){ 
 static KEEP int32_t mixes(struct eleven_bytes s, u32 n) { u32 t = 1; for (u32 i = 0; i < n % 11 + 1; i++) t = t * 3 + s.w[i]; return (int32_t)t; }
 //@ i32 mixes_bytes i32 u32
 KEEP int32_t mixes_bytes(int32_t a, u32 n) { struct eleven_bytes s = { { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 } }; s.w[a & 7] = (u8)a; return mixes(s, n) ^ 1; }
+
+// On i386 the address passed to gather could instead be that of a structure. The only
+// visible call supplies one extra word, but the caller in another file supplies four.
+#ifdef __i386__
+#include <stdarg.h>
+KEEP u32 gather(u32 n, va_list xs) {
+    u32 sum = 1;
+    for (u32 i = 0; i < n; i++) sum = sum * 3 + va_arg(xs, u32);
+    return sum;
+}
+KEEP u32 relay(u32 n, u32 bias, ...) {
+    va_list xs;
+    va_start(xs, bias);
+    u32 sum = gather(n, xs);
+    va_end(xs);
+    return bias + sum;
+}
+KEEP u32 short_user(u32 a) { return relay(1, a, 11u) + 1; }
+#endif
+#else
+//@only i386
+//@outside
+u32 relay(u32 n, u32 bias, ...);
+//@ u32 longer_list u32 u32
+u32 longer_list(u32 bias, u32 last) { return relay(4, bias, 11u, 23u, 37u, last); }
+#endif
