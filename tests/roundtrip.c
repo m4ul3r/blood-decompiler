@@ -181,8 +181,8 @@ unsigned long fnv1a(const unsigned char *p, int n) { unsigned long h = 0xcbf29ce
 unsigned crc32(const unsigned char *p, int n) { unsigned c = ~0u; while (n--) { c ^= *p++; for (int k = 0; k < 8; k++) c = c & 1 ? (c >> 1) ^ 0xedb88320u : c >> 1; } return ~c; }
 //@ u32 adler u8* n
 unsigned adler(const unsigned char *p, int n) { unsigned a = 1, b = 0; for (int i = 0; i < n; i++) { a = (a + p[i]) % 65521; b = (b + a) % 65521; } return b << 16 | a; }
-//@ ulong murmur_mix ulong
-unsigned long murmur_mix(unsigned long k) { k ^= k >> 33; k *= 0xff51afd7ed558ccdUL; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53UL; k ^= k >> 33; return k; }
+//@ u64 murmur_mix u64
+uint64_t murmur_mix(uint64_t k) { k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL; k ^= k >> 33; return k; }
 //@ u32 xorshift u32
 unsigned xorshift(unsigned x) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; }
 //@ void rc4ish u8* n
