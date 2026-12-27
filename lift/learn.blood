@@ -231,6 +231,7 @@ priv fn World.is_current(w: World, addr: u64) -> bool {
     for to in last.lifted.callees { if (w.changed.get_cloned(to) ?? 0) > last.at { return false } }
     for to in last.lifted.models { if (w.changed.get_cloned(to) ?? 0) > last.at { return false } }
     for to in last.lifted.imports { if (w.changed.get_cloned(to) ?? 0) > last.at { return false } }
+    for to in last.lifted.open_jumps { if (w.called_at.get_cloned(to) ?? 0) > last.at { return false } }
     true
 }
 
@@ -350,14 +351,86 @@ test "a function under O32 keeps the order of its parameters when it turns out t
     assert agreed_o32(abi.O32, longer, abi.Signature { params: [.Int], ..shape.clone() }).params == [abi.Kind.Int, abi.Kind.Int, abi.Kind.Int]
 }
 
+/// `new` with what callers were told in `old`, where that says what a call can leave out: it never gets less strict again. How many
+/// words of a list a function reads can depend on a call that it makes itself, and that call on how many it reads.
+priv fn agree_on_calls(old: abi.Signature, mut new: abi.Signature) {
+    if old.selected != new.selected {
+        // Those for one value come before the ones for all others, and what holds for every call is last.
+        let selected: Vec<(u64, u8, Option<u64>, u64)> = []
+        for turn in 0..3 {
+            for from in [old.selected.clone(), new.selected.clone()] {
+                for (k, bits, value, _) in from {
+                    let place = if bits == 0 { 2 } else if value.is_none() { 1 } else { 0 }
+                    if place != turn || (for (a, b, c, _) in selected { if a == k && b == bits && c == value { break true } } else { false }) { continue }
+                    selected.push((k, bits, value, std.num.max(old.most_read(k, bits, value), new.most_read(k, bits, value))))
+                }
+            }
+        }
+        new.selected = move selected
+    }
+    new.reads = std.num.max(old.reads, new.reads)
+    new.ignored &= old.ignored
+    if old.place_unbounded { new.place_unbounded = true }
+}
+
+/// How many words a function with the signature `s` reads at most if the `bits` of argument `k` are `value`. See `abi.Signature.selected`.
+priv fn abi.Signature.most_read(s: abi.Signature, k: u64, bits: u8, value: Option<u64>) -> u64 {
+    let most: u64 = if s.reads == 0 { NO_LIMIT } else { s.params.len() + s.reads }
+    let is_exact = false
+    for (at, size, which, words) in s.selected {
+        if size == 0 { most = std.num.min(most, words); continue }
+        if at != k || size != bits || is_exact { continue }
+        if which == value { is_exact = true; most = words } else if which.is_none() { most = words }
+    }
+    most
+}
+
+/// More words than any call passes in registers.
+priv const NO_LIMIT: u64 = 64
+
+test "what a call can leave out only ever gets less" {
+    let shape = abi.Signature { result: .Int, params: [.Int], format: 0, scans: false, open: true, beyond: false, ignored: 0, pair: false, place: 0 }
+    // Two answers that take turns, as those for `sqlite3_config` did.
+    let one = abi.Signature { reads: 1, ignored: 3, ..shape.clone() }
+    let three = abi.Signature { reads: 3, ignored: 2, selected: [(0, 32, .Some(4), 2), (0, 32, .None, 3)], ..shape.clone() }
+    let told = one.clone()
+    let changes: u64 = 0
+    for k in 0..10 {
+        let new = if k % 2 == 0 { three.clone() } else { one.clone() }
+        agree_on_calls(told, mut new)
+        if new != told { changes += 1 }
+        told = new
+    }
+    assert changes == 1 && told.reads == 3 && told.ignored == 2 && told.selected == three.selected
+    // If one of them does not know how many words it reads, nothing limits that any more.
+    let unknown = shape.clone()
+    agree_on_calls(three, mut unknown)
+    assert unknown.reads == 3 && unknown.selected == [(0, 32, .Some(4), NO_LIMIT), (0, 32, .None, NO_LIMIT)]
+}
+
+/// How often `World.finish_all_watched` lifts one function. What callers are told only changes in one direction there, so this is for
+/// what nobody has thought of.
+priv const MOST_LAST_ROUNDS: u64 = 64
+
 /// Makes sure that `take_finished` has each of the `functions`, and that calls fit what they call.
 ///
 /// Among functions that call each other in circles, some may still change after `settle` has given up on
-/// them. Their callers are lifted again then.
+/// them. Their callers are lifted again then. One that does not come to an end stays as it is at last, with a note.
 pub fn World.finish_all_watched(mut w: World, functions: Vec<elf.Function>) needs { std.tasks.Tasks, Progress } {
+    let rounds: Map<u64, u64> = Map.new()
     loop {
-        let rest = [k for k in 0..functions.len() if !w.is_current(functions[k].addr) && !w.failed.contains(functions[k].addr)]
-        if rest.len() == 0 { return }
+        let open = [k for k in 0..functions.len() if !w.is_current(functions[k].addr) && !w.failed.contains(functions[k].addr)]
+        let rest = [k for k in open if (rounds.get_cloned(functions[k].addr) ?? 0) < MOST_LAST_ROUNDS]
+        if rest.len() == 0 {
+            for k in open {
+                let addr = functions[k].addr
+                let .Some(last) = w.finished.remove(addr) else { continue }
+                last.lifted.problems.push(diagnostic.at(.IncompleteAnalysis, addr, "what this and the functions that it calls show about each other did not settle, so arguments of a call can be missing"))
+                w.finished.insert(addr, last)
+            }
+            return
+        }
+        for k in rest { rounds.insert(functions[k].addr, (rounds.get_cloned(functions[k].addr) ?? 0) + 1) }
         let addrs = [functions[k].addr for k in rest]
         let watched = std.tasks.par_map_dynamic(rest.view_of(), 1, { k => w.lift_watched(functions[k]) })
         let done = also_alone(addrs, move watched, { k => w.lift_once_more(functions[rest[k]]) })
@@ -369,12 +442,14 @@ pub fn World.finish_all_watched(mut w: World, functions: Vec<elf.Function>) need
             match move result {
                 .Ok(last) => {
                     if last.lifted.dropped || last.lifted.trusted { w.doubtful.insert(addr) }
+                    if w.kept.get_view(addr) is .Some(kept) { last.lifted.kept.retain { x => kept.contains(x) } }
                     let is_known = w.kept.get_view(addr) is .Some(kept) && kept == last.lifted.kept
                     if w.found.get_view(addr) is .Some(told) {
                         if !w.declared.contains(addr) && w.convention.style != .Windows {
                             if w.convention.is_o32() { last.signature = agreed_o32(w.convention, told, last.signature) } else { agree(w.convention, told, mut last.signature) }
                         }
                         last.signature.extra = agreed_extra(told.extra, last.signature.extra)
+                        agree_on_calls(told, mut last.signature)
                         // What one of two functions that call each other changes can depend on what the other one does.
                         last.signature.clobbered |= told.clobbered
                         if told != last.signature { is_known = false }
@@ -536,6 +611,7 @@ pub fn World.apply(mut w: World, addr: u64, move found: Finding) {
     for to in lifted.callees { if (w.changed.get_cloned(to) ?? 0) > done.at { is_behind = true } }
     for to in lifted.models { if (w.changed.get_cloned(to) ?? 0) > done.at { is_behind = true } }
     for to in lifted.imports { if (w.changed.get_cloned(to) ?? 0) > done.at { is_behind = true } }
+    for to in lifted.open_jumps { if (w.called_at.get_cloned(to) ?? 0) > done.at { is_behind = true } }
     if is_behind { w.mark_stale(addr) }
     let callees = lifted.callees.clone()
     w.finished.insert(addr, done)
@@ -612,7 +688,7 @@ fn World.note_results(w: World, addr: u64, lifted: Lifted, mut notes: Vec<Note>)
                 let bits = if stored != 0 { stored } else { n.bits }
                 let is_narrow = w.signature(to) is .Some(s) && (s.result == .Float || s.real == .Float)
                 // A whole register can also be one that nobody has touched before the next call, whatever that seems to take.
-                let is_sure = stored != 0 || (w.has_one_result() && lifted.moved.contains(id)) || is_float_like(f, numbers, id) || (is_narrow && n.bits == 64 && uses_upper_half(f, users, in_memory, id))
+                let is_sure = stored != 0 || (w.has_one_result() && lifted.moved.contains(id)) || is_float_like(f, numbers, id) || (is_narrow && n.bits == 64 && uses_upper_half(f, users, in_memory, id)) || f.goes_among_numbers(users, id)
                 let is_number = is_sure || n.bits > 80 || w.has_purpose(f, lifted.slots, users, first, id)
                 let kind: abi.Kind = match bits { 32 => .Float, 128 => .Quad, _ => .Double }
                 // One that is only handed on is as wide as what callers want of this function.
@@ -720,6 +796,31 @@ fn World.only_hands_on(w: World, addr: u64) -> bool {
         for caller in callers { if !known.contains(caller) { return false }; work.push(caller) }
     }
     true
+}
+
+/// Whether `id`, a number that a call left in the first register, is an argument of another call for certain: the code has moved it to a
+/// register behind that one, or has set such a register for the same call.
+priv fn ir.Func.goes_among_numbers(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
+    let work: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        for u in users[at] {
+            if u == ir.NONE { continue }
+            let n = f.nodes[u]
+            match n.op {
+                .Zext | .Trunc | .FloatWords => work.push(u)
+                .Call => {
+                    let call: view ir.Call = f.calls[n.imm]
+                    // What the callee takes shows nothing by itself: many get what is left over.
+                    let last = std.num.min(call.certain_floats, call.floats.len())
+                    for k in (if call.sets_later_float { 0u64 } else { 1 })..last { if f.resolve(call.floats[k]) == at { return true } }
+                }
+                _ => ()
+            }
+        }
+    }
+    false
 }
 
 /// Whether something needs `id`, apart from calls that may only find it in a register, and returns in `returned`.
@@ -847,7 +948,7 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
             if w.found.contains(to) && w.left_on_stack(to) < count { w.mark_stale(to) }
         }
         .WholeVector(to) => {
-            if w.convention.style == .Aapcs64 { w.note_import_use(to, false, .Quad) }
+            if w.convention.style == .Aapcs64 { w.note_import_use(to, false, .Quad) } else if w.convention.style == .SystemV { w.note_import_whole(to) }
             if w.whole_vectors.insert(to) && w.found.get_view(to) is .Some(s) && s.result != .Quad { w.mark_stale(to) }
         }
         .Float { to, kind, is_number, is_sure } => {
@@ -884,7 +985,7 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
             let is_import = w.image.extern_at(to) is .Some(_) && w.signature(to) is .None
             // Only somebody who calculates with a number says more than one who may just have found a word.
             let is_number = w.import_uses.get_cloned(to) is .Some((_, kind)) && kind != .Void
-            if !w.is_number_import(to) && (is_sure || !is_number) { w.note_import(to, w.convention.word_kind(), false) }
+            if !w.is_number_import(to) && (is_sure || !is_number) && (is_real || !w.is_whole_import(to)) { w.note_import(to, w.convention.word_kind(), false) }
             if is_import { if is_sure { w.results.insert(to) } else { w.possible_results.insert(to) } }
             if !is_real || w.image.function_at(to) is .None { return }
             // Until it was analyzed, callers do not know whether it comes back, and may take what is behind the call for the
@@ -908,9 +1009,10 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
             if w.hands_over.contains(to) || (w.finished.get_view(to) is .Some(last) && last.lifted.is_addressed) { w.mark_stale(to) }
         }
         .CalledWith { to, count } => {
-            if count == 0 { if !w.wordless.insert(to) || !w.called_with.contains(to) { return } }
+            if count == 0 { if !w.wordless.insert(to) || !(w.convention.style == .Cdecl || w.called_with.contains(to)) { return } }
             else if count <= (w.called_with.get_cloned(to) ?? 0) { return }
             else { w.called_with.insert(to, count); if w.wordless.contains(to) { return } }
+            if w.convention.style == .Cdecl { w.clock += 1; w.called_at.insert(to, w.clock) }
             // What this shows has changed for those that jump there. See `Lifter.hidden_words`.
             for other in w.jumpers.get_cloned(to) ?? [] { w.mark_stale(other) }
         }
@@ -1655,11 +1757,29 @@ priv fn World.note_import_number(mut w: World, to: u64, kind: abi.Kind, is_secon
     if !w.is_foreign(to) || w.signature(to) is .Some(_) { return }
     let s = w.imports.get_cloned(to) ?? NO_IMPORT
     if is_second && (s.result == .Void || s.result.is_float()) { s.result = .Double; s.pair = true }
-    if !is_second && w.convention.style == .SystemV && kind.bits() <= 64 {
+    if !is_second && w.convention.style == .SystemV && kind.bits() <= 64 && s.result != .Quad {
         s.real = kind
         if s.result == .Extended { s.result = kind; s.pair = false; w.tell_importers(to) }
     }
     w.imports.insert(to, s)
+}
+
+/// Notes that a caller on x86-64 needs all of the first vector register as the import at `to` leaves it. A caller that looks at a word
+/// is right as well, and C cannot return both.
+priv fn World.note_import_whole(mut w: World, to: u64) {
+    if w.image.extern_at(to) is .None || w.signature(to) is .Some(_) || w.word_results.contains(to) { return }
+    let s = w.imports.get_cloned(to) ?? NO_IMPORT
+    if s.result == .Quad || s.result == .Extended { return }
+    s.result = .Quad
+    s.real = .Void
+    s.pair = false
+    w.imports.insert(to, s)
+    w.tell_importers(to)
+}
+
+/// Whether callers show that the function at `to`, of another library, returns a whole vector register.
+fn World.is_whole_import(w: World, to: u64) -> bool {
+    w.imports.get_view(to) is .Some(s) && s.result == .Quad && (w.is_number_import(to) || (w.convention.style == .SystemV && w.image.extern_at(to).is_some()))
 }
 
 const NO_IMPORT: abi.Signature = abi.Signature { result: .Void, params: [], format: 0, scans: false, open: true, beyond: false, ignored: 0, pair: false, place: 0 }
@@ -1887,7 +2007,7 @@ priv fn ir.Func.is_on_stack(f: ir.Func, id: u32) -> bool { f.leads_to_stack(id, 
 /// the address.
 fn ir.Func.may_be_on_stack(f: ir.Func, id: u32) -> bool { f.leads_to_stack(id, true) }
 
-priv fn ir.Func.leads_to_stack(f: ir.Func, id: u32, is_open: bool, from: i64 = std.i64.MIN) -> bool {
+priv fn ir.Func.leads_to_stack(f: ir.Func, id: u32, is_open: bool) -> bool {
     let work: Vec<u32> = [id]
     let seen: Set<u32> = Set.new()
     while (try work.pop()).ok() is .Some(raw) {
@@ -1895,7 +2015,7 @@ priv fn ir.Func.leads_to_stack(f: ir.Func, id: u32, is_open: bool, from: i64 = s
         if !seen.insert(at) { continue }
         let n = f.nodes[at]
         match n.op {
-            .Frame => if n.imm.to_i64() >= from { return true }
+            .Frame => return true
             .Add if is_open => { work.push(n.a); work.push(n.b) }
             .Add | .Sub | .And => work.push(n.a)
             .Phi => { if is_open && f.phis[n.imm].args.is_empty() { return true }; for a in f.phis[n.imm].args { work.push(a) } }
@@ -2077,22 +2197,6 @@ fn World.whole_inputs(w: World, f: ir.Func, widths: Map<u64, u8>, is_open: bool 
     out
 }
 
-/// Unlike `surely_reads_stack`, this includes a loop that may reach the stack only after consuming the saved registers.
-/// Taking the address for `va_start` alone is not a read.
-fn World.reads_list_stack(w: World, to: u64) -> bool {
-    let .Some(last) = w.finished.get_view(to) else { return false }
-    let .Some(v) = last.lifted.variadic else { return false }
-    if v.is_fixed { return false }
-    let from = w.convention.stack_start + (v.on_stack * w.convention.bytes()).to_i64()
-    let f: view ir.Func = last.lifted.f
-    let live = f.live()
-    for i in 0..f.nodes.len() {
-        let n = f.nodes[i]
-        if live[i] && n.op == .Load && f.leads_to_stack(n.a, false, from) { return true }
-    }
-    false
-}
-
 /// Whether the function at `to` has a list and takes an argument on the stack from it, whichever way it goes. A call that passes
 /// none there has lost one.
 fn World.surely_reads_stack(w: World, to: u64) -> bool {
@@ -2210,7 +2314,8 @@ fn World.describe(w: World, lifted: Lifted, result: abi.Kind) -> abi.Signature {
         while open_end(c, lifted.f, from) is .Some((at, _)) {
             if c.stack_index(at) is .Some(k) && k < MOST_ON_STACK && k + 1 > on_stack { on_stack = k + 1 }
             let given = w.words.get_cloned(lifted.f.blocks[0].addr) ?? 0
-            if at == start && given > on_stack && given < MOST_ON_STACK { on_stack = given }
+            // On 32-bit ARM, it can start in any of the registers.
+            if (at == start || (c.style == .Aapcs32 && at < c.stack_start)) && given > on_stack && given < MOST_ON_STACK { on_stack = given }
             // On Windows, a variable can be where a register would be stored, below the one that matters.
             from = at + 1
         }

@@ -581,10 +581,19 @@ proves correct behavior. For timing and peak memory, run one input per process.
   gets from a caller, a word at all other calls of the callee, or a C++ name (`abi.words_by_name`). Otherwise the arguments
   after the registers are lost without a note. That goes for all machines, and where more than four registers hold arguments
   there is no note at all.
-- On 64-bit Windows, the linker puts `jmp [slot]` next to the code for an import that was not declared as one (`pe_stubs`).
-  Compilers end functions like that, too, but with a prefix. On i386 there is none, and the stubs still are functions: a
-  function that hands on its arguments through one shows how many only by its callers, which nothing keeps for an import, and
-  the address of a stub is a plain number in the code, which would have to become the import.
+  In a chain (`f` calls `g`, `g` does something and calls such a function), 32-bit ARM takes its call for one of the import, with and
+  without registers for numbers (`World.stands_for`). The words on the stack are then as many as any caller seems to have, so calls
+  can show some that were only left there. x86-64 and ARM64 do not do that, and `decompile` shows too few of them.
+- On Windows, the linker puts `jmp [slot]` next to the code for an import that was not declared as one (`pe_stubs`). Compilers
+  end functions like that, too: for x86-64 with a prefix, for i386 without. There, a symbol with a name of its own keeps the function,
+  and without symbols, what comes before and behind the jump decides. `cfg.leave_out_stubs` only ends a function before a stub
+  if the code before that never goes on to it, and one that only is that jump means the same as the import. What comes behind the stubs
+  stays, as a part of some function: GCC moves unlikely code there (`.cold`), and without symbols, only the jumps to it show that.
+- i386 code shows how many words an import gets only by all its calls (`World.called_with`), and a jump leaves some of them in their place.
+  A call through a stub gets as many as the longest one, as far as something was put there that no call has used up since
+  (`Outgoing.fresh`). One call that finds nothing at all, also not in the words behind the first one, shows that there are none (`World.wordless`): `_errno` is often called
+  between the arguments of another function. What a call only seems to take that way must not count as a use of the place
+  (`Lifter.touched`), or the call that it is for loses it.
 - The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
   A program can have an `err`, an `error` or an `exit` of its own, so the code decides for a function of the image,
   also for those of the C library in a program that is linked statically. Names that C reserves (`__stack_chk_fail`,
@@ -827,6 +836,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the callers show (`World.note_arguments`), if they set a later one. That one has to be for the call: GCC knows which
   registers a function in the same file leaves alone, and keeps its own values there. If the caller reads such a register again
   before it writes it, it says nothing (`ir.Call.keeps`).
+- A function that only jumps to one with a list hands on the stack it was called with, and nothing in it shows how much. So
+  `lift/list_reads.blood` goes through the callee with the numbers that the jump leaves in the registers and counts what it
+  reads above the stack pointer. Numbers count as known only if nothing else can change them: constants, constant memory, and
+  what the callee itself stored where nobody else has the address. For anything else it goes both ways, and what it has seen
+  until it gives up is never the answer. Then a constant text for the last named argument bounds the list, unless more was
+  read than that allows and nothing there looks for `%`. If there is no such text either, the function gets a note.
 - Where a function hands on its last named argument together with that list, the former counts as a format, but only if the
   function that gets them can read one (`World.reads_format`): it compares a character with `%` or has one looked for, or it
   hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
