@@ -582,6 +582,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Outgoing.fresh`). One call that finds nothing at all, also not in the words behind the first one, shows that there are none (`World.wordless`): `_errno` is often called
   between the arguments of another function. What a call only seems to take that way must not count as a use of the place
   (`Lifter.touched`), or the call that it is for loses it.
+- On i386, a word on the stack without a value is padding of a structure if one with a value comes behind it for the same call
+  (`Lifter.is_unset_part`). A register that is only pushed to move the stack pointer has no value either: `only_room` has those. A word that
+  is not even written still ends the arguments. At `-O0`, a variable that nothing reads can lie behind such a hole, and would become one.
 - The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
   A program can have an `err`, an `error` or an `exit` of its own, so the code decides for a function of the image,
   also for those of the C library in a program that is linked statically. Names that C reserves (`__stack_chk_fail`,
@@ -824,6 +827,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the callers show (`World.note_arguments`), if they set a later one. That one has to be for the call: GCC knows which
   registers a function in the same file leaves alone, and keeps its own values there. If the caller reads such a register again
   before it writes it, it says nothing (`ir.Call.keeps`).
+- It does not set its place on the stack either, and an argument of an earlier call can still be there. So the bits of
+  `Signature.ignored` go on after the registers with the words on the stack, and `Lifter.is_leftover` passes 0 for such a word if
+  nothing was stored there for the call. A load would take the store away from the earlier call. A word counts as
+  used if some pointer of the callee can lead there (`stack_uses`), also by an index. Under O32, the bits count from the first word behind the
+  numbers in registers of their own (`Taken.leading`).
 - A function that only jumps to one with a list hands on the stack it was called with, and nothing in it shows how much. So
   `lift/list_reads.blood` goes through the callee with the numbers that the jump leaves in the registers and counts what it
   reads above the stack pointer. Numbers count as known only if nothing else can change them: constants, constant memory, and
