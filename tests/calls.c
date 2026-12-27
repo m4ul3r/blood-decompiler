@@ -393,7 +393,6 @@ static KEEP long gather(const char *kinds, ...) {
     va_end(list);
     return sum;
 }
-//@wrong shared_call arm32 gcc -O[123s].*|clang -O0
 //@ long shared_call i32 long f64
 KEEP long shared_call(int k, long a, double d) {
     long there = a ^ 0x1234567890abcdef;

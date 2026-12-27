@@ -362,7 +362,6 @@ static KEEP int add_all(int count, ...) { va_list ap; va_start(ap, count); int s
 //@ i32 call_variadic i32 i32 i32
 int call_variadic(int a, int b, int c) { return add_all(8, a, b, c, a + b, b - c, 7, a * 2, b * 3) + add_all(2, c, a); }
 static KEEP double mix_all(const char *kinds, ...) { va_list ap; va_start(ap, kinds); double s = 0; for (; *kinds; kinds++) if (*kinds == 'd') s += va_arg(ap, double); else s = s * 2 - va_arg(ap, int); va_end(ap); return s; }
-//@wrong call_mixed arm32 gcc -O[2s] -marm
 //@ f64 call_mixed f64 i32 f64
 double call_mixed(double x, int n, double y) { return mix_all("dididddddddd", x, n, y, 3, x, y, 1.0, 2.0, 3.0, y, x, 0.5); }
 static KEEP int log_to(char *out, const char *format, ...) { va_list ap; va_start(ap, format); int n = vsnprintf(out, 60, format, ap); va_end(ap); return n + 1; }
@@ -396,7 +395,6 @@ static KEEP int unpack_pair(long *words, double *number, ...) {
     va_end(ap);
     return tail;
 }
-//@wrong variadic_pair arm32 clang -O[1s]
 //@ i32 variadic_pair long* f64* i8 f32
 int variadic_pair(long *words, double *number, signed char tail, float f) {
     return unpack_pair(words, number, words[4], words[3], words[0], (struct pair){ words[1], words[2] }, tail, f);
