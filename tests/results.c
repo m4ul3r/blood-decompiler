@@ -46,6 +46,38 @@ KEEP struct two_numbers through_other(double a, double b) { return turns_first((
 struct pieces { int32_t v[4]; };
 KEEP int32_t picks_piece(int32_t k, struct pieces p, int32_t a, int32_t b) { return p.v[k & 3] < a ? a : b; }
 
+// What another function has left in the register for numbers is not the result if the code puts a word in the other one
+// after that, even if it looks at the word itself.
+static KEEP double raises(double *p) { return *p = *p * 0.5 + 1; }
+KEEP int32_t resets_flag(double *p, int32_t *flag) { raises(p); int32_t k = *flag; *flag = 0; if (k > 3) flag[1] = 2; return k; }
+KEEP double raises_and_tests(double *p, int32_t *flag) { double r = raises(p); if (*flag > 3) flag[1] = 2; return r; }
+
+// Nobody knows what comes back from a call through a pointer. The next call finds a number in its register, which only
+// means something if the flag is set.
+static KEEP int64_t *same_place(int64_t *p) { return p; }
+static KEEP int64_t *next_place(int64_t *p) { return p + 1; }
+static int64_t *(*const volatile places[])(int64_t *) = { same_place, next_place };
+KEEP void weighs(int64_t *p, float by) { if (*p & 64) p[1] = (int64_t)by; }
+void weighs_nothing(int64_t *p) __asm__("weighs");
+KEEP int64_t *finds_place(int64_t *p, int32_t k) { int64_t *q = places[k & 1](p); if (*q & 4) weighs_nothing(q); return q; }
+
+// The word that is left next to a number is only there for a call through a pointer, which may take one.
+static KEEP double half_of(double x) { return x * 0.5; }
+static KEEP double third_of(double x) { return x * 3; }
+static double (*const volatile parts[])(double) = { half_of, third_of };
+KEEP double flagged_number(int64_t *p) { int16_t flags = *p; if (flags & 8) return *(int32_t *)(p + 1); if (flags & 4) return p[1] & 255; return 0; }
+KEEP double part_of_number(int64_t *p, int32_t k) { return parts[k & 1](flagged_number(p)); }
+KEEP double twice_number(int64_t *p) { return flagged_number(p) * 2; }
+
+// Such a call says that there is a word where the number is only what the call before the word has left.
+KEEP int32_t flips_word(int32_t x) { return x ^ 0x155; }
+static KEEP int32_t cuts_word(int32_t x) { return x & 0xffff; }
+static int32_t (*const volatile changes[])(int32_t) = { flips_word, cuts_word };
+KEEP int32_t loads_or_calls(double *p, int32_t *word) { raises(p); if (*word & 1) return *word; return flips_word(word[1]); }
+KEEP int32_t loads_or_asks(double *p, int32_t *word) { raises(p); if (*word & 1) return *word; return changes[word[1] & 1](word[1]); }
+KEEP int32_t changes_called(double *p, int32_t *word, int32_t k) { return changes[k & 1](loads_or_calls(p, word)); }
+KEEP int32_t changes_asked(double *p, int32_t *word, int32_t k) { return changes[k & 1](loads_or_asks(p, word)); }
+
 #else
 //@outside
 struct two_numbers sum_and_difference(double a, double b);
@@ -65,6 +97,14 @@ struct three_numbers given_or_scaled(struct three_numbers p, float by);
 struct two_numbers through_other(double a, double b);
 struct pieces { int32_t v[4]; };
 int32_t picks_piece(int32_t k, struct pieces p, int32_t a, int32_t b);
+double raises_and_tests(double *p, int32_t *flag);
+int32_t resets_flag(double *p, int32_t *flag);
+int64_t *finds_place(int64_t *p, int32_t k);
+double flagged_number(int64_t *p);
+double part_of_number(int64_t *p, int32_t k);
+double twice_number(int64_t *p);
+int32_t changes_called(double *p, int32_t *word, int32_t k);
+int32_t changes_asked(double *p, int32_t *word, int32_t k);
 
 // Whole numbers, so that no calculation gives "not a number".
 #define NUMBER(x) ((double)(int16_t)(x) / 4)
@@ -104,4 +144,17 @@ void uses_given_or_scaled(int32_t a, int32_t b, double *to) { struct three_numbe
 void uses_through_other(int32_t a, int32_t b, double *to) { struct two_numbers r = through_other(NUMBER(a), NUMBER(b)); to[0] = r.a; to[1] = r.b; }
 //@ i32 uses_piece i32 i32 i32
 int32_t uses_piece(int32_t k, int32_t a, int32_t b) { return picks_piece(k, (struct pieces){ { a, b, a ^ b, 7 } }, a - b, b + 1); }
+//@ f64 uses_raises_and_tests i32 i32*
+double uses_raises_and_tests(int32_t a, int32_t *flag) { double x = NUMBER(a); return raises_and_tests(&x, flag) + x; }
+//@ i64 uses_found_place i64 i64 i32
+int64_t uses_found_place(int64_t a, int64_t b, int32_t k) { int64_t p[3] = { a & 15, b & 15, 5 }; return *finds_place(p, k) + 16 * (finds_place(p, k + 1) - p); }
+//@ void uses_flagged_number i64 i64 f64*
+void uses_flagged_number(int64_t a, int64_t b, double *to) { int64_t p[2] = { a, b }; to[0] = flagged_number(p); to[1] = twice_number(p); to[2] = part_of_number(p, a >> 5); }
+//@ i32 uses_changed_words i32 i32 i32
+int32_t uses_changed_words(int32_t a, int32_t b, int32_t k) { double x = NUMBER(k); int32_t word[2] = { a, b }; return changes_called(&x, word, k) ^ changes_asked(&x, word, k); }
+
+// On ARM64, C has no result that is in both registers. The number is shown there, with a note.
+//@only x86-64
+//@ i32 uses_reset_flag i32 i32*
+int32_t uses_reset_flag(int32_t a, int32_t *flag) { double x = NUMBER(a); return resets_flag(&x, flag) + (int32_t)x; }
 #endif
