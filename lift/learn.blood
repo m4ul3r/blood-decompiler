@@ -20,7 +20,11 @@ pub struct Finished {
     pub reads_first: bool
     /// See `World.needs_number`.
     pub needs_number: bool
+    /// Extra evidence for a two-word ARM result, kept separate until ordinary inference has settled.
+    priv pair_offer: PairOffer
 }
+
+priv enum PairOffer { None, Own, Needs(Vec<u64>) }
 
 /// Whose results a function does something with, and whether it returns a number that it has made or loaded itself. See
 /// `handed_results`.
@@ -242,6 +246,10 @@ priv fn World.finalize(w: World, addr: u64, move lifted: Lifted, keep_result: bo
     if !w.mode.is_exact() && w.convention.is_narrow() && w.fills_second(lifted) { for c in lifted.f.calls { if c.callee is .Direct(to) && hands_on_both(lifted.f, c) { lifted.hands_on.insert(to) } } }
     if w.asks_about_seconds() { lifted.wholes = w.wholes(lifted.f) }
     if w.returns_pairs_in_memory() && !shape.pair && !shape.kind.is_float() && w.loses_second(lifted) { lifted.problems.push(diagnostic.at(.AmbiguousResult, addr, LOST_SECOND.clone())) }
+    let pair_offer = if !keep_result && w.convention.style == .Aapcs32 && !w.mode.is_exact() && !shape.pair
+        && shape.kind == .Int && shape.real == .Void && !w.declared.contains(addr) && lifted.high_evidence != .Against {
+        if w.makes_pair(lifted) { PairOffer.Own } else { w.pair_from_calls(lifted) }
+    } else { PairOffer.None }
     let signature = w.finish(mut lifted, shape)
     signature.clobbered = lifted.clobbered
     signature.place = place
@@ -257,7 +265,7 @@ priv fn World.finalize(w: World, addr: u64, move lifted: Lifted, keep_result: bo
             break true
         } else { false }) { signature.ignored = 0 }
     }
-    Finished { lifted, signature, at: w.scheduler.clock, basis: w.basis(addr, is_doubtful), place_callees, undecided, hands_on: handed_results(lifted.f), reads_first: w.reads_first(lifted.f), needs_number: w.needs_number(lifted) }
+    Finished { lifted, signature, pair_offer, at: w.scheduler.clock, basis: w.basis(addr, is_doubtful), place_callees, undecided, hands_on: handed_results(lifted.f), reads_first: w.reads_first(lifted.f), needs_number: w.needs_number(lifted) }
 }
 
 /// Lifts `f` with everything that is known by now, and with the result that callers have been told about.
@@ -393,6 +401,78 @@ test "what a call can leave out only ever gets less" {
     assert unknown.reads == 3 && unknown.selected == [(0, 32, .Some(4), NO_LIMIT), (0, 32, .None, NO_LIMIT)]
 }
 
+/// Account for both words on every path. A call must supply an intact pair,
+/// or the caller must restore its high word. Another path can put back the
+/// original argument or make a pair of its own, but not just leave r1 alone.
+priv fn World.pair_from_calls(w: World, lifted: Lifted) -> PairOffer {
+    if lifted.f.calls.is_empty() { return .None }
+    let restored = lifted.high_evidence == .For && lifted.leaves[SECOND_WORD]
+    let f: view ir.Func = lifted.f
+    let sources: Vec<u64> = []
+    let gives_back = false
+    let made = false
+    for b in f.blocks {
+        let .Return { value, high, .. } = b.end else { continue }
+        if value == ir.NONE || high == ir.NONE { return .None }
+        for (low, upper) in f.together(value, high, true) {
+            let next = f.nodes[upper]
+            let to = if next.op == .CallExtra && ir.extra_of(next) == .High {
+                let call: view ir.Call = f.calls[next.call_index()]
+                let .Direct(to) = call.callee else { return .None }
+                if !restored && f.resolve(call.node) != low { return .None }
+                to
+            } else {
+                let first = f.nodes[low]
+                if !lifted.writes_pair { return .None }
+                if first.op == .Input && first.imm == 0 && next.op == .Input && next.imm == 1 {
+                    gives_back = true
+                    continue
+                }
+                made = true
+                if f.other_pair(low, upper) { continue }
+                let .Some(to) = f.bitwise_call(low, upper) else { return .None }
+                to
+            }
+            if !sources.contains(to) { sources.push(to) }
+        }
+    }
+    if sources.is_empty() { return if gives_back && !made { .Own } else { .None } }
+    if !made && !gives_back && !restored && lifted.hands_on.is_empty() { return .None }
+    if (made || gives_back) && w.supply_pairs(sources) { .Own } else { .Needs(move sources) }
+}
+
+priv fn World.supply_pairs(w: World, sources: Vec<u64>) -> bool {
+    for to in sources {
+        if !(w.found.get_view(to) is .Some(other) && other.pair && !other.result.is_float()) { return false }
+    }
+    true
+}
+
+/// Widen only after callers and callees have agreed on their results. A newly wide
+/// call can leave r1 behind beside a new r0; that is not evidence for the caller.
+priv fn World.widen_pairs(mut w: World) -> bool {
+    let work: Vec<u64> = []
+    w.finished.for_each { addr, last => if last.pair_offer is .Own { work.push(addr) } }
+    if work.is_empty() { return false }
+    while (try work.pop()).ok() is .Some(addr) {
+        if w.pairs.contains(addr) { continue }
+        let .Some(s) = w.found.remove(addr) else { continue }
+        s.pair = true
+        w.found.insert(addr, s)
+        // A change of basis relifts the producer; the clock relifts its callers.
+        w.pairs.insert(addr)
+        w.late_pairs.insert(addr)
+        w.scheduler.touch(addr)
+        let .Some(callers) = w.direct_callers(addr) else { continue }
+        for caller in callers.view_of() {
+            let .Some(last) = w.finished.get_view(caller) else { continue }
+            let .Needs(sources) = last.pair_offer else { continue }
+            if sources.contains(addr) && w.supply_pairs(sources) { work.push(caller) }
+        }
+    }
+    true
+}
+
 /// How often `World.finish_all_watched` lifts one function. What callers are told only changes in one direction there, so this is for
 /// what nobody has thought of.
 priv const MOST_LAST_ROUNDS: u64 = 64
@@ -402,6 +482,21 @@ priv const MOST_LAST_ROUNDS: u64 = 64
 /// Among functions that call each other in circles, some may still change after `settle` has given up on
 /// them. Their callers are lifted again then. One that does not come to an end stays as it is at last, with a note.
 pub fn World.finish_all_watched(mut w: World, functions: Vec<elf.Function>) needs { std.tasks.Tasks, Progress } {
+    if w.convention.style == .Aapcs32 && !w.mode.is_exact() && w.widen_pairs() && functions.len() < w.finished.len() {
+        // A query need not print a callee whose newly used high word needs another
+        // parameter. Refresh its declaration and the intervening calls together.
+        let all = functions.clone()
+        let selected: Set<u64> = Set.new()
+        for f in functions { selected.insert(f.addr) }
+        for addr in w.finished.keys_view() {
+            if selected.contains(addr) || w.scheduler.witnesses.contains(addr) { continue }
+            if w.image.function_at(addr) is .Some(f) && f.addr == addr { all.push(f.to_owned()) }
+        }
+        w.finish_calls(all)
+    } else { w.finish_calls(functions) }
+}
+
+priv fn World.finish_calls(mut w: World, functions: Vec<elf.Function>) needs { std.tasks.Tasks, Progress } {
     let rounds: Map<u64, u64> = Map.new()
     loop {
         let open = [k for k in 0..functions.len() if !w.is_current(functions[k].addr) && !w.failed.contains(functions[k].addr)]

@@ -2464,6 +2464,8 @@ pub struct Outgoing {
     pub written: Map<(u64, i64), u8>
     /// Those in a part of the stack that only has arguments. See `argument_areas`.
     pub areas: Set<(u32, i64)> = Set.new()
+    /// The function stores and reloads its parameters as unoptimized code does.
+    pub is_plain: bool = false
     pub copied: Vec<Copied>
     /// Where something is copied to that the function has no use for itself: the place and how many bytes.
     pub unread: Vec<(i64, u64)>
@@ -2902,6 +2904,7 @@ priv fn outgoing_arguments(w: World, g: cfg.Graph, mut l: Lifter, given: u64) ->
         for (from, size) in loads.items_view() { if from < at + bytes.to_i64() && at < from + size { is_read = true } }
         if !is_read { out.unread.push((at, bytes)) }
     }
+    out.is_plain = !uses_parameters(c, f) && reloads(f)
     let areas = argument_areas(w, g, f, u, starts)
     let known: Map<(u32, i64, i64), bool> = Map.new()
     for b in 0..touches.len() {
@@ -2913,7 +2916,7 @@ priv fn outgoing_arguments(w: World, g: cfg.Graph, mut l: Lifter, given: u64) ->
             let is_in_area = false
             for (from, to) in areas { if at >= from && at < to { is_in_area = true } }
             // On x86-64, not all registers have to be full for a structure to be there. So it stays apart from words that show that.
-            if is_in_area && c.style == .SystemV { out.areas.insert((b.to_u32(), at)) }
+            if is_in_area && c.style == .SystemV { for more in 0..(size + 7) / 8 { out.areas.insert((b.to_u32(), at + 8 * more)) } }
             if at < BELOW_ARRAYS && !(is_in_area && c.style != .SystemV) && is_exposed(escapes, [], at, size) {
                 out.doubtful.insert((b.to_u32(), at))
                 if c.style == .Aapcs32 { for (from, bytes) in loads.items_view() { for k in 0..size / 4 { if from < at + k * 4 + 4 && at + k * 4 < from + bytes { out.reads.insert(at + k * 4) } } } }
@@ -2996,6 +2999,8 @@ priv fn argument_areas(w: World, g: cfg.Graph, f: ir.Func, u: Uses, starts: Map<
         for start in starts.values() { if start < end { out.push((start, end)) } }
         return out
     }
+    let end = lowest_below_frame(w, g, f)
+    if if end.is_some() { !uses_parameters(w.convention, f) } else { reads_homes(w, g) } { rooms_through_copies(w, g, starts, end, mut out) }
     for b in g.blocks {
         let .Some(code) = b.x86_code() else { continue }
         for k in 1..code.len() {
@@ -3005,6 +3010,108 @@ priv fn argument_areas(w: World, g: cfg.Graph, f: ir.Func, u: Uses, starts: Map<
     }
     out
 }
+
+/// Where the lowest variable begins that an x86-64 function finds through `rbp`, if that is a frame pointer and the function neither aligns the stack
+/// itself nor makes arrays of variable length on it.
+priv fn lowest_below_frame(w: World, g: cfg.Graph, f: ir.Func) -> Option<i64> {
+    // The caller's `rbp` is right below the return address, and `rbp` leads there.
+    let base = -w.convention.bytes().to_i64()
+    let end = base
+    let has_frame = false
+    for c in f.calls { if c.callee is .Helper(name) && f.asms[name] == "__builtin_alloca" { return .None } }
+    // Without that, it can be any copy of `rsp`, and variables can be there.
+    let moved: i64 = 0
+    for b in g.blocks {
+        let .Some(code) = b.x86_code() else { continue }
+        for i in code {
+            let name: view str = w.tables.name(i.name)
+            if !has_frame && name == "mov" && gpr64(i.operands[0]) == .Some(x86.RBP.to_u64()) && gpr64(i.operands[1]) == .Some(x86.RSP.to_u64()) {
+                if moved != base { return .None }
+                has_frame = true
+                continue
+            }
+            if !has_frame { moved += stack_change(w, i)? }
+            for o in i.operands { if o is .Mem(m) && m.base == x86.RBP && base + m.disp < end { end = base + m.disp } }
+            let to = gpr64(i.operands[0])
+            if (to == .Some(x86.RBP.to_u64()) && name != "push" && name != "pop" && name != "cmp" && name != "test") || (to == .Some(x86.RSP.to_u64()) && name == "and") { return .None }
+        }
+    }
+    if has_frame { .Some(end) } else { .None }
+}
+
+/// Finds the rooms for arguments that are a part of the frame of an x86-64 function, as Clang makes them without optimization. It uses variables
+/// directly. So if it stores something through a register into which it has just put the top of the stack, that is a copy for the next call. GCC
+/// also copies to variables like that, and with optimization, variables can be there although there is a frame pointer. But one at the top of the
+/// stack is then read directly, or its address goes somewhere else. Each room ends at `end`, or where the lowest variable is for `rsp`.
+priv fn rooms_through_copies(w: World, g: cfg.Graph, starts: Map<u64, i64>, end: Option<i64>, mut out: Vec<(i64, i64)>) {
+    // How far above the top of the stack the lowest variable is that something reads or has the address of.
+    let lowest = std.i64.MAX
+    let rooms: Vec<i64> = []
+    for b in g.blocks {
+        // The registers that have the top of the stack, and those of them that something was stored through.
+        let copies: u32 = 0
+        let filled: u32 = 0
+        let is_filled = false
+        for i in b.x86_code() ?? [] {
+            let name: view str = w.tables.name(i.name)
+            let is_store = is_move(name)
+            for k in 0..i.operands.len() {
+                match i.operands[k] {
+                    .Mem(m) if m.base == x86.RSP => if !(is_store && k == 0) && m.disp < lowest { lowest = m.disp }
+                    .Mem(m) if m.base < 16 && (copies >> m.base) & 1 != 0 => { if !is_store || k != 0 { return }; filled |= 1u32 << m.base; is_filled = true }
+                    .Reg(r) if k > 0 && r.class == .Gpr && r.num < 16 && (copies >> r.num) & 1 != 0 => return
+                    _ => ()
+                }
+            }
+            if starts.get_cloned(i.addr) is .Some(start) {
+                if copies != filled { return }
+                if is_filled { rooms.push(start) }
+                copies = 0
+                filled = 0
+                is_filled = false
+                continue
+            }
+            if name == "cmp" || name == "test" || name == "push" { continue }
+            let .Reg(r) = i.operands[0] else { continue }
+            if r.class != .Gpr || r.num > 15 { continue }
+            let bit = 1u32 << r.num
+            if copies & ~filled & bit != 0 { return }
+            copies &= ~bit
+            filled &= ~bit
+            // That makes `rbp` the frame pointer, also if the stack is aligned after it.
+            if r.num != x86.RBP && name == "mov" && r.size == 8 && gpr64(i.operands[1]) == .Some(x86.RSP.to_u64()) { copies |= bit }
+        }
+        if copies != filled { return }
+    }
+    if lowest <= 0 { return }
+    for start in rooms { out.push((start, end ?? if lowest == std.i64.MAX { 0 } else { start + lowest })) }
+}
+
+/// Whether the function stores a register for arguments when it begins, and reads that place before it calls something. With optimization, it would
+/// use the register.
+priv fn reads_homes(w: World, g: cfg.Graph) -> bool {
+    let homes: Vec<x86.Mem> = []
+    for n in 0..g.blocks.len() {
+        // From the second block on, only what the code before it falls into.
+        if n > 0 && !(g.blocks[n - 1].exit.targets().contains(g.blocks[n].start)) { return false }
+        for i in g.blocks[n].x86_code() ?? [] {
+            let name: view str = w.tables.name(i.name)
+            if name == "call" { return false }
+            for k in 0..i.operands.len() {
+                let .Mem(m) = i.operands[k] else { continue }
+                if m.base != x86.RSP && m.base != x86.RBP { continue }
+                if !(is_move(name) && k == 0) {
+                    for home in homes { if home.base == m.base && home.index == m.index && home.disp == m.disp { return true } }
+                } else if n == 0 && gpr64(i.operands[1]) is .Some(r) { if w.convention.int_index(r).is_some() { homes.push(m) } }
+            }
+        }
+        if homes.is_empty() { return false }
+    }
+    false
+}
+
+/// Whether `name` is one of the instructions that only move something, also for vector registers and the x87 unit.
+priv fn is_move(name: str) -> bool { name.starts_with("mov") || name.starts_with("vmov") || name.starts_with("fst") || name.starts_with("fist") }
 
 /// Whether something stores a zero 1024 bytes above a place that it computes, as code does that walks down the stack in steps to
 /// make sure that the memory is there.

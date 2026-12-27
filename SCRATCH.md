@@ -85,7 +85,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `switches` (tests that were a `switch`), `labels` (its cases), `memory`, `alias` and `clobber` (which writes each load can see) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM and i386 (`tools/prototypes.py`) |
-| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `untouched` (vector registers that nobody has used, which are no result); `resumed` (calls that go on in a saved context); `inside` (calls into a function's own middle, on x86); `passing` (functions that only jump to another library); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
+| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`, `many_tables`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `untouched` (vector registers that nobody has used, which are no result); `resumed` (calls that go on in a saved context); `inside` (calls into a function's own middle, on x86); `passing` (functions that only jump to another library); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `lift/mips*` | The same for MIPS32: `mips` (delay slots), `_integer`, `_memory` (also `lwl` with `lwr`), `_float` (coprocessor 1), `_frame`. Arguments under O32 are in `arm32_arguments` (`Taken.leads`) |
 | `supervise.blood` | Commands for a whole file run in a second process. If a function ends it, others leave that one out: `World.failed`, exit status 3. `BLOODCOMP_FAIL=NAME:HOW` has a function fail on purpose (`trap`, `recursion` or `memory`, or `print`: a trap while it is printed) |
@@ -524,15 +524,43 @@ proves correct behavior. For timing and peak memory, run one input per process.
   more, no jump keeps what it looked like with that code around it (`pointer_tails`). No range counts that is wider than 65,536, and neither
   does half a word: that is only the width of a type. A store between the check and a reload of the index only counts if
   `ir/alias` says that it can reach the place.
+- Compilers let every `goto *` of a function end in one jump, with an entry of another table on each way (`lift/many_tables`). Its
+  `switch` has the cases of all tables, one behind the other, and each way brings its index plus where the cases of its table
+  start (`case_number`). `ways_to` follows phis and choices, also those inside of an entry's address or in front of what is added to
+  it (`Turn`). Where a phi chooses the table and another its index, the same way limits both, even when the code widens the index
+  after the phi, or chooses a mask with the table and applies it later. Otherwise the mask of a longer table lets the jump read
+  past a shorter one. An index that all ways share stays outside of the phi. A table that a way reads and no part has gives no
+  number at all, so the `switch` stops with `UNMODELLED("goto *")`. If some way has no table, the note says that cases are
+  missing (`open_jumps`). If that is so from the start, its targets are unknown. A call through a pointer it is not, because the other
+  ways lead to labels (`holds_labels`). Where a jump leads straight back to its own block, a phi there has itself as one of its values.
+  That says nothing new (`new_arms`). Mostly such a way is a wrong one, from a table read too far, but it must not hide the others.
+- A jump through a slice of a table does not end the table for another jump that reads it and others. The rest of its
+  bounded range still counts if it leads to instructions of the same function (`complete_slice`). What `|`, `^` or a factor
+  leave of the bits only says which entries a jump takes, not that a table starts with them (`takes_part`). None starts in the
+  middle of a variable that the file names either, and the table ends with that variable, but the name does not say which indexes
+  occur. No table ends behind its first entry, because no compiler makes one for a single case: that is a jump which leaves this entry out.
+  Without these rules, the jump from the front loses entries, or reads on into the table of another function, and the false ways
+  from there can hide what the other jumps read. One jump can also read a slice on one way, and on another the whole table with an
+  index that has no range. Without names, that looks like two tables, so the read goes on there while the addresses lead into this
+  function (`read_limit`). At worst, some cases are there twice. Where the range of one part is uncertain, the switch
+  checks each index against its own part before using the combined case number. An index
+  outside that part stops with `UNMODELLED("goto *")`, not a case of the next table. This also applies where the sign
+  bit can survive a mask: a negative index must not go back into the preceding table's cases.
+  A null pointer keeps its place but has no case. A table carried around a loop comes from an earlier choice (`Turn.before`):
+  it says nothing about a fresh index selected by the same block in this round.
+- A check of a masked index can test only its high bits. For `i = x & 31`, the way where `x & 28` is zero has just
+  four cases. Thumb code also shifts a single bit into the sign position to test it (`mask_check`).
 - If the register with the address of a table has something else on some way to the jump, the table still counts if the entry
   comes from that very register and is added to it (`own_table`), with a note. A `switch` whose index is not found has an
-  `UNMODELLED("goto *")` in front, because no case ever equals what it compares.
+  `UNMODELLED("goto *")` in front, because no case ever equals what it compares. If its table has just one known entry, the code
+  goes there instead (`lone_entries`), as where a later round finds that the target is fixed. The note that this is a guess stays.
 - Copies of one jump share a `switch` if they read the same entries of one table through the same registers,
   whatever the size of the table (`Hints.copies`). Tables with an entry for each byte do so at once, because no
   entry can be missing there; if the index gets more values than a byte has later (`has_byte`), they stop. Others do so once a round of lifting shows nothing new: before, some of
   the ways to a jump are missing, and its range is too small. Without that, an interpreter with a jump at the end of each
   instruction has a `switch` of all instructions in each of them. A shared jump that has lost its index, or reads two tables
-  then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump.
+  then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump. Two blocks
+  can end with the very same jump if one starts in the middle of an instruction. That is no copy, or it would lead to itself.
 - Variables of threads: `call [rax]` with a descriptor in `rax` (`-mtls-dialect=gnu2`) becomes a load from the slot in the graph
   (`Graph.load_offsets`), since the function there changes nothing else. Compilers keep the descriptor's address in other
   registers or on the stack, so the search follows it back over all ways to the call. For i386, it goes on to the start of the
@@ -989,8 +1017,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   further parameter (`World.open_limits`). On i386, the former is so for any call, since a compiler can choose `eax` and
   `edx` for arguments, and nothing guesses that. A value that was moved into an argument register is there for the call,
   with all bits that were moved. A witness that a function in question turns out to call is analyzed like that, too.
-- On 32-bit ARM and MIPS, only callers show that a function returns two words. A query knows few callers of what the
-  function in question calls. So where that leaves its second word in the register in which the next call finds an
+- On 32-bit ARM and MIPS, a caller that uses both words can show a result that the function's own code does not.
+  A query knows few callers of what the function in question calls. So where that leaves its second word in the register in which the next call finds an
   argument, or hands on both words, a few callers of the other function are looked at as well (`World.ask_about_seconds`),
   and the callers of one that only hands both on. Without that, `sqrt` with soft float returned 32 bits. These callers
   have no say in anything else, not even about other functions that they call (`World.has_a_say`), since they are only a
@@ -1287,8 +1315,17 @@ proves correct behavior. For timing and peak memory, run one input per process.
     second word right before it, as in `if (!a) return -1; return ext(a);`.
   - The function also uses the second word for something else, and the code does not show that the two registers have the
     halves of one number (`World.returns_halves` knows sums, differences, products, words next to each other in memory and
-    bit operations on those). A shift is missing there, and a loop that Clang multiplies in with `umlal`. On i386 and
-    big-endian MIPS, that rule does not count, so `*p = a; return a;` with an `int64_t *p` loses the upper word.
+    bit operations on those). On 32-bit ARM, an unread write of `r1` also lets two constants, a shift across words or
+    both words of a known call count, even if the callers here take only one word. A sign extension counts alongside
+    another pair, including the unchanged argument. A loop that Clang multiplies in with `umlal` can still lose a word.
+    On i386 and big-endian MIPS, that rule does not count, so `*p = a; return a;` with an
+    `int64_t *p` loses the upper word.
+  - On 32-bit ARM, a call that returns two words can leave the upper one behind. Where the callee's code alone
+    shows the second word, a caller has to hand on both unchanged or put the upper word back itself. This can
+    differ between paths: one can return a call's pair and another put back an argument or make a new pair.
+    Reloading both words of a spilled call together is not such a write. An exclusive doubleword load (`ldrexd`) needs both registers
+    even for a one-word result. An ordinary `ldrd` of a volatile value can look just like a two-word result
+    even when the function returns only the lower word.
   - A caller in the file that uses the second word corrects this, unless all that the function returns comes from a function
     of another file: then the caller has `UNDEFINED` for that word.
 - A jump shows as `goto *` if nothing says where it can go: to an address that the function works out (`jmp r10` after
