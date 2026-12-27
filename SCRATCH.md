@@ -599,6 +599,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Outgoing.fresh`). One call that finds nothing at all, also not in the words behind the first one, shows that there are none (`World.wordless`): `_errno` is often called
   between the arguments of another function. What a call only seems to take that way must not count as a use of the place
   (`Lifter.touched`), or the call that it is for loses it.
+- On i386, a word on the stack without a value is padding of a structure if one with a value comes behind it for the same call
+  (`Lifter.is_unset_part`). A register that is only pushed to move the stack pointer has no value either: `only_room` has those. A word that
+  is not even written still ends the arguments. At `-O0`, a variable that nothing reads can lie behind such a hole, and would become one.
 - The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
   A program can have an `err`, an `error` or an `exit` of its own, so the code decides for a function of the image,
   also for those of the C library in a program that is linked statically. Names that C reserves (`__stack_chk_fail`,
