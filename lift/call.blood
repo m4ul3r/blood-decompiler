@@ -940,6 +940,89 @@ priv fn alternatives(f: ir.Func, n: ir.Node) -> Option<(u32, u32)> {
     }
 }
 
+/// A comparison accounts for both registers even if the call takes neither.
+priv fn Lifter.compares_arguments(l: Lifter, from: u32, cond: u32) -> bool {
+    let n = l.f.node(cond)
+    if n.op == .LogicalNot { n = l.f.node(n.a) }
+    if n.op != .Flt && n.op != .Fle && n.op != .Feq && n.op != .Funordered { return false }
+    let .Some(first) = l.leaves_in(from, XMM_LOW) else { return false }
+    let .Some(next) = l.leaves_in(from, XMM_LOW + 1) else { return false }
+    let a = l.f.bare(first)
+    let b = l.f.bare(next)
+    let result = l.f.node(a)
+    if result.op != .CallExtra || ir.extra_of(result) != .Float || !prepared_number(l.f.node(b), XMM_LOW.to_u64() + 1, 1) { return false }
+    (l.f.bare(n.a) == a && l.f.bare(n.b) == b) || (l.f.bare(n.a) == b && l.f.bare(n.b) == a)
+}
+
+/// The last write to a later argument register can be on the other side of
+/// a branch. It must reach this call unused and have no use on the other
+/// arm. Extend only the prefix left by ordinary trimming: filling a gap
+/// earlier would invite guesses from scratch registers behind it.
+/// Return the calls still in doubt and whether the numbers were compared.
+pub fn Lifter.branch_numbers(mut l: Lifter, w: World) -> Vec<(u64, bool)> {
+    let notes: Vec<(u64, bool)> = []
+    if w.mode.is_exact() || w.convention.float_count < 2 || w.convention.style == .Windows || w.convention.is_o32() { return notes }
+    for t in l.before_calls {
+        if t.untouched_numbers & ~1u32 == 0 { continue }
+        let c = t.call
+        if !guesses_numbers(w, l.f.calls[c].callee) || !l.f.calls[c].on_stack.is_empty() { continue }
+        if l.f.blocks[t.block].preds.len() != 1 { continue }
+        let from = l.f.blocks[t.block].preds[0]
+        let .Branch { cond, yes, no } = l.f.blocks[from].end else { continue }
+        if yes == no { continue }
+        let other = if t.block == yes { no } else { yes }
+        let most = std.num.min(w.most_numbers(l.f.calls[c].callee), l.f.calls[c].vectors ?? w.convention.float_count)
+        let count = l.f.calls[c].floats.len()
+        if most < 2 || count >= most { continue }
+        if count < 2 && t.untouched_numbers & 3 == 3 && l.compares_arguments(from, cond) { notes.push((l.f.calls[c].addr, true)); continue }
+        let fresh = l.ends[from].fresh_numbers & t.untouched_numbers
+        if fresh & ~1u32 == 0 { continue }
+        // A small number can leave a hole in the ARM register sequence.
+        if w.convention.style == .Aapcs32 && (l.f.calls[c].floats.any { v => l.f.node(v).bits != 64 }) { continue }
+        let competes = l.f.blocks[other].stmts.any { s => s is .Call(_) }
+        // An empty prefix can only be bridged by the untouched result
+        // of the previous call, not by a register left undefined.
+        let first = ir.NONE
+        if count == 0 {
+            if t.untouched_numbers & 1 == 0 { continue }
+            let .Some(value) = l.leaves_in(from, XMM_LOW) else { continue }
+            let result = l.f.node(l.f.bare(value))
+            if result.op != .CallExtra || ir.extra_of(result) != .Float { continue }
+            if l.f.calls[result.call_index()].callee is .Direct(to) && (w.is_word_import(to) || (w.signature(to) is .Some(s) && !s.result.is_float())) { continue }
+            first = l.f.resolve(value)
+        }
+        for k in std.num.max(1u64, count)..most {
+            let bit = 1u32 << k.to_u32()
+            if fresh & bit == 0 { break }
+            let .Some(value) = l.leaves_in(from, XMM_LOW + k.to_u32()) else { break }
+            let n = l.f.node(l.f.bare(value))
+            if !prepared_number(n, XMM_LOW.to_u64() + k, k) { break }
+            if competes { notes.push((l.f.calls[c].addr, false)); break }
+            if l.ends[other].untouched_numbers & bit == 0 || !(l.f.blocks[other].end is .Return) { break }
+            let raw = l.f.node(value)
+            let single = is_single_number(l.f, raw)
+            if raw.bits != 64 || (w.convention.style == .Aapcs32 && single) { break }
+            if k == 1 && first != ir.NONE {
+                let result = l.f.node(first)
+                if result.op != .CallExtra || result.bits != 64 { break }
+                // A word already in use on ARM is an alternative result, not a second one.
+                if w.has_one_result() && !l.f.calls[c].args.is_empty() && l.f.resolve(l.f.calls[c].args[0]) == l.f.calls[result.call_index()].node { break }
+                l.f.calls[c].floats.push(first)
+            }
+            let arg = l.f.trunc(if single { 32 } else { 64 }, value)
+            l.f.calls[c].floats.push(arg)
+            l.f.calls[c].certain_floats = k + 1
+            l.f.calls[c].shown_floats = k + 1
+            l.f.calls[c].sets_later_float = true
+        }
+    }
+    notes
+}
+
+priv fn is_single_number(f: ir.Func, n: ir.Node) -> bool {
+    (n.op == .Insert || n.op == .Zext) && n.imm == 0 && f.node(if n.op == .Insert { n.b } else { n.a }).bits == 32
+}
+
 /// A join is not itself a write: both incoming values must qualify.
 priv fn prepared_on_both(f: ir.Func, n: ir.Node, register: u64, k: u64) -> bool {
     let .Some((a, b)) = alternatives(f, n) else { return false }
@@ -1086,7 +1169,7 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
             }
         }
         // C passes no `float` in a list. There, 32 bits are part of a structure, and as a number they would become a `double`.
-        let is_single = !(is_open || count is .Some(_)) && (n.op == .Insert || n.op == .Zext) && n.imm == 0 && l.f.node(if n.op == .Insert { n.b } else { n.a }).bits == 32
+        let is_single = !(is_open || count is .Some(_)) && is_single_number(l.f, n)
         call.floats.push(l.f.trunc(if is_single { 32 } else { 64 }, value))
         if count is .Some(_) || unread[XMM_LOW.to_u64() + k] { call.certain_floats = k + 1 }
     }
@@ -2616,6 +2699,7 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     }
     call.handed = l.handed()
     let before = l.touched_until(l.f.calls.len())
+    if !w.mode.is_exact() { before.untouched_numbers = l.untouched_numbers() }
     if (!c.is_narrow() || c.style == .Aapcs32) && c.style != .Windows && callee is .Direct(to) && w.image.function_at(to) is .Some(_) {
         let unread = l.unread
         let trails = l.trails[l.block]
