@@ -824,6 +824,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the callers show (`World.note_arguments`), if they set a later one. That one has to be for the call: GCC knows which
   registers a function in the same file leaves alone, and keeps its own values there. If the caller reads such a register again
   before it writes it, it says nothing (`ir.Call.keeps`).
+- It does not set its place on the stack either, and an argument of an earlier call can still be there. So the bits of
+  `Signature.ignored` go on after the registers with the words on the stack, and `Lifter.is_leftover` passes 0 for such a word if
+  nothing was stored there for the call. A load would take the store away from the earlier call. A word counts as
+  used if some pointer of the callee can lead there (`stack_uses`), also by an index. Under O32, the bits count from the first word behind the
+  numbers in registers of their own (`Taken.leading`).
 - A function that only jumps to one with a list hands on the stack it was called with, and nothing in it shows how much. So
   `lift/list_reads.blood` goes through the callee with the numbers that the jump leaves in the registers and counts what it
   reads above the stack pointer. Numbers count as known only if nothing else can change them: constants, constant memory, and
