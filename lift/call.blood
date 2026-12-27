@@ -185,6 +185,65 @@ fn Lifter.stack_argument(mut l: Lifter, sp: u32, bits: u8) -> u32 {
     if c.is_big_endian() { l.wide(high, low) } else { l.wide(low, high) }
 }
 
+/// Whether a call with the stack pointer at `sp` certainly finds no word there: this block has put none there since the function
+/// began, or since a call of a library function that took one itself. What other blocks do can still change while the function is
+/// analyzed, so that does not count.
+priv fn Lifter.finds_nothing(mut l: Lifter, w: World, addr: u64, sp: u32) -> bool {
+    let arrays: Set<u32> = Set.new()
+    for a in l.arrays { arrays.insert(l.f.resolve(a)) }
+    let .Some(at) = stack_place(l.convention, l.f, arrays, sp) else { return false }
+    // The first argument may just have no value, like an empty structure or the start of one. Then others are close behind it.
+    for k in 1..8 { if l.outgoing.written.contains((addr, at + 4 * k.to_i64())) { return false } }
+    let stmts: view Vec<ir.Stmt> = l.f.blocks[l.block].stmts
+    for n in 0..stmts.len() {
+        match stmts[stmts.len() - 1 - n] {
+            .Store { addr, value } => if stack_place(l.convention, l.f, arrays, addr) is .Some(there) {
+                if there <= at && there + (l.f.node(value).bits / 8).to_i64() > at { return false }
+            }
+            .Call(id) => {
+                let made = l.f.nodes[l.f.resolve(id)]
+                if made.op != .Call { return false }
+                let before = l.f.calls[made.imm].addr
+                for (other, top) in l.tops { if other == before && stack_place(l.convention, l.f, arrays, top) != .Some(at) { return false } }
+                return l.f.calls[made.imm].callee is .Direct(to) && w.is_foreign(to) && w.signature(to) is .Some(s) && s.registers == 0 && s.params.len() > 0
+            }
+            .Asm(_) => return false
+            _ => ()
+        }
+    }
+    // The code begins behind an empty block, unless something jumps back to its start.
+    let preds: view Vec<u32> = l.f.blocks[l.block].preds
+    l.block == 0 || (preds.len() == 1 && preds[0] == 0 && l.sealed[l.block] && l.f.blocks[0].stmts.is_empty())
+}
+
+/// Whether word `k` on the stack can be for the call at `addr`: something was put there, and no call before this one has taken it.
+priv fn Lifter.is_left_here(mut l: Lifter, addr: u64, sp: u32, k: u64) -> bool {
+    if l.outgoing.starts.get_cloned(addr) is .Some(start) { return l.outgoing.fresh.contains((addr, start + 4 * k.to_i64())) }
+    // Where the place is not known, it can still be the same address, in this block or on some way to it.
+    let place = l.f.resolve(l.above(sp, k))
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [l.block]
+    while (try work.pop()).ok() is .Some(b) {
+        let stmts: view Vec<ir.Stmt> = l.f.blocks[b].stmts
+        let is_open = true
+        for n in 0..stmts.len() {
+            match stmts[stmts.len() - 1 - n] {
+                .Store { addr: to, .. } => if l.f.resolve(to) == place { return true }
+                .Call(id) => if l.f.nodes[l.f.resolve(id)].op == .Call { is_open = false; break }
+                _ => ()
+            }
+        }
+        if is_open { for p in l.f.blocks[b].preds { if seen.insert(p) { work.push(p) } } }
+    }
+    false
+}
+
+/// Whether `to` is an import that i386 code for Windows calls through a stub.
+fn World.has_windows_stub(w: World, to: u64) -> bool { w.convention.style == .Cdecl && w.image.format == .Pe && w.behind_stubs.contains(to) }
+
+/// How many words calls of the import `to` have for it, as far as they show, where all arguments are on the stack.
+fn World.words_expected(w: World, to: u64) -> u64 { if w.wordless.contains(to) { 0 } else { w.called_with.get_cloned(to) ?? 0 } }
+
 /// The address `k` words above `sp`.
 fn Lifter.above(mut l: Lifter, sp: u32, k: u64) -> u32 {
     let word = l.convention.word
@@ -2453,6 +2512,12 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     l.taken = Taken.of(c, c.float_count == 0 || (!c.is_o32() && (is_open || (callee is .Direct(to) && w.label(to).starts_with("__aeabi_")))), is_open)
     let set = l.unread
     let handed = if tail { l.own_words } else { 0 }
+    // Where every argument is on the stack, nothing in the code shows the ones that a jump leaves in their place. The other calls do.
+    let is_unnamed = tail && c.style == .Cdecl && signature is .None && callee is .Direct(to) && w.is_foreign(to)
+    if is_unnamed && callee is .Direct(to) {
+        l.open_jumps.push(to)
+        handed = std.num.max(handed, w.words_expected(to))
+    }
     // If the callee is seen to read more of its list, that is where this function got its own words, although nothing here looks there.
     if tail && callee is .Direct(to) && signature is .Some(s) && s.open && s.format == 0 && !s.forwards_rest {
         if l.words_for_list(w, to, s) is .Some(words) { handed = std.num.max(handed, words) } else { l.unclear_list = true }
@@ -2512,7 +2577,19 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
         // What the program finds there when it starts takes the same as whatever it puts there later, or less.
         let (words, numbers) = w.least_arguments(l.f, callee)
         if tail && words > c.int_count { handed = std.num.max(handed, words - c.int_count) }
-        l.guess_arguments(w, false, false, handed, sp, mut call)
+        // A linker for Windows makes a stub for an import that the source just calls. All calls of it have what the longest has, except
+        // where nothing was put there: some words can come from another block, and one too few would be a wrong call.
+        if callee is .Direct(to) && w.has_windows_stub(to) {
+            if !tail { l.open_jumps.push(to) }
+            let count = w.words_expected(to)
+            while !tail && count > 0 && !l.is_left_here(addr, sp, count - 1) { count -= 1 }
+            for k in 0..count {
+                l.argument(.Int, sp, mut call)
+                // That the callee may take it shows nothing about what the word was put there for.
+                if l.f.node(call.args[k]).op == .Load { l.touched.push(call.args[k]) }
+            }
+        }
+        if !(callee is .Direct(to) && w.has_windows_stub(to) && w.wordless.contains(to)) { l.guess_arguments(w, false, false, handed, sp, mut call) }
         words = std.num.min(words, c.int_count)
         // What callers of a function that only jumps to an import have for it can be left over from what one of them was given. It
         // is no argument if that one was given less.
@@ -2581,6 +2658,12 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     l.lone_push = false
     call.words = l.words_at(w, addr, sp)
     if c.int_count == 4 && !tail && !l.lone_push { call.has_words = .Some(call.words > 0) }
+    // Without registers for them, a jump shows the ones that it has put there itself.
+    if c.style == .Cdecl && call.words > 0 { call.has_words = .Some(true) }
+    // What is there can also be for a later call. But a callee certainly takes none if one of its calls leaves nothing at all.
+    if call.words == 0 && !tail && call.args.is_empty() && call.floats.is_empty() && callee is .Direct(to) && w.has_windows_stub(to) && signature is .None {
+        if l.finds_nothing(w, addr, sp) { call.has_words = .Some(false) }
+    }
     // It could also be the first argument after the registers, and this callee would only hand that on.
     if l.lone_push && callee is .Direct(to) && w.hands_over.contains(to) && !w.words.contains(to) && signature is .Some(s) && !s.open && w.convention.fits_registers(s) { l.lost_arguments.push(addr) }
     // A jump leaves the words where they are. What returns a `long double` often takes one, too, and always from there.
