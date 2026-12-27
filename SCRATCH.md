@@ -566,11 +566,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   there is no note at all.
 - On Windows, the linker puts `jmp [slot]` next to the code for an import that was not declared as one (`pe_stubs`). Compilers
   end functions like that, too: for x86-64 with a prefix, for i386 without. There, a symbol with a name of its own keeps the function,
-  and without symbols, what comes before and behind the jump decides. A wrong guess does no harm: `cfg.leave_out_stubs` only ends a
-  function before a stub if the code before that never goes on to it, and one that only is that jump means the same as the import.
+  and without symbols, what comes before and behind the jump decides. `cfg.leave_out_stubs` only ends a function before a stub
+  if the code before that never goes on to it, and one that only is that jump means the same as the import. What comes behind the stubs
+  stays, as a part of some function: GCC moves unlikely code there (`.cold`), and without symbols, only the jumps to it show that.
 - i386 code shows how many words an import gets only by all its calls (`World.called_with`), and a jump leaves some of them in their place.
   A call through a stub gets as many as the longest one, as far as something was put there that no call has used up since
-  (`Outgoing.fresh`). One call that finds nothing at all shows that there are none (`World.wordless`): `_errno` is often called
+  (`Outgoing.fresh`). One call that finds nothing at all, also not in the words behind the first one, shows that there are none (`World.wordless`): `_errno` is often called
   between the arguments of another function. What a call only seems to take that way must not count as a use of the place
   (`Lifter.touched`), or the call that it is for loses it.
 - The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
