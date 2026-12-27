@@ -575,3 +575,14 @@ KEEP int numbers_before_branch(int k, double x, double y) {
     double r = read_before_branch(k);
     return k > 8 ? another_word(k) : compare_numbers(r, x, y);
 }
+
+// The move to the second register can precede even the branch that
+// decides whether to call. There is no earlier result in this case.
+static KEEP int ordered_before(double a, double b) { return a < b ? -1 : a > b; }
+static int (*volatile compare_moved)(double, double);
+//@ i32 moved_before_branch i32 f64
+KEEP int moved_before_branch(int k, double p) {
+    compare_moved = ordered_before;
+    if (k > 2) return compare_moved(k, p);
+    return 0;
+}
