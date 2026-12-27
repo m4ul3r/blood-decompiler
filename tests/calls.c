@@ -443,7 +443,6 @@ static KEEP struct number read_number(int k, long a, double d) {
     if (k & 1) { n.u.d = number_of(d); n.kind = 2; } else { n.u.l = integer_of(a); n.kind = 1; }
     return n;
 }
-//@wrong either_number arm32 gcc -O[123s].* #409
 //@ long either_number i32 long f64
 KEEP long either_number(int k, long a, double d) {
     struct number n = read_number(k, a, d);
@@ -554,7 +553,6 @@ KEEP double number_picked(double a, double b) { return picks_number(a > 1) + b; 
 KEEP double numbers_handed_on(double a, double b) { return hands_on_two(b, 0.25) + swaps_two(a, b); }
 //@ f64 number_after_word f64 f64
 KEEP double number_after_word(double a, double b) { return hands_on_later(a, b > 1 ? 3 : 4) + b; }
-//@wrong numbers_handed_on_twice arm32 gcc -O[23].* #409
 //@ f64 numbers_handed_on_twice f64 f64
 KEEP double numbers_handed_on_twice(double a, double b) { return hands_on_twice(b, a) + a; }
 // Through a pointer, a number that is only handed on goes along if the callers have one there. The pointer has no value in the file.
