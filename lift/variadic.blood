@@ -692,7 +692,7 @@ priv fn find_variadic_in_a_row(w: World, slots: Vec<Slot>, f: ir.Func, words: u6
             // unlike a variadic function. A fixed loop over the following
             // stack words is not evidence for throwing those registers away.
             if is_list && c.style == .Cdecl && way == .GoesOn && w.may_choose(f.blocks[0].addr) &&
-                w.needed_registers(f, slots) != 0 && walked_words(c, f, true) > 0 { return .None }
+                w.needed_registers(f, slots) != 0 && walked_words(c, f, true) is .Some(n) && n > 0 { return .None }
         }
         // The function gets to what has no name only through the list.
         if is_list && is_walked { let used = own_arguments(c, slots, f); for k in ints..used.len() { if used[k] { return .None } } }
@@ -769,21 +769,27 @@ priv fn is_saved_place(c: abi.Convention, f: ir.Func, id: u32) -> bool {
     n.op == .Frame && n.imm.to_i64() >= c.stack_start - (c.int_count * c.bytes()).to_i64() && n.imm.to_i64() < c.stack_start
 }
 
+/// A measured walk can establish a minimum without proving it safe to
+/// replace the whole incoming row by a copy of just those words.
+@derive(Copy, Eq)
+pub enum ArgumentCopy { None, Whole, Incomplete }
+
 /// A caller shows how many words to pass, but not where to end a copy if another caller can
 /// pass more. In particular, handing on a `va_list` can look just like taking a parameter's
 /// address. On i386 use the same escape checks as for private register conventions, and nothing
 /// but the analysis itself knows which callers it got to.
-pub fn World.can_copy_arguments(w: World, addr: u64, f: ir.Func, words: u64) -> bool {
+pub fn World.argument_copy(w: World, addr: u64, f: ir.Func, words: u64) -> ArgumentCopy {
     let c = w.convention
-    if c.style != .Cdecl && c.style != .Aapcs32 { return false }
+    if c.style != .Cdecl && c.style != .Aapcs32 { return .None }
     if w.shows_words(addr) {
         let closed = if c.style == .Cdecl { w.may_choose(addr) && !w.unseen_calls.contains(addr) } else { w.sees_callers(addr) }
-        if closed && open_end(c, f, c.stack_start).is_some() { return true }
+        if closed && open_end(c, f, c.stack_start).is_some() { return .Whole }
     }
-    // A fixed traversal supplies its own bound, even when there is no
-    // visible caller. It says nothing about an address passed elsewhere.
-    let walked = walked_words(c, f, true)
-    walked > 0 && walked <= words
+    match walked_words(c, f, true) {
+        .Some(0) => .None
+        .Some(n) if n <= words => .Whole
+        _ => .Incomplete
+    }
 }
 
 /// Whether a call in the program shows how many words on the stack the function at `addr` gets.
@@ -821,8 +827,8 @@ priv fn reads_on(c: abi.Convention, f: ir.Func, is_split: bool) -> bool {
     false
 }
 
-/// The first address actually loaded and the stride, for a moving pointer
-/// or an array indexed by a loop variable. The load can precede or follow
+/// The first address accessed and the stride, for a moving pointer or
+/// an array indexed by a loop variable. The access can precede or follow
 /// the step that is compared with the limit.
 priv fn ir.Func.walked_address(f: ir.Func, id: u32, b: u32, bytes: i64) -> Option<(i64, i64)> {
     if f.moving(id, b) is .Some((base, step, by)) {
@@ -840,57 +846,106 @@ priv fn ir.Func.walked_address(f: ir.Func, id: u32, b: u32, bytes: i64) -> Optio
     .Some((base + k * bytes, step * bytes))
 }
 
+/// Number of passes through a single block with a check at the bottom.
+/// For an ordered test, count the steps up to the first failing test, not
+/// just those hitting the bound exactly. Do not rely on a counter wrapping.
+priv fn ir.Func.walk_times(f: ir.Func, b: u32) -> Option<u64> {
+    let .Branch { cond, yes, no } = f.blocks[b].end else { return .None }
+    if (yes == b) == (no == b) { return .None }
+    let check = f.node(cond)
+    if (check.op == .Ne && yes == b) || (check.op == .Eq && no == b) { return f.times(b) }
+    if !(check.op is .Ult | .Ule | .Slt | .Sle) { return .None }
+    let left = f.around(check.a, b).is_some()
+    let (index, by) = f.around(if left { check.a } else { check.b }, b)?
+    let (initial, step) = f.counter(index, b)?
+    let bound = if left { check.b } else { check.a }
+    let up = left == (yes == b)
+    if step == 0 || (step > 0) != up { return .None }
+    let bits = f.node(index).bits
+    if bits > 32 { return .None }
+    let signed = check.op == .Slt || check.op == .Sle
+    let (from, to) = if frame_offset(f, initial) is .Some(a) && frame_offset(f, bound) is .Some(z) {
+        (a, z)
+    } else {
+        let a = f.as_const(initial)?
+        let z = f.as_const(bound)?
+        if signed { (ir.signed(a, bits), ir.signed(z, bits)) } else { (a.to_i64(), z.to_i64()) }
+    }
+    let first = from + by
+    let strict = (check.op == .Ult || check.op == .Slt) == (yes == b)
+    let distance = (if up { to - first } else { first - to }) + (if strict { 0 } else { 1 })
+    let stride = if up { step } else { -step }
+    let steps = if distance <= 0 { 0i64 } else { (distance + stride - 1) / stride }
+    if f.node(initial).op != .Frame {
+        let low = if signed { -(1i64 << (bits.to_i64() - 1)) } else { 0i64 }
+        let high = low + ir.mask(bits).to_i64()
+        let last = first + steps * step
+        if first < low || first > high || last < low || last > high { return .None }
+    }
+    .Some(steps.to_u64() + 1)
+}
+
 /// An exported function can also forward a longer list. A known loop
 /// cannot bound an unrelated access or an address passed elsewhere.
-priv fn only_walks(f: ir.Func, from: i64, measured: Set<u32>) -> bool {
+/// Keep the statement identity: two accesses through the same pointer
+/// can have different widths or take place in different loops.
+priv fn only_walks(f: ir.Func, from: i64, measured: Set<(u64, u64)>) -> bool {
     if !f.calls.is_empty() && hands_out(f, f.live(), from) { return false }
-    for block in f.blocks {
-        for s in block.stmts {
-            if s is .Load(id) && !measured.contains(id) {
-                let n = f.node(id)
-                if n.op == .Load && f.node(n.a).op != .Frame && f.may_be_on_stack(n.a) { return false }
-            }
-            if s is .Store { addr, value } && (f.may_be_on_stack(value) || (f.node(addr).op != .Frame && f.may_be_on_stack(addr))) { return false }
+    for b in 0..f.blocks.len() {
+        let block: view ir.Block = f.blocks[b]
+        for k in 0..block.stmts.len() {
+            let s = block.stmts[k]
+            if s is .Store { value, .. } && f.may_be_on_stack(value) && !(frame_offset(f, value) is .Some(at) && at < from) { return false }
+            if measured.contains((b, k)) { continue }
+            let .Some((addr, _)) = f.walk_access(s) else { continue }
+            if f.may_be_on_stack(addr) { return false }
         }
     }
     true
 }
 
-/// Count through the last byte loaded, not the address in the loop test.
-/// If the loop alone must justify a copy, check other uses as well.
-priv fn walked_words(c: abi.Convention, f: ir.Func, alone: bool) -> u64 {
-    if c.style != .Cdecl && c.style != .Aapcs32 { return 0 }
+/// A memory access through a computed address, with its width in bytes.
+priv fn ir.Func.walk_access(f: ir.Func, s: ir.Stmt) -> Option<(u32, i64)> {
+    let (addr, bits) = match s {
+        .Load(id) if f.node(id).op == .Load => (f.node(id).a, f.node(id).bits)
+        .Store { addr, value } => (addr, f.node(value).bits)
+        _ => return .None
+    }
+    if f.node(addr).op == .Frame { return .None }
+    .Some((addr, bits.to_i64() / 8))
+}
+
+/// Count through the last byte accessed, not the address in the loop test.
+/// If the loop alone must justify a copy, return None for a partial bound.
+priv fn walked_words(c: abi.Convention, f: ir.Func, alone: bool) -> Option<u64> {
+    if c.style != .Cdecl && c.style != .Aapcs32 { return .Some(0) }
     let most: u64 = 0
     let limit = (MOST_ON_STACK + c.int_count) * c.bytes()
     let bottom = if c.style == .Aapcs32 { c.row_start() } else { c.stack_start }
-    let measured: Set<u32> = Set.new()
+    let measured: Set<(u64, u64)> = Set.new()
     for k in 0..f.blocks.len() {
         let b = k.to_u32()
-        let .Branch { cond, yes, no } = f.blocks[b].end else { continue }
-        if yes == no || !((yes == b && f.node(cond).op == .Ne) || (no == b && f.node(cond).op == .Eq)) { continue }
-        let .Some(times) = f.times(b) else { continue }
+        let .Some(times) = f.walk_times(b) else { continue }
         if times > limit { continue }
-        for s in f.blocks[b].stmts {
-            let .Load(id) = s else { continue }
-            let n = f.node(id)
-            if n.op != .Load || f.node(n.a).op == .Frame { continue }
-            let bytes = n.bits.to_i64() / 8
-            let .Some((first, step)) = f.walked_address(n.a, b, bytes) else { continue }
-            // Unrolled loops can load several elements per step, each
-            // with its own displacement. Check each load's actual range.
+        for i in 0..f.blocks[b].stmts.len() {
+            let .Some((addr, bytes)) = f.walk_access(f.blocks[b].stmts[i]) else { continue }
+            let .Some((first, step)) = f.walked_address(addr, b, bytes) else { continue }
             if bytes == 0 || step == 0 || step > limit.to_i64() || step < -limit.to_i64() { continue }
             let last = first + (times.to_i64() - 1) * step
             let low = std.num.min(first, last)
             let high = std.num.max(first, last) + bytes - 1
-            if low < bottom || (low < c.stack_start && !saves_last_argument(c, f)) { continue }
-            let .Some(word) = c.stack_index(high) else { continue }
-            if word >= MOST_ON_STACK { continue }
-            if alone { measured.insert(id) }
-            most = std.num.max(most, word + 1)
+            // A separate local array is accounted for, not an argument.
+            if high >= c.stack_start {
+                if low < bottom || (low < c.stack_start && !saves_last_argument(c, f)) { continue }
+                let word = c.stack_index(high)?
+                if word >= MOST_ON_STACK { continue }
+                most = std.num.max(most, word + 1)
+            }
+            if alone { measured.insert((k, i)) }
         }
     }
-    if alone && most > 0 && !only_walks(f, bottom, measured) { return 0 }
-    most
+    if alone && most > 0 && !only_walks(f, bottom, measured) { return .None }
+    .Some(most)
 }
 
 /// How many words on the stack a loop goes through. A comparison alone
@@ -899,7 +954,7 @@ priv fn words_to_end(c: abi.Convention, f: ir.Func) -> u64 {
     let live = f.live()
     let users = f.users(live)
     let start = if c.style == .Aapcs32 { c.row_start() } else { c.stack_start }
-    let most = walked_words(c, f, false)
+    let most = walked_words(c, f, false) ?? 0
     for i in 0..f.nodes.len() {
         let n = f.nodes[i]
         if !live[i] || f.forward[i] != i.to_u32() || n.op != .Frame || n.imm.to_i64() <= c.stack_start { continue }
