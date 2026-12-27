@@ -1,4 +1,5 @@
-/// Tells returns from jumps where 32-bit ARM code loads `pc`. Both use the same instructions.
+/// Tells returns from jumps. 32-bit ARM code loads `pc` for both, and on the other machines, a return goes to whatever address the
+/// function has put in its place.
 namespace lift
 
 /// A load into `pc` at the end of a block.
@@ -89,7 +90,8 @@ priv fn Lifter.way_of_value(l: Lifter, id: u32, mut places: Set<u32>) -> Option<
             .Select => { work.push(n.b); work.push(n.c); .None }
             // Some code goes back to a place a few bytes from where it was called.
             .Add | .Sub | .And | .Or if l.f.as_const(n.b) is .Some(_) => { work.push(n.a); .None }
-            .Input => .Some(if n.imm == LINK_ARM32.to_u64() { .Back } else { .Elsewhere })
+            .Input if l.convention.link() is .Some(link) && n.imm == link.to_u64() => .Some(.Back)
+            .Input => .Some(.Elsewhere)
             .Undef | .CallExtra => .Some(.Unclear)
             .Load if l.f.node(n.a).op == .Frame => l.way_of_stored(l.f.resolve(n.a), mut places)
             _ => .Some(.Elsewhere)
@@ -97,4 +99,108 @@ priv fn Lifter.way_of_value(l: Lifter, id: u32, mut places: Set<u32>) -> Option<
         if found is .Some(way) { out = .Some(if out is .Some(other) { way.or(other) } else { way }) }
     }
     out
+}
+
+/// A return, as the graph has it.
+@derive(Copy)
+pub struct Return {
+    block: u32
+    /// The stack pointer there.
+    top: u32
+    /// Where it goes.
+    target: u32
+    /// On x86, this block has just put that on the stack.
+    is_own: bool
+}
+
+/// Notes the return at the end of a block. What it does may only show once all loops are known.
+fn Lifter.note_return(mut l: Lifter, b: cfg.Block) {
+    let top = l.read(l.convention.stack_pointer)
+    let is_own = false
+    let target = match b.code {
+        .X86(_) => {
+            // Looking leaves no trace.
+            let count = l.f.blocks[l.block].stmts.len()
+            let found = l.just_stored(top)
+            is_own = found != ir.NONE
+            if !is_own { found = l.load(top, l.convention.word) }
+            l.f.blocks[l.block].stmts.truncate(count)
+            found
+        }
+        .Arm64(xs) => l.read(xs[xs.len() - 1].rn().to_u32())
+        .Mips(_) => l.target
+        .Arm32(_) | .Empty => return
+    }
+    l.returns.push(Return { block: l.block, top, target, is_own })
+}
+
+/// Tells `j` about the returns that go somewhere else than back to the caller. Returns whether there are any new ones.
+fn Lifter.settle_returns(l: Lifter, w: World, g: cfg.Graph, mut j: Jumps) -> bool {
+    let changed = false
+    let reachable = l.f.reachable()
+    for r in l.returns {
+        let at = g.blocks[r.block - 1].last_addr()
+        if !reachable[r.block] || j.hints.returns.contains(at) || !l.goes_elsewhere(w, g, r) { continue }
+        j.hints.returns.insert(at, false)
+        changed = true
+    }
+    changed
+}
+
+priv fn Lifter.goes_elsewhere(l: Lifter, w: World, g: cfg.Graph, r: Return) -> bool {
+    let top = l.f.node(r.top)
+    let places: Set<u32> = Set.new()
+    if l.convention.link().is_some() {
+        // With another stack, this can be a switch between threads. It comes back once another one switches.
+        return top.op == .Frame && top.imm == 0 && !l.comes_from_platform(r.target) && l.way_of_value(r.target, mut places) == .Some(.Elsewhere)
+    }
+    // The address to return to is where the function found the stack pointer. Below that is something of its own.
+    let is_below = top.op == .Frame && top.imm.to_i64() < 0
+    if (!is_below && !r.is_own) || w.has_doubtful_stack(g) { return false }
+    l.way_of_value(r.target, mut places) == .Some(.Elsewhere) && !l.may_be_saved(r.target)
+}
+
+/// Whether `id` can be a register that the function has saved. If that seems to be on top of the stack at a `ret`, the graph has
+/// code that belongs to another depth of the stack: functions written by hand share their ends, and a table can seem too long.
+priv fn Lifter.may_be_saved(l: Lifter, id: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [id]
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = l.f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = l.f.nodes[at]
+        if n.op == .Input && l.convention.is_preserved(n.imm) { return true }
+        if n.op == .Phi { for a in l.f.phis[n.imm].args { work.push(a) } }
+        if n.op != .Load || l.f.node(n.a).op != .Frame { continue }
+        for b in l.f.blocks { for s in b.stmts { if s is .Store { addr, value } && l.f.resolve(addr) == l.f.resolve(n.a) { work.push(value) } } }
+    }
+    false
+}
+
+/// What this block has stored at `top`, the top of the stack, if nothing but loads came after that. `NONE` if there is no such store.
+fn Lifter.just_stored(l: Lifter, top: u32) -> u32 {
+    let stmts: view Vec<ir.Stmt> = l.f.blocks[l.block].stmts
+    let k = stmts.len()
+    while k > 0 {
+        k -= 1
+        if stmts[k] is .Load(_) { continue }
+        return if stmts[k] is .Store { addr, value } && l.f.resolve(addr) == l.f.resolve(top) && l.f.node(value).bits == l.convention.word { value } else { ir.NONE }
+    }
+    ir.NONE
+}
+
+/// Whether `id` is the address to return to, which is on top of the stack at the start of an x86 function.
+fn Lifter.is_way_back(l: Lifter, id: u32) -> bool {
+    let n = l.f.node(id)
+    n.op == .Load && l.f.node(n.a).op == .Frame && l.f.node(n.a).imm == 0
+}
+
+/// Whether `id` may come from the second stack that some ARM64 systems have for the addresses to return to. `x18` leads there, and
+/// after a call, nobody knows what is in that.
+priv fn Lifter.comes_from_platform(l: Lifter, id: u32) -> bool {
+    let n = l.f.node(id)
+    if l.convention.style != .Aapcs64 || n.op != .Load { return false }
+    let at = l.f.node(n.a)
+    let base = if at.op == .Add && l.f.as_const(at.b).is_some() { l.f.node(at.a) } else { at }
+    base.op == .Undef || (base.op == .Input && base.imm == 18)
 }
