@@ -765,6 +765,19 @@ priv fn Range.zero_extended(r: Range, bits: u8) -> Range {
     Range { low: low.to_i64(), high: last.to_i64() + 1 }
 }
 
+/// A check can wrap at zero before the index is extended. Apply the sign of the
+/// actual address operand, not the signedness of the comparison.
+priv fn Range.sign_extended(r: Range, bits: u8) -> Range {
+    if r.low >= r.high { return r }
+    let low = ir.signed(r.low.to_u64(), bits)
+    let last = ir.signed((r.high - 1).to_u64(), bits)
+    if low > last || r.high.wrapping_sub(r.low).to_u64() > ir.mask(bits) {
+        let half = 1i64 << (bits - 1).to_i64()
+        return Range { low: -half, high: half }
+    }
+    Range { low, high: last + 1 }
+}
+
 /// Whether a table can have an entry for each value.
 priv fn Range.fits_table(r: Range) -> bool { r.high > r.low && r.high.wrapping_sub(r.low).to_u64() <= MOST_ENTRIES }
 
@@ -981,20 +994,22 @@ priv fn Bounds.on_paths(mut s: Bounds, block: u32, index: u32, wanted: u32, own:
     for k in 0..s.f.blocks[block].preds.len() {
         let from = s.f.blocks[block].preds[k]
         let value = if merged { s.f.phis[n.imm].args[k] } else { index }
-        let part = s.f.checked_on(from, block, if merged { strip(s.f, value) } else { wanted }, own) ?? s.of(from, value)?
-        all = all.join(part.zero_extended(bits))
+        let part = s.f.checked_on(from, block, value, own) ?? s.of(from, value)?
+        let whole = s.f.node(index)
+        all = all.join(if whole.op == .Sext { part.sign_extended(s.f.node(whole.a).bits) } else { part.zero_extended(bits) })
     }
     .Some(all)
 }
 
 /// What the branch from `from` to `to` leaves for `value`, or for the number it is a sum with.
-priv fn ir.Func.checked_on(f: ir.Func, from: u32, to: u32, value: u32, own: Option<Range>) -> Option<Range> {
-    if f.range_on_edge(from, to, value, own) is .Some(r) { return .Some(f.left_before(r, from, value)) }
+priv fn ir.Func.checked_on(f: ir.Func, from: u32, to: u32, raw: u32, own: Option<Range>) -> Option<Range> {
+    let value = strip(f, raw)
+    if f.range_on_edge(from, to, raw, own) is .Some(r) { return .Some(f.left_before(r, from, value)) }
     let n = f.node(value)
     if n.op != .Add { return .None }
     let k = ir.signed(f.as_const(n.b)?, n.bits)
     let inner = strip(f, n.a)
-    .Some(f.left_before(f.range_on_edge(from, to, inner, .None)?, from, inner).plus(k))
+    .Some(f.left_before(f.range_on_edge(from, to, n.a, .None)?, from, inner).plus(k))
 }
 
 /// What is left of `r` after the checks before `block`. They have no sign, so they say nothing about a range with negative
@@ -1253,12 +1268,48 @@ priv fn default_uses(f: ir.Func, calls: Map<u32, u64>, users: Vec<Vec<u32>>, inp
     if paths > 0 { .Some(paths) } else { .None }
 }
 
+/// One side of a signed interval. Neither side alone proves a table size.
+priv fn ir.Func.signed_side(f: ir.Func, cond: u32, holds: bool, index: u32) -> Range {
+    let c = f.node(cond)
+    if c.op != .Slt { return ANYTHING }
+    let left = f.resolve(c.a) == index
+    if !left && f.resolve(c.b) != index { return ANYTHING }
+    let .Some(n) = f.as_const(if left { c.b } else { c.a }) else { return ANYTHING }
+    let end = ir.signed(n, f.node(index).bits).saturating_add(if left { 0 } else { 1 })
+    if end < -0x10000 || end > 0xffff_ffff { return ANYTHING }
+    if holds == left { Range { low: std.i64.MIN, high: end } } else { Range { low: end, high: std.i64.MAX } }
+}
+
 /// The values that the branch from `from` to `to` leaves for `index`, if it tests that.
 /// See `Bounds.on_paths` for `own`.
-priv fn ir.Func.range_on_edge(f: ir.Func, from: u32, to: u32, index: u32, own: Option<Range>) -> Option<Range> {
+priv fn ir.Func.range_on_edge(f: ir.Func, from: u32, to: u32, raw: u32, own: Option<Range>) -> Option<Range> {
     let .Branch { cond, yes, no } = f.blocks[from].end else { return .None }
     if yes == no { return .None }
-    f.range_if(from, to, cond, yes == to, index, own)
+    let holds = yes == to
+    let c = f.node(cond)
+    // Compare the very value extended by the load. Two tests of just the
+    // low bits of a wider index do not establish its bounds.
+    let n = f.node(raw)
+    let index = f.resolve(if n.op is .Sext | .Zext { n.a } else { raw })
+    if c.op == (if holds { .LogicalAnd } else { .LogicalOr }) {
+        let both = f.signed_side(c.a, holds, index).meet(f.signed_side(c.b, holds, index))
+        if both.fits_table() { return .Some(both) }
+    }
+    // The two tests can still be separate, with a jump between them.
+    if c.op == .Slt {
+        let side = f.signed_side(cond, holds, index)
+        let at = from
+        for _ in 0..16 {
+            if f.blocks[at].preds.len() != 1 { break }
+            let before = f.blocks[at].preds[0]
+            if f.blocks[before].end is .Branch { cond: earlier, yes: y, no: other } && y != other {
+                let both = side.meet(f.signed_side(earlier, y == at, index))
+                if both.fits_table() { return .Some(both) }
+            }
+            at = before
+        }
+    }
+    f.range_if(from, to, cond, holds, strip(f, raw), own)
 }
 
 /// `trunc` can narrow the operands of a sum or product instead of its result.
@@ -1297,6 +1348,14 @@ pub fn ir.Func.mask_check(f: ir.Func, c: ir.Node, holds: bool, value: u32, mask:
     .Some(Range { low: 0, high: left.to_i64() + 1 })
 }
 
+/// Undo a bias at the width of the comparison, whether the checked values
+/// were placed at the bottom or the top of the unsigned range.
+priv fn ir.Func.biased_cases(f: ir.Func, low: u64, bits: u8, count: u64) -> Option<Range> {
+    let first = if f.word == 32 { ir.signed(low, bits) } else { (low & ir.mask(bits)).to_i64() }
+    if first < -0x10000 || first > 0xffff_ffff { return .None }
+    .Some(Range { low: first, high: first + count.to_i64() })
+}
+
 /// The same if `cond` came out as `holds` on the way.
 priv fn ir.Func.range_if(f: ir.Func, from: u32, to: u32, cond: u32, holds: bool, index: u32, own: Option<Range>) -> Option<Range> {
     let c = f.node(cond)
@@ -1321,12 +1380,18 @@ priv fn ir.Func.range_if(f: ir.Func, from: u32, to: u32, cond: u32, holds: bool,
     // A compiler can put the checked interval at the *top* of the unsigned
     // domain: (unsigned)(i - high) >= -count. Undo that bias before looking
     // up the object containing the first entry, not the one just before it.
-    let top = f.node(if holds { c.b } else { c.a })
-    if top.op == .Add && f.resolve(top.a) == index && f.as_const(top.b) is .Some(add) && f.as_const(if holds { c.a } else { c.b }) is .Some(bound) {
-        let mask = ir.mask(top.bits)
-        let high = (0u64).wrapping_sub(add) & mask
-        let span = (mask - bound).saturating_add(if holds { 0 } else { 1 })
-        if span > 0 && span <= high && high <= MOST_ENTRIES { return .Some(Range { low: (high - span).to_i64(), high: high.to_i64() }) }
+    let tested = if holds { c.b } else { c.a }
+    let top = f.node(tested)
+    if f.as_const(if holds { c.a } else { c.b }) is .Some(bound) {
+        let span = (ir.mask(top.bits) - bound).saturating_add(if holds { 0 } else { 1 })
+        if span > 0 && span <= MOST_ENTRIES {
+            if top.op == .Add && is_same_value(f, from, to, strip(f, top.a), index) && f.as_const(top.b) is .Some(add) {
+                return f.biased_cases((0u64).wrapping_sub(add).wrapping_sub(span), top.bits, span)
+            }
+            if ir.signed(bound, top.bits) < 0 && is_same_value(f, from, to, strip(f, tested), index) {
+                return f.biased_cases((0u64).wrapping_sub(span), top.bits, span)
+            }
+        }
     }
     // `value < k` on the way in, or `k < value` on the way out.
     let (value, count) = if holds { (strip(f, c.a), f.as_const(c.b)?) } else { (strip(f, c.b), f.as_const(c.a)?.wrapping_add(1)) }
@@ -1335,11 +1400,7 @@ priv fn ir.Func.range_if(f: ir.Func, from: u32, to: u32, cond: u32, holds: bool,
     // `index - k < count`, when the cases do not start at 0.
     let v = f.node(value)
     if v.op != .Add || !is_same_value(f, from, to, strip(f, v.a), index) { return .None }
-    let low = (0u64).wrapping_sub(f.as_const(v.b)?) & ir.mask(v.bits)
-    // Anything higher is a negative number in 64 bits. Where addresses have 32 bits, so does the index.
-    let first = if f.word == 32 { ir.signed(low, v.bits) } else { low.to_i64() }
-    if first < -0x10000 || first > 0xffff_ffff { return .None }
-    .Some(Range { low: first, high: first + count.to_i64() })
+    f.biased_cases((0u64).wrapping_sub(f.as_const(v.b)?), v.bits, count)
 }
 
 /// No table has more entries. A range that is wider says nothing: joining two can span more than half of all numbers.
@@ -2210,6 +2271,25 @@ test "the lowest case of a switch can be negative" {
         // In a register of 64 bits, the upper half of the index is zero.
         let low: i64 = if word == 32 { -6 } else { 0xffff_fffa }
         assert f.range_on_edge(0, 1, k, .None) is .Some(r) && r.low == low && r.high == low + 7
+    }
+}
+
+test "an unsigned interval high in a byte indexes different entries after sign or zero extension" {
+    let f = ir.Func.new()
+    f.word = 64
+    let k = f.input(0, 8)
+    let biased = f.bin(.Add, 8, k, f.constant(8, 1))
+    let top = f.bin(.Ult, 1, f.constant(8, 251), biased)
+    let below = f.bin(.Slt, 1, k, f.constant(8, 251))
+    let above = f.bin(.Slt, 1, f.constant(8, 254), k)
+    for (cond, holds) in [(top, true), (f.bin(.LogicalOr, 1, below, above), false)] {
+        let yes = if holds { 1u32 } else { 2 }
+        f.blocks = [ir.Block { addr: 0, stmts: [], end: .Branch { cond, yes, no: 3 - yes }, preds: [] },
+            ir.Block { addr: 1, stmts: [], end: .Stop, preds: [0] }, ir.Block { addr: 2, stmts: [], end: .Stop, preds: [0] }]
+        for (id, low) in [(f.sext(64, k), -5i64), (f.zext(64, k), 251)] {
+            let paths = Bounds { f: f, seen: Set.new(), budget: 256, depth: 0 }
+            assert paths.of(1, id) is .Some(r) && r.low == low && r.high == low + 4
+        }
     }
 }
 
