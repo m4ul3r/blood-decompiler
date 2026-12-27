@@ -210,6 +210,31 @@ b2: sum *= 5; if (!--left) return sum; goto *(&&start + first[3 - (*code++ & 3)]
 b3: return sum;
 }
 
+// Two paths to the same load of an offset. The byte on each path is masked for that table alone.
+//@ i32 masked_tables i32 u8*
+KEEP i32 masked_tables(i32 i, const u8 *code) {
+    static const i32 small[] = { &&add - &&base, &&done - &&base };
+    static const i32 large[] = { &&add - &&base, &&flip - &&base, &&twice - &&base, &&done - &&base };
+    const i32 *table;
+    u8 index;
+    i32 sum = i, left = 12;
+    if (i & 1) goto more;
+less:
+    table = small;
+    index = *code++ & 1;
+    goto next;
+more:
+    table = large;
+    index = *code++ & 3;
+next:
+    goto *(&&base + table[index]);
+base: return -1;
+add: sum += 5; if (--left) goto more; return sum;
+flip: sum ^= 7; if (--left) goto less; return sum;
+twice: sum *= 2; if (--left) goto less;
+done: return sum + 1;
+}
+
 // An interpreter with a table for each of its three states. The same number means something else in each.
 //@ i32 table_by_state i32 u8*
 KEEP i32 table_by_state(i32 state, const u8 *code) {

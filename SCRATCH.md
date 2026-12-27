@@ -508,8 +508,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Compilers let every `goto *` of a function end in one jump, with an entry of another table on each way (`lift/many_tables`). Its
   `switch` has the cases of all tables, one behind the other, and each way brings its index plus where the cases of its table
   start (`case_number`). `ways_to` follows phis and choices, also those inside of an entry's address or in front of what is added to
-  it (`Turn`). An index that all ways share stays outside of the phi. A table that a way reads and no part has gives no number at all,
-  so the `switch` stops with `UNMODELLED("goto *")`. If some way has no table, the note says that cases are missing (`open_jumps`).
+  it (`Turn`). Where a phi chooses the table and another its index, the same way limits both, even when the code widens the index
+  after the phi, or chooses a mask with the table and applies it later. Otherwise the mask of a longer table lets the jump read
+  past a shorter one. An index that all ways share stays outside of the phi. A table that a way reads and no part has gives no
+  number at all, so the `switch` stops with `UNMODELLED("goto *")`. If some way has no table, the note says that cases are
+  missing (`open_jumps`).
 - If the register with the address of a table has something else on some way to the jump, the table still counts if the entry
   comes from that very register and is added to it (`own_table`), with a note. A `switch` whose index is not found has an
   `UNMODELLED("goto *")` in front, because no case ever equals what it compares.
