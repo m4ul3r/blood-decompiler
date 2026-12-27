@@ -53,6 +53,8 @@ static KEEP void fills(int32_t *p, int32_t n, int32_t by) { for (int32_t i = 0; 
 static KEEP int32_t beside(struct eight_words s, int32_t k) { int32_t own[8]; fills(own, 8, k); return s.w[k + 1] * 3 - own[7 - k] + own[k]; }
 //@ i32 word_beside i32 u32
 KEEP int32_t word_beside(int32_t a, u32 k) { return beside((struct eight_words){ { a, 12, 3, 14, 5, 16, 7, 18 } }, (int32_t)(k % 7)) ^ 1; }
+// Without optimization, `before` has a register of its caller between the address that it counts from and the start of the structure.
+//@wrong word_before arm32 gcc -O0.*
 
 // On i386 the address passed to gather could instead be that of a structure. The only
 // visible call supplies one extra word, but the caller in another file supplies four.
