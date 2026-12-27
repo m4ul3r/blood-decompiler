@@ -1279,8 +1279,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
     second word right before it, as in `if (!a) return -1; return ext(a);`.
   - The function also uses the second word for something else, and the code does not show that the two registers have the
     halves of one number (`World.returns_halves` knows sums, differences, products, words next to each other in memory and
-    bit operations on those). On 32-bit ARM, an unread write of `r1` also lets two constants, a shift across words or
-    both words of a known call count, even if the callers here take only one word. A loop that Clang multiplies in with
+    bit operations on those). On 32-bit ARM, an unread write of `r1` also lets two constants, a sign extension, a shift
+    across words or both words of a known call count, even if the callers here take only one word. A loop that Clang multiplies in with
     `umlal` can still lose a word. On i386 and big-endian MIPS, that rule does not count, so `*p = a; return a;` with an
     `int64_t *p` loses the upper word.
   - On 32-bit ARM, a call that returns two words can leave the upper one behind. Changing bits of the lower one can be
