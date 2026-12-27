@@ -146,7 +146,7 @@ KEEP double pass_pair(int x, int y) { struct two_numbers s = {y, 1.5}; return to
 struct __attribute__((aligned(16))) three_words { long a, b, c; };
 KEEP long takes_aligned(int n, struct three_words s) { return s.a * 100 + s.b * 10 + s.c + n; }
 KEEP long (*volatile to_aligned)(int, struct three_words) = takes_aligned;
-//@ i64 pass_aligned i64 i32
+//@ long pass_aligned long i32
 KEEP long pass_aligned(long x, int n) { struct three_words s = {x, 5, n}; return to_aligned(n, s) + 1; }
 
 // The callee is not known, so only the register behind it shows that the result before it is a number.
