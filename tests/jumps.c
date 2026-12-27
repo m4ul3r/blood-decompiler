@@ -192,6 +192,43 @@ b2: sum *= 5; m = *code++ & 3; if (!--left) return sum; goto up;
 b3: sum ^= 77; if (!--left) return sum; k = *code++ & 3; goto enter;
 }
 
+// Tables of offsets, which are counted from a label, and a jump to one label or an entry.
+//@ i32 offset_tables i32 u8*
+KEEP i32 offset_tables(i32 i, const u8 *code) {
+    static const i32 first[4] = { &&a0 - &&start, &&a1 - &&start, &&a2 - &&start, &&a3 - &&start };
+    static const i32 second[8] = { &&b0 - &&start, &&b1 - &&start, &&b2 - &&start, &&b3 - &&start, &&a1 - &&start, &&a2 - &&start, &&b1 - &&start, &&start - &&start };
+    i32 sum = 0, left = 25;
+    goto *(&&start + first[i & 3]);
+start: if (!--left) return sum - 7; sum += 3; goto *(&&start + second[*code++ & 7]);
+a0: sum += 1; goto *(&&start + second[*code++ & 7]);
+a1: sum ^= 100; if (!--left) return sum; goto *(sum & 1 ? &&start + first[*code++ & 3] : &&b2);
+a2: sum += 1000; if (!--left) return sum; goto *(&&start + first[*code++ & 3]);
+a3: return sum * 9;
+b0: sum -= 5; if (!--left) return sum; goto *(&&start + first[*code++ & 3]);
+b1: sum ^= 9; if (!--left) return sum; goto *(&&start + second[*code++ & 7]);
+b2: sum *= 5; if (!--left) return sum; goto *(&&start + first[3 - (*code++ & 3)]);
+b3: return sum;
+}
+
+// An interpreter with a table for each of its three states. The same number means something else in each.
+//@ i32 table_by_state i32 u8*
+KEEP i32 table_by_state(i32 state, const u8 *code) {
+    static const void *const idle[4] = { &&add, &&wake, &&skip, &&stop };
+    static const void *const busy[4] = { &&twice, &&sleep, &&add, &&fail };
+    static const void *const asleep[2] = { &&wake, &&skip };
+    i32 sum = 1, left = 30;
+    if (state & 1) goto run; else goto rest;
+rest: if (!--left) return sum; goto *(state & 2 ? asleep[*code++ & 1] : idle[*code++ & 3]);
+run: if (!--left) return sum; goto *busy[*code++ & 3];
+add: sum += 11; if (state & 1) goto run; goto rest;
+skip: code++; sum ^= 6; goto rest;
+twice: sum *= 2; goto run;
+wake: state = 1; sum -= 4; goto run;
+sleep: state = sum & 2; goto rest;
+stop: return sum + 1000;
+fail: return -sum;
+}
+
 // Some rare cases, which GCC moves into a part of its own. The first of them comes after other code there.
 static volatile i32 warnings;
 static __attribute__((noinline, cold)) void note_rare(i32 k) { warnings += k; }
