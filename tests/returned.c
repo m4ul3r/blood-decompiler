@@ -25,6 +25,7 @@ static void (*volatile some_add)(double) = add_twice;
 double returned_and_added(int64_t x) { double r = some_half(x); add(r); return r; }
 //@ f64 returned_and_added_twice i64
 double returned_and_added_twice(int64_t x) { double r = some_half(x); add_twice(r); return r; }
+//@wrong returned_small arm32 (gcc|clang) -O[123s].* #424
 //@ f32 returned_small i64
 float returned_small(int64_t x) { float r = some_quarter(x); add_small(r); return r; }
 //@ f64 returned_behind_word i64
