@@ -59,6 +59,12 @@ pub fn Jumps.misses_cases(j: Jumps, b: cfg.Block) -> bool {
     b.exit is .Table(_) && b.count() > 0 && (j.short_tables.contains(b.last_addr()) || j.open_jumps.contains(b.last_addr()))
 }
 
+/// Even a guessed table with just one entry may receive a different index.
+/// Keep the switch until it can be given a default.
+priv fn needs_guard(j: Jumps, b: cfg.Block) -> bool {
+    j.misses_cases(b) || b.exit is .Table(_) && b.count() > 0 && j.guessed_tables.contains(b.last_addr())
+}
+
 pub fn Jumps.new() -> Jumps {
     Jumps { hints: cfg.Hints.new(), pointer_tails: Set.new(), label_jumps: Set.new(), first_cases: Map.new(), table_changes: Map.new(), lost_jumps: Set.new(), guessed_tables: Set.new(), shared_jumps: Set.new(), copied: Set.new(), returns: Set.new() }
 }
@@ -772,16 +778,18 @@ priv fn Bounds.of(mut s: Bounds, block: u32, index: u32) -> Option<Range> {
     let is_computed = true
     // That a value is half a word says no more about a table than its other half would: it is the width of a type.
     if n.op == .And && s.f.as_const(n.b) is .Some(m) && m < MOST_ENTRIES - 1 { own = .Some(Range { low: s.f.certain_bits(wanted, 4).to_i64(), high: m.to_i64() + 1 }) }
-    // `byte | 248` selects the last eight entries. The bits that must be set give
-    // the first, not the last. Before a sign extension the range must not wrap.
-    if n.op == .Or {
+    // XOR can permute a masked index and a shift can leave gaps. Only OR
+    // guarantees that the bits in the constant are set in the result.
+    if n.op is .Or | .Xor | .Mul {
         let value = if whole.op == .Sext { whole.a } else { index }
         let possible = s.f.possible_bits(value, 4)
-        if possible < MOST_ENTRIES - 1 {
-            let width = s.f.node(value).bits
+        let width = s.f.node(value).bits
+        let last = ir.signed(possible, width)
+        // `x | -8` selects the eight entries before the base at address
+        // width or after sign extension, but not after zero extension.
+        if possible < MOST_ENTRIES - 1 || last < 0 && (whole.op == .Sext || width == s.f.word) {
             let low = ir.signed(s.f.certain_bits(value, 4), width)
-            let last = ir.signed(possible, width)
-            if low <= last { own = .Some(Range { low, high: last + 1 }) }
+            if low <= last && low > -MOST_ENTRIES.to_i64() { own = .Some(Range { low, high: last + 1 }) }
         }
     }
     let under = if whole.op == .Zext { s.f.node(whole.a) } else { whole }
@@ -1243,6 +1251,11 @@ priv fn ir.Func.range_if(f: ir.Func, from: u32, to: u32, cond: u32, holds: bool,
         if f.range_if(from, to, c.a, holds, index, own) is .Some(r) { return .Some(r) }
         return f.range_if(from, to, c.b, holds, index, own)
     }
+    // A merged index may reuse a register already known to contain a
+    // particular case on this edge. Do not use an equality on just its low bits.
+    if (c.op == .Eq && holds || c.op == .Ne && !holds) && f.resolve(c.a) == index && f.nodes[index].bits == f.word && f.as_const(c.b) is .Some(k) && k < MOST_ENTRIES {
+        return .Some(Range { low: k.to_i64(), high: k.to_i64() + 1 })
+    }
     // Ruling out the highest value is as good as a comparison.
     let differs = (c.op == .Ne && holds) || (c.op == .Eq && !holds)
     if differs && own is .Some(r) && r.high > 1 && f.is_const(c.b, (r.high - 1).to_u64()) && is_same_value(f, from, to, strip(f, c.a), index) { return .Some(Range { low: r.low, high: r.high - 1 }) }
@@ -1250,6 +1263,16 @@ priv fn ir.Func.range_if(f: ir.Func, from: u32, to: u32, cond: u32, holds: bool,
         let n = f.node(index)
         if n.op != .And { return .None }
         return f.mask_check(c, holds, n.a, f.as_const(n.b)?)
+    }
+    // A compiler can put the checked interval at the *top* of the unsigned
+    // domain: (unsigned)(i - high) >= -count. Undo that bias before looking
+    // up the object containing the first entry, not the one just before it.
+    let top = f.node(if holds { c.b } else { c.a })
+    if top.op == .Add && f.resolve(top.a) == index && f.as_const(top.b) is .Some(add) && f.as_const(if holds { c.a } else { c.b }) is .Some(bound) {
+        let mask = ir.mask(top.bits)
+        let high = (0u64).wrapping_sub(add) & mask
+        let span = (mask - bound).saturating_add(if holds { 0 } else { 1 })
+        if span > 0 && span <= high && high <= MOST_ENTRIES { return .Some(Range { low: (high - span).to_i64(), high: high.to_i64() }) }
     }
     // `value < k` on the way in, or `k < value` on the way out.
     let (value, count) = if holds { (strip(f, c.a), f.as_const(c.b)?) } else { (strip(f, c.b), f.as_const(c.a)?.wrapping_add(1)) }
@@ -1742,7 +1765,7 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
         if table is .None && f.as_fixed(target) is .None && w.labels_of(f, target, g.entry).is_empty() {
             let found = f.ways_to(target, b.to_u32())
             is_open = found.is_open
-            if !is_open || is_known { many = w.place_all(g, f, b.to_u32(), found.ways, mut all, mut j, mut is_open) }
+            if !is_open || is_known { many = w.place_all(g, l, b.to_u32(), found.ways, mut all, mut j, mut is_open) }
         }
         jumps.push((b.to_u32(), target, table, range, checked))
         if !many.is_empty() { several.insert(b.to_u32(), (many, is_open)) }
@@ -1760,6 +1783,9 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
         let targets: Vec<u64> = []
         // Whether the first of the cases has another number than in the last round.
         let is_shifted = false
+        let first_case = Option<u64>.None
+        let short = false
+        let labels = false
         if several.get_view(b) is .Some(found) && w.read_several(f, g, spans, from, all, found.0, found.1, known, mut j) is .Some(is_new) {
             if is_new {
                 learned = true
@@ -1769,17 +1795,20 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
             continue
         }
         if table is .Some(t) {
-            let _ = j.label_jumps.remove(jump)
             let found = w.cases_in(f, g, spans, from, all, t, range, checked, known, j.first_cases.get_cloned(jump))
-            // As in a combined switch, a mask can skip null slots or admit
-            // indexes beyond the actual array. Never make a prefix exhaustive.
-            if !found.is_whole && !found.targets.is_empty() && range.is_some() && t.base == 0 && !t.code && t.index != ir.NONE && f.node(strip(f, t.index)).op is .Or | .And {
-                complete_slice(w, g, spans, all, t, range, mut found)
-                if !found.is_whole { found.is_short = true }
+            // A separate jump can use a slice of this label table, including
+            // one of offsets from a common code address. Validate the tail
+            // before numbering cases; a prefix alone is not exhaustive.
+            if !found.is_whole && !found.targets.is_empty() && range.is_some() && !t.code && t.index != ir.NONE && f.node(strip(f, t.index)).op is .Or | .And | .Xor | .Mul {
+                let next = w.entry_place(t, found.first + found.targets.len().to_i64())
+                if t.base == 0 || w.image.is_code(t.base) && all.starts.contains(next) {
+                    complete_slice(w, g, spans, all, t, range, mut found)
+                    if !found.is_whole { found.is_short = true }
+                }
             }
             let first = found.first
             let is_whole = found.is_whole
-            let is_short = found.is_short
+            short = found.is_short
             targets = found.targets
             if found.is_guess { let _ = j.doubted_tables.insert(jump) }
             j.extra_cases.remove(jump)
@@ -1797,15 +1826,15 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
                 break
             }
             if is_whole && !j.doubted_tables.contains(jump) { j.guessed_tables.remove(jump) } else { j.guessed_tables.insert(jump) }
-            if is_short { j.short_tables.insert(jump) } else { j.short_tables.remove(jump) }
-            is_shifted = j.first_cases.get_cloned(jump) != .Some(first.to_u64())
-            j.first_cases.insert(jump, first.to_u64())
+            first_case = .Some(first.to_u64())
+            is_shifted = j.first_cases.get_cloned(jump) != first_case
             // Jumps that read the same entries through the same registers do the same. Each had its own check before it.
             if range is .Some(r) && !t.code && targets.len() > 0 && from.through() is .Some(through) {
                 let kind = Dispatch { layout: t.layout(), low: r.low, high: r.high, first, through }
                 // A complete byte table can be shared immediately. Recheck its layout and bounds in later rounds.
                 if is_whole && targets.len() == 256 && !j.lone_jumps.contains(jump) && !j.wide_jumps.contains(jump) {
                     if full.get_cloned(kind) is .Some(other) {
+                        j.use_single(jump, first_case, short, false)
                         j.hints.tables.insert(jump, targets)
                         j.hints.copies.insert(jump, other)
                         j.shared_jumps.insert(other)
@@ -1823,10 +1852,13 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
             if w.image.is_code(to) && w.image.function_at(to) is .Some(owner) && owner.addr != to { targets.push(to) }
         } else {
             targets = w.labels_of(f, target, g.entry)
-            if targets.len() > 0 { j.label_jumps.insert(jump) }
+            labels = !targets.is_empty()
         }
         if targets.len() > 0 || known.len() > 0 {
-            if targets == known && !is_shifted && !j.parts.contains(jump) { continue }
+            if targets == known && !is_shifted && !j.parts.contains(jump) {
+                j.use_single(jump, first_case, short, labels)
+                continue
+            }
             // What a table holds decides what is known about its index, which can go in circles.
             let changes = j.table_changes.get_cloned(jump) ?? 0
             // The code behind the table can hide it again, as long as it is not known that some function it
@@ -1844,7 +1876,7 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
                 // It looked clear when less of the function was known.
                 j.hints.tables.remove(jump)
             }
-            let _ = j.parts.remove(jump)
+            j.use_single(jump, first_case, short, labels)
             learned = true
         } else if (table is .Some(t) && !w.holds_functions(t, if range is .Some(r) { r.low } else { 0 }, if range is .Some(r) { r.high } else { FAR_ENOUGH }, g.entry)) || j.pointer_tails.contains(jump) {
             continue
@@ -1857,6 +1889,16 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
     }
     if is_misled { j.pointer_tails = Set.new() }
     j.share(g, move kinds, learned)
+}
+
+/// Commit the numbering and guard only when the targets are accepted. A round
+/// that gives up keeps the old parts, including their out-of-range case.
+priv fn Jumps.use_single(mut j: Jumps, jump: u64, first: Option<u64>, short: bool, labels: bool) {
+    let _ = j.parts.remove(jump)
+    let _ = j.open_jumps.remove(jump)
+    if first is .Some(k) { j.first_cases.insert(jump, k) } else { j.first_cases.remove(jump) }
+    if short { j.short_tables.insert(jump) } else { j.short_tables.remove(jump) }
+    let _ = if labels { j.label_jumps.insert(jump) } else { j.label_jumps.remove(jump) }
 }
 
 /// Takes away what the function found in a register when it started from the ways that lead from a jump to cases which can be

@@ -359,6 +359,8 @@ pub struct PartTable {
     pub signed_index: bool = false
     /// A probable end from a store, not a bound on the index read back.
     pub probe: Option<u64> = .None
+    /// Original array address when a constant in the index moved into the base.
+    pub slice_of: Option<u64> = .None
 }
 
 /// Bounds derived from the bits of a mask can be unsigned even when the jump
@@ -419,10 +421,26 @@ pub fn ir.Func.stored_limit(f: ir.Func, block: u32, index: u32) -> Option<u64> {
     .None
 }
 
+/// For `ldr target,[base,index,lsl #2]` the IR can move an addend of the
+/// index into the address. Recover the actual base only when the load ends
+/// this path, still supplies the target, and leaves its base register intact.
+priv fn Lifter.slice_base(l: Lifter, g: cfg.Graph, way: JumpWay) -> Option<u64> {
+    if way.from == 0 { return .None }
+    let code = g.blocks[way.from - 1].arm32_code()?
+    if code.is_empty() || code[code.len() - 1].class != .LoadStoreRegister { return .None }
+    let a = code[code.len() - 1].access()
+    if !a.is_load || !a.is_indexed || a.is_subtracted || a.writes_back || a.rn == a.rt || a.size != 4 { return .None }
+    let loaded = l.leaves_in(way.from, a.rt.to_u32())?
+    let t = match_table(l.f, loaded)?
+    if !t.is_same(way.table) || t.index != way.table.index { return .None }
+    l.f.as_fixed(l.leaves_in(way.from, a.rn.to_u32())?)
+}
+
 /// The tables and places that the jump at the end of block `b` goes to on its `ways`, each with which indexes it can read there
 /// and whether the code makes sure of that. Nothing if one of the ways has an index, but none of the tables is one. `is_open`
 /// becomes true if one of them is none.
-pub fn World.place_all(w: World, g: cfg.Graph, f: ir.Func, b: u32, ways: Vec<JumpWay>, mut all: Tables, mut j: Jumps, mut is_open: bool) -> Vec<PartTable> {
+pub fn World.place_all(w: World, g: cfg.Graph, l: Lifter, b: u32, ways: Vec<JumpWay>, mut all: Tables, mut j: Jumps, mut is_open: bool) -> Vec<PartTable> {
+    let f: view ir.Func = l.f
     let out: Vec<PartTable> = []
     // Without an index, only places are certain: an entry that is always the same one may still turn out to be one of several.
     let has_index = false
@@ -455,15 +473,16 @@ pub fn World.place_all(w: World, g: cfg.Graph, f: ir.Func, b: u32, ways: Vec<Jum
             if !is_sure && table.base != 0 && some.len() == 1 {
                 probe = f.stored_limit(some[0].block, some[0].index)
             }
-            out.push(PartTable { table, range: r, checked: is_sure, signed_index, probe })
+            let slice_of = if w.image.machine == .Arm32 && some.len() == 1 && t.base == 0 && r.is_some() { l.slice_base(g, some[0]) } else { Option<u64>.None }
+            out.push(PartTable { table, range: r, checked: is_sure, signed_index, probe, slice_of })
             if table.index != ir.NONE { is_table = true }
         } else { is_open = true }
     }
     if !is_table || (!has_index && is_open) { [] } else { out }
 }
 
-/// A byte can address more than one table. Stop speculative reads at the
-/// enclosing object's end or the next base selected by this very jump.
+/// An object or section end limits the read. Another base may be a slice of
+/// this table: use it only when the index is unbounded or just a whole byte.
 priv fn World.read_limit(w: World, part: PartTable, tables: Vec<PartTable>) -> Option<i64> {
     let t = part.table
     if t.code || t.index == ir.NONE || t.step != t.width.to_u64() { return .None }
@@ -474,9 +493,16 @@ priv fn World.read_limit(w: World, part: PartTable, tables: Vec<PartTable>) -> O
         end = std.num.min(end, s.addr.saturating_add(s.size))
     } else if !part.checked {
         if part.probe is .Some(n) { end = std.num.min(end, t.at.saturating_add(n * t.step)) }
-        for other in tables {
-            let next = other.table
-            if !next.code && next.index != ir.NONE && next.at > at && next.at < end { end = next.at }
+        if part.range.is_none() || part.range is .Some(r) && r.low == 0 && r.high == 256 {
+            for other in tables {
+                let next = other.table
+                if next.code || next.index == ir.NONE || next.at == t.at || next.at <= at || next.at >= end { continue }
+                // The same base register can cover the shifted slice too.
+                // It says nothing about entries after that slice.
+                if other.slice_of == .Some(t.at) && t.base == 0 && next.step == t.step && other.range is .Some(r) && r.low == 0 && r.high != 256 {
+                    end = std.num.min(end, next.at.saturating_add(r.high.to_u64() * t.step))
+                } else { end = next.at }
+            }
         }
     }
     if end <= at { return .None }
@@ -525,21 +551,24 @@ pub fn World.read_several(w: World, f: ir.Func, g: cfg.Graph, spans: Vec<Span>, 
         targets.append_move(more)
     }
     if targets.is_empty() || (lacks_way && known.is_empty()) { return .None }
+    let old = j.parts.get_cloned(jump) ?? []
+    let same = targets == known && old == parts
+    if !same {
+        // A new table only adds cases. Anything else can go in circles.
+        let is_more = parts.len() > old.len()
+        for to in known { if !targets.contains(to) { is_more = false } }
+        if !is_more {
+            let changes = j.table_changes.get_cloned(jump) ?? 0
+            j.table_changes.insert(jump, changes + 1)
+            if changes >= 8 { j.lost_jumps.insert(jump); j.guessed_tables.insert(jump); return .Some(false) }
+        }
+    }
     if lacks_way { j.open_jumps.insert(jump) } else { j.open_jumps.remove(jump) }
     if is_whole && !j.doubted_tables.contains(jump) { j.guessed_tables.remove(jump) } else { j.guessed_tables.insert(jump) }
     if is_short || needs_bounds(parts) { j.short_tables.insert(jump) } else { j.short_tables.remove(jump) }
     j.extra_cases.remove(jump)
     j.covered_tables.remove(jump)
-    let old = j.parts.get_cloned(jump) ?? []
-    if targets == known && old == parts { return .Some(false) }
-    // A new table only adds cases. Anything else can go in circles.
-    let is_more = parts.len() > old.len()
-    for to in known { if !targets.contains(to) { is_more = false } }
-    if !is_more {
-        let changes = j.table_changes.get_cloned(jump) ?? 0
-        j.table_changes.insert(jump, changes + 1)
-        if changes >= 8 { j.lost_jumps.insert(jump); j.guessed_tables.insert(jump); return .Some(false) }
-    }
+    if same { return .Some(false) }
     let _ = j.label_jumps.remove(jump)
     j.first_cases.insert(jump, start)
     j.hints.tables.insert(jump, targets)
@@ -578,11 +607,11 @@ pub fn Jumps.parts_in(j: Jumps, g: cfg.Graph) -> Map<u32, Vec<JumpPart>> {
 priv fn needs_bounds(parts: Vec<JumpPart>) -> bool { parts.any { p => p.incomplete } }
 
 /// Add the trap only after the passes that pair each IR block with its machine code.
-priv fn guard_short_tables(j: Jumps, g: cfg.Graph, mut f: ir.Func) {
-    if j.short_tables.is_empty() { return }
+priv fn guard_switches(j: Jumps, g: cfg.Graph, mut f: ir.Func) {
+    if j.short_tables.is_empty() && j.guessed_tables.is_empty() && j.open_jumps.is_empty() { return }
     for k in 0..g.blocks.len() {
         let b = k + 1
-        if g.blocks[k].count() == 0 || !j.short_tables.contains(g.blocks[k].last_addr()) { continue }
+        if !needs_guard(j, g.blocks[k]) { continue }
         if !(f.blocks[b].end is .Switch { default, .. } && default == ir.NONE) { continue }
         let text = f.asms.len().to_u32()
         let trap = f.blocks.len().to_u32()
