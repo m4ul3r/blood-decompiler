@@ -561,3 +561,17 @@ static double (*volatile less_of)(double, double);
 KEEP double hands_to_pointer(double a, double b) { return less_of(a, b); }
 //@ f64 numbers_to_pointer f64 f64
 KEEP double numbers_to_pointer(double a, double b) { less_of = less_half; if (a * 4 < b) return b; return hands_to_pointer(a, b) * 2; }
+
+// The third argument comes back from the stack before the branch, not in the block of the call.
+static KEEP int another_word(int k) { return k ^ 13; }
+static KEEP double read_first(int k) { return k * 1.25; }
+static KEEP int compare_three(double r, double x, double y) { return (r < x) + 2 * (x < y) + 4 * (r < y); }
+static double (*volatile read_before_branch)(int);
+static int (*volatile compare_numbers)(double, double, double);
+//@ i32 numbers_before_branch i32 f64 f64
+KEEP int numbers_before_branch(int k, double x, double y) {
+    read_before_branch = read_first;
+    compare_numbers = compare_three;
+    double r = read_before_branch(k);
+    return k > 8 ? another_word(k) : compare_numbers(r, x, y);
+}
