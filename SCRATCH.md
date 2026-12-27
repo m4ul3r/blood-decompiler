@@ -22,6 +22,10 @@ target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug
 target/bloodcomp ir FILE NAME...             # the form in between, for debugging
 ```
 
+`package.blood` names the version of Blood, and an installed Blood fetches and runs that one by itself. It keeps a database
+of 1 to 2 GB for each checkout in `~/.cache/blood` and does not delete it with the checkout. `BLOOD_CACHE_DIR` moves all of
+them, and `BLOOD_DB` one of them; both have to be outside of the checkout.
+
 `funcs` and named `decompile`, `fragments`, `signatures`, `structs`, `disasm` and `ir` queries reuse a disk cache
 when `/proc/self/exe` is available. It keeps the x86-64 and ARM64 discovery scan per
 image, and answers per command and ordered list of names: asking for a caller as well can change a
@@ -602,12 +606,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   run in any case (`is_plain_arm`). To check a change, compare `funcs` and `modes` of stripped files
   with `$a`, `$t`, `$d` and the functions of the same files with symbols, on armel, armhf and Cortex-M: a rule that
   helps one of them easily hurts another.
-- In stripped A32 files, a jump through a fixed table indexed by an unsigned byte can reach labels of the
-  function that made the jump. Only follow the table inside a function of known size, and only if a target
-  needs a register or stack frame set up by that function. Stop at the next named object or a target outside
-  the function. Otherwise keep the usual function-pointer search. A static or hidden interpreter often has
-  no size left after stripping and can still split into separate functions. This rule does not cover signed
-  or wider indices, `*q & 3`, an offset before the table, or the unoptimized dispatch in #259.
+- In stripped A32 files a jump through a fixed table can reach labels of the same function. Follow the word
+  selected by an integer read or a masked index, even through a separate address calculation or a spill at
+  `[sp]`. Stop at the next table that code or a symbol names. At least one label must need the dispatcher's
+  registers or frame; a separate pointer to a label is evidence against it. Without a known size, require a
+  relocated table and a literal pool after the cases. Every case must dispatch through the same table again
+  or give back the frame and return, and both must occur. Otherwise keep the function-pointer search.
+  This does not settle a table copied onto the stack or a stream of addresses (`goto **p++`), see #359.
 - Processors without long branches (`has_long`, Cortex-M0) use `bl` for jumps that go far, after a function has saved
   `lr`. The target is a label if the code there takes more from the stack than it put there (`lift.is_part_arm32`).
   Never take a function for one, or the code after each call of it is lost without a note: data behind a call that
@@ -726,15 +731,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
   So the forms that APX adds are called `{ndd} add`, `{nf} add` or `{evex} add` in the tables, and a far call `{far} call`, and the
   printer drops what objdump does not show. The 16 registers of APX have no variables: whoever reads one gets `UNDEFINED`.
 - After an instruction without a model, nothing that it can have written keeps its old value. What the operands do not
-  show of that is in `x86/effects` (`implied_registers`, `writes_through`) and `Insn.writes_through` for ARM, so a new row in
-  the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
-  `Lifter.may_write` puts `ir.Op.Unknown` in a variable. `Undef` would be wrong there: everything takes that for a register
-  that nobody set, so results lose their upper half and calls their arguments. Registers that such an instruction writes
-  still get `Undef`. What it reads from a variable is in `ir.Func.consumed` and counts as used until the last `compact`
-  before the text: otherwise parameters and results that only such an instruction gets would be missing, or narrower than
-  what it gets. An analysis that goes through statements for the uses of a value has to look there as well.
-  `x86.reads_first` has the instructions that read what they write. If such an instruction reads an address on the stack, its result can be that address, so
-  what it leads to stays in memory (`Lifter.let_out`).
+  show of that is in `x86/effects` (`implied_registers`, `writes_through`) and `Insn.writes_through` for ARM, so a new row
+  in the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
+  `Lifter.may_write` puts `ir.Op.Unknown` in a variable. `Undef` would be wrong there: everything takes that for a
+  register that nobody set, so results lose their upper half and calls their arguments. Registers that it names as its
+  result, or that hold its answer (`x86.answers`), get the same with the width of the operand. All that it only may change
+  gets `Undef`: a call for a hypervisor or an instruction that nobody knows would pass every register on to the next call.
+  In `fragments`, the comment behind `UNDEFINED` says which instruction it was (`Node.made_by`). What it reads from a
+  variable is in `ir.Func.consumed` and counts as used until the last `compact` before the text: otherwise parameters and
+  results that only such an instruction gets would be missing, or narrower than what it gets. An analysis that goes
+  through statements for the uses of a value has to look there as well. `x86.reads_first` has the instructions that read
+  what they write. If such an instruction reads an address on the stack, its result can be that address, so what it leads
+  to stays in memory (`Lifter.let_out`).
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
   Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
@@ -802,16 +810,19 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the callers show (`World.note_arguments`), if they set a later one. That one has to be for the call: GCC knows which
   registers a function in the same file leaves alone, and keeps its own values there. If the caller reads such a register again
   before it writes it, it says nothing (`ir.Call.keeps`).
-- Where a function hands on its last named argument together with that list, the former counts as a format, but only if the
-  function that gets them can read one (`World.reads_format`): it compares a character with `%` or has one looked for, or it
-  hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
-  finished function (`World.find_late_calls`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
-  guess: nothing says how many words it takes. So such calls can still show words that are no arguments.
 - It does not set its place on the stack either, and an argument of an earlier call can still be there. So the bits of
   `Signature.ignored` go on after the registers with the words on the stack, and `Lifter.is_leftover` passes 0 for such a word if
   nothing was stored there for the call. A load would take the store away from the earlier call. A word counts as
   used if some pointer of the callee can lead there (`stack_uses`), also by an index. Under O32, the bits count from the first word behind the
   numbers in registers of their own (`Taken.leading`).
+- Where a function hands on its last named argument together with that list, the former counts as a format, but only if the
+  function that gets them can read one (`World.reads_format`): it compares a character with `%` or has one looked for, or it
+  hands both on to one that does. Any text can have a percent sign, as in `sumall("100% sure", a, b, 0)`. In output for reading, it then says what each call passes, also if its text only shows in the
+  finished function (`World.find_late_calls`). A conversion that only the program knows, such as `%z` in SQLite, leaves a
+  guess: nothing says how many words it takes. So such calls can still show words that are no arguments.
+- Such a function prints or scans (`abi.Reader`). The name of the library's function says which, and else what the reader
+  does: only one that scans calls `ungetc` or stores where the words of the list point (`way_of_reading`). If that shows
+  nothing, the format or the arguments of the call can (`Lifter.tell_format`), and what is left gets a note.
 - What a call left in a register is no result if it only fills the stack before another call for i386, or the rest of a
   register of which a part is new (`World.is_used_here`).
 - Under AAPCS32, a number of 64 bits starts at an even register or word, and the one before that may never be
@@ -1013,6 +1024,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   least distance at which the function uses an address for more than to load or store there.
 - A frame that is too large for one instruction comes from a number in a register (`mov x13, #4816`, `sub sp, sp, x13`).
   `lift/arm64_frame` follows such numbers within a block, so that the stack pointer is known in loops as well.
+- Thumb code tests a bit by shifting it to the top, and a shift by a constant is a multiplication here. `Func.restore_bit_tests`
+  makes `(x & 32) != 0` of `x * 0x4000000 < 0`, but only right before the output. The shift leaves its result in a register, and
+  that the comparison reads it says that the function does not return it: done in `ir/simplify`, two functions of libgomp returned
+  something all at once. Low bits against zero count if at most half are left: `x * 2 == 0` tests a `float` in a word for zero.
 
 ## Known gaps
 
@@ -1072,9 +1087,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   and type of the missing one, without a note. The check for shifted slots misses i386 and 32-bit ARM, a function
   that realigns its own stack, and `.isra` copies that receive what a pointer points to on the stack instead of
   the pointer, with the following words moved up.
-- Clang can pass what a pointer points to without changing the prototype in the debug information. The output can
-  still silently use the pointer when two functions hand the value on, when a pointer to two `long` fields becomes
-  two words, or when removing an unused number makes room for the new one in the same register.
+- Clang can pass what a pointer points to without changing the prototype in the debug information. A chain of
+  functions can show that they pass a number instead if one caller supplies it, the others leave it in the same
+  register and the last one reads it. A query by name checks up to four more callers, each at most 8,192 bytes.
+  When a pointer to a pair of `long` fields becomes two words, the loads of consecutive fields must agree with
+  the words that the callee uses. That only works for a callee that just calculates: one that loads, stores, calls
+  or hands the pointer on, has a `double` beside it, or gets a structure whose fields a caller has in registers
+  still shows the pointer, without a note. A `double` replacing an unused `float` in the same register needs a
+  caller that has set the whole number and a calculation with it in the callee; the pointer itself is no longer
+  passed, so where it is says nothing. If the callers cannot all be seen or the two numbers have the same width,
+  the output can still silently use the pointer.
 - No separate dSYM, legacy PDB or OMAP address translation. Public symbols
   and DWARF entries without a type (`-g1`) supply names, not prototypes. Unresolved source types and bit-fields can
   leave gaps. Aggregate layouts not represented by the ABI model retain machine-level output.
@@ -1120,7 +1142,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   show `*(uint32_t *)` for such a word, which a compiler for MIPS would load with `lw`, and say so.
 - On i386, a `long double` argument has three words and a number of 64 bits two, without any alignment. On Android and in
   the Microsoft C runtime, a `long double` is a `double`. On 64-bit Windows, MinGW's own `printf` family instead takes
-  the address of an extended-precision copy for `%Lf`. A format that only shows once the whole function is lifted has
+  the address of an extended-precision copy for `%Lf`, and on i386 all of the number. Without symbols, only the code of
+  the call shows which it is (`ir.Call.long_double`). A format that only shows once the whole function is lifted has
   the function lifted again, since it says how many words each argument has.
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
   `div`, `ldiv`, `lldiv` and `imaxdiv` (`lift/i386_removed.blood`). After other imports, and after calls through a
@@ -1193,11 +1216,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On ARM32 and MIPS32, `decompile` and `fragments` can show an `int32_t` for a result of 64 bits, without a note. A unit has
   both words.
   - One return hands on what a call left, and nothing shows that this has a second word: mostly with functions of other
-    files, and with `__aeabi_ldivmod` and similar helpers. Then it does not count, either, that another return writes the
+    files. Then it does not count, either, that another return writes the
     second word right before it, as in `if (!a) return -1; return ext(a);`.
-  - The function also uses the second word for something else: `*p = a; return a;` with an `int64_t *p` (on i386 as well),
-    and on ARM32 a loop that goes on with the number, or `random_58` and `random_127` of
-    `--arch arm32 --readable --random 200 --seed 1`.
+  - The function also uses the second word for something else, and the code does not show that the two registers have the
+    halves of one number (`World.returns_halves` knows sums, differences, products, words next to each other in memory and
+    bit operations on those). A shift is missing there, and a loop that Clang multiplies in with `umlal`. On i386 and
+    big-endian MIPS, that rule does not count, so `*p = a; return a;` with an `int64_t *p` loses the upper word.
   - A caller in the file that uses the second word corrects this, unless all that the function returns comes from a function
     of another file: then the caller has `UNDEFINED` for that word.
 - A jump shows as `goto *` if nothing says where it can go: to an address that the function works out (`jmp r10` after

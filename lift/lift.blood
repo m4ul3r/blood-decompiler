@@ -175,10 +175,11 @@ priv fn Lifter.stored_on_entry(l: Lifter) -> (u64, u64) {
         let seen: Set<u32> = Set.new()
         let held: u64 = 0
         while (try work.pop()).ok() is .Some(raw) {
-            let id = l.f.resolve(raw)
+            // A loop can seem to start again behind a call that never returns. When the other way in carries a
+            // stack address, dropping a trivial phi discards the incoming register. The store still saves it.
+            let id = if l.f.nodes[raw].op == .Phi { raw } else { l.f.resolve(raw) }
             let n = l.f.nodes[id]
             if n.op == .Input && n.imm < 64 { held |= 1u64 << n.imm }
-            // Behind a call that never returns, in a loop, the register seems to have what the last round left there.
             if n.op == .Phi && seen.insert(id) { for a in l.f.phis[n.imm].args { work.push(a) } }
         }
         held &= l.convention.preserved
@@ -189,18 +190,66 @@ priv fn Lifter.stored_on_entry(l: Lifter) -> (u64, u64) {
     out
 }
 
-/// What the function that a call goes to does not give back. See `abi.Signature.clobbered`.
-priv fn World.clobbered_by(w: World, c: ir.Call) -> u64 { if c.callee is .Direct(to) && w.found.get_view(to) is .Some(s) { s.clobbered } else { 0 } }
+/// Which of the suspect registers a path to a return actually changes. Without a table whose length is a guess, all of them:
+/// even if the call before a return might never come back, nothing in the function saves the register.
+priv fn Lifter.changed_on_return(l: Lifter, w: World, g: cfg.Graph, j: Jumps, suspect: u64) -> u64 {
+    if j.guessed_tables.is_empty() { return suspect }
+    // A table whose length is a guess can reach well into the next function. Its local cases
+    // still count: for a switch on a tag there need not be a range check at all.
+    let size = if w.image.function_at(g.entry) is .Some(f) { f.size } else { std.u64.MAX }
+    // Only general registers have bits here. MAX means that no path has reached this block yet.
+    let before = Vec.filled(l.f.blocks.len(), std.u64.MAX)
+    before[0] = 0
+    let work: Vec<u32> = [0]
+    let out: u64 = 0
+    while (try work.pop()).ok() is .Some(b) {
+        let changed = before[b]
+        if b != 0 {
+            let block: view cfg.Block = g.blocks[b - 1]
+            if size != std.u64.MAX && block.start.wrapping_sub(g.entry) >= size { continue }
+            let written: u64 = 0
+            for s in l.f.blocks[b].stmts { if s is .Call(id) { written |= l.f.calls[l.f.node(id).call_index()].clobbered } }
+            match block.code {
+                .Arm64(xs) => for i in xs { written |= i.written().to_u64() }
+                .X86(xs) => for i in xs { written |= written_registers(w.tables, i) }
+                _ => ()
+            }
+            written &= suspect
+            // A different path may only write the register to restore it.
+            for r in 0..l.convention.registers {
+                let bit = 1u64 << r
+                if written & bit == 0 { continue }
+                changed &= ~bit
+                if l.leaves_in(b, r) is .Some(id) && l.is_changed(r, false, [id]) { changed |= bit }
+            }
+        }
+        if l.f.blocks[b].end is .Return { .. } {
+            out |= changed
+            if out == suspect { break }
+        }
+        for to in l.f.blocks[b].end.targets() {
+            if before[to] == std.u64.MAX { before[to] = 0 }
+            else if changed & ~before[to] == 0 { continue }
+            before[to] |= changed
+            work.push(to)
+        }
+    }
+    out
+}
 
 /// Does a return leave a new value in `r`? Look at the surviving returns, not every write (or even every
 /// original exit). A reload from a stack slot that could not be promoted may be a restore as well. If the function `keeps` what
 /// the register held somewhere else, any reload may be: a switch to another context saves the registers in a structure and loads
 /// those of the other one, so for its caller they are as they were.
-priv fn Lifter.changes_preserved(l: Lifter, w: World, r: u32, keeps: bool) -> bool {
+priv fn Lifter.changes_preserved(l: Lifter, r: u32, keeps: bool) -> bool {
     let work: Vec<u32> = []
     for b in 0..l.f.blocks.len() {
         if l.f.blocks[b].end is .Return { .. } && l.leaves_in(b.to_u32(), r) is .Some(id) { work.push(id) }
     }
+    l.is_changed(r, keeps, move work)
+}
+
+priv fn Lifter.is_changed(l: Lifter, r: u32, keeps: bool, move work: Vec<u32>) -> bool {
     let seen: Set<u32> = Set.new()
     while (try work.pop()).ok() is .Some(raw) {
         let id = l.f.resolve(raw)
@@ -213,7 +262,7 @@ priv fn Lifter.changes_preserved(l: Lifter, w: World, r: u32, keeps: bool) -> bo
             .Load if keeps || l.f.node(n.a).op == .Frame || l.popped.contains(id) => ()
             // Another preserved register that a callee has changed counts, too. Otherwise the answer for functions that call each
             // other goes back and forth.
-            .Undef | .Unknown => if n.left_by() is .Some((left, call)) && left < l.convention.registers && (w.clobbered_by(l.f.calls[call]) >> left) & 1 != 0 { return true }
+            .Undef | .Unknown => if n.left_by() is .Some((left, call)) && left < l.convention.registers && (l.f.calls[call].clobbered >> left) & 1 != 0 { return true }
             _ => return true
         }
     }
@@ -222,24 +271,29 @@ priv fn Lifter.changes_preserved(l: Lifter, w: World, r: u32, keeps: bool) -> bo
 
 /// Assembly can hand back a result in a register that C callers expect to survive a call. The link
 /// register is different: `bl` itself sets it, and its value after a call is already unknown.
-priv fn Lifter.note_clobbers(l: Lifter, w: World, kept: Vec<u32>, mut problems: Vec<diagnostic.Problem>) -> u64 {
+priv fn Lifter.note_clobbers(l: Lifter, w: World, g: cfg.Graph, j: Jumps, kept: Vec<u32>, mut problems: Vec<diagnostic.Problem>) -> u64 {
     let c = l.convention
     let written = l.survey.written
     // What a callee does not give back, this one does not either.
-    for k in l.f.calls { written |= w.clobbered_by(k) }
+    for k in l.f.calls { written |= k.clobbered }
     let candidates = c.preserved & written
     if c.is_narrow() || candidates == 0 || l.exits.is_empty() { return 0 }
     let changed: u64 = 0
     let stored = Option<(u64, u64)>.None
     for r in 0..c.registers {
         let bit = 1u64 << r
-        if candidates & bit == 0 || c.link() == .Some(r) || kept.contains(r) || !l.changes_preserved(w, r, false) { continue }
+        if candidates & bit == 0 || c.link() == .Some(r) || kept.contains(r) || !l.changes_preserved(r, false) { continue }
         let (saved, elsewhere) = stored ?? l.stored_on_entry()
         stored = .Some((saved, elsewhere))
         // What saves a register knows the convention. A path that seems to return without the reload goes through a call that
         // nobody knows to never return.
-        if saved & bit != 0 || (elsewhere & bit != 0 && !l.changes_preserved(w, r, true)) { continue }
+        if saved & bit != 0 || (elsewhere & bit != 0 && !l.changes_preserved(r, true)) { continue }
         changed |= bit
+    }
+    if changed == 0 { return 0 }
+    changed = l.changed_on_return(w, g, j, changed)
+    for r in 0..c.registers {
+        if (changed >> r) & 1 == 0 { continue }
         let name = if c.style == .Aapcs64 { "x$r" } else { x86.gpr_name(r.to_u8(), 8) }
         problems.push(diagnostic.at(.AmbiguousResult, l.f.blocks[0].addr, "this can return without restoring $name, a preserved register; any result in $name is not shown"))
     }
@@ -276,7 +330,7 @@ priv fn Lifter.insn(mut l: Lifter, w: World, i: x86.Insn) {
     l.begin_x86(i, name)
     if name == "call" { let _ = l.call(w, i, false); return }
     l.plain_insn(w, i, name)
-    l.end_x86(i, name, w.is_exact)
+    l.end_x86(i, name, w.mode)
 }
 
 priv fn Lifter.plain_insn(mut l: Lifter, w: World, i: x86.Insn, name: str) {
@@ -395,7 +449,7 @@ priv fn translate(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgoing, 
 
 priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgoing, j: Jumps, survey: Survey, move registers: RegisterStack, trusts_loops: bool) -> Lifter {
     let l = Lifter.new(skeleton(g), slots.clone(), frame_offsets(w, g), w.convention)
-    l.track_homes = !w.is_exact
+    l.track_homes = !w.mode.is_exact()
     l.trusts_loops = trusts_loops
     l.outgoing = outgoing.clone()
     l.copied = j.copied.clone()
@@ -407,7 +461,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
     if w.flags_for(g.entry) is .Some(passed) { l.start_with_flags(passed) }
     if w.image.machine == .Arm32 {
         l.flag_needs = flag_needs(g)
-        for b in g.blocks { for i in b.narrow { if i.class == .Select || i.class == .StatusRead { l.reads_ge = true } } }
+        for b in g.blocks { for i in b.arm32_code() ?? [] { if i.class == .Select || i.class == .StatusRead { l.reads_ge = true } } }
         l.halves = split_registers(w, g, survey)
         l.returns_singles = if w.declared.get_view(g.entry) is .Some(s) { s.result == .Float } else { l.halves & 1 != 0 }
     }
@@ -441,7 +495,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         l.enter_x87(n.to_u64())
         l.seal_ready(done, block)
         l.origin = l.origin_before(block)
-        let b = g.blocks[n]
+        let b: view cfg.Block = g.blocks[n]
         let last = b.count()
         // The jump at the end is handled with the exit.
         let jumps = match b.exit { .Next(_) | .Stop | .Guarded { .. } => false, .Tail(_) => last > 0, _ => true }
@@ -451,18 +505,23 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
             .X86 => if fills.get_cloned(block) is .Some(flags) {
                 if flags != ir.NONE { l.write(FLAGS, flags) }
             } else {
-                for k in 0..body { l.insn(w, b.insns[k]) }
+                let code = b.x86_code() ?? []
+                for k in 0..body { l.insn(w, code[k]) }
                 match b.exit { .Next(to) | .Jump(to) => l.stack_fill(w.tables, g, to, mut fills), _ => () }
             }
             .I386 => {
-                for k in 0..body { l.i386_insn(w, b.insns[k]) }
-                if body < last { l.find_placed(w, b.insns[body]) }
+                let code = b.x86_code() ?? []
+                for k in 0..body { l.i386_insn(w, code[k]) }
+                if body < last { l.find_placed(w, code[body]) }
             }
-            .Arm64 => for k in 0..body { l.arm64_insn(w, b.words[k]) }
-            .Arm32 => l.arm32_body(w, b.narrow.view_of()[..body])
-            .Mips32 => l.mips_block(w, b)
+            .Arm64 => if b.code is .Arm64(xs) { for k in 0..body { l.arm64_insn(w, xs[k]) } }
+            .Arm32 => {
+                let code = b.arm32_code() ?? []
+                l.arm32_body(w, code[..body])
+                if body < last { l.is_returning = b.exit is .Return; l.arm32_jump(w, code[body]) }
+            }
+            .Mips32 => l.mips_block(w, b.mips_code() ?? [], b.exit)
         }
-        if body < last && w.image.machine == .Arm32 { l.is_returning = b.exit is .Return; l.arm32_jump(w, b.narrow[body]) }
         let end = l.end_of(w, g, n, j)
         if end is .Return { .. } || end is .Unknown(_) { 
             let link = match w.image.machine { .Arm64 => l.read_in(block, 30), .Arm32 => l.read_in(block, arm32.LR.to_u32()), _ => ir.NONE }
@@ -502,7 +561,7 @@ priv fn translate_settled(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Ou
     l.settle(w)
     if w.stack_guard != 0 && l.f.find_stack_guards(w.stack_guard) { l.settle(w) }
     if w.image.machine == .Mips32 && l.restore_global_pointer(w) { l.settle(w) }
-    if w.convention.style == .Aapcs32 { start_at_objects(mut l.f) } else { counts.start(w.convention, mut l.f) }
+    if w.convention.style == .Aapcs32 { start_at_objects(mut l.f) } else { start_at_objects(mut l.f, true); counts.start(w.convention, mut l.f) }
     l
 }
 
@@ -513,7 +572,7 @@ priv fn Lifter.seal_ready(mut l: Lifter, done: Vec<bool>, block: u32) {
 }
 
 priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -> ir.End {
-    let b = g.blocks[n]
+    let b: view cfg.Block = g.blocks[n]
     // Only a branch on ARM64 names what it looks at.
     l.names_operands = [w.image.machine == .Arm64 && b.exit is .Branch { .. }; 2]
     match b.exit {
@@ -523,12 +582,16 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
             if next == ir.NONE { .Stop } else { .Jump(next) }
         }
         .Branch { cc, taken, next } => {
-            let cond = match w.image.machine {
-                .X86 | .I386 => l.branch_condition(w, b.insns[b.insns.len() - 1], cc)
-                .Mips32 => l.target
-                .Arm64 => l.arm64_condition(b.words[b.words.len() - 1])
-                // A block can be there just for the condition of the ones after it.
-                .Arm32 => if cc == cfg.CC_REGISTER { l.arm32_condition(b.narrow[b.narrow.len() - 1]) } else { let flags = l.read(FLAGS); l.f.condition(cc, flags) }
+            let cond = match b.code {
+                .X86(xs) => l.branch_condition(w, xs[xs.len() - 1], cc)
+                .Mips(_) => l.target
+                .Arm64(xs) => l.arm64_condition(xs[xs.len() - 1])
+                .Arm32(xs) if cc == cfg.CC_REGISTER => l.arm32_condition(xs[xs.len() - 1])
+                // A synthetic block can just test the predicate of the ARM instructions after it.
+                .Arm32(_) | .Empty => {
+                    let flags = l.read(FLAGS)
+                    l.f.condition(cc, flags)
+                }
             }
             let yes = block_at(g, taken)
             let no = block_at(g, next)
@@ -563,7 +626,7 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
         }
         .Indirect => {
             if j.returns.contains(b.last_addr()) { return l.return_end() }
-            if w.image.machine == .Mips32 {
+            if b.code is .Mips(_) {
                 let callee = l.mips_callee(w, l.target)
                 if l.goes_back(callee, mips.RA) { return l.return_end() }
                 if j.pointer_tails.contains(b.last_addr()) || !(callee is .Pointer(_)) {
@@ -573,8 +636,8 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
                 }
                 return .Unknown(l.target)
             }
-            if w.image.machine == .Arm64 {
-                let i = b.words[b.words.len() - 1]
+            if b.code is .Arm64(xs) {
+                let i = xs[xs.len() - 1]
                 let callee = l.arm64_callee(w, i)
                 if l.goes_back(callee, LINK_ARM64) { return l.return_end() }
                 if j.pointer_tails.contains(i.addr) || !(callee is .Pointer(_) || w.goes_on(g.entry, callee)) {
@@ -583,8 +646,8 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
                 }
                 return .Unknown(l.jump_target(w, b))
             }
-            if w.image.machine == .Arm32 {
-                let i = b.narrow[b.narrow.len() - 1]
+            if b.code is .Arm32(xs) {
+                let i = xs[xs.len() - 1]
                 let callee = l.arm32_callee(w, i)
                 if l.goes_back(callee, LINK_ARM32) { return l.return_end() }
                 if j.pointer_tails.contains(i.addr) || !(callee is .Pointer(_) || w.goes_on(g.entry, callee)) {
@@ -593,7 +656,8 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
                 }
                 return .Unknown(l.jump_target(w, b))
             }
-            let i = b.insns[b.insns.len() - 1]
+            let .X86(xs) = b.code else { return .Stop }
+            let i: view x86.Insn = xs[xs.len() - 1]
             if w.tables.name(i.name) == "ret" {
                 let to = l.jump_target(w, b)
                 if !j.pointer_tails.contains(i.addr) { return .Unknown(to) }
@@ -659,16 +723,21 @@ priv fn Lifter.enter_handler(mut l: Lifter, start: u64) {
 
 /// Where the indirect jump at the end of `b` goes.
 priv fn Lifter.jump_target(mut l: Lifter, w: World, b: cfg.Block) -> u32 {
-    if b.words.len() > 0 { return l.read(b.words[b.words.len() - 1].rn().to_u32()) }
-    if b.narrow.len() > 0 || b.risc.len() > 0 { return l.target }
-    let i = b.insns[b.insns.len() - 1]
-    if w.tables.name(i.name) == "ret" { return l.pop_stack(l.convention.word) }
-    l.get(w, i, i.operands[0])
+    match b.code {
+        .Arm64(xs) => l.read(xs[xs.len() - 1].rn().to_u32())
+        .X86(xs) => {
+            let i: view x86.Insn = xs[xs.len() - 1]
+            if w.tables.name(i.name) == "ret" { l.pop_stack(l.convention.word) } else { l.get(w, i, i.operands[0]) }
+        }
+        .Arm32(_) | .Mips(_) => l.target
+        .Empty => ir.NONE
+    }
 }
 
 /// Whether the `ret` at the end of `b` goes to an address that the function has put on the stack, and not back to the caller.
 priv fn Lifter.returns_elsewhere(mut l: Lifter, w: World, b: cfg.Block) -> bool {
-    if b.insns.is_empty() || w.tables.name(b.insns[b.insns.len() - 1].name) != "ret" { return false }
+    let .X86(xs) = b.code else { return false }
+    if w.tables.name(xs[xs.len() - 1].name) != "ret" { return false }
     // Looking leaves no trace.
     let count = l.f.blocks[l.block].stmts.len()
     let to = l.load(l.read(x86.RSP.to_u32()), l.convention.word)
@@ -889,11 +958,13 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             first = translate(w, g, [], Outgoing.new(), j, survey)
             first.settle(w)
         }
-        if w.convention.style == .Aapcs32 { start_at_objects(mut first.f) } else { counts.start(w.convention, mut first.f) }
+        if w.convention.style == .Aapcs32 { start_at_objects(mut first.f) } else { start_at_objects(mut first.f, true); counts.start(w.convention, mut first.f) }
         // Slot promotion can hide how the initial va_list was assembled.
         let rest = if w.convention.style == .Aapcs64 { saved_rest(first.f) } else { Option<Variadic>.None }
-        let partial = if w.is_exact { Option<Variadic>.None } else if w.convention.style == .SystemV { partial_save(first.f) } else { rest }
-        let cursor = if !w.is_exact && w.convention.style == .Aapcs32 { arm_cursor(g, first.f) } else { Option<i64>.None }
+        let saved = if w.convention.style == .SystemV { partial_save(first.f) } else { rest }
+        let partial = if w.mode.is_exact() { Option<Variadic>.None } else { saved }
+        let cursor = if w.convention.style == .Aapcs32 { arm_cursor(g, first.f) } else { Option<i64>.None }
+        let candidate = if w.convention.is_o32() || cursor.is_some() { saved_row(w.convention, first.f) } else { saved }
         // For i386, every argument of a call goes on the stack and comes from there again.
         let has_reloads = w.image.machine != .I386 && reloads(first.f)
         let way: Keeping = if as_written { .Memory } else if has_reloads { .Both } else { .Registers }
@@ -904,7 +975,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let given = if w.callers.contains(f.addr) { w.shown_parameters(f.addr) } else { 0 }
         let outgoing = outgoing_arguments(w, mut first, given)
         outgoing.results_at_sp = results_at_sp
-        let is_plain = as_written || (!w.is_exact && !uses_parameters(w.convention, first.f) && !first.jumps_by_variable())
+        let is_plain = as_written || (!w.mode.is_exact() && !uses_parameters(w.convention, first.f) && !first.jumps_by_variable())
         let is_reloading = is_plain && has_reloads
         let habits = if as_written { find_habits(w, g, first.f) } else { Habits {} }
         // Where the list starts as long as all variables are in memory. On i386, that is where all parameters are anyway, and the list is found
@@ -942,9 +1013,9 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             if round < MOST_ROUNDS_OF_JUMPS && j.end_at(ends) { continue }
         }
         // If nothing of the list is left, its numbers are variables now.
-        if w.is_exact && consumed.len() > 0 && is_address_used(l.f, end) { lists = consumed.clone(); keeps_saves = true }
+        if w.mode.is_exact() && consumed.len() > 0 && is_address_used(l.f, end) { lists = consumed.clone(); keeps_saves = true }
         // While the code still goes to the saved numbers, they stay there: only that says how many have a name.
-        if w.is_exact && some_end is .Some(at) && is_address_used(l.f, at) { keeps_saves = true }
+        if w.mode.is_exact() && some_end is .Some(at) && is_address_used(l.f, at) { keeps_saves = true }
         if lists.len() > 0 && (keeps_saves || rounds_arguments(w.convention, l.f)) {
             slots.retain { s => !lists.contains(s.offset) }
             l = translate_settled(w, g, slots, outgoing, j, survey, mut counts)
@@ -1011,8 +1082,10 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         // It was only for finding a list.
         if counts.did && variadic.is_none() { counts = Counting { may: false, did: false }; round = 0; continue }
         if variadic.is_none() || (variadic is .Some(v) && v.area == NOWHERE) {
-            if partial is .Some(found) { let v = found; if v.floats == 0 && v.vectors == NOWHERE && w.convention.style == .Aapcs64 { v.floats = named_numbers(w.convention, l.f) }; variadic = .Some(v) }
-            if cursor is .Some(start) && forwarded_list(w.convention, l.f, start) is .Some(list) { variadic = .Some(list) }
+            if candidate is .Some(v) && !w.declared.contains(f.addr) && tests_list(w.convention, l.f, v) && !gets_numbers(w.convention, l.f) {
+                variadic = .Some(Variadic { selects_words: true, ..v })
+            } else if partial is .Some(found) { let v = found; if v.floats == 0 && v.vectors == NOWHERE && w.convention.style == .Aapcs64 { v.floats = named_numbers(w.convention, l.f) }; variadic = .Some(v) }
+            if !w.mode.is_exact() && cursor is .Some(start) && forwarded_list(w.convention, l.f, start) is .Some(list) { variadic = .Some(list) }
         }
         let is_addressed = w.convention.is_in_a_row() && w.convention.style != .Aapcs32 && open_end(w.convention, l.f, w.convention.row_start()) is .Some(_)
         let has_place = true
@@ -1125,10 +1198,13 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
                     if lost { problems.push(diagnostic.at(.UnresolvedJump, pc, "the switch at 0x${elf.hex(pc)} has cases in code that was not found")) }
                 }
                 .Next(to) if !g.index.contains(to) => {
-                    let is_call = if b.words.len() > 0 { b.words[b.words.len() - 1].flow() is .Call(_) }
-                        else if b.narrow.len() > 0 { b.narrow[b.narrow.len() - 1].flow() is .Call { .. } }
-                        else if b.risc.len() > 0 { b.risc[b.risc.len() - 1].after_call }
-                        else { w.tables.name(b.insns[b.insns.len() - 1].name) == "call" }
+                    let is_call = match b.code {
+                        .Arm64(xs) => xs[xs.len() - 1].flow() is .Call(_)
+                        .Arm32(xs) => xs[xs.len() - 1].flow() is .Call { .. }
+                        .Mips(xs) => xs[xs.len() - 1].after_call
+                        .X86(xs) => w.tables.name(xs[xs.len() - 1].name) == "call"
+                        .Empty => false
+                    }
                     problems.push(diagnostic.at(.IncompleteAnalysis, pc, "the code at 0x${elf.hex(pc)} runs past the end of the function", !is_call))
                 }
                 .Guarded { next, .. } if next != 0 && !g.index.contains(next) => problems.push(diagnostic.at(.IncompleteAnalysis, pc, "the code after the guarded call was not found", false))
@@ -1138,7 +1214,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         }
         // Keep warnings about overwritten registers before turning a foreign `ret` into a jump.
         let kept = if is_whole { kept_registers(l) } else { [] }
-        let clobbered = if is_whole && !w.is_go { l.note_clobbers(w, kept, mut problems) } else { 0 }
+        let clobbered = if is_whole && !w.is_go { l.note_clobbers(w, g, j, kept, mut problems) } else { 0 }
         // One that has kept the place of its own stack comes back like any other function.
         let resumes = l.switches_stack(true) && l.resumes(g)
         // The record supplies the registers that callers rely on, too, as it did when it was filled.
@@ -1152,7 +1228,9 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let float_lead = l.float_lead()
         if is_plain && !as_written { is_plain = loops_on_stack(l.f) ?? is_reloading }
         let before_list = if variadic is .Some(v) { v.ints } else { 0 }
-        let reads_list = false
+        // Only a previously fixed signature needs to keep its promoted
+        // inputs as mandatory words when the selector is unknown.
+        let reads_list = partial.is_none() && variadic is .Some(v) && v.selects_words
         // Once variables are out of memory, what the function reads from its list before a loop looks like a parameter with a
         // name. The output has the variables in memory, so the list starts where they lead to there.
         let is_later = if variadic is .Some(v) { v.ints + v.on_stack > list_start(written_list) } else { true }
@@ -1193,7 +1271,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             if n.op != .Undef && !(n.op == .Const && n.imm == 0) && !(n.op == .Input && n.imm == YMM_LOW.to_u64()) { is_wide = true }
         }
         let unmodelled = l.f.inputs_of(l.unmodelled_reads)
-        let spares_x0 = w.fragments && w.image.machine == .Arm64 && is_whole && survey.written & 1 == 0 &&
+        let spares_x0 = w.mode == .Fragments && w.image.machine == .Arm64 && is_whole && survey.written & 1 == 0 &&
             survey.written & 0xfe != 0 && l.f.calls.is_empty() && l.spares_x0()
         let done = Lifted {
             adjacent_defaults, cut_inputs: l.cut_inputs,
