@@ -274,3 +274,20 @@ __attribute__((noinline)) FIRST_TWO int32_t hands_on_fast(int32_t a, int32_t b, 
 __attribute__((noinline)) FIRST_THREE int32_t hands_on_last(int32_t a, int32_t b, int32_t c) { return adds_up(2, c, b) + adds_up(1, 4); }
 //@ i32 uses_chosen_registers i32 i32
 int32_t uses_chosen_registers(int32_t a, int32_t b) { return hands_on_fast(a, b + 1, 9) - hands_on_last(b, a, b + 2); }
+
+// A structure on the stack has its padding there, too, which nothing has set. More arguments come after it.
+struct padded { int32_t a; double d __attribute__((aligned(8))); };
+struct padded_more { int32_t a; int32_t b __attribute__((aligned(16))); };
+struct padded_end { double d; int32_t a; } __attribute__((aligned(8)));
+APART int32_t takes_padded(struct padded s, int32_t k) { return s.a * 3 + (int32_t)s.d * 5 + k; }
+APART int32_t takes_padded_more(struct padded_more s, int32_t k) { return s.a * 3 + s.b * 5 + k; }
+APART int32_t takes_padded_end(struct padded_end s, int32_t k) { return s.a * 3 + (int32_t)s.d * 5 + k; }
+int32_t (*volatile padded_taker)(struct padded, int32_t) = takes_padded;
+int32_t (*volatile padded_more_taker)(struct padded_more, int32_t) = takes_padded_more;
+int32_t (*volatile padded_end_taker)(struct padded_end, int32_t) = takes_padded_end;
+//@ i32 passes_padded i32 i16 i32
+int32_t passes_padded(int32_t a, int16_t d, int32_t k) { struct padded s = { a, d }; return padded_taker(s, k) + 1; }
+//@ i32 passes_padded_more i32 i32 i32
+int32_t passes_padded_more(int32_t a, int32_t b, int32_t k) { struct padded_more s = { a, b }; return padded_more_taker(s, k) + 1; }
+//@ i32 passes_padded_end i32 i16 i32
+int32_t passes_padded_end(int32_t a, int16_t d, int32_t k) { struct padded_end s = { d, a }; return padded_end_taker(s, k) + 1; }

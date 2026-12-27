@@ -84,9 +84,9 @@ static KEEP long term(struct parser *s) {
     for (;;) { while (*s->p == ' ') s->p++; if (*s->p == '*') { s->p++; v *= atom(s); } else if (*s->p == '/') { s->p++; long d = atom(s); if (d == 0 || d == -1) { s->error = 3; return 0; } v /= d; } else return v; }
 }
 static KEEP long expression(struct parser *s) { long v = term(s); while (*s->p == '+' || *s->p == '-') { char op = *s->p++; long r = term(s); v = op == '+' ? v + r : v - r; } return v; }
-//@ i64 evaluate str
+//@ long evaluate str
 long evaluate(const char *text) { struct parser s = { text, 0, 0 }; long v = expression(&s); return s.error ? -s.error : v; }
-//@ i64 evaluate_fixed u8
+//@ long evaluate_fixed u8
 long evaluate_fixed(u8 which) { static const char *const list[] = { "1+2*3", "(4-5)*-6", "100/7/2", "2*(3+4)*5-1", "((1))+", "9/0", "8 * 8 - 1", "-(-(3))" }; return evaluate(list[which & 7]); }
 
 // A binary search tree in an array of nodes, then an in-order walk with a stack of its own.
@@ -126,7 +126,7 @@ int floyd(const u8 *g) { int d[8][8]; for (int i = 0; i < 8; i++) for (int j = 0
 int sieve(u16 limit) { u8 mark[1024]; int n = limit & 1023, c = 0; memset(mark, 1, sizeof mark); for (int i = 2; i <= n; i++) if (mark[i]) { c++; for (int j = i * i; j <= n; j += i) mark[j] = 0; } return c; }
 //@ void quicksort i32* n
 void quicksort(int *a, int n) { while (n > 1) { int p = a[n / 2], i = 0, j = n - 1; while (i <= j) { while (a[i] < p) i++; while (a[j] > p) j--; if (i <= j) { int t = a[i]; a[i++] = a[j]; a[j--] = t; } } if (j + 1 < n - i) { quicksort(a, j + 1); a += i; n -= i; } else { quicksort(a + i, n - i); n = j + 1; } } }
-//@ void heapsort i64* n
+//@ void heapsort long* n
 void heapsort(long *a, int n) { for (int s = n / 2 - 1; s >= 0; s--) for (int r = s;;) { int c = 2 * r + 1; if (c >= n) break; if (c + 1 < n && a[c + 1] > a[c]) c++; if (a[r] >= a[c]) break; long t = a[r]; a[r] = a[c]; a[c] = t; r = c; } for (int e = n - 1; e > 0; e--) { long t = a[0]; a[0] = a[e]; a[e] = t; for (int r = 0;;) { int c = 2 * r + 1; if (c >= e) break; if (c + 1 < e && a[c + 1] > a[c]) c++; if (a[r] >= a[c]) break; t = a[r]; a[r] = a[c]; a[c] = t; r = c; } } }
 //@ i32 queens u8
 int queens(u8 k) { int n = k % 7 + 1, col[8], row = 0, found = 0; col[0] = -1; while (row >= 0) { int c = col[row] + 1, ok = 0; for (; c < n && !ok; c++) { ok = 1; for (int r = 0; r < row; r++) if (col[r] == c || col[r] - c == r - row || c - col[r] == r - row) { ok = 0; break; } } if (!ok) { row--; continue; } col[row] = c - 1; if (row == n - 1) found++; else col[++row] = -1; } return found; }
@@ -134,8 +134,8 @@ int queens(u8 k) { int n = k % 7 + 1, col[8], row = 0, found = 0; col[0] = -1; w
 // Numbers.
 //@ u64 mulmod u64 u64 u32
 u64 mulmod(u64 a, u64 b, u32 m) { u64 r = 0, n = m | 1; a %= n; while (b) { if (b & 1) r = (r + a) % n; a = a * 2 % n; b >>= 1; } return r; }
-//@ i64 isqrt u64
-long isqrt(u64 x) { u64 r = 0, bit = 1UL << 62; while (bit > x) bit >>= 2; while (bit) { if (x >= r + bit) { x -= r + bit; r = (r >> 1) + bit; } else r >>= 1; bit >>= 2; } return r; }
+//@ long isqrt u64
+long isqrt(u64 x) { u64 r = 0, bit = 1ULL << 62; while (bit > x) bit >>= 2; while (bit) { if (x >= r + bit) { x -= r + bit; r = (r >> 1) + bit; } else r >>= 1; bit >>= 2; } return r; }
 //@ u32 float_bits f32
 u32 float_bits(float f) { u32 u; memcpy(&u, &f, 4); int e = (u >> 23 & 255) - 127; return e < 0 ? 0 : e > 30 ? ~0u : ((u & 0x7fffff) | 0x800000) >> (23 - (e > 23 ? 23 : e)); }
 //@ f64 horner f64* n f64
@@ -165,11 +165,11 @@ typedef int (*visit)(void *ctx, int value);
 struct total { long sum; int seen, limit; };
 static KEEP int add_up(void *ctx, int v) { struct total *t = ctx; t->sum += v; return ++t->seen < t->limit; }
 static KEEP int each(const int *a, int n, visit f, void *ctx) { int i; for (i = 0; i < n; i++) if (!f(ctx, a[i])) break; return i; }
-//@ i64 with_context i32* n u8
+//@ long with_context i32* n u8
 long with_context(const int *a, int n, u8 limit) { struct total t = { 0, 0, limit & 15 }; int i = each(a, n, add_up, &t); return t.sum * 10 + i + t.seen; }
 struct shape { int kind; union { struct { int w, h; } box; struct { short r; } disc; double raw; } u; };
 static KEEP long area(const struct shape *s) { switch (s->kind) { case 0: return (long)s->u.box.w * s->u.box.h; case 1: return 3L * s->u.disc.r * s->u.disc.r; case 2: return s->u.raw > 0 ? 1 : 2; } return -1; }
-//@ i64 shapes i32 i32 u8
+//@ long shapes i32 i32 u8
 long shapes(int a, int b, u8 k) { struct shape s; s.kind = k & 3; if (s.kind == 1) s.u.disc.r = a; else { s.u.box.w = a; s.u.box.h = b; } return area(&s); }
 //@ i32 string_builder u8* n i32
 int string_builder(char *out, int n, int v) { int k = 0; for (int i = 0; i < n && k < 70; i++) k += sprintf(out + k, i & 1 ? "%d," : "%x;", v + i); return k; }

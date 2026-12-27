@@ -9,9 +9,9 @@ APART int64_t restart(int n, ...) { va_list ap; int64_t s = 0; va_start(ap, n); 
 APART int pick(void *a, int what, ...) { va_list l; int r = 0; va_start(l, what); switch (what) { case 0: r = 7; break; case 1: r = va_arg(l, int); break; case 2: { int x = va_arg(l, int), y = va_arg(l, int); r = x * 3 - y; break; } case 3: { int x = va_arg(l, int), y = va_arg(l, int), z = va_arg(l, int); r = x + y * 5 + z * 7; break; } default: r = -1; } va_end(l); return r + (a != 0); }
 APART int64_t copy_mid(int n, ...) { va_list ap, q; va_start(ap, n); int64_t s = va_arg(ap, int64_t); va_copy(q, ap); s = s * 3 + walk(n - 1, ap); s = s * 5 + va_arg(q, int64_t); va_end(q); va_end(ap); return s; }
 //@ i64 t_twice i64 i64
-int64_t t_twice(int64_t x, int64_t y) { return twice(3, x, y, x ^ y) + twice(8, x, y, x, y, 1l, 2l, 3l, x); }
+int64_t t_twice(int64_t x, int64_t y) { return twice(3, x, y, x ^ y) + twice(8, x, y, x, y, 1ll, 2ll, 3ll, x); }
 //@ i64 t_restart i64 i64
-int64_t t_restart(int64_t x, int64_t y) { return restart(2, x, y) + restart(7, x, y, 1l, 2l, 3l, y, x); }
+int64_t t_restart(int64_t x, int64_t y) { return restart(2, x, y) + restart(7, x, y, 1ll, 2ll, 3ll, y, x); }
 //@ i32 t_pick i32 i32
 int t_pick(int a, int b) { return pick(&a, 0) + pick(0, 1, a) * 3 + pick(0, 2, a, b) * 5 + pick(&b, 3, b, a, 4) + pick(0, 9); }
 //@ i64 t_mid i64 i64
@@ -73,6 +73,30 @@ int64_t t_takes_four(int64_t x, int y) { struct four_words v = {x, 2, y, 4}; ret
 APART double all_named(int64_t i, int64_t j, int64_t k, int64_t l, int64_t m, int64_t n, int64_t o, int64_t p, double a, double b, double c, double d, double e, double f, double g, double h, ...) { va_list r; va_start(r, h); double v = va_arg(r, double); va_end(r); return i + j * 2 + k + l * 3 + m + n + o * 5 + p + a + b * 2 + c * 3 + d * 5 + e * 7 + f * 9 + g * 11 + h * 13 + v * 17; }
 //@ f64 t_all_named i32 i32
 double t_all_named(int x, int y) { return all_named(1, x, 3, y, 5, 6, x, 8, x, y, 1.5, x, 2.5, y, 3.5, x, (double)y); }
+APART double nine_in_a_row(int n, ...) { va_list l; va_start(l, n); double s = 0; for (int i = 0; i < 9; i++) s = s * 2 + va_arg(l, double); va_end(l); return s + n; }
+//@ f64 t_nine_in_a_row i32 i32
+double t_nine_in_a_row(int x, int y) { return nine_in_a_row(x, (double)y, 1.5, (double)x, 2.5, (double)y, 3.5, (double)x, 4.5, (double)y); }
+APART double numbers_named(double a, double b, double c, double d, double e, double f, double g, double h, ...) { va_list r; va_start(r, h); double v = va_arg(r, double); va_end(r); return a + b * 2 + c * 3 + d * 5 + e * 7 + f * 9 + g * 11 + h * 13 + v * 17; }
+//@ f64 t_numbers_named i32 i32
+double t_numbers_named(int x, int y) { return numbers_named(x, y, 1.5, x, 2.5, y, 3.5, x, (double)y); }
+#ifdef __x86_64__
+APART double sum_whole(int n, ...) { va_list l; va_start(l, n); __float128 s = 0; while (n--) s = s * 2 + va_arg(l, __float128); va_end(l); return (double)s; }
+APART double hand_on(__float128 x) { return sum_whole(1, x); }
+//@ f64 t_hand_on i32 i32
+double t_hand_on(int x, int y) { return hand_on((__float128)x / 3 + y); }
+#endif
+struct two { double a, b; };
+APART double two_after_seven(double a, double b, double c, double d, double e, double f, double g, int n, ...) { va_list l; va_start(l, n); struct two s = va_arg(l, struct two); int m = va_arg(l, int); va_end(l); return a + b * 2 + c * 3 + d * 5 + e * 7 + f * 9 + g * 11 + n + s.a * 13 + s.b * 17 + m; }
+//@ f64 t_two_after_seven i32 i32
+double t_two_after_seven(int x, int y) { return two_after_seven(x, y, 1.5, x, 2.5, y, 3.5, y, (struct two){x, 4.5}, x); }
+struct small { float a, b, c; };
+APART double small_numbers(int n, ...) { va_list l; va_start(l, n); struct small s = va_arg(l, struct small); va_end(l); return s.a + s.b * 3 + s.c * 5 + n; }
+//@ f64 t_small_numbers i32 i32
+double t_small_numbers(int x, int y) { return small_numbers(x, (struct small){y, 8.5f, x}); }
+struct unread { int64_t a, b, c; };
+APART double unread_words(double a, struct unread s, int c, int d, ...) { va_list l; va_start(l, d); double r = a + c * 2 + d * 3; r = r * 2 + va_arg(l, int); r = r * 2 + va_arg(l, int64_t); r = r * 2 + va_arg(l, double); r = r * 2 + va_arg(l, int64_t); r = r * 2 + va_arg(l, double); r = r * 2 + va_arg(l, int64_t); r = r * 2 + va_arg(l, int64_t); r = r * 2 + va_arg(l, int64_t); va_end(l); return r; }
+//@ f64 t_unread_words i32 i32
+double t_unread_words(int x, int y) { return unread_words(x, (struct unread){y, y, y}, 1, 2, 3, (int64_t)y, 12.5, (int64_t)y, 2.5, (int64_t)x + y, (int64_t)x + y, (int64_t)y); }
 //@only arm64
 #ifdef __aarch64__
 APART double after_number(double x, ...) { va_list l; va_start(l, x); double v = va_arg(l, double); va_end(l); return v * 3 - x; }
