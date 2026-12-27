@@ -43,7 +43,7 @@ priv enum Way { Ends, HandsOver, GoesOn }
 
 /// The lowest place at `from` or above, among the arguments on the stack, whose address the function does more
 /// with than load or store at a few places counted from there, and what that is.
-priv fn open_end(c: abi.Convention, f: ir.Func, from: i64) -> Option<(i64, Way)> {
+priv fn open_end(c: abi.Convention, f: ir.Func, from: i64, end: Option<i64> = .None) -> Option<(i64, Way)> {
     let live = f.needed(true, true, false)
     let users = f.users(live)
     let stored: Set<u32> = Set.new()
@@ -58,7 +58,9 @@ priv fn open_end(c: abi.Convention, f: ir.Func, from: i64) -> Option<(i64, Way)>
         if !live[i] || f.forward[i] != i.to_u32() || n.op != .Frame || n.imm.to_i64() < from || n.imm.to_i64() > (MOST_ON_STACK * c.bytes()).to_i64() { continue }
         let place = before_rounding(c, f, users, i.to_u32())
         if place < from || (out is .Some((at, _)) && at <= place) { continue }
-        let way = way_of(f, users, stored, i.to_u32(), n.imm == 0 && c.stack_start == 0)
+        // When counting words, a cursor that only steps down before use
+        // can start just past the last argument. It needs no extra word.
+        let way = way_of(f, users, stored, i.to_u32(), (n.imm == 0 && c.stack_start == 0) || end == .Some(place))
         if way != .Ends { out = .Some((place, way)) }
     }
     out
@@ -686,6 +688,11 @@ priv fn find_variadic_in_a_row(w: World, slots: Vec<Slot>, f: ir.Func, words: u6
             let is_named = named > ints + 1 || (ints < used.len() && used[ints])
             for k in ints + 1..c.int_count { if saved[k] && !used[k] && !is_named { is_more = true } }
             is_list = is_more || (!is_named && way != .HandsOver) || w.hands_list(f, first)
+            // A private i386 function can take early arguments in registers,
+            // unlike a variadic function. A fixed loop over the following
+            // stack words is not evidence for throwing those registers away.
+            if is_list && c.style == .Cdecl && way == .GoesOn && w.may_choose(f.blocks[0].addr) &&
+                w.needed_registers(f, slots) != 0 && walked_words(c, f, true) is .Some(n) && n > 0 { return .None }
         }
         // The function gets to what has no name only through the list.
         if is_list && is_walked { let used = own_arguments(c, slots, f); for k in ints..used.len() { if used[k] { return .None } } }
@@ -701,19 +708,22 @@ priv fn find_variadic_in_a_row(w: World, slots: Vec<Slot>, f: ir.Func, words: u6
     }
 }
 
+priv fn saves_last_argument(c: abi.Convention, f: ir.Func) -> bool {
+    let last = c.stack_start - c.bytes().to_i64()
+    for b in f.blocks {
+        for s in b.stmts {
+            if s is .Store { addr, value } && f.node(addr).op == .Frame && f.node(addr).imm.to_i64() == last && f.node(value).op == .Input && f.node(value).imm == c.ints[c.int_count - 1].to_u64() { return true }
+        }
+    }
+    false
+}
+
 /// Whether the function saves the last register for arguments right below those on the stack and uses an address in the registers saved
 /// there for more than a fixed place. A structure that is partly in registers looks like that, so an index or
 /// a pointer into it can go on into those arguments.
 pub fn continues_registers(c: abi.Convention, f: ir.Func, live: Vec<bool>) -> bool {
-    let is_saved = false
-    let last = c.stack_start - c.bytes().to_i64()
-    let from = c.stack_start - (c.int_count * c.bytes()).to_i64()
-    for b in f.blocks {
-        for s in b.stmts {
-            if s is .Store { addr, value } && f.node(addr).op == .Frame && f.node(addr).imm.to_i64() == last && f.node(value).op == .Input && f.node(value).imm == c.ints[c.int_count - 1].to_u64() { is_saved = true }
-        }
-    }
-    if !is_saved { return false }
+    if !saves_last_argument(c, f) { return false }
+    let from = c.row_start()
     if hands_out(f, live, from) { return true }
     for i in 0..f.nodes.len() {
         if !live[i] || f.resolve(i.to_u32()) != i.to_u32() { continue }
@@ -759,18 +769,27 @@ priv fn is_saved_place(c: abi.Convention, f: ir.Func, id: u32) -> bool {
     n.op == .Frame && n.imm.to_i64() >= c.stack_start - (c.int_count * c.bytes()).to_i64() && n.imm.to_i64() < c.stack_start
 }
 
+/// A measured walk can establish a minimum without proving it safe to
+/// replace the whole incoming row by a copy of just those words.
+@derive(Copy, Eq)
+pub enum ArgumentCopy { None, Whole, Incomplete }
+
 /// A caller shows how many words to pass, but not where to end a copy if another caller can
 /// pass more. In particular, handing on a `va_list` can look just like taking a parameter's
-/// address. On i386 use the same escape checks as for private register conventions.
-pub fn World.can_copy_arguments(w: World, addr: u64, f: ir.Func) -> bool {
+/// address. On i386 use the same escape checks as for private register conventions, and nothing
+/// but the analysis itself knows which callers it got to.
+pub fn World.argument_copy(w: World, addr: u64, f: ir.Func, words: u64) -> ArgumentCopy {
     let c = w.convention
-    if !w.shows_words(addr) { return false }
-    let closed = match c.style {
-        .Cdecl => w.may_choose(addr)
-        .Aapcs32 => w.sees_callers(addr)
-        _ => false
+    if c.style != .Cdecl && c.style != .Aapcs32 { return .None }
+    if w.shows_words(addr) {
+        let closed = if c.style == .Cdecl { w.may_choose(addr) && !w.unseen_calls.contains(addr) } else { w.sees_callers(addr) }
+        if closed && open_end(c, f, c.stack_start).is_some() { return .Whole }
     }
-    closed && open_end(c, f, c.stack_start).is_some()
+    match walked_words(c, f, true) {
+        .Some(0) => .None
+        .Some(n) if n <= words => .Whole
+        _ => .Incomplete
+    }
 }
 
 /// Whether a call in the program shows how many words on the stack the function at `addr` gets.
@@ -808,13 +827,134 @@ priv fn reads_on(c: abi.Convention, f: ir.Func, is_split: bool) -> bool {
     false
 }
 
-/// How many words on the stack a loop goes through that ends at a fixed address there, or starts from it and goes down. 0 if there is
-/// none.
+/// The first address accessed and the stride, for a moving pointer or
+/// an array indexed by a loop variable. The access can precede or follow
+/// the step that is compared with the limit.
+priv fn ir.Func.walked_address(f: ir.Func, id: u32, b: u32, bytes: i64) -> Option<(i64, i64)> {
+    if f.moving(id, b) is .Some((base, step, by)) {
+        return .Some((frame_offset(f, base)? + by, step))
+    }
+    let n = f.node(id)
+    if n.op != .Add { return .None }
+    let base = frame_offset(f, n.a)?
+    let index = f.node(n.b)
+    let scaled = index.op == .Mul && f.is_const(index.b, bytes.to_u64())
+    if !scaled && bytes != 1 { return .None }
+    let (first, step) = f.counter(if scaled { index.a } else { n.b }, b)?
+    let k = ir.signed(f.as_const(first)?, f.word)
+    if !ir.is_near(k) || !ir.is_near(step) { return .None }
+    .Some((base + k * bytes, step * bytes))
+}
+
+/// Number of passes through a single block with a check at the bottom.
+/// For an ordered test, count the steps up to the first failing test, not
+/// just those hitting the bound exactly. Do not rely on a counter wrapping.
+priv fn ir.Func.walk_times(f: ir.Func, b: u32) -> Option<u64> {
+    let .Branch { cond, yes, no } = f.blocks[b].end else { return .None }
+    if (yes == b) == (no == b) { return .None }
+    let check = f.node(cond)
+    if (check.op == .Ne && yes == b) || (check.op == .Eq && no == b) { return f.times(b) }
+    if !(check.op is .Ult | .Ule | .Slt | .Sle) { return .None }
+    let left = f.around(check.a, b).is_some()
+    let (index, by) = f.around(if left { check.a } else { check.b }, b)?
+    let (initial, step) = f.counter(index, b)?
+    let bound = if left { check.b } else { check.a }
+    let up = left == (yes == b)
+    if step == 0 || (step > 0) != up { return .None }
+    let bits = f.node(index).bits
+    if bits > 32 { return .None }
+    let signed = check.op == .Slt || check.op == .Sle
+    let (from, to) = if frame_offset(f, initial) is .Some(a) && frame_offset(f, bound) is .Some(z) {
+        (a, z)
+    } else {
+        let a = f.as_const(initial)?
+        let z = f.as_const(bound)?
+        if signed { (ir.signed(a, bits), ir.signed(z, bits)) } else { (a.to_i64(), z.to_i64()) }
+    }
+    let first = from + by
+    let strict = (check.op == .Ult || check.op == .Slt) == (yes == b)
+    let distance = (if up { to - first } else { first - to }) + (if strict { 0 } else { 1 })
+    let stride = if up { step } else { -step }
+    let steps = if distance <= 0 { 0i64 } else { (distance + stride - 1) / stride }
+    if f.node(initial).op != .Frame {
+        let low = if signed { -(1i64 << (bits.to_i64() - 1)) } else { 0i64 }
+        let high = low + ir.mask(bits).to_i64()
+        let last = first + steps * step
+        if first < low || first > high || last < low || last > high { return .None }
+    }
+    .Some(steps.to_u64() + 1)
+}
+
+/// An exported function can also forward a longer list. A known loop
+/// cannot bound an unrelated access or an address passed elsewhere.
+/// Keep the statement identity: two accesses through the same pointer
+/// can have different widths or take place in different loops.
+priv fn only_walks(f: ir.Func, from: i64, measured: Set<(u64, u64)>) -> bool {
+    if !f.calls.is_empty() && hands_out(f, f.live(), from) { return false }
+    for b in 0..f.blocks.len() {
+        let block: view ir.Block = f.blocks[b]
+        for k in 0..block.stmts.len() {
+            let s = block.stmts[k]
+            if s is .Store { value, .. } && f.may_be_on_stack(value) && !(frame_offset(f, value) is .Some(at) && at < from) { return false }
+            if measured.contains((b, k)) { continue }
+            let .Some((addr, _)) = f.walk_access(s) else { continue }
+            if f.may_be_on_stack(addr) { return false }
+        }
+    }
+    true
+}
+
+/// A memory access through a computed address, with its width in bytes.
+priv fn ir.Func.walk_access(f: ir.Func, s: ir.Stmt) -> Option<(u32, i64)> {
+    let (addr, bits) = match s {
+        .Load(id) if f.node(id).op == .Load => (f.node(id).a, f.node(id).bits)
+        .Store { addr, value } => (addr, f.node(value).bits)
+        _ => return .None
+    }
+    if f.node(addr).op == .Frame { return .None }
+    .Some((addr, bits.to_i64() / 8))
+}
+
+/// Count through the last byte accessed, not the address in the loop test.
+/// If the loop alone must justify a copy, return None for a partial bound.
+priv fn walked_words(c: abi.Convention, f: ir.Func, alone: bool) -> Option<u64> {
+    if c.style != .Cdecl && c.style != .Aapcs32 { return .Some(0) }
+    let most: u64 = 0
+    let limit = (MOST_ON_STACK + c.int_count) * c.bytes()
+    let bottom = if c.style == .Aapcs32 { c.row_start() } else { c.stack_start }
+    let measured: Set<(u64, u64)> = Set.new()
+    for k in 0..f.blocks.len() {
+        let b = k.to_u32()
+        let .Some(times) = f.walk_times(b) else { continue }
+        if times > limit { continue }
+        for i in 0..f.blocks[b].stmts.len() {
+            let .Some((addr, bytes)) = f.walk_access(f.blocks[b].stmts[i]) else { continue }
+            let .Some((first, step)) = f.walked_address(addr, b, bytes) else { continue }
+            if bytes == 0 || step == 0 || step > limit.to_i64() || step < -limit.to_i64() { continue }
+            let last = first + (times.to_i64() - 1) * step
+            let low = std.num.min(first, last)
+            let high = std.num.max(first, last) + bytes - 1
+            // A separate local array is accounted for, not an argument.
+            if high >= c.stack_start {
+                if low < bottom || (low < c.stack_start && !saves_last_argument(c, f)) { continue }
+                let word = c.stack_index(high)?
+                if word >= MOST_ON_STACK { continue }
+                most = std.num.max(most, word + 1)
+            }
+            if alone { measured.insert((k, i)) }
+        }
+    }
+    if alone && most > 0 && !only_walks(f, bottom, measured) { return .None }
+    .Some(most)
+}
+
+/// How many words on the stack a loop goes through. A comparison alone
+/// can still show a lower bound when the trip count is unknown.
 priv fn words_to_end(c: abi.Convention, f: ir.Func) -> u64 {
     let live = f.live()
     let users = f.users(live)
     let start = if c.style == .Aapcs32 { c.row_start() } else { c.stack_start }
-    let most: u64 = 0
+    let most = walked_words(c, f, false) ?? 0
     for i in 0..f.nodes.len() {
         let n = f.nodes[i]
         if !live[i] || f.forward[i] != i.to_u32() || n.op != .Frame || n.imm.to_i64() <= c.stack_start { continue }
