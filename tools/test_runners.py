@@ -193,6 +193,23 @@ double around(double a) {
             found = self.outcomes("x86-64", f"//@wrong wrong x86-64 {builds}\n" + original, rebuilt)
             self.assertEqual(found, {"right": "same", "wrong": expected})
 
+    def test_lines_for_known_faults_fit_something(self):
+        source = "//@ i32 same i32\nint same(int a) { return a; }\n//@only x86-64\n//@ i32 here i32\nint here(int a) { return a; }\n"
+        cases = [("//@wrong same x86-64 gcc -O[12]", ""), ("//@wrong here x86-64 .*", ""), ("//@wrong same arm32 clang -O2 -mthumb", ""),
+                 ("//@wrong same x86-64 gcc -O1 -march=znver3", ""), ("//@wrong sane x86-64 gcc -O1", "no function of this name"),
+                 ("//@lost here arm64 gcc -O1", "no function of this name"), ("//@wrong same x86-64 gcc -O7", "fits no build"),
+                 ("//@lost same arm32 gcc -O2", "fits no build"), ("//@wrong same arm23 gcc -O2", "needs a function"), ("//@wrong same x86-64", "needs a function")]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "same.c"
+            for line, expected in cases:
+                with self.subTest(line=line):
+                    path.write_text(source + line + "\n")
+                    done = subprocess.run([sys.executable, roundtrip.__file__, "--tool-is-source", "--builds", "gcc -O1,gcc -O1 -march=znver3", "--trials", "2", folder, path],
+                                          capture_output=True, text=True)
+                    self.assertEqual((done.returncode, expected in done.stderr), (1 if expected else 0, True), done.stderr)
+        for path in (Path(roundtrip.__file__).parent.parent / "tests").glob("*.c"):
+            self.assertEqual(roundtrip.dead_lines(str(path), "x86-64", []), [])
+
     def test_a_long_is_as_wide_as_an_address(self):
         source = """//@ long sums long ulong* i64
 #ifdef __SIZEOF_INT128__

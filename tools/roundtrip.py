@@ -72,7 +72,8 @@ def read_specs(source, arch):
     names of those that exist on another architecture only. A line `//@only x86-64` or `//@outside` speaks for
     all functions after it. Last come the lines `//@lost NAME ARCH BUILDS`: a function whose decompiled version is
     known to lose its result, or a part of it, in the builds that match this regular expression. `//@wrong` has the
-    same form and names faults of other kinds. Both can end with the issue for the fault, such as `#393`.
+    same form and names faults of other kinds. Both can end with the issue for the fault, such as `#393`. A line that
+    fits nothing is an error (see `dead_lines`).
 
     `long` and `ulong` have as many bits as an address. Functions between `#ifdef __SIZEOF_INT128__` and `#endif` are
     for 64 bits only."""
@@ -100,6 +101,30 @@ def read_specs(source, arch):
                 else:
                     elsewhere.append(name)
     return specs, outside, elsewhere, lost
+
+
+def dead_lines(source, arch, builds):
+    """What is wrong with each line `//@lost` or `//@wrong` that fits nothing: no architecture, no function that is tested
+    there, or none of its usual builds, which for `arch` can also be one of `builds`."""
+    found = []
+    # MIPS has one name for both byte orders.
+    machines = [machine for machine in TARGETS if machine != "mipsel"]
+    with open(source) as lines:
+        for number, line in enumerate(lines, 1):
+            kind, *words = line[3:].split() if line.startswith("//@") else [""]
+            if kind in ("lost", "wrong") and (len(words) < 3 or words[1] not in machines):
+                found.append(f"{source}:{number}: //@{kind} needs a function, one of {', '.join(machines)}, and builds")
+    if found:
+        return found
+    for machine in machines:
+        specs, outside, _, lost = read_specs(source, machine)
+        names, usual = {spec[0] for spec in [*specs, *outside]}, [*TARGETS[machine]().builds, *(builds if machine == arch else [])]
+        for kind, name, pattern, *_ in lost:
+            if name not in names:
+                found.append(f"{source}: //@{kind} {name}: no function of this name is tested on {machine}")
+            elif not any(re.fullmatch(pattern, build) for build in usual):
+                found.append(f"{source}: //@{kind} {name}: `{pattern}` fits no build for {machine}")
+    return found
 
 
 class Generator:
@@ -1259,8 +1284,12 @@ def main():
                 out.write(Interfaces(options.seed * 1000003 + first).file(first, min(first + 50, options.interfaces)))
             options.sources.append(path)
         specs, lost = {}, {}
+        machine = "mips" if options.arch == "mipsel" else options.arch
+        dead = [line for source in options.sources for line in dead_lines(source, machine, builds)]
+        if dead:
+            sys.exit("\n".join(dead))
         for source in options.sources:
-            found, outside, elsewhere, lost[source] = read_specs(source, "mips" if options.arch == "mipsel" else options.arch)
+            found, outside, elsewhere, lost[source] = read_specs(source, machine)
             if elsewhere:
                 print(f"{source}: skipped, not for {options.arch}: {', '.join(elsewhere)}")
             # A source with nothing but such functions does not even compile.
