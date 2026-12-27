@@ -555,3 +555,9 @@ KEEP double numbers_handed_on(double a, double b) { return hands_on_two(b, 0.25)
 KEEP double number_after_word(double a, double b) { return hands_on_later(a, b > 1 ? 3 : 4) + b; }
 //@ f64 numbers_handed_on_twice f64 f64
 KEEP double numbers_handed_on_twice(double a, double b) { return hands_on_twice(b, a) + a; }
+// Through a pointer, a number that is only handed on goes along if the callers have one there. The pointer has no value in the file.
+static KEEP double less_half(double a, double b) { return a - b * 0.5; }
+static double (*volatile less_of)(double, double);
+KEEP double hands_to_pointer(double a, double b) { return less_of(a, b); }
+//@ f64 numbers_to_pointer f64 f64
+KEEP double numbers_to_pointer(double a, double b) { less_of = less_half; if (a * 4 < b) return b; return hands_to_pointer(a, b) * 2; }
