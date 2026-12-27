@@ -1002,10 +1002,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   of one width further behind or with a gap make a record (`is_apart`). In Lua, SQLite and zlib, 20 of 8,205 such
   parameters lead to a number, a text or an array. But in eleven programs with more arithmetic, like cglm and libjpeg,
   260 of 1,620 lead to numbers. So numbers from the first place on stay an array. That gives back all 164 that were right
-  before, and costs 271 of 3,358 structures in the first three and 48 of 1,350 in the others. Bytes, an array of texts
+  before, and costs 271 of 3,358 structures in the first three and 48 of 1,350 in the others. Single bytes are only fields
+  behind the first eight, and if none is next to another (`are_flags`). An array of texts
   like `argv` and a pointer that moves (`moving_values`) make no record either, nor do such places between functions:
   they never clash, so what gets different things would look like one. `fragments` leaves all of these records out,
-  since each access has a cast there.
+  since each access has a cast there: the pointer is a `void *`, and code adds bytes to that.
+- Where one function finds several widths or kinds at one place, there is a union, or the compiler has read a part of a field, or
+  written several at once. The record then has a gap there, and the accesses keep their casts (`clear_layout`). Not so for numbers
+  that can be an array, for constants, which can go into a buffer, for a pointer that moves, and for a single place beside such a
+  gap, which can be the second half of a number. Between functions, such places still count as a clash: without that, `TString` and
+  `Table` in Lua had one record, and what `sqlite3Malloc` returns got one.
 - Records and other pointer types spread across calls in two steps: `emit/propagate` finds out which parameters and
   results are the same record, and `emit/prototypes` everything else. In a declaration, a structure of the C library
   goes before a record, and that before an element type.
