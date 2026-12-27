@@ -556,7 +556,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   entry can be missing there; if the index gets more values than a byte has later (`has_byte`), they stop. Others do so once a round of lifting shows nothing new: before, some of
   the ways to a jump are missing, and its range is too small. Without that, an interpreter with a jump at the end of each
   instruction has a `switch` of all instructions in each of them. A shared jump that has lost its index, or reads two tables
-  then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump.
+  then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump. Two blocks
+  can end with the very same jump if one starts in the middle of an instruction. That is no copy, or it would lead to itself.
 - Variables of threads: `call [rax]` with a descriptor in `rax` (`-mtls-dialect=gnu2`) becomes a load from the slot in the graph
   (`Graph.load_offsets`), since the function there changes nothing else. Compilers keep the descriptor's address in other
   registers or on the stack, so the search follows it back over all ways to the call. For i386, it goes on to the start of the
