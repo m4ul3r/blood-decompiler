@@ -6,6 +6,11 @@
 //   str                          a random NUL-terminated string in a writable buffer
 //   text                         a result that points to a constant string
 // After a line `//@only x86-64` come functions that other architectures cannot compile.
+// A line `//@lost add x86-64 gcc -O[23]` says that the decompiled `add` is known to lose its result, or a part of
+// it, in the builds that match. Such a function is no failure there, but it is one if that is all right again.
+// A line `//@wrong` in the same form is for a function that is known to be wrong in another way. Both can end with the
+// issue for the fault, as in `#393`.
+// `long` and `ulong` have 32 bits where addresses do. What `#ifdef __SIZEOF_INT128__` encloses is for 64 bits only.
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -14,7 +19,7 @@
 
 //@ i32 add i32 i32
 int add(int a, int b) { return a + b; }
-//@ i64 mix_widths i8 i16 i32 i64
+//@ long mix_widths i8 i16 i32 long
 long mix_widths(signed char a, short b, int c, long d) { return a * 3 + b * 5 - c + (d >> 3); }
 //@ u32 mix_unsigned u8 u16 u32
 unsigned mix_unsigned(unsigned char a, unsigned short b, unsigned c) { return (a << 9) ^ (b >> 2) ^ (c + a * b); }
@@ -50,17 +55,17 @@ unsigned udiv7(unsigned x) { return x / 7; }
 unsigned udiv10(unsigned x) { return x / 10 + x % 10; }
 //@ u32 udiv641 u32
 unsigned udiv641(unsigned x) { return x / 641; }
-//@ i64 ldiv10 i64
+//@ long ldiv10 long
 long ldiv10(long x) { return x / 10; }
-//@ i64 ldiv1000 i64
+//@ long ldiv1000 long
 long ldiv1000(long x) { return x / 1000 - x % 60; }
-//@ u64 uldiv7 u64
+//@ ulong uldiv7 ulong
 unsigned long uldiv7(unsigned long x) { return x / 7; }
-//@ u64 uldiv10 u64
+//@ ulong uldiv10 ulong
 unsigned long uldiv10(unsigned long x) { return x / 10; }
 //@ i32 divide i32 i32
 int divide(int a, int b) { return (b == 0 || b == -1) ? 0 : a / b + a % b; }
-//@ u64 udivide u64 u64
+//@ ulong udivide ulong ulong
 unsigned long udivide(unsigned long a, unsigned long b) { return b ? a / b ^ a % b : 0; }
 
 //@ u32 rotate u32 u32
@@ -71,25 +76,29 @@ int shifts(int x, int n) { return (x << (n & 15)) + (x >> (n & 7)) + (int)((unsi
 int popcount(unsigned x) { int n = 0; while (x) { x &= x - 1; n++; } return n; }
 //@ u32 reverse_bits u32
 unsigned reverse_bits(unsigned x) { unsigned r = 0; for (int i = 0; i < 32; i++) { r = (r << 1) | (x & 1); x >>= 1; } return r; }
-//@ i32 highest_bit u64
+//@ i32 highest_bit ulong
 int highest_bit(unsigned long x) { return x ? 63 - __builtin_clzl(x) : -1; }
 //@ i32 lowest_bit u32
 int lowest_bit(unsigned x) { return x ? __builtin_ctz(x) : -1; }
 //@ u32 swap_bytes u32
 unsigned swap_bytes(unsigned x) { return __builtin_bswap32(x) + 1; }
-//@ u64 high_product u64 u64
+#ifdef __SIZEOF_INT128__
+//@ ulong high_product ulong ulong
 unsigned long high_product(unsigned long a, unsigned long b) { return ((unsigned __int128)a * b) >> 64; }
-//@ i64 widen i32 i32
+#endif
+//@ long widen i32 i32
 long widen(int a, int b) { return (long)a * b; }
 //@ i32 bit_test u32 u32
 int bit_test(unsigned x, unsigned n) { return (x >> (n & 31)) & 1 ? 5 : 9; }
-//@ i64 carry_chain u64 u64 u64
+#ifdef __SIZEOF_INT128__
+//@ long carry_chain ulong ulong ulong
 long carry_chain(unsigned long a, unsigned long b, unsigned long c) { unsigned __int128 s = (unsigned __int128)a + b; s += c; return (long)(s >> 64) + (long)s; }
+#endif
 
 //@ i32 sum_to n
 int sum_to(int n) { int s = 0; for (int i = 0; i < n; i++) s += i; return s; }
 //@ i32 sum_odd n
-int sum_odd(int n) { int s = 0; for (int i = 0; i < n; i++) { if (i % 2 == 0) continue; if (i > 40) break; s += i; } return s; }
+int sum_odd(int n) { int s = 0; for (int i = 0; i < n; i++) { if (i % 2 == 0) continue; if (i > 12) break; s += i; } return s; }
 //@ i32 nested n n
 int nested(int n, int m) { int t = 0; for (int i = 0; i < n; i++) for (int j = i; j < m; j++) t += i * j ^ (i + j); return t; }
 //@ i32 do_while u32
@@ -98,7 +107,7 @@ int do_while(unsigned x) { int n = 0; do { n++; x /= 10; } while (x); return n; 
 unsigned gcd(unsigned a, unsigned b) { while (b) { unsigned t = a % b; a = b; b = t; } return a; }
 //@ i32 collatz u8
 int collatz(unsigned char start) { unsigned n = start + 1; int steps = 0; while (n != 1) { n = n % 2 ? 3 * n + 1 : n / 2; steps++; } return steps; }
-//@ i64 fact n
+//@ long fact n
 long fact(int n) { return n <= 1 ? 1 : n * fact(n - 1); }
 //@ i32 fib n
 int fib(int n) { int a = 0, b = 1; while (n-- > 0) { int t = a + b; a = b; b = t; } return a; }
@@ -122,7 +131,7 @@ int state_machine(const char *s) { int st = 0, n = 0; for (; *s; s++) switch (st
 
 //@ i32 sum_array i32* n
 int sum_array(const int *a, int n) { int s = 0; for (int i = 0; i < n; i++) s += a[i]; return s; }
-//@ i64 sum_shorts i16* n
+//@ long sum_shorts i16* n
 long sum_shorts(const short *a, int n) { long s = 0; for (int i = 0; i < n; i++) s += a[i]; return s; }
 //@ i32 dot i32* i32* n
 int dot(const int *a, const int *b, int n) { int s = 0; while (n--) s += a[n] * b[n]; return s; }
@@ -130,7 +139,7 @@ int dot(const int *a, const int *b, int n) { int s = 0; while (n--) s += a[n] * 
 void reverse(int *a, int n) { for (int i = 0, j = n - 1; i < j; i++, j--) { int t = a[i]; a[i] = a[j]; a[j] = t; } }
 //@ void bubble i32* n
 void bubble(int *a, int n) { for (int i = 0; i < n; i++) for (int j = 0; j + 1 < n - i; j++) if (a[j] > a[j + 1]) { int t = a[j]; a[j] = a[j + 1]; a[j + 1] = t; } }
-//@ void insertion i64* n
+//@ void insertion long* n
 void insertion(long *a, int n) { for (int i = 1; i < n; i++) { long key = a[i]; int j = i - 1; while (j >= 0 && a[j] > key) { a[j + 1] = a[j]; j--; } a[j + 1] = key; } }
 //@ i32 binary_search i32* n i32
 int binary_search(const int *a, int n, int x) { int lo = 0, hi = n - 1; while (lo <= hi) { int mid = lo + (hi - lo) / 2; if (a[mid] == x) return mid; if (a[mid] < x) lo = mid + 1; else hi = mid - 1; } return -1; }
@@ -142,9 +151,9 @@ void fill(unsigned char *p, int n, unsigned char v) { for (int i = 0; i < n; i++
 void transpose(int m[4][4]) { for (int i = 0; i < 4; i++) for (int j = i + 1; j < 4; j++) { int t = m[i][j]; m[i][j] = m[j][i]; m[j][i] = t; } }
 
 struct node { int key; short tag; long weight; unsigned char flags[4]; };
-//@ i64 struct_fields u8*
+//@ long struct_fields u8*
 long struct_fields(struct node *n) { n->key += 3; n->flags[2] ^= n->tag; if (n->weight < 0) n->weight = -n->weight; return n->weight + n->key + n->flags[1]; }
-//@ i64 struct_array u8* n
+//@ long struct_array u8* n
 long struct_array(struct node *a, int n) { long t = 0; n &= 7; for (int i = 0; i < n; i++) { t += a[i].weight * a[i].tag; a[i].key = i; } return t; }
 
 //@ i32 length str
@@ -166,13 +175,13 @@ void hexdump(char *out, const unsigned char *in, int n) { static const char digi
 
 //@ u32 djb2 str
 unsigned djb2(const char *s) { unsigned h = 5381; int c; while ((c = (unsigned char)*s++)) h = h * 33 + c; return h; }
-//@ u64 fnv1a u8* n
+//@ ulong fnv1a u8* n
 unsigned long fnv1a(const unsigned char *p, int n) { unsigned long h = 0xcbf29ce484222325UL; for (int i = 0; i < n; i++) { h ^= p[i]; h *= 0x100000001b3UL; } return h; }
 //@ u32 crc32 u8* n
 unsigned crc32(const unsigned char *p, int n) { unsigned c = ~0u; while (n--) { c ^= *p++; for (int k = 0; k < 8; k++) c = c & 1 ? (c >> 1) ^ 0xedb88320u : c >> 1; } return ~c; }
 //@ u32 adler u8* n
 unsigned adler(const unsigned char *p, int n) { unsigned a = 1, b = 0; for (int i = 0; i < n; i++) { a = (a + p[i]) % 65521; b = (b + a) % 65521; } return b << 16 | a; }
-//@ u64 murmur_mix u64
+//@ ulong murmur_mix ulong
 unsigned long murmur_mix(unsigned long k) { k ^= k >> 33; k *= 0xff51afd7ed558ccdUL; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53UL; k ^= k >> 33; return k; }
 //@ u32 xorshift u32
 unsigned xorshift(unsigned x) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; }
@@ -225,12 +234,12 @@ double double_direct(double x, double y) { return half(x) + twice(y); }
 
 struct pair { long a, b; };
 static KEEP struct pair make_pair(long x, long y) { struct pair p = { x + y, x - y }; return p; }
-//@ i64 use_pair i64 i64
+//@ long use_pair long long
 long use_pair(long x, long y) { struct pair p = make_pair(x, y); return p.a * 3 + p.b; }
 static KEEP int pull(int **p) { int v = **p; *p += 1; return v & 31; }
 //@ i32 pull_until i32*
 int pull_until(int *p) { int buffer[9], *q = buffer, c, sum = 0; for (int i = 0; i < 8; i++) buffer[i] = p[i]; buffer[8] = 0; while ((c = pull(&q)) != 0) sum = sum * 3 + c; return sum; }
-//@ i64 pair_until u8 i64
+//@ long pair_until u8 long
 long pair_until(unsigned char n, long y) { long x = n, v, sum = 0; while ((v = make_pair(x, -3).a) > 0) { sum += v ^ y; x -= 7; } return sum + v; }
 //@ i32 retry_switch u8* n
 int retry_switch(unsigned char *p, int n) {
@@ -251,7 +260,7 @@ failed:
 }
 struct wide { long a, b, c, d; };
 static KEEP struct wide make_wide(int x) { struct wide w = { x, x * 2L, x * 3L, x * 4L }; return w; }
-//@ i64 use_wide i32
+//@ long use_wide i32
 long use_wide(int x) { struct wide w = make_wide(x); return w.a ^ w.b ^ (w.c - w.d); }
 
 int is_odd(unsigned n);
@@ -284,15 +293,44 @@ static int history[8];
 int globals(int x) { counter = x & 255; for (int i = 0; i < 8; i++) history[i] = counter * i; int s = 0; for (int i = 7; i >= 0; i--) s = s * 3 + history[i]; return s + counter; }
 
 union bits { double d; unsigned long u; unsigned char b[8]; };
-//@ u64 type_pun f64
+//@ ulong type_pun f64
 unsigned long type_pun(double d) { union bits x; x.d = d; x.b[0] ^= 1; return x.u >> 3; }
 struct flags { unsigned a : 3, b : 5, c : 10, d : 14; };
 //@ u32 bitfields u32 u32
 unsigned bitfields(unsigned raw, unsigned v) { struct flags f; memcpy(&f, &raw, 4); f.b = v; f.c += f.a; return f.a + f.b * 8 + f.c * 256u + f.d; }
-//@ i64 big_locals i32
+//@ long big_locals i32
 long big_locals(int x) { long t[40]; for (int i = 0; i < 40; i++) t[i] = (long)i * x; long s = 0; for (int i = 0; i < 40; i += 3) s ^= t[i]; return s; }
 //@ i32 vla n i32
 int vla(int n, int x) { int t[n + 1]; for (int i = 0; i <= n; i++) t[i] = x + i; int s = 0; for (int i = 0; i <= n; i++) s = s * 5 + t[n - i]; return s; }
+// All updates touch the same word. Check the old values as well as the final one, including an
+// update whose result is unused but whose effect must occur exactly once on the selected path.
+//@ u32 ordered_updates u32* u32
+unsigned ordered_updates(unsigned *p, unsigned x) {
+    unsigned before = __atomic_fetch_add(p, 1, __ATOMIC_RELAXED);
+    if (x & 1) __atomic_fetch_add(p, 2, __ATOMIC_RELAXED);
+    unsigned middle = __atomic_exchange_n(p, x, __ATOMIC_RELAXED);
+    __atomic_fetch_add(p, 3, __ATOMIC_RELAXED);
+    p[1] = before;
+    return middle;
+}
+// Derive both arguments from one buffer: the harness supplies separate copies even for equal inputs.
+static KEEP unsigned change_byte(unsigned *word, unsigned char *byte) {
+    unsigned before = *word;
+    *byte ^= 0x5a;
+    return before ^ *word;
+}
+//@ u32 byte_alias u32* u8
+unsigned byte_alias(unsigned *p, unsigned char k) { return change_byte(p, (unsigned char *)&p[(k >> 2) & 1] + (k & 3)); }
+// Unlike memmove, forward iteration can read an earlier iteration's output.
+static KEEP void copy_forward(unsigned char *to, const unsigned char *from, int n) {
+    for (int i = 0; i < n; i++) to[i] = from[i] + 1;
+}
+//@ void overlap u8* n u8
+void overlap(unsigned char *p, int n, unsigned char k) {
+    unsigned char *q = p + (k & 3);
+    if (k & 4) copy_forward(q, p, n);
+    else copy_forward(p, q, n);
+}
 //@ i32 memory_calls u8* u8* n
 int memory_calls(unsigned char *a, unsigned char *b, int n) { unsigned char t[32]; memset(t, 7, sizeof t); t[31] = 0; memcpy(t, a, n); memmove(b, t, n); return memcmp(a, b, 24) < 0 ? -1 : t[n] + strlen((char *)t + 27) ; }
 //@ i32 printing u8* i32 f64 str
@@ -313,9 +351,9 @@ int base64(char *out, const unsigned char *in, int n) { static const char t[] = 
 int utf8(const unsigned char *s, int n) { int good = 0; for (int i = 0; i < n;) { int len = s[i] < 0x80 ? 1 : (s[i] >> 5) == 6 ? 2 : (s[i] >> 4) == 14 ? 3 : (s[i] >> 3) == 30 ? 4 : 0; if (!len || i + len > n) { i++; continue; } int ok = 1; for (int k = 1; k < len; k++) if ((s[i + k] & 0xc0) != 0x80) { ok = 0; break; } good += ok; i += len; } return good; }
 //@ void matrix f64* f64* f64*
 void matrix(double *r, const double *a, const double *b) { for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { double s = 0; for (int k = 0; k < 4; k++) s += a[i * 4 + k] * b[k * 4 + j]; r[i * 4 + j] = s; } }
-//@ i64 long_conversions f64 f32 i64
+//@ long long_conversions f64 f32 long
 long long_conversions(double d, float f, long l) { if (!(d > -1e9 && d < 1e9)) return 0; if (!(f > -1e9f && f < 1e9f)) return 1; return (long)d + (long)f + (long)((double)l * 0.25) + (int)((float)(int)l * 0.5f); }
-//@ f64 unsigned_conversion u64 u32
+//@ f64 unsigned_conversion ulong u32
 double unsigned_conversion(unsigned long a, unsigned b) { return (double)a + (double)b; }
 //@ i32 float_classify f64
 int float_classify(double x) { if (x != x) return 1; if (x == 0) return 2; if (x >= 1 && x <= 2) return 3; return x < 0 ? 4 : 5; }
@@ -330,19 +368,53 @@ double call_mixed(double x, int n, double y) { return mix_all("dididddddddd", x,
 static KEEP int log_to(char *out, const char *format, ...) { va_list ap; va_start(ap, format); int n = vsnprintf(out, 60, format, ap); va_end(ap); return n + 1; }
 //@ i32 logging u8* i32 f64
 int logging(char *out, int v, double d) { return log_to(out, "%d/%.2f/%s", v, d, v & 1 ? "odd" : "even"); }
-static KEEP long take_wide(struct wide w, int k) { long *p = &w.a; return p[k & 3] * 2 + w.d; }
-//@ i64 pass_wide i32 u8
+// The list is part of a structure that starts out as zeros, or has the place of an earlier variable, and of a later one.
+static KEEP int log_zeroed(char *out, const char *format, ...) { struct { long sum; va_list ap; int n; } s = { 0 }; va_start(s.ap, format); s.n = vsnprintf(out, 60, format, s.ap); va_end(s.ap); return s.n + s.sum; }
+static KEEP long mix_words(long *p) { long r = p[0] * 3 + p[1] * 5 + p[2]; p[0] = p[1] = p[2] = p[3] = 1; return r; }
+static KEEP long log_reused(char *out, const char *format, ...) {
+    long r;
+    { long v[4] = { out[0], 2, 3, 4 }; r = mix_words(v); }
+    { va_list ap; va_start(ap, format); r += vsnprintf(out, 60, format, ap); va_end(ap); }
+    { long v[4] = { r, out[1], 3, 4 }; r += mix_words(v); }
+    return r;
+}
+//@ i32 logging_zeroed u8* i32 f64
+int logging_zeroed(char *out, int v, double d) { return log_zeroed(out, "%d/%.2f/%s", v, d, v & 1 ? "odd" : "even"); }
+//@ long logging_reused u8* i32 f64
+long logging_reused(char *out, int v, double d) { return log_reused(out, "%d/%.2f/%s", v, d, v & 1 ? "odd" : "even"); }
+// On x86-64 only one integer register remains. The whole pair goes on the stack and the
+// promoted byte still fits the register. The float is promoted independently.
+static KEEP int unpack_pair(long *words, double *number, ...) {
+    va_list ap;
+    va_start(ap, number);
+    for (int i = 0; i < 3; i++) words[i] = va_arg(ap, long);
+    struct pair p = va_arg(ap, struct pair);
+    words[3] = p.a;
+    words[4] = p.b;
+    int tail = va_arg(ap, int);
+    *number = va_arg(ap, double);
+    va_end(ap);
+    return tail;
+}
+//@ i32 variadic_pair long* f64* i8 f32
+int variadic_pair(long *words, double *number, signed char tail, float f) {
+    return unpack_pair(words, number, words[4], words[3], words[0], (struct pair){ words[1], words[2] }, tail, f);
+}
+static KEEP long take_wide(struct wide w, int k) { long p[] = { w.a, w.b, w.c, w.d }; return p[k & 3] * 2 + w.d; }
+//@ long pass_wide i32 u8
 long pass_wide(int x, unsigned char k) { return take_wide(make_wide(x), k); }
 static KEEP long take_pair(struct pair p, int k) { return k & 1 ? p.a : p.b * 3; }
-//@ i64 pass_pair i64 i64 u8
+//@ long pass_pair long long u8
 long pass_pair(long x, long y, unsigned char k) { return take_pair(make_pair(x, y), k); }
 struct vec { double x, y; };
 static KEEP struct vec turn(struct vec v) { struct vec r = { -v.y, v.x }; return r; }
 //@ f64 vectors f64 f64
 double vectors(double x, double y) { struct vec v = { x, y }; v = turn(v); return v.x * 3 + v.y; }
+#ifdef __SIZEOF_INT128__
 static KEEP unsigned __int128 wide_square(unsigned long x) { return (unsigned __int128)x * x + 1; }
-//@ u64 int128 u64
+//@ ulong int128 ulong
 unsigned long int128(unsigned long x) { unsigned __int128 v = wide_square(x); return (unsigned long)(v >> 64) ^ (unsigned long)v; }
+#endif
 
 // Results that point to data of the program.
 //@ text version
