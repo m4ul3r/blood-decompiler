@@ -981,8 +981,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   further parameter (`World.open_limits`). On i386, the former is so for any call, since a compiler can choose `eax` and
   `edx` for arguments, and nothing guesses that. A value that was moved into an argument register is there for the call,
   with all bits that were moved. A witness that a function in question turns out to call is analyzed like that, too.
-- On 32-bit ARM and MIPS, only callers show that a function returns two words. A query knows few callers of what the
-  function in question calls. So where that leaves its second word in the register in which the next call finds an
+- On 32-bit ARM and MIPS, a caller that uses both words can show a result that the function's own code does not.
+  A query knows few callers of what the function in question calls. So where that leaves its second word in the register in which the next call finds an
   argument, or hands on both words, a few callers of the other function are looked at as well (`World.ask_about_seconds`),
   and the callers of one that only hands both on. Without that, `sqrt` with soft float returned 32 bits. These callers
   have no say in anything else, not even about other functions that they call (`World.has_a_say`), since they are only a
@@ -1279,8 +1279,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
     second word right before it, as in `if (!a) return -1; return ext(a);`.
   - The function also uses the second word for something else, and the code does not show that the two registers have the
     halves of one number (`World.returns_halves` knows sums, differences, products, words next to each other in memory and
-    bit operations on those). A shift is missing there, and a loop that Clang multiplies in with `umlal`. On i386 and
-    big-endian MIPS, that rule does not count, so `*p = a; return a;` with an `int64_t *p` loses the upper word.
+    bit operations on those). On 32-bit ARM, an unread write of `r1` also lets two constants, a shift across words or
+    both words of a known call count, even if the callers here take only one word. A loop that Clang multiplies in with
+    `umlal` can still lose a word. On i386 and big-endian MIPS, that rule does not count, so `*p = a; return a;` with an
+    `int64_t *p` loses the upper word.
+  - On 32-bit ARM, a call that returns two words can leave the upper one behind. Changing bits of the lower one can be
+    the same code for either width. Replacing it altogether or cutting it down looks like a one-word result unless the
+    code puts the upper half back. A call that hands on what is in both registers can look wide even if it returns an `int`.
   - A caller in the file that uses the second word corrects this, unless all that the function returns comes from a function
     of another file: then the caller has `UNDEFINED` for that word.
 - A jump shows as `goto *` if nothing says where it can go: to an address that the function works out (`jmp r10` after

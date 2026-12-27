@@ -412,7 +412,7 @@ priv fn World.has_second(w: World, lifted: Lifted, kind: abi.Kind) -> bool {
     if w.mode.is_exact() && (lifted.leaves[SECOND_WORD] || (w.hands_on_second(lifted) && !w.candidate(lifted, .High).is_lost) || ((is_alone || w.gets_second(entry)) && w.changes_part(lifted.f))) { return true }
     // Code for 32-bit ARM that works out an upper half which nothing reads does that for the result, also if no caller here wants it.
     if w.convention.style == .Aapcs32 {
-        if lifted.f.leaves_call_behind() { return false }
+        if !lifted.f.calls.is_empty() && w.leaves_call_behind(lifted) { return false }
         if lifted.leaves[SECOND_WORD] && w.returns_halves(lifted.f, true) { return true }
     }
     w.loses_second(lifted)
@@ -445,21 +445,30 @@ priv fn World.seems_to_leave_second(w: World, lifted: Lifted) -> bool {
 }
 
 /// Whether some return finds the second word of a call in its register, but with a first word that does not belong to it, so that it
-/// is only left over there. Of a number of 64 bits, only `&`, `|` and `^` can change the lower half and nothing else.
-priv fn ir.Func.leaves_call_behind(f: ir.Func) -> bool {
+/// is only left over there. A change to bits of the lower word need not change the upper one.
+priv fn World.leaves_call_behind(w: World, lifted: Lifted) -> bool {
+    let f: view ir.Func = lifted.f
     for b in f.blocks {
         let .Return { value, high, .. } = b.end else { continue }
         for (first, second) in f.together(value, high) {
-            if first == ir.NONE || second == ir.NONE { continue }
-            let next = f.node(second)
+            let next = f.nodes[second]
+            // `together` has already stripped the truncation of a wide call shifted by 32.
             let call = if next.op == .CallExtra && ir.extra_of(next) == .High { f.resolve(f.calls[next.call_index()].node) }
-                else if next.op == .Trunc && f.is_upper_half(next.a) is .Some(whole) && f.nodes[whole].op == .Call { whole } else { continue }
-            // Another call would have changed the register, so the code put it back there.
-            if f.has_later_call(call, b) { continue }
-            // A mask that keeps the upper half begins with ones, and a smaller number has an upper half of its own.
-            let whole = if value != ir.NONE && f.bare(value) == first { f.resolve(value) } else { first }
-            if f.nodes[whole].op == .Zext || f.nodes[whole].op == .Sext || f.possible_bits(whole, 6) & 0x8000_0000 == 0 { return true }
-            if !f.has_bits_of(whole, call, 0) { return true }
+                else if f.is_upper_half(second) is .Some(whole) && f.nodes[whole].op == .Call { whole } else { continue }
+            let whole = if f.bare(value) == first { f.resolve(value) } else { first }
+            // A callee that leaves r0 unchanged returns its first argument there. The lift kept that value instead of a call node.
+            if next.op == .CallExtra && first != call {
+                let c: view ir.Call = f.calls[next.call_index()]
+                if !c.args.is_empty() && f.resolve(c.args[0]) == whole && c.callee is .Direct(to)
+                    && w.kept.get_view(to) is .Some(kept) && kept.contains(w.convention.result) && w.returns_pair(f, next) { continue }
+            }
+            let op = f.nodes[whole].op
+            if op != .Zext && op != .Sext && f.possible_bits(whole, 6) & 0x8000_0000 != 0 && f.has_bits_of(whole, call, 0) { continue }
+            // An unread write of r1 is evidence for this word only if no other return could account for it.
+            if lifted.leaves[SECOND_WORD] && (for other in f.blocks {
+                if other.end is .Return { high, .. } && (high == ir.NONE || f.resolve(high) != second) { break false }
+            } else { true }) { continue }
+            if f.calls.len() == 1 || !f.has_later_call(call, b) { return true }
         }
     }
     false
@@ -473,7 +482,18 @@ priv fn ir.Func.has_bits_of(f: ir.Func, id: u32, call: u32, depth: u64) -> bool 
     let n = f.node(at)
     match n.op {
         .And | .Or | .Xor => f.has_bits_of(n.a, call, depth + 1) || f.has_bits_of(n.b, call, depth + 1)
-        .Not | .Insert => f.has_bits_of(n.a, call, depth + 1)
+        .Add => {
+            // Filling cleared bits with an add is an OR only when no carry is possible.
+            let a = f.possible_bits(n.a, 5)
+            let b = f.possible_bits(n.b, 5)
+            a & b == 0 && (a | b) & 0x8000_0000 != 0 && (f.has_bits_of(n.a, call, depth + 1) || f.has_bits_of(n.b, call, depth + 1))
+        }
+        .Not => f.has_bits_of(n.a, call, depth + 1)
+        .Insert => {
+            // A halfword pack can also put the top of the call's word back at the same offset.
+            let part = f.node(f.uncut(n.b))
+            f.has_bits_of(n.a, call, depth + 1) || (part.op == .Shr && f.is_const(part.b, n.imm) && f.has_bits_of(part.a, call, depth + 1))
+        }
         .Zext if f.node(n.a).bits == 32 => f.has_bits_of(n.a, call, depth + 1)
         .Select => f.has_bits_of(n.b, call, depth + 1) && f.has_bits_of(n.c, call, depth + 1)
         .Phi => { for a in f.phis[n.imm].args { if a != at && !f.has_bits_of(a, call, depth + 1) { return false } }; true }
@@ -542,7 +562,7 @@ priv fn World.returns_halves(w: World, f: ir.Func, is_unread: bool) -> bool {
         if !f.are_halves(first, second, 0) {
             // These are only certain for 32-bit ARM, where the results of many functions were compared with their debug information.
             if w.convention.style != .Aapcs32 { return false }
-            if !(is_unread && (f.shifts_across(first, second) || f.takes_high(first, second))) && !f.are_beside(first, second) { return false }
+            if !(is_unread && (w.takes_high(f, first, second) || f.shifts_across(first, second))) && !f.are_beside(first, second) { return false }
         }
         is_shown = true
     }
@@ -591,11 +611,11 @@ priv fn ir.Func.are_beside(f: ir.Func, low: u32, high: u32) -> bool {
     false
 }
 
-/// Whether the words are what a call returned, and the code uses the second one for something else than to return it. It would not
-/// if there was none.
-priv fn ir.Func.takes_high(f: ir.Func, low: u32, high: u32) -> bool {
+/// Whether the code put back both words of a known pair or used the second one for more than just returning it.
+priv fn World.takes_high(w: World, f: ir.Func, low: u32, high: u32) -> bool {
     let n = f.node(high)
     if n.op != .CallExtra || ir.extra_of(n) != .High || f.resolve(low) != f.resolve(f.calls[n.call_index()].node) { return false }
+    if w.returns_pair(f, n) { return true }
     let at = f.resolve(high)
     for u in f.users(f.live())[at] {
         if u == ir.NONE { continue }
