@@ -342,14 +342,86 @@ test "a function under O32 keeps the order of its parameters when it turns out t
     assert agreed_o32(abi.O32, longer, abi.Signature { params: [.Int], ..shape.clone() }).params == [abi.Kind.Int, abi.Kind.Int, abi.Kind.Int]
 }
 
+/// `new` with what callers were told in `old`, where that says what a call can leave out: it never gets less strict again. How many
+/// words of a list a function reads can depend on a call that it makes itself, and that call on how many it reads.
+priv fn agree_on_calls(old: abi.Signature, mut new: abi.Signature) {
+    if old.selected != new.selected {
+        // Those for one value come before the ones for all others, and what holds for every call is last.
+        let selected: Vec<(u64, u8, Option<u64>, u64)> = []
+        for turn in 0..3 {
+            for from in [old.selected.clone(), new.selected.clone()] {
+                for (k, bits, value, _) in from {
+                    let place = if bits == 0 { 2 } else if value.is_none() { 1 } else { 0 }
+                    if place != turn || (for (a, b, c, _) in selected { if a == k && b == bits && c == value { break true } } else { false }) { continue }
+                    selected.push((k, bits, value, std.num.max(old.most_read(k, bits, value), new.most_read(k, bits, value))))
+                }
+            }
+        }
+        new.selected = move selected
+    }
+    new.reads = std.num.max(old.reads, new.reads)
+    new.ignored &= old.ignored
+    if old.place_unbounded { new.place_unbounded = true }
+}
+
+/// How many words a function with the signature `s` reads at most if the `bits` of argument `k` are `value`. See `abi.Signature.selected`.
+priv fn abi.Signature.most_read(s: abi.Signature, k: u64, bits: u8, value: Option<u64>) -> u64 {
+    let most: u64 = if s.reads == 0 { NO_LIMIT } else { s.params.len() + s.reads }
+    let is_exact = false
+    for (at, size, which, words) in s.selected {
+        if size == 0 { most = std.num.min(most, words); continue }
+        if at != k || size != bits || is_exact { continue }
+        if which == value { is_exact = true; most = words } else if which.is_none() { most = words }
+    }
+    most
+}
+
+/// More words than any call passes in registers.
+priv const NO_LIMIT: u64 = 64
+
+test "what a call can leave out only ever gets less" {
+    let shape = abi.Signature { result: .Int, params: [.Int], format: 0, scans: false, open: true, beyond: false, ignored: 0, pair: false, place: 0 }
+    // Two answers that take turns, as those for `sqlite3_config` did.
+    let one = abi.Signature { reads: 1, ignored: 3, ..shape.clone() }
+    let three = abi.Signature { reads: 3, ignored: 2, selected: [(0, 32, .Some(4), 2), (0, 32, .None, 3)], ..shape.clone() }
+    let told = one.clone()
+    let changes: u64 = 0
+    for k in 0..10 {
+        let new = if k % 2 == 0 { three.clone() } else { one.clone() }
+        agree_on_calls(told, mut new)
+        if new != told { changes += 1 }
+        told = new
+    }
+    assert changes == 1 && told.reads == 3 && told.ignored == 2 && told.selected == three.selected
+    // If one of them does not know how many words it reads, nothing limits that any more.
+    let unknown = shape.clone()
+    agree_on_calls(three, mut unknown)
+    assert unknown.reads == 3 && unknown.selected == [(0, 32, .Some(4), NO_LIMIT), (0, 32, .None, NO_LIMIT)]
+}
+
+/// How often `World.finish_all_watched` lifts one function. What callers are told only changes in one direction there, so this is for
+/// what nobody has thought of.
+priv const MOST_LAST_ROUNDS: u64 = 64
+
 /// Makes sure that `take_finished` has each of the `functions`, and that calls fit what they call.
 ///
 /// Among functions that call each other in circles, some may still change after `settle` has given up on
-/// them. Their callers are lifted again then.
+/// them. Their callers are lifted again then. One that does not come to an end stays as it is at last, with a note.
 pub fn World.finish_all_watched(mut w: World, functions: Vec<elf.Function>) needs { std.tasks.Tasks, Progress } {
+    let rounds: Map<u64, u64> = Map.new()
     loop {
-        let rest = [k for k in 0..functions.len() if !w.is_current(functions[k].addr) && !w.failed.contains(functions[k].addr)]
-        if rest.len() == 0 { return }
+        let open = [k for k in 0..functions.len() if !w.is_current(functions[k].addr) && !w.failed.contains(functions[k].addr)]
+        let rest = [k for k in open if (rounds.get_cloned(functions[k].addr) ?? 0) < MOST_LAST_ROUNDS]
+        if rest.len() == 0 {
+            for k in open {
+                let addr = functions[k].addr
+                let .Some(last) = w.finished.remove(addr) else { continue }
+                last.lifted.problems.push(diagnostic.at(.IncompleteAnalysis, addr, "what this and the functions that it calls show about each other did not settle, so arguments of a call can be missing"))
+                w.finished.insert(addr, last)
+            }
+            return
+        }
+        for k in rest { rounds.insert(functions[k].addr, (rounds.get_cloned(functions[k].addr) ?? 0) + 1) }
         let addrs = [functions[k].addr for k in rest]
         let watched = std.tasks.par_map_dynamic(rest.view_of(), 1, { k => w.lift_watched(functions[k]) })
         let done = also_alone(addrs, move watched, { k => w.lift_once_more(functions[rest[k]]) })
@@ -361,12 +433,14 @@ pub fn World.finish_all_watched(mut w: World, functions: Vec<elf.Function>) need
             match move result {
                 .Ok(last) => {
                     if last.lifted.dropped || last.lifted.trusted { w.doubtful.insert(addr) }
+                    if w.kept.get_view(addr) is .Some(kept) { last.lifted.kept.retain { x => kept.contains(x) } }
                     let is_known = w.kept.get_view(addr) is .Some(kept) && kept == last.lifted.kept
                     if w.found.get_view(addr) is .Some(told) {
                         if !w.declared.contains(addr) && w.convention.style != .Windows {
                             if w.convention.is_o32() { last.signature = agreed_o32(w.convention, told, last.signature) } else { agree(w.convention, told, mut last.signature) }
                         }
                         last.signature.extra = agreed_extra(told.extra, last.signature.extra)
+                        agree_on_calls(told, mut last.signature)
                         // What one of two functions that call each other changes can depend on what the other one does.
                         last.signature.clobbered |= told.clobbered
                         if told != last.signature { is_known = false }
