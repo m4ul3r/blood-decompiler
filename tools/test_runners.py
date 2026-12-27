@@ -182,9 +182,54 @@ double around(double a) {
                 self.assertEqual(self.outcomes(arch, self.PAIRS, self.REBUILT_PAIRS), {"uses_words": "WRONG", "uses_numbers": "WRONG"})
 
     def test_known_losses(self):
-        known = self.ORIGINAL + "//@lost word x86-64 gcc -O1\n//@lost nothing x86-64 gcc .*\n//@lost half x86-64 clang .*\n"
+        known = self.ORIGINAL + "//@lost word x86-64 gcc -O1 #397\n//@lost nothing x86-64 gcc .*\n//@lost half x86-64 clang .*\n"
         found = self.outcomes("x86-64", known, self.REBUILT.replace("*(volatile int32_t *)&x = x * 3;", 'register int32_t r __asm__("eax") = x * 3; __asm__ volatile("" :: "r"(r));'))
         self.assertEqual((found["word"], found["nothing"], found["half"]), ("lost", "same", "WRONG"))
+
+    def test_known_faults(self):
+        original = "//@ i32 right i32\nint right(int a) { return a; }\n//@ i32 wrong i32\nint wrong(int a) { return a; }\n"
+        rebuilt = "int right(int a) { return a; }\nint wrong(int a) { return a + 1; }\n"
+        for builds, expected in (("gcc -O1", "known"), ("gcc -O2", "WRONG"), ("gcc -O1 #393", "known"), ("gcc -O2 #393", "WRONG")):
+            found = self.outcomes("x86-64", f"//@wrong wrong x86-64 {builds}\n" + original, rebuilt)
+            self.assertEqual(found, {"right": "same", "wrong": expected})
+
+    def test_lines_for_known_faults_fit_something(self):
+        source = "//@ i32 same i32\nint same(int a) { return a; }\n//@only x86-64\n//@ i32 here i32\nint here(int a) { return a; }\n"
+        cases = [("//@wrong same x86-64 gcc -O[12]", ""), ("//@wrong here x86-64 .*", ""), ("//@wrong same arm32 clang -O2 -mthumb", ""),
+                 ("//@wrong same x86-64 gcc -O1 -march=znver3", ""), ("//@wrong sane x86-64 gcc -O1", "no function of this name"),
+                 ("//@lost here arm64 gcc -O1", "no function of this name"), ("//@wrong same x86-64 gcc -O7", "fits no build"),
+                 ("//@lost same arm32 gcc -O2", "fits no build"), ("//@wrong same arm23 gcc -O2", "needs a function"), ("//@wrong same x86-64", "needs a function")]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "same.c"
+            for line, expected in cases:
+                with self.subTest(line=line):
+                    path.write_text(source + line + "\n")
+                    done = subprocess.run([sys.executable, roundtrip.__file__, "--tool-is-source", "--builds", "gcc -O1,gcc -O1 -march=znver3", "--trials", "2", folder, path],
+                                          capture_output=True, text=True)
+                    self.assertEqual((done.returncode, expected in done.stderr), (1 if expected else 0, True), done.stderr)
+        for path in (Path(roundtrip.__file__).parent.parent / "tests").glob("*.c"):
+            self.assertEqual(roundtrip.dead_lines(str(path), "x86-64", []), [])
+
+    def test_a_long_is_as_wide_as_an_address(self):
+        source = """//@ long sums long ulong* i64
+#ifdef __SIZEOF_INT128__
+//@ u64 wide u64
+#endif
+//@ u64 other u64
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "long.c"
+            path.write_text(source)
+            wide, narrow = (roundtrip.read_specs(str(path), arch) for arch in ("arm64", "arm32"))
+        self.assertEqual(wide[0], [("sums", "i64", ["i64", "u64*", "i64"]), ("wide", "u64", ["u64"]), ("other", "u64", ["u64"])])
+        self.assertEqual(narrow[0], [("sums", "i32", ["i32", "u32*", "i64"]), ("other", "u64", ["u64"])])
+        self.assertEqual(narrow[2], ["wide"])
+
+    def test_the_text_is_built_for_the_same_instruction_set(self):
+        target = roundtrip.TARGETS["arm32"]()
+        for build, mode in (("gcc -O2", "-mthumb"), ("gcc -O2 -marm", "-marm"), ("clang -O2", "-marm"), ("clang -O2 -mthumb", "-mthumb")):
+            target.rebuild_like(build)
+            self.assertEqual(target.mode, [mode])
 
 
 class FragmentBindingTests(unittest.TestCase):

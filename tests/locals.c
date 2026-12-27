@@ -43,7 +43,7 @@ int through(int v) { int a = 4, b = 5; set_through(&a, v); set_through(&b, a); r
 int second_only(int v) { int a[2] = {9, 8}; set_second(a, v); return a[0] * 100 + a[1]; }
 //@ i32 swapped i32 i32
 int swapped(int a, int b) { int x = a, y = b; if (a < b) swap(&x, &y); return x * 2 - y; }
-//@ i64 widths i32 i64
+//@ long widths i32 long
 long widths(int v, long w) { char c; long l; int i; set_byte(&c, v); set_long(&l, w); set_one(&i, v); return c + l * 3 + i; }
 //@ f64 numbers f64 i32
 double numbers(double d, int v) { double x; int i; set_double(&x, d); set_one(&i, v); return x + i; }
@@ -53,7 +53,7 @@ int text_result(char *s) { char *p; set_text(&p, s); return (int)(p - s) * 10 + 
 int whole_structure(int v) { struct point p; set_point(&p, v); return p.x * 7 + p.y; }
 //@ i32 part_of_structure i32
 int part_of_structure(int v) { struct point p = {1, 2}; set_one(&p.y, v); set_point(&p, p.y + p.x); set_one(&p.x, v); return p.x * 7 + p.y; }
-//@ i64 mixed_structure i32
+//@ long mixed_structure i32
 long mixed_structure(int v) { struct mixed m; set_mixed(&m, v); return m.tag + m.size * 3 + m.count * 5 + m.total + (m.name != 0); }
 //@ i32 inner_structure i32
 int inner_structure(int v) { struct nested n = {1, {2, 3}, {4, 5, 6}, 7}; set_point(&n.inside, v); set_count(n.list, 3, v); n.after = v & 9; return points_at(&n) + n.before; }
@@ -69,7 +69,7 @@ int cleared(int v) { struct nested n; memset(&n, 0, sizeof n); set_one(&n.inside
 int copied(int v) { int a[4] = {v, 2, 3, 4}, b[4]; memcpy(b, a, sizeof b); set_one(&b[2], v); return sum_of(b, 4) - sum_of(a, 4); }
 //@ i32 recursive i32 i32
 int recursive(int v, int n) { int a = v, b = 1; int r = down_to(&a, n & 7); return r + a * 2 + b; }
-//@ i64 parsed i32
+//@ long parsed i32
 long parsed(int v) { char text[] = "12345x"; char *end; text[v & 3] = '0' + (v & 7); long n = strtol(text, &end, 10); return n * 8 + (end - text); }
 //@ i32 calendar i32
 int calendar(int v) { time_t t = v & 0xffffff; struct tm b; gmtime_r(&t, &b); return b.tm_year * 366 + b.tm_yday + b.tm_hour; }
@@ -144,7 +144,7 @@ int fixed_parts(int v, int n) {
 }
 
 // The address to return to is a value here, although the function also has to keep it for itself.
-//@ i64 knows_its_caller i64
+//@ long knows_its_caller long
 long knows_its_caller(long v) { struct request r; r.given = v; r.caller = __builtin_return_address(0); answer(&r); return r.answer; }
 
 // A pointer that is a variable itself and leads to the start of an array, whose elements are also used by name.
