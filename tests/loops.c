@@ -4,7 +4,7 @@
 
 //@ i32 sum_up i32* n
 int sum_up(int *p, int n) { int s = 0; for (int i = 0; i < n; i++) s += p[i]; return s; }
-//@ i64 sum_unsigned u32* n
+//@ long sum_unsigned u32* n
 long sum_unsigned(unsigned *p, unsigned n) { long s = 0; for (unsigned i = 0; i < (n & 15); i++) s += p[i]; return s; }
 //@ i32 sum_any_count i32* i32
 int sum_any_count(int *p, int n) { int s = 1; if (n > 15) n &= 15; for (int i = 0; i < n; i++) s = s * 3 + p[i]; return s; }
@@ -46,7 +46,7 @@ int value_after_loop(int *p, int n) { int i; for (i = 0; i < (n & 15); i++) if (
 int last_index(int *p, int n) { int i = 0, last = -1; while (i < (n & 15)) { last = p[i]; i += 2; } return last + i; }
 //@ i32 pointer_walk i32* n
 int pointer_walk(int *p, int n) { int s = 0; for (int *q = p, *e = p + (n & 15); q != e; q++) s ^= *q + s * 3; return s; }
-//@ i64 pointer_after i32* n
+//@ long pointer_after i32* n
 long pointer_after(int *p, int n) { int *q = p, *e = p + (n & 15); while (q < e && *q > 0) q++; return q - p; }
 //@ i32 do_while i32 i32
 int do_while(int n, int x) { int i = 0; do { x = x * 5 + i; i++; } while (i < (n & 7)); return x; }
@@ -58,7 +58,7 @@ int digits(unsigned x) { int n = 0; while (x) { x /= 10; n++; } return n; }
 int steps(int *p, int n) { int s = 0; for (int i = 0; i < (n & 15); i += 3) s += p[i]; return s; }
 //@ i32 short_elements i16* n
 int short_elements(short *p, int n) { int s = 0; for (int i = 0; i < n; i++) s += p[i] * i; return s; }
-//@ i64 long_elements i64* n
+//@ long long_elements long* n
 long long_elements(long *p, int n) { long s = 0; for (int i = 0; i < n; i++) s = (s ^ p[i]) * 3; return s; }
 //@ f64 dot f64* f64* n
 double dot(double *a, double *b, int n) { double r = 0; for (int i = 0; i < n; i++) r += a[i] * b[i]; return r; }
