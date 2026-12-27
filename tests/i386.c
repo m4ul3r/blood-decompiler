@@ -199,7 +199,6 @@ APART struct either makes_either(int32_t k, int64_t a, double b) {
     if (k & 1) { e.u.number = blender(b, k, b); e.is_number = 1; } else { e.u.whole = flipper(a); e.is_number = 0; }
     return e;
 }
-//@lost uses_either arm32 .* #397
 //@ i64 uses_either i32 i64 f64
 int64_t uses_either(int32_t k, int64_t a, double b) { struct either e = makes_either(k, a, b); return e.is_number ? e.u.number < 100 : e.u.whole; }
 
