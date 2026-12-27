@@ -235,6 +235,50 @@ twice: sum *= 2; if (--left) goto less;
 done: return sum + 1;
 }
 
+// The first jump uses a slice of p. The other can still use all of p, and its mask
+// is selected independently of the table.
+//@ u32 sliced_tables u32 u32 u32
+KEEP u32 sliced_tables(u32 which, u32 wide, u32 x) {
+    static const void *const p[] = { &&p0, &&p1, &&p2, &&p3 };
+    static const void *const q[] = { &&q0, &&q1, &&q2, &&q3 };
+    if (which & 2) goto *p[2 + (x & 1)];
+    const void *const *table = (which & 1) ? p : q;
+    goto *table[x & ((wide & 1) ? 3 : 1)];
+p0: return 10;
+p1: return 11;
+p2: return 12;
+p3: return 13;
+q0: return 20;
+q1: return 21;
+q2: return 22;
+q3: return 23;
+}
+
+// Each step chooses the next table but uses this step's index with the previous table.
+static volatile u32 chosen;
+//@ u32 delayed_table u32
+KEEP u32 delayed_table(u32 x) {
+    static const void *const p[] = { &&p0, &&p1, &&p2, &&p3 };
+    static const void *const q[] = { &&q0, &&q1, &&q2, &&q3 };
+    const void *const *next = q, *const *now;
+    u32 r = 0, i, left = 4;
+step:
+    if (!left--) return r;
+    now = next;
+    if (x & 1) { chosen = 1; next = p; i = (x >> 1) & 1; }
+    else { chosen = 2; next = q; i = (x >> 1) & 3; }
+    x >>= 3;
+    goto *now[i];
+p0: r = r * 10 + 1; goto step;
+p1: r = r * 10 + 2; goto step;
+p2: r = r * 10 + 3; goto step;
+p3: r = r * 10 + 4; goto step;
+q0: r = r * 10 + 5; goto step;
+q1: r = r * 10 + 6; goto step;
+q2: r = r * 10 + 7; goto step;
+q3: r = r * 10 + 8; goto step;
+}
+
 // An interpreter with a table for each of its three states. The same number means something else in each.
 //@ i32 table_by_state i32 u8*
 KEEP i32 table_by_state(i32 state, const u8 *code) {

@@ -121,21 +121,147 @@ test "a mask chosen with the table limits it only for the same condition" {
     let byte = f.input(1, 8)
     for choice in [cond, f.input(2, 1)] {
         let mask = f.select(choice, f.constant(8, 1), f.constant(8, 7))
-        let index = f.zext(64, f.bin(.And, 8, byte, mask))
-        let target = entry(mut f, table, index)
-        f.blocks = [ir.Block { addr: 0x1000, stmts: [.Load(target)], end: .Unknown(target), preds: [] }]
-        let groups = grouped(f.ways_to(target, 0).ways)
-        assert groups.len() == 2
-        for (t, ways) in groups {
-            let checked = false
-            let range = range_of_ways(f, t, ways, mut checked)
-            assert !checked
-            if choice == cond {
-                assert range is .Some(r) && r.low == 0 && r.high == (if t.at == 0x2000 { 2 } else { 8 })
-            } else if range is .Some(r) {
-                assert r.low == 0 && r.high >= 8
+        for bits in [8u8, 32] {
+            let index = f.zext(64, f.bin(.And, bits, f.zext(bits, byte), f.zext(bits, mask)))
+            let target = entry(mut f, table, index)
+            f.blocks = [ir.Block { addr: 0x1000, stmts: [.Load(target)], end: .Unknown(target), preds: [] }]
+            let groups = grouped(f.ways_to(target, 0).ways)
+            assert groups.len() == 2
+            for (t, ways) in groups {
+                let checked = false
+                let range = range_of_ways(f, t, ways, mut checked)
+                assert !checked
+                let high: i64 = if choice == cond && t.at == 0x2000 { 2 } else { 8 }
+                assert range is .Some(r) && r.low == 0 && r.high == high
             }
         }
+    }
+}
+
+/// A32: one jump reads P[2 + (r2 & 3)]; the other selects P or Q and reads [r1 & 7].
+/// No symbols mark the tables. If P is short, the missing entries must not turn into Q's.
+priv fn sliced_table(sixth: u32) -> World fails { elf.Unsupported } {
+    let code = std.bytes.Bytes.new()
+    for word in [0xe3500002u32, 0x1a000005, 0xe28f0070, 0xe2021003, 0xe0800101, 0xe2800008, 0xe5900000, 0xe12fff10,
+        0xe28f2078, 0xe28f3054, 0xe3500000, 0x11a03002, 0xe2010007, 0xe0830100, 0xe5900000, 0xe12fff10] {
+        code.push_u32_le(word)
+    }
+    for _ in 0..16 { code.push_u32_le(0xe12fff1e) }
+    for i in 0..16u32 { code.push_u32_le(if i == 6 { sixth } else { 0x1040 + 4 * i }) }
+    let size = code.len()
+    let segment = elf.Segment { addr: 0x1000, size, offset: 0, file_size: size, writable: false, executable: true }
+    let symbol = elf.Symbol { name: "dispatch", addr: 0x1000, size: 0x80, kind: .Function, is_exported: true }
+    let image = elf.foreign_image(.Elf, .Arm32, std.bytes.Bytes.into_vec(move code), 0x1000, false, [segment], [], [symbol], [])?
+    image.modes = [(0x1000, .Arm)]
+    World.new(image)
+}
+
+test "a second jump into a table leaves its full range in the shared switch" {
+    let w = sliced_table(0x1058)?
+    let j = Jumps.new()
+    let .Done(lifted) = w.lift(w.image.functions[0], mut j, false) else { assert false; return }
+    assert j.hints.tables.get_cloned(0x101c) == .Some([0x1048, 0x104c, 0x1050, 0x1054])
+    assert j.hints.tables.get_cloned(0x103c) == .Some([0x1040 + 4 * i for i in 0..16u64])
+    assert lifted.problems.is_empty()
+}
+
+test "an index outside a short part stops instead of choosing the next table" {
+    let w = sliced_table(0x4000)?
+    let j = Jumps.new()
+    let .Done(lifted) = w.lift(w.image.functions[0], mut j, false) else { assert false; return }
+    let f: view ir.Func = lifted.f
+    for b in f.blocks {
+        if b.addr != 0x1020 { continue }
+        let .Switch { value, default, .. } = b.end else { continue }
+        assert default != ir.NONE && f.blocks[default].end is .Stop
+        assert f.blocks[default].stmts.len() == 1 && f.blocks[default].stmts[0] is .Asm(text) && f.asms[text] == "goto *"
+        let n = f.node(value)
+        assert n.op == .Select && f.node(n.a).op == .Ult && f.is_const(n.c, 0xffff_ffff)
+        return
+    }
+    assert false
+}
+
+test "a null slot does not hide the entries behind it or renumber the next table" {
+    let w = sliced_table(0)?
+    // A zero in RELRO has no relocation, unlike the other pointers.
+    w.image.relro = (0x1080, 0x10c0)
+    for i in 0..16u64 {
+        if i != 6 { w.image.relocations.pointers.insert(0x1080 + i * 4, 0x1040 + i * 4) }
+    }
+    let j = Jumps.new()
+    let .Done(lifted) = w.lift(w.image.functions[0], mut j, false) else { assert false; return }
+    let f: view ir.Func = lifted.f
+    for b in f.blocks {
+        let .Switch { cases, default, .. } = b.end else { continue }
+        if b.addr != 0x1020 { continue }
+        assert [c.value for c in cases] == [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        for c in cases { assert f.blocks[c.block].addr == 0x1040 + c.value * 4 }
+        assert default != ir.NONE && f.blocks[default].end is .Stop
+        return
+    }
+    assert false
+}
+
+test "an unbounded read stops at the end of its named table, not a slice of the next" {
+    // adr r0,Q in the first jump and mov r0,r1 instead of the mask in the second.
+    // Without the sizes P takes the first two entries of Q and Q loses its last two.
+    let w = sliced_table(0x1058)?
+    w.image.bytes[8] = 0x90
+    w.image.bytes[0x30] = 1
+    w.image.bytes[0x31] = 0
+    w.image.bytes[0x32] = 0xa0
+    w.image.bytes[0x33] = 0xe1
+    for addr in [0x1080u64, 0x10a0] {
+        w.image.symbols.push(elf.Symbol { name: "table", addr, size: 32, kind: .Object, is_exported: false })
+    }
+    let j = Jumps.new()
+    let .Done(lifted) = w.lift(w.image.functions[0], mut j, false) else { assert false; return }
+    assert j.hints.tables.get_cloned(0x101c) == .Some([0x1068, 0x106c, 0x1070, 0x1074])
+    assert j.hints.tables.get_cloned(0x103c) == .Some([0x1040 + 4 * i for i in 0..16u64])
+    assert lifted.f.asms.contains("goto *")
+}
+
+test "a loop carries the table, not the index or the choice of scaled offset" {
+    for scaled in [false, true] {
+        let f = ir.Func.new()
+        f.word = 64
+        let now = f.phi(1, 0, 64)
+        let next = f.phi(4, 1, 64)
+        let index = f.phi(4, 2, 64)
+        let p = f.address(64, 0x2000)
+        let q = f.address(64, 0x3000)
+        let small = f.bin(.And, 64, f.input(1, 64), f.constant(64, 1))
+        let large = f.bin(.And, 64, f.input(2, 64), f.constant(64, 3))
+        let eight = f.constant(64, 8)
+        f.phis[f.nodes[now].imm].args = [q, next]
+        f.phis[f.nodes[next].imm].args = [p, q]
+        let arms: Vec<u32> = if scaled { [f.bin(.Mul, 64, small, eight), f.bin(.Mul, 64, large, eight)] } else { [small, large] }
+        f.phis[f.nodes[index].imm].args = arms
+        let target = if scaled { f.load(f.bin(.Add, 64, now, index), 64) } else { entry(mut f, now, index) }
+        f.blocks = [ir.Block { addr: 0x1000, stmts: [], end: .Jump(1), preds: [] },
+            ir.Block { addr: 0x1010, stmts: [], end: .Branch { cond: f.input(0, 1), yes: 2, no: 3 }, preds: [0, 5] },
+            ir.Block { addr: 0x1020, stmts: [], end: .Jump(4), preds: [1] },
+            ir.Block { addr: 0x1030, stmts: [], end: .Jump(4), preds: [1] },
+            ir.Block { addr: 0x1040, stmts: [.Load(target)], end: .Unknown(target), preds: [2, 3] },
+            ir.Block { addr: 0x1050, stmts: [], end: .Jump(1), preds: [4] }]
+        let groups = grouped(f.ways_to(target, 4).ways)
+        assert groups.len() == 2
+        let parts: Vec<JumpPart> = []
+        for (t, ways) in groups {
+            let checked = false
+            assert range_of_ways(f, t, ways, mut checked) is .Some(r) && r.low == 0 && r.high == 4
+            parts.push(JumpPart { table: t.layout(), low: 0, count: 4, shift: parts.len() * 4 })
+        }
+        let known = Numbering { parts }
+        let .Some(number) = case_number(mut f, target, mut known) else { assert false; return }
+        let sum = f.node(number)
+        assert sum.op == .Add && f.node(sum.a).op == .Phi && f.node(sum.b).op == .Phi
+        let a = f.node(sum.a).imm
+        let b = f.node(sum.b).imm
+        let (offset, shift) = if f.phis[a].block == 4 { (a, b) } else { (b, a) }
+        assert f.phis[offset].block == 4 && f.phis[offset].args == [small, large]
+        assert f.phis[shift].block == 1 && f.is_const(f.phis[shift].args[0], 4)
     }
 }
 

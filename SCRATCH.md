@@ -530,6 +530,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   past a shorter one. An index that all ways share stays outside of the phi. A table that a way reads and no part has gives no
   number at all, so the `switch` stops with `UNMODELLED("goto *")`. If some way has no table, the note says that cases are
   missing (`open_jumps`).
+- A jump through a slice of a table does not end the table for another jump that reads it and others. The rest of its
+  bounded range still counts if it leads to instructions of the same function (`complete_slice`). The size of a named
+  table can show how far to read, but not which indexes occur. Where the range of one part is uncertain, the switch
+  checks each index against its own part before using the combined case number. An index
+  outside that part stops with `UNMODELLED("goto *")`, not a case of the next table.
+  A null pointer keeps its place but has no case. A table carried around a loop comes from an earlier choice (`Turn.before`):
+  it says nothing about a fresh index selected by the same block in this round.
 - If the register with the address of a table has something else on some way to the jump, the table still counts if the entry
   comes from that very register and is added to it (`own_table`), with a note. A `switch` whose index is not found has an
   `UNMODELLED("goto *")` in front, because no case ever equals what it compares.
