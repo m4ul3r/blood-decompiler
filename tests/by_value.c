@@ -28,6 +28,32 @@ static KEEP int32_t mixes(struct eleven_bytes s, u32 n) { u32 t = 1; for (u32 i 
 //@ i32 mixes_bytes i32 u32
 KEEP int32_t mixes_bytes(int32_t a, u32 n) { struct eleven_bytes s = { { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 } }; s.w[a & 7] = (u8)a; return mixes(s, n) ^ 1; }
 
+// An index next to a constant counts from an address beside the structure, which can be one in the frame of the function. Loops can start
+// or end there, too. The callers are in the same file, so they have to pass the whole structure.
+static KEEP int32_t after(struct eight_words s, int32_t k) { return s.w[k + 1]; }
+//@ i32 word_after i32 u32
+KEEP int32_t word_after(int32_t a, u32 k) { return after((struct eight_words){ { a, 12, 3, 14, 5, 16, 7, 18 } }, (int32_t)(k % 7)) ^ 1; }
+static KEEP int32_t before(int32_t k, struct eight_words s) { return s.w[k - 3]; }
+//@ i32 word_before i32 u32
+KEEP int32_t word_before(int32_t a, u32 k) { return before((int32_t)(k % 8) + 3, (struct eight_words){ { a, 12, 3, 14, 5, 16, 7, 18 } }) ^ 1; }
+static KEEP int32_t from_end(struct eight_words s, int32_t k) { return s.w[7 - k] * 3 - s.w[k]; }
+//@ i32 word_from_end i32 u32
+KEEP int32_t word_from_end(int32_t a, u32 k) { return from_end((struct eight_words){ { a, 12, 3, 14, 5, 16, 7, 18 } }, (int32_t)(k % 8)) ^ 1; }
+struct many_bytes { u8 w[20]; };
+static KEEP int32_t byte_after(struct many_bytes s, int32_t k) { return s.w[k + 1] * 3 - s.w[k]; }
+static KEEP int32_t bytes_down(struct many_bytes s) { u32 t = 1; for (int i = 19; i >= 0; i--) t = t * 3 + s.w[i]; return (int32_t)t; }
+//@ i32 takes_bytes i32 u32
+KEEP int32_t takes_bytes(int32_t a, u32 k) { struct many_bytes s; for (int i = 0; i < 20; i++) s.w[i] = (u8)(a + i * 7); return byte_after(s, (int32_t)(k % 19)) ^ bytes_down(s); }
+static KEEP int32_t every_second(struct eight_words s) { u32 t = 1; for (int i = 1; i < 8; i += 2) t = t * 3 + (u32)s.w[i] - (u32)s.w[i - 1]; return (int32_t)t; }
+static KEEP int32_t first_ones(int32_t n, struct eight_words s) { u32 t = 1; for (int i = n; i > 0; i--) t = t * 3 + (u32)s.w[i - 1]; return (int32_t)t; }
+//@ i32 loops_beside i32 u32
+KEEP int32_t loops_beside(int32_t a, u32 n) { struct eight_words s = { { a, 12, 3, 14, 5, 16, 7, 18 } }; return every_second(s) ^ first_ones((int32_t)(n % 9), s); }
+// The function has an array of its own, which such an address can belong to as well.
+static KEEP void fills(int32_t *p, int32_t n, int32_t by) { for (int32_t i = 0; i < n; i++) p[i] = i * by + 1; }
+static KEEP int32_t beside(struct eight_words s, int32_t k) { int32_t own[8]; fills(own, 8, k); return s.w[k + 1] * 3 - own[7 - k] + own[k]; }
+//@ i32 word_beside i32 u32
+KEEP int32_t word_beside(int32_t a, u32 k) { return beside((struct eight_words){ { a, 12, 3, 14, 5, 16, 7, 18 } }, (int32_t)(k % 7)) ^ 1; }
+
 // On i386 the address passed to gather could instead be that of a structure. The only
 // visible call supplies one extra word, but the caller in another file supplies four.
 #ifdef __i386__
