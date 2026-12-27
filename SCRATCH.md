@@ -85,12 +85,12 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `switches` (tests that were a `switch`), `labels` (its cases), `memory`, `alias` and `clobber` (which writes each load can see) |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM and i386 (`tools/prototypes.py`) |
-| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `untouched` (vector registers that nobody has used, which are no result); `resumed` (calls that go on in a saved context); `inside` (calls into a function's own middle, on x86); `passing` (functions that only jump to another library); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
+| `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`, `many_tables`), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `untouched` (vector registers that nobody has used, which are no result); `resumed` (calls that go on in a saved context); `inside` (calls into a function's own middle, on x86); `passing` (functions that only jump to another library); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `lift/mips*` | The same for MIPS32: `mips` (delay slots), `_integer`, `_memory` (also `lwl` with `lwr`), `_float` (coprocessor 1), `_frame`. Arguments under O32 are in `arm32_arguments` (`Taken.leads`) |
 | `supervise.blood` | Commands for a whole file run in a second process. If a function ends it, others leave that one out: `World.failed`, exit status 3. `BLOODCOMP_FAIL=NAME:HOW` has a function fail on purpose (`trap`, `recursion` or `memory`, or `print`: a trap while it is printed) |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records`, `alike`, `propagate` and `connect` (structures, which values of a function lead to the same one, which functions and fields share them, and what gets different ones), `aggregates` (structures by value on ARM32), `tables` (addresses that are more than those of texts), `texts` (parameters that are texts up to the zero), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
-| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `returned.c` functions that return a number which came through a pointer, `stackargs.c` what calls pass on the stack, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `complex.c` complex results with callers that the decompiler does not get to see, `noreturn.c` functions of the program that are called `err` or `error`, `passing.c` functions that only jump to another library, `x87.c` what calls and returns leave on the x87 register stack, `arm64_*.c` what only ARM64 has, `vectors.c` whole vector registers as arguments and results on x86-64, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
+| `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `returned.c` functions that return a number which came through a pointer, `stackargs.c` what calls pass on the stack, `by_value.c` structures that a function goes through, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `complex.c` complex results with callers that the decompiler does not get to see, `noreturn.c` functions of the program that are called `err` or `error`, `passing.c` functions that only jump to another library, `x87.c` what calls and returns leave on the x87 register stack, `arm64_*.c` what only ARM64 has, `vectors.c` whole vector registers as arguments and results on x86-64, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
 | `tools/` | The checks below |
 
 ## Checks
@@ -524,15 +524,43 @@ proves correct behavior. For timing and peak memory, run one input per process.
   more, no jump keeps what it looked like with that code around it (`pointer_tails`). No range counts that is wider than 65,536, and neither
   does half a word: that is only the width of a type. A store between the check and a reload of the index only counts if
   `ir/alias` says that it can reach the place.
+- Compilers let every `goto *` of a function end in one jump, with an entry of another table on each way (`lift/many_tables`). Its
+  `switch` has the cases of all tables, one behind the other, and each way brings its index plus where the cases of its table
+  start (`case_number`). `ways_to` follows phis and choices, also those inside of an entry's address or in front of what is added to
+  it (`Turn`). Where a phi chooses the table and another its index, the same way limits both, even when the code widens the index
+  after the phi, or chooses a mask with the table and applies it later. Otherwise the mask of a longer table lets the jump read
+  past a shorter one. An index that all ways share stays outside of the phi. A table that a way reads and no part has gives no
+  number at all, so the `switch` stops with `UNMODELLED("goto *")`. If some way has no table, the note says that cases are
+  missing (`open_jumps`). If that is so from the start, its targets are unknown. A call through a pointer it is not, because the other
+  ways lead to labels (`holds_labels`). Where a jump leads straight back to its own block, a phi there has itself as one of its values.
+  That says nothing new (`new_arms`). Mostly such a way is a wrong one, from a table read too far, but it must not hide the others.
+- A jump through a slice of a table does not end the table for another jump that reads it and others. The rest of its
+  bounded range still counts if it leads to instructions of the same function (`complete_slice`). What `|`, `^` or a factor
+  leave of the bits only says which entries a jump takes, not that a table starts with them (`takes_part`). None starts in the
+  middle of a variable that the file names either, and the table ends with that variable, but the name does not say which indexes
+  occur. No table ends behind its first entry, because no compiler makes one for a single case: that is a jump which leaves this entry out.
+  Without these rules, the jump from the front loses entries, or reads on into the table of another function, and the false ways
+  from there can hide what the other jumps read. One jump can also read a slice on one way, and on another the whole table with an
+  index that has no range. Without names, that looks like two tables, so the read goes on there while the addresses lead into this
+  function (`read_limit`). At worst, some cases are there twice. Where the range of one part is uncertain, the switch
+  checks each index against its own part before using the combined case number. An index
+  outside that part stops with `UNMODELLED("goto *")`, not a case of the next table. This also applies where the sign
+  bit can survive a mask: a negative index must not go back into the preceding table's cases.
+  A null pointer keeps its place but has no case. A table carried around a loop comes from an earlier choice (`Turn.before`):
+  it says nothing about a fresh index selected by the same block in this round.
+- A check of a masked index can test only its high bits. For `i = x & 31`, the way where `x & 28` is zero has just
+  four cases. Thumb code also shifts a single bit into the sign position to test it (`mask_check`).
 - If the register with the address of a table has something else on some way to the jump, the table still counts if the entry
   comes from that very register and is added to it (`own_table`), with a note. A `switch` whose index is not found has an
-  `UNMODELLED("goto *")` in front, because no case ever equals what it compares.
+  `UNMODELLED("goto *")` in front, because no case ever equals what it compares. If its table has just one known entry, the code
+  goes there instead (`lone_entries`), as where a later round finds that the target is fixed. The note that this is a guess stays.
 - Copies of one jump share a `switch` if they read the same entries of one table through the same registers,
   whatever the size of the table (`Hints.copies`). Tables with an entry for each byte do so at once, because no
   entry can be missing there; if the index gets more values than a byte has later (`has_byte`), they stop. Others do so once a round of lifting shows nothing new: before, some of
   the ways to a jump are missing, and its range is too small. Without that, an interpreter with a jump at the end of each
   instruction has a `switch` of all instructions in each of them. A shared jump that has lost its index, or reads two tables
-  then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump.
+  then, gets its own `switch` back for good (`lone_jumps`): Clang computes the address of an entry before the jump. Two blocks
+  can end with the very same jump if one starts in the middle of an instruction. That is no copy, or it would lead to itself.
 - Variables of threads: `call [rax]` with a descriptor in `rax` (`-mtls-dialect=gnu2`) becomes a load from the slot in the graph
   (`Graph.load_offsets`), since the function there changes nothing else. Compilers keep the descriptor's address in other
   registers or on the stack, so the search follows it back over all ways to the call. For i386, it goes on to the start of the
@@ -826,6 +854,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   On 32-bit ARM, nothing may be done with a number from `d0` to `d7` either, also if it is only stored or handed on (`gets_numbers`).
 - Clang at `-O0` stores through a copy of the stack pointer what a call gets on the stack, and keeps that copy in a place that it never reads. `stack_uses` leaves that
   store out only if the address is exactly where the words for a call begin and the place is above it: a call that has such words cannot get their own address as an argument, but any other address in an unread place may be one.
+- A structure by value on 32-bit ARM can start in registers and go on on the stack. The function stores those registers right below, and
+  goes through both (`continues_registers`). How many words there are only shows in the calls and in loops that end at a fixed address
+  (`words_to_end`); otherwise there is a note. In C, that takes an array with a copy of all of them. In a unit, a private i386 function
+  can use a copy too: nothing in C keeps parameters next to each other. A visible call cannot limit the copy for an export or callback.
+  What looks like a structure there can be a `va_list` that another caller makes longer. Registers chosen by the compiler for i386
+  have no place in the row.
 - On i386, MIPS32 and Windows x64, all arguments are in a row as well (`Convention.is_in_a_row`), but the address of one
   can also be that of a parameter, as in `f(int a, int b) { g(&b); }`, and on i386 no prologue tells them apart. It counts
   as a list if the function goes through it in a loop or stores the address, if callers pass more words than it uses by
