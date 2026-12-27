@@ -993,7 +993,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   behind the first eight, and if none is next to another (`are_flags`). An array of texts
   like `argv` and a pointer that moves (`moving_values`) make no record either, nor do such places between functions:
   they never clash, so what gets different things would look like one. `fragments` leaves all of these records out,
-  since each access has a cast there.
+  since each access has a cast there: the pointer is a `void *`, and code adds bytes to that.
 - Where one function finds several widths or kinds at one place, there is a union, or the compiler has read a part of a field, or
   written several at once. The record then has a gap there, and the accesses keep their casts (`clear_layout`). Not so for numbers
   that can be an array, for constants, which can go into a buffer, for a pointer that moves, and for a single place beside such a
