@@ -13,12 +13,15 @@ pub struct PcLoad {
     pub is_on_stack: bool
 }
 
-/// Where a load into `pc` goes.
+/// Where a return goes. `Mixed` means some but not all ways lead elsewhere.
 @derive(Copy, Eq)
-priv enum Landing { Back, Elsewhere, Unclear }
+priv enum Landing { Back, Elsewhere, Unclear, Mixed }
 
 /// What holds if two values can be there.
-priv fn Landing.or(a: Landing, b: Landing) -> Landing { if a == .Elsewhere || b == .Elsewhere { .Elsewhere } else if a == .Unclear || b == .Unclear { .Unclear } else { .Back } }
+priv fn Landing.or(a: Landing, b: Landing) -> Landing {
+    if a == b { return a }
+    if a == .Elsewhere || b == .Elsewhere || a == .Mixed || b == .Mixed { .Mixed } else { .Unclear }
+}
 
 pub fn Lifter.note_pc(mut l: Lifter, target: u32, place: u32, base: u8) {
     l.pc_loads.push(PcLoad { block: l.block, target, place, is_on_stack: base == arm32.SP || base == FRAME_ARM32 })
@@ -40,7 +43,7 @@ pub fn Lifter.settle_pc(l: Lifter, g: cfg.Graph, mut j: Jumps) -> bool {
         // A jump stays one. Otherwise two readings of the code could each lead to the other.
         if known == .Some(false) { continue }
         let way = l.way_of(p)
-        if b.exit is .Return && way == .Elsewhere { j.hints.returns.insert(at, false); changed = true }
+        if b.exit is .Return && (way == .Elsewhere || way == .Mixed) { j.hints.returns.insert(at, false); changed = true }
         if known.is_none() && l.f.blocks[p.block].end is .Unknown(_) && way == .Back { j.hints.returns.insert(at, true); changed = true }
     }
     changed
@@ -93,6 +96,8 @@ priv fn Lifter.way_of_value(l: Lifter, id: u32, mut places: Set<u32>) -> Option<
             .Input if l.convention.link() is .Some(link) && n.imm == link.to_u64() => .Some(.Back)
             .Input => .Some(.Elsewhere)
             .Undef | .CallExtra => .Some(.Unclear)
+            .Unknown | .Frame if l.convention.style != .Aapcs32 => .Some(.Unclear)
+            .Load if l.comes_from_platform(at) => .Some(.Back)
             .Load if l.f.node(n.a).op == .Frame => l.way_of_stored(l.f.resolve(n.a), mut places)
             _ => .Some(.Elsewhere)
         }
@@ -121,13 +126,13 @@ pub fn Lifter.note_return(mut l: Lifter, b: cfg.Block) {
         .X86(_) => {
             // Looking leaves no trace.
             let count = l.f.blocks[l.block].stmts.len()
-            let found = l.just_stored(top)
+            let found = l.just_stored(l.block, top)
             is_own = found != ir.NONE
             if !is_own { found = l.load(top, l.convention.word) }
             l.f.blocks[l.block].stmts.truncate(count)
             found
         }
-        .Arm64(xs) => l.read(xs[xs.len() - 1].rn().to_u32())
+        .Arm64(xs) => l.read(xs[xs.len() - 1].branch_register().to_u32())
         .Mips(_) => l.target
         .Arm32(_) | .Empty => return
     }
@@ -135,29 +140,77 @@ pub fn Lifter.note_return(mut l: Lifter, b: cfg.Block) {
 }
 
 /// Tells `j` about the returns that go somewhere else than back to the caller. Returns whether there are any new ones.
-pub fn Lifter.settle_returns(l: Lifter, w: World, g: cfg.Graph, mut j: Jumps) -> bool {
+pub fn Lifter.settle_returns(mut l: Lifter, w: World, g: cfg.Graph, mut j: Jumps) -> bool {
     let changed = false
     let reachable = l.f.reachable()
-    for r in l.returns {
+    for k in 0..l.returns.len() {
+        let r = l.returns[k]
         let at = g.blocks[r.block - 1].last_addr()
-        if !reachable[r.block] || j.hints.returns.contains(at) || !l.goes_elsewhere(w, g, r) { continue }
-        j.hints.returns.insert(at, false)
-        changed = true
+        if !reachable[r.block] || j.hints.returns.contains(at) { continue }
+        match l.return_way(w, g, r) {
+            .Elsewhere => { j.hints.returns.insert(at, false); changed = true }
+            .Mixed => l.notes.push(diagnostic.at(.UnresolvedJump, at, "the return at 0x${elf.hex(at)} can go elsewhere on another path; only the return to the caller is shown"))
+            .Back | .Unclear => ()
+        }
     }
     changed
 }
 
-priv fn Lifter.goes_elsewhere(l: Lifter, w: World, g: cfg.Graph, r: Return) -> bool {
+priv fn Lifter.return_way(l: Lifter, w: World, g: cfg.Graph, r: Return) -> Landing {
     let top = l.f.node(r.top)
     let places: Set<u32> = Set.new()
     if l.convention.link().is_some() {
         // With another stack, this can be a switch between threads. It comes back once another one switches.
-        return top.op == .Frame && top.imm == 0 && !l.comes_from_platform(r.target) && l.way_of_value(r.target, mut places) == .Some(.Elsewhere)
+        if top.op != .Frame || top.imm != 0 { return .Unclear }
+        return l.way_of_value(r.target, mut places) ?? .Unclear
     }
-    // The address to return to is where the function found the stack pointer. Below that is something of its own.
-    let is_below = top.op == .Frame && top.imm.to_i64() < 0
-    if (!is_below && !r.is_own) || w.has_doubtful_stack(g) { return false }
-    l.way_of_value(r.target, mut places) == .Some(.Elsewhere) && !l.may_be_saved(r.target)
+    if top.op == .Phi {
+        return if l.mixed_depth(w, top) && !w.has_doubtful_stack(g) { .Mixed } else { .Unclear }
+    }
+    if l.f.as_fixed(r.target) is .Some(at) {
+        return if w.callee_at(at).is_some() && !w.has_doubtful_stack(g) { .Elsewhere } else { .Unclear }
+    }
+    // A function can reuse the original slot and put the saved address back.
+    // Only a push below it, or on a different stack, shows a new destination.
+    let below = top.op == .Frame && top.imm.to_i64() < 0
+    if !below && !(r.is_own && l.incoming_address(l.f.apart(r.top).0)) { return .Unclear }
+    if w.has_doubtful_stack(g) || l.may_be_saved(r.target) { return .Unclear }
+    l.way_of_value(r.target, mut places) ?? .Unclear
+}
+
+/// An argument, or a pointer loaded from outside this frame.
+priv fn Lifter.incoming_address(l: Lifter, id: u32) -> bool {
+    let n = l.f.node(id)
+    if n.op == .Input {
+        if n.imm < SLOTS.to_u64() { return l.convention.int_index(n.imm).is_some() }
+        return l.convention.stack_index(l.slots[n.imm - SLOTS.to_u64()].offset).is_some()
+    }
+    if n.op != .Load { return false }
+    let from = l.f.node(n.a)
+    if from.op == .Frame { l.convention.stack_index(from.imm.to_i64()).is_some() } else { l.f.is_foreign(id) }
+}
+
+/// A shared ret can see the original top on one edge and one pushed word
+/// on another. Padding and saved registers are not evidence of a jump.
+priv fn Lifter.mixed_depth(l: Lifter, w: World, top: ir.Node) -> bool {
+    let phi: view ir.Phi = l.f.phis[top.imm]
+    let bytes = l.convention.bytes()
+    let back = false
+    let pushed = false
+    for k in 0..phi.args.len() {
+        let id = phi.args[k]
+        let a = l.f.node(id)
+        if a.op != .Frame { continue }
+        if a.imm == 0 { back = true; continue }
+        if a.imm.to_i64() != -bytes.to_i64() { continue }
+        let from = l.f.blocks[phi.block].preds[k]
+        let value = if l.slot_for(id, bytes) is .Some((slot, 0)) && !l.slots[slot].in_memory {
+            l.leaves_in(from, SLOTS + slot) ?? ir.NONE
+        } else { l.just_stored(from, id) }
+        if value == ir.NONE { continue }
+        if l.incoming_address(value) || (l.f.as_fixed(value) is .Some(at) && w.callee_at(at).is_some()) { pushed = true }
+    }
+    back && pushed
 }
 
 /// Whether `id` can be a register that the function has saved. If that seems to be on top of the stack at a `ret`, the graph has
@@ -171,6 +224,7 @@ priv fn Lifter.may_be_saved(l: Lifter, id: u32) -> bool {
         let n = l.f.nodes[at]
         if n.op == .Input && l.convention.is_preserved(n.imm) { return true }
         if n.op == .Phi { for a in l.f.phis[n.imm].args { work.push(a) } }
+        if n.op == .Select { work.push(n.b); work.push(n.c) }
         if n.op != .Load || l.f.node(n.a).op != .Frame { continue }
         for b in l.f.blocks { for s in b.stmts { if s is .Store { addr, value } && l.f.resolve(addr) == l.f.resolve(n.a) { work.push(value) } } }
     }
@@ -178,8 +232,8 @@ priv fn Lifter.may_be_saved(l: Lifter, id: u32) -> bool {
 }
 
 /// What this block has stored at `top`, the top of the stack, if nothing but loads came after that. `NONE` if there is no such store.
-pub fn Lifter.just_stored(l: Lifter, top: u32) -> u32 {
-    let stmts: view Vec<ir.Stmt> = l.f.blocks[l.block].stmts
+pub fn Lifter.just_stored(l: Lifter, block: u32, top: u32) -> u32 {
+    let stmts: view Vec<ir.Stmt> = l.f.blocks[block].stmts
     let k = stmts.len()
     while k > 0 {
         k -= 1
@@ -192,7 +246,11 @@ pub fn Lifter.just_stored(l: Lifter, top: u32) -> u32 {
 /// Whether `id` is the address to return to, which is on top of the stack at the start of an x86 function.
 pub fn Lifter.is_way_back(l: Lifter, id: u32) -> bool {
     let n = l.f.node(id)
-    n.op == .Load && l.f.node(n.a).op == .Frame && l.f.node(n.a).imm == 0
+    if n.op != .Load || l.f.node(n.a).op != .Frame || l.f.node(n.a).imm != 0 { return false }
+    // A jump through [rsp] can read a replacement. A pop of the original
+    // address has also advanced the stack past the entry slot.
+    let top = l.f.node(l.leaves_in(l.block, l.convention.stack_pointer) ?? return false)
+    top.op == .Frame && top.imm == l.convention.bytes()
 }
 
 /// Whether `id` may come from the second stack that some ARM64 systems have for the addresses to return to. `x18` leads there, and
