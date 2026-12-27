@@ -280,10 +280,12 @@ priv fn find_modes(mut image: Image, move marks: Marks, attributes: Attributes) 
     s.settle_lone(image)
     s.add_jump_targets(image)
     let divisions = s.divisions(mut image, known)
+    s.soft_helpers(mut image, known)
     image.modes = s.ranges()
     s.join_vfp_patches(mut image)
     image.add_functions([addr for addr in s.starts.keys() if !listed.contains(addr) && !image.in_plt(addr)])
     name_divisions(mut image, divisions, listed)
+    name_soft_floats(mut image)
     for (at, to) in s.jumps { if s.starts.contains(to) { s.calls.push((at, to)) } }
     image.transfers = std.mem.take(mut s.calls)
     image.far_jumps = std.mem.take(mut s.far_jumps)
@@ -292,6 +294,72 @@ priv fn find_modes(mut image: Image, move marks: Marks, attributes: Attributes) 
     for slot in image.relocations.pointers.keys() {
         let to = image.relocations.pointers.get_cloned(slot) ?? 0
         if image.code_address(to) != to { image.relocations.pointers.insert(slot, to - 1) }
+    }
+}
+
+/// Called local fragments are starts until the entire surrounding operation
+/// is known. The first entry need not have a caller: ddiv and the predicates
+/// can be the only operations used by a stripped program.
+priv fn Search.soft_helpers(mut s: Search, mut im: Image, known: Vec<u64>) {
+    if im.format != .Elf || im.big_endian { return }
+    for f in im.functions {
+        // On Thumb-1 the compiler builds the arithmetic in C.
+        if !s.attributes.has_long && s.mark_at(f.addr) == .Thumb { continue }
+        if f.name.starts_with("__") && soft_named(f.name).is_some() { im.uncertain_floats.insert(f.addr) }
+    }
+    let groups: Vec<SoftGroup> = []
+    for area in s.areas {
+        let at = (area.addr + 3) & ~3u64
+        while at + 8 <= area.addr + area.size {
+            let start = at
+            at += 4
+            let offset = area.offset + start - area.addr
+            let first = std.bytes.load_u32_le(im.bytes, offset)
+            let thumb = match first {
+                0xf04fb570 | 0x3cfff04f | 0x0c41ea4f | 0x0240ea4f => true
+                0xe92d4070 | 0xe3e0c000 | 0xe1a0c081 | 0xe1a02080 => false
+                _ => continue
+            }
+            let next = std.bytes.load_u32_le(im.bytes, offset + 4)
+            let possible = match first {
+                0xf04fb570 => next == 0xf44c0cff
+                0xe92d4070 => next == 0xe3a0c0ff
+                0x3cfff04f => next == 0xbf00e006
+                0xe3e0c000 => next == 0xea000002
+                0x0c41ea4f => next == 0x5c6cea7f
+                0xe1a0c081 => next == 0xe1f0cacc
+                0x0240ea4f => next == 0x0341ea4f
+                _ => next == 0xe1a03081
+            }
+            if !possible { continue }
+            if s.starts.get_cloned(start) == .Some(thumb) { im.uncertain_floats.insert(start) }
+            // Verify the mapped bytes, the same ones the lifter and output use.
+            let .Some(code) = im.bytes_at(start) else { continue }
+            let .Some(group) = soft_group(code, start, thumb, first) else { continue }
+            if group.end > area.addr + area.size { continue }
+            let found = group.entries.any { e => s.starts.get_cloned(e.0) == .Some(thumb) }
+            let accepted = found && accepts_soft(s, im, known, group)
+            // A changed predicate can itself invalidate the core by calling
+            // into its middle. It still needs a warning in a stripped file.
+            if group.keep { check_predicates(mut im, group, accepted) }
+            if !accepted { continue }
+            at = (group.end + 3) & ~3u64
+            groups.push(move group)
+        }
+    }
+    // The standalone weak multiply can precede the strong multiply/divide
+    // pair that actually won the link. Give the pair the ABI names first.
+    groups.sort_by { a, b => b.entries.len().cmp(a.entries.len()) }
+    for g in move groups {
+        let .Some(k) = s.area_of(g.start) else { continue }
+        let mode = if g.thumb { Mode.Thumb } else { Mode.Arm }
+        for n in 0..(g.end - g.start) / 2 {
+            let addr = g.start + 2 * n
+            s.areas[k].marks[(addr - s.areas[k].addr) / 2] = mode.code()
+            let _ = s.starts.remove(addr)
+        }
+        for (addr, _, _) in g.entries { s.starts.insert(addr, g.thumb) }
+        install_soft(mut im, move g)
     }
 }
 
@@ -1239,7 +1307,7 @@ priv fn Search.settle_pointers(mut s: Search, image: Image, known: Vec<u64>, wan
         let is_certain = (is_address && (!is_thumb || has_thumb)) || is_known.contains(addr)
         // An odd number need not be an address.
         if is_thumb && !is_known.contains(addr) && s.is_inside_arm(image, addr) { continue }
-        if (is_thumb && is_known.contains(addr)) || s.is_function(image, addr, is_thumb, std.u64.MAX, if is_certain { .Low } else { .High }) { s.begin(addr, is_thumb); s.follow(image) }
+        if (is_thumb && is_known.contains(addr)) || s.is_function(image, addr, is_thumb, std.u64.MAX, if is_certain { .Low } else { .High }, true) { s.begin(addr, is_thumb); s.follow(image) }
     }
 }
 
@@ -1335,14 +1403,14 @@ priv enum Care {
 
 /// Whether the bytes at `addr` are code that leads to a proper end. This only looks, and does not mark
 /// anything.
-priv fn Search.is_function(s: Search, image: Image, addr: u64, is_thumb: bool, end: u64, care: Care) -> bool {
+priv fn Search.is_function(s: Search, image: Image, addr: u64, is_thumb: bool, end: u64, care: Care, pointed_at: bool = false) -> bool {
     let .Some(area) = s.area_of(addr) else { return false }
     let a: view Area = s.areas[area]
     if !is_thumb && addr % 4 != 0 { return false }
     let code = image.bytes[a.offset..a.offset + a.size]
     let mode: Mode = if is_thumb { .Thumb } else { .Arm }
     if care == .High && is_text(code, addr - a.addr) { return false }
-    if is_thumb && care != .Low && s.has_addresses(image, addr) { return false }
+    if is_thumb && care != .Low && s.has_addresses(image, addr, pointed_at) { return false }
     let at = addr
     let it: u8 = 0
     // Where branches lead to that go forward, and the furthest one. The code goes on at least up to there.
@@ -1438,14 +1506,19 @@ priv fn Search.is_function(s: Search, image: Image, addr: u64, is_thumb: bool, e
 }
 
 /// Whether there are constants at `at` that are the addresses of variables or of devices.
-priv fn Search.has_addresses(s: Search, image: Image, at: u64) -> bool {
+priv fn Search.has_addresses(s: Search, image: Image, at: u64, pointed_at: bool) -> bool {
     if at % 4 != 0 || !image.is_program { return false }
     let .Some(bytes) = image.bytes_at(at) else { return false }
     if bytes.len() < 8 { return false }
     let first = wide(bytes, 0)
     let second = wide(bytes, 4)
     let is_first_device = !s.attributes.uses_arm && is_device(first)
-    if is_first_device && first % 4 == 0 { return true }
+    if is_first_device && first % 4 == 0 {
+        // A single wide Thumb instruction can look like a device address.
+        // With an odd pointer to it, let the code prove itself. Two addresses
+        // in a row still count against it, as do known uses as data.
+        if !pointed_at || !s.attributes.has_long || !arm32.is_long((first & 0xffff).to_u32()) || s.data.contains(at) { return true }
+    }
     let is_second_device = !s.attributes.uses_arm && is_device(second)
     // One alone can also be two instructions.
     (is_first_device || image.segment_at(first) is .Some(_)) && (is_second_device || image.segment_at(second) is .Some(_))

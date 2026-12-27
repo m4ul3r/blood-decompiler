@@ -1165,6 +1165,7 @@ priv fn World.keeps_second(w: World, lifted: Lifted) -> bool {
     let seen: Set<u32> = Set.new()
     // An argument of 64 bits can stay where it is.
     let has_any = lifted.used > 1
+    let numbers: Option<Set<u64>> = .None
     while (try work.pop()).ok() is .Some(raw) {
         if raw == ir.NONE { return false }
         let at = f.resolve(raw)
@@ -1178,7 +1179,15 @@ priv fn World.keeps_second(w: World, lifted: Lifted) -> bool {
             _ if lifted.table_entries.contains(at) => return false
             .Input if n.imm == w.convention.high.to_u64() => ()
             .CallExtra if ir.extra_of(n) == .High => {
-                if f.calls[n.call_index()].callee is .Direct(to) && w.signature(to) is .Some(s) && !s.pair { return false }
+                let call: view ir.Call = f.calls[n.call_index()]
+                if call.callee is .Direct(to) && w.signature(to) is .Some(s) && !s.pair { return false }
+                // A number handed on in d0 cannot also supply the high word
+                // of the other branch's result. Keeping that unused r1 would
+                // turn the indirect call into a pair and discard the number.
+                if w.convention.style == .Aapcs32 && call.callee is .Pointer(_) && w.is_unknown_number(f, n.call_index(), mut numbers) {
+                    let users = f.users(f.live())
+                    if !(users[f.resolve(call.node)].any { u => u == ir.NONE || f.nodes[u].op != .CallExtra }) { return false }
+                }
                 has_any = true
             }
             _ => has_any = true
@@ -1635,6 +1644,10 @@ priv struct Candidate {
     /// Floating-point arithmetic made one of the values. Copying memory and clearing it also go
     /// through `xmm0`.
     computed: bool
+    /// The code keeps one of several numbers only to compare it with the next. The greatest of them is found that way.
+    is_running: bool
+    /// Bit operations with the mask of a scalar floating-point comparison picked the value.
+    masked: bool = false
     /// A call returned one of the values, and this function has no use for it.
     passed_on: bool
     /// Some path returns just the low word of a live 64-bit value. An `int` return lets the compiler
@@ -1649,7 +1662,7 @@ priv struct Candidate {
 }
 
 /// A register that holds nothing.
-pub fn Candidate.nothing() -> Candidate { Candidate { kind: .Void, missing: false, is_lost: false, is_unset: false, handed_on: [], ends_empty: false, own: .Void, any_dedicated: false, all_dedicated: true, made: false, is_mixed: false, computed: false, passed_on: false, values: [], found: [] } }
+pub fn Candidate.nothing() -> Candidate { Candidate { kind: .Void, missing: false, is_lost: false, is_unset: false, handed_on: [], ends_empty: false, own: .Void, any_dedicated: false, all_dedicated: true, made: false, is_mixed: false, computed: false, passed_on: false, values: [], found: [], is_running: false } }
 
 /// Whether all values here are also in the register that `other` is about.
 priv fn Candidate.is_among(c: Candidate, other: Candidate) -> bool {
@@ -1694,6 +1707,13 @@ priv fn World.result_kind(w: World, lifted: Lifted, has_callers: bool, int: Cand
         let is_wanted = for v in int.values { if !(f.nodes[v].op == .Call && f.calls[f.nodes[v].imm].callee is .Direct(to) && w.only_calculates(to)) { break false } } else { true }
         if is_wanted { return int.kind }
     }
+    // An argument copied intact into the result register on every path is
+    // not a loop counter. Stores through that copy can also leave a part of
+    // the stored number in xmm0, without the function returning a number.
+    if float.masked && int_fits && !int.missing && !lifted.leaves[FIRST_NUMBER] && int.values.len() == 1 {
+        let n = lifted.f.nodes[int.values[0]]
+        if n.op == .Input && n.imm != w.convention.result.to_u64() && w.convention.int_index(n.imm).is_some() { return int.kind }
+    }
     let int_made = int.made && int.all_dedicated
     let float_made = float.made && float.computed && float.all_dedicated
     if float_made && !int_made && (!float.missing || int.missing) && (lifted.leaves[FIRST_NUMBER] || !lifted.leaves[FIRST_WORD]) { return float.kind }
@@ -1703,10 +1723,16 @@ priv fn World.result_kind(w: World, lifted: Lifted, has_callers: bool, int: Cand
     // The other way round, a number that something has looked at is only left over.
     if w.convention.is_o32() && lifted.leaves[FIRST_WORD] && !lifted.leaves[FIRST_NUMBER] && int.kind != .Void && !float.passed_on { return int.kind }
     if int_fits && lifted.leaves[FIRST_WORD] { return int.kind }
-    if lifted.leaves[FIRST_NUMBER] { return float.kind }
+    if lifted.leaves[FIRST_NUMBER] {
+        // A call can leave its number on the path that skips a loop. If
+        // every such number has another use, a word computed just for the
+        // return (such as the iteration count) is stronger evidence.
+        if int_fits && int_made && !int.missing && !lifted.puts_number && !float.any_dedicated { return int.kind }
+        return float.kind
+    }
     if int_fits && lifted.may_leave[FIRST_WORD] { return int.kind }
-    // Nobody calculates a number for nothing, while all that is in the other register has a use before.
-    if float.made && float.computed && !float.missing && !int.any_dedicated { return float.kind }
+    // Nobody calculates or chooses a number for nothing, while all that is in the other register has a use before.
+    if (float.made || float.is_running) && !float.missing && !int.any_dedicated { return float.kind }
     if !int_fits { return float.kind }
     // Other registers get something on the way to such a call, but not on all paths.
     if float.passed_on && int.missing && !int.made { return float.kind }
@@ -1814,30 +1840,68 @@ priv fn World.uses_floats(w: World, lifted: Lifted) -> bool {
 @derive(Copy, Eq)
 pub enum Evidence { For, Neither, Against }
 
-/// Whether the way a value was made shows that it is a floating-point number.
-priv fn float_evidence(f: ir.Func, id: u32, depth: u64) -> Evidence {
-    let n = f.node(id)
-    if n.makes_number() || n.op == .CallExtra { return .For }
-    match n.op {
-        // What is on the stack can be either.
-        .Input => if n.imm >= XMM_LOW.to_u64() && n.imm < (if f.word == 32 { X87 } else { XMM_HIGH }).to_u64() { .For } else if n.imm >= SLOTS.to_u64() { .Neither } else { .Against }
-        .FloatWord => .For
-        .Load | .Unknown | .Const | .Address | .Undef | .Phi => .Neither
-        // Signs are changed, cleared and copied with bit operations.
-        .And | .Or | .Xor | .Not | .Zext | .Trunc | .Insert if depth < 6 => {
-            let sum: Evidence = .Neither
-            for a in [n.a, n.b] {
-                if a == ir.NONE { continue }
-                match float_evidence(f, a, depth + 1) {
-                    .Against => return .Against
-                    .For => sum = .For
-                    .Neither => ()
-                }
-            }
-            sum
+/// Whether the way a value was made shows that it is a floating-point number,
+/// and the width of a scalar comparison mask used to select it.
+priv fn float_evidence(f: ir.Func, id: u32, mut mask: u8) -> Evidence {
+    let sum: Evidence = .Neither
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [id]
+    while (try work.pop()).ok() is .Some(raw) {
+        if raw == ir.NONE { continue }
+        let at = f.resolve(raw)
+        let n = f.nodes[at]
+        if n.makes_number() || n.op == .CallExtra { sum = .For; continue }
+        match n.op {
+            // What is on the stack can be either.
+            .Input => if n.imm >= XMM_LOW.to_u64() && n.imm < (if f.word == 32 { X87 } else { XMM_HIGH }).to_u64() { sum = .For } else if n.imm < SLOTS.to_u64() { return .Against }
+            .FloatWord => sum = .For
+            .Load | .Unknown | .Const | .Address | .Undef | .Phi => ()
+            // cmpss writes only the low 32 bits. The rest of the register
+            // comes from before the comparison, not from a double.
+            .Insert if n.imm == 0 && f.node(n.b).op == .Sext && compares_numbers(f, f.node(n.b).a) => mask = std.num.max(mask, f.node(n.b).bits)
+            .Sext if compares_numbers(f, n.a) => mask = std.num.max(mask, n.bits)
+            // Signs are changed, cleared and copied with bit operations. The greater of two numbers is one of them.
+            .And | .Or | .Xor | .Not | .Zext | .Trunc | .Insert => if seen.insert(at) { work.push(n.a); work.push(n.b) }
+            .Select => if seen.insert(at) { work.push(n.b); work.push(n.c) }
+            _ => return .Against
         }
-        _ => .Against
     }
+    sum
+}
+
+/// Whether `id` says how two floating-point numbers compare.
+priv fn compares_numbers(f: ir.Func, id: u32) -> bool {
+    let n = f.node(id)
+    match n.op {
+        .Flt | .Fle | .Feq | .Funordered => true
+        .LogicalNot => compares_numbers(f, n.a)
+        .LogicalOr => compares_numbers(f, n.a) && compares_numbers(f, n.b)
+        _ => false
+    }
+}
+
+/// Whether all that the function does with `id`, where several numbers meet, is to find the next one, by comparing them.
+priv fn is_only_for_next(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
+    let any = false
+    let again = false
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [id]
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        for u in users[at] {
+            if u == ir.NONE { continue }
+            if u == id { again = true; continue }
+            if compares_numbers(f, u) { any = true; continue }
+            let n = f.nodes[u]
+            match n.op {
+                .Phi | .Zext | .Trunc => work.push(u)
+                _ => return false
+            }
+        }
+    }
+    if !any || !again { return false }
+    for b in f.blocks { for s in b.stmts { if s is .Store { value, .. } && seen.contains(f.resolve(value)) { return false } } }
+    true
 }
 
 /// Whether the 32 bits of `id` are a number with a sign. What a logical shift or a division without a sign makes is none, and
@@ -1945,6 +2009,10 @@ priv fn World.candidate_beside(w: World, lifted: Lifted, from: Carrier, dead: Ma
         // Look at each value that reaches a return, not at where they meet. On 32-bit ARM, a small number only fills half of
         // the register.
         let inner = if n.op == .Zext { f.resolve(n.a) } else if is_float && n.op == .Insert && n.imm == 0 { f.resolve(n.b) } else { id }
+        if is_float && !c.is_running && f.nodes[inner].op == .Phi {
+            if users.len() == 0 { users = f.users(f.live()) }
+            c.is_running = is_only_for_next(f, users, inner)
+        }
         if f.nodes[inner].op == .Phi {
             for a in f.phis[f.nodes[inner].imm].args { work.push(a) }
             continue
@@ -1991,11 +2059,16 @@ priv fn World.candidate_beside(w: World, lifted: Lifted, from: Carrier, dead: Ma
         // Nothing on the stack of this function is left when it returns.
         if lifted.popped.contains(at) || op == .Canary || op == .Frame { c.missing = true; c.is_lost = true; c.is_unset = true; continue }
         if is_float {
-            match float_evidence(f, at, 0) {
+            let mask: u8 = 0
+            match float_evidence(f, at, mut mask) {
                 .For => c.computed = true
                 .Neither => ()
                 // Integer arithmetic on vectors is no result, unless that is all it can be there for.
                 .Against => if !lifted.leaves[FIRST_NUMBER] { c.missing = true; continue }
+            }
+            if mask != 0 {
+                c.masked = true
+                if mask == 32 && kind == .Double && !f.fills_halves(n) { kind = .Float }
             }
         }
         // Zero is the same in every width, and nothing shows how wide an argument is that was not cut, or what an unknown
@@ -2379,14 +2452,16 @@ priv fn World.bits_from_operands(w: World, f: ir.Func, id: u32, is_spare: bool, 
         .Zext => bits_of(f, n.a, mut known, mut missing) | ~ir.mask(f.node(n.a).bits)
         // This also stands for a shift, which makes room for bits that are zero.
         .Mul if is_spare && f.as_const(n.b) is .Some(_) && !f.is_const(n.b, 0) => {
+            if f.nodes[f.unwidened(n.a)].op == .CallExtra { return all }
             let zeros = f.node(n.b).imm.trailing_zeros()
             (low_run(bits_of(f, n.a, mut known, mut missing)) << zeros) | ((1u64 << zeros) - 1)
         }
         // The low bits of these depend only on the operands' low bits.
         .Add | .Sub | .Mul if is_spare => {
             let m = all
-            // Computing with another result of a call gives it a meaning.
-            for a in f.operands(id) { if f.nodes[a].op != .CallExtra { m &= bits_of(f, a, mut known, mut missing) } }
+            // Computing with a call result gives it meaning, even if only
+            // the low part of the register holds it, as for a float in xmm0.
+            for a in f.operands(id) { if f.nodes[f.unwidened(a)].op != .CallExtra { m &= bits_of(f, a, mut known, mut missing) } }
             low_run(m)
         }
         .Shl | .Neg if is_spare => low_run(bits_of(f, n.a, mut known, mut missing))
@@ -2412,7 +2487,7 @@ priv fn World.bits_from_operands(w: World, f: ir.Func, id: u32, is_spare: bool, 
             (base & ~part) | (new & part)
         }
         _ if !is_spare => all
-        .And | .Or | .Xor if f.node(n.a).op == .CallExtra || f.node(n.b).op == .CallExtra => all
+        .And | .Or | .Xor if f.nodes[f.unwidened(n.a)].op == .CallExtra || f.nodes[f.unwidened(n.b)].op == .CallExtra => all
         .And | .Or | .Xor => {
             let a = bits_of(f, n.a, mut known, mut missing)
             let b = bits_of(f, n.b, mut known, mut missing)
@@ -2426,7 +2501,7 @@ priv fn World.bits_from_operands(w: World, f: ir.Func, id: u32, is_spare: bool, 
         }
         _ => {
             let m = all
-            for a in f.operands(id) { if f.nodes[a].op != .CallExtra && (bits_of(f, a, mut known, mut missing) & ir.mask(f.nodes[a].bits)) != ir.mask(f.nodes[a].bits) { m = 0 } }
+            for a in f.operands(id) { if f.nodes[f.unwidened(a)].op != .CallExtra && (bits_of(f, a, mut known, mut missing) & ir.mask(f.nodes[a].bits)) != ir.mask(f.nodes[a].bits) { m = 0 } }
             m
         }
     }
