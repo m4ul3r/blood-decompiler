@@ -129,3 +129,22 @@ double numbers_named3(int a, int b) { double x = a & 7, y = b & 15; return after
 double numbers_hands(int a, int b) { double x = a, y = b; return hands_list(3, x, y, x - y) + first_then_list(4, x, y, x - y, x + y) + hands_list(10, x, y, 1., 2., 3., 4., 5., 6., x, y); }
 //@ f64 numbers_both i32 i32
 double numbers_both(int a, int b) { double x = a, y = b; return numbers_and_words(3, x, a, y, b, x - y, 7) + after_words(a & 3, 2, 3, 4, b & 7, 3, x, y, x + y) + biggest_number(4, x, y, x - y, x + y); }
+
+// These go to the stack as a whole once fewer registers for numbers are left than they have. Nothing says what the callee takes.
+struct four_numbers { double a, b, c, d; };
+struct two_numbers { double a, b; };
+KEEP double takes_numbers(double a, double b, double c, double d, double e, double f, struct four_numbers s) { return a + b * 2 + c * 3 + d * 5 + e * 7 + f * 9 + s.a * 11 + s.b * 13 + s.c * 17 + s.d * 19; }
+KEEP double takes_pair(int n, double a, double b, double c, double d, double e, double f, double g, struct two_numbers s, int m) { return n + a + b * 2 + c * 3 + d * 5 + e * 7 + f * 9 + g * 11 + s.a * 13 + s.b * 17 + m * 19; }
+KEEP double (*volatile to_numbers)(double, double, double, double, double, double, struct four_numbers) = takes_numbers;
+KEEP double (*volatile to_pair)(int, double, double, double, double, double, double, double, struct two_numbers, int) = takes_pair;
+//@ f64 pass_numbers i32 i32
+KEEP double pass_numbers(int x, int y) { struct four_numbers s = {x, y, 1.5, x}; return to_numbers(x, y, 2.5, x, y, 3.5, s); }
+//@ f64 pass_pair i32 i32
+KEEP double pass_pair(int x, int y) { struct two_numbers s = {y, 1.5}; return to_pair(x, y, 2.5, x, y, 3.5, x, 4.5, s, y); }
+
+// GCC copies this to the stack through a register if it does not optimize.
+struct __attribute__((aligned(16))) three_words { long a, b, c; };
+KEEP long takes_aligned(int n, struct three_words s) { return s.a * 100 + s.b * 10 + s.c + n; }
+KEEP long (*volatile to_aligned)(int, struct three_words) = takes_aligned;
+//@ i64 pass_aligned i64 i32
+KEEP long pass_aligned(long x, int n) { struct three_words s = {x, 5, n}; return to_aligned(n, s) + 1; }
