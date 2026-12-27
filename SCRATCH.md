@@ -114,15 +114,16 @@ tools/check_types.py OLD NEW [PROGRAM...]                     # types against de
 
 For ARM32 hard-float tests use `gcc-arm-linux-gnueabihf` and `qemu-arm`.
 The differential runner executes only your trusted source fixtures and their
-rebuilt versions, comparing return bits and buffer contents. Use fixed-width
-types in the `//@` descriptions: `long` is 32 bits on ARM32.
+rebuilt versions, comparing return bits and buffer contents. In the `//@` descriptions, use `long` and
+`ulong` for a `long`, which has 32 bits here, and types of a fixed width for the rest. The usual builds are
+Thumb and ARM code from GCC and Clang. The text is compiled for the instruction set of the original, because
+the lowest bit of a function's address depends on that.
 
 ```sh
-tools/roundtrip.py --arch arm32 --builds 'gcc -O2 -mthumb,gcc -O2 -marm' target/bloodcomp tests/arm32.c
+tools/roundtrip.py --arch arm32 target/bloodcomp tests/*.c
 ```
 
-For i386, with `gcc-multilib`. The files of `tests/` with an `__int128` do not compile there, and what a `long` returns or takes
-has 32 bits, so a description that says `i64` is wrong for it:
+For i386, with `gcc-multilib`:
 
 ```sh
 tools/roundtrip.py --arch i386 target/bloodcomp tests/i386.c tests/fields.c tests/flags.c
@@ -534,6 +535,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   describe, `elf/outline` makes some up from the segments and the dynamic table, before anything else reads the file. What
   the relocations show, `.got` and `.plt`, it adds after those. Nothing else has to know. The names of sections are what
   readers go by, so what is made up has the usual ones.
+- On ARM, up to four numbers come back in registers. Of a function that nothing is known about, only what the code does with
+  them after the call shows how many (`World.find_numbers`): it calculates with one, stores it, or puts it somewhere else and
+  back. That another call could find it, or that it is still there at the end, says nothing, and neither does any of them if the
+  code uses the word that the call returned.
 - What is in `xmm0` or `v0` when a function returns only counts as its result if somebody has put it there (`World.can_fill_vector`):
   the function on some way, a caller that gives it a number, or something unknown that it calls on every way. That a caller reads the
   register is not enough. In Linux 5.15, one function reads `xmm0` after `kernel_fpu_begin`, on a way that never happens, and what
@@ -577,6 +582,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Outgoing.fresh`). One call that finds nothing at all, also not in the words behind the first one, shows that there are none (`World.wordless`): `_errno` is often called
   between the arguments of another function. What a call only seems to take that way must not count as a use of the place
   (`Lifter.touched`), or the call that it is for loses it.
+- On i386, a word on the stack without a value is padding of a structure if one with a value comes behind it for the same call
+  (`Lifter.is_unset_part`). A register that is only pushed to move the stack pointer has no value either: `only_room` has those. A word that
+  is not even written still ends the arguments. At `-O0`, a variable that nothing reads can lie behind such a hole, and would become one.
 - The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
   A program can have an `err`, an `error` or an `exit` of its own, so the code decides for a function of the image,
   also for those of the C library in a program that is linked statically. Names that C reserves (`__stack_chk_fail`,
@@ -824,6 +832,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the callers show (`World.note_arguments`), if they set a later one. That one has to be for the call: GCC knows which
   registers a function in the same file leaves alone, and keeps its own values there. If the caller reads such a register again
   before it writes it, it says nothing (`ir.Call.keeps`).
+- It does not set its place on the stack either, and an argument of an earlier call can still be there. So the bits of
+  `Signature.ignored` go on after the registers with the words on the stack, and `Lifter.is_leftover` passes 0 for such a word if
+  nothing was stored there for the call. A load would take the store away from the earlier call. A word counts as
+  used if some pointer of the callee can lead there (`stack_uses`), also by an index. Under O32, the bits count from the first word behind the
+  numbers in registers of their own (`Taken.leading`).
 - A function that only jumps to one with a list hands on the stack it was called with, and nothing in it shows how much. So
   `lift/list_reads.blood` goes through the callee with the numbers that the jump leaves in the registers and counts what it
   reads above the stack pointer. Numbers count as known only if nothing else can change them: constants, constant memory, and
