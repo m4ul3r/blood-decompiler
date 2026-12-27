@@ -267,6 +267,77 @@ priv fn World.index_at(w: World, t: JumpTable, place: u64) -> Option<i64> {
     if distance % t.step != 0 || distance / t.step >= MOST_ENTRIES { .None } else { .Some((distance / t.step).to_i64()) }
 }
 
+/// Where the table starts that the jump at the end of `from` reads, if it is in the code for 32-bit ARM, between the jump and the
+/// cases. Its entries are counted from `base`.
+priv fn table_in_code(from: cfg.Block, base: u64) -> Option<u64> {
+    let .Some(code) = from.arm32_code() else { return .None }
+    if base == 0 || code.is_empty() { return .None }
+    let count = code.len() - 1
+    let jump = code[count]
+    if jump.class != .TableBranch {
+        // Clang counts from the start of the table.
+        return if base == jump.end() || base == (jump.end() + 3) & ~3u64 { .Some(base) } else { .None }
+    }
+    if base != jump.distances().start { return .None }
+    if jump.rn() == arm32.PC { return .Some(base) }
+    // There can be constants in front of it. Then a register has its address: add r3, pc, #44; tbh [r3, r0, lsl #1].
+    while count > 0 {
+        count -= 1
+        let i = code[count]
+        if (i.written() >> jump.rn()) & 1 == 0 { continue }
+        if (i.class != .DataImmediate && i.class != .WideAdd) || i.is_conditional() { return .None }
+        let d = i.data()
+        let at = (i.pc() & ~3u64) + (if d.operand is .Immediate { value, .. } { value.to_u64() } else { return .None })
+        return if d.op == .Add && d.rn == arm32.PC && at >= jump.end() { .Some(at) } else { .None }
+    }
+    .None
+}
+
+/// Which numbers have an entry in `t`, if it is in the code of `g` between the jump at the end of `from` and the cases. Then it ends
+/// where the first of them starts, or the constants in front of that, and there is nothing in front of the table. An entry that
+/// leads into it only fills it up to where an instruction can start. One that leads to another function may be something else.
+priv fn World.inline_entries(w: World, g: cfg.Graph, t: JumpTable, from: cfg.Block) -> Option<(Range, bool)> {
+    if t.code || t.index == ir.NONE || t.step != t.width.to_u64() { return .None }
+    let start = table_in_code(from, t.base)?
+    // What the code takes from the index is in the address of the table.
+    let distance = ir.signed(start.wrapping_sub(t.at), 32)
+    if distance % t.step.to_i64() != 0 { return .None }
+    let low = distance / t.step.to_i64()
+    let constants = constants_of(g)
+    let end = if w.image.function_at(g.entry) is .Some(f) { f.addr + f.size } else { NO_CODE }
+    let first = std.u64.MAX
+    for k in low..low + MOST_ENTRIES.to_i64() {
+        let place = w.entry_place(t, k)
+        let to = if place >= first || constants.contains(place) { place } else { w.entry_of(t, k)? }
+        // What fills up the last word of a table of bytes seems to lead right behind the jump. With constants in front of the table, that
+        // is not in it.
+        if to == t.base || (to >= start && to <= place) { return if k > low { .Some((Range { low, high: k }, true)) } else { .None } }
+        // Some other way leads to the code here, so the table is over: the block behind it does not have to be one of its cases. If
+        // that way is a mistake, some are missing, so this is a guess.
+        if k > low && g.index.contains(place) { return .Some((Range { low, high: k }, false)) }
+        // Numbers that cannot occur lead to where the function ends, or to its constants.
+        if !same_function(w, g.entry, to) && to != end && !w.is_constant(constants, to) { return .None }
+        if to > place && to < first { first = to }
+    }
+    .None
+}
+
+/// Where the instructions of `g` for 32-bit ARM load constants from, which are behind the code.
+priv fn constants_of(g: cfg.Graph) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for b in g.blocks {
+        let .Some(code) = b.arm32_code() else { continue }
+        for i in code { if (i.class == .LoadLiteral || i.class == .FloatLoadStore) && i.target() is .Some(at) { out.insert(at) } }
+    }
+    out
+}
+
+/// Whether `to` is one of the `constants`, or two bytes in front of one that only fill the space up to a multiple of 4.
+priv fn World.is_constant(w: World, constants: Set<u64>, to: u64) -> bool {
+    if to % 4 != 2 { return constants.contains(to) }
+    constants.contains(to + 2) && w.listed(to, 16) is .Some(word) && (word == 0xbf00 || word == 0x46c0 || word == 0)
+}
+
 /// Whether there is an instruction at `to`.
 priv fn World.starts_insn(w: World, to: u64) -> bool {
     if !w.image.is_code(to) { return false }
@@ -1203,6 +1274,7 @@ priv fn World.read_table(w: World, g: cfg.Graph, spans: Vec<Span>, from: cfg.Blo
     // Nothing shows where code stops being a table.
     if table.code && range.is_none() { return targets }
     let end = if w.image.function_at(g.entry) is .Some(f) { f.addr + f.size } else { NO_CODE }
+    let constants = if w.image.machine == .Arm32 && table.base != 0 { constants_of(g) } else { Set.new() }
     // The addresses that other functions use, by where those functions start.
     let used: Map<u64, Set<u64>> = Map.new()
     // A table of functions belongs to a call. Not if its entries are distances and something limits the
@@ -1221,8 +1293,8 @@ priv fn World.read_table(w: World, g: cfg.Graph, spans: Vec<Span>, from: cfg.Blo
             targets.push(to)
             continue
         }
-        // Compilers send an index that cannot occur to where the function ends.
-        if to == end && table.base != 0 { targets.push(NO_CODE); continue }
+        // Compilers send an index that cannot occur to where the function ends, or on ARM to where its constants are.
+        if table.base != 0 && (to == end || w.is_constant(constants, to)) { targets.push(NO_CODE); continue }
         if !w.image.is_code(to) { break }
         if !is_case && to != g.entry && w.image.function_at(to) is .Some(other) && other.addr == to && !other.is_part && !w.enters(g, table, r, other) { break }
         let is_outside = !same_function(w, g.entry, to) && !w.shares(g, to)
@@ -1383,6 +1455,11 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
         let checked = false
         if table is .Some(t) {
             range = if ways.len() > 0 { range_on_ways(f, t, ways, mut checked) } else { range_of(f, t, b.to_u32(), mut checked) }
+            if !checked && w.inline_entries(g, t, g.blocks[b - 1]) is .Some((most, is_certain)) {
+                range = .Some(if range is .Some(r) { most.narrowed(r) } else { most })
+                checked = is_certain
+                if !is_certain { j.doubted_tables.insert(g.blocks[b - 1].last_addr()) }
+            }
             if range is .Some(r) && r.low < 0 && r.high > 0 {
                 // No check says so, but there is no code to go to below the table.
                 if !(w.entry_of(t, r.low) is .Some(to) && w.image.is_code(to)) { range = .Some(Range { low: 0, high: r.high }) }

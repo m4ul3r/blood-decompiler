@@ -114,15 +114,16 @@ tools/check_types.py OLD NEW [PROGRAM...]                     # types against de
 
 For ARM32 hard-float tests use `gcc-arm-linux-gnueabihf` and `qemu-arm`.
 The differential runner executes only your trusted source fixtures and their
-rebuilt versions, comparing return bits and buffer contents. Use fixed-width
-types in the `//@` descriptions: `long` is 32 bits on ARM32.
+rebuilt versions, comparing return bits and buffer contents. In the `//@` descriptions, use `long` and
+`ulong` for a `long`, which has 32 bits here, and types of a fixed width for the rest. The usual builds are
+Thumb and ARM code from GCC and Clang. The text is compiled for the instruction set of the original, because
+the lowest bit of a function's address depends on that.
 
 ```sh
-tools/roundtrip.py --arch arm32 --builds 'gcc -O2 -mthumb,gcc -O2 -marm' target/bloodcomp tests/arm32.c
+tools/roundtrip.py --arch arm32 target/bloodcomp tests/*.c
 ```
 
-For i386, with `gcc-multilib`. The files of `tests/` with an `__int128` do not compile there, and what a `long` returns or takes
-has 32 bits, so a description that says `i64` is wrong for it:
+For i386, with `gcc-multilib`:
 
 ```sh
 tools/roundtrip.py --arch i386 target/bloodcomp tests/i386.c tests/fields.c tests/flags.c

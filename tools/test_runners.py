@@ -186,6 +186,34 @@ double around(double a) {
         found = self.outcomes("x86-64", known, self.REBUILT.replace("*(volatile int32_t *)&x = x * 3;", 'register int32_t r __asm__("eax") = x * 3; __asm__ volatile("" :: "r"(r));'))
         self.assertEqual((found["word"], found["nothing"], found["half"]), ("lost", "same", "WRONG"))
 
+    def test_known_faults(self):
+        original = "//@ i32 right i32\nint right(int a) { return a; }\n//@ i32 wrong i32\nint wrong(int a) { return a; }\n"
+        rebuilt = "int right(int a) { return a; }\nint wrong(int a) { return a + 1; }\n"
+        for builds, expected in (("gcc -O1", "known"), ("gcc -O2", "WRONG")):
+            found = self.outcomes("x86-64", f"//@wrong wrong x86-64 {builds}\n" + original, rebuilt)
+            self.assertEqual(found, {"right": "same", "wrong": expected})
+
+    def test_a_long_is_as_wide_as_an_address(self):
+        source = """//@ long sums long ulong* i64
+#ifdef __SIZEOF_INT128__
+//@ u64 wide u64
+#endif
+//@ u64 other u64
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "long.c"
+            path.write_text(source)
+            wide, narrow = (roundtrip.read_specs(str(path), arch) for arch in ("arm64", "arm32"))
+        self.assertEqual(wide[0], [("sums", "i64", ["i64", "u64*", "i64"]), ("wide", "u64", ["u64"]), ("other", "u64", ["u64"])])
+        self.assertEqual(narrow[0], [("sums", "i32", ["i32", "u32*", "i64"]), ("other", "u64", ["u64"])])
+        self.assertEqual(narrow[2], ["wide"])
+
+    def test_the_text_is_built_for_the_same_instruction_set(self):
+        target = roundtrip.TARGETS["arm32"]()
+        for build, mode in (("gcc -O2", "-mthumb"), ("gcc -O2 -marm", "-marm"), ("clang -O2", "-marm"), ("clang -O2 -mthumb", "-mthumb")):
+            target.rebuild_like(build)
+            self.assertEqual(target.mode, [mode])
+
 
 class FragmentBindingTests(unittest.TestCase):
     def check_binding(self, target):

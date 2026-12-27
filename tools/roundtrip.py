@@ -12,7 +12,7 @@ A result that the text of a function does not return is WRONG too, although it m
 see forget_registers.c.
 
 With `--arch arm32` or `--arch arm64`, cross compilers build the two libraries, and arm_runner.c calls
-them under qemu-arm (hard float) or qemu-aarch64. `--arch i386` does the same with `-m32`, without an emulator.
+them under qemu-arm (hard float) or qemu-aarch64. For 32-bit ARM, the usual builds have both Thumb and ARM code. `--arch i386` does the same with `-m32`, without an emulator.
 For MIPS32 O32 use `--arch mips` (big endian) or `--arch mipsel` (little endian). Both run `//@only mips`
 tests, including comparisons of integer overflow exceptions and the memory written before them. Install
 qemu-user, gcc-{mips,mipsel}-linux-gnu and libc6-dev-{mips,mipsel}-cross; add Clang for clang builds.
@@ -41,6 +41,8 @@ from pathlib import Path
 
 # Newer systems pack the relocations of their files, which most of these do not.
 BUILDS = ["gcc -O0", "gcc -O1", "gcc -O2", "gcc -O3 -Wl,-z,pack-relative-relocs", "gcc -Os", "clang -O0", "clang -O1", "clang -O2", "clang -O3", "clang -Os"]
+# GCC for 32-bit ARM makes Thumb code unless it is told otherwise, and Clang makes ARM code.
+ARM_BUILDS = [*(f"gcc -O{level} -mthumb" for level in "0123s"), *(f"gcc -O{level} -marm" for level in "02s"), *(f"clang -O{level}" for level in "0123s"), "clang -O2 -mthumb"]
 SCALARS = {
     "i8": ctypes.c_int8, "i16": ctypes.c_int16, "i32": ctypes.c_int32, "i64": ctypes.c_int64,
     "u8": ctypes.c_uint8, "u16": ctypes.c_uint16, "u32": ctypes.c_uint32, "u64": ctypes.c_uint64,
@@ -69,20 +71,30 @@ def read_specs(source, arch):
     """The functions to test, those of them that belong in a library of their own (see `Interfaces`), and the
     names of those that exist on another architecture only. A line `//@only x86-64` or `//@outside` speaks for
     all functions after it. Last come the lines `//@lost NAME ARCH BUILDS`: a function whose decompiled version is
-    known to lose its result, or a part of it, in the builds that match this regular expression."""
-    specs, outside, elsewhere, lost, only, is_outside = [], [], [], [], arch, False
+    known to lose its result, or a part of it, in the builds that match this regular expression. `//@wrong` has the
+    same form and names faults of other kinds.
+
+    `long` and `ulong` have as many bits as an address. Functions between `#ifdef __SIZEOF_INT128__` and `#endif` are
+    for 64 bits only."""
+    specs, outside, elsewhere, lost, only, is_outside, is_wide = [], [], [], [], arch, False, False
+    bits = 64 if arch in ("x86-64", "arm64") else 32
     with open(source) as lines:
         for line in lines:
             if line.strip() == "//@outside":
                 is_outside = True
+            elif line.startswith("#ifdef __SIZEOF_INT128__"):
+                is_wide = True
+            elif line.startswith("#endif"):
+                is_wide = False
             elif line.startswith("//@"):
                 result, name, *args = line[3:].split()
                 if result == "only":
                     only = name
-                elif result == "lost":
+                elif result in ("lost", "wrong"):
                     if args[0] == arch:
-                        lost.append((name, " ".join(args[1:])))
-                elif only == arch or (only == "mips" and arch == "mipsel"):
+                        lost.append((result, name, " ".join(args[1:])))
+                elif (only == arch or (only == "mips" and arch == "mipsel")) and (bits == 64 or not is_wide):
+                    result, *args = [re.sub(r"^(u?)long\b", lambda m: f"{m[1] or 'i'}{bits}", kind) for kind in (result, *args)]
                     (outside if is_outside else specs).append((name, result, args))
                 else:
                     elsewhere.append(name)
@@ -520,6 +532,12 @@ class Target:
     rebuild = "gcc"
     # What Clang calls a number of 128 bits.
     float128 = "__float128"
+    builds = BUILDS
+    # Options that decompiled code needs to be the same kind of code as the original.
+    mode = []
+
+    def rebuild_like(self, build):
+        """Makes `rebuilder` use the instruction set of `build`."""
 
     def prepare(self, pool, work, specs, trials):
         """Compiles what every rebuilt library gets. It ends each function."""
@@ -534,7 +552,7 @@ class Target:
         check of the stack leaves a zero in the register for words."""
         name = name or self.rebuild
         forget = [self.hooks, "-finstrument-functions", "-fno-stack-protector", *(["-fno-tree-ter"] if name == "gcc" else [])]
-        return [*self.compiler(name), "-O1", *self.flags, *(forget if forgets else [])]
+        return [*self.compiler(name), "-O1", *self.mode, *self.flags, *(forget if forgets else [])]
 
 
 class Native(Target):
@@ -725,6 +743,21 @@ class Arm(Target):
         return describe_difference(name, args, unpack_result(result, details[1]), unpack_result(result, details[2]), details[3] == "0")
 
 
+class Arm32(Arm):
+    """32-bit ARM has two instruction sets. The lowest bit of a function's address says which one it uses, and a program
+    can see that."""
+
+    builds = ARM_BUILDS
+
+    def __init__(self):
+        super().__init__("arm-linux-gnueabihf", "qemu-arm", (32, 40))
+
+    def rebuild_like(self, build):
+        compiler, *flags = build.split()
+        chosen = [flag for flag in flags if flag in ("-marm", "-mthumb")]
+        self.mode = chosen[-1:] or ["-marm" if compiler == "clang" else "-mthumb"]
+
+
 class Mips(Arm):
     """Classic MIPS32 hard-float O32. The ELF machine number is the same for both byte orders."""
 
@@ -749,8 +782,7 @@ class Mips(Arm):
 
 
 class I386(Arm):
-    """The same runner for i386, where all arguments are on the stack. It needs a compiler that knows `-m32`, and
-    sources with types of a fixed width, because `long` has 32 bits."""
+    """The same runner for i386, where all arguments are on the stack. It needs a compiler that knows `-m32`."""
 
     def __init__(self):
         super().__init__("i386", None, (32, 3))
@@ -903,6 +935,7 @@ def check_build(target, tool, source, specs, outside, lost, build, trials, work,
         flags.append("-ffp-contract=off")
     command = [*target.compiler(compiler), *flags, "-shared", "-fPIC", "-fwrapv", "-fno-builtin", "-Wl,-Bsymbolic", "-w", "-o", original_path, source, *libraries]
     compile_original(target, command, original_path, build)
+    target.rebuild_like(build)
     try:
         unit = replacement(tool, source) if tool_is_source else decompile(tool, original_path)
         lines, spans = unit.splitlines(), split_functions(unit)
@@ -918,7 +951,8 @@ def check_build(target, tool, source, specs, outside, lost, build, trials, work,
             messages.update(more)
             tally.update(counts)
         # Functions that are known to lose their result are excused if nothing else is wrong.
-        lost = {name for name, builds in lost if re.fullmatch(builds, build)}
+        known = {name for kind, name, builds in lost if kind == "wrong" and re.fullmatch(builds, build)}
+        lost = {name for kind, name, builds in lost if kind == "lost" and re.fullmatch(builds, build)}
         excused, wrong = set(), [spec for spec in [*specs, *outside] if spec[0] in lost and messages.get(spec[0])]
         if wrong:
             kept_path = f"{rebuilt_path[:-3]}_kept.so"
@@ -955,6 +989,10 @@ def check_build(target, tool, source, specs, outside, lost, build, trials, work,
             tally["lost"] += 1
             if show_partial:
                 failures.append(f"{label} known to lose its result: {message}")
+        elif spec[0] in known:
+            tally["known"] += 1
+            if show_partial:
+                failures.append(f"{label} known to be wrong: {message}")
         else:
             tally["WRONG"] += 1
             failures.append(f"{label} {message}")
@@ -962,6 +1000,9 @@ def check_build(target, tool, source, specs, outside, lost, build, trials, work,
         if spec[0] in lost and outcomes[spec[0]][0] in ("same", "partial"):
             tally["found"] += 1
             failures.append(f"{label} no longer loses its result: {spec[0]}. Its line //@lost can go, or name fewer builds")
+        if spec[0] in known and outcomes[spec[0]][0] in ("same", "partial"):
+            # No failure: what is not there can be right by chance.
+            failures.append(f"{label} no longer wrong: {spec[0]}. Its line //@wrong can go, or name fewer builds")
     return tally, failures, dict(build=build, source=source, command=command, functions=outcomes)
 
 
@@ -1076,6 +1117,7 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
     prefix = os.path.join(work, f"{os.path.basename(source)[:-2]}-{build.replace(' ', '')}")
     original_path = prefix + ".so"
     command = build_readable(target, source, build, original_path)
+    target.rebuild_like(build)
     tally, failures, outcomes, _ = compare_readable(target, tool, original_path, specs, trials, prefix, label, show_partial)
     return tally, failures, dict(build=build, source=source, command=command, functions=outcomes)
 
@@ -1164,7 +1206,7 @@ def compare_readable(target, tool, original_path, specs, trials, prefix, label, 
 
 TARGETS = {
     "x86-64": Native,
-    "arm32": lambda: Arm("arm-linux-gnueabihf", "qemu-arm", (32, 40)),
+    "arm32": Arm32,
     "arm64": lambda: Arm("aarch64-linux-gnu", "qemu-aarch64", (64, 183)),
     "i386": I386,
     "mips": lambda: Mips("mips"),
@@ -1196,7 +1238,7 @@ def main():
         parser.error("--rebuild needs --readable: only that calls each function as C does, which Clang relies on")
     target = TARGETS[options.arch]()
     target.rebuild = options.rebuild
-    builds = options.builds.split(",") if options.builds else BUILDS
+    builds = options.builds.split(",") if options.builds else target.builds
     trials = Trials(options.trials, options.seed, target.nan)
     total, all_failures, report, broken = collections.Counter(), [], [], []
     with tempfile.TemporaryDirectory() as temporary, concurrent.futures.ProcessPoolExecutor() as pool:
@@ -1252,6 +1294,8 @@ def main():
         print(f"{total['apart']} functions were left out: they need what neither the original nor a unit has, or the original always crashed")
     if total["lost"]:
         print(f"{total['lost']} functions lose their result or a part of it, as the lines //@lost in the sources say")
+    if total["known"]:
+        print(f"{total['known']} functions are wrong, as the lines //@wrong in the sources say")
     if total["bare"]:
         print(f"{total['bare']} functions call helpers that they do not declare. Those were declared for them here")
     if total["calls"]:
