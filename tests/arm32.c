@@ -217,6 +217,20 @@ int32_t structure_to_pointer(const int32_t *p, int32_t k) {
     return behind(s, k);
 }
 
+// The first word on the stack has no value. The next member and the
+// argument after the structure must still reach the indirect call.
+struct partial_record { uint32_t a, b, c, d, unset, last; };
+static uint32_t read_partial(struct partial_record s, uint32_t k) {
+    return s.a + 3 * s.last + 7 * k;
+}
+static uint32_t (*volatile partial_call)(struct partial_record, uint32_t) = read_partial;
+//@ u32 unset_stack_member u32 u32
+uint32_t unset_stack_member(uint32_t a, uint32_t k) {
+    struct partial_record s;
+    s.a = a; s.b = 2; s.c = 3; s.d = 4; s.last = a * 3;
+    return partial_call(s, k) + 1;
+}
+
 // Only the caller shows that `wraps` has arguments on the stack, with a word between them that nobody sets.
 typedef int64_t (*taker)(int64_t, int64_t, int32_t, int64_t);
 static int64_t takes_four(int64_t a, int64_t b, int32_t c, int64_t d) { return a * 3 - b + c * 5 + (d >> 1); }
