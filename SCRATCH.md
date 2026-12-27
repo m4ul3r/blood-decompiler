@@ -539,7 +539,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   middle of a variable that the file names either, and the table ends with that variable, but the name does not say which indexes
   occur. No table ends behind its first entry, because no compiler makes one for a single case: that is a jump which leaves this entry out.
   Without these rules, the jump from the front loses entries, or reads on into the table of another function, and the false ways
-  from there can hide what the other jumps read. Where the range of one part is uncertain, the switch
+  from there can hide what the other jumps read. One jump can also read a slice on one way, and on another the whole table with an
+  index that has no range. Without names, that looks like two tables, so the read goes on there while the addresses lead into this
+  function (`read_limit`). At worst, some cases are there twice. Where the range of one part is uncertain, the switch
   checks each index against its own part before using the combined case number. An index
   outside that part stops with `UNMODELLED("goto *")`, not a case of the next table. This also applies where the sign
   bit can survive a mask: a negative index must not go back into the preceding table's cases.
