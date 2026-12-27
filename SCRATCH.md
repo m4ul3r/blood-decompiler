@@ -531,7 +531,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   after the phi, or chooses a mask with the table and applies it later. Otherwise the mask of a longer table lets the jump read
   past a shorter one. An index that all ways share stays outside of the phi. A table that a way reads and no part has gives no
   number at all, so the `switch` stops with `UNMODELLED("goto *")`. If some way has no table, the note says that cases are
-  missing (`open_jumps`). Where a jump leads straight back to its own block, a phi there has itself as one of its values.
+  missing (`open_jumps`). If that is so from the start, its targets are unknown. A call through a pointer it is not, because the other
+  ways lead to labels (`holds_labels`). Where a jump leads straight back to its own block, a phi there has itself as one of its values.
   That says nothing new (`new_arms`). Mostly such a way is a wrong one, from a table read too far, but it must not hide the others.
 - A jump through a slice of a table does not end the table for another jump that reads it and others. The rest of its
   bounded range still counts if it leads to instructions of the same function (`complete_slice`). What `|`, `^` or a factor
