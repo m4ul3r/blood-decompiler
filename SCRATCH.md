@@ -610,12 +610,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   run in any case (`is_plain_arm`). To check a change, compare `funcs` and `modes` of stripped files
   with `$a`, `$t`, `$d` and the functions of the same files with symbols, on armel, armhf and Cortex-M: a rule that
   helps one of them easily hurts another.
-- In stripped A32 files, a jump through a fixed table indexed by an unsigned byte can reach labels of the
-  function that made the jump. Only follow the table inside a function of known size, and only if a target
-  needs a register or stack frame set up by that function. Stop at the next named object or a target outside
-  the function. Otherwise keep the usual function-pointer search. A static or hidden interpreter often has
-  no size left after stripping and can still split into separate functions. This rule does not cover signed
-  or wider indices, `*q & 3`, an offset before the table, or the unoptimized dispatch in #259.
+- In stripped A32 files a jump through a fixed table can reach labels of the same function. Follow the word
+  selected by an integer read or a masked index, even through a separate address calculation or a spill at
+  `[sp]`. Stop at the next table that code or a symbol names. At least one label must need the dispatcher's
+  registers or frame; a separate pointer to a label is evidence against it. Without a known size, require a
+  relocated table and a literal pool after the cases. Every case must dispatch through the same table again
+  or give back the frame and return, and both must occur. Otherwise keep the function-pointer search.
+  This does not settle a table copied onto the stack or a stream of addresses (`goto **p++`), see #359.
 - Processors without long branches (`has_long`, Cortex-M0) use `bl` for jumps that go far, after a function has saved
   `lr`. The target is a label if the code there takes more from the stack than it put there (`lift.is_part_arm32`).
   Never take a function for one, or the code after each call of it is lost without a note: data behind a call that
@@ -734,15 +735,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
   So the forms that APX adds are called `{ndd} add`, `{nf} add` or `{evex} add` in the tables, and a far call `{far} call`, and the
   printer drops what objdump does not show. The 16 registers of APX have no variables: whoever reads one gets `UNDEFINED`.
 - After an instruction without a model, nothing that it can have written keeps its old value. What the operands do not
-  show of that is in `x86/effects` (`implied_registers`, `writes_through`) and `Insn.writes_through` for ARM, so a new row in
-  the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
-  `Lifter.may_write` puts `ir.Op.Unknown` in a variable. `Undef` would be wrong there: everything takes that for a register
-  that nobody set, so results lose their upper half and calls their arguments. Registers that such an instruction writes
-  still get `Undef`. What it reads from a variable is in `ir.Func.consumed` and counts as used until the last `compact`
-  before the text: otherwise parameters and results that only such an instruction gets would be missing, or narrower than
-  what it gets. An analysis that goes through statements for the uses of a value has to look there as well.
-  `x86.reads_first` has the instructions that read what they write. If such an instruction reads an address on the stack, its result can be that address, so
-  what it leads to stays in memory (`Lifter.let_out`).
+  show of that is in `x86/effects` (`implied_registers`, `writes_through`) and `Insn.writes_through` for ARM, so a new row
+  in the tables for an instruction that writes a register or memory it does not name needs an entry there. On the stack,
+  `Lifter.may_write` puts `ir.Op.Unknown` in a variable. `Undef` would be wrong there: everything takes that for a
+  register that nobody set, so results lose their upper half and calls their arguments. Registers that it names as its
+  result, or that hold its answer (`x86.answers`), get the same with the width of the operand. All that it only may change
+  gets `Undef`: a call for a hypervisor or an instruction that nobody knows would pass every register on to the next call.
+  In `fragments`, the comment behind `UNDEFINED` says which instruction it was (`Node.made_by`). What it reads from a
+  variable is in `ir.Func.consumed` and counts as used until the last `compact` before the text: otherwise parameters and
+  results that only such an instruction gets would be missing, or narrower than what it gets. An analysis that goes
+  through statements for the uses of a value has to look there as well. `x86.reads_first` has the instructions that read
+  what they write. If such an instruction reads an address on the stack, its result can be that address, so what it leads
+  to stays in memory (`Lifter.let_out`).
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
   Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
@@ -1086,9 +1090,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   functions can show that they pass a number instead if one caller supplies it, the others leave it in the same
   register and the last one reads it. A query by name checks up to four more callers, each at most 8,192 bytes.
   When a pointer to a pair of `long` fields becomes two words, the loads of consecutive fields must agree with
-  the words that the callee uses. That only works for a callee that just calculates: one that loads, stores, calls
-  or hands the pointer on, has a `double` beside it, or gets a structure whose fields a caller has in registers
-  still shows the pointer, without a note. A `double` replacing an unused `float` in the same register needs a
+  the words that the callee uses. Unrelated memory accesses and calls with declared integer parameters are
+  fine, and so is a field as an index into an array of larger elements. If either word is a part of an address
+  otherwise, or the callee calls an unknown function, keep the pointer.
+  A `double` beside the record or a caller with the fields already in registers can still leave a wrong pointer
+  without a note. A `double` replacing an unused `float` in the same register needs a
   caller that has set the whole number and a calculation with it in the callee; the pointer itself is no longer
   passed, so where it is says nothing. If the callers cannot all be seen or the two numbers have the same width,
   the output can still silently use the pointer.
@@ -1196,6 +1202,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On ARM64, `x8 = sp` can be a temporary for the ninth number or the address of a result: a read of another
   unwritten field in the same block counts for a result, but a copy to the stack does not, and a read after
   another call, in another block, of just the first field, or of a word also written later can still be missed.
+- A function can also leave `x8` as it found it, and then nothing shows that a call gets it. If the function reads a word of its
+  own result afterwards that it has not written, the call has (`Lifter.find_filled_place`).
+- Mostly there is not even that: `struct s f(long a, long b) { return g(b, a); }` has the same code as one that returns a
+  number. In a unit, the call gets `x8` anyway if nothing shows a number: neither what `f` does with it, nor what callers do
+  with the result of `f` or of `g` (`World.open_places`). There is no note, since most of those return none. The text needs a
+  variable of the thread for it, which a static program does not have when it starts, so there it is not done.
+  Such a call by name jumps to the name (`HANDS_PLACE`), so what a signal handler leaves in that variable cannot send it elsewhere.
+  A call through a pointer still can be, if the handler calls through one as well. A query by name does not see the callers, so it
+  hands `x8` on in more functions than the whole file does.
 - On i386, `decompile` and `fragments` show a result of 64 bits if something goes to `edx` right before a return, or if
   callers use what is there (`World.has_second`). The first does not count if a return certainly finds nothing there, or
   what a function leaves for which that is known. Callers are only wrong if no return finds anything, since a word of a
