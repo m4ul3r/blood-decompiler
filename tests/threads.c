@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #define KEEP __attribute__((noinline))
-#ifdef __aarch64__
+#if defined __aarch64__ || defined __arm__
 #define PAUSE() __asm__ volatile("yield")
 #else
 #define PAUSE() __builtin_ia32_pause()
