@@ -389,7 +389,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   functions. It may only do so once everything has settled without it (`World.open_jumps`): before all callers are known,
   that would be all registers, the callers would hand them on as well, and functions that call each other in a circle
   would keep them for good. In SQLite, five functions had six parameters that way. In a query by name, only the callers
-  are analyzed, and not what calls those (`World.witnesses`). So what a caller was called with itself counts as a leftover
+  are analyzed, and not what calls those (`Scheduler.witnesses`). So what a caller was called with itself counts as a leftover
   there if something else calls it, and there is a note.
 - A function that is nothing but a jump to one of another library (`World.passes_on`) hands on all that it was called with, and
   no C function can say that unless the other one's parameters are known. So a `unit` has the jump itself (`emit.jump_output`),
@@ -599,6 +599,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Outgoing.fresh`). One call that finds nothing at all, also not in the words behind the first one, shows that there are none (`World.wordless`): `_errno` is often called
   between the arguments of another function. What a call only seems to take that way must not count as a use of the place
   (`Lifter.touched`), or the call that it is for loses it.
+- On i386, a word on the stack without a value is padding of a structure if one with a value comes behind it for the same call
+  (`Lifter.is_unset_part`). A register that is only pushed to move the stack pointer has no value either: `only_room` has those. A word that
+  is not even written still ends the arguments. At `-O0`, a variable that nothing reads can lie behind such a hole, and would become one.
 - The names in `cfg.NO_RETURN` count for imports: a stub of the linkage table, or a slot that leads out of the image.
   A program can have an `err`, an `error` or an `exit` of its own, so the code decides for a function of the image,
   also for those of the C library in a program that is linked statically. Names that C reserves (`__stack_chk_fail`,
@@ -969,7 +972,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   and what else those call, but not what that leads to in turn: from a few callers, this is most of a large program. So
   the types that a caller has from further away are missing in the answer, and `decompile FILE` can show more. It can
   also show less, where it finds uses of a record that do not fit together.
-- Callers and what else they call are witnesses (`World.witnesses`): nothing prints them, and what the signature of a
+- Callers and what else they call are witnesses (`Scheduler.witnesses`): nothing prints them, and what the signature of a
   witness leaves out is no evidence. If it calls something that nobody analyzed, it may take more than it shows, keep
   more registers or never return (`World.is_partial`). So a call of it can have further arguments. Wherever the answer
   would depend on what is not known there, the witness is analyzed with all that it leads to after all, since neither
@@ -1021,10 +1024,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   of one width further behind or with a gap make a record (`is_apart`). In Lua, SQLite and zlib, 20 of 8,205 such
   parameters lead to a number, a text or an array. But in eleven programs with more arithmetic, like cglm and libjpeg,
   260 of 1,620 lead to numbers. So numbers from the first place on stay an array. That gives back all 164 that were right
-  before, and costs 271 of 3,358 structures in the first three and 48 of 1,350 in the others. Bytes, an array of texts
+  before, and costs 271 of 3,358 structures in the first three and 48 of 1,350 in the others. Single bytes are only fields
+  behind the first eight, and if none is next to another (`are_flags`). An array of texts
   like `argv` and a pointer that moves (`moving_values`) make no record either, nor do such places between functions:
   they never clash, so what gets different things would look like one. `fragments` leaves all of these records out,
-  since each access has a cast there.
+  since each access has a cast there: the pointer is a `void *`, and code adds bytes to that.
+- Where one function finds several widths or kinds at one place, there is a union, or the compiler has read a part of a field, or
+  written several at once. The record then has a gap there, and the accesses keep their casts (`clear_layout`). Not so for numbers
+  that can be an array, for constants, which can go into a buffer, for a pointer that moves, and for a single place beside such a
+  gap, which can be the second half of a number. Between functions, such places still count as a clash: without that, `TString` and
+  `Table` in Lua had one record, and what `sqlite3Malloc` returns got one.
 - Records and other pointer types spread across calls in two steps: `emit/propagate` finds out which parameters and
   results are the same record, and `emit/prototypes` everything else. In a declaration, a structure of the C library
   goes before a record, and that before an element type.
