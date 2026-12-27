@@ -136,8 +136,8 @@ KEEP long before_pointer(const int *p, int k) { const int *q = p + 9; long s = 0
 //@ long wrapping_index i32* u32
 KEEP long wrapping_index(const int *p, u32 k) { u32 at = 4 - (k & 3); return p[(u32)(at - 1)] - p[at + 5] + p[(u64)at * 2]; }
 
-//@ long sign_bits long
-KEEP long sign_bits(long v) { return ((signed char)v >> 7) + ((long)(short)(v >> 8) >> 15) * 3 + ((long)((u64)v << 40) >> 63) * 5; }
+//@ i64 sign_bits i64
+KEEP int64_t sign_bits(int64_t v) { return ((signed char)v >> 7) + ((int64_t)(short)(v >> 8) >> 15) * 3 + ((int64_t)((u64)v << 40) >> 63) * 5; }
 //@ long double_minus i32 long
 KEEP long double_minus(int k, long v) { long t = -(long)(k < 1); return v - -t; }
 
