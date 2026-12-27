@@ -891,7 +891,11 @@ pub fn Lifter.passed_number(mut l: Lifter, w: World, callee: ir.Callee) -> Optio
     if l.convention.style != .Aapcs64 && l.convention.style != .Aapcs32 { return .None }
     let unread = l.unread
     // A compiler can keep something in a register that a function of the same file leaves alone.
-    let is_own = callee is .Direct(to) && w.image.function_at(to).is_some()
+    let is_own = callee is .Direct(to) && w.image.function_at(to).is_some() && !(w.mode.is_exact() && w.stands_for(to) != to)
+    if !is_own && w.mode.is_exact() && l.convention.style == .Aapcs32 && !l.is_split(0)
+        && preceding_single(l.f, l.read_in(l.block, XMM_LOW)) is .Some((low, _)) {
+        return .Some(l.f.node(l.f.bare(low)).call_index())
+    }
     let is_set_behind = !is_own && l.convention.style == .Aapcs32 && l.is_split(0) && unread[XMM_HIGH]
     if !is_own { for k in 1..l.convention.float_count { if unread[XMM_LOW.to_u64() + k] { is_set_behind = true } } }
     let out = Option<u64>.None
@@ -904,6 +908,54 @@ pub fn Lifter.passed_number(mut l: Lifter, w: World, callee: ir.Callee) -> Optio
     }
     l.unread = unread
     out
+}
+
+/// A callee in the file can leave registers untouched for its callers.
+priv fn guesses_numbers(w: World, callee: ir.Callee) -> bool {
+    match callee {
+        .Pointer(_) => true
+        .Direct(to) => w.is_foreign(w.stands_for(to)) && w.signature(to).is_none()
+        _ => false
+    }
+}
+
+/// An argument can have been prepared in another block. A call's result
+/// copied to a different argument register is a move, not a leftover.
+priv fn prepared_number(n: ir.Node, register: u64, k: u64) -> bool {
+    match n.op {
+        // A merge of untouched inputs and clobbers is not a write.
+        // The path-sensitive rules below handle actual choices.
+        .Undef | .Phi | .Select => false
+        .Input => n.imm != register
+        .CallExtra => ir.extra_of(n).number() is .Some(from) && from.to_u64() != k
+        _ => true
+    }
+}
+
+priv fn alternatives(f: ir.Func, n: ir.Node) -> Option<(u32, u32)> {
+    match n.op {
+        .Select => .Some((n.b, n.c))
+        .Phi if f.phis[n.imm].args.len() == 2 => .Some((f.phis[n.imm].args[0], f.phis[n.imm].args[1]))
+        _ => .None
+    }
+}
+
+/// A join is not itself a write: both incoming values must qualify.
+priv fn prepared_on_both(f: ir.Func, n: ir.Node, register: u64, k: u64) -> bool {
+    let .Some((a, b)) = alternatives(f, n) else { return false }
+    a != ir.NONE && b != ir.NONE && prepared_number(f.node(f.bare(a)), register, k) && prepared_number(f.node(f.bare(b)), register, k)
+}
+
+/// Keep a tentative d0 as well as the possible word in r0/x0 until the
+/// uses on both arms are known. On hard-float ARM, s1 can follow s0.
+priv fn behind_result(l: Lifter) -> bool {
+    let .Some(first) = l.leaves_in(l.block, XMM_LOW) else { return false }
+    let n = l.f.node(l.f.bare(first))
+    if n.op != .CallExtra || ir.extra_of(n) != .Float { return false }
+    let reg = if l.convention.style == .Aapcs32 && l.is_split(0) { XMM_HIGH } else { XMM_LOW + 1 }
+    let .Some(next) = l.leaves_in(l.block, reg) else { return false }
+    let other = l.f.node(l.f.bare(next))
+    prepared_number(other, reg.to_u64(), 1) || prepared_on_both(l.f, other, reg.to_u64(), 1)
 }
 
 /// Without a prototype, any argument register that no earlier call clobbered may hold one.
@@ -947,7 +999,10 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
     if !is_open && c.vector_count is .Some(r) {
         let is_meant = unread[r]
         let value = l.f.trunc(8, l.read(r))
-        if l.f.as_const(value) is .Some(n) && n > 0 && n <= c.float_count { call.vectors = .Some(n); if is_meant { count = .Some(n) } }
+        if l.f.as_const(value) is .Some(n) && n <= c.float_count {
+            if n > 0 || is_meant { call.vectors = .Some(n) }
+            if is_meant && n > 0 { count = .Some(n) }
+        }
     }
     let most = if count is .Some(n) && n <= c.float_count { n } else { c.float_count }
     // There, a callee that is open looks for all of them among the words, and the registers for numbers hold copies.
@@ -959,17 +1014,25 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
     let is_own = call.callee is .Direct(to) && w.image.function_at(to).is_some()
     for k in 0..c.float_count { if unread[XMM_LOW.to_u64() + k] && !is_own { last_set = k } }
     call.sets_later_float = last_set > 0
-    // It can also have read one that it has set for the call, as in `if (r > x) r = f(r, x)`. Or that has another purpose, but in a unit,
-    // one argument too many does no harm. On ARM64, the result has to be a number that the code has calculated with, since a function has
-    // no other result next to that.
-    let goes_on = w.mode.is_exact() && (c.style == .SystemV || (c.style == .Aapcs64 && number_of.is_some()))
+    // A number may have been read before the call, as in `if (r > x) r = f(r, x)`.
+    // ARM64 has only one result, so keep an earlier load behind it as a
+    // possibility until the uses of both registers are known.
+    let tentative = w.mode.is_exact() && guesses_numbers(w, call.callee)
+    let goes_on = w.mode.is_exact() && (c.style == .SystemV || (c.style == .Aapcs64 && (number_of.is_some() || (tentative && behind_result(l)))))
     let last_held = last_set
-    if goes_on { for k in last_set + 1..c.float_count { let held = l.f.node(l.read(XMM_LOW + k.to_u32())); if held.op != .Undef && held.op != .CallExtra { last_held = k } } }
+    if goes_on {
+        for k in last_set + 1..most {
+            let r = XMM_LOW + k.to_u32()
+            let held = l.f.node(l.read(r))
+            if held.op != .Undef && (held.op != .CallExtra || (tentative && prepared_number(held, r.to_u64(), k))) { last_held = k }
+        }
+    }
     for k in call.floats.len()..most {
         let value = l.read(XMM_LOW + k.to_u32())
         let n = l.f.node(value)
         // What an earlier call left there may be an argument, if a count, its prototype, a move or a register behind it says so.
-        let is_left = n.op == .CallExtra && k >= (if goes_on { last_held } else { last_set }) && count is .None && !unread[XMM_LOW.to_u64() + k] && !w.is_float_result(l.f, n)
+        let is_left = n.op == .CallExtra && k >= last_held && count is .None && !unread[XMM_LOW.to_u64() + k] && !w.is_float_result(l.f, n)
+            && !(tentative && prepared_number(n, XMM_LOW.to_u64() + k, k))
         if n.op == .Undef || is_left { break }
         // What a call left there, or what the function was given, is as wide as the copy that the code has made of it. In a unit, more than
         // is needed does no harm. A result that is known to have both halves goes on with both.
@@ -1823,6 +1886,11 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
     let users = f.users(alive)
     let numbers = number_uses(f, alive)
     f.share_certainty()
+    if w.mode.is_exact() && w.convention.style != .Windows {
+        for k in 0..f.calls.len() {
+            if !f.calls[k].floats.is_empty() && guesses_numbers(w, f.calls[k].callee) { w.settle_number(mut f, users, k) }
+        }
+    }
     if !w.mode.is_exact() {
         for c in f.calls {
             // Where the callee is unknown, one that returns something in registers does not return a structure.
@@ -1909,6 +1977,7 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
         // A function that could not be analyzed may take what this one was called with, and then this one has to have it as well.
         let is_failed = f.calls[c].callee is .Direct(to) && w.numbered.contains(to)
         let places = input_places(w.convention, f, f.calls[c])
+        let tentative = w.mode.is_exact() && w.convention.style != .Windows && last < f.calls[c].floats.len() && guesses_numbers(w, f.calls[c].callee)
         for k in last..f.calls[c].floats.len() {
             let id = f.resolve(f.calls[c].floats[k])
             // The function saved all 128 bits that it was given, or its callers show that there are as many. Where paths meet, it can
@@ -1939,6 +2008,27 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
             let bare = f.bare(id)
             let is_left = f.nodes[bare].op == .Input || f.nodes[bare].op == .Undef || f.nodes[bare].op == .CallExtra
             if is_shown || (shows_more && is_like) { shown = k + 1 } else if !is_like && is_left { shows_more = false }
+            // Retain even an uncertain argument in a unit, without making
+            // it evidence that the consumer itself returns a number.
+            if tentative && k < (f.calls[c].vectors ?? std.u64.MAX) && w.can_reach_number(f, f.calls[c], last, k) {
+                let source = f.nodes[bare]
+                if prepared_number(source, own_register, k) {
+                    if source.op == .CallExtra && ir.extra_of(source) == .Float { f.calls[source.call_index()].passed_as_number = true }
+                    last = k + 1
+                    continue
+                }
+                if prepared_on_both(f, source, own_register, k) {
+                    if alternatives(f, source) is .Some((a, b)) {
+                        for v in [a, b] {
+                            let leaf = f.node(f.bare(v))
+                            if leaf.op == .CallExtra && ir.extra_of(leaf) == .Float { f.calls[leaf.call_index()].passed_as_number = true }
+                        }
+                    }
+                    last = k + 1
+                    continue
+                }
+                if k == 0 && number_choice(f, id) is .Some((prior, _)) && f.calls[prior].passed_as_number { last = 1; continue }
+            }
             // Compilers make a number that goes to several places once, often in the last of them, and copy it from there.
             if w.convention.style != .Windows && k == last && w.passes_copy(f, users, c, k, places[k].1) { last = k + 1; continue }
             // One of its own that it uses and has put somewhere else can only be waiting there, but does no harm in the text to run.
@@ -3060,6 +3150,67 @@ pub fn Lifter.may_write(mut l: Lifter, at: u32, size: u64) {
         return
     }
     l.f.overwritten.push((at, size))
+}
+
+/// A copy into a later place cannot turn a preceding gap into an
+/// argument. The first register can be the result of the preceding call.
+priv fn World.can_reach_number(w: World, f: ir.Func, call: ir.Call, last: u64, k: u64) -> bool {
+    if k == last { return true }
+    // A shuffle can leave some of the original inputs in place.
+    if is_number_input(f.node(f.bare(call.floats[k]))) && (for j in last..k {
+        if !is_number_input(f.node(f.bare(call.floats[j]))) { break false }
+    } else { true }) { return true }
+    if k != 1 { return false }
+    let n = f.node(f.bare(call.floats[0]))
+    if n.op != .CallExtra || ir.extra_of(n) != .Float { return false }
+    !(f.calls[n.call_index()].callee is .Direct(to) && (w.is_word_import(to) || (w.signature(to) is .Some(s) && !s.result.is_float())))
+}
+
+/// A branch can replace the result in s0/d0 with a constant on one
+/// path. The corresponding word can be left over from loading it.
+priv fn number_choice(f: ir.Func, at: u32) -> Option<(u64, u64)> {
+    let (a, b) = alternatives(f, f.node(f.bare(at)))?
+    for (raw, other) in [(a, b), (b, a)] {
+        let left = f.node(f.bare(raw))
+        if left.op == .CallExtra && ir.extra_of(left) == .Float && f.as_const(f.bare(other)) is .Some(bits) { return .Some((left.call_index(), bits)) }
+    }
+    .None
+}
+
+/// ARM can return a word or a number, not both. Do not discard r0/x0
+/// if it has a real use, or a store or another argument explains d1.
+priv fn World.settle_number(w: World, mut f: ir.Func, users: Vec<Vec<u32>>, c: u64) {
+    let value = f.calls[c].floats[0]
+    let whole = f.node(value)
+    if whole.op == .FloatWords && f.is_never_set(whole.b) { value = whole.a }
+    let first = f.node(f.bare(value))
+    let choice = number_choice(f, value)
+    let index = if choice is .Some((call, _)) { call }
+        else if w.has_one_result() && first.op == .CallExtra && ir.extra_of(first) == .Float && f.calls[c].certain_floats == 0 && f.calls[c].floats.len() > 1 { first.call_index() }
+        else { return }
+    if index == c || !guesses_numbers(w, f.calls[index].callee) { return }
+    let word = f.resolve(f.calls[index].node)
+    let arg = if f.calls[c].certain == 0 && f.calls[c].args.len() == 1 { f.resolve(f.calls[c].args[0]) } else { ir.NONE }
+    let guessed = arg == word
+    if arg != ir.NONE && choice is .Some((_, bits)) && f.nodes[arg].op == .Phi {
+        let phi: view ir.Phi = f.phis[f.nodes[arg].imm]
+        if first.op == .Phi && f.phis[first.imm].block == phi.block && phi.args.len() == 2 {
+            let i: u64 = if f.resolve(phi.args[0]) == word { 0 } else { 1 }
+            // AArch64 can also load the constant via its page in x0.
+            let other = f.node(phi.args[1 - i])
+            let literal = f.is_const(phi.args[1 - i], bits) || (w.convention.style == .Aapcs64 && other.op == .Address && other.imm % 4096 == 0)
+            guessed = f.resolve(phi.args[i]) == word && literal && f.is_const(f.bare(f.phis[first.imm].args[1 - i]), bits)
+        }
+    }
+    let used = for u in users[word] {
+        if u == ir.NONE || (f.nodes[u].op != .CallExtra && !(guessed && (u == f.calls[c].node || u == arg))) { break true }
+    } else { false }
+    if used || (choice.is_none() && use_of(f, users, f.resolve(f.calls[c].floats[1])) != .Guesses) {
+        if choice.is_none() && !w.is_float_result(f, first) && !f.is_calculated_with(f.bare(value)) { f.calls[c].floats.clear() }
+        return
+    }
+    if guessed { f.calls[c].args.clear() }
+    f.calls[index].passed_as_number = true
 }
 
 /// Whether `id` is one of several numbers that are known, chosen for nothing but calls that are not known to take it.
