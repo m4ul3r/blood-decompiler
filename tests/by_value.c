@@ -55,6 +55,10 @@ static KEEP int32_t beside(struct eight_words s, int32_t k) { int32_t own[8]; fi
 KEEP int32_t word_beside(int32_t a, u32 k) { return beside((struct eight_words){ { a, 12, 3, 14, 5, 16, 7, 18 } }, (int32_t)(k % 7)) ^ 1; }
 // Without optimization, `before` has a register of its caller between the address that it counts from and the start of the structure.
 //@wrong word_before arm32 gcc -O0.*
+// Loops that start at the end of the structure, and one in another loop, so that its start moves. The callers are in another file.
+KEEP int32_t last_place(struct eight_words s, int32_t x) { for (int i = 7; i >= 0; i--) if (s.w[i] == x) return i; return -1; }
+struct ten_words { int32_t w[10]; };
+KEEP int32_t nested(int32_t a, struct ten_words s) { u32 t = (u32)a; for (int q = 0; q < 3; q++) for (int i = q; i < 10; i++) t = t * 3 + (u32)s.w[i] * (u32)q; return (int32_t)t; }
 
 // On i386 the address passed to gather could instead be that of a structure. The only
 // visible call supplies one extra word, but the caller in another file supplies four.
@@ -75,9 +79,18 @@ KEEP u32 relay(u32 n, u32 bias, ...) {
 KEEP u32 short_user(u32 a) { return relay(1, a, 11u) + 1; }
 #endif
 #else
-//@only i386
 //@outside
+struct eight_words { int32_t w[8]; };
+struct ten_words { int32_t w[10]; };
+int32_t last_place(struct eight_words s, int32_t x), nested(int32_t a, struct ten_words s);
+//@ i32 finds_place i32 u32
+int32_t finds_place(int32_t a, u32 k) { struct eight_words s = { { a, 12, 3, 14, 5, 16, 7, 18 } }; return last_place(s, s.w[k % 8]); }
+//@ i32 runs_nested i32 i32
+int32_t runs_nested(int32_t a, int32_t b) { return nested(b, (struct ten_words){ { a, 12, 3, 14, 5, 16, 7, 18, 9, 20 } }); }
+#ifdef __i386__
+//@only i386
 u32 relay(u32 n, u32 bias, ...);
 //@ u32 longer_list u32 u32
 u32 longer_list(u32 bias, u32 last) { return relay(4, bias, 11u, 23u, 37u, last); }
+#endif
 #endif
