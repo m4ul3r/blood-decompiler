@@ -439,6 +439,10 @@ pub fn Lifter.skips_word(l: Lifter, addr: u64, start: i64, k: u64) -> bool {
 /// Notes a call of `memcpy` whose target is on the stack. A large structure gets there like that, to be an
 /// argument of the next call.
 priv fn Lifter.note_filled(mut l: Lifter, w: World, call: ir.Call) {
+    if l.outgoing.saved_copies.get_cloned(call.addr) is .Some((start, bytes)) {
+        l.filled.push((l.block, start, bytes))
+        return
+    }
     let arrays: Set<u32> = Set.new()
     for a in l.arrays { arrays.insert(l.f.resolve(a)) }
     if w.copied_by(l.f, arrays, call) is .Some((start, bytes)) { l.filled.push((l.block, start, bytes)) }
@@ -460,8 +464,13 @@ priv fn Lifter.passes_unsized_copy(l: Lifter, sp: u32, words: u64) -> bool {
 pub fn World.copied_by(w: World, f: ir.Func, arrays: Set<u32>, call: ir.Call) -> Option<(i64, u64)> {
     if call.args.len() < 3 { return .None }
     let start = stack_place(w.convention, f, arrays, call.args[0])?
-    let count = f.as_const(call.args[2])?
-    let size: u64 = match call.callee {
+    .Some((start, w.copy_bytes(f, call.callee, call.args[2])?))
+}
+
+/// How many bytes the recognized copy writes.
+pub fn World.copy_bytes(w: World, f: ir.Func, callee: ir.Callee, length: u32) -> Option<u64> {
+    let count = f.as_const(length)?
+    let size: u64 = match callee {
         .Helper(at) => match f.asms[at] { "rep_movs8" => 1, "rep_movs16" => 2, "rep_movs32" => 4, "rep_movs64" => 8, _ => return .None }
         .Direct(to) => match w.name_of(to)? {
             "memcpy" | "memmove" | "__memcpy_chk" | "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8" => 1
@@ -469,7 +478,7 @@ pub fn World.copied_by(w: World, f: ir.Func, arrays: Set<u32>, call: ir.Call) ->
         }
         .Pointer(_) => return .None
     }
-    .Some((start, count * size))
+    .Some(count * size)
 }
 
 /// Whether `value`, in a register for words, is nothing or just what an earlier call left there.
@@ -954,6 +963,42 @@ priv fn Lifter.compares_arguments(l: Lifter, from: u32, cond: u32) -> bool {
     (l.f.bare(n.a) == a && l.f.bare(n.b) == b) || (l.f.bare(n.a) == b && l.f.bare(n.b) == a)
 }
 
+/// Follow every way into the call, including the back edges of a loop.
+/// All must come from the same write, with no intervening use. Also
+/// report the registers that none of the alternative exits touches.
+priv fn Lifter.before_number(l: Lifter, block: u32, bit: u32) -> Option<(u32, u32, u32)> {
+    let work = l.f.blocks[block].preds.clone()
+    let passed: Set<u32> = Set.new()
+    let from = ir.NONE
+    let fresh = std.u32.MAX
+    let branched = false
+    while (try work.pop()).ok() is .Some(b) {
+        if b == block { return .None }
+        if !passed.insert(b) { continue }
+        if l.f.blocks[b].end is .Branch { branched = true }
+        if l.ends[b].fresh_numbers & bit != 0 {
+            if from != ir.NONE && b != from { return .None }
+            from = b
+            fresh &= l.ends[b].fresh_numbers
+            continue
+        }
+        fresh &= l.ends[b].untouched_numbers
+        if fresh & bit == 0 || l.f.blocks[b].preds.is_empty() || !(l.f.blocks[b].end is .Branch | .Jump(_)) { return .None }
+        for p in l.f.blocks[b].preds { work.push(p) }
+    }
+    if from == ir.NONE || !branched { return .None }
+    let free = std.u32.MAX
+    for b in passed.items_view() {
+        for to in l.f.blocks[b].end.targets() {
+            if to == block || passed.contains(to) { continue }
+            if (l.f.blocks[to].stmts.any { s => s is .Call(_) }) { free = 0 }
+            else if l.f.blocks[to].end is .Return { free &= l.ends[to].untouched_numbers }
+            else { return .None }
+        }
+    }
+    .Some((from, fresh, free))
+}
+
 /// The last write to a later argument register can be on the other side of
 /// a branch. It must reach this call unused and have no use on the other
 /// arm. Extend only the prefix left by ordinary trimming: filling a gap
@@ -961,30 +1006,30 @@ priv fn Lifter.compares_arguments(l: Lifter, from: u32, cond: u32) -> bool {
 /// Return the calls still in doubt and whether the numbers were compared.
 pub fn Lifter.branch_numbers(mut l: Lifter, w: World) -> Vec<(u64, bool)> {
     let notes: Vec<(u64, bool)> = []
-    if w.mode.is_exact() || w.convention.float_count < 2 || w.convention.style == .Windows || w.convention.is_o32() { return notes }
+    if w.mode.is_exact() || l.before_calls.is_empty() || w.convention.float_count < 2 || w.convention.style == .Windows || w.convention.is_o32() { return notes }
+    let made = 0u32
+    for end in l.ends { made |= end.fresh_numbers }
     for t in l.before_calls {
         if t.untouched_numbers & ~1u32 == 0 { continue }
         let c = t.call
         if !guesses_numbers(w, l.f.calls[c].callee) || !l.f.calls[c].on_stack.is_empty() { continue }
-        if l.f.blocks[t.block].preds.len() != 1 { continue }
-        let from = l.f.blocks[t.block].preds[0]
-        let .Branch { cond, yes, no } = l.f.blocks[from].end else { continue }
-        if yes == no { continue }
-        let other = if t.block == yes { no } else { yes }
         let most = std.num.min(w.most_numbers(l.f.calls[c].callee), l.f.calls[c].vectors ?? w.convention.float_count)
         let count = l.f.calls[c].floats.len()
         if most < 2 || count >= most { continue }
-        if count < 2 && t.untouched_numbers & 3 == 3 && l.compares_arguments(from, cond) { notes.push((l.f.calls[c].addr, true)); continue }
-        let fresh = l.ends[from].fresh_numbers & t.untouched_numbers
-        if fresh & ~1u32 == 0 { continue }
+        let preds: view Vec<u32> = l.f.blocks[t.block].preds
+        if preds.len() == 1 && l.f.blocks[preds[0]].end is .Branch { cond, yes, no } && yes != no
+            && count < 2 && t.untouched_numbers & 3 == 3 && l.compares_arguments(preds[0], cond) { notes.push((l.f.calls[c].addr, true)); continue }
+        let next = 1u32 << std.num.max(1u64, count).to_u32()
+        if made & t.untouched_numbers & next == 0 { continue }
+        let .Some((from, carried, free)) = l.before_number(t.block, next) else { continue }
+        let fresh = carried & t.untouched_numbers
         // A small number can leave a hole in the ARM register sequence.
         if w.convention.style == .Aapcs32 && (l.f.calls[c].floats.any { v => l.f.node(v).bits != 64 }) { continue }
-        let competes = l.f.blocks[other].stmts.any { s => s is .Call(_) }
         // An empty prefix can only be bridged by the untouched result
         // of the previous call, not by a register left undefined.
         let first = ir.NONE
         if count == 0 {
-            if t.untouched_numbers & 1 == 0 { continue }
+            if preds.len() != 1 || preds[0] != from || t.untouched_numbers & 1 == 0 { continue }
             let .Some(value) = l.leaves_in(from, XMM_LOW) else { continue }
             let result = l.f.node(l.f.bare(value))
             if result.op != .CallExtra || ir.extra_of(result) != .Float { continue }
@@ -997,8 +1042,7 @@ pub fn Lifter.branch_numbers(mut l: Lifter, w: World) -> Vec<(u64, bool)> {
             let .Some(value) = l.leaves_in(from, XMM_LOW + k.to_u32()) else { break }
             let n = l.f.node(l.f.bare(value))
             if !prepared_number(n, XMM_LOW.to_u64() + k, k) { break }
-            if competes { notes.push((l.f.calls[c].addr, false)); break }
-            if l.ends[other].untouched_numbers & bit == 0 || !(l.f.blocks[other].end is .Return) { break }
+            if free & bit == 0 { notes.push((l.f.calls[c].addr, false)); break }
             let raw = l.f.node(value)
             let single = is_single_number(l.f, raw)
             if raw.bits != 64 || (w.convention.style == .Aapcs32 && single) { break }
