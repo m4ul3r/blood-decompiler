@@ -46,13 +46,13 @@ priv fn collect_record(info: dwarf.Info, id: u64, mut seen: Set<str>, mut items:
     }
     items.push((r.name.clone(), record_definition(r, if r.inferred { "" } else { info.provenance() })))
     for f in r.fields {
-        if f.type_.kind == .Pointer { collect_record(info, f.type_.record, mut seen, mut items, depth + 1) }
+        if f.type_.kind == .Pointer { collect_record(info, f.type_.definition(), mut seen, mut items, depth + 1) }
     }
 }
 
 priv fn related(info: dwarf.Info, source: dwarf.Function, mut seen: Set<str>, mut items: Vec<(str, str)>) {
-    collect_record(info, source.result.record, mut seen, mut items, 0)
-    for arg in source.params { collect_record(info, arg.type_.record, mut seen, mut items, 0) }
+    collect_record(info, source.result.definition(), mut seen, mut items, 0)
+    for arg in source.params { collect_record(info, arg.type_.definition(), mut seen, mut items, 0) }
 }
 
 pub fn source_records(info: dwarf.Info, source: dwarf.Function, mut seen: Set<str>, mut out: std.bytes.Bytes) {
@@ -69,47 +69,187 @@ pub fn all_records(info: dwarf.Info, mut seen: Set<str>, mut out: std.bytes.Byte
     for (_, text) in items { out.push_str(text) }
 }
 
-/// The record at the address in a variable, going by all that one function does with it.
-priv fn observed_layout(mut accesses: Vec<Access>, addr: u64, variable: u64) -> Option<dwarf.Record> {
-    record_from(mut accesses, "record_${elf.hex(addr)}_$variable")
+/// The record at the address in a variable, going by all that one function does with it. In `fragments`, each access has a
+/// cast to the record, and its definition is in the function. So where places are only apart, offsets are easier to read,
+/// and the variable is a `void *`. See `Inference.records`.
+priv fn observed_layout(mut accesses: Vec<Access>, addr: u64, variable: u64, mode: lift.OutputMode = .Readable) -> Option<dwarf.Record> {
+    record_from(mut accesses, "record_${elf.hex(addr)}_$variable", mode == .Fragments)
 }
 
-/// Treats repeated accesses to one place as one. Widths that clash there, an index, or places that overlap rule out a
-/// record, and so do elements of one width and kind, or nothing but the first one, which an array can have as well.
-priv fn record_from(mut accesses: Vec<Access>, move tag: str) -> Option<dwarf.Record> {
-    if accesses.len() < 2 { return .None }
-    let width = accesses[0].bits
+/// The record for a variable where some accesses clash: it has what the others show. A single place next to one that is not
+/// clear can be the second half of a number.
+priv fn clear_layout(f: ir.Func, mut accesses: Vec<Access>, addr: u64, variable: u64) -> Option<dwarf.Record> {
+    for a in accesses { if a.offset < 0 || a.scale != 0 || a.moves { return .None } }
+    let clear = without_clashes(mut accesses)
+    if clear.is_empty() || clear.len() == accesses.len() { return .None }
+    // Texts and numbers that a function puts into a buffer are constants of several widths.
+    if for a in clear { if a.value == ir.NONE || !f.nodes[a.value].is_fixed() { break false } } else { true } { return .None }
+    let places = places_of(mut clear)?
+    let is_mixed = for a in places { if a.bits != places[0].bits { break true } } else { false }
+    if are_numbers(accesses, is_mixed) || (places[0].bits == 8 && !is_mixed && !are_flags(places)) { return .None }
+    if !is_mixed && copies_block(f, accesses, places[0].bits) { return .None }
+    if places.len() == 1 {
+        let (from, to) = (places[0].offset, places[0].offset + places[0].bits.to_i64() / 8)
+        for a in accesses { if a.offset != from && a.offset <= to && a.offset + a.bits.to_i64() / 8 >= from { return .None } }
+    }
+    record_with(places, "record_${elf.hex(addr)}_$variable")
+}
+
+/// Whether words of `bits` overlap: so compilers copy a block whose size is no multiple of that. What is left of it shows no fields.
+/// Constants do not count, since a function clears several fields like that. The accesses are in order.
+priv fn copies_block(f: ir.Func, accesses: Vec<Access>, bits: u8) -> bool {
+    let end: i64 = 0
+    let from: i64 = 0
+    for a in accesses {
+        if a.bits != bits || (a.value != ir.NONE && f.nodes[a.value].is_fixed()) { continue }
+        if a.offset != from && a.offset < end { return true }
+        from = a.offset
+        end = a.offset + bits.to_i64() / 8
+    }
+    false
+}
+
+/// Whether these can all be accesses to an array of numbers, of which compilers copy and clear several at once: something
+/// calculates with one as a floating-point number, or no place `is_mixed` with others in its width, and none has an address.
+priv fn are_numbers(accesses: Vec<Access>, is_mixed: bool) -> bool {
+    let least: u8 = 255
+    let is_floating = false
+    for a in accesses {
+        if a.sort == .Pointer || a.sort == .Text || a.leads || a.seems_link { return false }
+        if a.sort == .Float { is_floating = true }
+        if a.bits < least { least = a.bits }
+    }
+    if least < 32 || (is_mixed && !is_floating) { return false }
+    for a in accesses { if a.bits % least != 0 || a.offset % (least / 8).to_i64() != 0 { return false } }
+    true
+}
+
+/// Of two accesses to one place, what both together show. Widths and kinds that clash show nothing, but the sign does not
+/// matter: code also compares numbers with a sign as if they had none.
+priv fn meeting(a: Access, b: Access) -> Option<Access> {
+    if a.bits != b.bits || a.scale != 0 || b.scale != 0 { return .None }
+    let sort = a.sort
+    // A store does not say what it stores, and a pointer can lead to text.
+    if sort == .Void { sort = b.sort }
+    else if b.sort != .Void && b.sort != sort {
+        sort = match (sort, b.sort) {
+            (.Text, .Pointer) | (.Pointer, .Text) => .Pointer
+            (.Int, .Uint) | (.Uint, .Int) => .Int
+            _ => return .None
+        }
+    }
+    .Some(Access { sort, recursive: a.recursive || b.recursive, leads: a.leads || b.leads, seems_link: a.seems_link || b.seems_link, ..a })
+}
+
+/// One access for each place, in order. An index, places that overlap, or accesses that clash rule that out.
+priv fn places_of(mut accesses: Vec<Access>) -> Option<Vec<Access>> {
+    for a in mut accesses { if a.recursive { a.sort = .Pointer } }
+    accesses.sort_by { a, b => a.offset.cmp(b.offset) }
+    let out: Vec<Access> = []
+    let end: i64 = 0
+    for a in accesses {
+        if a.offset < 0 || a.offset > 65535 || a.scale != 0 || (a.bits != 8 && a.bits != 16 && a.bits != 32 && a.bits != 64) { return .None }
+        if out.len() > 0 && out[out.len() - 1].offset == a.offset { out[out.len() - 1] = meeting(out[out.len() - 1], a)?; continue }
+        if a.offset < end { return .None }
+        out.push(a)
+        end = a.offset + a.bits.to_i64() / 8
+    }
+    .Some(out)
+}
+
+/// Whether the places are apart: nothing looks at the first one, or at what is between two others. Code that has an array
+/// looks at its elements in a row or by an index, so even if these have one width, they are fields. Two things are
+/// exceptions: bytes near the start of a text or a buffer, and an array of texts, like the arguments of a program. And
+/// where the pointer walks along something, a distance says nothing about where that starts. Numbers from the first place
+/// on stay an array, too: code that has a matrix looks at `m[0]`, `m[5]` and `m[10]`.
+priv fn is_apart(accesses: Vec<Access>, places: Vec<Access>) -> bool {
+    let has_words = false
+    let has_addresses = false
+    for a in accesses {
+        if a.moves { return false }
+        if a.bits == 8 { return are_flags(places) }
+        if a.sort != .Text { has_words = true }
+        if a.sort == .Text || a.sort == .Pointer { has_addresses = true }
+    }
+    if !has_addresses && agree_on_element(accesses) { return false }
+    let end: i64 = 0
+    for a in places {
+        if a.offset != end { return has_words }
+        end = a.offset + a.bits.to_i64() / 8
+    }
+    false
+}
+
+/// Whether single bytes at these `places` are fields, like flags. In a text or a buffer, code can know what comes first, and
+/// reads the bytes of a number in a row. So none of the first eight bytes counts, nor bytes next to each other. And a single one
+/// can be the last byte of a block, a key or a hash of 16, 32 or 64 bytes.
+priv fn are_flags(places: Vec<Access>) -> bool {
+    if places.len() == 1 && (places[0].offset == 15 || places[0].offset == 31 || places[0].offset == 63) { return false }
+    let end: i64 = 7
+    for a in places {
+        if a.bits != 8 || a.offset <= end { return false }
+        end = a.offset + 1
+    }
+    true
+}
+
+/// The accesses to places that no two of them see differently. Where one function finds several widths or kinds, there can
+/// be a union, or the compiler has read a part of a field or written several at once. That says nothing about the others.
+priv fn without_clashes(mut accesses: Vec<Access>) -> Vec<Access> {
+    accesses.sort_by { a, b => a.offset.cmp(b.offset) }
+    let out: Vec<Access> = []
+    let from: u64 = 0
+    while from < accesses.len() {
+        let end = accesses[from].offset + accesses[from].bits.to_i64() / 8
+        let to = from + 1
+        while to < accesses.len() && accesses[to].offset < end {
+            let next = accesses[to].offset + accesses[to].bits.to_i64() / 8
+            if next > end { end = next }
+            to += 1
+        }
+        let here = accesses.slice(from, to)
+        if places_of(mut here).is_some() { for k in from..to { out.push(accesses[k]) } }
+        from = to
+    }
+    out
+}
+
+/// The record with a field for each place, see `places_of`. Elements of one width and kind are none unless they are apart:
+/// an array can have these as well.
+priv fn record_from(mut accesses: Vec<Access>, move tag: str, is_shared: bool) -> Option<dwarf.Record> {
+    if accesses.is_empty() { return .None }
+    let places = places_of(mut accesses)?
+    let width = places[0].bits
     let is_mixed = false
-    let has_link = false
     let family: Sort = .Void
-    for a in mut accesses {
-        if a.recursive { a.sort = .Pointer; has_link = true }
+    for a in accesses {
         if a.bits != width { is_mixed = true }
         let here: Sort = if a.sort == .Uint { .Int } else { a.sort }
         if here == .Void { continue }
         if family != .Void && here != family { is_mixed = true }
         family = here
     }
-    accesses.sort_by { a, b => a.offset.cmp(b.offset) }
+    if !is_mixed && !(has_link(places) && places.len() > 1) && (is_shared || !is_apart(accesses, places)) { return .None }
+    record_with(places, move tag)
+}
+
+priv fn has_link(places: Vec<Access>) -> bool {
+    for a in places { if a.recursive || (a.seems_link && (a.sort == .Void || a.sort == .Pointer)) { return true } }
+    false
+}
+
+/// The record with these `places`, unless that is only the first one.
+priv fn record_with(places: Vec<Access>, move tag: str) -> Option<dwarf.Record> {
+    if places.len() == 1 && places[0].offset == 0 { return .None }
     let fields: Vec<dwarf.Field> = []
     let end: u64 = 0
-    let k: u64 = 0
-    while k < accesses.len() {
-        let a = accesses[k]
-        if a.offset < 0 || a.offset > 65535 || a.scale != 0 || (a.bits != 8 && a.bits != 16 && a.bits != 32 && a.bits != 64) { return .None }
+    for place in places {
+        let a = place
         let offset = a.offset.to_u64()
         let size = a.bits.to_u64() / 8
-        if offset < end { return .None }
-        k += 1
-        while k < accesses.len() && accesses[k].offset == a.offset {
-            let b = accesses[k]
-            if b.scale != 0 || b.bits != a.bits { return .None }
-            if b.recursive { a.recursive = true }
-            if a.sort == .Void || (a.sort == .Text && b.sort == .Pointer) { a.sort = b.sort }
-            // A store does not say what it stores, and a pointer can lead to text.
-            if b.sort != .Void && a.sort != b.sort && !(a.sort == .Pointer && b.sort == .Text) { return .None }
-            k += 1
-        }
+        // One of many functions can seem to have a link where the others show a number.
+        if a.seems_link && (a.sort == .Void || a.sort == .Pointer) { a.sort = .Pointer; a.recursive = true }
+        if a.sort == .Void && a.leads { a.sort = .Pointer }
         let kind: dwarf.Kind = match a.sort { .Float => .Float, .Pointer | .Text => .Pointer, .Uint => .Uint, .Void if a.bits == 8 => .Uint, _ => .Int }
         if (kind == .Float && a.bits < 32) || (kind == .Pointer && a.bits < 32) { return .None }
         let name = match kind {
@@ -123,12 +263,12 @@ priv fn record_from(mut accesses: Vec<Access>, move tag: str) -> Option<dwarf.Re
         fields.push(dwarf.Field { offset, name: "field_${elf.hex(offset)}", type_: dwarf.Type { name, kind, size, record: 0 } })
         end = offset + size
     }
-    if !is_mixed && !(has_link && fields.len() > 1) || fields.len() == 1 && fields[0].offset == 0 { return .None }
     .Some(dwarf.Record { name: tag, size: end, fields, inferred: true })
 }
 
 /// Whether the word that `id` stands for is the address of something, going by what this function does with it.
-priv fn is_address(f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, id: u32) -> bool {
+priv fn is_address(f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, returned: Set<u32>, id: u32) -> bool {
+    if returned.contains(id) { return true }
     if plan.is_named(id) { return plan.variable[id] != ir.NONE && types[plan.variable[id]].sort == .Pointer }
     // A constant that is written to many places can have a long list of users.
     if f.nodes[id].op != .Load { return false }
@@ -136,15 +276,177 @@ priv fn is_address(f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type
     false
 }
 
-/// The records that variables point to, by variable.
-fn Inference.records(mut inf: Inference, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>) -> Map<u64, RecordLayout> {
+/// Whether variable `v` has different things at different times, so that its fields say nothing about either.
+priv fn is_choice(plan: Plan, alike: Alike, v: u64) -> bool {
+    if alike.choices.is_empty() { return false }
+    for id in plan.variables[v].members { if plan.variable[id] == v.to_u32() && alike.choices.contains(id) { return true } }
+    false
+}
+
+/// The variables that may lead to a record, those with things that are alike together.
+pub fn Inference.alike_variables(inf: Inference, f: ir.Func, plan: Plan, alike: Alike, is_number: Vec<bool>, types: Vec<Type>) -> Vec<Vec<u64>> {
+    let parents: Vec<u64> = [v for v in 0..types.len()]
+    let is_open: Vec<bool> = Vec.filled(types.len(), false)
+    let first: Map<u32, u64> = Map.new()
+    for i in 0..plan.live.len() {
+        let id = i.to_u32()
+        if !plan.live[i] || f.resolve(id) != id || !plan.is_named(id) || plan.variable[id] == ir.NONE || !may_lead(f, id) || plan.roles[id] == .Index { continue }
+        let v = plan.variable[id].to_u64()
+        if is_number[v] || inf.evidence[v].text || types[v].of == .Named || !(types[v].is_integer() || types[v].sort == .Pointer) { continue }
+        let root = alike.root(id)
+        is_open[v] = true
+        if is_choice(plan, alike, v) { continue }
+        while parents[v] != v { v = parents[v] }
+        let .Some(u) = first.get_cloned(root) else { first.insert(root, v); continue }
+        while parents[u] != u { u = parents[u] }
+        if u < v { parents[v] = u } else { parents[u] = v }
+    }
+    let out: Vec<Vec<u64>> = [[] for _ in parents]
+    for v in 0..parents.len() {
+        if !is_open[v] { continue }
+        let u = v
+        while parents[u] != u { u = parents[u] }
+        out[u].push(v)
+    }
+    out.retain { g => g.len() > 0 }
+    out
+}
+
+/// The group of variables for the first value of each group of alike ones.
+priv fn groups_by_root(f: ir.Func, plan: Plan, alike: Alike, groups: Vec<Vec<u64>>) -> Map<u32, u64> {
+    let out: Map<u32, u64> = Map.new()
+    for g in 0..groups.len() {
+        for v in groups[g] {
+            if is_choice(plan, alike, v) { continue }
+            for id in plan.variables[v].members { if plan.live[id] && f.resolve(id) == id && may_lead(f, id) { out.insert(alike.root(id), g) } }
+        }
+    }
+    out
+}
+
+/// All accesses through the variables of a group.
+pub fn Inference.accesses_of(inf: Inference, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, returned: Set<u32>, group: Vec<u64>) -> Vec<Access> {
+    let out: Vec<Access> = []
+    for v in group {
+        for a in inf.evidence[v].accesses {
+            let sort = if a.sort == .Void && a.bits == f.word && is_address(f, plan, users, types, returned, a.value) { Sort.Pointer } else { a.sort }
+            out.push(Access { recursive: a.is_link, sort, ..a })
+        }
+    }
+    out
+}
+
+/// Joins the groups that come from the same field of things that are alike, unless something does not fit: then the
+/// field is one of a union. If each shows something that the other does not, nobody knows.
+pub fn Inference.join_fields(inf: Inference, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, returned: Set<u32>, groups: Vec<Vec<u64>>, alike: Alike) -> Vec<Vec<u64>> {
+    let group_at = groups_by_root(f, plan, alike, groups)
+    let same: Map<(u32, i64), Vec<u64>> = Map.new()
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        if !plan.live[i] || f.resolve(id) != id || f.nodes[i].op != .Load || f.nodes[i].bits != f.word { continue }
+        let .Some(g) = group_at.get_cloned(alike.root(id)) else { continue }
+        let .Some((base, distance)) = fixed_place(f, f.nodes[i].a) else { continue }
+        if !may_lead(f, base) { continue }
+        let place = (alike.root(base), distance)
+        if same.get_view(place) is .Some(known) && known.contains(g) { continue }
+        same.push_entry(place, g)
+    }
+    let into: Vec<u64> = [g for g in 0..groups.len()]
+    let shown: Map<u64, Vec<Access>> = Map.new()
+    for place in same.keys() {
+        let known = same.get_cloned(place) ?? []
+        if known.len() < 2 { continue }
+        let roots: Vec<u64> = []
+        for g in known {
+            let root = g
+            while into[root] != root { root = into[root] }
+            if roots.contains(root) { continue }
+            roots.push(root)
+            if !shown.contains(root) { shown.insert(root, inf.accesses_of(f, plan, users, types, returned, groups[root])) }
+        }
+        let all: Vec<Access> = []
+        for root in roots { for a in shown.get_cloned(root) ?? [] { all.push(a) } }
+        if roots.len() < 2 || places_of(mut all).is_none() { continue }
+        roots.sort()
+        for k in 1..roots.len() {
+            let (first, second) = (shown.get_cloned(roots[0]) ?? [], shown.get_cloned(roots[k]) ?? [])
+            if places_of(mut first) is .Some(x) && places_of(mut second) is .Some(y) && (has_places(x, y) || has_places(y, x)) {
+                into[roots[k]] = roots[0]
+                shown.insert(roots[0], all_places(x, y) ?? x)
+            }
+        }
+    }
+    let out: Vec<Vec<u64>> = [[] for _ in groups]
+    for g in 0..groups.len() {
+        let root = g
+        while into[root] != root { root = into[root] }
+        for v in groups[g] { out[root].push(v) }
+    }
+    out.retain { group => group.len() > 0 }
+    for group in mut out { group.sort() }
+    out
+}
+
+/// For each group, the record that several functions share, if all agree that get or return something of it.
+priv fn agreed_records(w: lift.World, f: ir.Func, plan: Plan, alike: Alike, slots: Vec<lift.Slot>, groups: Vec<Vec<u64>>) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    if w.record_at.len() == 0 { return out }
+    let group_at = groups_by_root(f, plan, alike, groups)
+    let shown: Vec<(u64, u64)> = []
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        if !plan.live[i] || f.resolve(id) != id { continue }
+        if group_at.get_cloned(alike.root(id)) is .Some(g) && direct_port(w, f, slots, id) is .Some(key) && w.record_at.get_cloned(key) is .Some(r) { shown.push((g, r)) }
+        if f.nodes[i].op == .Load && f.nodes[i].bits == f.word && group_at.get_cloned(alike.root(id)) is .Some(g) && field_at(w, f, slots, f.nodes[i].a) is .Some((field, _, _)) && w.record_at.get_cloned(field) is .Some(r) { shown.push((g, r)) }
+        if f.nodes[i].op != .Call { continue }
+        let call: view ir.Call = f.calls[f.nodes[i].imm]
+        let .Direct(to) = call.callee else { continue }
+        for k in 0..call.args.len() {
+            if group_at.get_cloned(alike.root(f.resolve(call.args[k]))) is .Some(g) && w.record_at.get_cloned((to, argument_port(w, to, k))) is .Some(r) { shown.push((g, r)) }
+        }
+    }
+    for (g, r) in shown { out.insert(g, if (out.get_cloned(g) ?? r) == r { r } else { 0 }) }
+    out
+}
+
+/// Whether the record has a field for each of the `accesses`.
+priv fn has_fields(r: dwarf.Record, accesses: Vec<Access>) -> bool {
+    for a in accesses {
+        let is_there = for field in r.fields { if a.offset >= 0 && field.offset == a.offset.to_u64() && field.type_.size * 8 == a.bits.to_u64() && a.scale == 0 { break true } } else { false }
+        if !is_there { return false }
+    }
+    true
+}
+
+/// The records that variables point to, by variable. `returned` are the pointers that calls return without a variable.
+/// `left_out` gets the variables that lead to a record which `fragments` does not show.
+pub fn Inference.records(mut inf: Inference, w: lift.World, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, returned: Set<u32>, move groups: Vec<Vec<u64>>, alike: Alike, slots: Vec<lift.Slot>, mut left_out: Set<u64>) -> Map<u64, RecordLayout> {
     let out: Map<u64, RecordLayout> = Map.new()
     for v in 0..types.len() {
-        if types[v].sort != .Pointer || inf.evidence[v].text || inf.evidence[v].accesses.len() < 2 { continue }
+        if types[v].sort != .Pointer || inf.evidence[v].text || inf.evidence[v].accesses.is_empty() { continue }
         for a in mut inf.evidence[v].accesses {
-            if a.sort == .Void && a.bits == f.word && is_address(f, plan, users, types, a.value) { a.sort = .Pointer }
+            if a.sort == .Void && a.bits == f.word && is_address(f, plan, users, types, returned, a.value) { a.sort = .Pointer }
         }
-        if observed_layout(mut inf.evidence[v].accesses, f.blocks[0].addr, v) is .Some(r) { out.insert(v, .Observed(r)) }
+        let layout = observed_layout(mut inf.evidence[v].accesses, f.blocks[0].addr, v, w.mode)
+        if layout is .None && clear_layout(f, mut inf.evidence[v].accesses, f.blocks[0].addr, v) is .Some(r) {
+            // Some accesses keep their casts. In a fragment, two ways to say where something is are harder to read than one.
+            if w.mode == .Fragments { let _ = left_out.insert(v); continue }
+            layout = .Some(r)
+        }
+        if layout is .Some(r) { out.insert(v, .Observed(r)) }
+        else if w.mode == .Fragments && observed_layout(mut inf.evidence[v].accesses, 0, v).is_some() { let _ = left_out.insert(v) }
+    }
+    groups = inf.join_fields(f, plan, users, types, returned, groups, alike)
+    let agreed = agreed_records(w, f, plan, alike, slots, groups)
+    for g in 0..groups.len() {
+        let all = inf.accesses_of(f, plan, users, types, returned, groups[g])
+        if agreed.get_cloned(g) is .Some(id) && w.debug.records.get_view(id) is .Some(r) && has_fields(r, all) {
+            for v in groups[g] { out.insert(v, .Source(id)) }
+        } else if groups[g].len() > 1 && observed_layout(mut all, f.blocks[0].addr, groups[g][0], w.mode) is .Some(r) {
+            for v in groups[g] { out.insert(v, .Observed(r.clone())) }
+        } else if w.mode == .Fragments && groups[g].len() > 1 && observed_layout(mut all, 0, 0).is_some() {
+            for v in groups[g] { let _ = left_out.insert(v) }
+        }
     }
     out
 }
@@ -162,14 +464,18 @@ priv fn member_at(r: dwarf.Record, offset: u64, t: Type, base: str) -> Option<Ex
         }
         if (field.sort == .Float) != (t.sort == .Float) { continue }
         let e = plain("$base->${f.name}", field, NAME)
-        if f.type_.kind == .Pointer && f.type_.name.starts_with("struct ") && f.type_.name.ends_with(" *") { e.record = "${f.type_.name[7..f.type_.name.len() - 2]}" }
+        let name: view str = f.type_.name
+        if f.type_.kind == .Pointer && name.ends_with(" *") {
+            if name.starts_with("struct ") { e.record = name[7..name.len() - 2].clone() }
+            if name.starts_with("const struct ") { e.record = name[13..name.len() - 2].clone() }
+        }
         return .Some(e)
     }
     .None
 }
 
 /// The field that variable `v` points to, `offset` bytes from its start.
-fn Printer.member(mut p: Printer, w: lift.World, v: u32, offset: u64, t: Type) -> Option<Expr> {
+pub fn Printer.member(mut p: Printer, w: lift.World, v: u32, offset: u64, t: Type) -> Option<Expr> {
     let field = match p.layouts.get_view(v.to_u64())? {
         .Source(id) => {
             let r = w.debug.records.get_view(id)?
@@ -183,20 +489,20 @@ fn Printer.member(mut p: Printer, w: lift.World, v: u32, offset: u64, t: Type) -
 
 /// The record that variable `v` is declared as a pointer to. In a fragment, the name of one would mean nothing
 /// outside the block, and what the C library says goes first.
-fn Printer.shown_record(p: Printer, v: u64) -> Option<str> {
-    if p.fragments || p.types[v].of == .Named { return .None }
+pub fn Printer.shown_record(p: Printer, v: u64) -> Option<str> {
+    if p.mode == .Fragments || p.types[v].of == .Named { return .None }
     match p.layouts.get_view(v)? {
         .Source(id) => .Some(p.records.get_view(id)?.name.clone())
         .Observed(r) => .Some(r.name.clone())
     }
 }
 
-fn Printer.declaration(p: Printer, v: u64) -> str {
+pub fn Printer.declaration(p: Printer, v: u64) -> str {
     if p.shown_record(v) is .Some(tag) { "struct $tag *${p.names[v]}" } else { p.types[v].declare(p.names[v]) }
 }
 
 /// Pass a record pointer as itself, not a byte-arithmetic cast, when both sides agree.
-fn Printer.record_name(mut p: Printer, id: u32, record: u64) -> Option<str> {
+pub fn Printer.record_name(mut p: Printer, id: u32, record: u64) -> Option<str> {
     let at = p.f.resolve(id)
     if !p.plan.is_named(at) { return .None }
     let v = p.plan.variable[at].to_u64()
@@ -211,9 +517,9 @@ priv fn aggregate_definitions(w: lift.World, at: u64, mut seen: Set<str>, mut it
     for r in agg.records { if seen.insert(r.name.clone()) { items.push((r.name.clone(), record_definition(r, ""))) } }
 }
 
-fn Printer.definitions(p: Printer, w: lift.World) -> Vec<(str, str)> {
+pub fn Printer.definitions(p: Printer, w: lift.World) -> Vec<(str, str)> {
     let items: Vec<(str, str)> = []
-    if p.is_exact { return items }
+    if p.mode.is_exact() { return items }
     let seen: Set<str> = Set.new()
     if w.debug.functions.get_view(p.f.blocks[0].addr) is .Some(source) { related(w.debug, source, mut seen, mut items) }
     let pc = p.f.blocks[0].addr

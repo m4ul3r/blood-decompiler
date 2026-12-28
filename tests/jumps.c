@@ -192,6 +192,132 @@ b2: sum *= 5; m = *code++ & 3; if (!--left) return sum; goto up;
 b3: sum ^= 77; if (!--left) return sum; k = *code++ & 3; goto enter;
 }
 
+// Tables of offsets, which are counted from a label, and a jump to one label or an entry.
+//@ i32 offset_tables i32 u8*
+KEEP i32 offset_tables(i32 i, const u8 *code) {
+    static const i32 first[4] = { &&a0 - &&start, &&a1 - &&start, &&a2 - &&start, &&a3 - &&start };
+    static const i32 second[8] = { &&b0 - &&start, &&b1 - &&start, &&b2 - &&start, &&b3 - &&start, &&a1 - &&start, &&a2 - &&start, &&b1 - &&start, &&start - &&start };
+    i32 sum = 0, left = 25;
+    goto *(&&start + first[i & 3]);
+start: if (!--left) return sum - 7; sum += 3; goto *(&&start + second[*code++ & 7]);
+a0: sum += 1; goto *(&&start + second[*code++ & 7]);
+a1: sum ^= 100; if (!--left) return sum; goto *(sum & 1 ? &&start + first[*code++ & 3] : &&b2);
+a2: sum += 1000; if (!--left) return sum; goto *(&&start + first[*code++ & 3]);
+a3: return sum * 9;
+b0: sum -= 5; if (!--left) return sum; goto *(&&start + first[*code++ & 3]);
+b1: sum ^= 9; if (!--left) return sum; goto *(&&start + second[*code++ & 7]);
+b2: sum *= 5; if (!--left) return sum; goto *(&&start + first[3 - (*code++ & 3)]);
+b3: return sum;
+}
+
+// Two paths to the same load of an offset. The byte on each path is masked for that table alone.
+//@ i32 masked_tables i32 u8*
+KEEP i32 masked_tables(i32 i, const u8 *code) {
+    static const i32 small[] = { &&add - &&base, &&done - &&base };
+    static const i32 large[] = { &&add - &&base, &&flip - &&base, &&twice - &&base, &&done - &&base };
+    const i32 *table;
+    u8 index;
+    i32 sum = i, left = 12;
+    if (i & 1) goto more;
+less:
+    table = small;
+    index = *code++ & 1;
+    goto next;
+more:
+    table = large;
+    index = *code++ & 3;
+next:
+    goto *(&&base + table[index]);
+base: return -1;
+add: sum += 5; if (--left) goto more; return sum;
+flip: sum ^= 7; if (--left) goto less; return sum;
+twice: sum *= 2; if (--left) goto less;
+done: return sum + 1;
+}
+
+// The first jump uses a slice of p. The other can still use all of p, and its mask
+// is selected independently of the table.
+//@ u32 sliced_tables u32 u32 u32
+KEEP u32 sliced_tables(u32 which, u32 wide, u32 x) {
+    static const void *const p[] = { &&p0, &&p1, &&p2, &&p3 };
+    static const void *const q[] = { &&q0, &&q1, &&q2, &&q3 };
+    if (which & 2) goto *p[2 + (x & 1)];
+    const void *const *table = (which & 1) ? p : q;
+    goto *table[x & ((wide & 1) ? 3 : 1)];
+p0: return 10;
+p1: return 11;
+p2: return 12;
+p3: return 13;
+q0: return 20;
+q1: return 21;
+q2: return 22;
+q3: return 23;
+}
+
+// Each step chooses the next table but uses this step's index with the previous table.
+static volatile u32 chosen;
+//@ u32 delayed_table u32
+KEEP u32 delayed_table(u32 x) {
+    static const void *const p[] = { &&p0, &&p1, &&p2, &&p3 };
+    static const void *const q[] = { &&q0, &&q1, &&q2, &&q3 };
+    const void *const *next = q, *const *now;
+    u32 r = 0, i, left = 4;
+step:
+    if (!left--) return r;
+    now = next;
+    if (x & 1) { chosen = 1; next = p; i = (x >> 1) & 1; }
+    else { chosen = 2; next = q; i = (x >> 1) & 3; }
+    x >>= 3;
+    goto *now[i];
+p0: r = r * 10 + 1; goto step;
+p1: r = r * 10 + 2; goto step;
+p2: r = r * 10 + 3; goto step;
+p3: r = r * 10 + 4; goto step;
+q0: r = r * 10 + 5; goto step;
+q1: r = r * 10 + 6; goto step;
+q2: r = r * 10 + 7; goto step;
+q3: r = r * 10 + 8; goto step;
+}
+
+// An interpreter with a table for each of its three states. The same number means something else in each.
+//@ i32 table_by_state i32 u8*
+KEEP i32 table_by_state(i32 state, const u8 *code) {
+    static const void *const idle[4] = { &&add, &&wake, &&skip, &&stop };
+    static const void *const busy[4] = { &&twice, &&sleep, &&add, &&fail };
+    static const void *const asleep[2] = { &&wake, &&skip };
+    i32 sum = 1, left = 30;
+    if (state & 1) goto run; else goto rest;
+rest: if (!--left) return sum; goto *(state & 2 ? asleep[*code++ & 1] : idle[*code++ & 3]);
+run: if (!--left) return sum; goto *busy[*code++ & 3];
+add: sum += 11; if (state & 1) goto run; goto rest;
+skip: code++; sum ^= 6; goto rest;
+twice: sum *= 2; goto run;
+wake: state = 1; sum -= 4; goto run;
+sleep: state = sum & 2; goto rest;
+stop: return sum + 1000;
+fail: return -sum;
+}
+
+// One table for four jumps. The first one takes any entry. The bits of the others only leave some, which start in the middle of it.
+static volatile u32 entry;
+//@ u32 parts_of_a_table u32 u32 u32
+KEEP u32 parts_of_a_table(u32 which, u32 i, u32 x) {
+    static const void *const p[] = { &&p0, &&p1, &&p2, &&p3, &&p4, &&p5, &&p6, &&p7 };
+    entry = i % 8;
+    if ((which & 3) == 0) goto *p[entry];
+    if ((which & 3) == 1) goto *p[(i & 1) | 2];
+    if ((which & 3) == 2) goto *p[4 + ((i & 3) ^ 1)];
+    goto *(p + 8)[(i32)(i | ~3u)];
+p0: return x + 10;
+p1: return x * 11;
+p2: return x ^ 12;
+p3: return 13 - x;
+p4: return x * 14 + i;
+p5: return x * 15 - i;
+p6: return (x + 16) ^ i;
+p7: return x * 17;
+}
+
 // Some rare cases, which GCC moves into a part of its own. The first of them comes after other code there.
 static volatile i32 warnings;
 static __attribute__((noinline, cold)) void note_rare(i32 k) { warnings += k; }

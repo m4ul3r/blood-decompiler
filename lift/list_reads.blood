@@ -1,0 +1,478 @@
+/// How much of the stack a function with a list of arguments reads for certain first arguments: `sum(7, ...)` takes seven.
+///
+/// This goes through the code of the function like the processor, but only calculates with numbers and places on the stack. What it
+/// has loaded from elsewhere is not known, unless nothing can change it, so both ways of a branch that depends on that are taken. If
+/// the list ends where such a value says so, there is no answer, and also if the list goes into memory that others can see. If it goes
+/// to another function in the file, this looks at that as well.
+namespace lift
+
+/// How many values to look at for one call at most. Each argument of a list takes a few dozen.
+priv const MOST_VALUES: u64 = 1 << 13
+
+/// How far apart the stacks of functions are that call each other here. Where the inner one really is does not matter.
+priv const APART: i64 = 1 << 32
+
+@derive(Copy, Eq)
+pub enum Known {
+    Number(u64)
+    /// The address of something in the image.
+    Data(u64)
+    /// The stack pointer on entry to the first function and so much.
+    Place(i64)
+    /// Something else, which does not lead to the stack.
+    Other
+    /// It may lead to the list, but where is not known.
+    Lost
+}
+
+/// The state on one way through the function.
+priv struct Path {
+    block: u32
+    /// What phis, loads and calls have given.
+    values: Map<u32, Known>
+    /// What the function has stored on its stack, and with how many bytes.
+    stored: Map<i64, Kept>
+    /// Others have the address of something there, so any call and any store elsewhere can change it.
+    is_shared: bool = false
+    /// Another function had the list. It can have left it anywhere there.
+    has_spread: bool = false
+}
+
+@derive(Copy)
+priv struct Kept { held: Known, size: u64 }
+
+priv struct Reading {
+    convention: abi.Convention
+    /// What is in the registers for arguments of the function that this is in, and where the stack pointer was on entry to it.
+    given: Vec<Known>
+    base: i64
+    /// How many functions this is in, and how many more values it may look at.
+    depth: u64
+    left: u64
+    variadic: Option<Variadic>
+    /// Where the first register for arguments would be saved, right below the arguments on the stack, or where those start.
+    list: i64
+    /// Up to where the stack was read.
+    end: i64
+    /// Code that this does not go through may have the address of something on the stack, so what it does with a list there does not show.
+    is_out: bool = false
+    /// The other functions that got the list.
+    others: Vec<u64> = []
+}
+
+/// The list went out of sight, or this takes too long.
+priv struct Unclear {}
+
+/// What is in register `r` at this point, as far as `Reading` can use it.
+pub fn Lifter.known_in(mut l: Lifter, r: u32) -> Known {
+    let n = l.f.node(l.read_in(l.block, r))
+    match n.op { .Const => .Number(n.imm), .Address => .Data(n.imm), _ => .Other }
+}
+
+/// How many words of the stack that this function was called with belong to the list of `to`, which it jumps to now. One too
+/// many does no harm. `.None` if nothing shows it.
+pub fn Lifter.words_for_list(mut l: Lifter, w: World, to: u64, s: abi.Signature) -> Option<u64> {
+    let c = l.convention
+    let entry = w.code_behind(to)
+    let .Some(last) = w.finished.get_view(entry) else { return .Some(0) }
+    if !(last.lifted.variadic is .Some(v) && !v.is_fixed) { return .Some(0) }
+    let given = [l.known_in(c.ints[k]) for k in 0..c.int_count]
+    let named = s.named_words(c)
+    let format = if named > 0 && named <= c.int_count { given[named - 1] } else { Known.Other }
+    let list = if c.is_in_a_row() { c.row_start() } else { c.stack_start }
+    let r = Reading { convention: c, given, base: 0, depth: 0, left: MOST_VALUES, variadic: last.lifted.variadic, list, end: c.stack_start }
+    let is_all = r.finds(w, last.lifted.f)
+    let seen = ((r.end - c.stack_start).to_u64() + c.bytes() - 1) / c.bytes()
+    if is_all { return .Some(seen) }
+    // The C library has functions of this kind that leave the rest to the kernel.
+    if abi.variadic_limits(w.label(to)) is .Some((most, _)) { return .Some(most.saturating_sub(c.int_count)) }
+    let at = match format { .Number(at) | .Data(at) => at, _ => return .None }
+    // In a library, a count is also the address of something: of the header of the file, or of a name in the table for the loader.
+    if !w.image.is_for_data(at) && !w.image.is_code(at) { return .None }
+    let text = w.text_at(at)?
+    if text.len() == 0 { return .None }
+    let words = w.words_for_text(s, text, named)?.saturating_sub(c.int_count)
+    if seen <= words { return .Some(words) }
+    // It may read more than that, perhaps on a way that this text does not lead to. But the list of `sum("100% sure", a, b, 0)`
+    // has nothing to do with the text, so this has to be a function that looks for conversions, or for groups.
+    // `Py_BuildValue("O(OO)", ..)` has formats with parentheses.
+    let sign = if text.contains("%") { PERCENT } else if text.contains("(") && !text.contains(" ") { 40u64 } else { return .None }
+    let is_reader = looks_for(last.lifted.f, sign) || r.others.any { x => w.finished.get_view(x) is .Some(l) && looks_for(l.lifted.f, sign) }
+    if is_reader { .Some(words) } else { .None }
+}
+
+/// How many words the function with the signature `s` takes at most if its last named argument, which is number `named`, is `text`.
+priv fn World.words_for_text(w: World, s: abi.Signature, text: str, named: u64) -> Option<u64> {
+    let c = w.convention
+    let words = named
+    if s.format_slots(c, text, s.scans, .None) is .Some(kinds) && !kinds.is_empty() {
+        let floats: u64 = 0
+        for kind in kinds {
+            if kind.is_float() && (c.style == .SystemV || c.style == .Aapcs64) { floats += 1; if floats <= c.float_count { continue } }
+            let size = ((c.bits(kind) + c.word - 1) / c.word).to_u64()
+            if size > 1 { words += words % 2 }
+            words += size
+        }
+        return .Some(words)
+    }
+    let is_printf = text.contains("%")
+    // Without conversions, a sentence is a message.
+    if !is_printf && text.contains(" ") { return .Some(named) }
+    words += most_words(text, is_printf, c.word)?
+    // A single word that is too long for the registers may be a message as well, or the letters of a format.
+    if is_printf || words <= c.int_count { .Some(words) } else { .None }
+}
+
+/// How many words the arguments for a format can have at most if only its reader knows the letters in it. Either each `%` and
+/// each `*` stands for an argument, or each character.
+priv fn most_words(text: str, is_printf: bool, word: u8) -> Option<u64> {
+    let count: u64 = 0
+    // `%3$d` takes the third.
+    let last: u64 = 0
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len() {
+        if is_printf {
+            if bytes[at] != '%' { at += 1; continue }
+            at += 1
+            if at < bytes.len() && bytes[at] == '%' { at += 1; continue }
+            let number: u64 = 0
+            while at < bytes.len() && !is_a_letter(bytes[at]) {
+                if bytes[at] == '*' { count += 1 }
+                if bytes[at] == '$' { last = std.num.max(last, number) }
+                number = if bytes[at] >= '0' && bytes[at] <= '9' && number < 1000 { number * 10 + (bytes[at] - '0').to_u64() } else { 0 }
+                at += 1
+            }
+            if at == bytes.len() { break }
+        }
+        let b = bytes[at]
+        at += 1
+        // It may say how many of something there are.
+        if b >= '0' && b <= '9' { return .None }
+        if !is_a_letter(b) && b != '#' && b != '&' && b != '!' && b != '*' { continue }
+        // On a machine with 32 bits, these can stand for a number of two words, which may start at an even one.
+        let is_wide = word < 64 && match b { 'D' | 'E' | 'F' | 'G' | 'K' | 'L' | 'Q' | 'a' | 'e' | 'f' | 'g' | 'j' | 'l' | 'q' => true, 'd' => !is_printf, _ => false }
+        // A `long double` is never in a register for words on x86-64.
+        if is_printf && b == 'L' && word == 64 { return .None }
+        // In a kernel, `%b` also takes the names of the bits.
+        count += if is_wide { 3 } else if is_printf && b == 'b' { 2 } else { 1 }
+    }
+    .Some(if last > count { last * (if word < 64 { 3 } else { 1 }) } else { count })
+}
+
+priv fn is_a_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Whether `Reading.end` says how far `f` reads now.
+priv fn Reading.finds(mut r: Reading, w: World, f: ir.Func) -> bool {
+    let nothing: Map<i64, Kept> = Map.new()
+    try { r.run(w, f, nothing, false)? } catch { _ => { return false } }
+    true
+}
+
+priv fn Reading.run(mut r: Reading, w: World, f: ir.Func, stored: Map<i64, Kept>, is_shared: bool) fails { Unclear } {
+    let work: Vec<Path> = [Path { block: 0, values: Map.new(), stored: stored.clone(), is_shared }]
+    let seen: Set<str> = Set.new()
+    let has_forked = false
+    while (try work.pop()).ok() is .Some(way) {
+        loop {
+            // Two ways that only differ in what is not known are one.
+            if has_forked && !seen.insert(way.key()) { break }
+            for s in f.blocks[way.block].stmts { r.step(w, f, mut way, s)? }
+            match f.blocks[way.block].end {
+                .Jump(to) => r.enter(f, mut way, to)?
+                .Branch { cond, yes, no } => {
+                    match r.value(f, way, cond, 0)? {
+                        .Number(n) => { let to = if n & 1 != 0 { yes } else { no }; r.enter(f, mut way, to)? }
+                        _ => {
+                            has_forked = true
+                            let other = way.clone()
+                            r.enter(f, mut other, no)?
+                            work.push(move other)
+                            r.enter(f, mut way, yes)?
+                        }
+                    }
+                }
+                .Switch { value, cases, default } => {
+                    if r.value(f, way, value, 0)? is .Number(n) {
+                        let to = default
+                        for k in cases { if k.value == n { to = k.block; break } }
+                        // The code before it made sure that this value does not come here, but it does.
+                        if to == ir.NONE { fail Unclear {} }
+                        r.enter(f, mut way, to)?
+                    } else {
+                        has_forked = true
+                        for k in cases {
+                            let other = way.clone()
+                            r.enter(f, mut other, k.block)?
+                            work.push(move other)
+                        }
+                        if default == ir.NONE { break }
+                        r.enter(f, mut way, default)?
+                    }
+                }
+                .Return { value, .. } => {
+                    if value != ir.NONE { if r.value(f, way, value, 0)? is .Place(at) && at >= r.list { fail Unclear {} } }
+                    break
+                }
+                .Stop => break
+                .Unknown(_) => { fail Unclear {} }
+            }
+        }
+    }
+}
+
+/// Everything that is known on this way, in order.
+priv fn Path.key(way: Path) -> str {
+    let all: Vec<(i64, u64, u64)> = []
+    way.values.for_each { id, held => match held { .Number(n) => all.push((id.to_i64(), 0, n)), .Data(n) => all.push((id.to_i64(), 3, n)), .Place(at) => all.push((id.to_i64(), 1, at.to_u64())), .Lost => all.push((id.to_i64(), 2, 0)), .Other => () } }
+    way.stored.for_each { at, x => match x.held { .Number(n) => all.push((at, 3 + x.size, n)), .Data(n) => all.push((at, 300 + x.size, n)), .Place(to) => all.push((at, 100 + x.size, to.to_u64())), .Lost => all.push((at, 200, 0)), .Other => () } }
+    all.sort()
+    let out = "${way.block} ${way.is_shared} ${way.has_spread}"
+    for (a, b, c) in all { out.push(" $a:$b:$c") }
+    out
+}
+
+/// Goes on to block `to`: its phis take what they get on this edge, all at the same time.
+priv fn Reading.enter(mut r: Reading, f: ir.Func, mut way: Path, to: u32) fails { Unclear } {
+    let edge = Option<u64>.None
+    for k in 0..f.blocks[to].preds.len() { if f.blocks[to].preds[k] == way.block { edge = .Some(k); break } }
+    let new: Vec<(u32, Known)> = []
+    for p in f.phis_of(to) {
+        let phi: view ir.Phi = f.phis[p]
+        let held = if edge is .Some(k) && k < phi.args.len() { r.value(f, way, phi.args[k], 0)? } else { Known.Lost }
+        new.push((f.resolve(phi.node), held))
+    }
+    for (id, held) in new { way.values.insert(id, held) }
+    way.block = to
+}
+
+priv fn Reading.step(mut r: Reading, w: World, f: ir.Func, mut way: Path, s: ir.Stmt) fails { Unclear } {
+    match s {
+        .Load(raw) => {
+            let id = f.resolve(raw)
+            let n = f.nodes[id]
+            if n.op != .Load { return }
+            let size = (n.bits / 8).to_u64()
+            let held = match r.value(f, way, n.a, 0)? {
+                .Place(at) => r.load(way, at, size)?
+                .Number(from) | .Data(from) => if w.read_only(from, n.bits) is .Some(v) { Known.Number(v) } else { Known.Other }
+                .Lost => { fail Unclear {} }
+                _ => Known.Other
+            }
+            way.values.insert(id, held)
+        }
+        .Store { addr, value } => {
+            let held = r.value(f, way, value, 0)?
+            match r.value(f, way, addr, 0)? {
+                .Place(at) => {
+                    let size = (f.node(value).bits / 8).to_u64()
+                    way.forget(at, size)
+                    way.stored.insert(at, Kept { held, size })
+                }
+                .Lost => { fail Unclear {} }
+                _ => {
+                    if r.is_list(held) { fail Unclear {} }
+                    if held is .Place(_) { way.is_shared = true; r.is_out = true }
+                    if way.is_shared { r.lose_stored(mut way) }
+                }
+            }
+        }
+        .Call(raw) => {
+            let id = f.resolve(raw)
+            let n = f.nodes[id]
+            if n.op != .Call { return }
+            let call: view ir.Call = f.calls[n.imm]
+            let sees_stack = false
+            let gets_list = false
+            let given: Vec<Known> = []
+            if call.callee is .Helper(name) && f.asms[name] == "va_start" {
+                let .Some(v) = r.variadic else { fail Unclear {} }
+                let .Place(at) = r.value(f, way, call.args[0], 0)? else { fail Unclear {} }
+                let c = r.convention
+                let rest = Known.Place(r.base + c.stack_start + (v.on_stack * c.bytes()).to_i64())
+                // How far the saved registers go, and where they end does not matter.
+                let fields: Vec<(i64, u64, Known)> = if c.style == .SystemV {
+                    [(0, 4, Known.Number(v.ints * 8)), (4, 4, .Number(48 + v.floats * 16)), (8, 8, rest), (16, 8, .Other)]
+                } else if c.style == .Aapcs64 {
+                    [(0, 8, rest), (8, 8, .Other), (16, 8, .Other), (24, 4, Known.Number((0u64).wrapping_sub((c.int_count - v.ints) * 8) & 0xffff_ffff)), (28, 4, .Other)]
+                } else { fail Unclear {} }
+                for (field, size, held) in fields { way.forget(at + field, size); way.stored.insert(at + field, Kept { held, size }) }
+                return
+            }
+            if call.callee is .Direct(to) {
+                // What it does before `longjmp` counts when `setjmp` returns again.
+                if w.returns_twice(to) { fail Unclear {} }
+                // In a function that calls itself, this can be from before it was known what it takes.
+                if w.signature(to) is .Some(s) && call.args.len() < s.named_words(r.convention) { fail Unclear {} }
+            }
+            if r.is_out { way.stored.for_each { _, x => if r.is_list(x.held) { gets_list = true } }; if gets_list { fail Unclear {} } }
+            let is_plain = call.floats.is_empty() && call.extra.is_empty() && n.a == ir.NONE
+            for k in 0..call.args.len() {
+                let held = r.value(f, way, call.args[k], 0)?
+                if held is .Place(_) || held == .Lost { sees_stack = true }
+                if r.is_list(held) { gets_list = true }
+                // One on the stack would have to be found there.
+                if k >= r.convention.int_count && (held is .Place(_) || held == .Lost) { is_plain = false }
+                if f.node(call.args[k]).bits > r.convention.word { is_plain = false }
+                given.push(held)
+            }
+            for list in [call.floats.view_of(), call.extra.view_of()] { for a in list { let held = r.value(f, way, a, 0)?; if held is .Place(_) || held == .Lost { sees_stack = true; gets_list = gets_list || r.is_list(held) } } }
+            if n.a != ir.NONE { if r.value(f, way, n.a, 0)? is .Place(_) { sees_stack = true } }
+            if sees_stack {
+                // It can get the list from there, or change what is there.
+                way.stored.for_each { _, x => if r.is_list(x.held) { gets_list = true } }
+                if call.callee is .Helper(_) { fail Unclear {} }
+                if gets_list {
+                    if !is_plain || r.depth >= 3 { fail Unclear {} }
+                    let .Direct(to) = call.callee else { fail Unclear {} }
+                    let .Some(next) = w.finished.get_view(to) else { fail Unclear {} }
+                    r.others.push(to)
+                    let before = std.mem.replace(mut r.given, given)
+                    let own = r.variadic
+                    r.variadic = next.lifted.variadic
+                    r.base -= APART
+                    r.depth += 1
+                    r.run(w, next.lifted.f, way.stored, way.is_shared)?
+                    r.depth -= 1
+                    r.base += APART
+                    r.given = before
+                    r.variadic = own
+                    way.has_spread = true
+                } else { r.is_out = true }
+                way.is_shared = true
+            }
+            if way.is_shared { r.lose_stored(mut way) }
+            way.values.insert(id, .Other)
+        }
+        .Asm(_) => { fail Unclear {} }
+    }
+}
+
+priv fn Reading.is_list(r: Reading, held: Known) -> bool { match held { .Lost => true, .Place(at) => at >= r.list, _ => false } }
+
+/// Someone else may have changed what is stored, or gone on with the list that was there.
+priv fn Reading.lose_stored(r: Reading, mut way: Path) {
+    for at in way.stored.keys() { if way.stored.get_cloned(at) is .Some(x) { way.stored.insert(at, Kept { held: if way.has_spread || r.is_list(x.held) { .Lost } else { .Other }, size: x.size }) } }
+}
+
+/// Takes out what the function had stored in these bytes.
+priv fn Path.forget(mut way: Path, at: i64, size: u64) {
+    let gone: Vec<i64> = []
+    way.stored.for_each { from, x => if from < at + size.to_i64() && at < from + x.size.to_i64() { gone.push(from) } }
+    for g in gone { if way.stored.get_cloned(g) is .Some(x) { way.stored.insert(g, Kept { held: .Other, size: x.size }) } }
+}
+
+/// What `size` bytes at `at` hold. Those of the caller count as read.
+priv fn Reading.load(mut r: Reading, way: Path, at: i64, size: u64) -> Known fails { Unclear } {
+    let end = at + size.to_i64()
+    if way.stored.get_cloned(at) is .Some(x) && x.size == size { return x.held }
+    // Nobody has put these arguments where this could see them.
+    if at < r.base + APART / 2 && end > r.base + r.convention.stack_start && r.depth > 0 { return .Other }
+    if end > r.convention.stack_start {
+        if end > r.convention.stack_start + (MOST_ON_STACK * r.convention.bytes()).to_i64() { fail Unclear {} }
+        if end > r.end { r.end = end }
+        return .Other
+    }
+    // A part of something, or more than one thing.
+    let is_part = false
+    let leads = false
+    way.stored.for_each { from, x => if from < end && at < from + x.size.to_i64() { is_part = true; if r.is_list(x.held) { leads = true } } }
+    if leads || (way.has_spread && !is_part && at < r.base + r.list) { return .Lost }
+    let word = r.convention.bytes()
+    let first = r.base + r.list
+    if !is_part && at >= first && at < r.base + r.convention.stack_start && size == word && (at - first).to_u64() % word == 0 && (at - first).to_u64() / word < r.given.len() { return r.given[(at - first).to_u64() / word] }
+    .Other
+}
+
+/// What `raw` is on this way.
+priv fn Reading.value(mut r: Reading, f: ir.Func, way: Path, raw: u32, depth: u64) -> Known fails { Unclear } {
+    if r.left == 0 { fail Unclear {} }
+    r.left -= 1
+    if raw == ir.NONE { return .Other }
+    let id = f.resolve(raw)
+    let n = f.nodes[id]
+    match n.op {
+        .Const => return .Number(n.imm & ir.mask(n.bits))
+        .Frame => return .Place(r.base + n.imm.to_i64())
+        .Address => return .Data(n.imm)
+        .Input => {
+            for k in 0..r.convention.int_count { if r.convention.ints[k].to_u64() == n.imm && k < r.given.len() { return match r.given[k] { .Number(v) => .Number(v & ir.mask(n.bits)), other => other } } }
+            return .Other
+        }
+        .Phi | .Load | .Call => return way.values.get_cloned(id) ?? .Lost
+        .CallExtra | .Undef | .Unknown | .Canary | .Weak => return .Other
+        _ => ()
+    }
+    if depth > 100 { return .Lost }
+    let a = if n.a == ir.NONE { Known.Other } else { r.value(f, way, n.a, depth + 1)? }
+    if n.op == .Select {
+        return match a {
+            .Number(v) => r.value(f, way, if v & 1 != 0 { n.b } else { n.c }, depth + 1)?
+            _ => { let x = r.value(f, way, n.b, depth + 1)?; let y = r.value(f, way, n.c, depth + 1)?; if x == y { x } else if r.is_list(x) || r.is_list(y) { .Lost } else { .Other } }
+        }
+    }
+    let b = if n.b == ir.NONE { Known.Other } else { r.value(f, way, n.b, depth + 1)? }
+    let c = if n.c == ir.NONE { Known.Other } else { r.value(f, way, n.c, depth + 1)? }
+    let from = if n.a == ir.NONE { 0u8 } else { f.node(n.a).bits }
+    let mask = ir.mask(n.bits)
+    match (a, b) {
+        (.Place(x), .Number(y)) => match n.op {
+            .Add => return place(x, ir.signed(y, n.bits))
+            .Sub => return place(x, ir.signed((0u64).wrapping_sub(y) & mask, n.bits))
+            .And => {
+                // How far the stack pointer is from a multiple of this is known up to what the convention promises.
+                let (multiple, off) = r.convention.alignment
+                let down = (0u64).wrapping_sub(ir.signed(y, n.bits).to_u64())
+                if down > 0 && down <= multiple && down & (down - 1) == 0 {
+                    let over = x + off.to_i64()
+                    return .Place((over.to_u64() & (0u64).wrapping_sub(down)).to_i64() - off.to_i64())
+                }
+            }
+            _ => ()
+        }
+        (.Number(x), .Place(y)) if n.op == .Add => return place(y, ir.signed(x, n.bits))
+        (.Data(x), .Number(y)) => match n.op {
+            .Add => return .Data(x.wrapping_add(y) & mask)
+            .Sub => return .Data(x.wrapping_sub(y) & mask)
+            .Eq if y == 0 => return .Number(0)
+            .Ne if y == 0 => return .Number(1)
+            _ => return .Other
+        }
+        (.Number(x), .Data(y)) if n.op == .Add => return .Data(x.wrapping_add(y) & mask)
+        (.Place(x), .Place(y)) => match n.op {
+            .Sub => return .Number((x - y).to_u64() & mask)
+            .Eq => return .Number(if x == y { 1 } else { 0 })
+            .Ne => return .Number(if x != y { 1 } else { 0 })
+            .Ult | .Slt => return .Number(if x < y { 1 } else { 0 })
+            .Ule | .Sle => return .Number(if x <= y { 1 } else { 0 })
+            _ => ()
+        }
+        _ => ()
+    }
+    if r.is_list(a) || r.is_list(b) || r.is_list(c) {
+        // A comparison leads nowhere.
+        return if n.bits == 1 { .Other } else { .Lost }
+    }
+    if a is .Place(_) || b is .Place(_) || c is .Place(_) { return if n.bits == 1 { .Other } else { .Lost } }
+    // What one side decides.
+    if n.op == .LogicalAnd && (a == .Number(0) || b == .Number(0)) { return .Number(0) }
+    if n.op == .LogicalOr && (a == .Number(1) || b == .Number(1)) { return .Number(1) }
+    let .Number(x) = a else { return .Other }
+    match n.op {
+        .Neg => return .Number((0u64).wrapping_sub(x) & mask)
+        .Not => return .Number(~x & mask)
+        .Zext | .Trunc => return .Number(x & mask)
+        .Sext => return .Number(ir.signed(x, from).to_u64() & mask)
+        .LogicalNot => return .Number(x ^ 1)
+        _ => ()
+    }
+    let .Number(y) = b else { return .Other }
+    match n.op {
+        .LogicalAnd => .Number(x & y & 1)
+        .LogicalOr => .Number((x | y) & 1)
+        _ => if ir.fold(n.op, if n.op.is_comparison() { from } else { n.bits }, x, y) is .Some(v) { .Number(v) } else { .Other }
+    }
+}
+
+/// The place that is `by` away from `at`. Nothing is this far away on a stack.
+priv fn place(at: i64, by: i64) -> Known { if by > APART || by < -APART { .Lost } else { .Place(at + by) } }

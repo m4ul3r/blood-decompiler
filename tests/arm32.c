@@ -94,6 +94,16 @@ uint64_t wide_parts(uint64_t a, uint64_t b, uint64_t *quotient) { b |= 1; *quoti
 //@ u64 merged_remainder u64 u64 u32
 uint64_t merged_remainder(uint64_t a, uint64_t b, uint32_t c) { return c & 1 ? a % (b | 1) : a; }
 
+// The function also stores what it returns.
+//@ u64 adds_in_place u64* u64
+uint64_t adds_in_place(uint64_t *p, uint64_t a) { *p += a; return *p; }
+
+//@ u64 keeps_product u32 u32 u64*
+uint64_t keeps_product(uint32_t a, uint32_t b, uint64_t *p) { return *p = (uint64_t)a * b; }
+
+//@ u64 sum_or_first u64 u64 u32
+uint64_t sum_or_first(uint64_t a, uint64_t b, uint32_t c) { return c & 1 ? a + b : a; }
+
 // It is already where the next call wants its second argument.
 static __attribute__((noinline)) uint32_t fold(uint32_t a, uint64_t b) { return (uint32_t)(b >> 32) * 31 + (uint32_t)b + a; }
 
@@ -205,6 +215,20 @@ int32_t structure_to_pointer(const int32_t *p, int32_t k) {
     struct settings s;
     for (int32_t i = 0; i < 50; i++) s.words[i] = p[i & 15] - i;
     return behind(s, k);
+}
+
+// The first word on the stack has no value. The next member and the
+// argument after the structure must still reach the indirect call.
+struct partial_record { uint32_t a, b, c, d, unset, last; };
+static uint32_t read_partial(struct partial_record s, uint32_t k) {
+    return s.a + 3 * s.last + 7 * k;
+}
+static uint32_t (*volatile partial_call)(struct partial_record, uint32_t) = read_partial;
+//@ u32 unset_stack_member u32 u32
+uint32_t unset_stack_member(uint32_t a, uint32_t k) {
+    struct partial_record s;
+    s.a = a; s.b = 2; s.c = 3; s.d = 4; s.last = a * 3;
+    return partial_call(s, k) + 1;
 }
 
 // Only the caller shows that `wraps` has arguments on the stack, with a word between them that nobody sets.

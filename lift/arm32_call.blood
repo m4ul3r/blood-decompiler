@@ -4,7 +4,7 @@ namespace lift
 /// Lifts one instruction that does not end its block.
 pub fn Lifter.arm32_insn(mut l: Lifter, w: World, i: arm32.Insn) {
     l.begin_instruction()
-    if i.flow() is .Call { .. } || i.flow() is .CallRegister { let node = l.arm32_call(w, i, false); l.loses_link(arm32.LR.to_u32(), node); return }
+    if i.flow() is .Call || i.flow() is .CallRegister { l.cleared = 0; let node = l.arm32_call(w, i, false); l.loses_link(arm32.LR.to_u32(), node); return }
     let moves_stack = (i.written() >> SP_ARM32) & 1 != 0
     let before = if moves_stack { l.read(SP_ARM32) } else { ir.NONE }
     if i.is_conditional() {
@@ -19,13 +19,20 @@ pub fn Lifter.arm32_insn(mut l: Lifter, w: World, i: arm32.Insn) {
     if !is_known { l.arm32_unmodelled(i) }
     if moves_stack { l.grow_stack(before, i.addr) }
     l.end_instruction()
+    // GCC clears the unused registers together, after the last store.
+    // It can follow the general registers with loads of floating zeros.
+    if i.class == .DataImmediate && !i.is_conditional() {
+        let d = i.data()
+        if d.op == .Mov && d.operand is .Immediate { value, .. } && value == 0 { l.cleared |= 1u32 << d.rd; return }
+    }
+    if i.class != .FloatLoadStore || !i.bit(20) || i.rn() != arm32.PC { l.cleared = 0 }
 }
 
 /// What the variable holds after an instruction with a condition that writes `value` to it.
 pub fn Lifter.guarded(mut l: Lifter, variable: u32, value: u32) -> u32 {
     let old = l.read_in(l.block, variable)
     let (holds, is_opposite) = l.guard
-    if is_opposite { l.f.select(holds, old, value) } else { l.f.select(holds, value, old) }
+    if is_opposite { l.choice(holds, old, value) } else { l.choice(holds, value, old) }
 }
 
 /// The last instruction of a block, which goes somewhere. It can load other registers along the way, as `pop`
@@ -65,22 +72,160 @@ pub fn Lifter.arm32_callee(mut l: Lifter, w: World, i: arm32.Insn) -> ir.Callee 
     if i.target() is .Some(to) && (i.class == .BranchLink || i.class == .Branch) { return .Direct(w.image.target_of(to)) }
     let target = if i.class == .BranchLinkExchange { l.r(i, i.exchange_register()) } else { l.target }
     if target == ir.NONE { target = l.f.undef(32) }
+    l.note_way_to(i.addr, target)
     if l.f.as_fixed(target) is .Some(raw) {
         // The lowest bit says which instruction set it has.
-        let to = if w.image.is_code(raw & ~1u64) { raw & ~1u64 } else { raw }
-        if w.is_function(to) { return .Direct(w.image.target_of(to)) }
+        if w.callee_at(if w.image.is_code(raw & ~1u64) { raw & ~1u64 } else { raw }) is .Some(to) { return .Direct(to) }
     }
     if l.f.node(target).op == .Weak { return .Direct(l.f.node(target).imm) }
     .Pointer(target)
 }
 
+/// Linux's fixed helper address, not the nearby compare-exchange and barrier entries.
+priv const KUSER_GET_TLS: u64 = 0xffff_0fe0
+
+/// One complete helper or linker jump. Return the destination and the first byte
+/// after the instructions and their literal, so a prefix of another function cannot match.
+priv fn thread_step(im: elf.Image, at: u64, end: u64, thumb: bool) -> Option<(u64, u64)> {
+    let code = im.bytes_at(at)?
+    let i = arm32.decode(code, 0, at, thumb, 0)?
+    if i.is_conditional() { return .None }
+    if i.leaves_thumb() {
+        // `bx pc; nop` (or a branch back to the veneer), then A32.
+        if at % 4 != 0 || code.len() < 4 || im.mode_at(at + 4) != .Arm { return .None }
+        let pad = std.bytes.load_u16_le(code, 2)
+        if pad != 0xbf00 && pad != 0x46c0 && pad != 0xe7fd { return .None }
+        i = arm32.decode(code, 4, at + 4, false, 0)?
+        if i.is_conditional() { return .None }
+    }
+    // A plain branch stays in the same instruction set. Preserve that bit
+    // just as a pointer in a literal does.
+    if i.class == .Branch { return .Some((i.target()? | (if i.is_thumb { 1 } else { 0 }), i.end())) }
+    let after = i.end()
+    if i.class == .LoadLiteral {
+        let a = i.access()
+        let slot = i.target()?
+        if !a.is_load || a.size != 4 || a.writes_back || slot % 4 != 0 || !im.is_fixed(slot)
+            || im.relocations.pointers.contains(slot) || im.relocations.threads.contains(slot) { return .None }
+        let data = im.bytes_at(slot)?
+        if data.len() < 4 { return .None }
+        let to = im.word32(data, 0).to_u64()
+        if a.rt != arm32.PC {
+            if a.rt != 0 && a.rt != 12 { return .None }
+            let j = arm32.decode(code, after - at, after, i.is_thumb, 0)?
+            if j.is_conditional() { return .None }
+            if !j.is_thumb && (j.word == 0xe08c_f00f || j.word == 0xe08f_f00c) && a.rt == 12 {
+                // PIC veneer: ldr ip, [pc]; add pc, ip, pc; .word distance
+                to = (j.pc() + to) & 0xffff_ffff
+            } else if j.class != .BranchExchange || j.exchange_register() != a.rt { return .None }
+            after = j.end()
+        }
+        if slot == ((after + 3) & ~3u64) && slot + 4 <= end {
+            if slot != after {
+                if code.len() < after - at + 2 { return .None }
+                let pad = std.bytes.load_u16_le(code, after - at)
+                if pad != 0 && pad != 0xbf00 { return .None }
+            }
+            after = slot + 4
+        }
+        return .Some((to, after))
+    }
+    let j = arm32.decode(code, after - at, after, i.is_thumb, 0)?
+    if j.is_conditional() { return .None }
+    // mrc p15, 0, r0, c13, c0, 3; bx lr
+    if i.word == 0xee1d_0f70 && j.class == .BranchExchange && j.exchange_register() == arm32.LR {
+        return .Some((KUSER_GET_TLS, j.end()))
+    }
+    let (r, to) = if i.class == .DataImmediate && (j.class == .DataImmediate || j.class == .WideAdd) {
+        let first = i.data()
+        let second = j.data()
+        let .Immediate { value: mask, .. } = first.operand else { return .None }
+        let .Immediate { value, .. } = second.operand else { return .None }
+        if first.op != .Mvn || second.op != .Sub || first.sets_flags || second.sets_flags || first.rd != second.rn || (first.rd != 0 && first.rd != 12) { return .None }
+        let target = (~mask).wrapping_sub(value).to_u64()
+        if !i.is_thumb && second.rd == arm32.PC { return .Some((target, j.end())) }
+        (second.rd, target)
+    } else if i.class == .MoveWide && !i.is_upper() && j.class == .MoveWide && j.is_upper() && i.rd() == j.rd() {
+        (i.rd(), i.wide_value().to_u64() | (j.wide_value().to_u64() << 16))
+    } else { return .None }
+    if r != 0 && r != 12 { return .None }
+    let jump = arm32.decode(code, j.end() - at, j.end(), i.is_thumb, 0)?
+    if jump.is_conditional() || jump.class != .BranchExchange || jump.exchange_register() != r { return .None }
+    .Some((to, jump.end()))
+}
+
+/// Follow only complete veneers. A stripped image may have put the next
+/// instruction set or the local destination in the same estimated extent.
+priv fn thread_reader(im: elf.Image, f: elf.Function) -> bool {
+    let at = f.addr
+    let end = at + f.size
+    let estimated = f.estimated
+    let thumb = match im.mode_at(at) { .Thumb => true, .Arm => false, _ => return false }
+    for _ in 0..4 {
+        let .Some((to, after)) = thread_step(im, at, end, thumb) else { return false }
+        if after != end {
+            // A literal pool can hide the mode of the code immediately after
+            // it. Only follow the exact landing address, never skip more bytes.
+            if !estimated || after >= end || after != (to & ~1u64) { return false }
+            at = after
+            thumb = to & 1 != 0
+            continue
+        }
+        if to == KUSER_GET_TLS { return true }
+        at = im.target_of(to & ~1u64)
+        if im.extern_at(at) is .Some(e) { return e.name == "__aeabi_read_tp" }
+        let .Some(next) = im.function_at(at) else { return false }
+        if next.addr != at { return false }
+        if next.name == "__aeabi_read_tp" { return true }
+        thumb = im.mode_at(at) == .Thumb
+        if !thumb && im.mode_at(at) != .Arm { return false }
+        end = at + next.size
+        estimated = next.estimated
+    }
+    false
+}
+
+priv fn arm32_thread_readers(im: elf.Image) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    if im.machine == .Arm32 && im.format == .Elf && !im.microcontroller {
+        for f in im.functions {
+            if f.size <= 24 && thread_reader(im, f) { out.insert(f.addr) }
+        }
+    }
+    out
+}
+
+/// __aeabi_cfcmple and __aeabi_cdcmple call the three-way comparison
+/// and restore the argument registers. The reversed entrance first swaps
+/// the two words or the two pairs. The final `cmp r0,#0; cmnmi r0,#0`
+/// leaves N and borrow for -1, Z for 0 and neither for 1 (also unordered).
+priv fn Lifter.compare_soft(mut l: Lifter, w: World, addr: u64, d: elf.SoftHelper) -> u32 {
+    let width = if d.single { 1u32 } else { 2u32 }
+    let args: [u32; 4] = [ir.NONE; 4]
+    for r in 0..4u32 {
+        args[r] = if r >= 2 * width { l.read_in(l.block, r) } else { l.read(if d.op == .Reverse { r ^ width } else { r }) }
+    }
+    if d.op == .Reverse { for r in 0..2 * width { l.write(r, args[r]) } }
+    let answer = l.call_to(w, addr, .Direct(d.start + 16), false)
+    for r in 0..4u32 { l.write(r, args[r]) }
+    let one = l.f.constant(32, 1)
+    let biased = l.f.bin(.Add, 32, answer, one)
+    l.write(FLAGS, l.f.flags_sub(biased, one, ir.NONE))
+    answer
+}
+
 /// Lifts a call. `tail` is true for a jump to another function.
 pub fn Lifter.arm32_call(mut l: Lifter, w: World, i: arm32.Insn, tail: bool) -> u32 {
     let callee = l.arm32_callee(w, i)
-    if !tail && callee is .Direct(to) && w.name_of(to) is .Some(name) && name == "__aeabi_read_tp" {
-        // It only changes `r0`.
+    if !tail && callee is .Direct(to) && !w.image.soft_floats.is_empty() {
+        let at = if w.image.extern_at(to) is .Some(e) && e.like != 0 { e.like } else { to }
+        if w.image.soft_floats.get_cloned(at) is .Some(d) && (d.op is .Flags | .Reverse) { return l.compare_soft(w, i.addr, d) }
+    }
+    if !tail && callee is .Direct(to) && (w.facts.thread_readers.contains(to) || (w.name_of(to) is .Some(name) && name == "__aeabi_read_tp")) {
+        // The helper preserves r1-r3. The linker may use ip; arm32_insn loses lr.
         let base = l.f.input(FS_BASE, 32)
         l.write(0, base)
+        l.write(12, l.f.undef(32))
         return base
     }
     l.call_to(w, i.addr, callee, tail)
@@ -88,21 +233,25 @@ pub fn Lifter.arm32_call(mut l: Lifter, w: World, i: arm32.Insn, tail: bool) -> 
 
 /// Keeps an instruction this program has no model for as text, and forgets what it may write.
 priv fn Lifter.arm32_unmodelled(mut l: Lifter, i: arm32.Insn) {
-    let text = l.f.asms.len().to_u32()
     let shown = std.bytes.Bytes.new()
     arm32.push_insn(i, mut shown)
-    l.f.asms.push(std.bytes.Bytes.into_str(move shown) ?? "")
-    l.push(.Asm(text))
+    l.assembly(i.addr, std.bytes.Bytes.into_str(move shown) ?? "")
+    if i.writes_through() is .Some(r) { let at = l.read(r.to_u32()); l.may_write(at, 0) }
     let general = i.written()
+    // Loads of many registers say nothing about any one of them, and an address that is moved along is no result.
+    let is_named = general.popcount() <= 2
+    let address = i.writes_through() ?? 15
     let vectors = i.written_vectors()
     for r in 0..32u32 {
-        if r < 15 && (general >> r) & 1 != 0 { let gone = l.f.undef(32); l.write(r, gone) }
+        if r < 15 && (general >> r) & 1 != 0 { let gone = if is_named && r != address.to_u32() { l.unknown_result(32) } else { l.f.undef(32) }; l.write(r, gone) }
         if (vectors >> r) & 1 != 0 {
             let low = l.f.undef(l.bits_of(XMM_LOW + r))
             l.write(XMM_LOW + r, low)
             if l.is_split(r) { let high = l.f.undef(32); l.write(XMM_HIGH + r, high) }
         }
     }
+    // Even without a model for the status register, its NZCV effects are known.
+    if (i.class == .StatusRead || i.class == .StatusWrite || i.class == .StatusImmediate) && !i.sets_flags() { return }
     let gone = l.f.undef(8)
     l.write(FLAGS, gone)
 }
@@ -129,7 +278,7 @@ priv fn Lifter.arm32_system_call(mut l: Lifter, i: arm32.Insn) -> bool {
     let result = l.call_helper("raw_syscall${args.len() - 1}", args)
     l.set_r(0, l.f.trunc(32, result))
     if known is .Some((name, _)) && (name == "clone" || name == "clone3" || name == "vfork" || name == "rt_sigreturn" || name == "sigreturn") {
-        l.notes.push("the system call $name goes on with another stack, which C has no way to say")
+        l.notes.push(diagnostic.at(.Stack, i.addr, "the system call $name goes on with another stack, which C has no way to say"))
     }
     true
 }
@@ -177,9 +326,11 @@ priv fn Lifter.m_profile(mut l: Lifter, i: arm32.Insn) -> bool {
 
 /// System calls, and registers of the processor and of coprocessors.
 priv fn Lifter.arm32_system(mut l: Lifter, w: World, i: arm32.Insn) -> bool {
-    if w.image.microcontroller && i.is_thumb && !w.is_exact && l.m_profile(i) { return true }
+    if w.image.microcontroller && i.is_thumb && !w.mode.is_exact() && l.m_profile(i) { return true }
     match i.class {
         .Exception => !w.image.microcontroller && l.arm32_system_call(i)
+        // The flags for `sel` do not survive a call or a return.
+        .StatusWrite | .StatusImmediate => i.writes_only_ge() && !l.reads_ge
         .CoprocessorMove => {
             // `mrc p15, 0, rt, c13, c0, 3`: where the variables of the thread are.
             if (i.word & 0x0fff_0fff) == 0x0e1d_0f70 { let base = l.f.input(FS_BASE, 32); l.set_r(i.bits(12, 4).to_u8(), base); return true }

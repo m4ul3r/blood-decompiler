@@ -43,7 +43,7 @@ int through(int v) { int a = 4, b = 5; set_through(&a, v); set_through(&b, a); r
 int second_only(int v) { int a[2] = {9, 8}; set_second(a, v); return a[0] * 100 + a[1]; }
 //@ i32 swapped i32 i32
 int swapped(int a, int b) { int x = a, y = b; if (a < b) swap(&x, &y); return x * 2 - y; }
-//@ i64 widths i32 i64
+//@ long widths i32 long
 long widths(int v, long w) { char c; long l; int i; set_byte(&c, v); set_long(&l, w); set_one(&i, v); return c + l * 3 + i; }
 //@ f64 numbers f64 i32
 double numbers(double d, int v) { double x; int i; set_double(&x, d); set_one(&i, v); return x + i; }
@@ -53,7 +53,7 @@ int text_result(char *s) { char *p; set_text(&p, s); return (int)(p - s) * 10 + 
 int whole_structure(int v) { struct point p; set_point(&p, v); return p.x * 7 + p.y; }
 //@ i32 part_of_structure i32
 int part_of_structure(int v) { struct point p = {1, 2}; set_one(&p.y, v); set_point(&p, p.y + p.x); set_one(&p.x, v); return p.x * 7 + p.y; }
-//@ i64 mixed_structure i32
+//@ long mixed_structure i32
 long mixed_structure(int v) { struct mixed m; set_mixed(&m, v); return m.tag + m.size * 3 + m.count * 5 + m.total + (m.name != 0); }
 //@ i32 inner_structure i32
 int inner_structure(int v) { struct nested n = {1, {2, 3}, {4, 5, 6}, 7}; set_point(&n.inside, v); set_count(n.list, 3, v); n.after = v & 9; return points_at(&n) + n.before; }
@@ -69,7 +69,7 @@ int cleared(int v) { struct nested n; memset(&n, 0, sizeof n); set_one(&n.inside
 int copied(int v) { int a[4] = {v, 2, 3, 4}, b[4]; memcpy(b, a, sizeof b); set_one(&b[2], v); return sum_of(b, 4) - sum_of(a, 4); }
 //@ i32 recursive i32 i32
 int recursive(int v, int n) { int a = v, b = 1; int r = down_to(&a, n & 7); return r + a * 2 + b; }
-//@ i64 parsed i32
+//@ long parsed i32
 long parsed(int v) { char text[] = "12345x"; char *end; text[v & 3] = '0' + (v & 7); long n = strtol(text, &end, 10); return n * 8 + (end - text); }
 //@ i32 calendar i32
 int calendar(int v) { time_t t = v & 0xffffff; struct tm b; gmtime_r(&t, &b); return b.tm_year * 366 + b.tm_yday + b.tm_hour; }
@@ -144,7 +144,7 @@ int fixed_parts(int v, int n) {
 }
 
 // The address to return to is a value here, although the function also has to keep it for itself.
-//@ i64 knows_its_caller i64
+//@ long knows_its_caller long
 long knows_its_caller(long v) { struct request r; r.given = v; r.caller = __builtin_return_address(0); answer(&r); return r.answer; }
 
 // A pointer that is a variable itself and leads to the start of an array, whose elements are also used by name.
@@ -193,3 +193,42 @@ int down_and_up(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p
 int moved_limit(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5, *l = x + 2; lower(&l, 2); while (p > l) { --p; s = s * 3 + *p; *p += 5; } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }
 //@ i32 limit_in_loop i32 i32
 int limit_in_loop(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5, *l = x + 2; int n = 0; while (p > l) { --p; s = s * 3 + *p; *p += 5; if (n++ == 1) lower(&l, 2); } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }
+
+// The check of `std::string::append`: a number that is the distance of two pointers on one path.
+APART char *fill_some(char *p, int n) { for (int i = 0; i < (n & 31); i++) *p++ = i; return p; }
+//@ i64 checks_length i64 i32
+int64_t checks_length(int64_t size, int n) { char room[64]; if (n & 1) size = fill_some(room, n) - room; return size + 0x8000000000000003ull < 2 ? -1 : size; }
+
+// An index with a large number in it: 1 << 62, and the lowest number of 64 bits, which is its own opposite.
+APART uint64_t with_number(int i, uint64_t number) { return (uint64_t)(i & 15) + number; }
+//@ i32 far_writes i32 i32
+int far_writes(int i, int v) { volatile uint8_t b[16]; b[0] = v; b[5] = v + 1; b[15] = v + 2; b[with_number(i, 1ull << 62) - (1ull << 62)] = v + 9; return b[0] + b[5] * 2 + b[15] * 4; }
+//@ i32 lowest_writes i32 i32
+int lowest_writes(int i, int v) { volatile uint8_t b[16]; b[0] = v; b[5] = v + 1; b[15] = v + 2; b[with_number(i, 1ull << 63) - (1ull << 63)] = v + 9; return b[0] + b[5] * 2 + b[15] * 4; }
+//@ i32 lowest_reads i32 i32
+int lowest_reads(int i, int v) { uint8_t b[16], c[16]; for (int j = 0; j < 16; j++) { b[j] = j * v; c[j] = j ^ v; } uint64_t k = with_number(i & 14, 1ull << 63); return b[k - (1ull << 63)] + c[k - (1ull << 63) + 1 - (i & 1)] * 3; }
+//@ i32 far_reads i32 i32
+int far_reads(int i, int v) { char b[16]; fill_some(b, 16); b[v & 15] = v; return b[with_number(i, 1ull << 62) - (1ull << 62)]; }
+
+// One value of a thousand steps, each of which needs the one before.
+#define FOUR(x) x x x x
+//@ u32 long_hash u8*
+uint32_t long_hash(const uint8_t *p) { uint32_t h = 2166136261u; int k = 0; FOUR(FOUR(FOUR(FOUR(FOUR(h = (h ^ p[k & 15]) * 16777619u; k++;))))) return h; }
+
+// Pointers that go down from the end of an array, which can be where the first argument on the stack would be.
+//@ i32 down_to_start i32 i32
+int down_to_start(int a, int b) { int x[4] = {a, b, 3, a ^ b}; int *p = x + 4, s = 0; while (p > x) s = s * 3 + *--p; return s + x[0] - x[3]; }
+//@ i32 ge_stop i32 i32
+int ge_stop(int a, int b) { int x[4] = {a, b, 3, 4}; int *p = x + 4; while (p >= x + 1) *--p += 7; return x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7; }
+//@ i32 two_step i32 i32
+int two_step(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}; int *p = x + 6, s = 0; while (p > x + 1) { p -= 2; s = s * 3 + *p; *p += 5; } return s + x[0] + x[1] * 3 + x[2] * 5 + x[4]; }
+//@ i32 two_step_ge i32 i32
+int two_step_ge(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}; int *p = x + 6, s = 0; while (p >= x + 2) { p -= 2; s = s * 3 + *p; *p += 5; } return s + x[0] + x[1] * 3 + x[2] * 5 + x[4]; }
+//@ i32 old_value i32 i32
+int old_value(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5, *q; do { q = p; --p; s = s * 3 + *p; *p += 5; } while (q > x + 1); return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }
+//@ i32 old_break i32 i32
+int old_break(int a, int b) { int x[6] = {a, b, 3, 4, a ^ b, 6}, s = 0; int *p = x + 5; for (;;) { int *q = p--; s = s * 3 + *p; *p += 5; if (q <= x + 1) break; } return s + x[0] + x[1] * 3 + x[2] * 5 + x[3] * 7 + x[4] * 9 + x[5] * 11; }
+//@ i32 last_first i32 i32
+int last_first(int a, int b) { volatile int x[4] = {a, b, 3, 4}; volatile int *p = x + 4; int s = 0; do { p--; s = s * 5 + *p; } while (p != x); return s; }
+//@ i64 swaps i64* i32
+int64_t swaps(int64_t *v, int n) { int64_t t[4] = {v[0], v[1], v[2], v[3]}; int64_t *a = t, *b = t + 4; while (a < b) { int64_t s = *a; *a++ = *--b; *b = s; } return t[0] * 3 + t[1] + t[(n & 3)] * 7; }

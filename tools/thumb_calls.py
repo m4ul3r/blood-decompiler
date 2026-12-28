@@ -261,6 +261,7 @@ def run(corpus, base, text, folder):
     subprocess.run(RECOMPILE + ["-c", *[f"{name}.c" for name in present]], capture_output=True, cwd=folder)
     compiled = [name for name in present if (folder / f"{name}.o").exists()]
     results = {name: "do not compile" for name in own if name not in compiled}
+    if len(results) == len(own): return results
     uses = collections.defaultdict(set)
     for line in check(["arm-none-eabi-nm", "-A", "-u", *[f"{name}.o" for name in compiled]], cwd=folder).splitlines():
         file, name = re.match(r"(\w+)\.o:.* (\S+)$", line).groups()
@@ -272,6 +273,7 @@ def run(corpus, base, text, folder):
         # The output can say itself that something is not known.
         if all(n in symbols or n.startswith(("unknown_", "__aeabi")) for n in uses[name]): made.append(name); needed |= uses[name]
         elif name in own: results[name] = "are incomplete"
+    if len(results) == len(own): return results
     # Recompiled functions call each other.
     check(["arm-none-eabi-ld", "-r", "-o", "copies.o", *[f"{name}.o" for name in made]], cwd=folder)
     check(["arm-none-eabi-objcopy", *[f"--redefine-sym={name}=copy_{name}" for name in made], folder / "copies.o"])
@@ -296,19 +298,39 @@ def run(corpus, base, text, folder):
     program = folder / "both.elf"
     check(RECOMPILE + ["-nostdlib", "-T", folder / "layout.ld", "-Wl,--no-warn-rwx-segments,--build-id=none", *known,
                        RUNNER, folder / "tables.c", folder / "copies.o", folder / "original.o", "-lgcc", "-o", program])
+    return run_program(["qemu-arm", program.name], folder, own, results)
+
+
+def run_program(command, folder, own, results):
+    """Require a runs/result pair for every copy. Only what ends the program during a call can be resumed."""
     at = 0
-    while at < len(own):
-        end = "crash"
-        try: shown = subprocess.run(["qemu-arm", program, str(at)], capture_output=True, text=True, timeout=5, cwd=folder).stdout
-        except subprocess.TimeoutExpired as e: shown, end = (e.stdout or b"").decode(), "hang"
-        running = None
-        for line in shown.splitlines():
-            k, what = line.split()
-            running = int(k) if what == "runs" else None
-            if what != "runs": results[own[int(k)]] = what
-        if running is None: break
-        results[own[running]] = end
-        at = running + 1
+    while len(results) < len(own):
+        try:
+            done = subprocess.run([*command, str(at)], capture_output=True, text=True, timeout=5, cwd=folder)
+            if done.returncode > 0:
+                raise RuntimeError(f"{folder}: {command[0]} exited {done.returncode}: {done.stderr.strip()[-900:]}")
+            shown, end = done.stdout, "crash" if done.returncode else None
+        except subprocess.TimeoutExpired as e:
+            shown, end = (e.stdout or b"").decode(), "hang"
+        lines = iter(shown.splitlines())
+        for k in range(at, len(own)):
+            name = own[k]
+            if name in results: continue
+            if next(lines, None) != f"{k} runs":
+                raise RuntimeError(f"{folder}: expected {command[0]} to run {name}")
+            row = next(lines, None)
+            if row is None:
+                # It can also end the program without a crash.
+                results[name] = end or "left"
+                at = k + 1
+                break
+            number, _, what = (row or "").partition(" ")
+            if number != str(k) or what not in ("same", "calls", "arguments", "memory", "sink", "result"):
+                raise RuntimeError(f"{folder}: invalid or missing result for {name}: {row!r}")
+            results[name] = what
+        else:
+            if end or next(lines, None) is not None:
+                raise RuntimeError(f"{folder}: unexpected {end or 'output'} after the last function")
     return results
 
 
@@ -335,6 +357,7 @@ def main():
     parser.add_argument("--keep", type=pathlib.Path, help="keep all files in this folder")
     args = parser.parse_args()
     if len(args.tool) > 2: parser.error("more than two builds")
+    if args.count < 1: parser.error("--count must be positive")
     if args.strict and args.no_run: parser.error("--strict needs the functions to run")
     # Functions that crash are expected here.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -364,10 +387,10 @@ def main():
                 if ran: line += f", {ran['same']} same" + "".join(f", {n} {what}" for what, n in ran.most_common() if what != "same")
                 print(f"{tool.name} {compiler}: {line}")
             outcomes.append(outcome)
-        if len(outcomes) == 2:
+        if len(outcomes) == 2 and not args.no_run:
             old, new = outcomes
-            worse = [key for key in new if old.get(key) == "same" and new[key] != "same"]
-            better = [key for key in new if new[key] == "same" and old.get(key) != "same"]
+            worse = [key for key in old if old[key] == "same" and new[key] != "same"]
+            better = [key for key in new if new[key] == "same" and old[key] != "same"]
             print(f"{len(better)} functions became right, {len(worse)} wrong" + "".join(f"\n   {base} {name}: {new[base, name]}" for base, name in worse))
             if worse: return 1
         if args.strict:
