@@ -83,6 +83,7 @@ def compare_roundtrip(base, head, *args):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["base"] and len(sys.argv) == 4:
         base, output = sys.argv[2:]
+        blood(base, "toolchain", "install", pin(base), check=True)
         blood(base, "pkg", "fetch", check=True)
         if compare_lint(base, "."):
             sys.exit(1)
