@@ -25,6 +25,13 @@ class Regressions(unittest.TestCase):
         (self.head / "main.blood").write_text(original.replace("answer();", "answer(); answer();"))
         self.assertTrue(regressions.compare_lint(self.base, self.head))
 
+    def test_findings_of_another_blood_version_are_not_compared(self):
+        for directory, version in (self.base, "0.0.23"), (self.head, "0.0.25"):
+            (directory / "package.blood").write_text(f'Package {{\n    name: "sample"\n    toolchain: "{version}"\n}}\n')
+        (self.base / "main.blood").write_text("pub fn main() -> u8 { 0 }\n")
+        (self.head / "main.blood").write_text("pub fn main() -> u8 { let unused: u8 = 1; 0 }\n")
+        self.assertFalse(regressions.compare_lint(self.base, self.head))
+
     def test_compiler_rejection_is_not_a_lint_verdict(self):
         (self.base / "package.blood").write_text('Package { name: "sample" }\n')
         (self.base / "main.blood").write_text('pub fn main() -> u8 { missing_function() }\n')

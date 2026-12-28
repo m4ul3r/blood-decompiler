@@ -8,19 +8,20 @@ import collections
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
 
 
 def blood(directory, *args, **options):
-    # Before the manifest pin, both the source and the binfmt lock required 0.0.19.
-    # Never overwrite the base's manifest or lock with the candidate's dependencies.
-    lock = pathlib.Path(directory) / "package.lock"
-    env = None
-    if lock.is_file() and 'ref: "refs/tags/v0.0.19"' in lock.read_text():
-        env = dict(os.environ, BLOOD_TOOLCHAIN="0.0.19")
-    return subprocess.run(["blood", *args], cwd=directory, env=env, **options)
+    # Each directory names its version of Blood. Never overwrite the base's manifest or lock with the candidate's.
+    return subprocess.run(["blood", *args], cwd=directory, **options)
+
+
+def pin(directory):
+    found = re.search(r'^\s*toolchain: "([^"]+)"', (pathlib.Path(directory) / "package.blood").read_text(), re.MULTILINE)
+    return found and found[1]
 
 
 def lint(directory):
@@ -42,6 +43,10 @@ def lint(directory):
 
 
 def compare_lint(base, head):
+    if pin(base) != pin(head):
+        # Another version has other rules, so findings would be new that the pull request has nothing to do with.
+        print(f"::notice::Blood {pin(base)} and {pin(head)}: lint findings are not compared")
+        return False
     old = lint(base)
     added = lint(head) - old
     for (severity, rule, definition, message), count in sorted(added.items()):

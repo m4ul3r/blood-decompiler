@@ -171,7 +171,8 @@ def main() -> None:
         if not selected:
             continue
         seen.update(selected)
-        headers = constant(text, "HEADERS")
+        # Units need GCC because of the calls in them. Helpers have none, so Clang can stand in for a missing cross compiler.
+        headers = constant(text, "HEADERS").replace('#error "Compile this unit with GCC"\n', "")
         if target.startswith("arm"):
             headers += constant(text, "HEADERS_ARM")
         if target == "arm32":
