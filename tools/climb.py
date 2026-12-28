@@ -26,8 +26,8 @@ largest group first with three examples: what to work on next. With --base the s
 binary, and the exit status is 1 if a function is WRONG that was not, if a result that the source has is
 dropped that was not, if a file fails or takes more than three times as long (and a second more), or if
 fewer functions are clean. Losing comparisons, turning a match into a partial result, or reducing the number
-of verified clean functions also fails. The rule of check_types.py is a gate as well: more numbers became
-pointers than the other way round.
+of verified clean functions also fails. A function that is only no longer clean because it has a note now is no
+loss. The rule of check_types.py is a gate as well: more numbers became pointers than the other way round.
 
 --metrics also prints lines `METRIC name=value`: clean, wrong, dropped_results, extra_results,
 parameters_off (functions with another number of parameters), gotos, notes, unmodelled, undefined_inputs
@@ -572,8 +572,11 @@ def gates(new, base, changed, retime):
     if slow:
         said.append(f"{len(slow)} files take more than three times as long ({', '.join(slow[:6])})")
     before, after = totals(base), totals(new)
-    for key in ("clean", "verified_clean"):
-        if after[key] < before[key]:
+    # A note where there was none says what the output cannot know. That is no loss, although the function is not clean with it.
+    noted = [one for label, run in new.items() for address, one in run["functions"].items() if is_clean(base[label]["functions"][address])
+             and not one["apart"] and [axis for axis in AXES if one["fails"].get(axis)] == ["admitted"] and all(cause.startswith("note: ") for cause in one["fails"]["admitted"])]
+    for key, excused in (("clean", len(noted)), ("verified_clean", sum(one["compared"] and one["behavior"] == "same" for one in noted))):
+        if after[key] + excused < before[key]:
             said.append(f"fewer {key} functions ({before[key]} -> {after[key]})")
     # The rule of check_types.py. Its other one, about results that got lost, is the second gate above for each function.
     turned = collections.Counter()

@@ -115,6 +115,15 @@ EOF
         self.assertEqual((total["wrong"], len(changed["new_partial"]), len(changed["new_unchecked"])), (0, 1, 0))
         self.assertTrue(any("became partial" in reason for reason in failures))
 
+    def test_a_note_on_a_right_function_is_no_loss(self):
+        _, new, old, changed, failures = self.compare(self.tool("noted", "return ADD(a1);", "// Note: incomplete\n"))
+        self.assertEqual((old["clean"], new["clean"], len(changed["lost_clean"])), (2, 1, 1))
+        self.assertEqual(failures, [])
+        # The same note does not excuse a `goto` that the source does not have.
+        _, new, _, _, failures = self.compare(self.tool("jumps", "goto out;\nout:\n    return ADD(a1);", "// Note: incomplete\n"))
+        self.assertEqual(new["clean"], 1)
+        self.assertTrue(any("fewer clean functions" in reason for reason in failures))
+
     def test_compile_failure_is_wrong_but_not_compared(self):
         _, total, _, changed, _ = self.compare(self.tool("bad", "return undeclared;"))
         self.assertEqual((total["wrong"], total["behavior_compared"], len(changed["new_unchecked"])), (1, 0, 1))

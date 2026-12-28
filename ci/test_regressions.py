@@ -14,7 +14,7 @@ class Regressions(unittest.TestCase):
         for directory in self.base, self.head:
             directory.mkdir()
 
-    def test_moved_advice_and_another_of_the_same_kind(self):
+    def test_only_new_warnings_fail(self):
         for directory in self.base, self.head:
             (directory / "package.blood").write_text('Package { name: "sample" }\n')
         # An unused local makes both lints exit 1. Discarding a pure result is advice only.
@@ -23,6 +23,8 @@ class Regressions(unittest.TestCase):
         (self.head / "main.blood").write_text("\n" + original)
         self.assertFalse(regressions.compare_lint(self.base, self.head))
         (self.head / "main.blood").write_text(original.replace("answer();", "answer(); answer();"))
+        self.assertFalse(regressions.compare_lint(self.base, self.head))
+        (self.head / "main.blood").write_text(original.replace("answer();", "let another: u8 = 2; answer();"))
         self.assertTrue(regressions.compare_lint(self.base, self.head))
 
     def test_findings_of_another_blood_version_are_not_compared(self):
@@ -52,6 +54,9 @@ int second(int n) { return n & 3; }
         self.assertFalse(regressions.compare_roundtrip(self.base, self.head, *args))
         (self.head / source.name).write_text(text.replace("n & 3", "-1"))
         self.assertTrue(regressions.compare_roundtrip(self.base, self.head, *args))
+        (self.base / source.name).write_text(text.replace("n & 7", "-1").replace("n & 3", "-1"))
+        (self.head / source.name).write_text(text)
+        self.assertFalse(regressions.compare_roundtrip(self.base, self.head, *args))
 
 
 def load_tests(loader, tests, pattern):

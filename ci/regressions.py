@@ -51,7 +51,8 @@ def compare_lint(base, head):
     added = lint(head) - old
     for (severity, rule, definition, message), count in sorted(added.items()):
         print(f"{definition}: {count} new {severity} [{rule}]: {message}")
-    return bool(added)
+    # As for `blood lint` itself, advice alone is no failure. Its texts can change with a size or a count, too.
+    return any(severity == "warning" for severity, *_ in added)
 
 
 def roundtrip(tool, args):
@@ -62,13 +63,16 @@ def roundtrip(tool, args):
         # A compiler or runner error can also exit 1, but won't produce a complete report.
         results = {(entry["build"], entry["source"], name): outcome
                    for entry in json.loads(report.read_text()) for name, (outcome, _) in entry["functions"].items()}
-    if done.returncode != ("WRONG" in results.values()) or "same" not in results.values():
-        sys.exit(f"{tool}: round trip failed or no successful comparisons")
+    if done.returncode != ("WRONG" in results.values()):
+        sys.exit(f"{tool}: round trip failed")
     return results
 
 
 def compare_roundtrip(base, head, *args):
     new = roundtrip(head, args)
+    # The base can have everything wrong if the pull request repairs that.
+    if "same" not in new.values():
+        sys.exit(f"{head}: no successful comparisons")
     old = roundtrip(base, args)
     if old.keys() != new.keys():
         sys.exit("round trip did not cover the same functions in both runs")
