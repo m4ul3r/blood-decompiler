@@ -2524,7 +2524,7 @@ priv const BELOW_ARRAYS: i64 = 1 << 32
 /// one that stands for the distance below some array of variable length. Which array does not
 /// matter, because there is nothing but arguments below any of them.
 ///
-/// On ARM64, the stack pointer stays at the start of such an array, and the arguments are the first thing in it:
+/// On either ARM ABI, the stack pointer can stay at the start of the allocation with the arguments first:
 /// see `ir.Func.room_above`. So a short distance above the start is a place as well.
 pub fn stack_place(c: abi.Convention, f: ir.Func, arrays: Set<u32>, id: u32) -> Option<i64> {
     if id == ir.NONE { return .None }
@@ -2532,7 +2532,7 @@ pub fn stack_place(c: abi.Convention, f: ir.Func, arrays: Set<u32>, id: u32) -> 
     if n.op == .Frame { return .Some(n.imm.to_i64()) }
     let (base, below) = f.below_top(id, c.stack_pointer)
     if below < -4096 || !(arrays.contains(base) || f.is_meeting(base, c.stack_pointer)) { return .None }
-    if below < 0 || (c.style == .Aapcs64 && below <= MOST_ROOM_ABOVE.to_i64()) { .Some(2 * BELOW_ARRAYS + below) } else { .None }
+    if below < 0 || ((c.style is .Aapcs32 | .Aapcs64) && below <= MOST_ROOM_ABOVE.to_i64()) { .Some(2 * BELOW_ARRAYS + below) } else { .None }
 }
 
 /// Where paths meet at `id`, a call can already have some of its arguments. If that is as much on each path, this is how far
@@ -2607,6 +2607,9 @@ pub struct Outgoing {
     /// The function stores and reloads its parameters as unoptimized code does.
     pub is_plain: bool = false
     pub copied: Vec<Copied>
+    /// A copy whose destination or callee was reloaded from a private spill.
+    /// The next lift uses the range only after it reaches the copy itself.
+    pub saved_copies: Map<u64, (i64, u64)> = Map.new()
     /// Where something is copied to that the function has no use for itself: the place and how many bytes.
     pub unread: Vec<(i64, u64)>
     /// The same where no pointer to it goes anywhere else. The function itself can still read there, or seem to: a call that is sure to
@@ -2653,6 +2656,55 @@ priv fn bounded_copies(w: World, f: ir.Func, arrays: Set<u32>, loops: Vec<Copied
         escapes.retain { e => if !is_done && e.offset == at { is_done = true; false } else { true } }
     }
     out
+}
+
+/// A complete frame word can be followed across calls only if its slot
+/// is private. `spilled` also requires all reaching stores to agree.
+priv fn saved_word(f: ir.Func, id: u32, given: Vec<Escape>, reached: Vec<(i64, u64)>) -> bool {
+    let n = f.node(id)
+    if n.op != .Load || n.bits != f.word { return false }
+    let .Some(at) = frame_offset(f, n.a) else { return false }
+    let bytes = f.word.to_i64() / 8
+    at < 0 && !is_exposed(given, [], at, bytes) && !is_reached(reached, at, bytes)
+}
+
+/// GCC for Thumb can save the destination, the address of memcpy, or both
+/// across another call. Resolve them on the settled graph, before promotion.
+priv fn World.saved_copy(w: World, f: ir.Func, arrays: Set<u32>, call: ir.Call, given: Vec<Escape>, reached: Vec<(i64, u64)>) -> Option<(i64, u64)> {
+    if call.args.len() < 3 || f.as_const(call.args[2]).is_none() { return .None }
+    let dest = call.args[0]
+    let saved = saved_word(f, dest, given, reached)
+    if call.callee is .Pointer(target) {
+        if !saved_word(f, target, given, reached) { return .None }
+    } else if !saved { return .None }
+    let bytes = w.copy_bytes(f, w.kept_callee(f, call.callee), call.args[2])?
+    let address = if saved { f.spilled(dest)? } else { dest }
+    .Some((stack_place(w.convention, f, arrays, address)?, bytes))
+}
+
+test "a copy can reload both its destination and its callee, but not from a clobbered slot" {
+    let code = elf.Segment { addr: 0x1000, size: 4, file_size: 4, offset: 0, executable: true, writable: false }
+    let w = World.new(elf.foreign_image(.Elf, .Arm32, b"\x1e\xff\x2f\xe1".to_vec(), 0x1000, false, [code], [], [], [elf.Import { name: "memcpy", slot: 0x3000, stub: 0 }])?)
+    // A long call can use a GLOB_DAT import that has no ELF function type.
+    w.image.relocations.externs[0].is_function = false
+    let to = w.image.place_of("memcpy")
+    let f = ir.Func.new()
+    f.word = 32
+    let slot = f.frame(-16)
+    let other = f.frame(-12)
+    let dst = f.frame(-56)
+    let dest = f.load(slot, 32)
+    let callee = f.load(other, 32)
+    let stores: Vec<ir.Stmt> = [.Store { addr: slot, value: dst }, .Store { addr: other, value: f.address(32, to) }]
+    f.blocks = [ir.Block { addr: 0x1000, stmts: stores, end: .Jump(1), preds: [] },
+        ir.Block { addr: 0x1010, stmts: [.Load(dest), .Load(callee)], end: .Stop, preds: [0] }]
+    let call = ir.Call { node: ir.NONE, addr: 0x1014, callee: .Pointer(callee), args: [dest, f.input(1, 32), f.constant(32, 16)], floats: [], certain: 3,
+        certain_floats: 0, written: 0, passed_on: 0, registers: [], on_stack: [], words: 0, guard: ir.NONE }
+    assert w.saved_copy(f, Set.new(), call, [], []) == .Some((-56, 16))
+    assert w.saved_copy(f, Set.new(), call, [Escape { offset: -16, both_ways: false }], []).is_none()
+    assert w.saved_copy(f, Set.new(), call, [], [(-12, 4)]).is_none()
+    f.blocks[0].stmts.push(.Store { addr: f.frame(-15), value: f.constant(8, 0) })
+    assert w.saved_copy(f, Set.new(), call, [], []).is_none()
 }
 
 /// What `id` starts with and by how much it grows each time, if it is a variable of the loop that is only block `b`.
@@ -2943,7 +2995,7 @@ priv fn outgoing_arguments(w: World, g: cfg.Graph, mut l: Lifter, given: u64) ->
     // Whether the function makes sure that the memory of an array is there.
     let probes_arrays = c.style == .Aapcs64 && arrays.len() > 0 && l.f.probes_steps()
     // Where the arrays themselves begin, behind the room for arguments.
-    let above = 2 * BELOW_ARRAYS + (if c.style == .Aapcs64 && arrays.len() > 0 { l.f.room_above().to_i64() } else { 0 })
+    let above = 2 * BELOW_ARRAYS + (if (c.style is .Aapcs32 | .Aapcs64) && arrays.len() > 0 { l.f.room_above().to_i64() } else { 0 })
     for k in 0..l.f.calls.len() {
         let ints = l.f.calls[k].certain
         let floats = l.f.calls[k].certain_floats
@@ -2965,6 +3017,14 @@ priv fn outgoing_arguments(w: World, g: cfg.Graph, mut l: Lifter, given: u64) ->
         }
     }
     let given_away = if c.word == 32 { given_away(c, f, arrays, escapes) } else { [] }
+    if c.style == .Aapcs32 {
+        for call in f.calls {
+            if w.saved_copy(f, arrays, call, given_away, u.reached) is .Some(place) {
+                out.saved_copies.insert(call.addr, place)
+                copies.push(place)
+            }
+        }
+    }
     // What each block does to known places on the stack: offset, size, and whether it reads. A load
     // is always there for a reason, even if what needs it is not known yet.
     let touches: Vec<Vec<(i64, i64, bool)>> = []
@@ -3023,6 +3083,7 @@ priv fn outgoing_arguments(w: World, g: cfg.Graph, mut l: Lifter, given: u64) ->
                     since = list.len()
                     let call: view ir.Call = f.calls[f.node(id).imm]
                     fresh = if call.callee is .Helper(name) && f.asms[name] == "__builtin_alloca" { f.resolve(id) } else { ir.NONE }
+                    if fresh != ir.NONE && c.style == .Aapcs32 { waiting.retain { x => x.0 < 2 * BELOW_ARRAYS } }
                     for (at, size) in waiting { out.written.insert((call.addr, at), size) }
                     if !c.is_in_a_row() { if w.may_take_words(call.callee) { waiting.clear() }; continue }
                     for (at, _) in waiting { found.push((call.addr, block, at)) }
@@ -3072,7 +3133,7 @@ priv fn outgoing_arguments(w: World, g: cfg.Graph, mut l: Lifter, given: u64) ->
             if !ever { out.words.insert((ir.NONE, at), size.to_u8()) }
         }
     }
-    let arriving = if out.words.len() > 0 { carry_arguments(w, f, arrays, starts, mut out) } else { Map.new() }
+    let arriving = if out.words.len() > 0 { carry_arguments(w, f, arrays, starts, mut out) } else { [] }
     if l.idle.len() > 0 {
         let writes: Map<i64, u64> = Map.new()
         for b in f.blocks {
@@ -3087,12 +3148,18 @@ priv fn outgoing_arguments(w: World, g: cfg.Graph, mut l: Lifter, given: u64) ->
     }
     if c.style == .Cdecl && w.image.format == .Pe && !w.facts.behind_stubs.is_empty() { out.fresh = w.find_fresh(f, arrays, starts); out.starts = starts.clone() }
     // What is left of that at each call. On Windows, a call only takes the words that it gets.
-    let left: Set<i64> = Set.new()
+    let left: Map<i64, u8> = Map.new()
     let current = ir.NONE
     for (block, index) in early {
-        if block != current { current = block; left = Set.new(); for at in arriving.get_cloned(block) ?? [] { left.insert(at) } }
+        if block != current { current = block; left = if arriving.is_empty() { Map.new() } else { std.mem.take(mut arriving[block]) } }
         let call: view ir.Call = f.calls[index]
-        for at in left.items_view() { out.stored.insert((call.addr, at), true) }
+        if c.style == .Aapcs32 && !left.is_empty() && call.callee is .Helper(name) && f.asms[name] == "__builtin_alloca" {
+            for at in left.keys() { if at >= 2 * BELOW_ARRAYS { left.remove(at) } }
+        }
+        for at in left.keys_view() {
+            out.stored.insert((call.addr, at), true)
+            if at >= 2 * BELOW_ARRAYS && c.style == .Aapcs32 && !out.written.contains((call.addr, at)) && left.get_cloned(at) is .Some(size) { out.written.insert((call.addr, at), size) }
+        }
         if c.style != .Windows || left.is_empty() { continue }
         let (at, most) = w.most_taken(call, starts)
         while at < most && (left.contains(at) || out.written.contains((call.addr, at))) { left.remove(at); at += c.bytes().to_i64() }
@@ -3316,7 +3383,8 @@ priv fn World.kept_callee(w: World, f: ir.Func, callee: ir.Callee) -> ir.Callee 
     if callee is .Pointer(target) && f.spilled(target) is .Some(kept) && f.as_fixed(kept) is .Some(raw) {
         // For 32-bit ARM, the lowest bit says which instruction set it has.
         let to = if w.convention.style == .Aapcs32 { raw & ~1u64 } else { raw }
-        if w.is_function(to) { return .Direct(w.image.target_of(to)) }
+        // The call itself shows that an untyped import is callable.
+        if w.callee_at(to) is .Some(addr) { return .Direct(addr) }
     }
     callee
 }
@@ -3359,8 +3427,9 @@ pub fn abi.Convention.fits_registers(c: abi.Convention, s: abi.Signature) -> boo
 /// Adds to `out` what some path to a block has written for the call there. Paths that only differ in
 /// an argument, or in the format it goes with, often share the call. One that passes less leaves
 /// something else in the place of the rest, which the callee ignores. Returns what gets to each block.
-priv fn carry_arguments(w: World, f: ir.Func, arrays: Set<u32>, starts: Map<u64, i64>, mut out: Outgoing) -> Map<u32, Vec<i64>> {
+priv fn carry_arguments(w: World, f: ir.Func, arrays: Set<u32>, starts: Map<u64, i64>, mut out: Outgoing) -> Vec<Map<i64, u8>> {
     let c = w.convention
+    let dynamic = c.style == .Aapcs32 && !arrays.is_empty()
     let reachable = f.reachable()
     // What is there at the end of each block, or `.None` where that is not known yet.
     let ready: Vec<Option<Map<i64, u8>>> = Vec.filled(f.blocks.len(), .None)
@@ -3373,9 +3442,18 @@ priv fn carry_arguments(w: World, f: ir.Func, arrays: Set<u32>, starts: Map<u64,
             let is_first = true
             for p in f.blocks[b].preds {
                 let .Some(there) = ready[p] else { continue }
+                // Ordinary slots may carry alternative argument lists. The
+                // prefix of a fresh ARM allocation instead needs a write on
+                // every incoming path, and only the common width is known.
+                if dynamic && !is_first {
+                    for at in state.keys() {
+                        if at < 2 * BELOW_ARRAYS { continue }
+                        let .Some(size) = there.get_cloned(at) else { state.remove(at); continue }
+                        if size < (state.get_cloned(at) ?? 0) { state.insert(at, size) }
+                    }
+                }
+                there.for_each { at, size => if (!dynamic || is_first || at < 2 * BELOW_ARRAYS) && size > (state.get_cloned(at) ?? 0) { state.insert(at, size) } }
                 is_first = false
-                // Keeping the larger one is what makes this end.
-                there.for_each { at, size => if size > (state.get_cloned(at) ?? 0) { state.insert(at, size) } }
             }
             if is_first && f.blocks[b].preds.len() > 0 { continue }
             entering[b] = state.clone()
@@ -3387,27 +3465,27 @@ priv fn carry_arguments(w: World, f: ir.Func, arrays: Set<u32>, starts: Map<u64,
                         while at < most && state.contains(at) { state.remove(at); at += c.bytes().to_i64() }
                     }
                     .Call(_) | .Asm(_) => state = Map.new()
-                    .Store { addr, .. } => if stack_place(c, f, arrays, addr) is .Some(at) && out.words.get_cloned((b.to_u32(), at)) is .Some(size) { state.insert(at, size) }
+                    .Store { addr, value } => if stack_place(c, f, arrays, addr) is .Some(at) && out.words.get_cloned((b.to_u32(), at)) is .Some(size) {
+                        state.insert(at, if dynamic && at >= 2 * BELOW_ARRAYS { f.node(value).bits / 8 } else { size })
+                    }
                     _ => ()
                 }
             }
             // More can mean that a call takes more, so what was there once stays.
-            if ready[b] is .Some(old) { old.for_each { at, size => if size > (state.get_cloned(at) ?? 0) { state.insert(at, size) } } }
+            if ready[b] is .Some(old) { old.for_each { at, size => if (!dynamic || at < 2 * BELOW_ARRAYS) && size > (state.get_cloned(at) ?? 0) { state.insert(at, size) } } }
             let is_same = ready[b] is .Some(old) && old == state
             if !is_same { ready[b] = .Some(state); changed = true }
         }
         if !changed { break }
     }
-    let arriving: Map<u32, Vec<i64>> = Map.new()
     for b in 0..entering.len() {
-        for at in entering[b].keys() {
-            arriving.push_entry(b.to_u32(), at)
+        for at in entering[b].keys_view() {
             if out.words.contains((b.to_u32(), at)) { continue }
             out.words.insert((b.to_u32(), at), entering[b].get_cloned(at) ?? c.bytes().to_u8())
             out.carried.insert((b.to_u32(), at))
         }
     }
-    arriving
+    entering
 }
 
 /// Whether some path from `touches[block][from]` on reads a part of `at..at + size` before writing that part.
