@@ -17,6 +17,16 @@ else:
     import thumb_calls
 
 
+def builds(arch):
+    """Whether a compiler here can make a library for `arch`. Many systems know `gcc -m32`, but not the headers and libraries for it."""
+    compiler = roundtrip.TARGETS[arch]().compiler("gcc")
+    if not shutil.which(compiler[0]):
+        return False
+    with tempfile.TemporaryDirectory() as work:
+        return not subprocess.run([*compiler, "-shared", "-fPIC", "-x", "c", "-", "-o", f"{work}/a.so"], input="#include <errno.h>\n",
+                                  capture_output=True, text=True).returncode
+
+
 class NativeTests(unittest.TestCase):
     def compare(self, original, rebuilt):
         return roundtrip.isolated(SimpleNamespace(f=original), SimpleNamespace(f=rebuilt),
@@ -158,7 +168,7 @@ double around(double a) {
         """What becomes of each function if the text `rebuilt` stands for the decompiled `original`."""
         target = roundtrip.TARGETS[arch]()
         emulator = getattr(target, "emulator", None)
-        if not shutil.which(target.compiler("gcc")[0]) or emulator and not shutil.which(emulator):
+        if not builds(arch) or emulator and not shutil.which(emulator):
             self.skipTest(f"no compiler or emulator for {arch}")
         with tempfile.TemporaryDirectory() as folder:
             place = Path(folder)
@@ -303,6 +313,8 @@ class LoadingTests(unittest.TestCase):
     def test_a_library_that_does_not_load_is_an_error_of_the_run(self):
         for arch in ("x86-64", "i386"):
             with self.subTest(arch=arch), tempfile.TemporaryDirectory() as folder:
+                if not builds(arch):
+                    self.skipTest(f"no compiler for {arch}")
                 place = Path(folder)
                 (place / "made").mkdir()
                 (place / "f.c").write_text("//@ i32 f i32\nint f(int x) { return 2 * x; }\n//@ i32 g i32\nint g(int x) { return x; }\n")
