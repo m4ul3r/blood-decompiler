@@ -23,6 +23,8 @@ pub struct Lifted {
     pub writes_pair: bool = false
     /// Whether it wrote the first register for numbers itself, with nothing after that, no call either, looking at it.
     pub puts_number: bool
+    /// The same for the second one on x86-64.
+    pub puts_second: bool
     /// See `Lifter.puts_word`.
     pub puts_word: bool
     /// A fresh temporary used x1..x7 after the last read of x0, which the function never wrote.
@@ -43,6 +45,8 @@ pub struct Lifted {
     /// The variables of which some instruction without a model needs what was there on entry. These are parameters, although
     /// no value in `f` shows it.
     pub unmodelled: Set<u64>
+    /// See `World.numbers_handed_on`.
+    pub handed_numbers: Option<HandedNumbers> = .None
     /// The way it ends shows that it returns nothing.
     pub ends_empty: bool
     /// See `ir.Func.is_plain`.
@@ -121,6 +125,9 @@ pub struct Lifted {
     pub holds_from_pointers: bool = false
     /// See `World.passes_on`.
     pub passes_on: Option<PassedOn> = .None
+    /// A tail jump that can also forward the incoming stack in a unit,
+    /// but must first replace an argument register.
+    pub sets_and_jumps: Option<(u64, JumpSetup)> = .None
     /// Functions of whose result it returns both words. `World.study` fills this in.
     pub hands_on: Set<u64> = Set.new()
     /// Functions whose first and second word some return gives back as they are, before that shows as a result.
@@ -538,7 +545,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
             }
             .Mips32 => l.mips_block(w, b.mips_code() ?? [], b.exit)
         }
-        let untouched = if !w.mode.is_exact() && b.exit is .Return { l.untouched_numbers() } else { 0u32 }
+        let untouched = if !w.mode.is_exact() { l.untouched_numbers() } else { 0u32 }
         let end = l.end_of(w, g, n, j)
         if end is .Return || end is .Unknown(_) { 
             let link = match w.image.machine { .Arm64 => l.read_in(block, 30), .Arm32 => l.read_in(block, arm32.LR.to_u32()), _ => ir.NONE }
@@ -554,7 +561,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         l.origins[block] = l.origin
         l.ends[block] = l.touched_until(0)
         l.ends[block].untouched_numbers = untouched
-        if !w.mode.is_exact() && l.f.blocks[block].end is .Branch {
+        if !w.mode.is_exact() && (l.f.blocks[block].end is .Branch | .Jump(_)) {
             for k in 0..l.convention.float_count {
                 if l.unread[XMM_LOW.to_u64() + k] { l.ends[block].fresh_numbers |= 1u32 << k.to_u32() }
             }
@@ -1144,7 +1151,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             let at = g.blocks[b - 1].last_addr()
             problems.push(diagnostic.at(.UnresolvedJump, at, "what the switch at the end of block 0x${elf.hex(l.f.blocks[b].addr)} depends on was not found"))
         }
-        let passes_on = if is_only_jump(g) && l.jumps_as_given { w.passes_on(l.f) } else { Option<PassedOn>.None }
+        let passes_on = if is_only_jump(g) && l.setup is .Same { w.passes_on(l.f) } else { Option<PassedOn>.None }
         let says_all = passes_on is .Some(_) && !w.shows_all(l.f)
         if says_all && passes_on is .Some(p) {
             // This says it all.
@@ -1154,6 +1161,15 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             problems.push(diagnostic.at(.Arguments, g.blocks[0].last_addr(), "all that this does is jump to `$next`, which also gets whatever else this was called with, on the stack or in registers, and all that it returns goes back to the caller"))
         }
         let may_forward = l.may_forward_stack(w, g)
+        let sets_and_jumps = Option<(u64, JumpSetup)>.None
+        if may_forward && !says_all && l.f.calls[0].callee is .Direct(to) && w.signature(to).is_none()
+            && (l.setup is .Word(_, _) || l.setup is .Number(_, _)) {
+            if w.writes_jumps() && w.passes_on(l.f) is .Some(p) && p.next == to {
+                sets_and_jumps = .Some((to, l.setup))
+            } else if trimmed.unseen.is_empty() && l.hidden_words.is_empty() {
+                problems.push(diagnostic.at(.Arguments, l.f.calls[0].addr, "the jump to `${w.label(to)}` can pass incoming stack arguments unchanged, although it sets a register"))
+            }
+        }
         for (at, k, is_known) in trimmed.unseen {
             let why = if is_known { "it has what the first function in this place takes, and another one can come later" } else { "nothing shows what the callee takes" }
             let stack = if may_forward { "; incoming stack arguments may also pass through unchanged" } else { "" }
@@ -1180,6 +1196,19 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let guessed: Set<u64> = Set.new()
         for c in l.f.calls {
             if c.callee is .Direct(to) && w.failed.contains(to) && guessed.insert(to) { problems.push(diagnostic.at(.Arguments, c.addr, "`${w.label(to)}` could not be analyzed, so what it takes and returns is a guess")) }
+            // An export can compute the first number but leave the next one
+            // untouched all the way to a callback. Its one-number twin has
+            // the same instructions. Do not add parameters on that evidence.
+            let k = c.floats.len()
+            if k > 0 && k < w.convention.float_count && c.kept_floats & (1u64 << k) != 0 && c.callee is .Direct(to)
+                && !w.has_callers(f.addr) && !w.declared.contains(f.addr) && !w.declared.contains(to) && w.image.symbol_at(f.addr) is .Some(s) && s.is_exported
+                && w.finished.get_view(to) is .Some(last) && last.lifted.drops_numbers && last.lifted.f.calls.len() == 1 {
+                let next: view ir.Call = last.lifted.f.calls[0]
+                if next.callee is .Pointer(_) && next.floats.len() == k {
+                    let reg = number_input_name(w.convention, XMM_LOW.to_u64() + k)
+                    problems.push(diagnostic.at(.Arguments, c.addr, "the call at 0x${elf.hex(c.addr)} may pass another number in `$reg` through `${w.label(to)}` to a function pointer; no caller shows whether this function receives it"))
+                }
+            }
             if w.image.machine == .Arm32 && c.callee is .Direct(to) {
                 if w.finished.get_view(to) is .Some(last) && last.lifted.returns_past {
                     problems.push(diagnostic.at(.Stack, c.addr, "the call at 0x${elf.hex(c.addr)} may return for its caller instead of continuing here"))
@@ -1330,10 +1359,10 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
             survey.written & 0xfe != 0 && l.f.calls.is_empty() && l.spares_x0()
         let done = Lifted {
             adjacent_defaults, cut_inputs: l.cut_inputs, high_evidence, writes_pair,
-            f: l.f, unmodelled, slots, kept, float_lead, leaves, may_leave: l.leaves(.Maybe, true).0, puts_number: direct[FIRST_NUMBER], puts_word: l.puts_word(), ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, whole_results, table_entries, popped, saves: l.saves, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, rounds_address: l.rounds_address, flagged, moved, variadic, before_list, reads_list, is_addressed, problems,
+            f: l.f, unmodelled, slots, kept, float_lead, leaves, may_leave: l.leaves(.Maybe, true).0, puts_number: direct[FIRST_NUMBER], puts_second: direct[FIRST_NUMBER + 1] && l.convention.style == .SystemV, puts_word: l.puts_word(), ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, whole_results, table_entries, popped, saves: l.saves, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, rounds_address: l.rounds_address, flagged, moved, variadic, before_list, reads_list, is_addressed, problems,
             survey, callees, imports, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, drops_numbers: trimmed.drops_numbers, hands_over: l.hands_over, open_jumps: l.open_jumps, left: l.left, is_open: leaves_lifted(g) || runs_on, switches_stack: !resumes && l.switches_stack(), registers: 0, relied_on: l.relied_on, models: w.models_of(l.f), holds_back: trimmed.holds_back, passes_on,
             is_wide, spares_x0, resumes, clobbered, returns_past,
-            holds_numbers: trimmed.holds_numbers, holds_from_pointers: trimmed.holds_from_pointers,
+            holds_numbers: trimmed.holds_numbers, holds_from_pointers: trimmed.holds_from_pointers, sets_and_jumps,
         }
         let has_return = w.returns(done)
         let (note, at) = match w.ending_inside(g, j, done.switches_stack, has_return) {
