@@ -1,7 +1,19 @@
 namespace bloodcomp
 
 priv fn ref_owner(mut db: bsqlite.Database, addr: u64, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec_params("INSERT INTO functions VALUES (?,?,'0','x86-64','','','',1,x'00')", [index_key(addr), bsqlite.OwnedVal.text(name)])?
+    let _ = db.exec_params("INSERT INTO functions VALUES (?,?,'x86-64',1,x'00')", [index_key(addr), bsqlite.OwnedVal.text(name)])?
+}
+
+/// Stores `refs` as all that the function at `owner` refers to, in place of its earlier ones if there are any.
+priv fn refer(mut db: bsqlite.Database, owner: u64, refs: [IndexEdge], again: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let groups = IndexGroups {}
+    if again { drop_graph(mut groups, owner) }
+    let found = index_refs(refs)?
+    let graph = IndexGraph {}
+    let code = index_code(owner, mut graph, [], found)
+    add_graph(mut groups, owner, wire(code), code, found)
+    write_batch(mut groups, mut db)?
+    finish_groups(mut groups, mut db)?
 }
 
 test "reference queries order shared sites, distinguish adjacent targets and replace just one owner" {
@@ -25,9 +37,9 @@ test "reference queries order shared sites, distinguish adjacent targets and rep
             IndexEdge { site: 0xffff, target: 0, kind: "write" },
             IndexEdge { site: 0x10000, target: 0x100, kind: "address" },
         ]
-        index_refs(mut db, top, mut high)?
-        index_refs(mut db, seam - 1, mut middle)?
-        index_refs(mut db, 0, mut low)?
+        refer(mut db, top, high)?
+        refer(mut db, seam - 1, middle)?
+        refer(mut db, 0, low)?
         let out = std.bytes.Bytes.new()
         query_index(mut db, options(["xrefs", "project", "end"])?, ProjectState {}, mut out)?
         let first = "0x0 α at 0x8000000000000000 call -> 0xffffffffffffffff\n0x0 α at 0x8000000000000000 tail -> 0xffffffffffffffff\n"
@@ -43,9 +55,7 @@ test "reference queries order shared sites, distinguish adjacent targets and rep
         out.clear()
         read_refs(mut db, 0, false, mut out)?
         assert out.to_str()? == "0x0 α at 0xffff write -> 0x0\n0x7fffffffffffffff split at 0x0 block-read -> 0x0\n"
-        let _ = db.exec_params("DELETE FROM xrefs WHERE owner=?", [index_key(0)])?
-        let replacement: Vec<IndexEdge> = [IndexEdge { site: 8, target: top - 1, kind: "thunk" }]
-        index_refs(mut db, 0, mut replacement)?
+        refer(mut db, 0, [IndexEdge { site: 8, target: top - 1, kind: "thunk" }], true)?
         out.clear()
         read_refs(mut db, top, true, mut out)?
         assert out.to_str()? == shared
@@ -72,28 +82,30 @@ test "unrecognized or damaged reference lists cannot produce a partial answer" {
         let _ = db.exec(INDEX_SCHEMA)?
         ref_owner(mut db, 0, "first")?
         ref_owner(mut db, std.u64.MAX, "last")?
-        let edge: Vec<IndexEdge> = [IndexEdge { site: 0, target: 0, kind: "future-kind" }]
-        assert (try index_refs(mut db, 0, mut edge)) is .Err(bsqlite.Error.Corrupt)
-        edge[0].kind = "call"
-        index_refs(mut db, 0, mut edge)?
-        index_refs(mut db, std.u64.MAX, mut edge)?
+        assert (try refer(mut db, 0, [IndexEdge { site: 0, target: 0, kind: "future-kind" }])) is .Err(bsqlite.Error.Corrupt)
+        for page in 0..2u64 {
+            refer(mut db, 0, [IndexEdge { site: page, target: page << 12, kind: "call" }], page != 0)?
+            refer(mut db, std.u64.MAX, [IndexEdge { site: 0, target: page << 12, kind: "call" }], page != 0)?
+        }
         let out = std.bytes.Bytes.new()
+        read_refs(mut db, 0x1000, true, mut out)?
+        assert out.to_str()? == "0x0 first at 0x1 call -> 0x1000\n0xffffffffffffffff last at 0x0 call -> 0x1000\n"
+        // Nobody refers to the first page any more.
+        assert project_number(db.query("SELECT count(*) FROM xrefs")?)? == 1
+        out.clear()
         out.push_str("prefix")
-        let _ = db.exec_params("UPDATE xrefs SET body=x'0004000000000000' WHERE owner=?", [index_key(std.u64.MAX)])?
-        assert (try read_refs(mut db, 0, true, mut out)) is .Err(bsqlite.Error.Corrupt)
-        assert out.to_str()? == "prefix"
-        // Even a correctly checksummed packet must reject invalid tags,
-        // a truncated wide site, an overflowing delta and out-of-order records.
-        for bytes in [
-            b"\x00\x7f\x00\x00\x01\x04\x00\x00",
-            b"\x00\x84\x00\x00\x00\x00\x00\x00",
-            b"\x00\x04\x01\x00\x01\x04\x00\x00",
-            b"\x01\x04\x00\x00\x00\x04\x00\x00",
-        ] {
-            let body = std.bytes.Bytes.new()
-            body.push_bytes(bytes)
-            body.push_u32_le(ref_checksum(0, std.u64.MAX, bytes))
-            assert (try read_ref_packet(body, std.u64.MAX, "last", 0, true, mut out)) is .Err(bsqlite.Error.Corrupt)
+        // A group belongs to its page. The kind of the last reference is unknown, after a good one.
+        let scratch = std.compress.deflate.CompressScratch.new()
+        let good: Vec<(u16, u8, i64)> = [(0, 4, 1)]
+        let bad: Vec<(u16, u8, i64)> = [(0, 0x7f, 1)]
+        let mixed = frame(wire(Group { page: 1, said: [(0, wire(good)), (std.u64.MAX, wire(bad))] }), mut scratch)
+        let elsewhere = frame(wire(Group { page: 0, said: [(0, wire(good))] }), mut scratch)
+        let cut = mixed.clone()
+        cut.truncate(mixed.len() - 2)
+        for body in [mixed, elsewhere, cut, b"\x00\x04\x00\x00".to_vec()] {
+            let _ = db.exec_params("UPDATE xrefs SET body=? WHERE page=1", [bsqlite.OwnedVal.blob(body)])?
+            assert (try read_refs(mut db, 0x1000, true, mut out)) is .Err(bsqlite.Error.Corrupt)
+            assert out.to_str()? == "prefix"
         }
     }
 }

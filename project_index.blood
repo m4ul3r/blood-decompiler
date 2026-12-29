@@ -55,58 +55,43 @@ priv fn index_problems(mut db: bsqlite.Database, entry: u64, problems: [diagnost
     })?
 }
 
-priv const GRAPH_TABLES: [str; 4] = ["ranges", "graphs", "xrefs", "dependencies"]
-
-priv fn index_function(mut db: bsqlite.Database, im: elf.Image, fun: elf.Function, move rows: Projection, generation: i64, mut scratch: std.compress.deflate.CompressScratch, previous: Map<u64, Vec<u8>>) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn index_function(mut db: bsqlite.Database, im: elf.Image, fun: elf.Function, move rows: Projection, generation: i64, mut groups: IndexGroups, previous: Map<u64, Vec<u8>>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let Projection { graph, why, header, layouts } = move rows
     let pc = fun.addr
     let mode = index_mode(im, pc)
-    let code = graph_bytes(mut rows.graph)
-    let reasons = reason_bytes(std.mem.take(mut rows.why.reasons), std.mem.take(mut rows.layouts))
-    let stamp = projection_stamp(fun, mode, rows, code, reasons)
+    let refs = index_refs(graph.refs)?
+    let code = index_code(pc, mut graph, why.dependencies, refs)
+    let packed = wire(code)
+    let evidence = wire(index_evidence(move why, header, move layouts))
+    let stamp = projection_stamp(fun, mode, refs, packed, evidence, graph.problems)
     let (replace_graph, replace_facts) = (true, true)
     if previous.get_view(pc) is .Some(old) {
         if old.len() == stamp.len() {
-            replace_graph = !std.bytes.eq(stamp.view_of()[..32], old.view_of()[..32])
-            replace_facts = !std.bytes.eq(stamp.view_of()[32..], old.view_of()[32..])
+            replace_graph = !std.bytes.eq(stamp.view_of()[..STAMP_HALF], old.view_of()[..STAMP_HALF])
+            replace_facts = !std.bytes.eq(stamp.view_of()[STAMP_HALF..], old.view_of()[STAMP_HALF..])
             if !replace_graph && !replace_facts { return }
         }
-        let _ = db.exec_params("DELETE FROM functions WHERE entry=?", [index_key(pc)])?
-        if replace_graph {
-            for table in GRAPH_TABLES { let _ = db.exec_params("DELETE FROM $table WHERE owner=?", [index_key(pc)])? }
-        }
+        if replace_graph { drop_graph(mut groups, pc) }
         if replace_facts {
-            let _ = db.exec_params("DELETE FROM evidence WHERE owner=?", [index_key(pc)])?
+            let _ = groups.evidence.gone.insert(pc)
             let _ = db.exec_params("DELETE FROM diagnostics WHERE owner=?", [index_key(pc)])?
         }
     }
-    let _ = db.exec_params("INSERT INTO functions VALUES (?,?,?,?,?,?,?,?,?)", [
-        index_key(pc), bsqlite.OwnedVal.text(fun.name), db_addr(fun.size), bsqlite.OwnedVal.text(mode),
-        bsqlite.OwnedVal.text(rows.why.signature), bsqlite.OwnedVal.text(rows.why.effects), bsqlite.OwnedVal.text(rows.header),
-        .Int(generation), .Blob(move stamp),
+    let _ = db.exec_params("INSERT OR REPLACE INTO functions VALUES (?,?,?,?,?)", [
+        index_key(pc), bsqlite.OwnedVal.text(fun.name), bsqlite.OwnedVal.text(mode), .Int(generation), .Blob(move stamp),
     ])?
     if replace_facts {
-        let _ = db.exec_params("INSERT INTO evidence VALUES (?,?)", [index_key(pc), packet(move reasons, mut scratch)])?
-        index_problems(mut db, pc, rows.graph.problems)?
+        say(mut groups.evidence, page_of(pc), pc, evidence)
+        index_problems(mut db, pc, graph.problems)?
     }
-    if !replace_graph { return }
-    write_rows(mut db, "INSERT INTO ranges VALUES (?,?,?)", rows.graph.ranges, { mut st, r =>
-        st.bind(1, index_key(pc))?
-        st.bind(2, index_key(r.0))?
-        st.bind(3, index_key(r.1))?
-    })?
-    index_refs(mut db, pc, mut rows.graph.refs)?
-    write_rows(mut db, "INSERT INTO dependencies VALUES (?,?)", rows.why.dependencies, { mut st, to =>
-        st.bind(1, index_key(pc))?
-        st.bind(2, index_key(to))?
-    })?
-    let _ = db.exec_params("INSERT INTO graphs VALUES (?,?)", [index_key(pc), packet(move code, mut scratch)])?
+    if replace_graph { add_graph(mut groups, pc, packed, code, refs) }
 }
 
 priv fn prior_projections(mut db: bsqlite.Database, plan: Invalidation) -> Map<u64, Vec<u8>> needs { std.sys.Fs } fails { bsqlite.Error } {
     let old: Map<u64, Vec<u8>> = Map.new()
     if plan.all {
-        let _ = db.exec("DELETE FROM functions; DELETE FROM evidence; DELETE FROM diagnostics")?
-        for table in GRAPH_TABLES { let _ = db.exec("DELETE FROM $table")? }
+        let _ = db.exec("DELETE FROM functions; DELETE FROM diagnostics")?
+        for table in GROUP_TABLES { let _ = db.exec("DELETE FROM $table")? }
         return old
     }
     if plan.local_only && !plan.recheck_all {
@@ -124,15 +109,6 @@ priv fn prior_projections(mut db: bsqlite.Database, plan: Invalidation) -> Map<u
         if !recheck(plan, pc) { continue }
         let .Some(stamp) = row.vals[1].as_blob() else { fail bsqlite.Error.Corrupt }
         old.insert(pc, stamp.to_vec())
-    }
-    // External targets have only caller evidence, not a function stamp. Clear
-    // affected ones even if the last reference to them has disappeared.
-    let evidence = db.query("SELECT owner FROM evidence")?
-    for row in evidence.rows {
-        let pc = index_pc(row, 0)?
-        if recheck(plan, pc) && !old.contains(pc) {
-            let _ = db.exec_params("DELETE FROM evidence WHERE owner=?", [index_key(pc)])?
-        }
     }
     old
 }
@@ -230,7 +206,7 @@ priv fn fill_index(mut db: bsqlite.Database, move w: lift.World, edits: [Edit], 
         }
         lift.Progress.end(pc)
     }
-    let scratch = std.compress.deflate.CompressScratch.new()
+    let groups = IndexGroups {}
     // Capture each graph before print_all takes its lifted body. A bounded
     // batch lets us compare all facts, including printer diagnostics, before
     // doing any compression or changing that function's rows.
@@ -264,19 +240,13 @@ priv fn fill_index(mut db: bsqlite.Database, move w: lift.World, edits: [Edit], 
                 j += 1
             }
             lift.Progress.begin(pc)
-            index_function(mut db, w.image, batch[i], move rows, generation, mut scratch, previous)?
+            index_function(mut db, w.image, batch[i], move rows, generation, mut groups, previous)?
             lift.Progress.end(pc)
         }
         if j != outputs.len() { fail bsqlite.Error.Corrupt }
+        write_batch(mut groups, mut db)?
     }
-    // An import can have caller evidence without a local function body.
-    let external_targets = incoming.keys()
-    external_targets.sort()
-    for pc in external_targets {
-        if incoming.remove(pc) is .Some(reasons) {
-            let _ = db.exec_params("INSERT INTO evidence VALUES (?,?)", [index_key(pc), packet(reason_bytes(move reasons, []), mut scratch)])?
-        }
-    }
+    finish_groups(mut groups, mut db)?
     (count, move guard)
 }
 
