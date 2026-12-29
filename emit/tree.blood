@@ -712,6 +712,65 @@ priv fn Builder.starts_with_body(b: Builder, index: u32) -> bool {
     true
 }
 
+/// The two edges out of a latch may both set the same loop variable.
+/// That does not make the store to memory next to it a copy as well.
+priv fn Builder.same_reset(b: Builder, a: Tree, c: Tree, cond: u32) -> bool {
+    let .Assign { to, value } = a else { return false }
+    let .Assign { to: other, value: second } = c else { return false }
+    to == other && value == second && b.f.nodes[value].op == .Const
+        && !b.reads_variable(cond, to) && !b.observable_test(cond)
+}
+
+/// The skip and exit edges can narrow distinct SSA values of the same
+/// coalesced variable. Do not recompute either expression or reread memory.
+priv fn Builder.same_cut(b: Builder, a: Tree, c: Tree) -> bool {
+    let .Assign { to, value } = a else { return false }
+    let .Assign { to: other, value: second } = c else { return false }
+    if to != other || b.plan.is_named(value) || b.plan.is_named(second) { return false }
+    let x = b.f.node(value)
+    let y = b.f.node(second)
+    x.op == .Trunc && y.op == .Trunc && x.bits == y.bits && b.f.node(x.a).bits == b.f.node(y.a).bits
+        && b.plan.is_named(x.a) && b.plan.is_named(y.a) && b.same_value(x.a, y.a)
+        && !b.plan.steps.contains(x.a) && !b.plan.steps.contains(y.a)
+}
+
+/// The reset goes before the test only if that test cannot observe it.
+/// A copy on the break edge belongs after the loop only for its sole exit.
+priv fn Builder.reset_at_latch(b: Builder, index: u32, body: Vec<Tree>) -> bool {
+    if body.len() < 2 || b.f.keeps_order || b.f.is_plain || b.f.marks_jumps { return false }
+    let at = body.len() - 2
+    let .If { cond, yes, no } = body[at] else { return false }
+    if !no.is_empty() || yes.len() < 2 || yes.len() > 3 || !(yes[yes.len() - 1] is .Break) { return false }
+    if yes.len() == 3 {
+        let .Assign { value, .. } = yes[1] else { return false }
+        let cut = b.f.node(value)
+        if cut.op != .Trunc || b.plan.is_named(value) || !b.plan.is_named(cut.a) || b.plan.steps.contains(cut.a) { return false }
+    }
+    if !b.same_reset(yes[0], body[at + 1], cond) || continues(body) { return false }
+    let loop_info: view Loop = b.flow.loops[index]
+    if loop_info.latches.len() != 1 || b.flow.forward[loop_info.header] != 1 { return false }
+    for block in b.flow.order {
+        if block == loop_info.latches[0] || !b.flow.has(index.to_u64(), block) { continue }
+        for to in b.f.blocks[block].end.targets() { if !b.flow.has(index.to_u64(), to) { return false } }
+    }
+    true
+}
+
+/// The skipped path and the completed loop both narrow the same variable.
+/// Sometimes a second result also gets an initial copy on both paths.
+/// That copy may precede the guard only if it is independent of both tests
+/// and the cut, and reads a name rather than evaluating its expression.
+priv fn Builder.guarded_cut(b: Builder, cond: u32, skip: Vec<Tree>, run: Vec<Tree>) -> bool {
+    if skip.is_empty() || skip.len() > 2 || run.len() != skip.len() + 1 || b.f.keeps_order || b.f.is_plain || b.f.marks_jumps { return false }
+    if !(run[run.len() - 2] is .Loop { check: .After, .. }) || !b.same_cut(skip[0], run[run.len() - 1]) { return false }
+    if skip.len() == 1 { return true }
+    let .Assign { to, value } = skip[1] else { return false }
+    let .Assign { to: other, value: from } = run[0] else { return false }
+    let .Assign { to: dest, value: cut } = skip[0] else { return false }
+    to == other && value == from && b.plan.is_named(value) && b.plan.variable[value] != to && !b.plan.steps.contains(value)
+        && dest != to && b.plan.variable[value] != dest && !b.reads_variable(cut, to) && !b.reads_variable(cond, to) && !b.observable_test(cond)
+}
+
 /// Turns a simplified loop body into the plainest loop statement that does the same.
 priv fn Builder.push_loop(mut b: Builder, index: u32, move body: Vec<Tree>, mut out: Vec<Tree>) {
     let made = body
@@ -757,6 +816,12 @@ priv fn Builder.push_loop(mut b: Builder, index: u32, move body: Vec<Tree>, mut 
             out.push(.Loop { check: .After, cond: stay, index, guard: .None, init: [], step: [], body: made })
         }
         if result is .Some(id) { out.push(.Return(id)) }
+        return
+    }
+    if b.reset_at_latch(index, made) {
+        let .Some(.If { cond, yes, .. }) = (try made.remove(last - 2)).ok() else { return }
+        out.push(.Loop { check: .After, cond: b.opposite(cond), index, guard: .None, init: [], step: [], body: made })
+        if yes.len() == 3 { out.push(std.mem.replace(mut yes[1], Tree.Break)) }
         return
     }
     out.push(.Loop { check: .Forever, cond: ir.NONE, index, guard: .None, init: [], step: [], body: made })
@@ -1282,6 +1347,15 @@ pub fn Builder.push_if(mut b: Builder, test_node: u32, move left: Vec<Tree>, mov
     // Both paths meet after all, but this is no part of the statement around it.
     if yes.len() == 1 && yes[0] is .Pin { yes.clear(); no = pinned(move no) }
     if no.len() == 1 && no[0] is .Pin { no.clear(); yes = pinned(move yes) }
+    let on_yes = b.guarded_cut(cond, no, yes)
+    if on_yes || b.guarded_cut(cond, yes, no) {
+        if !on_yes { let _ = std.mem.swap(mut yes, mut no); cond = b.opposite(cond) }
+        if no.len() == 2 && (try yes.remove(0)).ok() is .Some(first) { out.push(first) }
+        let .Some(cut) = (try yes.pop()).ok() else { return }
+        out.push(.If { cond, yes, no: [] })
+        out.push(cut)
+        return
+    }
     // Two paths that transfer to the same join need just one transfer.
     if !yes.is_empty() && !no.is_empty() && yes[yes.len() - 1] is .Goto(dest)
         && no[no.len() - 1] is .Goto(other) && dest == other {
