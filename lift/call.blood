@@ -1914,12 +1914,31 @@ priv fn weak_callback_suffix(c: abi.Convention, f: ir.Func, certain: Vec<bool>, 
     used
 }
 
+/// A caller can settle the precision of a number without telling us
+/// whether an indirect callee consumes the register it is still in.
+priv fn note_held_singles(w: World, f: ir.Func, mut problems: Vec<diagnostic.Problem>) {
+    let singles = supplied_singles(w, f.blocks[0].addr)
+    if singles == 0 { return }
+    for call in f.calls {
+        if call.node == ir.NONE || !(call.callee is .Pointer(_)) || call.vectors.is_some() { continue }
+        for k in call.certain_floats..std.num.min(call.floats.len(), w.convention.float_count) {
+            if singles & (1u32 << k.to_u32()) == 0 || f.node(call.floats[k]).bits != 32 { continue }
+            let n = f.node(f.bare(call.floats[k]))
+            if n.op == .Input && n.imm == XMM_LOW.to_u64() + k {
+                problems.push(diagnostic.at(.Arguments, call.addr, "xmm$k still holds the incoming float; the callback may not take that argument"))
+            }
+        }
+    }
+}
+
 /// The same callback field may take (value) or (context, value). These
 /// instructions can also call a longer prototype. Diagnose the particular
 /// sites, without changing the arguments or spreading a guess to other uses
 /// of this pointer. `certain` on a call can already include the other arm.
 priv fn note_callback_arity(w: World, f: ir.Func, mut problems: Vec<diagnostic.Problem>) {
-    if w.convention.style != .SystemV || f.calls.len() < 2 { return }
+    if w.convention.style != .SystemV { return }
+    if !w.mode.is_exact() { note_held_singles(w, f, mut problems) }
+    if f.calls.len() < 2 { return }
     let users: Vec<Vec<u32>> = []
     let certain: Vec<bool> = []
     for block in f.blocks {
@@ -2084,6 +2103,40 @@ priv fn abi.Signature.list_limit(s: abi.Signature, f: ir.Func, call: ir.Call) ->
         return .Some(words)
     }
     limit
+}
+
+/// Keep the argument, but don't let a speculative use of an untouched
+/// register prove that it was a double. Require a real low-word use in
+/// this function as well as an independent single-precision caller.
+priv fn narrow_callback_inputs(mut f: ir.Func, users: Vec<Vec<u32>>, singles: u32) {
+    for i in 0..users.len() {
+        let n = f.nodes[i]
+        if n.op != .Input || n.bits != 64 || n.imm < XMM_LOW.to_u64() || n.imm >= XMM_LOW.to_u64() + abi.SYSTEM_V.float_count { continue }
+        let k = n.imm - XMM_LOW.to_u64()
+        if singles & (1u32 << k.to_u32()) == 0 { continue }
+        let low = ir.NONE
+        let id = i.to_u32()
+        let held: Vec<u64> = []
+        let whole = false
+        for u in users[i] {
+            if u == ir.NONE { whole = true; break }
+            let consumer = f.nodes[u]
+            if consumer.op == .Trunc && consumer.bits == 32 { low = u; continue }
+            if consumer.op != .Call { whole = true; break }
+            let c: view ir.Call = f.calls[consumer.imm]
+            // The users predate trimming. Check what the call kept.
+            if f.resolve(consumer.a) == id || (c.args.any { a => f.resolve(a) == id }) || (c.extra.any { a => f.resolve(a) == id })
+                || (c.callee is .Pointer(target) && f.resolve(target) == id) { whole = true; break }
+            for j in 0..c.floats.len() {
+                if f.resolve(c.floats[j]) != id { continue }
+                if j != k || j < c.certain_floats || !(c.callee is .Pointer(_)) || c.vectors.is_some() { whole = true; break }
+                held.push(consumer.imm)
+            }
+            if whole { break }
+        }
+        if whole || low == ir.NONE { continue }
+        for call in held { f.calls[call].floats[k] = low }
+    }
 }
 
 /// Decides which guessed arguments to keep.
@@ -2351,6 +2404,8 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
             if f.nodes[id].bits == 64 && f.as_const(id) is .Some(bits) && (bits >> 32) == 0 && (bits & 0x7fff_ffff) >= 0x80_0000 { f.calls[c].floats[k] = f.trunc(32, id) }
         }
     }
+    let singles = supplied_singles(w, f.blocks[0].addr)
+    if singles != 0 { narrow_callback_inputs(mut f, users, singles) }
     let live = f.needed(true, true, is_pair)
     for i in 0..f.nodes.len() {
         if !live[i] || f.nodes[i].op != .Input { continue }
@@ -2878,12 +2933,25 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
         let trails = l.trails[l.block]
         for k in 0..c.float_count {
             // On 32-bit ARM, a second `float` can be the only one that the block has set.
-            if unread[XMM_LOW.to_u64() + k] || (c.style == .Aapcs32 && unread[XMM_HIGH.to_u64() + k]) {
+            let fresh = unread[XMM_LOW.to_u64() + k] || (c.style == .Aapcs32 && unread[XMM_HIGH.to_u64() + k])
+            if fresh {
                 call.written_floats = k + 1
                 if c.style == .Aapcs32 && l.sets_only_half(k.to_u32(), unread) { call.small_floats |= 1u32 << k.to_u32() }
-                continue
+                if c.style != .SystemV { continue }
             }
             let n = l.f.node(l.read(XMM_LOW + k.to_u32()))
+            if c.style == .SystemV {
+                // Observe the raw register before the inferred prototype
+                // selects a width. Only a fresh calculation proves a single.
+                let bit = 1u32 << k.to_u32()
+                if n.op == .Const && n.imm == 0 { call.small_floats |= bit }
+                if n.op == .Zext && l.f.node(n.a).bits == 32 {
+                    call.small_floats |= bit
+                    let part = l.f.node(n.a)
+                    if fresh && part.makes_number() && part.op != .Packed { call.single_floats |= bit }
+                }
+                if fresh { continue }
+            }
             if !w.parameter_checks.is_empty() && l.loaded_pointee(w, to, k, n) { call.written_floats = k + 1 }
             // What is only guessed about the functions of the file would go on from call to call.
             if k == 0 && w.is_float_result(l.f, n) && l.f.calls[n.call_index()].callee is .Direct(from) && w.is_certain_signature(from) { call.left_float = l.f.resolve(l.read(XMM_LOW)) }
