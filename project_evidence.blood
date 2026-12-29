@@ -1,0 +1,708 @@
+/// Evidence comes from the same lift as the published graph, before emission
+/// consumes it. In particular a selected return in the final IR is not an
+/// independent observation of a source result, nor is a call's arity proof.
+namespace bloodcomp
+
+priv fn evidence_abi(c: abi.Convention) -> str {
+    match c.style {
+        .SystemV => "x86-64 System V"
+        .Windows => "Win64"
+        .Cdecl => "i386 cdecl"
+        .Aapcs64 => "AAPCS64"
+        .Aapcs32 => if c.float_count == 0 { "AAPCS32 soft-float" } else { "AAPCS32 VFP" }
+        .O32 | .O32Big => "MIPS O32 ${if c.is_big_endian() { "BE" } else { "LE" }} ${if c.float_count == 0 { "soft-float" } else { "hard-float" }}"
+    }
+}
+
+priv fn evidence_register(c: abi.Convention, r: u32) -> str {
+    if r < c.registers {
+        if c.style == .Aapcs32 { return arm32.register_name(r.to_u8()) }
+        if c.style == .Aapcs64 { return if r == c.stack_pointer { "sp" } else { "x$r" } }
+        if c.is_o32() {
+            let names: [str; 32] = ["zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra"]
+            return names[r].clone()
+        }
+        return x86.gpr_name(r.to_u8(), c.word / 8)
+    }
+    if r == lift.FLAGS { return "flags" }
+    if r >= lift.XMM_LOW && r < lift.X87 {
+        let high = r >= lift.XMM_HIGH
+        let n = r - if high { lift.XMM_HIGH } else { lift.XMM_LOW }
+        if c.style == .Aapcs32 { return if high { "s${2 * n + 1}" } else { "d$n" } }
+        if c.is_o32() { return "f${2 * n + if high { 1 } else { 0 }}" }
+        let name = if c.style == .Aapcs64 { "v$n" } else { "xmm$n" }
+        if high { name.push(".hi") }
+        return name
+    }
+    if r >= lift.X87 && r < lift.X87_CONTROL { return "st(${r - lift.X87})" }
+    if c.style == .Aapcs32 && r == lift.GE_FLAGS { return "ge_flags" }
+    if c.style == .Aapcs32 && r == lift.FLOAT_FLAGS { return "float_flags" }
+    if r == lift.X87_CONTROL { return "x87_control" }
+    if r == lift.X87_STATUS { return "x87_status" }
+    if r >= lift.YMM_LOW && r < lift.SLOTS { return if r < lift.YMM_HIGH { "ymm${r - lift.YMM_LOW}.q2" } else { "ymm${r - lift.YMM_HIGH}.q3" } }
+    if r == lift.FS_BASE { return "fs_base" }
+    "machine input $r"
+}
+
+priv fn evidence_mask(c: abi.Convention, mask: u64, argument_order: bool = false) -> str {
+    let list: Vec<str> = []
+    for k in 0..(if argument_order { c.int_count } else { c.registers.to_u64() }) {
+        if (mask >> k) & 1 != 0 { list.push(evidence_register(c, if argument_order { c.ints[k] } else { k.to_u32() })) }
+    }
+    std.text.join(list, ", ")
+}
+
+priv fn evidence_type(c: abi.Convention, kind: abi.Kind) -> str {
+    if kind == .Pointer { return "void *" }
+    if kind == .Text { return "char *" }
+    if kind == .Extended { return "float${c.extended}" }
+    if kind == .Quad { return "128-bit vector/number" }
+    emit.type_of_kind(kind, c.word).name()
+}
+
+priv fn evidence_result(c: abi.Convention, s: abi.Signature) -> str {
+    let results: Vec<str> = []
+    if s.place != 0 {
+        let location = if c.result_place is .Some(r) { evidence_register(c, r) } else { "first argument" }
+        results.push("indirect via $location (${if s.place_unbounded { "at least " } else { "" }}${s.place} bytes)")
+    }
+    if s.result != .Void && !s.result.is_float() {
+        let name = evidence_register(c, c.result)
+        if s.pair || c.bits(s.result) > c.word { name.push(":${evidence_register(c, c.high)}") }
+        if s.four { name.push(":r2:r3") }
+        let kind = if s.four { "4 x ${c.word}-bit" } else if s.pair { "2 x ${c.word}-bit" } else { evidence_type(c, s.result) }
+        results.push("$name: $kind")
+    }
+    let real = if s.result.is_float() { s.result } else { s.real }
+    for k in 0..s.number_count() {
+        let reg = if c.style == .Cdecl || c.bits(real) == 80 { "st($k)" }
+            else if c.style == .Aapcs32 && real == .Float { "s$k" }
+            else { evidence_register(c, lift.XMM_LOW + k) }
+        results.push("$reg: ${evidence_type(c, real)}")
+    }
+    if results.is_empty() { "void" } else { std.text.join(results, ", ") }
+}
+
+/// Stack locations are relative to entry SP. Do not identify a physical
+/// integer port with the corresponding source ordinal: they differ on mixed
+/// FP/integer ABIs, in optimized PDBs and for aggregates.
+@derive(Copy)
+priv struct EvidenceArgument { index: u64, kind: abi.Kind, port: u64, ignored: bool }
+priv struct EvidenceBindings {
+    registers: Map<u32, EvidenceArgument> = Map.new()
+    stack: Map<i64, EvidenceArgument> = Map.new()
+    records: Map<u64, u64> = Map.new()
+    fields: Map<(u64, u64), u64> = Map.new()
+    indexed: Set<u64> = Set.new()
+}
+
+priv fn EvidenceBindings.record(mut bindings: EvidenceBindings, w: lift.World, pc: u64, port: u64, source: u64, label: str, mut out: Explanation) {
+    let id = if w.debug.user_records.contains(source) { source } else { w.record_at.get_cloned((pc, port)) ?? source }
+    if id == 0 { return }
+    let .Some(record) = w.debug.records.get_view(id) else { return }
+    bindings.records.insert(port, id)
+    let origin = if record.inferred { "inferred" } else if w.debug.user_records.contains(id) { "user" } else { "debug" }
+    let size = if record.inferred { "at least ${record.size}" } else { "${record.size}" }
+    out.reasons.push(Reason { origin: origin.clone(), rule: "record", site: pc, detail: "$label points to struct ${record.name}, $size bytes" })
+    if !bindings.indexed.insert(id) { return }
+    for k in 0..record.fields.len() {
+        let field: view dwarf.Field = record.fields[k]
+        bindings.fields.insert((id, field.offset), k)
+        out.reasons.push(Reason { origin: origin.clone(), rule: "field", site: pc, detail: "${record.name}.${field.name} at +${field.offset}: ${field.type_.name} (${field.type_.size} bytes)" })
+    }
+}
+
+priv fn evidence_signature(w: lift.World, pc: u64, s: abi.Signature, mut bindings: EvidenceBindings, mut out: Explanation) -> str {
+    let c = w.convention.with_registers(s.registers)
+    let locations = w.locations.get_view(pc)
+    let source = w.debug.functions.get_view(pc)
+    let direct = w.declared.contains(pc) && !w.aggregates.contains(pc)
+    let edited: Map<u64, u64> = Map.new()
+    if !w.aggregates.contains(pc) && w.debug.variables.get_view(pc) is .Some(vars) {
+        for v in vars.view_of() {
+            if v.place is .Argument(k) && v.value.type_.kind == .Pointer { edited.insert(k, v.value.type_.record) }
+        }
+    }
+    let params: Vec<str> = []
+    let words: u64 = 0
+    let numbers: u64 = 0
+    let stack = c.stack_start
+    let taken = lift.Taken.of(c, c.float_count == 0 || s.open, s.open)
+    for i in 0..s.params.len() {
+        let kind = s.params[i]
+        let bits = c.bits(kind)
+        let port = words
+        let ordinal = if s.has_place_first(c) { if i == 0 { std.u64.MAX } else { i - 1 } } else { i }
+        let variable = ir.NONE
+        let next = ir.NONE
+        if locations is .Some(entries) && i < entries.len() {
+            let loc = entries[i]
+            ordinal = loc.source
+            port = loc.port
+            variable = loc.variable
+            if variable == ir.NONE { stack = c.stack_start + (loc.stack * c.bytes()).to_i64() }
+        } else if c.style == .Windows {
+            port = i
+            if i < c.int_count { variable = if kind.is_float() { lift.XMM_LOW + i.to_u32() } else { c.ints[i] } }
+        } else if c.style == .Aapcs32 || c.is_o32() {
+            taken.words = words
+            if kind.is_float() && !taken.is_soft && taken.place(bits) is .Some(at) {
+                variable = if at % 2 == 0 { lift.XMM_LOW + at / 2 } else { lift.XMM_HIGH + at / 2 }
+                words = taken.words
+            } else if !kind.is_float() || taken.is_soft || c.is_o32() {
+                if bits == 64 { words += words % 2 }
+                port = words
+                if words < c.int_count { variable = c.ints[words]; if bits == 64 { next = c.ints[words + 1] } }
+                words += if bits == 64 { 2 } else { 1 }
+            }
+        } else if kind.is_float() {
+            if bits != 80 && numbers < c.float_count { variable = lift.XMM_LOW + numbers.to_u32(); numbers += 1 }
+        } else {
+            if words < c.int_count { variable = c.ints[words] }
+            words += 1
+        }
+        let ignored = !kind.is_float() && port < 64 && (s.ignored >> port) & 1 != 0
+        let arg = EvidenceArgument { index: i, kind, port, ignored }
+        let where_ = if variable == ir.NONE {
+            if bits > c.word && c.style != .Cdecl {
+                let align = if bits > 64 { 16i64 } else { 8 }
+                stack += (align - (stack + c.alignment.1.to_i64()) % align) % align
+            }
+            bindings.stack.insert(stack, arg)
+            let label = "entry sp+$stack"
+            stack += (((bits.to_u64() + c.word.to_u64() - 1) / c.word.to_u64()) * c.bytes()).to_i64()
+            label
+        } else {
+            bindings.registers.insert(variable, arg)
+            let label = if c.style == .Aapcs32 && kind == .Float && variable >= lift.XMM_LOW && variable < lift.XMM_HIGH { "s${2 * (variable - lift.XMM_LOW)}" } else { evidence_register(c, variable) }
+            if next != ir.NONE { bindings.registers.insert(next, arg); label.push(":${evidence_register(c, next)}") }
+            label
+        }
+        let slot = if ignored { " (unused slot)" } else if i == 0 && s.has_place_first(c) { " (hidden result)" } else { "" }
+        params.push("$where_: ${evidence_type(c, kind)}$slot")
+        if !kind.is_float() {
+            let record = if direct && source is .Some(src) && ordinal < src.params.len() && src.params[ordinal].type_.kind == .Pointer { src.params[ordinal].type_.record } else { 0 }
+            if record != 0 || !edited.is_empty() || !w.record_at.is_empty() {
+                bindings.record(w, pc, port, edited.get_cloned(ordinal) ?? record, "argument ${i + 1} ($where_)", mut out)
+            }
+        }
+    }
+    for extra in s.extra { params.push("${evidence_register(c, extra.register)}: ${evidence_type(c, extra.kind)} (extra${if extra.is_spare { ", possible" } else { "" }})") }
+    if s.open { params.push("...") }
+    let result = if direct && source is .Some(src) && src.result.kind == .Pointer { src.result.record } else { 0 }
+    bindings.record(w, pc, std.u64.MAX, result, "result", mut out)
+    "${evidence_abi(c)} (${std.text.join(params, ", ")}) -> ${evidence_result(c, s)}"
+}
+
+priv fn evidence_storage(c: abi.Convention, slots: Vec<lift.Slot>, variable: u64) -> str {
+    if variable >= lift.SLOTS.to_u64() && variable < lift.FS_BASE.to_u64() {
+        let offset = slots[variable - lift.SLOTS.to_u64()].offset
+        return if offset < 0 { "entry sp$offset" } else { "entry sp+$offset" }
+    }
+    evidence_register(c, variable.to_u32())
+}
+
+priv fn EvidenceBindings.argument(bindings: EvidenceBindings, slots: Vec<lift.Slot>, variable: u64) -> Option<EvidenceArgument> {
+    if variable >= lift.SLOTS.to_u64() && variable < lift.FS_BASE.to_u64() { return bindings.stack.get_cloned(slots[variable - lift.SLOTS.to_u64()].offset) }
+    bindings.registers.get_cloned(variable.to_u32())
+}
+
+priv fn evidence_side(c: abi.Convention, side: lift.Side) -> str {
+    match side { .Argument(r) => evidence_register(c, r), .Number(k) => "0x${elf.hex(k)}" }
+}
+
+/// `kept` tracks halves and quarters separately. Report runs within each
+/// vector bank instead of expanding up to 128 names for a tiny leaf.
+priv fn evidence_kept(c: abi.Convention, kept: Vec<u32>) -> Vec<str> {
+    let names: Vec<str> = []
+    let masks: [u32; 4] = [0; 4]
+    for r in kept {
+        if r >= lift.XMM_LOW && r < lift.X87 {
+            let offset = r - lift.XMM_LOW
+            masks[offset / 32] |= 1u32 << (offset % 32)
+        } else if r >= lift.YMM_LOW && r < lift.SLOTS {
+            // The internal upper-quarter bookkeeping also runs on machines
+            // without YMM registers. Those are not additional registers.
+            if c.style != .SystemV && c.style != .Windows && c.style != .Cdecl { continue }
+            let offset = r - lift.YMM_LOW
+            masks[2 + offset / 32] |= 1u32 << (offset % 32)
+        } else { names.push(evidence_register(c, r)) }
+    }
+    for bank in 0..4u32 {
+        let mask = masks[bank]
+        if bank == 1 && c.style == .Aapcs32 { mask &= 0xffff }
+        if mask == 0 { continue }
+        let base = if bank < 2 { lift.XMM_LOW + bank * 32 } else { lift.YMM_LOW + (bank - 2) * 32 }
+        let n: u32 = 0
+        while n < 32 {
+            if (mask >> n) & 1 == 0 { n += 1; continue }
+            let first = n
+            while n + 1 < 32 && (mask >> (n + 1)) & 1 != 0 { n += 1 }
+            let label = evidence_register(c, base + first)
+            if n > first { label.push("..${evidence_register(c, base + n)}") }
+            if bank == 0 && !c.is_narrow() { label.push(" (low 64)") }
+            names.push(label)
+            n += 1
+        }
+    }
+    names
+}
+
+priv fn evidence_effects(w: lift.World, pc: u64, done: lift.Finished, mut out: Explanation) -> str {
+    let c = w.convention
+    let l: view lift.Lifted = done.lifted
+    let kept = evidence_kept(c, l.kept)
+    let changed = evidence_mask(c, done.signature.clobbered)
+    let effects = "kept on return: ${if kept.is_empty() { "none established" } else { std.text.join(kept, ", ") }}; clobbered despite ABI: ${if changed.is_empty() { "none established" } else { changed }}"
+    let written = evidence_mask(c, l.survey.written)
+    for k in 0..c.vectors {
+        if (l.survey.written >> (32 + k)) & 1 == 0 { continue }
+        if !written.is_empty() { written.push(", ") }
+        written.push(evidence_register(c, lift.XMM_LOW + k))
+    }
+    if !written.is_empty() { out.reasons.push(Reason { origin: "observed", rule: "register-writes", site: pc, detail: "instruction survey: $written (writes may be restored)" }) }
+    if l.survey.is_partial || l.is_open { effects.push("; incomplete register effects") }
+    if w.takes_flags.contains(pc) {
+        effects.push("; takes flags")
+        if w.flags_for(pc) is .Some(p) {
+            out.reasons.push(Reason { origin: "inferred", rule: "flags", site: pc, detail: "caller comparison (${p.bits} bits): ${evidence_side(c, p.a)} vs ${evidence_side(c, p.b)}" })
+        } else { out.reasons.push(Reason { origin: "observed", rule: "flags", site: pc, detail: "reads incoming flags; no agreed caller comparison" }) }
+    }
+    if l.given_back != 0 { effects.push("; returns an incoming value from ${evidence_mask(c, l.given_back.to_u64())}") }
+    if w.quiet.contains(pc) { effects.push("; no caller-visible writes inferred") }
+    if l.deepest < 0 { effects.push("; lowest known sp: entry${l.deepest}") }
+    if c.style == .Cdecl && w.bytes_removed(pc) > 0 { effects.push("; callee pops ${w.bytes_removed(pc)} bytes") }
+    if w.returns_twice(pc) { effects.push("; may return twice"); out.reasons.push(Reason { origin: "library", rule: "returns-twice", site: pc, detail: "known name, including forwarding wrappers" }) }
+    if l.resumes || w.resuming.contains(pc) { effects.push("; resumes saved context") }
+    if cfg.never_returns(w.image, w.stops, pc) {
+        effects.push("; non-returning")
+        let inferred = w.stops.contains(w.image.target_of(pc))
+        let detail = if !inferred { "non-returning import or reserved name" } else if l.switches_stack { "exits on a different stack" } else { "no reachable return to the caller; paths stop, transfer to non-returning callees or loop" }
+        out.reasons.push(Reason { origin: if inferred { "inferred" } else { "library" }, rule: "non-return", site: pc, detail })
+    }
+    effects
+}
+
+priv fn source_agrees(a: dwarf.Function, b: dwarf.Function) -> bool {
+    if a.result != b.result || a.variadic != b.variadic || a.params.len() != b.params.len() { return false }
+    for i in 0..a.params.len() { if a.params[i].type_ != b.params[i].type_ { return false } }
+    true
+}
+
+priv fn explain_sources(w: lift.World, fun: elf.Function, edits: [Edit], mut out: Explanation) {
+    let pc = fun.addr
+    let renamed = false
+    let bounded = false
+    for edit in edits {
+        if edit.addr != pc { continue }
+        if edit.kind == "rename" { renamed = true }
+        if edit.kind == "boundary" { bounded = true }
+        let detail = if edit.kind == "variable" { "${edit.key}: ${edit.value}" } else { edit.value.clone() }
+        out.reasons.push(Reason { origin: "user", rule: edit.kind.clone(), site: pc, detail })
+    }
+    if !renamed && w.image.symbol_at(pc) is .Some(sym) { out.reasons.push(Reason { origin: "loader", rule: "symbol", site: pc, detail: sym.name.clone() }) }
+    if fun.has_unwind { out.reasons.push(Reason { origin: "loader", rule: "unwind", site: pc, detail: "entry covered by unwind metadata" }) }
+    if !bounded && fun.estimated { out.reasons.push(Reason { origin: "heuristic", rule: "boundary", site: pc, detail: "estimated extent ${fun.size} bytes; not an explicit end" }) }
+    if w.debug.variables.get_view(pc) is .Some(vars) && !w.debug.user_signatures.contains(pc) && w.debug.functions.get_view(pc) is .Some(src) {
+        for v in vars.view_of() {
+            let .Argument(k) = v.place else { continue }
+            if k >= src.params.len() { continue }
+            let old: view dwarf.Param = src.params[k]
+            let rule = if old.type_ == v.value.type_ { "supports-override" } else { "conflicts-with-override" }
+            out.reasons.push(Reason { origin: "debug", rule, site: pc, detail: "${v.storage} in ${w.debug.provenance()}: ${old.type_.name} ${old.name}; requested ${v.value.type_.name} ${v.value.name}" })
+        }
+    }
+    if w.debug.functions.get_view(pc) is .Some(src) {
+        if w.debug.previous.get_view(pc) is .Some(old) {
+            let rule = if source_agrees(old, src) { "supports-override" } else { "conflicts-with-override" }
+            out.reasons.push(Reason { origin: "debug", rule, site: pc, detail: "prior ${w.debug.provenance()} declaration: ${emit.source_header(old)}" })
+        }
+        if !w.debug.user_signatures.contains(pc) {
+            let projection = if w.declared.contains(pc) { "projected to the ABI" } else { "not used as a physical signature" }
+            out.reasons.push(Reason { origin: "debug", rule: "source", site: pc, detail: "${w.debug.provenance()}: ${emit.source_header(src)} ($projection)" })
+        }
+    } else if w.debug.unread.contains(pc) {
+        out.reasons.push(Reason { origin: "debug", rule: "source", site: pc, detail: "${w.debug.provenance()} declaration could not be used" })
+    } else if w.debug.names.get_view(pc) is .Some(name) {
+        out.reasons.push(Reason { origin: "debug", rule: "name", site: pc, detail: "${w.debug.provenance()}: $name" })
+    }
+    if w.aggregates.get_view(pc) is .Some(agg) {
+        let lanes: Vec<str> = []
+        for g in agg.groups { lanes.push("${g.count} ${if g.vfp { "VFP" } else { "word" }} lanes from ${g.first}") }
+        let origin = if agg.inferred { "inferred" } else if w.debug.user_signatures.contains(pc) { "user" } else { "debug" }
+        out.reasons.push(Reason { origin, rule: "aggregate", site: pc, detail: "${emit.source_header(agg.source)}: ${std.text.join(lanes, "; ")}" })
+    }
+}
+
+priv fn explain_inference(w: lift.World, pc: u64, done: lift.Finished, mut out: Explanation) {
+    let l: view lift.Lifted = done.lifted
+    let c = w.convention
+    let s: view abi.Signature = done.signature
+    let origin = if !w.declared.contains(pc) { "inferred" } else if w.debug.user_signatures.contains(pc) { "user" } else if w.debug.functions.contains(pc) { "debug" } else { "library" }
+    let why = if origin == "inferred" { "live machine inputs and call constraints, not a source prototype" } else { "projected declaration or known runtime helper" }
+    out.reasons.push(Reason { origin: origin.clone(), rule: "physical-signature", site: pc, detail: "$why; ${c.word}-bit word, stack arguments start at entry sp+${c.stack_start}" })
+    if s.open { out.reasons.push(Reason { origin, rule: "variadic", site: pc, detail: "open argument list; ${s.reads} additional words read before iteration${if s.format == 0 { "" } else { "; format argument ${s.format}" }}" }) }
+    if l.trusted || w.trusting.contains(pc) { out.reasons.push(Reason { origin: "heuristic", rule: "arguments", site: pc, detail: "without caller evidence, possible forwarded inputs were retained" }) }
+    if l.dropped || l.drops_numbers || w.doubtful.contains(pc) { out.reasons.push(Reason { origin: "heuristic", rule: "arguments", site: pc, detail: "forwarded registers may be leftovers; caller evidence limits the inferred inputs" }) }
+    if w.limits.get_cloned(pc) is .Some(limit) { out.reasons.push(Reason { origin: "inferred", rule: "argument-limit", site: pc, detail: "a caller lacks a fresh value after $limit argument registers" }) }
+    if l.ends_empty { out.reasons.push(Reason { origin: "heuristic", rule: "result", site: pc, detail: "the ending suggests no returned value" }) }
+    for k in 0..6u64 {
+        if !l.leaves[k] && !l.may_leave[k] { continue }
+        let reg = evidence_register(c, if k == lift.FIRST_WORD { c.result } else if k == lift.SECOND_WORD { c.high } else { lift.XMM_LOW + (k - lift.FIRST_NUMBER).to_u32() })
+        let why = if l.leaves[k] { "a final write has no other apparent use" } else { "the write may be a side effect of another operation" }
+        out.reasons.push(Reason { origin: "heuristic", rule: "result-candidate", site: pc, detail: "$reg: $why" })
+    }
+    if w.wide_results.contains(pc) { out.reasons.push(Reason { origin: "inferred", rule: "result-width", site: pc, detail: "caller demand extends above bit 31 of ${evidence_register(c, c.result)}" }) }
+    if w.pairs.contains(pc) || w.fours.contains(pc) { out.reasons.push(Reason { origin: "inferred", rule: "result-parts", site: pc, detail: if w.fours.contains(pc) { "caller uses a third or fourth word" } else { "caller demand for a second result word" } }) }
+    if w.float_results.get_cloned(pc) is .Some(kind) { out.reasons.push(Reason { origin: "inferred", rule: "result-width", site: pc, detail: "floating-point use suggests ${evidence_type(c, kind)}" }) }
+    if w.whole_vectors.contains(pc) { out.reasons.push(Reason { origin: "inferred", rule: "result-width", site: pc, detail: "caller uses the upper half of the first vector result" }) }
+    if w.possible_results.contains(pc) || w.passed_results.contains(pc) || w.unsure.contains(pc) { out.reasons.push(Reason { origin: "heuristic", rule: "result-use", site: pc, detail: "a caller may only forward a register; this alone does not establish a result" }) }
+    if w.unwanted.contains(pc) { out.reasons.push(Reason { origin: "inferred", rule: "result-use", site: pc, detail: "no known caller needs the floating-point value" }) }
+}
+
+/// Follow reachable statement operands, not every allocated node. Visit the
+/// interior of each shared expression once, but keep distinct direct uses of
+/// an input or call. A call statement by itself is *not* a use of its result.
+@derive(Copy, Eq)
+priv enum EvidenceUse { Store, ReadAddress, WriteAddress, Return, Argument, Target, Branch, Switch, Opaque, Operation(ir.Op) }
+@derive(Copy)
+priv struct EvidenceRead { site: u64, value: u32, how: EvidenceUse, bits: u8 = 0 }
+
+priv fn EvidenceUse.label(how: EvidenceUse) -> str {
+    match how {
+        .Store => "store value"
+        .ReadAddress => "load address"
+        .WriteAddress => "store address"
+        .Return => "selected return (possibly forwarded)"
+        .Argument => "outgoing argument (possibly forwarded)"
+        .Target => "indirect transfer"
+        .Branch => "branch condition"
+        .Switch => "switch selector"
+        .Opaque => "unmodelled instruction"
+        .Operation(op) => match op {
+            .Add => "addition"
+            .Sub => "subtraction"
+            .Mul => "multiplication"
+            .And => "bit mask"
+            .Or | .Xor => "bitwise operation"
+            .Shr | .Shl | .Sar => "shift"
+            .Eq | .Ne | .Ult | .Ule | .Slt | .Sle | .FlagsSub => "comparison"
+            .Zext => "zero extension"
+            .Sext => "sign extension"
+            .Phi => "merge of incoming values"
+            .Select => "conditional selection"
+            .Pair => "combined result"
+            _ => if op.is_float() { "floating-point operation" } else { "value computation" }
+        }
+    }
+}
+
+priv fn EvidenceUse.forwarded(how: EvidenceUse) -> bool { how == .Return || how == .Argument || how == .Operation(.Phi) || how == .Operation(.Pair) }
+
+priv fn evidence_reads(f: ir.Func, reachable: Vec<bool>, calls: bool) -> Vec<EvidenceRead> {
+    let work: Vec<EvidenceRead> = []
+    let reads: Vec<EvidenceRead> = []
+    let visited = Vec.filled(f.nodes.len(), false)
+    let loads: Map<u32, u64> = Map.new()
+    for k in 0..f.blocks.len() {
+        if !reachable[k] { continue }
+        let b: view ir.Block = f.blocks[k]
+        let site = b.addr
+        for statement in b.stmts {
+            match statement {
+                .Store { addr, value } => {
+                    work.push(EvidenceRead { site, value: addr, how: .WriteAddress })
+                    work.push(EvidenceRead { site, value, how: .Store })
+                }
+                .Call(id) => {
+                    let node = f.node(id)
+                    if node.op != .Call { continue }
+                    let call: view ir.Call = f.calls[node.imm]
+                    if node.a != ir.NONE { work.push(EvidenceRead { site: call.addr, value: node.a, how: .Argument }) }
+                    for value in call.args { work.push(EvidenceRead { site: call.addr, value, how: .Argument }) }
+                    for value in call.floats { work.push(EvidenceRead { site: call.addr, value, how: .Argument }) }
+                    for value in call.extra { work.push(EvidenceRead { site: call.addr, value, how: .Argument }) }
+                    if call.callee is .Pointer(value) { work.push(EvidenceRead { site: call.addr, value, how: .Target }) }
+                }
+                .Load(id) => loads.insert(f.resolve(id), site)
+                .Asm(_) => ()
+            }
+        }
+        match b.end {
+            .Branch { cond, .. } => work.push(EvidenceRead { site, value: cond, how: .Branch })
+            .Unknown(value) => work.push(EvidenceRead { site, value, how: .Target })
+            .Switch { value, .. } => work.push(EvidenceRead { site, value, how: .Switch })
+            .Return { value, float, .. } => for id in [value, float] { if id != ir.NONE { work.push(EvidenceRead { site, value: id, how: .Return }) } }
+            _ => ()
+        }
+    }
+    for value in f.consumed { work.push(EvidenceRead { site: f.blocks[0].addr, value, how: .Opaque }) }
+    while (try work.pop()).ok() is .Some(read) {
+        let id = f.resolve(read.value)
+        let n = f.nodes[id]
+        if n.op == .Input || n.op == .Call || n.op == .CallExtra {
+            if (n.op != .Input) == calls { reads.push(EvidenceRead { bits: if read.bits == 0 { n.bits } else { read.bits }, ..read }) }
+            continue
+        }
+        if visited[id] { continue }
+        visited[id] = true
+        let site = read.site
+        if n.op == .Phi {
+            let phi: view ir.Phi = f.phis[n.imm]
+            if phi.block != ir.NONE { site = f.blocks[phi.block].addr }
+            for value in phi.args { work.push(EvidenceRead { site, value, how: .Operation(.Phi) }) }
+        } else if n.op == .Trunc {
+            work.push(EvidenceRead { value: n.a, bits: n.bits, ..read })
+        } else if n.op == .Load {
+            site = loads.get_cloned(id) ?? site
+            work.push(EvidenceRead { site, value: n.a, how: .ReadAddress })
+        } else {
+            for value in [n.a, n.b, n.c] { if value != ir.NONE { work.push(EvidenceRead { site, value, how: .Operation(n.op) }) } }
+        }
+    }
+    reads
+}
+
+priv fn result_register(c: abi.Convention, n: ir.Node) -> str {
+    if n.op == .Call { return evidence_register(c, c.result) }
+    let extra = ir.extra_of(n)
+    match extra {
+        .High => evidence_register(c, c.high)
+        .Third => "r2"
+        .Fourth => "r3"
+        .FloatHigh => evidence_register(c, lift.XMM_HIGH)
+        _ => {
+            let k = extra.number() ?? 0
+            if n.bits == 80 || c.style == .Cdecl { "st($k)" } else { evidence_register(c, lift.XMM_LOW + k) }
+        }
+    }
+}
+
+/// Key each witness by callee, retaining the caller in `related`. The consuming
+/// block can be different from the call block, so keep both locations.
+priv fn explain_calls(w: lift.World, fun: elf.Function) -> Vec<(u64, Reason)> {
+    let out: Vec<(u64, Reason)> = []
+    let .Some(done) = w.finished.get_view(fun.addr) else { return out }
+    let f: view ir.Func = done.lifted.f
+    if f.calls.is_empty() { return out }
+    let related = Option<u64>.Some(fun.addr)
+    let reachable = f.reachable()
+    let any = false
+    for k in 0..f.blocks.len() {
+        if !reachable[k] { continue }
+        for statement in f.blocks[k].stmts {
+            let .Call(id) = statement else { continue }
+            let n = f.node(id)
+            if n.op != .Call { continue }
+            let call: view ir.Call = f.calls[n.imm]
+            let .Direct(to) = call.callee else { continue }
+            any = true
+            let c = w.convention_of(to)
+            let parts: Vec<str> = []
+            if call.sets != 0 { parts.push("fresh writes: ${evidence_mask(c, call.sets, true)}") }
+            if call.made & ~call.sets != 0 { parts.push("written on an incoming path: ${evidence_mask(c, call.made & ~call.sets, true)}") }
+            if call.keeps != 0 { parts.push("also needed after call: ${evidence_mask(c, call.keeps, true)}") }
+            if call.handed != 0 { parts.push("other fresh registers: ${evidence_mask(c, call.handed.to_u64())}") }
+            if call.written_floats > 0 { parts.push("FP writes reach ${evidence_register(c, lift.XMM_LOW + c.first_number().to_u32() + call.written_floats.to_u32() - 1)}") }
+            if call.passed_on > 0 { parts.push("${call.passed_on} leading argument registers unchanged from entry") }
+            if call.words > 0 { parts.push("${call.words} stack words available") }
+            if !parts.is_empty() { out.push((to, Reason { origin: "observed", rule: "caller-arguments", site: call.addr, related, detail: "${std.text.join(parts, "; ")}; availability does not establish arity" })) }
+            if call.stored_float != 0 { out.push((to, Reason { origin: "observed", rule: "caller-result", site: call.addr, related, detail: "caller stores ${call.stored_float} bits of the unmodified floating-point result" })) }
+        }
+    }
+    if !any { return out }
+    for read in evidence_reads(f, reachable, true) {
+        let n = f.node(read.value)
+        let call: view ir.Call = f.calls[n.call_index()]
+        let .Direct(to) = call.callee else { continue }
+        let uncertain = read.how.forwarded()
+        let rule = if uncertain { "caller-forwarding" } else { "caller-result" }
+        let detail = "call at 0x${elf.hex(call.addr)}: ${read.bits} bits of ${result_register(w.convention, n)} feed ${read.how.label()} in caller IR"
+        out.push((to, Reason { origin: if uncertain { "heuristic" } else { "observed" }, rule, site: read.site, detail, related }))
+    }
+    out
+}
+
+priv fn explain_access(w: lift.World, l: lift.Lifted, bindings: EvidenceBindings, site: u64, addr: u32, bits: u8, action: str, mut out: Explanation) {
+    let f: view ir.Func = l.f
+    let place = f.place(addr, bits)
+    let .Value(base) = place.base else { return }
+    let value = f.node(base)
+    let offset = place.offset
+    let delta = if offset < 0 { "$offset" } else { "+$offset" }
+    let label = ""
+    let record = Option<u64>.None
+    let related = Option<u64>.None
+    if value.op == .Input {
+        label = evidence_storage(w.convention, l.slots, value.imm)
+        if bindings.argument(l.slots, value.imm) is .Some(arg) {
+            label = "argument ${arg.index + 1} ($label)"
+            record = bindings.records.get_cloned(arg.port)
+        }
+    } else if value.op == .Call && f.calls[value.imm].callee is .Direct(to) {
+        label = "result of call at 0x${elf.hex(f.calls[value.imm].addr)}"
+        related = .Some(to)
+        record = w.record_at.get_cloned((to, std.u64.MAX))
+    } else { return }
+    out.reasons.push(Reason { origin: "observed", rule: "access", site, related, detail: "$action $bits bits at $label $delta in lifted block" })
+    if record is .Some(id) && w.debug.records.get_view(id) is .Some(r) {
+        if offset >= 0 && bindings.fields.get_cloned((id, offset.to_u64())) is .Some(k) {
+            let field: view dwarf.Field = r.fields[k]
+            let agrees = place.size == field.type_.size
+            let rule = if agrees { "field-access" } else { "field-width-mismatch" }
+            out.reasons.push(Reason { origin: "inferred", rule, site, related, detail: "$action at $delta covers ${place.size} bytes; ${r.name}.${field.name} is ${field.type_.size} bytes" })
+        } else if !r.inferred && (offset < 0 || offset.to_u64() > r.size || place.size > r.size - offset.to_u64()) {
+            out.reasons.push(Reason { origin: "inferred", rule: "outside-record", site, related, detail: "$action at $delta falls outside one ${r.name} object (${r.size} bytes); possible indexing or conflicting layout" })
+        }
+    } else {
+        out.reasons.push(Reason { origin: "heuristic", rule: "pointer", site, related, detail: "$label serves as an address; offset $delta alone does not prove a record field" })
+    }
+}
+
+priv fn explain_body(w: lift.World, pc: u64, done: lift.Finished, bindings: EvidenceBindings, mut out: Explanation) {
+    let l: view lift.Lifted = done.lifted
+    let f: view ir.Func = l.f
+    let c = w.convention.with_registers(done.signature.registers)
+    let reachable = f.reachable()
+    let live = f.live()
+    for k in 0..f.blocks.len() {
+        if !reachable[k] { continue }
+        let b: view ir.Block = f.blocks[k]
+        for statement in b.stmts {
+            match statement {
+                .Load(id) => if live[f.resolve(id)] && f.node(id).op == .Load { explain_access(w, l, bindings, b.addr, f.node(id).a, f.node(id).bits, "load", mut out) }
+                .Store { addr, value } => explain_access(w, l, bindings, b.addr, addr, f.node(value).bits, "store", mut out)
+                .Call(id) => if f.node(id).op == .Call {
+                    let call: view ir.Call = f.calls[f.node(id).imm]
+                    if call.atomic_bits != 0 { explain_access(w, l, bindings, call.addr, call.args[0], call.atomic_bits, "atomic access", mut out) }
+                }
+                .Asm(_) => ()
+            }
+        }
+        match b.end {
+            .Stop => out.reasons.push(Reason { origin: "observed", rule: "stop", site: b.addr, detail: "lifted block has no continuation" })
+            .Unknown(_) => out.reasons.push(Reason { origin: "observed", rule: "unknown-exit", site: b.addr, detail: "unresolved jump may return" })
+            .Return { value, float, .. } => {
+                let detail = "reachable return block"
+                for id in [value, float] {
+                    if id == ir.NONE { continue }
+                    let n = f.node(id)
+                    let what = match n.op {
+                        .Input => "incoming ${evidence_storage(c, l.slots, n.imm)}"
+                        .Const => "constant 0x${elf.hex(n.imm)}"
+                        .Call | .CallExtra => "call at 0x${elf.hex(f.calls[n.call_index()].addr)}"
+                        .Load => "memory load"
+                        .Pair => "multiple result parts"
+                        .Undef | .Unknown => "unknown value"
+                        _ => EvidenceUse.Operation(n.op).label()
+                    }
+                    detail.push("; selected ${n.bits}-bit $what")
+                }
+                out.reasons.push(Reason { origin: "inferred", rule: "return", site: b.addr, detail })
+            }
+            _ => ()
+        }
+    }
+    for read in evidence_reads(f, reachable, false) {
+        let variable = f.node(read.value).imm
+        let label = evidence_storage(c, l.slots, variable)
+        let rule = "entry-use"
+        if bindings.argument(l.slots, variable) is .Some(arg) {
+            label = "argument ${arg.index + 1} ($label)"
+            if arg.ignored { label.push(" marked unused") }
+            if read.bits > c.bits(arg.kind) && !read.how.forwarded() { rule = "wider-entry-use" }
+        } else if w.declared.contains(pc) && !done.signature.open && c.int_index(variable).is_some() {
+            rule = "undeclared-input"
+        }
+        out.reasons.push(Reason { origin: if read.how.forwarded() { "heuristic" } else { "observed" }, rule, site: read.site, detail: "${read.bits} bits of incoming $label feed ${read.how.label()} in lifted IR" })
+    }
+    for v in l.unmodelled.items_view() {
+        out.reasons.push(Reason { origin: "heuristic", rule: "unmodelled-input", site: pc, detail: "instruction without a model may read incoming ${evidence_storage(c, l.slots, v)}" })
+    }
+}
+
+priv fn explain_target(w: lift.World, site: u64, to: u64, mut out: Explanation) {
+    let target = w.image.target_of(to)
+    let resolved = w.stands_for(target)
+    if w.library_name(resolved) is .Some(name) {
+        if w.table_signature(resolved) is .Some(s) {
+            let params = [evidence_type(w.convention, kind) for kind in s.params]
+            if s.open { params.push("...") }
+            out.reasons.push(Reason { origin: "library", rule: "callee-prototype", site, related: .Some(resolved), detail: "$name(${std.text.join(params, ", ")}) -> ${evidence_result(w.convention, s)}" })
+        }
+        if w.debug.declarations.get_view(name) is .Some(source) {
+            out.reasons.push(Reason { origin: "debug", rule: "callee-source", site, related: .Some(resolved), detail: "${w.debug.provenance()}: ${emit.source_header(source)}" })
+        }
+    }
+    if cfg.never_returns(w.image, w.stops, to) {
+        let origin = if w.stops.contains(target) { "inferred" } else { "library" }
+        let name = if w.name_of(target) is .Some(found) { found.to_owned() } else { "unnamed target" }
+        out.reasons.push(Reason { origin, rule: "non-returning-call", site, related: .Some(target), detail: "control does not continue after $name" })
+    }
+}
+
+/// These are dependency addresses, not just call edges. A slot that was taken
+/// to be constant, a model for an indirect call, and a caller whose demand
+/// affects a result can all invalidate the lift without a new direct call.
+priv fn explain_function(w: lift.World, fun: elf.Function, graph: IndexGraph, edits: [Edit]) -> Explanation {
+    let pc = fun.addr
+    let out = Explanation { signature: "unknown", effects: "unknown" }
+    explain_sources(w, fun, edits, mut out)
+    let deps: Set<u64> = Set.new()
+    let calls: Set<(u64, u64)> = Set.new()
+    for ref in graph.refs {
+        if ref.kind == "call" || ref.kind == "tail" {
+            let target = w.image.target_of(ref.target)
+            deps.insert(ref.target)
+            deps.insert(target)
+            deps.insert(w.stands_for(target))
+            deps.insert(w.code_behind(target))
+            if calls.insert((ref.site, target)) { explain_target(w, ref.site, ref.target, mut out) }
+        } else if ref.kind == "read" || ref.kind == "write" || ref.kind == "address" || ref.kind == "block-read" || ref.kind == "block-write" {
+            deps.insert(ref.target)
+            let origin = if ref.kind == "block-read" || ref.kind == "block-write" { "inferred" } else { "observed" }
+            out.reasons.push(Reason { origin, rule: "reference", site: ref.site, related: .Some(ref.target), detail: "${ref.kind} reference to 0x${elf.hex(ref.target)}" })
+        }
+    }
+    if w.direct_callers(pc) is .Some(callers) { for from in callers.view_of() { deps.insert(from) } }
+    if w.finished.get_view(pc) is .Some(done) {
+        let bindings = EvidenceBindings {}
+        out.signature = evidence_signature(w, pc, done.signature, mut bindings, mut out)
+        out.effects = evidence_effects(w, pc, done, mut out)
+        explain_inference(w, pc, done, mut out)
+        explain_body(w, pc, done, bindings, mut out)
+        let l: view lift.Lifted = done.lifted
+        for to in l.callees { deps.insert(to) }
+        for to in l.survey.callees { deps.insert(to) }
+        for to in l.imports { deps.insert(to) }
+        for to in l.open_jumps { deps.insert(to) }
+        for to in done.place_callees { deps.insert(to) }
+        for to in l.models {
+            deps.insert(to)
+            out.reasons.push(Reason { origin: "inferred", rule: "indirect-model", site: pc, related: .Some(to), detail: "indirect call uses this function as an argument model" })
+        }
+        for slot in l.relied_on.items_view() {
+            deps.insert(slot)
+            out.reasons.push(Reason { origin: "heuristic", rule: "slot", site: pc, related: .Some(slot), detail: "lift assumes this linker slot is not overwritten" })
+        }
+        if l.passes_on is .Some(pass) { deps.insert(pass.next); deps.insert(pass.to) }
+        for call in l.f.calls {
+            let .Direct(to) = call.callee else { continue }
+            deps.insert(to)
+            deps.insert(w.stands_for(to))
+            deps.insert(w.code_behind(to))
+            if calls.insert((call.addr, to)) { explain_target(w, call.addr, to, mut out) }
+        }
+    } else {
+        if w.signature(pc) is .Some(signature) {
+            let bindings = EvidenceBindings {}
+            out.signature = evidence_signature(w, pc, signature, mut bindings, mut out)
+            let origin = if w.debug.user_signatures.contains(pc) { "user" } else if w.declared.contains(pc) && w.debug.functions.contains(pc) { "debug" } else if w.found.contains(pc) { "inferred" } else { "library" }
+            out.reasons.push(Reason { origin, rule: "physical-signature", site: pc, detail: "available calling contract only; no lifted body to corroborate it" })
+        }
+        out.reasons.push(Reason { origin: "observed", rule: "missing-lift", site: pc, detail: "no finished analysis; no register effects established" })
+    }
+    for addr in deps.items_view() { out.dependencies.push(addr) }
+    out.dependencies.sort()
+    out
+}

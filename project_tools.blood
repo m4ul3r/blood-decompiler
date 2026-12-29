@@ -1,0 +1,175 @@
+namespace bloodcomp
+
+/// IDs select an image locally; names identify it across projects. Version one
+/// had a single unnamed image, also called main on upgrade.
+priv fn image_directory(mut db: bsqlite.Database) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let name = if project_version(mut db)? == 1 { "'main'" } else { "name" }
+    let rows = db.query("SELECT id,$name,image_bytes,pdb_bytes,image_blake3,pdb_blake3 FROM project ORDER BY id")?
+    if rows.len() == 0 { fail bsqlite.Error.Corrupt }
+    for i in 0..rows.len() {
+        if db_number(rows.rows[i], 0)? != (i + 1).to_i64() { fail bsqlite.Error.Corrupt }
+    }
+    rows
+}
+
+priv fn list_images(mut db: bsqlite.Database, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let images = image_directory(mut db)?
+    let has_info = project_version(mut db)? >= 2
+    for row in images.rows {
+        out.push_i64(db_number(row, 0)?)
+        out.push_byte('\t')
+        std.json.push_str(mut out, db_text(row, 1)?)
+        out.push_str("\timage=${db_number(row, 2)?}\tpdb=${db_number(row, 3)?}")
+        if has_info {
+            let info = db.query_params("SELECT format,architecture,byte_order,entry FROM image_info WHERE image=?", [bsqlite.OwnedVal.Int(db_number(row, 0)?)])?
+            if info.len() != 1 { fail bsqlite.Error.Corrupt }
+            let r = info.rows[0]
+            out.push_str("\t${db_text(r, 0)?} ${db_text(r, 1)?} ${db_text(r, 2)?} entry=0x${elf.hex(addr_column(r, 3)?)}")
+        }
+        out.push_byte('\n')
+    }
+}
+
+priv fn add_image(request: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { bsqlite.Error, Exit } {
+    let path: view str = request.operands[0]
+    let name = image_name(path, request.image)?
+    let input = try { raw_input(path)? } catch {
+        std.sys.IoError { kind, .. } => fail project_error("cannot read $path: $kind")
+    }
+    let .Some(bytes) = move input else { fail project_error("add expects a linked image, not a database") }
+    // Check names and allocate the next ID under the same writer lock.
+    let db = project_db(request.file, true)?
+    defer bsqlite.Database.close(move db)
+    let images = image_directory(mut db)?
+    for row in images.rows {
+        if db_text(row, 1)? == name { fail project_error("duplicate image name: $name") }
+    }
+    insert_image(mut db, images.len().to_i64() + 1, name, path, request.symbols, move bytes)?
+    let _ = db.exec("COMMIT")?
+}
+
+/// Rebuild, don't copy then delete: even free pages in the new file must
+/// never have held discarded history, checkpoints or unreachable chunks.
+priv fn write_clean_project(mut source: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dest = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move dest)
+    create_schema(mut dest)?
+    let images = image_directory(mut source)?
+    for row in images.rows {
+        let id = db_number(row, 0)?
+        let input = read_project_image(mut source, id, true)?
+        let .Some(debug) = input.debug else { fail bsqlite.Error.Corrupt }
+        store_image(mut dest, id, db_text(row, 1)?, move input.bytes, debug)?
+        export_edits(mut dest, id, input.state.edits)?
+    }
+    let _ = dest.exec("COMMIT")?
+}
+
+priv struct ImageSnapshot {
+    name: str = ""
+    image: str = ""
+    pdb: str = ""
+    edits: Vec<Edit> = []
+}
+
+/// Validate the payloads against the directory in the same read transaction.
+/// Only digests and active edits need to survive opening the next project.
+priv fn project_snapshot(path: str) -> Vec<ImageSnapshot> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { bsqlite.Error, Exit } {
+    let db = project_db(path, false)?
+    defer bsqlite.Database.close(move db)
+    let images = image_directory(mut db)?
+    let result: Vec<ImageSnapshot> = Vec.with_capacity(images.len())
+    for row in images.rows {
+        let input = read_project_image(mut db, db_number(row, 0)?, true)?
+        let .Some(image) = row.vals[4].as_blob() else { fail bsqlite.Error.Corrupt }
+        let .Some(pdb) = row.vals[5].as_blob() else { fail bsqlite.Error.Corrupt }
+        result.push(ImageSnapshot {
+            name: db_text(row, 1)?, image: std.enc.hex_str(image),
+            pdb: if db_number(row, 3)? == 0 { "" } else { std.enc.hex_str(pdb) },
+            edits: std.mem.take(mut input.state.edits),
+        })
+    }
+    result.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    result
+}
+
+priv fn diff_prefix(sign: u8, name: str, mut out: std.bytes.Bytes) {
+    out.push_byte(sign)
+    out.push_byte(' ')
+    std.json.push_str(mut out, name)
+    out.push_byte(' ')
+}
+
+priv fn diff_digest(name: str, kind: str, mut out: std.bytes.Bytes, before: str, after: str) {
+    if before == after { return }
+    if !before.is_empty() { diff_prefix('-', name, mut out); out.push_str("$kind blake3=$before\n") }
+    if !after.is_empty() { diff_prefix('+', name, mut out); out.push_str("$kind blake3=$after\n") }
+}
+
+priv fn diff_edit(sign: u8, name: str, edit: Edit, mut out: std.bytes.Bytes) {
+    diff_prefix(sign, name, mut out)
+    out.push_str("${edit.kind} 0x${index_address(edit.addr)} ")
+    if !edit.key.is_empty() { std.json.push_str(mut out, edit.key); out.push_byte(' ') }
+    std.json.push_str(mut out, edit.value)
+    out.push_byte('\n')
+}
+
+priv fn diff_image(a: ImageSnapshot, b: ImageSnapshot, mut out: std.bytes.Bytes) {
+    let name: view str = if a.name.is_empty() { b.name } else { a.name }
+    diff_digest(name, "image", mut out, a.image, b.image)
+    diff_digest(name, "pdb", mut out, a.pdb, b.pdb)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.edits.len() || j < b.edits.len() {
+        let order = if i == a.edits.len() { Ordering.Greater } else if j == b.edits.len() { Ordering.Less } else { history_order(a.edits[i], b.edits[j]) }
+        match order {
+            .Less => { diff_edit('-', name, a.edits[i], mut out); i += 1 }
+            .Greater => { diff_edit('+', name, b.edits[j], mut out); j += 1 }
+            .Equal => {
+                if a.edits[i].value != b.edits[j].value {
+                    diff_edit('-', name, a.edits[i], mut out)
+                    diff_edit('+', name, b.edits[j], mut out)
+                }
+                i += 1
+                j += 1
+            }
+        }
+    }
+}
+
+priv fn diff_projects(path: str, other: str, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { bsqlite.Error, Exit } {
+    let a = project_snapshot(path)?
+    if path == other { return }
+    let b = project_snapshot(other)?
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        let order = if i == a.len() { Ordering.Greater } else if j == b.len() { Ordering.Less } else { std.text.cmp(a[i].name, b[j].name) }
+        match order {
+            .Less => { diff_image(a[i], ImageSnapshot {}, mut out); i += 1 }
+            .Greater => { diff_image(ImageSnapshot {}, b[j], mut out); j += 1 }
+            .Equal => { diff_image(a[i], b[j], mut out); i += 1; j += 1 }
+        }
+    }
+}
+
+priv fn project_tools(request: Options, action: str, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, Exit } {
+    if action == "add" { add_image(request)?; return }
+    if action == "diff" { diff_projects(request.file, request.operands[0], mut out)?; return }
+    let db = project_db(request.file, action == "compact")?
+    defer bsqlite.Database.close(move db)
+    match action {
+        "images" => list_images(mut db, mut out)?
+        "export" => {
+            let temp = staged_project(request.output)?
+            defer { let _ = try std.sys.Fs.remove_os(temp) }
+            write_clean_project(mut db, temp.to_str_lossy())?
+            publish_project(temp, request.output)?
+        }
+        "compact" => {
+            // VACUUM owns its transaction. Finish any schema upgrade first.
+            let _ = db.exec("COMMIT; VACUUM MAIN")?
+        }
+        _ => fail misused("unknown project action: $action")
+    }
+}

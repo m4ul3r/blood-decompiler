@@ -1,0 +1,106 @@
+namespace bloodcomp
+
+priv fn declaration_image(code: [u8], machine: elf.Machine = .X86) -> elf.Image {
+    elf.image_to_search(machine, code, [0x1000], [], false)
+}
+
+priv fn declaration_output(code: [u8], edits: [Edit]) -> emit.Output needs { std.tasks.Tasks, std.sys.Stdio } fails { Exit, NotFound } {
+    let w = lift.World.new(declaration_image(code))
+    apply_declarations(mut w, edits)?
+    let functions = w.image.functions.clone()
+    w.learn([0x1000])
+    w.finish_all(functions)
+    w.find_quiet()
+    let hints = emit.prototypes(mut w)
+    let .Some((lifted, signature)) = w.take_finished(0x1000) else { fail NotFound {} }
+    let ready = emit.prepare(w, functions[0].clone(), move lifted, move signature, hints)
+    let globals = ready.globals.clone()
+    emit.print(w, move ready, globals, hints)
+}
+
+test "project prototypes bind a user record to loads and preserve typedefs in declarations" {
+    // mov eax,[rdi+8]; ret
+    let edits: Vec<Edit> = [
+        Edit { kind: "signature", addr: 0x1000, value: "Count process(const Item *item, size_t);" },
+        Edit { kind: "type", addr: 0, key: "Item", value: "typedef struct Item { struct Item *next; Count count; } Item;" },
+        Edit { kind: "type", addr: 0, key: "Count", value: "typedef unsigned int Count;" },
+        Edit { kind: "variable", addr: 0x1000, key: "arg:1", value: "size_t capacity" },
+    ]
+    provide { std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let made = declaration_output(b"\x8b\x47\x08\xc3", edits)?
+        assert made.header.contains("Count ") && made.header.contains("(const Item *item, size_t capacity)")
+        assert made.text.contains("item->count")
+        assert made.layouts.any { pair => pair.1.contains("typedef unsigned int Count;") }
+        assert made.layouts.any { pair => pair.1.contains("Count count; // +0x8") && pair.1.contains("// user: 16 bytes") }
+    }
+}
+
+test "project variables name inferred arguments and promoted stack locals or report an orphan" {
+    // int m = a > b ? a + 1 : b; return m * 2;  m lives at entry_sp - 12.
+    let code = b"\x55\x48\x89\xe5\x89\x7d\xec\x89\x75\xe8\x8b\x45\xec\x3b\x45\xe8\x7e\x08\x8b\x45\xec\x83\xc0\x01\xeb\x03\x8b\x45\xe8\x89\x45\xfc\x8b\x45\xfc\x01\xc0\x5d\xc3"
+    let edits: Vec<Edit> = [
+        Edit { kind: "variable", addr: 0x1000, key: "arg:0", value: "int limit" },
+        Edit { kind: "variable", addr: 0x1000, key: "sp:-12", value: "int running" },
+        Edit { kind: "variable", addr: 0x1000, key: "sp:-16", value: "int old_value" },
+    ]
+    provide { std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let made = declaration_output(code, edits)?
+        assert made.header.contains("int limit") && made.text.contains("limit + 1")
+        assert made.text.contains("int running;") && made.text.contains("return running * 2;")
+        assert made.text.contains("orphaned variable sp:-16") && !made.text.contains("int old_value;")
+    }
+}
+
+test "project type dependencies use target alignment and cannot be removed while referenced" {
+    let edits: Vec<Edit> = [
+        Edit { kind: "type", addr: 0, key: "Packet", value: "struct Packet { char kind; const char *data; size_t size; }" },
+        Edit { kind: "signature", addr: 0x1000, value: "int read_packet(struct Packet *, size_t)" },
+    ]
+    provide { std.sys.Stdio.Capture } {
+        for machine in [elf.Machine.X86, .I386] {
+            let w = lift.World.new(declaration_image(b"\xc3", machine))
+            let bytes = w.convention.bytes()
+            apply_declarations(mut w, edits)?
+            let f = w.debug.functions.get(0x1000)?
+            let r = w.debug.records.get(f.params[0].type_.record)?
+            assert f.params[1].type_.size == bytes && r.fields[1].offset == bytes && r.size == 3 * bytes
+            assert (try validate_declarations(w.image, edits[1..])) is .Err(Exit { code: 1 })
+        }
+    }
+}
+
+test "project prototypes retain replaced source evidence and never affect machine views" {
+    let edits: Vec<Edit> = [Edit { kind: "signature", addr: 0x1000, value: "int process(char *, size_t)" }]
+    provide { std.sys.Stdio.Capture } {
+        for mode in [lift.OutputMode.Readable, .Unit, .Fragments] {
+            let w = lift.World.new(declaration_image(b"\xc3"), mode)
+            let t = dwarf.Type { kind: .Int, size: 4, name: "int", record: 0 }
+            if mode == .Readable {
+                w.debug.functions.insert(0x1000, dwarf.Function { name: "original", result: t.clone(), params: [dwarf.Param { name: "input", type_: t }], variadic: false })
+                w.parameter_checks.insert(0x1000, .Suffix(1))
+            }
+            apply_declarations(mut w, edits)?
+            if mode == .Readable {
+                assert w.debug.previous.get(0x1000)?.name == "original" && w.debug.signature_origin(0x1000) == "user"
+                assert w.debug.functions.get(0x1000)?.params[0].name == "input"
+                assert w.declared.get(0x1000)?.params == [abi.Kind.Text, .Ulong] && !w.parameter_checks.contains(0x1000)
+            } else { assert !w.declared.contains(0x1000) && !w.debug.functions.contains(0x1000) }
+        }
+    }
+}
+
+test "reject unsupported ABI declarations, ambiguous storage, cycles and C injection on load" {
+    let im = declaration_image(b"\xc3")
+    provide { std.sys.Stdio.Capture } {
+        for bad in ["int f(int); int g(void)", "int f(int x, char *x)", "int f(...)", "void f(void, int)", "int f(int (*cb)(int))", "int __stdcall f(int)", "int f(int x /*)", "int f(int for)", "int f(int);\n#define f x", "int f(int,)", "int f(int é)"] {
+            assert (try validate_declarations(im, [Edit { kind: "signature", addr: 0x1000, value: bad.clone() }])) is .Err(Exit { code: 1 })
+        }
+        for bad in ["typedef X X;", "struct X { struct X x; };", "struct X { void x; };", "struct X { int a[18446744073709551615]; };", "struct X { int a; int a; };", "struct Y { int a; };"] {
+            assert (try validate_declarations(im, [Edit { kind: "type", addr: 0, key: "X", value: bad.clone() }])) is .Err(Exit { code: 1 })
+        }
+        for bad in ["arg:01", "arg:-1", "arg:32", "sp:0", "sp:-08", "v2"] {
+            assert (try validate_declarations(im, [Edit { kind: "variable", addr: 0x1000, key: bad.clone(), value: "int counter" }])) is .Err(Exit { code: 1 })
+        }
+        assert (try validate_declarations(declaration_image(b"\xc3", .I386), [Edit { kind: "signature", addr: 0x1000, value: "int f(uint64_t)" }])) is .Err(Exit { code: 1 })
+    }
+}

@@ -27,17 +27,106 @@ target/bloodcomp ir FILE NAME...             # the form in between, for debuggin
 of 1 to 2 GB for each checkout in `~/.cache/blood` and does not delete it with the checkout. `BLOOD_CACHE_DIR` moves all of
 them, and `BLOOD_DB` one of them; both have to be outside of the checkout.
 
-Pass a saved project in place of FILE, even after moving the original. `import` accepts the same linked images as
-`decompile` and won't replace an existing file. A project contains the whole input (including unmapped bytes) and,
-for PE, the matching PDB if used at import. Use `--no-pdb` to exclude it or `--pdb PATH` to select one. Reopening
-doesn't search beside the database. The same flags can disable or override the saved symbols for one query.
-Treat projects as private copies of their inputs. The analysis cache below is separate and can be removed.
+## Saved projects
+
+`import` and `add` accept the same linked images as `decompile`. A project contains the entire input (including
+unmapped bytes), and for PE, the matching PDB if used at import. Use `--no-pdb` to exclude it or `--pdb PATH` to
+select one. Queries against a project don't search for sidecars; the same flags can disable or override its stored
+symbols for one query. Treat a project and the cache as private copies of the input. `import` and `export` publish
+a completed file by hard link in the destination directory. They require hard-link support and won't overwrite
+another file. Only move a closed project, not a database with a live or interrupted transaction.
+
+```sh
+bc=target/bloodcomp
+$bc import program -o study.bcdb --image original
+$bc add study.bcdb program2 --image other
+$bc images study.bcdb
+$bc funcs study.bcdb --image other
+$bc analyze study.bcdb
+$bc callers study.bcdb main
+$bc xrefs study.bcdb 0x401000
+$bc cfg study.bcdb main
+$bc why study.bcdb main
+$bc dependencies study.bcdb main
+```
+
+Without `--image NAME` or `--image NUMBER`, a query or edit uses image 1. Image numbers start at 1, and names
+default to the input basename. Each image has its own history. Compare two projects with `diff LEFT RIGHT`: it
+pairs images by name and compares the original inputs, PDBs and current decisions, not revision numbers.
+
+`analyze` builds a whole-image readable index; the other graph commands build it on demand. `cfg` gives
+inclusive ranges of decoded bytes, blocks, exits and typed edges. `callers` includes resolved calls and tail
+transfers, not guesses about indirect targets. `xrefs` also covers branches, addresses and data accesses;
+`block-read` and `block-write` identify a block when no exact instruction site was established. A missing
+reference is not proof there are no uses. `why` separates the displayed declaration from physical ABI evidence,
+including caller observations, competing debug declarations, register effects and diagnostics. Its answers
+can differ from a named query with fewer witnesses. `dependencies` includes data and other inputs to inference
+as well as direct calls. `reanalyze` forces a fresh index without removing edits. `--no-cache` uses memory only
+for the index. An isolated worker failure returns status 3 and does not publish a partial generation.
+
+Examples of edits (use addresses and types appropriate to the selected image):
+
+```sh
+$bc checkpoint study.bcdb before
+$bc rename study.bcdb 0x401000 process
+$bc type study.bcdb Request 'struct Request { int flags; const char *data; };'
+$bc signature study.bcdb process 'int process(struct Request *req, size_t n)'
+$bc variable study.bcdb process arg:1 'size_t length'
+$bc variable study.bcdb process sp:-12 'int remaining'
+$bc comment study.bcdb process 'Check the length first'
+$bc tag study.bcdb process reviewed
+$bc bookmark study.bcdb 0x401008 dispatch
+$bc boundary study.bcdb 0x401000 32
+$bc patch study.bcdb 0x401008 9090
+$bc clear study.bcdb variable process arg:1
+$bc edits study.bcdb
+$bc history study.bcdb
+$bc undo study.bcdb
+$bc redo study.bcdb
+$bc restore study.bcdb before
+$bc export study.bcdb --clean -o share.bcdb
+$bc compact study.bcdb
+```
+
+An edit is one transaction. `BLOODCOMP_AUTHOR` (default `USER` or `local`) labels it, not an authenticated
+identity. `clear PROJECT KIND TARGET [KEY]` removes an edit. Comments, tags and bookmarks each have one value
+per address. Names must be C identifiers. `boundary` sets the inclusive start and byte length, without crossing
+another function. `patch` takes pairs of hex digits at a mapped VA or `file:OFFSET`; offsets in the history are
+file offsets. Patches cannot overlap or remap the image. They change what every mode reads, not the original
+chunks. `unit` and `fragments` ignore analyst type, naming and boundary assumptions; a renamed selector still
+resolves to the original entry. An unmatched local or parameter is reported rather than rebound by SSA number.
+
+`signature` uses the selected function's name and native calling convention. It accepts up to 32 scalar or
+pointer parameters with optional names, and `(void)` for none. `type` accepts a named struct or a typedef,
+including fixed-length fields and nested records. Use the target ABI's sizes and alignment. Variadic and
+function-pointer declarations and unsupported ABI projections are rejected. `arg:0` is the first argument;
+`sp:-N` is a byte offset below the entry stack pointer. Use one line per value.
+
+Undo and redo are recorded, not database rollbacks. A new edit abandons redo, but not a named checkpoint.
+Restoring a checkpoint is itself undoable. `compact` reclaims SQLite space without deleting history. A clean
+export rebuilds all images and active edits at revision zero. It drops old edits, authors and checkpoints,
+**not** input bytes, embedded debug information or current annotations.
+
+The portable SQLite file has application ID `BCDB`, schema version 2. `project`, `image_info`, `regions`,
+`modes`, `parts` and `chunks` describe the images, mappings and original bytes. Addresses use 16 unsigned
+hex digits. `edits` is the active set; `revisions` and `edit_changes` hold history. Version 1 opens as a
+single `main` image and upgrades on the first committed write. Other versions are refused.
+
+## Disposable caches
 
 `funcs` and named `decompile`, `fragments`, `signatures`, `structs`, `disasm` and `ir` queries reuse a disk cache
 when `/proc/self/exe` is available. It keeps the x86-64 and ARM64 discovery scan per
 image, and answers per command and ordered list of names: asking for a caller as well can change a
 callee's signature, because then all that the caller leads to counts, too. Changing the input bytes or rebuilding the tool invalidates those
-entries. Whole-file exports and `unit` bypass it, and so do commands that look for a PDB, for every PE file.
+entries. Whole-file exports and `unit` bypass the answer cache, as do raw PE queries that look for a PDB.
+Project keys also distinguish the image, saved debug source and relevant edits. A single `ir` selector in a
+project can reuse a bounded binary SSA snapshot, not a rendered dump. It reconstructs flow, memory and text
+on demand. Small leaves, oversized graphs and multi-selector IR queries are lifted normally.
+Separate `.index` databases hold one generation of graphs, references, summaries, evidence and diagnostics.
+The next indexed query after a semantic edit settles the whole inference context again. It reindexes the
+affected connected components after a signature or variable change; a patch, rename, boundary or type change
+invalidates the whole image. Annotations are displayed without rerunning analysis. Do not depend on these
+files for persistence: deleting the entire cache must only cost time.
 Use `bloodcomp --no-cache COMMAND FILE ...` to skip reads and writes, or set
 `BLOODCOMP_CACHE_DIR` to an absolute directory (default `$XDG_CACHE_HOME` or `~/.cache`).
 The private `bloodcomp/` subdirectory can contain decompiled text. It is safe to remove.

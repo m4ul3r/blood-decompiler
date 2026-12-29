@@ -3,17 +3,33 @@
 namespace bloodcomp
 
 priv const PROJECT_ID: i64 = 0x42434442 // BCDB in SQLite's application_id
-priv const PROJECT_VERSION: i64 = 1
+priv const PROJECT_VERSION: i64 = 2
 priv const CHUNK_BYTES: u64 = 256 * 1024
 
 /// A zero-length PDB means that no sidecar was used. Keep both digests together
 /// so a missing part cannot turn a debug build into a stripped one on reopen.
-priv const PROJECT_SCHEMA: str = """
+priv const IMAGE_SCHEMA: str = """
 CREATE TABLE project (
-    id INTEGER PRIMARY KEY CHECK(id = 1),
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
     image_bytes INTEGER NOT NULL, image_blake3 BLOB NOT NULL,
     pdb_bytes INTEGER NOT NULL, pdb_blake3 BLOB NOT NULL
 );
+CREATE TABLE image_info (
+    image INTEGER PRIMARY KEY REFERENCES project(id), format TEXT NOT NULL, architecture TEXT NOT NULL,
+    byte_order TEXT NOT NULL, entry TEXT NOT NULL
+);
+CREATE TABLE regions (
+    image INTEGER NOT NULL REFERENCES project(id), region INTEGER NOT NULL,
+    base TEXT NOT NULL, size TEXT NOT NULL, file_offset TEXT NOT NULL, file_size TEXT NOT NULL,
+    writable INTEGER NOT NULL, executable INTEGER NOT NULL, PRIMARY KEY(image, region)
+);
+CREATE TABLE modes (
+    image INTEGER NOT NULL REFERENCES project(id), start TEXT NOT NULL, mode TEXT NOT NULL,
+    PRIMARY KEY(image, start)
+);
+"""
+
+priv const CHUNK_SCHEMA: str = """
 CREATE TABLE chunks (blake3 BLOB PRIMARY KEY NOT NULL, data BLOB NOT NULL);
 CREATE TABLE parts (
     source TEXT NOT NULL, byte_offset INTEGER NOT NULL,
@@ -34,30 +50,63 @@ priv fn store_parts(mut db: bsqlite.Database, source: str, bytes: [u8]) needs { 
     }
 }
 
-priv fn write_project(path: str, request: Options, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, Exit } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
+priv fn create_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("PRAGMA foreign_keys=ON; BEGIN; PRAGMA application_id=$PROJECT_ID; PRAGMA user_version=$PROJECT_VERSION;")?
-    let _ = db.exec(PROJECT_SCHEMA)?
+    let _ = db.exec(IMAGE_SCHEMA)?
+    let _ = db.exec(CHUNK_SCHEMA)?
+    let _ = db.exec(HISTORY_SCHEMA)?
+}
+
+priv fn part_source(id: i64, kind: str) -> str { if id == 1 { kind.clone() } else { "$kind:$id" } }
+
+priv fn store_metadata(mut db: bsqlite.Database, id: i64, name: str, size: u64, digest: [u8; 32], debug: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    store_parts(mut db, part_source(id, "pdb"), debug)?
+    let _ = db.exec_params("INSERT INTO project (id,name,image_bytes,image_blake3,pdb_bytes,pdb_blake3) VALUES (?,?,?,?,?,?)", [
+        bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.text(name), .Int(size.to_i64()), bsqlite.OwnedVal.blob(digest),
+        .Int(debug.len().to_i64()), bsqlite.OwnedVal.blob(std.hash.blake3(debug)),
+    ])?
+}
+
+priv fn store_image(mut db: bsqlite.Database, id: i64, name: str, move bytes: Vec<u8>, debug: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    store_parts(mut db, part_source(id, "image"), bytes)?
+    store_metadata(mut db, id, name, bytes.len(), std.hash.blake3(bytes), debug)?
+    let .Ok(im) = try elf.Image.parse(move bytes) else { fail bsqlite.Error.Corrupt }
+    store_regions(mut db, id, im)?
+}
+
+priv fn insert_image(mut db: bsqlite.Database, id: i64, name: str, path: str, symbols: Symbols, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, Exit } {
     // Image.parse can repair section headers in its own copy. Store the actual
     // file before handing it over, including anything outside the mapped ranges.
     let size = bytes.len()
     let digest = std.hash.blake3(bytes)
-    store_parts(mut db, "image", bytes)?
-    let im = parse_image(request.file, move bytes)?
-    let (_, debug) = load_symbols(mut im, request.file, request.symbols)?
-    store_parts(mut db, "pdb", debug)?
-    let _ = db.exec_params("INSERT INTO project VALUES (1, ?, ?, ?, ?)", [
-        bsqlite.OwnedVal.Int(size.to_i64()), bsqlite.OwnedVal.blob(digest),
-        .Int(debug.len().to_i64()), bsqlite.OwnedVal.blob(std.hash.blake3(debug)),
-    ])?
+    store_parts(mut db, part_source(id, "image"), bytes)?
+    let im = parse_image(path, move bytes)?
+    let (_, debug) = load_symbols(mut im, path, symbols)?
+    store_metadata(mut db, id, name, size, digest, debug)?
+    store_regions(mut db, id, im)?
+}
+
+priv fn image_name(path: str, requested: str) -> str needs { std.sys.Stdio } fails { Exit } {
+    let name = if requested.is_empty() { std.path.file_name(path) ?? "main" } else { requested.clone() }
+    if !valid_label(name) { fail project_error("use a nonblank image name without control characters") }
+    if (try std.num.parse_i64(name)).ok().is_some() {
+        if requested.is_empty() { return "image-$name" }
+        fail project_error("use a non-numeric image name")
+    }
+    name
+}
+
+priv fn write_project(path: str, request: Options, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, Exit } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    create_schema(mut db)?
+    insert_image(mut db, 1, image_name(request.file, request.image)?, request.file, request.symbols, move bytes)?
     let _ = db.exec("COMMIT")?
 }
 
 /// Publish only a completed, closed database. Linking the sibling temporary
 /// file, unlike renaming over the destination, also excludes concurrent imports.
-priv fn import_project(request: Options, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
-    let path = request.output
+priv fn staged_project(path: str) -> std.path.OsPath needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
     try {
         for suffix in ["", "-journal", "-wal", "-shm"] {
             if std.sys.Fs.exists("$path$suffix")? {
@@ -67,19 +116,32 @@ priv fn import_project(request: Options, move bytes: Vec<u8>) needs { std.sys.Fs
         }
         let file = std.sys.AtomicFile.create(path, 0o600)?
         let (temp, fd) = std.sys.AtomicFile.into_parts(move file)
-        defer { let _ = try std.sys.Fs.remove_os(temp) }
+        errdefer { let _ = try std.sys.Fs.remove_os(temp) }
         std.sys.Fs.close(move fd)?
-        write_project(temp.to_str()?, request, move bytes)?
+        move temp
+    } catch {
+        std.sys.IoError { kind, .. } => fail project_error("cannot create $path: $kind")
+        e => fail e
+    }
+}
+
+priv fn publish_project(temp: std.path.OsPath, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+    try {
         std.sys.Fs.link_os(temp, std.path.OsPath.from_str(path))?
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
-        return
     } catch {
-        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("bloodcomp: cannot publish $path: $kind")
-        std.Malformed { .. } => std.sys.Stdio.eprintln("bloodcomp: invalid project path: $path")
-        Exit { code } => fail Exit { code }
-        e => std.sys.Stdio.eprintln("bloodcomp: cannot write $path: $e")
+        std.sys.IoError { kind, .. } => fail project_error("cannot publish $path: $kind")
     }
-    fail Exit { code: 1 }
+}
+
+priv fn import_project(request: Options, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+    let temp = staged_project(request.output)?
+    defer { let _ = try std.sys.Fs.remove_os(temp) }
+    try { write_project(temp.to_str_lossy(), request, move bytes)? } catch {
+        Exit { code } => fail Exit { code }
+        e => fail project_error("cannot write ${request.output}: $e")
+    }
+    publish_project(temp, request.output)?
 }
 
 priv fn project_number(rows: bsqlite.RowSet) -> i64 fails { bsqlite.Error } {
@@ -116,25 +178,95 @@ priv fn project_source(mut db: bsqlite.Database, row: bsqlite.OutRow, column: u6
     read_parts(mut db, source, size, digest)?
 }
 
-priv fn open_project(file: str, with_debug: bool) -> (Vec<u8>, Option<Vec<u8>>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { bsqlite.Error, Exit } {
+priv fn project_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    project_number(db.query("PRAGMA user_version")?)?
+}
+
+/// Version one had a CHECK(id=1). Rebuild only the small image directory,
+/// keeping its chunk identities intact. A failed first edit rolls this back.
+priv fn upgrade_project(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("ALTER TABLE project RENAME TO old_project")?
+    let _ = db.exec(IMAGE_SCHEMA)?
+    let _ = db.exec("""
+    INSERT INTO project SELECT id, 'main', image_bytes, image_blake3, pdb_bytes, pdb_blake3 FROM old_project;
+    DROP TABLE old_project;
+    """)?
+    let row = db.query("SELECT image_bytes,image_blake3 FROM project WHERE id=1")?
+    if row.len() != 1 { fail bsqlite.Error.Corrupt }
+    let bytes = project_source(mut db, row.rows[0], 0, "image")?
+    let .Ok(im) = try elf.Image.parse(move bytes) else { fail bsqlite.Error.Corrupt }
+    store_regions(mut db, 1, im)?
+    let _ = db.exec(HISTORY_SCHEMA)?
+    let _ = db.exec("PRAGMA user_version=$PROJECT_VERSION")?
+}
+
+priv fn project_db(file: str, write: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { bsqlite.Error, Exit } {
+    // A writer may otherwise lazily create a missing file or parent directory.
+    if write && !(std.sys.Fs.exists(file) ?? false) { fail project_error("no project at $file") }
     let key = try { std.crypto.SipKey.random()? } catch { std.os.Errno { .. } => fail bsqlite.Error.Io }
-    let db = bsqlite.Database.open_with_key(file, key)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("BEGIN")?
+    let db = if write { bsqlite.Database.open_rw_with_key(file, key)? } else { bsqlite.Database.open_with_key(file, key)? }
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec(if write { "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE" } else { "BEGIN" })?
     if project_number(db.query("PRAGMA application_id")?)? != PROJECT_ID {
         std.sys.Stdio.eprintln("bloodcomp: $file: not a bloodcomp project")
         fail Exit { code: 1 }
     }
-    let version = project_number(db.query("PRAGMA user_version")?)?
-    if version != PROJECT_VERSION {
+    let version = project_version(mut db)?
+    if version == 1 {
+        if write { upgrade_project(mut db)? }
+    } else if version != PROJECT_VERSION {
         std.sys.Stdio.eprintln("bloodcomp: $file: unsupported project version $version (expected $PROJECT_VERSION)")
         fail Exit { code: 1 }
     }
-    let meta = db.query("SELECT image_bytes, image_blake3, pdb_bytes, pdb_blake3 FROM project WHERE id=1 LIMIT 2")?
+    move db
+}
+
+priv fn project_image(mut db: bsqlite.Database, name: str) -> i64 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, Exit } {
+    if name.is_empty() { return 1 }
+    if project_version(mut db)? == 1 {
+        if name == "1" || name == "main" { return 1 }
+    } else {
+        let result = if (try std.num.parse_i64(name)).ok() is .Some(id) {
+            db.query_params("SELECT id FROM project WHERE id=?", [bsqlite.OwnedVal.Int(id)])?
+        } else { db.query_params("SELECT id FROM project WHERE name=?", [bsqlite.OwnedVal.text(name)])? }
+        if result.len() == 1 { return project_number(result)? }
+    }
+    fail project_error("no image called $name")
+}
+
+priv fn image_metadata(mut db: bsqlite.Database, id: i64) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let meta = db.query_params("SELECT image_bytes, image_blake3, pdb_bytes, pdb_blake3 FROM project WHERE id=? LIMIT 2", [bsqlite.OwnedVal.Int(id)])?
     if meta.len() != 1 { fail bsqlite.Error.Corrupt }
-    let image = project_source(mut db, meta.rows[0], 0, "image")?
-    let debug: Option<Vec<u8>> = if with_debug { .Some(project_source(mut db, meta.rows[0], 2, "pdb")?) } else { .None }
-    (move image, move debug)
+    meta
+}
+
+priv fn input_identity(row: bsqlite.OutRow) -> str fails { bsqlite.Error } {
+    let .Some(image) = row.vals[1].as_blob() else { fail bsqlite.Error.Corrupt }
+    let .Some(debug) = row.vals[3].as_blob() else { fail bsqlite.Error.Corrupt }
+    if image.len() != 32 || debug.len() != 32 { fail bsqlite.Error.Corrupt }
+    "${std.enc.hex_str(image)}:${std.enc.hex_str(debug)}"
+}
+
+/// A file at the same path can have a different input at the same revision.
+priv fn check_identity(mut db: bsqlite.Database, state: ProjectState) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, Exit } {
+    let meta = image_metadata(mut db, state.image)?
+    if input_identity(meta.rows[0])? != state.identity { fail project_error("project input changed; reload the image") }
+}
+
+priv fn read_project_image(mut db: bsqlite.Database, id: i64, with_debug: bool) -> ProjectInput needs { std.sys.Fs } fails { bsqlite.Error } {
+    let meta = image_metadata(mut db, id)?
+    let bytes = project_source(mut db, meta.rows[0], 0, part_source(id, "image"))?
+    let debug: Option<Vec<u8>> = if with_debug { .Some(project_source(mut db, meta.rows[0], 2, part_source(id, "pdb"))?) } else { .None }
+    let state = if project_version(mut db)? == 1 { ProjectState {} } else { project_edits(mut db, id)? }
+    state.identity = input_identity(meta.rows[0])?
+    ProjectInput { bytes, debug, state }
+}
+
+priv fn open_project(file: str, with_debug: bool, name: str = "") -> ProjectInput needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { bsqlite.Error, Exit } {
+    let db = project_db(file, false)?
+    defer bsqlite.Database.close(move db)
+    let id = project_image(mut db, name)?
+    read_project_image(mut db, id, with_debug)?
 }
 
 /// Detect SQLite by contents, not by the user's choice of a filename. Read

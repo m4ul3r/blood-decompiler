@@ -1,0 +1,237 @@
+/// One private SQLite index per engine, image and debug source. All tables and
+/// the generation marker advance in one transaction. A process that dies while
+/// lifting or printing cannot expose its half-written generation to a reader.
+namespace bloodcomp
+
+priv const INDEX_VERSION: i64 = 1
+
+priv fn index_mode(im: elf.Image, addr: u64) -> str {
+    match im.machine {
+        .X86 => "x86-64"
+        .I386 => "i386"
+        .Arm64 => "arm64"
+        .Arm32 => match im.mode_at(addr) { .Thumb => "thumb", .Arm => "arm", .Data => "data", .Unknown => "unknown" }
+        .Mips32 => if im.big_endian { "mips" } else { "mipsel" }
+    }
+}
+
+priv fn index_directory(mut db: bsqlite.Database, im: elf.Image) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("DELETE FROM regions; DELETE FROM symbols")?
+    for i in 0..im.segments.len() {
+        let s = im.segments[i]
+        let _ = db.exec_params("INSERT INTO regions VALUES (?,?,?,?,?,?,?)", [
+            bsqlite.OwnedVal.Int(i.to_i64()), db_addr(s.addr), db_addr(s.size), db_addr(s.offset), db_addr(s.file_size),
+            bsqlite.OwnedVal.bool(s.writable), bsqlite.OwnedVal.bool(s.executable),
+        ])?
+    }
+    for s in im.symbols {
+        let _ = db.exec_params("INSERT INTO symbols VALUES (?,?)", [bsqlite.OwnedVal.text(s.name), db_addr(s.addr)])?
+    }
+}
+
+priv fn index_problems(mut db: bsqlite.Database, entry: u64, problems: [diagnostic.Problem]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for p in problems {
+        let _ = db.exec_params("INSERT OR IGNORE INTO diagnostics VALUES (?,?,?,?)", [db_addr(entry), db_addr(p.addr), bsqlite.OwnedVal.text(p.category.code()), bsqlite.OwnedVal.text(p.detail)])?
+    }
+}
+
+priv fn index_reason(mut db: bsqlite.Database, entry: u64, r: Reason) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let related = if r.related is .Some(other) { index_address(other) } else { "" }
+    let _ = db.exec_params("INSERT INTO evidence VALUES (?,?,?,?,?,?)", [
+        db_addr(entry), bsqlite.OwnedVal.text(r.origin), bsqlite.OwnedVal.text(r.rule), db_addr(r.site), bsqlite.OwnedVal.text(r.detail), bsqlite.OwnedVal.text(related),
+    ])?
+}
+
+priv fn index_function(mut db: bsqlite.Database, w: lift.World, fun: elf.Function, graph: IndexGraph, why: Explanation, generation: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pc = fun.addr
+    let _ = db.exec_params("INSERT INTO functions VALUES (?,?,?,?,?,?,?,?)", [
+        db_addr(pc), bsqlite.OwnedVal.text(fun.name), db_addr(fun.size), bsqlite.OwnedVal.text(index_mode(w.image, pc)),
+        bsqlite.OwnedVal.text(why.signature), bsqlite.OwnedVal.text(why.effects), bsqlite.OwnedVal.text("unknown"), .Int(generation),
+    ])?
+    for (first, last) in graph.ranges {
+        let _ = db.exec_params("INSERT INTO ranges VALUES (?,?,?)", [db_addr(pc), db_addr(first), db_addr(last)])?
+    }
+    for block in graph.blocks {
+        let _ = db.exec_params("INSERT INTO blocks VALUES (?,?,?,?)", [db_addr(pc), db_addr(block.start), db_addr(block.last), bsqlite.OwnedVal.text(block.status)])?
+    }
+    for edge in graph.edges {
+        let _ = db.exec_params("INSERT INTO edges VALUES (?,?,?,?)", [db_addr(pc), db_addr(edge.site), db_addr(edge.target), bsqlite.OwnedVal.text(edge.kind)])?
+    }
+    for ref in graph.refs {
+        let _ = db.exec_params("INSERT INTO xrefs VALUES (?,?,?,?)", [db_addr(pc), db_addr(ref.site), db_addr(ref.target), bsqlite.OwnedVal.text(ref.kind)])?
+    }
+    for reason in why.reasons { index_reason(mut db, pc, reason)? }
+    for to in why.dependencies {
+        let _ = db.exec_params("INSERT INTO dependencies VALUES (?,?)", [db_addr(pc), db_addr(to)])?
+    }
+    index_problems(mut db, pc, graph.problems)?
+    if w.finished.get_view(pc) is .Some(done) { index_problems(mut db, pc, done.lifted.problems)? }
+}
+
+priv fn evict_functions(mut db: bsqlite.Database, plan: Invalidation) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for table in ["functions", "ranges", "blocks", "edges", "xrefs", "evidence", "dependencies", "diagnostics", "layouts"] {
+        if plan.all { let _ = db.exec("DELETE FROM $table")?; continue }
+        let key = if table == "functions" { "entry" } else { "owner" }
+        for addr in plan.affected.items_view() { let _ = db.exec_params("DELETE FROM $table WHERE $key=?", [db_addr(addr)])? }
+    }
+}
+
+/// New indirect targets and caller demand can connect components that the old
+/// index considered independent. Close over both graphs before retaining rows.
+priv fn extend_plan(mut plan: Invalidation, w: lift.World, functions: [elf.Function]) {
+    if plan.all { return }
+    for fun in functions {
+        let pc = fun.addr
+        let .Some(done) = w.finished.get_view(pc) else { continue }
+        for to in done.lifted.callees { connect_dependency(mut plan, pc, to) }
+        for to in done.lifted.imports { connect_dependency(mut plan, pc, to) }
+        for to in done.lifted.survey.callees { connect_dependency(mut plan, pc, to) }
+        for to in done.lifted.models { connect_dependency(mut plan, pc, to) }
+        for to in done.lifted.relied_on.items_view() { connect_dependency(mut plan, pc, to) }
+        for call in done.lifted.f.calls {
+            if call.callee is .Direct(to) { connect_dependency(mut plan, pc, to) }
+        }
+    }
+    invalidate_closure(mut plan)
+}
+
+priv fn fill_index(mut db: bsqlite.Database, request: Options, move bytes: Vec<u8>, move debug: Option<Vec<u8>>, state: ProjectState, generation: i64, trouble: Trouble) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, Exit } {
+    apply_patches(mut bytes, state.edits)?
+    let (im, external) = load(request.file, move bytes, .Automatic, .None, move debug)?
+    apply_project_facts(mut im, state.edits)?
+    let w = lift.World.new(move im)
+    w.reserve(emit.reserved_names())
+    w.leave_out(trouble.failed)
+    w.suspects = trouble.suspects.clone()
+    let colon = trouble.provoked.find(":") ?? 0
+    if colon > 0 && w.image.function_named(trouble.provoked[..colon]) is .Some(f) { w.provoked = .Some((f.addr, "${trouble.provoked[colon + 1..]}")) }
+    w.use_debug(move external)
+    apply_project_debug(mut w, state.edits)?
+    let functions = [f.clone() for f in w.image.functions if !f.is_part]
+    let roots = [f.addr for f in functions]
+    w.image.transfers = []
+    w.learn_watched(roots, [])
+    w.finish_all_watched(functions, false)
+    w.note_pairs_in_memory()
+    w.find_quiet()
+    if w.convention.style == .Aapcs32 { w.infer_aggregates() }
+    let hints = emit.prototypes(mut w)
+    let plan = index_changes(mut db, state.edits, generation == 1 || request.action == "reanalyze")?
+    extend_plan(mut plan, w, functions)
+    evict_functions(mut db, plan)?
+    if plan.all { index_directory(mut db, w.image)? }
+    let at: Map<u64, Vec<Edit>> = Map.new()
+    for e in state.edits {
+        if e.kind == "rename" || e.kind == "variable" || e.kind == "signature" || e.kind == "boundary" { at.push_entry(e.addr, e.clone()) }
+    }
+    let selected: Vec<elf.Function> = []
+    for fun in functions {
+        let pc = fun.addr
+        if w.convention.style == .Cdecl && w.signature(pc) is .Some(sig) && sig.registers != 0 && !w.failed.contains(pc) { w.printed.insert(pc) }
+        if !plan.all && !plan.affected.contains(pc) { continue }
+        lift.Progress.begin(pc)
+        let graph = index_graph(w, fun)
+        let edits = at.remove(pc) ?? []
+        let facts = explain_function(w, fun, graph, edits)
+        index_function(mut db, w, fun, graph, facts, generation)?
+        for (to, reason) in explain_calls(w, fun) {
+            if plan.all || plan.affected.contains(to) { index_reason(mut db, to, reason)? }
+        }
+        selected.push(fun.clone())
+        lift.Progress.end(pc)
+    }
+    // Use the same emission stages for the displayed prototype, inferred
+    // layouts and diagnostics, without persisting a rendered function body.
+    for part in 0..(selected.len() + PART - 1) / PART {
+        let end = std.num.min((part + 1) * PART, selected.len())
+        let outputs = print_all(mut w, selected.view_of()[part * PART..end], mut hints)
+        for output in outputs {
+            let pc = output.addr
+            let _ = db.exec_params("UPDATE functions SET header=? WHERE entry=?", [bsqlite.OwnedVal.text(output.header), db_addr(pc)])?
+            for (name, definition) in output.layouts {
+                let _ = db.exec_params("INSERT INTO layouts VALUES (?,?,?)", [db_addr(pc), bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(definition)])?
+            }
+            index_problems(mut db, pc, output.problems)?
+        }
+    }
+    functions.len()
+}
+
+/// Recheck the revision under a reader lease before making any output from
+/// a changed generation visible. An interrupted analysis goes to memory only.
+priv fn publish_index(mut db: bsqlite.Database, request: Options, state: ProjectState, context: str, generation: i64, count: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, Exit } {
+    let source = project_db(request.file, false)?
+    defer bsqlite.Database.close(move source)
+    check_identity(mut source, state)?
+    let current = if project_version(mut source)? == 1 { 0i64 } else { project_edits(mut source, state.image)?.revision }
+    if current != state.revision { fail project_error("image changed during analysis; retry the query") }
+    let actual = project_number(db.query("SELECT count(*) FROM functions")?)?
+    if count.to_i64() != actual { fail bsqlite.Error.Corrupt }
+    let incomplete = project_number(db.query("SELECT count(DISTINCT owner) FROM diagnostics WHERE category IN ('incomplete_analysis','unsupported_instruction','unresolved_jump')")?)?
+    let _ = db.exec_params("INSERT OR REPLACE INTO analysis_runs VALUES (1,?,?,?,?,?)", [bsqlite.OwnedVal.text(context), .Int(generation), .Int(current), .Int(actual), .Int(incomplete)])?
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn run_index(mut db: bsqlite.Database, request: Options, move input: ProjectInput, context: str, mut out: std.bytes.Bytes, trouble: Trouble) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, Exit } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let version = project_version(mut db)?
+    if version == 0 {
+        let _ = db.exec(INDEX_SCHEMA)?
+        let _ = db.exec("PRAGMA user_version=$INDEX_VERSION")?
+    } else if version != INDEX_VERSION { fail bsqlite.Error.Unsupported }
+    let run = db.query("SELECT context,generation FROM analysis_runs WHERE id=1")?
+    let old = if run.is_empty() { 0i64 } else { db_number(run.rows[0], 1)? }
+    if old == 0 || request.action == "reanalyze" || db_text(run.rows[0], 0)? != context {
+        if old < 0 || old == std.i64.MAX { fail bsqlite.Error.Corrupt }
+        let count = fill_index(mut db, request, move input.bytes, move input.debug, input.state, old + 1, trouble)?
+        publish_index(mut db, request, input.state, context, old + 1, count)?
+    }
+    query_index(mut db, request, input.state, mut out)?
+}
+
+/// Warm queries share a reader snapshot and never acquire a writer lease.
+/// A miss is checked again under the writer lock in case another worker won.
+priv fn cached_index(path: str, context: str, request: Options, state: ProjectState, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+    let .Ok(db) = try bsqlite.Database.open(path) else { return false }
+    defer bsqlite.Database.close(move db)
+    let start = out.len()
+    try {
+        let _ = db.exec("BEGIN")?
+        if project_version(mut db)? != INDEX_VERSION { return false }
+        let run = db.query("SELECT context FROM analysis_runs WHERE id=1")?
+        if run.len() != 1 || db_text(run.rows[0], 0)? != context { return false }
+        query_index(mut db, request, state, mut out)?
+        true
+    } catch {
+        Exit { code } => fail Exit { code }
+        bsqlite.Error.Busy => { out.truncate(start); false }
+        e => {
+            out.truncate(start)
+            std.sys.Stdio.eprintln("bloodcomp: cannot read analysis index $path: $e")
+            false
+        }
+    }
+}
+
+priv fn indexed_command(request: Options, mut out: std.bytes.Bytes, trouble: Trouble) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, Exit } {
+    let input = open_project(request.file, true, request.image)?
+    if request.uses_cache && trouble.failed.is_empty() && AnalysisCache.open(input.bytes) is .Some(cache) {
+        let hash = input_context(cache, input.debug, input.state.image)
+        hash.update("index:$INDEX_VERSION:whole:readable")
+        let path = std.path.join(cache.dir, "${std.enc.hex_32(hash.finish())}.index")
+        for edit in input.state.edits { if !is_annotation(edit.kind) { hash_choice(mut hash, edit) } }
+        let context = std.enc.hex_32(hash.finish())
+        if request.action != "reanalyze" && cached_index(path, context, request, input.state, mut out)? { return }
+        if (try std.sys.Fs.lock_path(path)).ok() is .Some(lock) {
+            defer std.sys.Fs.Lock.release(move lock)
+            if (try bsqlite.Database.open_rw(path)).ok() is .Some(db) {
+                defer bsqlite.Database.close(move db)
+                run_index(mut db, request, move input, context, mut out, trouble)?
+                return
+            }
+        }
+    }
+    let db = bsqlite.Database.open_memory_rw()?
+    defer bsqlite.Database.close(move db)
+    run_index(mut db, request, move input, "uncached", mut out, trouble)?
+}

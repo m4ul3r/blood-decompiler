@@ -4,6 +4,29 @@ namespace bloodcomp
 priv const USAGE: str = """
 usage: bloodcomp [--no-cache] COMMAND FILE [--pdb PATH | --no-pdb] [FUNCTION...]
   import FILE -o PROJECT     save a linked image and its matching PDB as a new .bcdb
+  add PROJECT FILE           add another image (select a name with --image NAME)
+  images PROJECT             list images; --image NAME or --image NUMBER selects one in other commands
+  analyze PROJECT            build or refresh the disposable whole-image analysis index
+  reanalyze PROJECT          rebuild it from the image and current analyst decisions
+  callers PROJECT NAME       show calls and tail transfers to NAME
+  xrefs PROJECT NAME         show references to a symbol or address
+  cfg PROJECT NAME           show function ranges, blocks and edges
+  why PROJECT NAME           show signature, effects, evidence and diagnostics
+  dependencies PROJECT NAME  show analysis dependencies in both directions
+  rename PROJECT NAME NEW    name a function
+  boundary PROJECT PC SIZE   set a function's start and byte length
+  signature PROJECT NAME C   supply a readable C prototype
+  type PROJECT NAME C        define an analyst type
+  variable PROJECT NAME KEY C  name and type an argument or stack variable
+  comment|bookmark|tag PROJECT ADDRESS TEXT  annotate a location
+  patch PROJECT ADDRESS HEX  overlay bytes at a VA or file:OFFSET
+  clear PROJECT KIND TARGET [KEY]  remove an active decision
+  history|edits PROJECT      list revisions or active decisions
+  checkpoint|restore PROJECT NAME  name or restore an edit state
+  undo|redo PROJECT          move through analyst changes
+  diff PROJECT OTHER         compare inputs and decisions across images
+  export PROJECT --clean -o NEW    write current inputs and decisions without history
+  compact PROJECT            reclaim free database pages without erasing history
   funcs FILE                 list the functions in FILE
   disasm FILE [NAME...]      disassemble functions, or every executable section
   sweep FILE                 the same without names and bytes, for comparing tools
@@ -15,7 +38,7 @@ usage: bloodcomp [--no-cache] COMMAND FILE [--pdb PATH | --no-pdb] [FUNCTION...]
   structs FILE [NAME...]     print source or inferred record layouts
   unit FILE [NAME...]        the same, as one C file with the declarations it needs
   ir FILE NAME...            print the intermediate form of functions
-FILE can also be a saved project for every command except import.
+FILE can be a linked image or a project for analysis; import and add take linked images.
 NAME is a function's name or an address such as 0x401136.
 Named queries and function discovery are cached under BLOODCOMP_CACHE_DIR/bloodcomp
 (default: the user's cache directory). --no-cache skips cache reads and writes.
@@ -286,20 +309,31 @@ priv fn print_all(mut w: lift.World, functions: [elf.Function], mut hints: emit.
 priv fn run(move raw: Vec<str>, mut out: std.bytes.Bytes, mut notice: str, trouble: Trouble) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { Exit } {
     let request = options(move raw)?
     let file: view str = request.file
+    if request.command == .Project {
+        try { project_command(request, mut out, trouble)? } catch {
+            Exit { code } => fail Exit { code }
+            e => fail project_error("$file: project ${request.action} failed: $e")
+        }
+        return
+    }
     let input = try { raw_input(file)? } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("bloodcomp: cannot read $file: $kind")
             fail Exit { code: 1 }
         }
     }
-    let (bytes, stored) = match move input {
-        .Some(data) => (move data, Option<Vec<u8>>.None)
+    let is_project = input.is_none()
+    let ProjectInput { bytes, debug: stored, state } = match move input {
+        .Some(data) => {
+            if request.command != .Import && !request.image.is_empty() { fail misused("--image requires a project") }
+            ProjectInput { bytes: move data, debug: .None, state: ProjectState {} }
+        }
         .None => {
             if request.command == .Import {
                 std.sys.Stdio.eprintln("bloodcomp: import expects a linked image, not a database")
                 fail Exit { code: 1 }
             }
-            try { open_project(file, request.symbols is .Automatic)? } catch {
+            try { open_project(file, request.symbols is .Automatic, request.image)? } catch {
                 Exit { code } => fail Exit { code }
                 e => {
                     std.sys.Stdio.eprintln("bloodcomp: cannot read project $file: $e")
@@ -309,20 +343,35 @@ priv fn run(move raw: Vec<str>, mut out: std.bytes.Bytes, mut notice: str, troub
         }
     }
     if request.command == .Import { import_project(request, move bytes)?; return }
+    if is_project {
+        apply_patches(mut bytes, state.edits)?
+        if request.command is .Fragments | .Unit {
+            // Permit selection by an analyst name without changing machine facts.
+            for edit in state.edits {
+                if edit.kind != "rename" { continue }
+                for selector in mut request.selectors {
+                    if selector.address.is_none() && selector.text == edit.value { selector.address = .Some(edit.addr) }
+                }
+            }
+        } else { request.edits = move state.edits }
+    }
     if elf.other_code(bytes) is .Some(name) {
         std.sys.Stdio.eprintln("bloodcomp: $file: some of the code is $name, which is not supported: without symbols, it is read as MIPS32 and comes out wrong")
     }
     if elf.has_other_floats(bytes) {
         std.sys.Stdio.eprintln("bloodcomp: $file: the numbers in this file are in registers that are not supported (`-mfp64` or `-msingle-float`): functions that take or return some do not show them, even where there is no note")
     }
-    // PDB contents influence the answer but aren't part of the image key.
+    // A supplied sidecar is not part of the image digest. A stored one is
+    // included in the project context below, along with all active choices.
     let complete = match request.symbols {
         .Explicit(_) => false
         .Disabled => true
-        .Automatic => !std.bytes.starts_with(bytes, "MZ")
+        .Automatic => is_project || !std.bytes.starts_with(bytes, "MZ")
     }
     let cache: Option<AnalysisCache> = if request.uses_cache && complete { AnalysisCache.open(bytes) } else { .None }
-    let answer = if cache is .Some(c) { Option.Some(answer_for(c, request.command, request.selectors)) } else { Option<Entry>.None }
+    if is_project && cache is .Some(c) { cache = .Some(project_context(c, stored, request, state.image)) }
+    let use_graph = is_project && request.command == .Ir
+    let answer = if !use_graph && cache is .Some(c) { Option.Some(answer_for(c, request.command, request.selectors)) } else { Option<Entry>.None }
     if answer is .Some(entry) && entry.read() is .Some(hit) {
         let end = std.bytes.find_byte(hit, 0, hit.len(), 0)
         if end < hit.len() {
@@ -332,6 +381,20 @@ priv fn run(move raw: Vec<str>, mut out: std.bytes.Bytes, mut notice: str, troub
         }
     }
     let (im, external) = load(file, move bytes, request.symbols, cache, move stored)?
+    if !request.edits.is_empty() { apply_project_facts(mut im, request.edits)? }
+    if use_graph && request.selectors.len() == 1 && cache is .Some(c) {
+        let w = ir_world(move im, move external, request.edits)?
+        let f = find_function(w.image, request.selectors[0])?.to_owned()
+        let entry = ssa_entry(c, f.addr)
+        let start = out.len()
+        out.push_str("${f.name}:\n")
+        if !replay_ssa(entry, mut out) {
+            let .Some(lifted) = final_ir(mut w, f) else { out.truncate(start); return }
+            save_ssa(entry, lifted)
+            print_ssa(lifted, mut out)
+        }
+        return
+    }
     // What is written already would come twice if another worker had to start again.
     let delivery = Delivery { streamed: answer.is_none() && !trouble.is_worker }
     render(request, move im, move external, mut out, mut delivery, trouble)?
@@ -376,7 +439,7 @@ priv fn render(request: Options, move im: elf.Image, move external: Option<dwarf
     let command = request.command
     let whole = request.selectors.is_empty()
     match command {
-        .Import => assert false // handled before discovery
+        .Import | .Project => assert false // handled before rendering
         .Funcs => list_functions(im, mut out)
         .Modes => for (addr, mode) in im.modes {
             out.push_hex(addr, 0, .Lower)
@@ -420,7 +483,10 @@ priv fn render(request: Options, move im: elf.Image, move external: Option<dwarf
             w.suspects = trouble.suspects.clone()
             let colon = trouble.provoked.find(":") ?? 0
             if colon > 0 && w.image.function_named(trouble.provoked[..colon]) is .Some(f) { w.provoked = .Some((f.addr, "${trouble.provoked[colon + 1..]}")) }
-            if mode == .Readable { w.use_debug(move external) }
+            if mode == .Readable {
+                w.use_debug(move external)
+                apply_project_debug(mut w, request.edits)?
+            }
             let targets = pick_functions(w.image, request.selectors.view_of(), mode, mut delivery)?
             // The compiler that builds a unit adds its own code to start `main`, and to call what runs before and
             // after it.
@@ -445,8 +511,8 @@ priv fn render(request: Options, move im: elf.Image, move external: Option<dwarf
                 let rest: Vec<elf.Function> = []
                 for f in move targets {
                     if w.debug.functions.get_view(f.addr) is .Some(source) {
-                        if command == .Signatures { out.push_str("${emit.source_header(source)}; // ${w.debug.provenance()}\n") }
-                        else { emit.source_records(w.debug, source, mut records, mut out) }
+                        if command == .Signatures { out.push_str("${emit.edited_header(w, f.addr, source)}; // ${w.debug.signature_origin(f.addr)}\n") }
+                        else { emit.edited_records(w, f.addr, source, mut records, mut out) }
                     } else { rest.push(f) }
                 }
                 targets = rest
@@ -501,6 +567,7 @@ priv fn render(request: Options, move im: elf.Image, move external: Option<dwarf
             }
             let shown: Set<u64> = Set.new()
             let is_first = true
+            let annotations = annotation_lines(w.image, request.edits)
             // The reader of the first functions does not have to wait for the last ones.
             // A fragment can refer to any other requested definition. Resolve
             // their prototypes together so the input order cannot change them.
@@ -515,7 +582,11 @@ priv fn render(request: Options, move im: elf.Image, move external: Option<dwarf
                 if mode == .Fragments { out.push_str(emit.fragment_helpers(w, done)); out.push_str(emit.declare_structures(done)) }
                 for made in done {
                     if command == .Diagnostics { push_diagnostics(made, mut out); continue }
-                    if command == .Signatures { out.push_str("${made.header}; // ${if made.failure is .Some(reason) { "not known, ${reason}" } else { "inferred" }}\n"); continue }
+                    if command == .Signatures {
+                        let origin = if made.failure is .Some(reason) { "not known, $reason" } else if w.debug.has_argument_edits(made.addr) { "inferred + user" } else { "inferred" }
+                        out.push_str("${made.header}; // $origin\n")
+                        continue
+                    }
                     for (tag, definition) in made.layouts {
                         if records.insert(tag.clone()) { out.push_str(definition) }
                     }
@@ -524,35 +595,40 @@ priv fn render(request: Options, move im: elf.Image, move external: Option<dwarf
                     is_first = false
                     if mode == .Fragments { out.push_str("// Function: ${made.name} @ 0x${elf.hex(made.addr)}\n") }
                     else { out.push_str(emit.tables(w, made, mut shown)) }
+                    if annotations.get_view(made.addr) is .Some(notes) { out.push_str(notes) }
                     out.push_str(made.text)
                 }
                 if delivery.streamed && end < targets.len() && !flush_batch(mut out)? { return }
             }
         }
         .Ir => {
-            let w = lift.World.new(move im)
-            if external.is_some() { w.use_debug(move external) }
+            let w = ir_world(move im, move external, request.edits)?
             for selector in request.selectors {
                 let f = find_function(w.image, selector)?.to_owned()
-                w.learn([f.addr])
-                w.finish_all([f.clone()])
-                w.find_quiet()
-                let .Some((lifted, _)) = w.take_finished(f.addr) else { continue }
-                lifted.f.recall()
-                lifted.f.tidy()
-                w.note_memory(f, mut lifted.f)
+                let .Some(lifted) = final_ir(mut w, f) else { continue }
                 out.push_str("${f.name}:\n")
-                let memory = ir.Memory.new(lifted.f, emit.Flow.new(lifted.f).order)
-                out.push_str(lifted.f.dump(memory))
-                for p in memory.problems(lifted.f) { out.push_str("! memory: $p\n") }
-                for k in 0..lifted.slots.len() {
-                    let s = lifted.slots[k]
-                    out.push_str("v${lift.SLOTS + k.to_u32()}: ${s.size} bytes at sp${s.offset}${if s.saved { ", saved" } else { "" }}\n")
-                }
-                diagnostic.push_notes(lifted.problems, mut out, "! ", "\n")
+                print_ssa(lifted, mut out)
             }
         }
     }
+}
+
+priv fn ir_world(move im: elf.Image, move external: Option<dwarf.Info>, edits: [Edit]) -> lift.World needs { std.sys.Stdio } fails { Exit } {
+    let w = lift.World.new(move im)
+    if external.is_some() { w.use_debug(move external) }
+    apply_project_debug(mut w, edits)?
+    w
+}
+
+priv fn final_ir(mut w: lift.World, f: elf.Function) -> Option<lift.Lifted> needs { std.tasks.Tasks } {
+    w.learn([f.addr])
+    w.finish_all([f.clone()])
+    w.find_quiet()
+    let (lifted, _) = w.take_finished(f.addr)?
+    lifted.f.recall()
+    lifted.f.tidy()
+    w.note_memory(f, mut lifted.f)
+    .Some(move lifted)
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process } {
@@ -565,7 +641,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.E
     if args.len() > 0 && args[0] == WORKER { return provide { std.tasks.Tasks = std.tasks.PoolTasks } { work(args.view_of()[1..]) } }
     let is_whole = try {
         let request = options(args.clone())?
-        request.selectors.is_empty() && request.command is .Decompile | .Diagnostics | .Fragments | .Signatures | .Structs | .Unit && can_be_read_again(request.file)
+        let indexing = request.command == .Project && is_index_command(request.action)
+        (indexing || (request.selectors.is_empty() && request.command is .Decompile | .Diagnostics | .Fragments | .Signatures | .Structs | .Unit)) && can_be_read_again(request.file)
     } catch { Exit { code } => return code }
     if is_whole && supervise(args) is .Some(code) { return code }
     provide { std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } { answer(move args, Trouble.none()) }

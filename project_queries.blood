@@ -1,0 +1,128 @@
+/// The index describes a whole-image readable analysis, never a substitute for
+/// a named-root lift or an exact unit. Query only within one DB transaction.
+namespace bloodcomp
+
+priv fn is_index_command(action: str) -> bool {
+    match action { "analyze" | "reanalyze" | "cfg" | "why" | "callers" | "xrefs" | "dependencies" => true, _ => false }
+}
+
+priv const INDEX_SCHEMA: str = """
+CREATE TABLE analysis_runs (id INTEGER PRIMARY KEY, context TEXT NOT NULL, generation INTEGER NOT NULL, revision INTEGER NOT NULL, count INTEGER NOT NULL, incomplete INTEGER NOT NULL);
+CREATE TABLE inputs (kind TEXT NOT NULL, entry TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL);
+CREATE TABLE regions (id INTEGER PRIMARY KEY, base TEXT, size TEXT, file_offset TEXT, file_size TEXT, writable INTEGER, executable INTEGER);
+CREATE TABLE functions (entry TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, size TEXT NOT NULL, mode TEXT NOT NULL, abi TEXT NOT NULL, effects TEXT NOT NULL, header TEXT NOT NULL, generation INTEGER NOT NULL);
+CREATE INDEX by_name ON functions(name);
+CREATE TABLE symbols (name TEXT NOT NULL, addr TEXT NOT NULL);
+CREATE INDEX by_symbol ON symbols(name);
+CREATE TABLE ranges (owner TEXT, first TEXT, last TEXT);
+CREATE INDEX ranges_in ON ranges(owner, first);
+CREATE TABLE blocks (owner TEXT, first TEXT, last TEXT, status TEXT);
+CREATE INDEX blocks_in ON blocks(owner, first);
+CREATE TABLE edges (owner TEXT, site TEXT, target TEXT, kind TEXT);
+CREATE INDEX edges_from ON edges(owner, site);
+CREATE TABLE xrefs (owner TEXT, site TEXT, target TEXT, kind TEXT);
+CREATE INDEX xrefs_from ON xrefs(owner);
+CREATE INDEX xrefs_to ON xrefs(target, kind);
+CREATE TABLE dependencies (owner TEXT, target TEXT, PRIMARY KEY(owner, target));
+CREATE INDEX dependency_of ON dependencies(target);
+CREATE TABLE evidence (owner TEXT, origin TEXT, rule TEXT, site TEXT, detail TEXT, related TEXT);
+CREATE INDEX evidence_for ON evidence(owner);
+CREATE TABLE diagnostics (owner TEXT, site TEXT, category TEXT, detail TEXT, PRIMARY KEY(owner, site, category, detail));
+CREATE TABLE layouts (owner TEXT, name TEXT, definition TEXT);
+CREATE INDEX layouts_for ON layouts(owner);
+"""
+
+priv fn db_addr(addr: u64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(index_address(addr)) }
+
+priv fn addr_column(row: bsqlite.OutRow, col: u64) -> u64 fails { bsqlite.Error } {
+    parse_index_address(db_text(row, col)?)?
+}
+
+priv fn query_target(mut db: bsqlite.Database, name: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, Exit } {
+    if name.starts_with("0x") {
+        let .Some(raw) = project_integer(name) else { fail project_error("invalid address $name") }
+        if raw & 1 != 0 {
+            let thumb = db.query_params("SELECT entry FROM functions WHERE entry=? AND mode='thumb'", [db_addr(raw - 1)])?
+            if !thumb.is_empty() { return raw - 1 }
+        }
+        return raw
+    }
+    let arg = [bsqlite.OwnedVal.text(name)]
+    for sql in ["SELECT entry FROM functions WHERE name=? ORDER BY entry LIMIT 2", "SELECT DISTINCT addr FROM symbols WHERE name=? ORDER BY addr LIMIT 2"] {
+        let rows = db.query_params(sql, arg)?
+        if rows.len() > 1 { fail project_error("ambiguous name $name; use its address") }
+        if rows.len() == 1 { return addr_column(rows.rows[0], 0)? }
+    }
+    fail project_error("no symbol called $name")
+}
+
+priv fn read_graph(mut db: bsqlite.Database, addr: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let arg = [db_addr(addr)]
+    let ranges = db.query_params("SELECT first,last FROM ranges WHERE owner=? ORDER BY first,last", arg)?
+    for r in ranges.rows { out.push_str("range 0x${elf.hex(addr_column(r, 0)?)}..0x${elf.hex(addr_column(r, 1)?)}\n") }
+    let blocks = db.query_params("SELECT first,last,status FROM blocks WHERE owner=? ORDER BY first,last", arg)?
+    for r in blocks.rows { out.push_str("block 0x${elf.hex(addr_column(r, 0)?)}..0x${elf.hex(addr_column(r, 1)?)} ${db_text(r, 2)?}\n") }
+    let edges = db.query_params("SELECT site,target,kind FROM edges WHERE owner=? ORDER BY site,kind,target", arg)?
+    for r in edges.rows { out.push_str("edge 0x${elf.hex(addr_column(r, 0)?)} -> 0x${elf.hex(addr_column(r, 1)?)} ${db_text(r, 2)?}\n") }
+}
+
+priv fn read_evidence(mut db: bsqlite.Database, addr: u64, edits: [Edit], mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let arg = [db_addr(addr)]
+    let evidence = db.query_params("SELECT origin,rule,site,detail,related FROM evidence WHERE owner=? ORDER BY origin,rule,site,detail,related", arg)?
+    for r in evidence.rows {
+        let related = db_text(r, 4)?
+        let extra = if related.is_empty() { "" } else { " (related: 0x${elf.hex(parse_index_address(related)?)})" }
+        out.push_str("[${db_text(r, 0)?}] ${db_text(r, 1)?} at 0x${elf.hex(addr_column(r, 2)?)}: ${db_text(r, 3)?}$extra\n")
+    }
+    let layouts = db.query_params("SELECT definition FROM layouts WHERE owner=? ORDER BY name,definition", arg)?
+    for r in layouts.rows { out.push_str("${db_text(r, 0)?}\n") }
+    let ranges = db.query_params("SELECT first,last FROM ranges WHERE owner=? ORDER BY first", arg)?
+    for e in edits {
+        if !is_annotation(e.kind) { continue }
+        let here = e.addr == addr || for r in ranges.rows {
+            if addr_column(r, 0)? <= e.addr && e.addr <= addr_column(r, 1)? { break true }
+        } else { false }
+        if here { out.push_str("[user] ${e.kind} at 0x${elf.hex(e.addr)}: ${e.value}\n") }
+    }
+}
+
+priv fn query_index(mut db: bsqlite.Database, request: Options, state: ProjectState, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, Exit } {
+    let action = request.action
+    if action == "analyze" || action == "reanalyze" {
+        let rows = db.query("SELECT count,incomplete FROM analysis_runs WHERE id=1")?
+        if rows.len() != 1 { fail bsqlite.Error.Corrupt }
+        let row = rows.rows[0]
+        out.push_str("image ${state.image}, revision ${state.revision}: ${db_number(row, 0)?} functions, ${db_number(row, 1)?} incomplete\n")
+        return
+    }
+    let name = request.operands[0]
+    let addr = query_target(mut db, name)?
+    let arg = [db_addr(addr)]
+    if action == "callers" || action == "xrefs" {
+        let filter = if action == "callers" { " AND (x.kind='call' OR x.kind='tail')" } else { "" }
+        let sql = "SELECT DISTINCT x.owner,f.name,x.site,x.kind FROM xrefs x JOIN functions f ON f.entry=x.owner WHERE x.target=?$filter ORDER BY x.owner,x.site,x.kind,f.name"
+        let rows = db.query_params(sql, arg)?
+        for r in rows.rows {
+            out.push_str("0x${elf.hex(addr_column(r, 0)?)} ${db_text(r, 1)?} at 0x${elf.hex(addr_column(r, 2)?)} ${db_text(r, 3)?} -> 0x${elf.hex(addr)}\n")
+        }
+        return
+    }
+    let functions = db.query_params("SELECT name,mode,abi,effects,header FROM functions WHERE entry=?", arg)?
+    if functions.len() != 1 { fail project_error("no indexed function at 0x${elf.hex(addr)}") }
+    let f = functions.rows[0]
+    out.push_str("0x${elf.hex(addr)} ${db_text(f, 0)?} (${db_text(f, 1)?})\n")
+    if action == "dependencies" {
+        for (label, query) in [("uses", "SELECT target FROM dependencies WHERE owner=? ORDER BY target"), ("used by", "SELECT owner FROM dependencies WHERE target=? ORDER BY owner")] {
+            let rows = db.query_params(query, arg)?
+            for r in rows.rows { out.push_str("$label 0x${elf.hex(addr_column(r, 0)?)}\n") }
+        }
+        return
+    }
+    if action == "cfg" { read_graph(mut db, addr, mut out)? }
+    else {
+        out.push_str("readable: ${db_text(f, 4)?}\nABI: ${db_text(f, 2)?}\neffects: ${db_text(f, 3)?}\n")
+        read_evidence(mut db, addr, state.edits, mut out)?
+    }
+    let problems = db.query_params("SELECT site,category,detail FROM diagnostics WHERE owner=? ORDER BY site,category,detail", arg)?
+    for r in problems.rows { out.push_str("! 0x${elf.hex(addr_column(r, 0)?)} ${db_text(r, 1)?}: ${db_text(r, 2)?}\n") }
+}
