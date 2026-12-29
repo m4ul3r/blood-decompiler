@@ -381,7 +381,44 @@ priv fn Planner.make_for_local(mut p: Planner, f: ir.Func, live: Vec<bool>, id: 
 /// Notes that the text of `id` is a part of that of `user`, unless that has a variable.
 priv fn Planner.nest(mut p: Planner, id: u32, user: u32) { if !p.named[user] && p.depth[user] >= p.depth[id] { p.depth[id] = p.depth[user] + 1 } }
 
-priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, id: u32) {
+/// An otherwise cheap count can be worth a name when the call itself is
+/// the common placement. A widened calculation appears again in a check
+/// of the result, or the same size appears twice with the new destination.
+/// Look only at direct uses of this word, not its component conversions.
+priv fn Planner.checked_count(p: Planner, f: ir.Func, id: u32, at: Point) -> bool {
+    let n = f.nodes[id]
+    if n.bits != f.word || p.floating[id] || p.sites[id].len() < 2 { return false }
+    let widened = n.op == .Sext || n.op == .Zext
+    let op = if widened { f.node(n.a).op } else { n.op }
+    if op != .Add && op != .Sub && op != .Mul { return false }
+    if at.index.to_u64() >= f.blocks[at.block].stmts.len() { return false }
+    let .Call(raw) = f.blocks[at.block].stmts[at.index] else { return false }
+    let call = f.resolve(raw)
+    if !(f.calls[f.nodes[call].imm].args.any { a => f.resolve(a) == id }) { return false }
+    for site in p.sites[id] {
+        match site {
+            .Inside(user) => {
+                let check = f.nodes[user]
+                if widened && check.op.is_comparison() && (f.resolve(check.a) == call || f.resolve(check.b) == call) { return true }
+            }
+            .At(next) => {
+                if next == at || p.sites[id].len() < 3 || next.index.to_u64() >= f.blocks[next.block].stmts.len() { continue }
+                let .Call(later) = f.blocks[next.block].stmts[next.index] else { continue }
+                let args: view Vec<u32> = f.calls[f.node(later).imm].args
+                if args.len() < 3 || f.resolve(args[0]) != call { continue }
+                let seen = false
+                for a in args {
+                    if f.resolve(a) != id { continue }
+                    if seen { return true }
+                    seen = true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, id: u32, role: Role) {
     let n = f.nodes[id]
     if n.op == .Phi || n.op == .Input || n.op == .CallExtra {
         p.named[id] = true
@@ -451,10 +488,12 @@ priv fn Planner.decide(mut p: Planner, f: ir.Func, flow: Flow, live: Vec<bool>, 
             } else if only_addresses { 8 } else { 3 }
             let several = p.sites[id].len() > 1 || repeated
             let is_deep = p.depth[id] >= DEEPEST
-            if (is_deep || several && weight >= limit) && p.risks_in(f, flow, id, at.block) is .Some(risks) && (is_deep || risks.len() == 0 || weight >= HEAVY) {
+            let count = several && !is_deep && weight < limit && !f.is_plain && role == .Index && p.checked_count(f, id, at)
+            if (is_deep || several && weight >= limit || count) && p.risks_in(f, flow, id, at.block) is .Some(risks) && (is_deep || risks.len() == 0 || weight >= HEAVY) {
                 p.named[id] = true
                 for r in risks { p.early.insert(r) }
-                if risks.len() == 0 && p.before_loops(f, flow, id, at.block) is .Some(block) && p.risks_in(f, flow, id, block) is .Some(more) && more.len() == 0 {
+                // The extra name pays for itself at the call, not on paths that skip it.
+                if !count && risks.len() == 0 && p.before_loops(f, flow, id, at.block) is .Some(block) && p.risks_in(f, flow, id, block) is .Some(more) && more.len() == 0 {
                     at = Point { block, index: f.blocks[block].stmts.len().to_u32() }
                 }
             }
@@ -579,6 +618,7 @@ pub fn Plan.new(f: ir.Func, flow: Flow, known: Map<u32, Role>) -> Plan {
     let inline_only: Set<u32> = Set.new()
     loop {
         let plan = Plan.attempt(f, flow, inline_only, known)
+        if f.phis.is_empty() { return plan }
         // `next = i + 1` earns a variable only if it can be the same variable as `i`.
         let before = inline_only.len()
         let shares: Vec<bool> = Vec.filled(f.nodes.len(), false)
@@ -586,9 +626,14 @@ pub fn Plan.new(f: ir.Func, flow: Flow, known: Map<u32, Role>) -> Plan {
             if !f.phi_is_current(p) || !plan.live[f.phis[p].node] { continue }
             for raw in f.phis[p].args { let a = f.resolve(raw); if plan.variable[a] == plan.variable[f.phis[p].node] { shares[a] = true } }
         }
-        for i in 0..f.nodes.len() {
-            let id = i.to_u32()
-            if plan.named[i] && plan.live[i] && !shares[i] && f.nodes[i].op.is_pure() && weight_of(f, id, 0) < 3 { inline_only.insert(id) }
+        // Only phi inputs use the lower limit. A cheap count kept for
+        // its own uses must not trigger another planning pass.
+        for i in 0..f.phis.len() {
+            if !f.phi_is_current(i) || !plan.live[f.phis[i].node] { continue }
+            for raw in f.phis[i].args {
+                let id = f.resolve(raw)
+                if plan.named[id] && !shares[id] && f.nodes[id].op.is_pure() && weight_of(f, id, 0) < 3 { inline_only.insert(id) }
+            }
         }
         if inline_only.len() == before { return plan }
     }
@@ -617,14 +662,14 @@ priv fn Plan.attempt(f: ir.Func, flow: Flow, inline_only: Set<u32>, known: Map<u
         if n.op.is_pure() { for a in f.operands(id) { if p.has_risks[a] { has_risks = true } } }
         p.has_risks[id] = has_risks
     }
-    for id in order { p.decide(f, flow, live, id) }
+    let roles = find_roles(f, live, known)
+    for id in order { p.decide(f, flow, live, id, roles[id]) }
     let before: Map<Point, Vec<u32>> = Map.new()
     // Operands were decided after their users, and have to be computed first.
     p.computed.reverse()
     let place: Map<u32, u32> = Map.new()
     for (at, id) in p.computed { before.push_entry(at, id); place.insert(id, at.block) }
     let has_uses = [sites.len() > 0 for sites in p.sites]
-    let roles = find_roles(f, live, known)
     let steps = p.find_steps(f)
     let plan = Plan { live, roles, steps, named: p.named, has_uses, extras, before, place, early: p.early, reads_local: p.reads_local, is_stored: p.is_stored, variable: Vec.filled(f.nodes.len(), ir.NONE), variables: [], floating: p.floating }
     plan.share_variables(f, flow, p.made_for)
