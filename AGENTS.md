@@ -18,8 +18,9 @@ There are three kinds of C output, with different rules (`lift.OutputMode`):
 | `unit` | `Unit` | One C file that compiles and behaves like the original. `is_exact()` is true for this mode only |
 
 **The output must never be silently wrong.** An instruction without a model prints as `UNMODELLED("...")`, which stops the
-program when it gets there. What can't be traced prints as `UNDEFINED` or gets a `// Note:`. An argument or a result too
-many is harmless, a missing one is not.
+program when it gets there. What can't be traced prints as `UNDEFINED` or gets a `// Note:`. Prefer keeping a possible
+argument or result to dropping it, but only if the ABI allows it. On i386, an extra register parameter can shift every
+argument for callers outside the file (`lift/i386_registers.blood`).
 
 ## Architecture & Data Flow
 
@@ -40,10 +41,13 @@ many is harmless, a missing one is not.
   (`lift/lift.blood`). That calls `Lifter.insn` for x86-64, else `i386_insn`, `arm64_insn`, `arm32_body` or `mips_block`.
 - **Architectures** also branch in `load` and in `cfg/`. They share the code from `ir.Func` on, apart from checks of
   `machine` and of the calling convention (`abi.Convention`).
-- **Signatures** come from debug information, else from inference, else from the library tables in `abi/`
-  (`World.own_signature`). A function defined in the file never gets a library prototype because of its name.
-- **Crashes:** a command for a whole file runs in a second process (`supervise.blood`). If a function ends that process, the
-  next one leaves the function out, and the exit status is 3. Commands that name functions run without this protection.
+- **Signatures:** `World.own_signature` checks declarations (including debug information), then inference, then the library
+  tables in `abi/`. Local definitions normally skip the library lookup. On System V x86-64 and AAPCS64, `World.new` gives
+  linked binary128 helpers such as `__addtf3` their library declarations by name.
+- **Crashes:** only whole-file `decompile`, `diagnostics`, `fragments`, `signatures`, `structs` and `unit` on files that
+  can be read again qualify for supervision (`supervise.blood`). Named queries run directly. The supervisor retries to
+  isolate a crash. If a worker finishes with functions left out, the command exits 3. If recovery fails, the worker's
+  failure determines the exit status instead.
 - **Cache:** `funcs` and most commands that name functions keep their answers on disk (`cache.blood`). The key covers the
   input and the executable, so a rebuild is enough to get new answers.
 - **Layers:** `x86`, `arm64`, `arm32`, `abi` and `diagnostic` use no other layer, `ir` uses only `abi`, and `lift` never uses
@@ -103,8 +107,8 @@ target/bloodcomp diagnostics FILE NAME    # reported problems as JSON Lines
 ### Patterns
 
 - **Errors:** the edges of the program fail with small types (`Exit`, `elf.Unsupported`, `x86.Undecodable`, `pdb.Invalid`).
-  Doubt about a decompiled function is no error. Push a `diagnostic.Problem`: it becomes a `// Note:` and a line in
-  `diagnostics`.
+  Report uncertainty with a `diagnostic.Problem`. `diagnostics` prints one JSON line per problem. For C comments,
+  `diagnostic.push_notes` skips problems with `has_note` set to false and prints each explanation once per function.
 - **Dependencies:** services are effects. A function names them in `needs { ... }`, and `main` or a test supplies them with
   `provide { ... }`. The analysis itself needs none (`elf.Image.parse`, `World.lift`, `emit.print`).
 - **State and concurrency:** functions that are ready at the same time are analyzed in parallel, all with the same `World`.
@@ -132,7 +136,7 @@ target/bloodcomp diagnostics FILE NAME    # reported problems as JSON Lines
 | x86 instruction | `x86/tables.blood`, `evex.blood` or `apx.blood`. Then `Lifter.integer`, `vector_part`, `newer`, `across`, `x87` or `special` in `lift/`. If it writes something that its operands don't show, also `x86/effects.blood` |
 | ARM or MIPS instruction | `decode.blood`, `format*.blood` and `effects.blood` (not in `mips/`) of the architecture. Then the `Lifter.arm64_*`, `arm32_*` or `mips_*` method in `lift/` |
 | Instruction that moves the stack pointer | Also `lift/frame.blood` or the `*_frame.blood` of the architecture |
-| Operation that C lacks | `Lifter.call_helper`, and an `@name` block in `HELPERS` (`emit/unit.blood`), below the helpers that it uses |
+| Operation that C lacks | Call `Lifter.call_helper` and add an `@name` block to `HELPERS` in `emit/unit.blood`. List dependencies in the header (`@name uses dep1 dep2`) and put their blocks first |
 | Library prototype | The tables or the list of headers in `tools/prototypes.py`, which writes `abi/library.blood` |
 | Simplification | `ir/simplify.blood` for identities, `ir/settle.blood` for phis, `ir/tidy.blood` for blocks |
 | Printed C | `emit/expr.blood` (expressions), `print.blood` (statements), `tree.blood` (control flow), `plan.blood` (variables), `types.blood` |
@@ -183,7 +187,8 @@ tools/roundtrip.py --only sum_up --builds 'gcc -O2' target/bloodcomp tests/loops
 # All fixtures. Also with --arch arm64 or --arch arm32, and with --readable for `fragments` instead of `unit`
 tools/roundtrip.py target/bloodcomp tests/*.c
 tools/roundtrip.py --arch i386 target/bloodcomp tests/i386.c tests/fields.c tests/flags.c
-tools/roundtrip.py --arch mips --builds 'gcc -O0,gcc -O2' target/bloodcomp tests/mips.c tests/complex.c   # also mipsel
+# Big-endian MIPS32. Repeat with --arch mipsel for little-endian MIPS32.
+tools/roundtrip.py --arch mips --builds 'gcc -O0,gcc -O2' target/bloodcomp tests/mips.c tests/complex.c
 # Generated functions, and calls on Cortex-M
 tools/roundtrip.py --random 50 --seed 1 target/bloodcomp
 tools/thumb_calls.py --strict --count 50 --builds 'gcc -O1' 'gcc -O2' -- target/bloodcomp
@@ -202,11 +207,14 @@ python3 ci/regressions.py base BASE_DIRECTORY /tmp/base    # compares lint findi
 python3 tools/climb.py target/bloodcomp --base /tmp/base --jobs 6
 ```
 
-- `climb.py` counts clean functions: right behavior and signature, no extra `goto`, no admitted gap. With `--base` it fails,
-  among other things, if a function became `WRONG` or `partial`, lost its result, or fewer functions are clean. "The climb"
-  in `SCRATCH.md` has the details.
-- If the runner has no compiler for i386 or MIPS, CI skips those round trips with a notice and still passes. Run them yourself
-  after a change there.
+- `climb.py` counts `fragments` as `clean` if they pass the signature and `goto` checks, admit no gap and have no `WRONG`
+  verdict. Of these, `static_clean` counts functions whose behavior wasn't compared. Only `verified_clean` requires a
+  match with the original.
+- With `--base`, a new `WRONG`, a change from `same` to `partial`, a lost comparison or a newly dropped result fails the
+  check. A drop in `clean` or `verified_clean` also fails it, except for functions that lost that status solely because
+  of new `// Note:` comments. See `gates` in `tools/climb.py`.
+- CI skips i386 if `/usr/lib32/crt1.o` is missing or the runner can't execute the 32-bit probe. It skips each MIPS byte
+  order whose cross compiler is missing. Check for notices and run the affected round trips yourself after a change there.
 - A fix needs a test that fails without it. There is no coverage requirement.
 - Never change `tools/climb.py`, `tools/roundtrip.py` or a test to make a change pass.
 
@@ -228,7 +236,11 @@ python3 tools/climb.py target/bloodcomp --base /tmp/base --jobs 6
   namespace to use them. There are also `learned_for` (`lift/call_tests.blood`), `mips_image` (`lift/mips_tests.blood`) and
   `printed` (`main_tests.blood`).
 - **C fixtures** go into `tests/*.c` if C can express the case. A line such as `//@ i32 sum_up i32* n` before a function gives
-  its types, and the top of `tests/roundtrip.c` explains the format. CI runs new files on x86-64, ARM64 and 32-bit ARM by
-  itself. Functions for one architecture come last, after a line `//@only ARCH`.
+  its types, and the top of `tests/roundtrip.c` explains the format. Put functions for one architecture last, after
+  `//@only ARCH`. This selects tests, not what the compiler sees. In a mixed file, also guard target-specific code
+  with the matching preprocessor test, such as `#ifdef __x86_64__` for `//@only x86-64` in `tests/roundtrip.c`.
+- **CI coverage:** x86-64, ARM64 and 32-bit ARM pick up `tests/*.c` automatically. The i386 step lists `tests/i386.c`,
+  `tests/fields.c` and `tests/flags.c`; both MIPS byte orders use only `tests/mips.c`. Put new cases in a listed file
+  or add the new file to the corresponding step in `.github/workflows/checks.yml`.
 - **Known faults** have a line `//@lost` or `//@wrong`. Remove it together with the fault: a `//@lost` that is no longer true
   fails the round trip.
