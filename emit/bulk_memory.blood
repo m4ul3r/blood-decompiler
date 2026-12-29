@@ -1,0 +1,177 @@
+/// Describe memory operations in reading output without replacing them.
+namespace emit
+
+/// The ABI clears DF on entry. REP helpers have no instruction address, so
+/// an override or ambiguous direction at *any* site rules out all of them.
+priv fn native_strings(w: lift.World, f: ir.Func) -> bool {
+    let pc = f.blocks[0].addr
+    let .Some(fun) = w.image.function_at(pc) else { return false }
+    if fun.addr != pc || w.image.microcontroller || w.is_partial(pc) { return false }
+    let .Some(survey) = w.surveys.get_view(pc) else { return false }
+    if survey.is_partial { return false }
+    let .Some(jumps) = w.jumps.get_view(pc) else { return false }
+    let g = w.graph_of(fun.to_owned())
+    if !lift.is_followed(g, jumps) { return false }
+    let found = false
+    for b in g.blocks {
+        let .X86(code) = b.code else { continue }
+        for i in code {
+            let name = w.tables.name(i.name)
+            if i.lock || name == "std" || name == "popf" { return false }
+            if i.rep == 0 || (name != "movs" && name != "stos") { continue }
+            if i.addr_size * 8 != f.word || i.stray_seg != x86.SEG_NONE { return false }
+            for arg in i.operands { if arg is .Mem(m) && (m.seg == x86.SEG_FS || m.seg == x86.SEG_GS) { return false } }
+            found = true
+        }
+    }
+    found
+}
+
+/// Do not print a second copy of an expression, or mark another variable used.
+priv fn bulk_name(p: Printer, id: u32) -> Option<str> {
+    if !p.plan.is_named(id) || p.plan.variable[id] == ir.NONE || p.plan.steps.contains(id) { return .None }
+    if p.plan.variables[p.plan.variable[id]].members.len() != 1 { return .None }
+    let name: view str = p.names[p.plan.variable[id]]
+    if name.is_empty() || !lift.is_plain_symbol(name) { return .None }
+    .Some(name.to_owned())
+}
+
+/// Displacements are signed byte offsets, not C pointer increments. Do not
+/// describe a constant range that wraps in the target's address space.
+priv fn bulk_address(p: Printer, id: u32, bytes: u64) -> Option<str> {
+    let at = p.f.place(id, 8)
+    let base = match at.base {
+        .Frame => "entry SP"
+        .Value(root) => bulk_name(p, root)?
+        .Image | .Fixed => return .None
+    }
+    let off = at.offset
+    let top = ir.mask(p.f.word) >> 1
+    if off > top.to_i64() || off < -top.to_i64() - 1 || bytes > top.wrapping_sub(off.to_u64()) { return .None }
+    .Some(if off == 0 { base } else if off > 0 { "$base + $off" } else { "$base - ${(0u64).wrapping_sub(off.to_u64())}" })
+}
+
+/// A repeated word is a byte fill only if every byte is the same.
+priv fn store_operation(f: ir.Func, value: u32, width: u64) -> str {
+    if f.as_const(value) is .Some(word) {
+        let byte = word & 255
+        for i in 1..width { if (word >> (8 * i)) & 255 != byte { return "stores" } }
+        return if byte == 0 { "zero fill" } else { "fill 0x${elf.hex(byte)}" }
+    }
+    "stores"
+}
+
+priv fn zero_word(f: ir.Func, stmt: ir.Stmt) -> Option<ir.Place> {
+    let .Store { addr, value } = stmt else { return .None }
+    if f.node(value).bits != 64 || !f.is_const(value, 0) { return .None }
+    .Some(f.place(addr, 64))
+}
+
+/// Match the actual low-32-bit subtraction, not just the mask on RDI.
+/// The cursor and the count must use the same base and displacement.
+priv fn aligned_count(f: ir.Func, base: u32, lead: u64, count: u32) -> Option<u64> {
+    let wide = f.node(count)
+    if wide.op != .Zext || wide.bits != 64 { return .None }
+    let shift = f.node(wide.a)
+    if shift.op != .Shr || shift.bits != 32 || !f.is_const(shift.b, 3) { return .None }
+    let sum = f.node(shift.a)
+    if sum.op != .Add || f.node(sum.a).op != .Sub { return .None }
+    let diff = f.node(sum.a)
+    let low = f.node(diff.a)
+    let aligned = f.node(diff.b)
+    if low.op != .Trunc || low.bits != 32 || f.resolve(low.a) != base { return .None }
+    if aligned.op != .And || !f.is_const(aligned.b, 0xffff_fff8) { return .None }
+    let begin = f.node(aligned.a)
+    if begin.op != .Add || f.resolve(begin.a) != f.resolve(diff.a) || !f.is_const(begin.b, lead) { return .None }
+    f.as_const(sum.b)
+}
+
+/// Two full zero stores bracket the aligned REP interior. Offsets are
+/// relative to one input, so subtracting the low words cancels the base
+/// modulo 2^32. Prove no gap and no overrun for every low-three-bit value.
+priv fn aligned_clear(p: Printer, call: ir.Call) -> Option<str> {
+    let f: view ir.Func = p.f
+    let cursor = f.node(call.args[0])
+    if cursor.op != .And || cursor.bits != 64 || !f.is_const(cursor.b, ~7u64) || !f.is_const(call.args[1], 0) { return .None }
+    let place = f.place(cursor.a, 64)
+    let .Value(base) = place.base else { return .None }
+    if f.nodes[base].op != .Input || place.offset < 7 || place.offset > 0x7fff_ffff { return .None }
+    let lead = place.offset.to_u64()
+    let bound = aligned_count(f, base, lead, call.args[2])?
+    for block in f.blocks {
+        for i in 2..block.stmts.len() {
+            if block.stmts[i] != .Call(call.node) { continue }
+            let first = zero_word(f, block.stmts[i - 2])?
+            let last = zero_word(f, block.stmts[i - 1])?
+            if first.base != place.base || last.base != place.base || first.offset < 0 || last.offset <= first.offset || last.offset > 0x7fff_fff7 { return .None }
+            let start = first.offset.to_u64()
+            let end = last.offset.to_u64() + 8
+            for r in 0..8u64 {
+                let d = ((r + lead) & ~7u64) - r
+                if d < start || d > start + 8 || d > bound { return .None }
+                let stop = d + ((bound - d) >> 3) * 8
+                if stop < end - 8 || stop > end { return .None }
+            }
+            let dest = bulk_name(p, base)?
+            return .Some("zero fill: ${end - start} bytes at $dest, offsets [$start, $end) with the two preceding stores; REP forward")
+        }
+    }
+    .None
+}
+
+priv fn rep_note(mut p: Printer, w: lift.World, call: u64, name: str) -> Option<str> {
+    let width: u64 = match name {
+        "rep_movs8" | "rep_stos8" => 1
+        "rep_movs16" | "rep_stos16" => 2
+        "rep_movs32" | "rep_stos32" => 4
+        "rep_movs64" | "rep_stos64" => 8
+        _ => return .None
+    }
+    let args: view Vec<u32> = p.f.calls[call].args
+    let known = p.f.as_const(args[2])
+    if known.is_none() && (name != "rep_stos64" || p.f.node(args[0]).op != .And) { return .None }
+    if p.native_rep is .None { p.native_rep = .Some(native_strings(w, p.f)) }
+    if p.native_rep != .Some(true) { return .None }
+    let .Some(count) = known else { return aligned_clear(p, p.f.calls[call]) }
+    if count > ir.mask(p.f.word) / width { return .None }
+    let bytes = count * width
+    let dest = bulk_address(p, args[0], bytes)?
+    let units = if bytes == 1 { "byte" } else { "bytes" }
+    let amount = "$count x $width = $bytes $units"
+    if name.starts_with("rep_movs") {
+        let source = bulk_address(p, args[1], bytes)?
+        return .Some("forward copy: $amount; dst $dest, src $source (byte offsets)")
+    }
+    .Some("forward ${store_operation(p.f, args[1], width)}: $amount; dst $dest (byte offset)")
+}
+
+/// For a loaded buffer, not its owner. A different block, another write
+/// via the same pointer, a gap or an intervening effect breaks the proof.
+/// Check both the IR and what the reader will see: a load may be inlined,
+/// and tree stores no longer identify individual instruction occurrences.
+priv fn buffer_clear(p: Printer, w: lift.World, addr: u32, rest: Vec<Rest>) -> Option<str> {
+    if rest.len() < 15 || p.f.node(addr).op != .Load || p.f.node(addr).bits != 64 { return .None }
+    if !(w.surveys.get_view(p.f.blocks[0].addr) is .Some(s) && !s.is_partial) { return .None }
+    let base = p.f.resolve(addr)
+    let count: u64 = 0
+    for block in p.f.blocks {
+        let together = false
+        for s in block.stmts {
+            let .Store { addr: to, value } = s else { together = false; continue }
+            let n = p.f.node(value)
+            let at = p.f.place(to, n.bits)
+            if at.base != .Value(base) { together = false; continue }
+            if n.op != .Const || n.imm != 0 || n.bits != 64 || count >= 64 || at.offset != (8 * count).to_i64() { return .None }
+            if count > 0 {
+                if !together || count > rest.len() { return .None }
+                let .One(.Store { addr: shown, value: word }) = rest[rest.len() - count] else { return .None }
+                if shown != p.f.resolve(to) || word != p.f.resolve(value) { return .None }
+            }
+            together = true
+            count += 1
+        }
+    }
+    if count < 16 { return .None }
+    let dest = bulk_name(p, base)?
+    .Some("zero fill: ${count * 8} bytes at $dest")
+}

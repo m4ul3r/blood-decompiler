@@ -11,6 +11,9 @@ pub struct Finished {
     /// When that was, in terms of `Scheduler.clock`.
     pub at: u64
     pub basis: Basis
+    /// Incoming precision at the time of the lift, also checked when
+    /// applying reports from callers that were analyzed in the same batch.
+    priv singles: u32
     /// Callees that receive the indirect result address, possibly advanced into the result.
     pub place_callees: Vec<u64>
     /// See `World.undecided`.
@@ -86,7 +89,7 @@ priv enum Note {
     /// It has something in these registers outside of the convention, a bit for each.
     Handed { to: u64, registers: u32 }
     /// The same for the registers for numbers.
-    GivenNumbers { to: u64, count: u64, whole: u32 }
+    GivenNumbers { to: u64, count: u64, whole: u32, singles: u32 }
     /// At each call of it, it has something in this many argument registers for words, and for numbers. `certain` only
     /// has what is a number for sure, see `World.certain_in`.
     Held { to: u64, words: Held, numbers: Held, certain: Held }
@@ -147,6 +150,15 @@ priv struct Report {
     /// See `Scheduler.witnesses`.
     is_witness: bool
     outcome: Outcome
+}
+
+/// A real computation, not just a copy or a zero, establishes the
+/// precision. A full-width witness overrides it in either discovery order.
+priv fn supplied_singles(w: World, addr: u64) -> u32 {
+    if w.convention.style != .SystemV { return 0 }
+    let .Some(single) = w.single_numbers.get_cloned(addr) else { return 0 }
+    if w.declared.contains(addr) || w.locations.contains(addr) { return 0 }
+    single & ~(w.whole_numbers.get_cloned(addr) ?? 0)
 }
 
 priv fn World.basis(w: World, addr: u64, is_doubtful: bool) -> Basis {
@@ -220,7 +232,7 @@ priv fn handed_results(f: ir.Func) -> HandedResults {
 /// Whether another analysis of the function at `addr` would come out like the last one.
 priv fn World.is_current(w: World, addr: u64) -> bool {
     let .Some(last) = w.finished.get_view(addr) else { return false }
-    if last.basis != w.basis(addr, w.doubtful.contains(addr)) || w.is_misled(last.lifted) { return false }
+    if last.singles != supplied_singles(w, addr) || last.basis != w.basis(addr, w.doubtful.contains(addr)) || w.is_misled(last.lifted) { return false }
     !w.scheduler.changed_since(last.lifted, last.at)
 }
 
@@ -274,7 +286,7 @@ priv fn World.finalize(w: World, addr: u64, move lifted: Lifted, keep_result: bo
             break true
         } else { false }) { signature.ignored = 0 }
     }
-    Finished { lifted, signature, pair_offer, at: w.scheduler.clock, basis: w.basis(addr, is_doubtful), place_callees, undecided, hands_on: handed_results(lifted.f), reads_first: w.reads_first(lifted.f), needs_number: w.needs_number(lifted) }
+    Finished { lifted, signature, pair_offer, at: w.scheduler.clock, basis: w.basis(addr, is_doubtful), singles: supplied_singles(w, addr), place_callees, undecided, hands_on: handed_results(lifted.f), reads_first: w.reads_first(lifted.f), needs_number: w.needs_number(lifted) }
 }
 
 /// Lifts `f` with everything that is known by now, and with the result that callers have been told about.
@@ -687,7 +699,7 @@ pub fn World.apply(mut w: World, addr: u64, move found: Finding) {
     }
     // Others that were analyzed at the same time may have shown more about it. Among them can be a callee
     // that only turned up while this one was lifted.
-    if w.demand(addr) != demand || w.is_misled(lifted) || w.scheduler.changed_since(lifted, done.at) { w.mark_stale(addr) }
+    if w.demand(addr) != demand || supplied_singles(w, addr) != done.singles || w.is_misled(lifted) || w.scheduler.changed_since(lifted, done.at) { w.mark_stale(addr) }
     let callees = lifted.callees.clone()
     w.finished.insert(addr, done)
     for to in callees { if w.shows_unwanted(to) { w.unwanted.insert(to); w.mark_stale(to) } }
@@ -1140,13 +1152,18 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
         .WideNumber { to, k } => if w.wide_numbers.insert((to, k)) {
             if w.image.extern_at(to).is_some() { w.tell_importers(to) } else { w.mark_stale(to) }
         }
-        .GivenNumbers { to, count, whole } => {
+        .GivenNumbers { to, count, whole, singles } => {
             let known = w.given_numbers.get_cloned(to) ?? 0
             let known_whole = w.whole_numbers.get_cloned(to) ?? 0
-            if count <= known && whole & ~known_whole == 0 { return }
+            let known_singles = w.single_numbers.get_cloned(to) ?? 0
+            if count <= known && whole & ~known_whole == 0 && singles & ~known_singles == 0 { return }
+            let before = known_singles & ~known_whole
             if count > known { w.given_numbers.insert(to, count) }
             if whole != 0 { w.whole_numbers.insert(to, known_whole | whole) }
-            if w.starved_numbers.contains(to) || w.whole_vectors.contains(to) { w.mark_stale(to) }
+            if singles != 0 { w.single_numbers.insert(to, known_singles | singles) }
+            let after = (known_singles | singles) & ~(known_whole | whole)
+            let changed = count > known || w.convention.style == .Aapcs32
+            if before != after || (changed && (w.starved_numbers.contains(to) || w.whole_vectors.contains(to))) { w.mark_stale(to) }
         }
         .Held { to, words, numbers, certain } => {
             w.held_words.insert(to, from, words)
@@ -1784,8 +1801,13 @@ priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec
                 let bit = 1u32 << k.to_u32()
                 if (if k >= c.written_floats && k < passed { k >= own_numbers || own_whole & bit != 0 } else { c.small_floats & bit == 0 }) { whole |= bit }
             }
+        } else if w.convention.style == .SystemV {
+            // A double that the caller also used itself is not a fresh
+            // argument, but it can still disprove a narrower witness.
+            let present = std.num.max(numbers, std.num.min(c.floats.len(), w.convention.float_count))
+            whole = ir.mask(present.to_u8()).to_u32() & ~c.small_floats
         }
-        if numbers > 0 { notes.push(.GivenNumbers { to, count: numbers, whole }) }
+        if numbers > 0 || whole != 0 { notes.push(.GivenNumbers { to, count: numbers, whole, singles: c.single_floats }) }
         if !c.held_words.is_empty() {
             let words = w.held_in(f, c.held_words, true)
             let numbers = w.held_in(f, c.held_numbers, false)
@@ -2628,6 +2650,7 @@ pub fn World.describe(w: World, lifted: Lifted, result: abi.Kind) -> abi.Signatu
         let width = if k < c.int_count { widths.get_cloned(c.ints[k].to_u64()) ?? c.word } else if k < 64 && (halves >> k) & 1 != 0 { 32 } else { c.word }
         s.params.push(if width <= 32 { .Int } else { .Long })
     }
+    if c.style == .Aapcs64 && halves != 0 && !w.is_partial(lifted.f.blocks[0].addr) { narrow_stack_parameters(w, lifted, live, halves, mut s.params) }
     if c.is_o32() { return s }
     if c.is_narrow() { for k in arm32_numbers(c, widths) { s.params.push(k) }; return s }
     let floats: u64 = 0
