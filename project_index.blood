@@ -3,7 +3,7 @@
 /// lifting or printing cannot expose its half-written generation to a reader.
 namespace bloodcomp
 
-priv const INDEX_VERSION: i64 = 1
+priv const INDEX_VERSION: i64 = 2
 
 priv fn index_mode(im: elf.Image, addr: u64) -> str {
     match im.machine {
@@ -20,76 +20,107 @@ priv fn index_directory(mut db: bsqlite.Database, im: elf.Image) needs { std.sys
     for i in 0..im.segments.len() {
         let s = im.segments[i]
         let _ = db.exec_params("INSERT INTO regions VALUES (?,?,?,?,?,?,?)", [
-            bsqlite.OwnedVal.Int(i.to_i64()), db_addr(s.addr), db_addr(s.size), db_addr(s.offset), db_addr(s.file_size),
+            bsqlite.OwnedVal.Int(i.to_i64()), index_key(s.addr), db_addr(s.size), db_addr(s.offset), db_addr(s.file_size),
             bsqlite.OwnedVal.bool(s.writable), bsqlite.OwnedVal.bool(s.executable),
         ])?
     }
     let defined: Set<str> = Set.new()
-    for s in im.symbols {
-        if !im.relocations.externs.is_empty() { defined.insert(s.name.clone()) }
-        let _ = db.exec_params("INSERT INTO symbols VALUES (?,?)", [bsqlite.OwnedVal.text(s.name), db_addr(s.addr)])?
-    }
+    write_rows(mut db, "INSERT INTO symbols VALUES (?,?)", im.symbols, { mut st, s =>
+        st.bind(1, bsqlite.OwnedVal.text(s.name))?
+        st.bind(2, index_key(s.addr))?
+    })?
+    if !im.relocations.externs.is_empty() { for s in im.symbols { defined.insert(s.name.clone()) } }
     // A split-off range can have a generated name but no symbol. It is a
     // valid selector, not an independent inference root.
     for f in im.functions {
         if !f.is_part { continue }
         if !im.relocations.externs.is_empty() { defined.insert(f.name.clone()) }
-        let _ = db.exec_params("INSERT INTO symbols VALUES (?,?)", [bsqlite.OwnedVal.text(f.name), db_addr(f.addr)])?
+        let _ = db.exec_params("INSERT INTO symbols VALUES (?,?)", [bsqlite.OwnedVal.text(f.name), index_key(f.addr)])?
     }
     // GOT-only imports have no local symbol or PLT entry. Do not make a
     // local definition ambiguous by adding a second meaning for its name.
     for i in 0..im.relocations.externs.len() {
         let name: view str = im.relocations.externs[i].name
         if name.is_empty() || defined.contains(name) { continue }
-        let _ = db.exec_params("INSERT INTO symbols VALUES (?,?)", [bsqlite.OwnedVal.text(name), db_addr(im.relocations.extern_address(i))])?
+        let _ = db.exec_params("INSERT INTO symbols VALUES (?,?)", [bsqlite.OwnedVal.text(name), index_key(im.relocations.extern_address(i))])?
     }
 }
 
 priv fn index_problems(mut db: bsqlite.Database, entry: u64, problems: [diagnostic.Problem]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    for p in problems {
-        let _ = db.exec_params("INSERT OR IGNORE INTO diagnostics VALUES (?,?,?,?)", [db_addr(entry), db_addr(p.addr), bsqlite.OwnedVal.text(p.category.code()), bsqlite.OwnedVal.text(p.detail)])?
-    }
+    write_rows(mut db, "INSERT OR IGNORE INTO diagnostics VALUES (?,?,?,?)", problems, { mut st, p =>
+        st.bind(1, index_key(entry))?
+        st.bind(2, index_key(p.addr))?
+        st.bind(3, bsqlite.OwnedVal.text(p.category.code()))?
+        st.bind(4, bsqlite.OwnedVal.text(p.detail))?
+    })?
 }
 
-priv fn index_reason(mut db: bsqlite.Database, entry: u64, r: Reason) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let related = if r.related is .Some(other) { index_address(other) } else { "" }
-    let _ = db.exec_params("INSERT INTO evidence VALUES (?,?,?,?,?,?)", [
-        db_addr(entry), bsqlite.OwnedVal.text(r.origin), bsqlite.OwnedVal.text(r.rule), db_addr(r.site), bsqlite.OwnedVal.text(r.detail), bsqlite.OwnedVal.text(related),
-    ])?
-}
+priv const OWNER_TABLES: [str; 8] = ["functions", "ranges", "graphs", "xrefs", "evidence", "dependencies", "diagnostics", "layouts"]
 
-priv fn index_function(mut db: bsqlite.Database, w: lift.World, fun: elf.Function, graph: IndexGraph, why: Explanation, generation: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn index_function(mut db: bsqlite.Database, im: elf.Image, fun: elf.Function, move rows: Projection, generation: i64, mut scratch: std.compress.deflate.CompressScratch, previous: Map<u64, Vec<u8>>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let pc = fun.addr
-    let _ = db.exec_params("INSERT INTO functions VALUES (?,?,?,?,?,?,?,?)", [
-        db_addr(pc), bsqlite.OwnedVal.text(fun.name), db_addr(fun.size), bsqlite.OwnedVal.text(index_mode(w.image, pc)),
-        bsqlite.OwnedVal.text(why.signature), bsqlite.OwnedVal.text(why.effects), bsqlite.OwnedVal.text("unknown"), .Int(generation),
+    let mode = index_mode(im, pc)
+    let code = graph_text(mut rows.graph)
+    let reasons = reason_text(mut rows.why.reasons)
+    let stamp = projection_stamp(fun, mode, rows, code, reasons)
+    if previous.get_view(pc) is .Some(old) {
+        if std.bytes.eq(stamp, old.view_of()) { return }
+        for table in OWNER_TABLES {
+            let key = if table == "functions" { "entry" } else { "owner" }
+            let _ = db.exec_params("DELETE FROM $table WHERE $key=?", [index_key(pc)])?
+        }
+    }
+    let _ = db.exec_params("INSERT INTO functions VALUES (?,?,?,?,?,?,?,?,?)", [
+        index_key(pc), bsqlite.OwnedVal.text(fun.name), db_addr(fun.size), bsqlite.OwnedVal.text(mode),
+        bsqlite.OwnedVal.text(rows.why.signature), bsqlite.OwnedVal.text(rows.why.effects), bsqlite.OwnedVal.text(rows.header),
+        .Int(generation), bsqlite.OwnedVal.blob(stamp),
     ])?
-    for (first, last) in graph.ranges {
-        let _ = db.exec_params("INSERT INTO ranges VALUES (?,?,?)", [db_addr(pc), db_addr(first), db_addr(last)])?
+    write_rows(mut db, "INSERT INTO ranges VALUES (?,?,?)", rows.graph.ranges, { mut st, r =>
+        st.bind(1, index_key(pc))?
+        st.bind(2, index_key(r.0))?
+        st.bind(3, index_key(r.1))?
+    })?
+    write_rows(mut db, "INSERT INTO xrefs VALUES (?,?,?,?)", rows.graph.refs, { mut st, r =>
+        st.bind(1, index_key(pc))?
+        st.bind(2, index_key(r.site))?
+        st.bind(3, index_key(r.target))?
+        st.bind(4, bsqlite.OwnedVal.text(r.kind))?
+    })?
+    write_rows(mut db, "INSERT INTO dependencies VALUES (?,?)", rows.why.dependencies, { mut st, to =>
+        st.bind(1, index_key(pc))?
+        st.bind(2, index_key(to))?
+    })?
+    let _ = db.exec_params("INSERT INTO graphs VALUES (?,?)", [index_key(pc), packet(code, mut scratch)])?
+    let _ = db.exec_params("INSERT INTO evidence VALUES (?,?)", [index_key(pc), packet(reasons, mut scratch)])?
+    index_problems(mut db, pc, rows.graph.problems)?
+    for (name, definition) in rows.layouts {
+        let _ = db.exec_params("INSERT INTO layouts VALUES (?,?,?)", [index_key(pc), bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(definition)])?
     }
-    for block in graph.blocks {
-        let _ = db.exec_params("INSERT INTO blocks VALUES (?,?,?,?)", [db_addr(pc), db_addr(block.start), db_addr(block.last), bsqlite.OwnedVal.text(block.status)])?
-    }
-    for edge in graph.edges {
-        let _ = db.exec_params("INSERT INTO edges VALUES (?,?,?,?)", [db_addr(pc), db_addr(edge.site), db_addr(edge.target), bsqlite.OwnedVal.text(edge.kind)])?
-    }
-    for ref in graph.refs {
-        let _ = db.exec_params("INSERT INTO xrefs VALUES (?,?,?,?)", [db_addr(pc), db_addr(ref.site), db_addr(ref.target), bsqlite.OwnedVal.text(ref.kind)])?
-    }
-    for reason in why.reasons { index_reason(mut db, pc, reason)? }
-    for to in why.dependencies {
-        let _ = db.exec_params("INSERT INTO dependencies VALUES (?,?)", [db_addr(pc), db_addr(to)])?
-    }
-    index_problems(mut db, pc, graph.problems)?
-    if w.finished.get_view(pc) is .Some(done) { index_problems(mut db, pc, done.lifted.problems)? }
 }
 
-priv fn evict_functions(mut db: bsqlite.Database, plan: Invalidation) needs { std.sys.Fs } fails { bsqlite.Error } {
-    for table in ["functions", "ranges", "blocks", "edges", "xrefs", "evidence", "dependencies", "diagnostics", "layouts"] {
-        if plan.all { let _ = db.exec("DELETE FROM $table")?; continue }
-        let key = if table == "functions" { "entry" } else { "owner" }
-        for addr in plan.affected.items_view() { let _ = db.exec_params("DELETE FROM $table WHERE $key=?", [db_addr(addr)])? }
+priv fn prior_projections(mut db: bsqlite.Database, plan: Invalidation) -> Map<u64, Vec<u8>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let old: Map<u64, Vec<u8>> = Map.new()
+    if plan.all {
+        for table in OWNER_TABLES { let _ = db.exec("DELETE FROM $table")? }
+        return old
     }
+    let rows = db.query("SELECT entry,stamp FROM functions")?
+    for row in rows.rows {
+        let pc = index_pc(row, 0)?
+        if !plan.affected.contains(pc) { continue }
+        let .Some(stamp) = row.vals[1].as_blob() else { fail bsqlite.Error.Corrupt }
+        old.insert(pc, stamp.to_vec())
+    }
+    // External targets have only caller evidence, not a function stamp. Clear
+    // affected ones even if the last reference to them has disappeared.
+    let evidence = db.query("SELECT owner FROM evidence")?
+    for row in evidence.rows {
+        let pc = index_pc(row, 0)?
+        if plan.affected.contains(pc) && !old.contains(pc) {
+            let _ = db.exec_params("DELETE FROM evidence WHERE owner=?", [index_key(pc)])?
+        }
+    }
+    old
 }
 
 /// New indirect targets and caller demand can connect components that the old
@@ -134,43 +165,75 @@ priv fn fill_index(mut db: bsqlite.Database, request: Options, move bytes: Vec<u
     let hints = emit.prototypes(mut w)
     let plan = index_changes(mut db, state.edits, generation == 1 || request.action == "reanalyze")?
     extend_plan(mut plan, w, functions)
-    evict_functions(mut db, plan)?
+    let previous = prior_projections(mut db, plan)?
     if plan.all { index_directory(mut db, w.image)? }
     let at: Map<u64, Vec<Edit>> = Map.new()
     for e in state.edits {
         if e.kind == "rename" || e.kind == "variable" || e.kind == "signature" || e.kind == "boundary" { at.push_entry(e.addr, e.clone()) }
     }
     let selected: Vec<elf.Function> = []
-    for fun in functions {
+    // Caller witnesses belong to the callee. Gather them before packing any
+    // owner's evidence, regardless of function order or recursion.
+    let incoming: Map<u64, Vec<Reason>> = Map.new()
+    let count = functions.len()
+    for fun in move functions {
         let pc = fun.addr
         if w.convention.style == .Cdecl && w.signature(pc) is .Some(sig) && sig.registers != 0 && !w.failed.contains(pc) { w.printed.insert(pc) }
         if !plan.all && !plan.affected.contains(pc) { continue }
         lift.Progress.begin(pc)
-        let graph = index_graph(w, fun)
-        let edits = at.remove(pc) ?? []
-        let facts = explain_function(w, fun, graph, edits)
-        index_function(mut db, w, fun, graph, facts, generation)?
-        for (to, reason) in explain_calls(w, fun) {
-            if plan.all || plan.affected.contains(to) { index_reason(mut db, to, reason)? }
+        for (to, reason) in move explain_calls(w, fun) {
+            if plan.all || plan.affected.contains(to) { incoming.push_entry(to, move reason) }
         }
-        selected.push(fun.clone())
+        selected.push(move fun)
         lift.Progress.end(pc)
     }
-    // Use the same emission stages for the displayed prototype, inferred
-    // layouts and diagnostics, without persisting a rendered function body.
+    let scratch = std.compress.deflate.CompressScratch.new()
+    // Capture each graph before print_all takes its lifted body. A bounded
+    // batch lets us compare all facts, including printer diagnostics, before
+    // doing any compression or changing that function's rows.
     for part in 0..(selected.len() + PART - 1) / PART {
         let end = std.num.min((part + 1) * PART, selected.len())
-        let outputs = print_all(mut w, selected.view_of()[part * PART..end], mut hints)
-        for output in outputs {
-            let pc = output.addr
-            let _ = db.exec_params("UPDATE functions SET header=? WHERE entry=?", [bsqlite.OwnedVal.text(output.header), db_addr(pc)])?
-            for (name, definition) in output.layouts {
-                let _ = db.exec_params("INSERT INTO layouts VALUES (?,?,?)", [db_addr(pc), bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(definition)])?
+        let batch = selected.view_of()[part * PART..end]
+        let pending: Vec<Projection> = Vec.with_capacity(batch.len())
+        for fun in batch {
+            let pc = fun.addr
+            lift.Progress.begin(pc)
+            let graph = index_graph(w, fun)
+            let edits = at.remove(pc) ?? []
+            let facts = explain_function(w, fun, graph, edits)
+            if incoming.remove(pc) is .Some(reasons) { facts.reasons.append_move(move reasons) }
+            if w.finished.get_view(pc) is .Some(done) { graph.problems.append_cloned(done.lifted.problems) }
+            pending.push(Projection { graph, why: facts })
+            lift.Progress.end(pc)
+        }
+        let outputs = print_all(mut w, batch, mut hints)
+        // print_all keeps input order, omitting entries without a body.
+        let i: u64 = 0
+        let j: u64 = 0
+        for rows in move pending {
+            let pc = batch[i].addr
+            if j < outputs.len() && outputs[j].addr == pc {
+                rows.header = std.mem.take(mut outputs[j].header)
+                rows.layouts = std.mem.take(mut outputs[j].layouts)
+                rows.graph.problems.append_move(std.mem.take(mut outputs[j].problems))
+                j += 1
             }
-            index_problems(mut db, pc, output.problems)?
+            lift.Progress.begin(pc)
+            index_function(mut db, w.image, batch[i], move rows, generation, mut scratch, previous)?
+            lift.Progress.end(pc)
+            i += 1
+        }
+        if j != outputs.len() { fail bsqlite.Error.Corrupt }
+    }
+    // An import can have caller evidence without a local function body.
+    let external_targets = incoming.keys()
+    external_targets.sort()
+    for pc in external_targets {
+        if incoming.remove(pc) is .Some(reasons) {
+            let _ = db.exec_params("INSERT INTO evidence VALUES (?,?)", [index_key(pc), packet(reason_text(mut reasons), mut scratch)])?
         }
     }
-    functions.len()
+    count
 }
 
 /// Recheck the revision under a reader lease before making any output from
