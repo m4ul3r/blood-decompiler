@@ -2,24 +2,46 @@
 /// final ABI may change on a caller edit even when its first study is reused.
 namespace bloodcomp
 
-priv fn prior_studies(mut db: bsqlite.Database, w: lift.World, roots: Vec<u64>, scope: [u8; 32], reset: bool) -> lift.StudyCache needs { std.sys.Fs } fails { bsqlite.Error } {
+/// How many recorded runs to keep, for undo, redo and local edits after them. They share most of what their
+/// studies left, so another one takes little more than its list of steps.
+priv const MOST_RUNS: u64 = 8
+
+priv fn stored_print(row: bsqlite.OutRow) -> lift.Fingerprint fails { bsqlite.Error } {
+    lift.Fingerprint { a: index_pc(row, 0)?, b: index_pc(row, 1)? }
+}
+
+priv fn take_blob(mut row: bsqlite.OutRow, column: u64) -> Vec<u8> {
+    let body = std.mem.replace(mut row.vals[column], bsqlite.OwnedVal.Null)
+    if move body is .Blob(bytes) { bytes } else { [] }
+}
+
+priv fn prior_studies(mut db: bsqlite.Database, w: lift.World, roots: Vec<u64>, scope: [u8; 32], reset: bool) -> lift.StudyCache needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
     let studies = lift.StudyCache.new(w, roots, scope)
     if reset {
-        let _ = db.exec("DELETE FROM first_studies; DELETE FROM study_runs")?
+        let _ = db.exec("DELETE FROM first_studies; DELETE FROM study_runs; DELETE FROM studies")?
         return studies
     }
     let rows = db.query("SELECT entry,body FROM first_studies")?
     for row in move rows.rows {
-        let pc = index_pc(row, 0)?
-        let body = std.mem.replace(mut row.vals[1], bsqlite.OwnedVal.Null)
-        if move body is .Blob(bytes) { studies.previous.insert(pc, move bytes) }
-        else { studies.previous.insert(pc, []) }
+        let packet = row
+        studies.previous.insert(index_pc(packet, 0)?, take_blob(mut packet, 1))
     }
-    let saved = db.query_params("SELECT body FROM study_runs WHERE context=?", [bsqlite.OwnedVal.blob(studies.key)])?
+    let saved = db.query_params("SELECT steps FROM study_runs WHERE context=?", [bsqlite.OwnedVal.blob(studies.key)])?
     if !saved.is_empty() {
-        let body = std.mem.replace(mut saved.rows[0].vals[0], bsqlite.OwnedVal.Null)
-        if move body is .Blob(bytes) { studies.load(move bytes) }
+        let bodies: Map<lift.Fingerprint, Vec<u8>> = Map.new()
+        let stored = db.query("SELECT a,b,body FROM studies")?
+        for row in move stored.rows {
+            let packet = row
+            bodies.insert(stored_print(packet)?, take_blob(mut packet, 2))
+        }
+        let run = take_blob(mut saved.rows[0], 0)
+        // One damaged body can belong to several runs. Record all of them again
+        // instead of letting a new one refer to it.
+        if !studies.load(run, bodies) { let _ = db.exec("DELETE FROM study_runs; DELETE FROM studies")? }
+        return studies
     }
+    let sizes = db.query("SELECT a,b,length(body) FROM studies")?
+    for row in sizes.rows { studies.stored.insert(stored_print(row)?, db_number(row, 2)?.to_u64()) }
     studies
 }
 
@@ -32,13 +54,44 @@ priv fn store_studies(mut db: bsqlite.Database, mut studies: lift.StudyCache, ge
         st.bind(2, bsqlite.OwnedVal.Int(generation))?
         st.bind(3, bsqlite.OwnedVal.blob(row.1))?
     })?
-    // Keep the last two recordings so an edit followed by undo/redo can
-    // revisit either context without an unbounded archive of solver states.
-    if studies.take_run() is .Some(body) {
-        let _ = db.exec_params("INSERT OR REPLACE INTO study_runs VALUES (?,?,?)", [bsqlite.OwnedVal.blob(studies.key), .Int(generation), .Blob(move body)])?
-        let runs = db.query("SELECT generation FROM study_runs ORDER BY generation DESC")?
-        if runs.len() > 2 {
-            let _ = db.exec_params("DELETE FROM study_runs WHERE generation<?", [bsqlite.OwnedVal.Int(db_number(runs.rows[1], 0)?)])?
-        }
+    if studies.take_run() is .Some(run) {
+        write_rows(mut db, "INSERT OR REPLACE INTO studies VALUES (?,?,?)", run.bodies, { mut st, row =>
+            st.bind(1, index_key(row.0.a))?
+            st.bind(2, index_key(row.0.b))?
+            st.bind(3, bsqlite.OwnedVal.blob(row.1))?
+        })?
+        let _ = db.exec_params("INSERT OR REPLACE INTO study_runs VALUES (?,?,?)", [bsqlite.OwnedVal.blob(studies.key), .Int(generation), .Blob(run.steps)])?
+        forget_runs(mut db, 2 * studies.limit)?
+    } else {
+        // The next edit is likely to come back to this one.
+        let _ = db.exec_params("UPDATE study_runs SET generation=? WHERE context=?", [bsqlite.OwnedVal.Int(generation), .blob(studies.key)])?
     }
+}
+
+/// Keeps the runs that were used last, as long as all that they refer to fits in `limit` bytes.
+priv fn forget_runs(mut db: bsqlite.Database, limit: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sizes: Map<lift.Fingerprint, u64> = Map.new()
+    let stored = db.query("SELECT a,b,length(body) FROM studies")?
+    for row in stored.rows { sizes.insert(stored_print(row)?, db_number(row, 2)?.to_u64()) }
+    let used: Set<lift.Fingerprint> = Set.new()
+    let total: u64 = 0
+    let count: u64 = 0
+    let runs = db.query("SELECT generation,steps FROM study_runs ORDER BY generation DESC")?
+    for row in runs.rows {
+        let .Some(steps) = row.vals[1].as_blob() else { fail bsqlite.Error.Corrupt }
+        let more = [print for print in lift.prints_of(steps) if !used.contains(print)]
+        for print in more { total += sizes.get_cloned(print) ?? 0 }
+        if count > 0 && (count == MOST_RUNS || total > limit) {
+            let _ = db.exec_params("DELETE FROM study_runs WHERE generation<=?", [bsqlite.OwnedVal.Int(db_number(row, 0)?)])?
+            break
+        }
+        for print in more { used.insert(print) }
+        count += 1
+    }
+    let unused = [stored_print(row)? for row in stored.rows]
+    unused.retain { print => !used.contains(print) }
+    write_rows(mut db, "DELETE FROM studies WHERE a=? AND b=?", unused, { mut st, print =>
+        st.bind(1, index_key(print.a))?
+        st.bind(2, index_key(print.b))?
+    })?
 }

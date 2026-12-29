@@ -136,8 +136,10 @@ Record layouts travel with the evidence; a changed explanation need not rewrite 
 the high 56 bits of the target directly. No rendered function body is stored.
 After signature or variable edits the whole-image readable analysis can replay independent first-batch
 studies of x86-64 System V functions. Later batches, repeated studies and final lifts require the same
-initial declaration presence, ABI, entry locations and ordered roots. The last two recorded contexts
-can be reused, including on undo. Each has a bounded recording, not a complete copy of the program.
+initial declaration presence, ABI, entry locations and ordered roots. The eight runs used last can be
+repeated, including on undo. They share each result that several of them left, which is nearly all of them if only
+one prototype differs. A run keeps the results of its largest functions, which take the most time for each stored
+byte, up to the size of the image (at least 128 KiB, at most 8 MiB). The rest is computed again.
 The scheduler still applies reports in order, and missing or damaged records are recomputed. `reanalyze`
 does not read previous studies. Old inferred signatures are never used as input declarations.
 Stack bindings and argument edits without a user prototype affect only their owner's projection.
@@ -1493,3 +1495,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   note, if the function saves a register right below it (`word_before` in `tests/by_value.c`).
 - On 32-bit machines, `table[k - 1000]` without any test of `k` counts in a unit from what is 4,000 bytes in front of the table. If
   that is another variable, there is no note.
+- After a new prototype, the index of a project studies every function again, apart from the independent ones in the first batch.
+  Nearly all results come out the same: 1,108 of 1,111 for Lua. Using them again takes proof of all that a study read from
+  `World`, also of what was not there, and `par_map_dynamic` has nothing that a task could log its reads in. What
+  `ir.Func.settle` starts from did not change at all there, but those graphs are too large to keep.

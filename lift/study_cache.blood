@@ -2,19 +2,43 @@
 /// a declaration change elsewhere. The rest require exactly the same initial
 /// inference inputs and position in the deterministic solver, not just the
 /// same last published signatures. Both return to the normal ordered apply.
+///
+/// Most studies leave the same with another prototype somewhere, but only those
+/// inputs can tell. So runs are kept apart, and share what their studies left.
 namespace lift
+
+/// Names what a study left, by the start of its hash.
+@derive(Copy, Eq, Hash, Ord, bind.Pack)
+pub struct Fingerprint { pub a: u64, pub b: u64 }
+
+/// In batch `wave` of a run, the study of `pc` left what `print` names.
+@derive(Copy, bind.Pack)
+priv struct StudyStep { wave: u64, pc: u64, print: Fingerprint }
+
+@derive(Copy)
+priv struct KeptStudy { step: StudyStep, weight: u64 }
+
+/// A new run to store: its steps with a checksum, and what no stored run has yet.
+pub struct StudyRun { pub steps: Vec<u8>, pub bodies: Vec<(Fingerprint, Vec<u8>)> }
 
 pub struct StudyCache {
     pub scope: Option<[u8; 32]> = .None
     /// A first-wave hit removes its packet. Retire any left on publication.
     pub previous: Map<u64, Vec<u8>> = Map.new()
     pub fresh: Vec<(u64, Vec<u8>)> = []
-    /// One ordered run. Only spans into the validated body, never saved IR
-    /// from an arbitrary address or a prior round of the same function.
+    /// Names all that the inference starts from.
     pub key: [u8; 32] = [0; 32]
-    priv body: Vec<u8> = []
-    priv spans: Map<(u64, u64), (u64, u64)> = Map.new()
-    priv limit: u64 = 0
+    /// The recorded run with this key: what each of its steps left, already checked.
+    priv steps: Map<(u64, u64), Fingerprint> = Map.new()
+    priv left: Map<Fingerprint, Vec<u8>> = Map.new()
+    /// Without one, the run that is being recorded. It can refer to what others have stored, by size.
+    pub stored: Map<Fingerprint, u64> = Map.new()
+    priv kept: Vec<KeptStudy> = []
+    priv bodies: Map<Fingerprint, Vec<u8>> = Map.new()
+    priv used: u64 = 0
+    /// How many bytes one run may refer to, and the least weight that can still be among them.
+    pub limit: u64 = 0
+    priv least: u64 = 0
     priv wave: u64 = 0
     priv raw: buf<u8> = std.buf.new()
     priv scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
@@ -38,38 +62,74 @@ pub fn StudyCache.new(w: World, starts: Vec<u64>, scope: [u8; 32]) -> StudyCache
         else { bind.Pack.pack(0u64, mut s.raw) }
     }
     s.key = std.hash.blake3_keyed(scope, s.raw.view_of())
-    s.limit = std.num.clamp(w.image.bytes.len() / 2, 64 * 1024, 4 * 1024 * 1024)
+    s.limit = std.num.clamp(w.image.bytes.len(), 128 * 1024, 8 * 1024 * 1024)
     s
 }
 
-/// A corrupt, misplaced or over-budget run is a miss. Check the whole stream
-/// including its framing before letting any record become a solver input.
-pub fn StudyCache.load(mut s: StudyCache, move bytes: Vec<u8>) {
-    if bytes.len() <= 32 || bytes.len() - 32 > s.limit { return }
-    let split = bytes.len() - 32
-    let data = bytes.view_of()[..split]
-    if !std.bytes.eq(std.hash.blake3_keyed(s.key, data), bytes.view_of()[split..]) { return }
-    let spans: Map<(u64, u64), (u64, u64)> = Map.new()
-    let reader = std.bytes.Reader.new(data)
-    while !reader.is_empty() {
-        let .Some(wave) = reader.u64_le() else { return }
-        let .Some(pc) = reader.u64_le() else { return }
-        let .Some(size) = reader.u32_le() else { return }
-        let start = reader.pos()
-        if size == 0 || size.to_u64() > MOST_STUDY_BYTES || reader.skip(size.to_u64()).is_none() { return }
-        spans.insert((wave, pc), (start, reader.pos()))
-    }
-    s.spans = move spans
-    s.body = move bytes
+priv fn fingerprint(raw: [u8]) -> Fingerprint {
+    let hash = std.hash.blake3(raw)
+    Fingerprint { a: std.bytes.load_u64_le(hash, 0), b: std.bytes.load_u64_le(hash, 8) }
 }
 
-/// Only new runs need writing. A miss within a complete, bounded recording
-/// takes the cold path again; the full prior run is never needed for a hit.
-pub fn StudyCache.take_run(mut s: StudyCache) -> Option<Vec<u8>> {
-    if !s.spans.is_empty() || s.body.is_empty() { return .None }
-    let check = std.hash.blake3_keyed(s.key, s.body)
-    s.body.push_bytes(check)
-    .Some(std.mem.take(mut s.body))
+priv fn unpack_whole<T: bind.Pack>(raw: [u8]) -> Option<T> {
+    let reader = (try bind.reader(raw)).ok()?
+    let value: T = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => return .None }
+    if (try bind.finished(raw, reader)).is_err() { return .None }
+    .Some(move value)
+}
+
+priv fn open_body(stored: Map<Fingerprint, Vec<u8>>, print: Fingerprint) -> Option<Vec<u8>> {
+    let packed = stored.get_view(print)?
+    let raw = (try std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options { max_out: MOST_STUDY_BYTES })).ok()?
+    if fingerprint(raw) != print { return .None }
+    .Some(raw)
+}
+
+/// Uses a recorded run. All of it has to be right before any record becomes
+/// an input of the solver. Otherwise this returns false, and changes nothing.
+pub fn StudyCache.load(mut s: StudyCache, run: [u8], stored: Map<Fingerprint, Vec<u8>>) -> bool needs { std.tasks.Tasks } {
+    if run.len() <= 32 { return false }
+    let split = run.len() - 32
+    if !std.bytes.eq(std.hash.blake3_keyed(s.key, run[..split]), run[split..]) { return false }
+    let .Some(steps) = unpack_whole<Vec<StudyStep>>(run[..split]) else { return false }
+    let prints = prints_of(run)
+    let opened = std.tasks.par_map_dynamic(prints.view_of(), 1, { print => open_body(stored, print) })
+    if steps.is_empty() || opened.any({ body => body.is_none() }) { return false }
+    let next: u64 = 0
+    for body in move opened {
+        if move body is .Some(raw) { s.left.insert(prints[next], move raw) }
+        next += 1
+    }
+    for step in steps { s.steps.insert((step.wave, step.pc), step.print) }
+    true
+}
+
+/// What the steps of a stored run refer to, each once.
+pub fn prints_of(run: [u8]) -> Vec<Fingerprint> {
+    if run.len() <= 32 { return [] }
+    let steps = unpack_whole<Vec<StudyStep>>(run[..run.len() - 32]) ?? []
+    let prints = [step.print for step in steps]
+    prints.sort()
+    prints.dedup()
+    prints
+}
+
+/// Only a new run needs writing. A miss within a recorded one takes the cold
+/// path again; the full prior run is never needed for a hit.
+pub fn StudyCache.take_run(mut s: StudyCache) -> Option<StudyRun> {
+    if !s.steps.is_empty() { return .None }
+    s.trim()
+    if s.kept.is_empty() { return .None }
+    let steps = [k.step for k in s.kept]
+    s.raw.clear()
+    bind.Pack.pack(steps, mut s.raw)
+    let run = s.raw.view_of().to_vec()
+    run.push_bytes(std.hash.blake3_keyed(s.key, s.raw.view_of()))
+    let prints = s.bodies.keys()
+    prints.sort()
+    let bodies: Vec<(Fingerprint, Vec<u8>)> = Vec.with_capacity(prints.len())
+    for print in prints { if s.bodies.remove(print) is .Some(body) { bodies.push((print, move body)) } }
+    .Some(StudyRun { steps: move run, bodies })
 }
 
 /// These observations precede the first apply. The caller graph and even
@@ -119,18 +179,37 @@ priv fn World.independent(w: World, r: Report) -> bool {
 
 priv const MOST_STUDY_BYTES: u64 = 1024 * 1024
 
-priv fn unpack_study<T: bind.Pack>(packed: [u8]) -> Option<T> {
-    let raw = (try std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: MOST_STUDY_BYTES })).ok()?
-    let reader = (try bind.reader(raw)).ok()?
-    let value: T = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => return .None }
-    if (try bind.finished(raw, reader)).is_err() { return .None }
-    .Some(move value)
+/// What is stored does not say when it was found, which follows from the step that uses it, nor that each
+/// node of a compact function stands for itself. So several steps can have left the same.
+/// Without `clock`, this takes both out. With it, both are back.
+priv fn Finished.change(mut done: Finished, clock: Option<u64>) {
+    done.at = clock ?? 0
+    if clock.is_some() { done.lifted.f.relink() } else { done.lifted.f.unlink() }
 }
 
-priv fn restore_study(packed: [u8], addr: u64, clock: u64) -> Option<Report> {
-    let report = unpack_study<Report>(packed)?
+priv fn change_report(mut r: Report, clock: Option<u64>) {
+    r.outcome = match std.mem.replace(mut r.outcome, Outcome.Waits([])) {
+        .Done(found) => { let finding = found; finding.done.change(clock); .Done(finding) }
+        other => other
+    }
+}
+
+priv fn change_final(mut result: Result<Finished, Vec<u64>>, clock: Option<u64>) {
+    result = match std.mem.replace(mut result, .Err([])) {
+        .Ok(last) => { let done = last; done.change(clock); .Ok(done) }
+        other => other
+    }
+}
+
+/// How large the function is. What only says who to wait for takes next to nothing.
+priv fn weight_of(r: Report) -> u64 {
+    if r.outcome is .Done(finding) { finding.done.lifted.f.nodes.len() } else { std.u64.MAX }
+}
+
+priv fn restore_study(raw: [u8], addr: u64, clock: u64) -> Option<Report> {
+    let report = unpack_whole<Report>(raw)?
     if report.addr != addr || report.is_witness { return .None }
-    if report.outcome is .Done(finding) && finding.done.at != clock { return .None }
+    change_report(mut report, .Some(clock))
     .Some(move report)
 }
 
@@ -141,11 +220,13 @@ priv fn World.cached_result(w: World, addr: u64, first: Option<[u8; 32]>, wave: 
     if first is .Some(key) && log.previous.get_view(addr) is .Some(body) && body.len() > 32 && body.len() <= MOST_STUDY_BYTES && w.closed_study(addr) {
         let split = body.len() - 32
         let packed = body.view_of()[..split]
-        if std.bytes.eq(std.hash.blake3_keyed(key, packed), body.view_of()[split..]) && restore_study(packed, addr, w.scheduler.clock) is .Some(report) {
+        if std.bytes.eq(std.hash.blake3_keyed(key, packed), body.view_of()[split..])
+            && (try std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: MOST_STUDY_BYTES })).ok() is .Some(raw)
+            && restore_study(raw, addr, w.scheduler.clock) is .Some(report) {
             return (move report, .Independent)
         }
     }
-    if log.spans.get_cloned((wave, addr)) is .Some((start, end)) && restore_study(log.body.view_of()[start..end], addr, w.scheduler.clock) is .Some(report) {
+    if log.steps.get_cloned((wave, addr)) is .Some(print) && log.left.get_view(print) is .Some(raw) && restore_study(raw.view_of(), addr, w.scheduler.clock) is .Some(report) {
         return (move report, .Recorded)
     }
     Progress.begin(addr)
@@ -154,28 +235,71 @@ priv fn World.cached_result(w: World, addr: u64, first: Option<[u8; 32]>, wave: 
     (move report, .Computed)
 }
 
-priv fn StudyCache.save<T: bind.Pack>(mut log: StudyCache, pc: u64, r: T, independent: Option<[u8; 32]>, wave: u64) {
-    if independent.is_none() && (!log.spans.is_empty() || log.body.len() + 20 >= log.limit) { return }
-    log.raw.clear()
-    bind.Pack.pack(r, mut log.raw)
-    if log.raw.len() > MOST_STUDY_BYTES { return }
+/// Compresses what is in `raw`.
+priv fn StudyCache.squeeze(mut log: StudyCache) -> Vec<u8> {
     let body: Vec<u8> = []
-    let n = std.compress.deflate.deflate_zlib_level_with_scratch_into(log.raw.view_of(), 1, mut log.scratch, mut body)
-    if independent is .Some(key) {
-        if n + 32 > MOST_STUDY_BYTES { return }
-        let check = std.hash.blake3_keyed(key, body)
-        body.push_bytes(check)
-        log.fresh.push((pc, move body))
-    } else if n <= MOST_STUDY_BYTES && log.body.len() + 20 + n <= log.limit {
-        log.body.push_u64_le(wave)
-        log.body.push_u64_le(pc)
-        log.body.push_u32_le(n.to_u32())
-        log.body.append_move(move body)
-    } else if n <= log.limit {
-        // The run is full. Don't keep compressing the rest of the image to
-        // fill a few spare bytes. Independent packets have their own limit.
-        log.limit = 0
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(log.raw.view_of(), 1, mut log.scratch, mut body)
+    body
+}
+
+/// An independent packet has its own check, because it is not part of a run.
+priv fn StudyCache.save_first(mut log: StudyCache, pc: u64, key: [u8; 32]) {
+    if log.raw.len() > MOST_STUDY_BYTES { return }
+    let body = log.squeeze()
+    if body.len() + 32 > MOST_STUDY_BYTES { return }
+    let check = std.hash.blake3_keyed(key, body)
+    body.push_bytes(check)
+    log.fresh.push((pc, move body))
+}
+
+/// Whether to pack a result of this weight for the run at all.
+pub fn StudyCache.wants(log: StudyCache, weight: u64) -> bool { log.steps.is_empty() && weight >= log.least }
+
+/// Adds what is in `raw` to the run.
+pub fn StudyCache.keep(mut log: StudyCache, wave: u64, pc: u64, weight: u64) {
+    if log.raw.len() > MOST_STUDY_BYTES { return }
+    let print = fingerprint(log.raw.view_of())
+    if !log.stored.contains(print) && !log.bodies.contains(print) {
+        let body = log.squeeze()
+        // It would push out nearly all the others.
+        if body.len() > log.limit / 2 { return }
+        log.used += body.len()
+        log.bodies.insert(print, move body)
     }
+    log.kept.push(KeptStudy { step: StudyStep { wave, pc, print }, weight })
+    // Not after every result, because this sorts them.
+    if log.used > 2 * log.limit { log.trim() }
+}
+
+/// Keeps the largest functions, as far as they fit. A study takes far longer for each byte that it leaves if the
+/// function is large. What several of them left counts once.
+priv fn StudyCache.trim(mut log: StudyCache) {
+    log.kept.sort_by { (a: KeptStudy, b: KeptStudy) -> std.Ordering =>
+        if a.weight != b.weight { b.weight.cmp(a.weight) }
+        else if a.step.print != b.step.print { a.step.print.cmp(b.step.print) }
+        else if a.step.wave != b.step.wave { a.step.wave.cmp(b.step.wave) }
+        else { a.step.pc.cmp(b.step.pc) }
+    }
+    let within: Set<Fingerprint> = Set.new()
+    let total: u64 = 0
+    let count: u64 = 0
+    for k in log.kept {
+        let print = k.step.print
+        if !within.contains(print) {
+            let size = if log.bodies.get_view(print) is .Some(body) { body.len() } else { log.stored.get_cloned(print) ?? 0 }
+            if total + size > log.limit { break }
+            total += size
+            within.insert(print)
+        }
+        count += 1
+    }
+    if count == log.kept.len() { return }
+    // Nothing smaller can get in any more.
+    log.least = log.kept[count].weight
+    log.kept.truncate(count)
+    log.bodies.retain { print, _ => within.contains(print) }
+    log.used = 0
+    for body in log.bodies.values_view() { log.used += body.len() }
 }
 
 /// Number every batch across the initial traversal and every settling pass.
@@ -187,11 +311,22 @@ pub fn World.study_cached(w: World, batch: Vec<u64>, scope: [u8; 32], mut log: S
     let first: Option<[u8; 32]> = if wave == 0 { .Some(w.first_scope(scope, mut log.raw)) } else { .None }
     let results = std.tasks.par_map_dynamic(batch.view_of(), 1, { addr => w.cached_result(addr, first, wave, log) })
     let out: Vec<Report> = Vec.with_capacity(batch.len())
-    for (r, source) in move results {
+    for (report, source) in move results {
+        let r = report
         match source {
             .Independent => { let _ = log.previous.remove(r.addr) }
             .Recorded => log.hits += 1
-            .Computed => log.save(r.addr, r, if first.is_some() && w.independent(r) { first } else { .None }, wave)
+            .Computed => {
+                let key: Option<[u8; 32]> = if first.is_some() && w.independent(r) { first } else { .None }
+                let weight = weight_of(r)
+                if key.is_some() || log.wants(weight) {
+                    change_report(mut r, .None)
+                    log.raw.clear()
+                    bind.Pack.pack(r, mut log.raw)
+                    change_report(mut r, .Some(w.scheduler.clock))
+                    if key is .Some(k) { log.save_first(r.addr, k) } else { log.keep(wave, r.addr, weight) }
+                }
+            }
         }
         out.push(move r)
     }
@@ -201,15 +336,30 @@ pub fn World.study_cached(w: World, batch: Vec<u64>, scope: [u8; 32], mut log: S
 /// A final lift uses the result callers were told and has different output
 /// from study. Its third phase tag keeps those two forms disjoint.
 pub fn StudyCache.final_lift(log: StudyCache, pc: u64, clock: u64) -> Option<(Jumps, Result<Finished, Vec<u64>>)> {
-    let (start, end) = log.spans.get_cloned((3 * log.wave + 2, pc))?
-    let result = unpack_study<(Jumps, Result<Finished, Vec<u64>>)>(log.body.view_of()[start..end])?
-    if result.1 is .Ok(done) && (done.at != clock || done.lifted.f.blocks.is_empty() || done.lifted.f.blocks[0].addr != pc) { return .None }
-    .Some(move result)
+    let print = log.steps.get_cloned((3 * log.wave + 2, pc))?
+    let raw = log.left.get_view(print)?
+    let (jumps, result) = unpack_whole<(Jumps, Result<Finished, Vec<u64>>)>(raw.view_of())?
+    match move result {
+        .Ok(last) => {
+            let done = last
+            done.change(.Some(clock))
+            if done.lifted.f.blocks.is_empty() || done.lifted.f.blocks[0].addr != pc { return .None }
+            .Some((jumps, .Ok(done)))
+        }
+        .Err(callees) => .Some((jumps, .Err(callees)))
+    }
 }
 
-pub fn StudyCache.save_finals(mut log: StudyCache, addrs: Vec<u64>, results: Vec<(Jumps, Result<Finished, Vec<u64>>)>) {
-    if log.spans.is_empty() {
-        for i in 0..addrs.len() { log.save(addrs[i], results[i], .None, 3 * log.wave + 2) }
-    }
+pub fn StudyCache.save_finals(mut log: StudyCache, addrs: Vec<u64>, mut results: Vec<(Jumps, Result<Finished, Vec<u64>>)>, clock: u64) {
+    let wave = 3 * log.wave + 2
     log.wave += 1
+    for i in 0..addrs.len() {
+        let weight = if results[i].1 is .Ok(done) { done.lifted.f.nodes.len() } else { std.u64.MAX }
+        if !log.wants(weight) { continue }
+        change_final(mut results[i].1, .None)
+        log.raw.clear()
+        bind.Pack.pack(results[i], mut log.raw)
+        change_final(mut results[i].1, .Some(clock))
+        log.keep(wave, addrs[i], weight)
+    }
 }
