@@ -9,6 +9,7 @@ goes for 42 of 45 programs of Ubuntu 24.04, with a few commands each, and for 44
 export PATH="$HOME/.blood/bin:$PATH"
 blood pkg fetch                              # once, in a new clone
 blood build -o target/bloodcomp
+target/bloodcomp import FILE -o FILE.bcdb   # make a new, self-contained project
 target/bloodcomp funcs FILE                  # also finds functions in stripped files
 target/bloodcomp disasm FILE [NAME...]       # NAME can be an address
 target/bloodcomp modes FILE                  # ARM, Thumb and data ranges
@@ -25,6 +26,12 @@ target/bloodcomp ir FILE NAME...             # the form in between, for debuggin
 `package.blood` names the version of Blood. If it is missing, `blood toolchain install VERSION` gets it. Blood keeps a database
 of 1 to 2 GB for each checkout in `~/.cache/blood` and does not delete it with the checkout. `BLOOD_CACHE_DIR` moves all of
 them, and `BLOOD_DB` one of them; both have to be outside of the checkout.
+
+Pass a saved project in place of FILE, even after moving the original. `import` accepts the same linked images as
+`decompile` and won't replace an existing file. A project contains the whole input (including unmapped bytes) and,
+for PE, the matching PDB if used at import. Use `--no-pdb` to exclude it or `--pdb PATH` to select one. Reopening
+doesn't search beside the database. The same flags can disable or override the saved symbols for one query.
+Treat projects as private copies of their inputs. The analysis cache below is separate and can be removed.
 
 `funcs` and named `decompile`, `fragments`, `signatures`, `structs`, `disasm` and `ir` queries reuse a disk cache
 when `/proc/self/exe` is available. It keeps the x86-64 and ARM64 discovery scan per
