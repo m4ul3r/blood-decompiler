@@ -489,6 +489,116 @@ priv fn element_of(accesses: Vec<Access>) -> (Sort, u8) {
     (if sort == .Void { .Int } else { sort }, accesses[0].bits)
 }
 
+/// An unoptimized copy can be kept in a local. Only a slot with one
+/// definition establishes that a later load is the original argument.
+priv fn copied_word(f: ir.Func, raw: u32) -> u32 {
+    let id = f.resolve(raw)
+    if !f.is_plain { return id }
+    for _ in 0..f.locals.len() {
+        let n = f.nodes[id]
+        if n.op != .Load || n.bits != f.word { break }
+        let local = local_at(f, n.a)
+        if local == ir.NONE { break }
+        let args: view Vec<u32> = f.phis[f.nodes[local].imm].args
+        if args.len() != 1 { break }
+        id = f.resolve(args[0])
+    }
+    id
+}
+
+/// An imported copy into declared character storage. Its text source
+/// and destination must have the same byte bound in the library table.
+priv fn character_destination(w: lift.World, f: ir.Func, hints: Prototypes, call: ir.Call, end: u32) -> Option<u32> {
+    let .Direct(to) = call.callee else { return .None }
+    if call.guard != ir.NONE || call.args.len() < 3 || w.image.extern_at(to).is_none() { return .None }
+    let sig = w.table_signature(to)?
+    if sig.params.len() < 3 || sig.params[0] != .Pointer || sig.params[1] != .Text || !hints.pointee(to, 0)?.is_text() { return .None }
+    let name = w.library_name(to)?
+    let .Some(.Bytes(at)) = listed_extent(name, 0) else { return .None }
+    if !(listed_extent(name, 1) is .Some(.Bytes(other)) && other == at) || at >= call.args.len() { return .None }
+    let dst = copied_word(f, call.args[0])
+    let limit = copied_word(f, call.args[at])
+    // In the fortified form the next argument bounds the destination
+    // object itself. Its first out-of-bounds byte can be the next field.
+    if sig.params.len() > at + 1 {
+        if sig.params.len() != at + 2 || call.args.len() <= at + 1 || sig.params[at + 1] != sig.params[at] { return .None }
+        let size = f.as_const(copied_word(f, call.args[at + 1]))?
+        if size == ir.mask(f.word) || f.as_const(limit)? >= size { return .None }
+    }
+    let sum = f.node(end)
+    if f.nodes[dst].op != .Input || dst == copied_word(f, call.args[1]) || sum.op != .Add { return .None }
+    for (a, b) in [(sum.a, sum.b), (sum.b, sum.a)] {
+        if copied_word(f, a) == dst && copied_word(f, b) == limit { return .Some(dst) }
+    }
+    .None
+}
+
+/// The destination or its end may still be in the result register on
+/// one path. A merge used only by the return observes no additional bytes.
+priv fn returned_merge(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
+    if id == ir.NONE || f.nodes[id].op != .Phi || users[id].len() != 1 || users[id][0] != ir.NONE { return false }
+    let block = f.phis[f.nodes[id].imm].block
+    f.blocks[block].end is .Return { value, .. } && f.resolve(value) == id
+}
+
+/// The result can alias the destination. An access through it matters
+/// just as much as an access through the argument, even after the zero.
+priv fn copy_uses_fit(f: ir.Func, users: Vec<Vec<u32>>, call: u32, end: u32, exit: ir.End) -> bool {
+    let uses: view Vec<u32> = users[f.resolve(end)]
+    if uses.len() != 1 && !(uses.len() == 2 && (returned_merge(f, users, uses[0]) || returned_merge(f, users, uses[1]))) { return false }
+    let result: view Vec<u32> = users[call]
+    if result.is_empty() { return true }
+    result.len() == 1 && (returned_merge(f, users, result[0]) || result[0] == ir.NONE && exit is .Return { value, .. } && f.resolve(value) == call)
+}
+
+/// A single store at a displacement otherwise looks like a field. Require
+/// the matching byte terminator and no competing use of any saved copy.
+/// This is local storage evidence, not permission to print a literal.
+priv fn Inference.character_storage(mut inf: Inference, lifted: lift.Lifted, plan: Plan, w: lift.World, hints: Prototypes, pc: u64, users: Vec<Vec<u32>>, copies: Map<u32, (u32, u32)>) {
+    let f: view ir.Func = lifted.f
+    let rejected: Set<u32> = Set.new()
+    let found: Vec<(u32, u32)> = []
+    // Statement uses in `users` do not distinguish returning a pointer
+    // from saving it where a later reload may have a different use.
+    for b in f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            if f.node(value).bits != f.word { continue }
+            let root = copied_word(f, value)
+            if !copies.contains(root) { continue }
+            let slot = local_at(f, addr)
+            if slot == ir.NONE || f.given.contains(slot) || f.phis[f.nodes[slot].imm].args.len() != 1 { rejected.insert(root); continue }
+            for u in users[f.resolve(addr)] { if u != ir.NONE && f.nodes[u].op != .Load { rejected.insert(root); break } }
+        }
+    }
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        let n = f.nodes[i]
+        if !plan.live[i] || f.forward[i] != id || !(n.op == .Input || f.is_plain && n.op == .Load) { continue }
+        let root = copied_word(f, id)
+        let .Some((call, end)) = copies.get_cloned(root) else { continue }
+        let .Some(v) = inf.at(plan, id) else { rejected.insert(root); continue }
+        let e: view Evidence = inf.evidence[v]
+        if e.clashes || e.floating || e.declared is .Some(t) && !t.is_text() { rejected.insert(root); continue }
+        for a in e.accesses {
+            if a.bits != 8 || !f.is_const(a.value, 0) { rejected.insert(root); break }
+        }
+        if n.op == .Input {
+            let .Some(k) = entry_port(w, pc, lifted.slots, n.imm) else { rejected.insert(root); continue }
+            if w.record_at.contains((pc, k)) || hints.is_mixed(pc, k) || hints.is_number(port_of(pc, k)) { rejected.insert(root); continue }
+        }
+        for u in users[id] {
+            if u == ir.NONE || u == call || u == end || returned_merge(f, users, u) { continue }
+            let use = f.nodes[u]
+            if f.is_plain && use.op == .Phi && f.phis[use.imm].variable >= lift.SLOTS && f.phis[use.imm].args.len() == 1 { continue }
+            rejected.insert(root)
+            break
+        }
+        found.push((root, v))
+    }
+    for (root, v) in found { if !rejected.contains(root) { inf.evidence[v].text = true } }
+}
+
 /// The type of each variable in `plan`, and the records that some of them point to.
 priv fn infer_types(lifted: lift.Lifted, plan: Plan, w: lift.World, hints: Prototypes, addr: u64) -> (Vec<Type>, Map<u64, RecordLayout>) {
     let f: view ir.Func = lifted.f
@@ -534,16 +644,27 @@ priv fn infer_types(lifted: lift.Lifted, plan: Plan, w: lift.World, hints: Proto
             _ => ()
         }
     }
+    let copies: Map<u32, (u32, u32)> = Map.new()
     for b in f.blocks {
+        let last = ir.NONE
         for s in b.stmts {
+            if s is .Call(raw) { last = f.resolve(raw); continue }
+            if s is .Load(_) { continue }
+            let call = last
+            last = ir.NONE
             if s is .Store { addr, value } {
                 if device_base(w, f, addr).is_some() { continue }
                 let v = f.resolve(value)
                 let sort: Sort = if plan.floating[v] { .Float } else if !w.mode.is_exact() && f.nodes[v].bits == f.word && comes_as_text(f, w, hints, v) { .Text } else { .Void }
                 inf.access(f, plan, alike, moving, addr, f.nodes[v].bits, v, sort)
+                if !w.mode.is_exact() && call != ir.NONE && plan.live[call] && f.nodes[call].op == .Call && f.nodes[v].bits == 8 && f.is_const(v, 0)
+                    && copy_uses_fit(f, users, call, addr, b.end) && character_destination(w, f, hints, f.calls[f.nodes[call].imm], addr) is .Some(dst) {
+                    copies.insert(dst, (call, f.resolve(addr)))
+                }
             }
         }
     }
+    if !copies.is_empty() { inf.character_storage(lifted, plan, w, hints, addr, users, copies) }
     let out: Vec<Type> = []
     let word = w.convention.word
     for v in 0..plan.variables.len() {
