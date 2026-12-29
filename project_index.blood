@@ -3,7 +3,7 @@
 /// lifting or printing cannot expose its half-written generation to a reader.
 namespace bloodcomp
 
-priv const INDEX_VERSION: i64 = 2
+priv const INDEX_VERSION: i64 = 3
 
 priv fn index_mode(im: elf.Image, addr: u64) -> str {
     match im.machine {
@@ -80,12 +80,7 @@ priv fn index_function(mut db: bsqlite.Database, im: elf.Image, fun: elf.Functio
         st.bind(2, index_key(r.0))?
         st.bind(3, index_key(r.1))?
     })?
-    write_rows(mut db, "INSERT INTO xrefs VALUES (?,?,?,?)", rows.graph.refs, { mut st, r =>
-        st.bind(1, index_key(pc))?
-        st.bind(2, index_key(r.site))?
-        st.bind(3, index_key(r.target))?
-        st.bind(4, bsqlite.OwnedVal.text(r.kind))?
-    })?
+    index_refs(mut db, pc, mut rows.graph.refs)?
     write_rows(mut db, "INSERT INTO dependencies VALUES (?,?)", rows.why.dependencies, { mut st, to =>
         st.bind(1, index_key(pc))?
         st.bind(2, index_key(to))?
@@ -107,7 +102,7 @@ priv fn prior_projections(mut db: bsqlite.Database, plan: Invalidation) -> Map<u
     let rows = db.query("SELECT entry,stamp FROM functions")?
     for row in rows.rows {
         let pc = index_pc(row, 0)?
-        if !plan.affected.contains(pc) { continue }
+        if !recheck(plan, pc) { continue }
         let .Some(stamp) = row.vals[1].as_blob() else { fail bsqlite.Error.Corrupt }
         old.insert(pc, stamp.to_vec())
     }
@@ -116,7 +111,7 @@ priv fn prior_projections(mut db: bsqlite.Database, plan: Invalidation) -> Map<u
     let evidence = db.query("SELECT owner FROM evidence")?
     for row in evidence.rows {
         let pc = index_pc(row, 0)?
-        if plan.affected.contains(pc) && !old.contains(pc) {
+        if recheck(plan, pc) && !old.contains(pc) {
             let _ = db.exec_params("DELETE FROM evidence WHERE owner=?", [index_key(pc)])?
         }
     }
@@ -134,18 +129,30 @@ priv fn extend_plan(mut plan: Invalidation, w: lift.World, functions: [elf.Funct
         for to in done.lifted.imports { connect_dependency(mut plan, pc, to) }
         for to in done.lifted.survey.callees { connect_dependency(mut plan, pc, to) }
         for to in done.lifted.models { connect_dependency(mut plan, pc, to) }
+        for to in done.lifted.open_jumps { connect_dependency(mut plan, pc, to) }
+        for to in done.place_callees { connect_dependency(mut plan, pc, to) }
+        if done.lifted.passes_on is .Some(pass) {
+            connect_dependency(mut plan, pc, pass.next)
+            connect_dependency(mut plan, pc, pass.to)
+        }
         for to in done.lifted.relied_on.items_view() { connect_dependency(mut plan, pc, to) }
         for call in done.lifted.f.calls {
-            if call.node != ir.NONE && call.callee is .Direct(to) { connect_dependency(mut plan, pc, to) }
+            if call.node != ir.NONE && call.callee is .Direct(to) {
+                connect_dependency(mut plan, pc, to)
+                let model = w.stands_for(to)
+                let code = w.code_behind(to)
+                if model != to { connect_dependency(mut plan, pc, model) }
+                if code != to && code != model { connect_dependency(mut plan, pc, code) }
+            }
         }
     }
     invalidate_closure(mut plan)
 }
 
-priv fn fill_index(mut db: bsqlite.Database, request: Options, move bytes: Vec<u8>, move debug: Option<Vec<u8>>, state: ProjectState, generation: i64, trouble: Trouble) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, Exit } {
-    apply_patches(mut bytes, state.edits)?
-    let (im, external) = load(request.file, move bytes, .Automatic, .None, move debug)?
-    apply_project_facts(mut im, state.edits)?
+priv fn index_world(file: str, move bytes: Vec<u8>, move debug: Option<Vec<u8>>, edits: [Edit], trouble: Trouble) -> lift.World needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+    apply_patches(mut bytes, edits)?
+    let (im, external) = load(file, move bytes, .Automatic, .None, move debug)?
+    apply_project_facts(mut im, edits)?
     let w = lift.World.new(move im)
     w.reserve(emit.reserved_names())
     w.leave_out(trouble.failed)
@@ -153,64 +160,74 @@ priv fn fill_index(mut db: bsqlite.Database, request: Options, move bytes: Vec<u
     let colon = trouble.provoked.find(":") ?? 0
     if colon > 0 && w.image.function_named(trouble.provoked[..colon]) is .Some(f) { w.provoked = .Some((f.addr, "${trouble.provoked[colon + 1..]}")) }
     w.use_debug(move external)
-    apply_project_debug(mut w, state.edits)?
+    apply_project_debug(mut w, edits)?
+    w
+}
+
+priv fn fill_index(mut db: bsqlite.Database, move w: lift.World, edits: [Edit], generation: i64, scope: Option<[u8; 32]>, reset: bool, previous_guard: str) -> (u64, str) needs { std.sys.Fs, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error } {
     let functions = [f.clone() for f in w.image.functions if !f.is_part]
     let roots = [f.addr for f in functions]
     w.image.transfers = []
-    w.learn_watched(roots, [])
+    let plan = index_changes(mut db, edits, reset)?
+    if scope is .Some(key) {
+        let studies = prior_studies(mut db, key, plan.all)?
+        w.learn_indexed(roots, mut studies)
+        store_studies(mut db, studies, generation)?
+    } else { w.learn_watched(roots, []) }
     w.finish_all_watched(functions, false)
     w.note_pairs_in_memory()
     w.find_quiet()
     if w.convention.style == .Aapcs32 { w.infer_aggregates() }
     let hints = emit.prototypes(mut w)
-    let plan = index_changes(mut db, state.edits, generation == 1 || request.action == "reanalyze")?
-    extend_plan(mut plan, w, functions)
+    let guard = projection_guard(w)
+    if !plan.all && (guard.is_empty() || guard != previous_guard) { plan.recheck_all = true }
+    else { extend_plan(mut plan, w, functions) }
     let previous = prior_projections(mut db, plan)?
     if plan.all { index_directory(mut db, w.image)? }
     let at: Map<u64, Vec<Edit>> = Map.new()
-    for e in state.edits {
+    for e in edits {
         if e.kind == "rename" || e.kind == "variable" || e.kind == "signature" || e.kind == "boundary" { at.push_entry(e.addr, e.clone()) }
     }
-    let selected: Vec<elf.Function> = []
     // Caller witnesses belong to the callee. Gather them before packing any
     // owner's evidence, regardless of function order or recursion.
     let incoming: Map<u64, Vec<Reason>> = Map.new()
     let count = functions.len()
-    for fun in move functions {
+    for fun in functions {
         let pc = fun.addr
         if w.convention.style == .Cdecl && w.signature(pc) is .Some(sig) && sig.registers != 0 && !w.failed.contains(pc) { w.printed.insert(pc) }
-        if !plan.all && !plan.affected.contains(pc) { continue }
+        if !recheck(plan, pc) { continue }
         lift.Progress.begin(pc)
         for (to, reason) in move explain_calls(w, fun) {
-            if plan.all || plan.affected.contains(to) { incoming.push_entry(to, move reason) }
+            if recheck(plan, to) { incoming.push_entry(to, move reason) }
         }
-        selected.push(move fun)
         lift.Progress.end(pc)
     }
     let scratch = std.compress.deflate.CompressScratch.new()
     // Capture each graph before print_all takes its lifted body. A bounded
     // batch lets us compare all facts, including printer diagnostics, before
     // doing any compression or changing that function's rows.
-    for part in 0..(selected.len() + PART - 1) / PART {
-        let end = std.num.min((part + 1) * PART, selected.len())
-        let batch = selected.view_of()[part * PART..end]
-        let pending: Vec<Projection> = Vec.with_capacity(batch.len())
-        for fun in batch {
+    for part in 0..(count + PART - 1) / PART {
+        let end = std.num.min((part + 1) * PART, count)
+        let batch = functions.view_of()[part * PART..end]
+        let wanted: Vec<bool> = if plan.all || plan.recheck_all { [] } else { [plan.affected.contains(f.addr) for f in batch] }
+        let pending: Vec<(u64, Projection)> = Vec.with_capacity(if wanted.is_empty() { batch.len() } else { wanted.count { yes => yes } })
+        for i in 0..batch.len() {
+            if !wanted.is_empty() && !wanted[i] { continue }
+            let fun: view elf.Function = batch[i]
             let pc = fun.addr
             lift.Progress.begin(pc)
             let graph = index_graph(w, fun)
-            let edits = at.remove(pc) ?? []
-            let facts = explain_function(w, fun, graph, edits)
+            let local = at.remove(pc) ?? []
+            let facts = explain_function(w, fun, graph, local)
             if incoming.remove(pc) is .Some(reasons) { facts.reasons.append_move(move reasons) }
             if w.finished.get_view(pc) is .Some(done) { graph.problems.append_cloned(done.lifted.problems) }
-            pending.push(Projection { graph, why: facts })
+            pending.push((i, Projection { graph, why: facts }))
             lift.Progress.end(pc)
         }
-        let outputs = print_all(mut w, batch, mut hints)
+        let outputs = print_all(mut w, batch, mut hints, emit.RecordSelection.all(), wanted)
         // print_all keeps input order, omitting entries without a body.
-        let i: u64 = 0
         let j: u64 = 0
-        for rows in move pending {
+        for (i, rows) in move pending {
             let pc = batch[i].addr
             if j < outputs.len() && outputs[j].addr == pc {
                 rows.header = std.mem.take(mut outputs[j].header)
@@ -221,7 +238,6 @@ priv fn fill_index(mut db: bsqlite.Database, request: Options, move bytes: Vec<u
             lift.Progress.begin(pc)
             index_function(mut db, w.image, batch[i], move rows, generation, mut scratch, previous)?
             lift.Progress.end(pc)
-            i += 1
         }
         if j != outputs.len() { fail bsqlite.Error.Corrupt }
     }
@@ -233,12 +249,12 @@ priv fn fill_index(mut db: bsqlite.Database, request: Options, move bytes: Vec<u
             let _ = db.exec_params("INSERT INTO evidence VALUES (?,?)", [index_key(pc), packet(reason_text(mut reasons), mut scratch)])?
         }
     }
-    count
+    (count, move guard)
 }
 
 /// Recheck the revision under a reader lease before making any output from
 /// a changed generation visible. An interrupted analysis goes to memory only.
-priv fn publish_index(mut db: bsqlite.Database, request: Options, state: ProjectState, context: str, generation: i64, count: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, Exit } {
+priv fn publish_index(mut db: bsqlite.Database, request: Options, state: ProjectState, context: str, generation: i64, count: u64, guard: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, Exit } {
     let source = project_db(request.file, false)?
     defer bsqlite.Database.close(move source)
     check_identity(mut source, state)?
@@ -247,23 +263,25 @@ priv fn publish_index(mut db: bsqlite.Database, request: Options, state: Project
     let actual = project_number(db.query("SELECT count(*) FROM functions")?)?
     if count.to_i64() != actual { fail bsqlite.Error.Corrupt }
     let incomplete = project_number(db.query("SELECT count(DISTINCT owner) FROM diagnostics WHERE category IN ('incomplete_analysis','unsupported_instruction','unresolved_jump')")?)?
-    let _ = db.exec_params("INSERT OR REPLACE INTO analysis_runs VALUES (1,?,?,?,?,?)", [bsqlite.OwnedVal.text(context), .Int(generation), .Int(current.revision), .Int(actual), .Int(incomplete)])?
+    let _ = db.exec_params("INSERT OR REPLACE INTO analysis_runs VALUES (1,?,?,?,?,?,?)", [bsqlite.OwnedVal.text(context), .Int(generation), .Int(current.revision), .Int(actual), .Int(incomplete), bsqlite.OwnedVal.text(guard)])?
     let _ = db.exec("COMMIT")?
 }
 
-priv fn run_index(mut db: bsqlite.Database, request: Options, move input: ProjectInput, context: str, mut out: std.bytes.Bytes, trouble: Trouble) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, Exit } {
+priv fn run_index(mut db: bsqlite.Database, request: Options, move input: ProjectInput, context: str, scope: Option<[u8; 32]>, mut out: std.bytes.Bytes, trouble: Trouble) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, Exit } {
     let _ = db.exec("BEGIN IMMEDIATE")?
     let version = project_version(mut db)?
     if version == 0 {
         let _ = db.exec(INDEX_SCHEMA)?
         let _ = db.exec("PRAGMA user_version=$INDEX_VERSION")?
     } else if version != INDEX_VERSION { fail bsqlite.Error.Unsupported }
-    let run = db.query("SELECT context,generation FROM analysis_runs WHERE id=1")?
+    let run = db.query("SELECT context,generation,assumptions FROM analysis_runs WHERE id=1")?
     let old = if run.is_empty() { 0i64 } else { db_number(run.rows[0], 1)? }
     if old == 0 || request.action == "reanalyze" || db_text(run.rows[0], 0)? != context {
         if old < 0 || old == std.i64.MAX { fail bsqlite.Error.Corrupt }
-        let count = fill_index(mut db, request, move input.bytes, move input.debug, input.state, old + 1, trouble)?
-        publish_index(mut db, request, input.state, context, old + 1, count)?
+        let prior = if run.is_empty() { "" } else { db_text(run.rows[0], 2)? }
+        let w = index_world(request.file, move input.bytes, move input.debug, input.state.edits, trouble)?
+        let (count, guard) = fill_index(mut db, move w, input.state.edits, old + 1, scope, old == 0 || request.action == "reanalyze", prior)?
+        publish_index(mut db, request, input.state, context, old + 1, count, guard)?
     }
     query_index(mut db, request, input.state, mut out)?
 }
@@ -305,19 +323,24 @@ priv fn indexed_command(request: Options, mut out: std.bytes.Bytes, trouble: Tro
         let hash = input_context(cache, input.debug, input.state.image)
         hash.update("index:$INDEX_VERSION:whole:readable")
         let path = std.path.join(cache.dir, "${std.enc.hex_32(hash.finish())}.index")
-        for edit in input.state.edits { if !is_annotation(edit.kind) { hash_choice(mut hash, edit) } }
+        let scope = hash
+        for edit in input.state.edits {
+            if is_annotation(edit.kind) { continue }
+            hash_choice(mut hash, edit)
+            if edit.kind != "signature" && edit.kind != "variable" { hash_choice(mut scope, edit) }
+        }
         let context = std.enc.hex_32(hash.finish())
         if request.action != "reanalyze" && cached_index(path, context, request, input.state, mut out)? { return }
         if (try std.sys.Fs.lock_path(path)).ok() is .Some(lock) {
             defer std.sys.Fs.Lock.release(move lock)
             if (try bsqlite.Database.open_rw(path)).ok() is .Some(db) {
                 defer bsqlite.Database.close(move db)
-                run_index(mut db, request, move input, context, mut out, trouble)?
+                run_index(mut db, request, move input, context, .Some(scope.finish()), mut out, trouble)?
                 return
             }
         }
     }
     let db = bsqlite.Database.open_memory_rw()?
     defer bsqlite.Database.close(move db)
-    run_index(mut db, request, move input, "uncached", mut out, trouble)?
+    run_index(mut db, request, move input, "uncached", .None, mut out, trouble)?
 }

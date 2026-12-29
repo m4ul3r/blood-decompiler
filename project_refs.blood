@@ -1,0 +1,110 @@
+/// One posting list per owner per 256 target bytes. A lookup seeks one
+/// bucket; changing a function never rewrites another owner's references.
+/// The bucket (high 56 bits) fits in a nonnegative SQLite integer. Only the
+/// owner needs the sign-bit rotation for unsigned ordering.
+namespace bloodcomp
+
+/// In text order so the packet order is also the old SELECT DISTINCT order
+/// within each (owner,target). Bump INDEX_VERSION if the dictionary changes.
+priv const REF_KINDS: [str; 13] = [
+    "address", "block-read", "block-write", "branch", "call", "exception", "page",
+    "possible-branch", "possible-tail", "read", "tail", "thunk", "write",
+]
+
+priv fn ref_kind(kind: str) -> u8 fails { bsqlite.Error } {
+    for i in 0..REF_KINDS.len() { if kind == REF_KINDS[i] { return i.to_u8() } }
+    fail bsqlite.Error.Corrupt
+}
+
+/// Bind the checksum to the key too: the low target byte and site delta
+/// are meaningless without their bucket and owner.
+priv fn ref_checksum(bucket: u64, owner: u64, body: [u8]) -> u32 {
+    let key: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut key, 0, bucket)
+    std.bytes.store_u64_le_slice(mut key, 8, owner)
+    std.hash.crc32_from(std.hash.crc32(key), body)
+}
+
+/// Low target byte, kind, 16-bit offset from entry. A cold/split site may
+/// precede the entry or be arbitrarily far away: bit 7 selects an absolute VA.
+priv fn ref_packet(bucket: u64, owner: u64, refs: [IndexEdge]) -> bsqlite.OwnedVal fails { bsqlite.Error } {
+    let body = std.bytes.Bytes.with_capacity(4 + 4 * refs.len())
+    for i in 0..refs.len() {
+        let r: view IndexEdge = refs[i]
+        if i != 0 && r.target == refs[i - 1].target && r.site == refs[i - 1].site && r.kind == refs[i - 1].kind { continue }
+        let tag = ref_kind(r.kind)?
+        body.push_byte(r.target.to_u8())
+        if r.site >= owner && r.site - owner <= 0xffff {
+            body.push_byte(tag)
+            body.push_u16_le((r.site - owner).to_u16())
+        } else {
+            body.push_byte(tag | 0x80)
+            body.push_u64_le(r.site)
+        }
+    }
+    let crc = ref_checksum(bucket, owner, body)
+    body.push_u32_le(crc)
+    .Blob(std.bytes.Bytes.into_vec(move body))
+}
+
+priv fn index_refs(mut db: bsqlite.Database, owner: u64, mut refs: Vec<IndexEdge>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    refs.sort_by { a, b =>
+        if a.target != b.target { a.target.cmp(b.target) }
+        else if a.site != b.site { a.site.cmp(b.site) }
+        else { a.kind.cmp(b.kind) }
+    }
+    let groups: Vec<(u64, u64)> = []
+    let first: u64 = 0
+    while first < refs.len() {
+        let end = first + 1
+        while end < refs.len() && refs[end].target >> 8 == refs[first].target >> 8 { end += 1 }
+        groups.push((first, end))
+        first = end
+    }
+    write_rows(mut db, "INSERT INTO xrefs VALUES (?,?,?)", groups, { mut st, span =>
+        let bucket = refs[span.0].target >> 8
+        st.bind(1, bsqlite.OwnedVal.Int(bucket.to_i64()))?
+        st.bind(2, index_key(owner))?
+        st.bind(3, ref_packet(bucket, owner, refs.view_of()[span.0..span.1])?)?
+    })?
+}
+
+priv fn read_ref_packet(body: [u8], owner: u64, name: str, addr: u64, callers: bool, mut out: std.bytes.Bytes) fails { bsqlite.Error } {
+    if body.len() < 8 { fail bsqlite.Error.Corrupt }
+    let records = body[..body.len() - 4]
+    if ref_checksum(addr >> 8, owner, records) != std.bytes.load_u32_le(body, records.len()) { fail bsqlite.Error.Corrupt }
+    let reader = std.bytes.Reader.new(records)
+    let prior: Option<(u8, u64, u8)> = .None
+    while !reader.is_empty() {
+        let .Some(low) = reader.u8() else { fail bsqlite.Error.Corrupt }
+        let .Some(tag) = reader.u8() else { fail bsqlite.Error.Corrupt }
+        let code = tag & 0x7f
+        if code.to_u64() >= REF_KINDS.len() { fail bsqlite.Error.Corrupt }
+        let site = if tag & 0x80 != 0 {
+            let .Some(pc) = reader.u64_le() else { fail bsqlite.Error.Corrupt }
+            pc
+        } else {
+            let .Some(delta) = reader.u16_le() else { fail bsqlite.Error.Corrupt }
+            if std.u64.MAX - owner < delta.to_u64() { fail bsqlite.Error.Corrupt }
+            owner + delta.to_u64()
+        }
+        let key = (low, site, code)
+        if prior is .Some(last) && key <= last { fail bsqlite.Error.Corrupt }
+        prior = .Some(key)
+        if low != addr.to_u8() { continue }
+        let kind = REF_KINDS[code]
+        if callers && kind != "call" && kind != "tail" { continue }
+        out.push_str("0x${elf.hex(owner)} $name at 0x${elf.hex(site)} $kind -> 0x${elf.hex(addr)}\n")
+    }
+}
+
+priv fn read_refs(mut db: bsqlite.Database, addr: u64, callers: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "SELECT x.owner,f.name,x.body FROM xrefs x LEFT JOIN functions f ON f.entry=x.owner WHERE x.bucket=? ORDER BY x.owner"
+    let rows = db.query_params(sql, [bsqlite.OwnedVal.Int((addr >> 8).to_i64())])?
+    let start = out.len()
+    errdefer out.truncate(start)
+    for r in rows.rows {
+        let .Some(body) = r.vals[2].as_blob() else { fail bsqlite.Error.Corrupt }
+        read_ref_packet(body, index_pc(r, 0)?, db_text(r, 1)?, addr, callers, mut out)?
+    }
+}

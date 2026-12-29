@@ -128,13 +128,19 @@ Project keys also distinguish the image, saved debug source and relevant edits. 
 project can reuse a bounded binary SSA snapshot, not a rendered dump. It reconstructs flow, memory and text
 on demand. Small leaves, oversized graphs and multi-selector IR queries are lifted normally.
 Separate `.index` databases hold one generation of graphs, references, summaries, evidence and diagnostics.
-Unlike a project, this is a private, versioned format. In version 2, SQLite orders address keys as signed
+Unlike a project, this is a private, versioned format. In version 3, SQLite orders address keys as signed
 integers with bit 63 flipped. To recover a VA, add 2^63 with unsigned arithmetic. `graphs` and `evidence`
-store each owner's typed records as JSON (zlib-compressed for BLOBs, plain for TEXT); references, ranges,
-dependencies and diagnostics remain searchable across functions. No rendered function body is needed.
-The next indexed query after a semantic edit settles the whole inference context again. A signature or variable
-change rechecks affected connected components, but rewrites a function only when its stored facts change.
-Its generation records the last rewrite, not the last check. A patch, rename, boundary or type change
+store each owner's typed records as JSON (zlib-compressed for BLOBs, plain for TEXT). `xrefs` groups
+references per owner and 256-byte target page, with a checksum over the key and the list. Searches seek
+the high 56 bits of the target directly. No rendered function body is stored.
+After signature or variable edits the whole-image readable analysis can replay complete first-batch
+studies of unchanged x86-64 System V functions that have no open or local calls. They enter the same
+ordered inference as fresh studies. Later rounds, final lifts and cross-function type inference still run;
+old inferred signatures are never inputs. Missing or damaged studies are recomputed. `reanalyze` bypasses replay.
+The index rechecks the connected components of changed declarations. If caller visibility, writable
+slots or control-flow assumptions change, or separately analyzed split ranges can hide connections,
+it rechecks every function. In both cases only changed facts need to be rewritten.
+A generation records the last rewrite, not the last check. A patch, rename, boundary or type change
 invalidates the whole image. Annotations are displayed without rerunning analysis. Do not depend on these
 files for persistence: deleting the entire cache must only cost time.
 Use `bloodcomp --no-cache COMMAND FILE ...` to skip reads and writes, or set
