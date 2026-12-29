@@ -10,7 +10,14 @@ pub struct Extern { pub name: str, pub is_function: bool, pub is_weak: bool, pub
 /// What the loader writes for a thread-local variable: `offset` bytes from the one called `name`, or from
 /// the start of this file's own if that is empty. It is a distance from the thread pointer, unless the slot
 /// `is_pair` with the next one, which `__tls_get_addr` takes. Then what the next one holds in the file is added to `offset`.
-pub struct ThreadSlot { pub name: str, pub offset: u64, pub is_pair: bool, pub is_negative: bool = false }
+pub struct ThreadSlot {
+    pub name: str
+    pub offset: u64
+    pub is_pair: bool
+    pub is_negative: bool = false
+    /// The address standing for a versioned import, if any.
+    pub imported: u64 = 0
+}
 
 /// Externs have no address in the file, so each gets one that no image uses.
 @derive(Copy)
@@ -83,6 +90,10 @@ pub struct Relocations {
     /// Slots with a place too far from a symbol of another library to tell which one that is.
     priv far: Vec<u64> = []
     pub externs: Vec<Extern>
+    /// Linker name and requested version, by the address standing for the import or its copy.
+    pub versions: Map<u64, (str, str)> = Map.new()
+    /// Names which this file also defines for other files.
+    pub version_conflicts: Set<str> = Set.new()
     priv outside: Outside
     /// Variables of other libraries that the linker gave a place in this image: address and size, sorted
     /// by `sort_copied`.
@@ -117,7 +128,7 @@ pub fn Relocations.picked_by(mut r: Relocations, resolver: u64) -> u64 {
 }
 
 /// Reads one table of relocations.
-pub fn Relocations.read(mut r: Relocations, machine: Machine, bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr, mut known: Map<str, u64>) {
+pub fn Relocations.read(mut r: Relocations, machine: Machine, bytes: [u8], elf: binfmt.Elf64File, table: binfmt.Shdr, versions: ImportVersions, mut known: Map<str, u64>) {
     let has_symbols = table.sh_link != 0 && table.sh_link.to_u64() < elf.shdrs.len() && elf.shdrs[table.sh_link].sh_type != 0 && elf.shdrs[table.sh_link].sh_entsize == row_size(machine)
     let symbols = if has_symbols { elf.shdrs[table.sh_link] } else { return r.read_relative(machine, bytes, elf, table) }
     let strings = if symbols.sh_link.to_u64() < elf.shdrs.len() { elf.shdrs[symbols.sh_link] } else { return }
@@ -128,10 +139,7 @@ pub fn Relocations.read(mut r: Relocations, machine: Machine, bytes: [u8], elf: 
         let action = action_of(machine, kind)
         if action == .Relative { r.pointers.insert(slot, addend); continue }
         if action == .Indirect { r.point_to_picked(slot, addend); continue }
-        if action == .Copy {
-            r.copied.push((slot, if index < count { read_row(machine, bytes, symbols.sh_offset + index * row_size(machine)).size } else { 0 }))
-            continue
-        }
+        if action == .Copy && (index == 0 || index >= count) { r.copied.push((slot, 0)); continue }
         if action == .ThreadPlace { r.thread_places.insert(slot); continue }
         let is_thread = action == .ThreadOffset || action == .ThreadDistance || action == .ThreadModule
         // Without a symbol, only the place of the file counts, which nothing here knows.
@@ -139,11 +147,21 @@ pub fn Relocations.read(mut r: Relocations, machine: Machine, bytes: [u8], elf: 
         if action == .Nothing || (index == 0 && !is_thread) || index >= count { continue }
         let symbol = read_row(machine, bytes, symbols.sh_offset + index * row_size(machine))
         let name = if index == 0 { "" } else { c_string(bytes, strings.sh_offset.wrapping_add(symbol.name.to_u64()), strings.sh_offset.wrapping_add(strings.sh_size)) }
+        let version = if index != 0 && (symbol.section == 0 || action == .Copy) { versions.requested(bytes, table.sh_link, symbols.sh_link, index) } else { "" }
+        if action == .Copy {
+            r.copied.push((slot, symbol.size))
+            if !version.is_empty() { r.versions.insert(slot, (name, version)) }
+            continue
+        }
         // The symbol of a section has no name, and the place counts from the start of all of them.
         if action == .ThreadModule && name.len() > 0 { r.own_pairs.push((slot, symbol.value)) }
-        if is_thread { r.threads.insert(slot, ThreadSlot { name, offset: if action == .ThreadModule { 0 } else { addend }, is_pair: action == .ThreadModule, is_negative: action == .ThreadDistance }); continue }
+        if is_thread {
+            let imported = if version.is_empty() { 0 } else { r.external(mut known, name, false, symbol.info >> 4 == 2, version) }
+            r.threads.insert(slot, ThreadSlot { name, offset: if action == .ThreadModule { 0 } else { addend }, is_pair: action == .ThreadModule, is_negative: action == .ThreadDistance, imported })
+            continue
+        }
         let value = if symbol.section != 0 { if (symbol.info & 15) == STT_INDIRECT { r.picked_by(symbol.value) } else { symbol.value } } else {
-            r.external(mut known, name, action == .Jump || action == .Distance || (symbol.info & 15) == 2, (symbol.info >> 4) == 2)
+            r.external(mut known, name, action == .Jump || action == .Distance || (symbol.info & 15) == 2, (symbol.info >> 4) == 2, version)
         }
         // What stands for a symbol of another library has no room for places that far away.
         if action == .Absolute && symbol.section == 0 && machine == .I386 && (addend + r.outside.space / 2) & 0xffff_ffff >= r.outside.space { r.far.push(slot) }
@@ -159,15 +177,19 @@ pub fn Relocations.read(mut r: Relocations, machine: Machine, bytes: [u8], elf: 
 }
 
 /// Use the same address for all loader slots that refer to one external symbol.
-pub fn Relocations.external(mut r: Relocations, mut known: Map<str, u64>, name: str, function: bool, weak: bool) -> u64 {
-    if known.get_cloned(name) is .Some(number) {
+pub fn Relocations.external(mut r: Relocations, mut known: Map<str, u64>, name: str, function: bool, weak: bool, version: str = "") -> u64 {
+    // Neither ELF string can contain a NUL. Keep the bare name for library prototype lookup.
+    let key = if version.is_empty() { "" } else { "$name\0$version" }
+    if known.get_cloned(if version.is_empty() { name } else { key }) is .Some(number) {
         if function { r.externs[number].is_function = true }
         return r.outside.place(number)
     }
     let number = r.externs.len()
-    known.insert("$name", number)
+    let at = r.outside.place(number)
+    if !version.is_empty() { r.versions.insert(at, ("$name", "$version")) }
+    known.insert(if version.is_empty() { "$name" } else { key }, number)
     r.externs.push(Extern { name: "$name", is_weak: weak, is_function: function, resolver: 0, like: 0 })
-    r.outside.place(number)
+    at
 }
 
 /// Does to the code what the loader does before anything runs there. A library or a program that can be loaded anywhere
@@ -216,7 +238,7 @@ pub fn Image.addresses_in(image: Image, start: u64, end: u64) -> [Option<u64>; 2
 pub fn Relocations.settle_pairs(mut r: Relocations, word: u64) {
     for (slot, place) in std.mem.take(mut r.own_pairs) {
         if r.thread_places.contains(slot + word) { continue }
-        if r.threads.get_view(slot) is .Some(s) { r.threads.insert(slot, ThreadSlot { name: s.name.clone(), offset: 0u64.wrapping_sub(place), is_pair: true }) }
+        if r.threads.get_view(slot) is .Some(s) { r.threads.insert(slot, ThreadSlot { name: s.name.clone(), offset: 0u64.wrapping_sub(place), is_pair: true, imported: s.imported }) }
     }
 }
 
