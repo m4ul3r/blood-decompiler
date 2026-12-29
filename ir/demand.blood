@@ -215,6 +215,91 @@ priv fn Func.forget(mut f: Func, gone: Vec<bool>) {
     for key in keys { f.narrowed.remove(key) }
 }
 
+/// A zero here guarantees a zero in `id` when the choice that saves a value
+/// keeps the old one. The exit can test a narrower copy of the flag, or
+/// just one of its bits.
+priv fn Func.on_miss(f: Func, id: u32, cond: u32, holds: bool) -> u32 {
+    let at = f.resolve(id)
+    loop {
+        let n = f.nodes[at]
+        match n.op {
+            .Trunc | .Zext | .Sext => at = f.resolve(n.a)
+            .And if f.as_const(n.b).is_some() => at = f.resolve(n.a)
+            .Select => {
+                let same = f.resolve(n.a) == cond
+                if !same && !f.is_opposite(n.a, cond) { return at }
+                at = f.resolve(if holds == same { n.b } else { n.c })
+            }
+            _ => return at
+        }
+    }
+}
+
+/// The phi and incoming edge whose seed cannot reach this store. The value
+/// and the flag meet on the very same edges. When the value still holds its
+/// seed, the flag started at zero and every trip around the loop kept it zero.
+/// A store requiring a nonzero flag therefore sees an updated value.
+priv fn Func.guarded_seed(f: Func, saved: u32, tested: u32) -> Option<(u64, u64)> {
+    let choice = f.nodes[saved]
+    if choice.op != .Select { return .None }
+    let cond = f.resolve(choice.a)
+    for (old, holds) in [(choice.b, true), (choice.c, false)] {
+        let n = f.node(old)
+        if n.op != .Phi { continue }
+        let p: view Phi = f.phis[n.imm]
+        if p.block == NONE || p.args.len() != 2 { continue }
+        let entry = if f.resolve(p.args[0]) == saved { 1u64 } else { 0 }
+        if f.resolve(p.args[1 - entry]) != saved { continue }
+        let seed = f.node(p.args[entry])
+        if seed.op != .Input && !(seed.op == .Trunc && f.node(seed.a).op == .Input) { continue }
+        let on_miss = f.on_miss(tested, cond, holds)
+        let flag = f.nodes[on_miss]
+        if flag.op != .Phi { continue }
+        let q: view Phi = f.phis[flag.imm]
+        if q.block != p.block || q.args.len() != 2 || !f.is_const(q.args[entry], 0) { continue }
+        if f.on_miss(q.args[1 - entry], cond, holds) == on_miss { return .Some((n.imm, entry)) }
+    }
+    .None
+}
+
+/// A self-preserving select still reads its old value in C, even if nobody
+/// observes it. Give just the dead incoming edge a defined initial value.
+priv fn Func.initialize_guarded(mut f: Func, live: Vec<bool>, kept: Vec<u32>) -> bool {
+    if f.phis.is_empty() { return false }
+    let stores: Map<(u64, u64), u64> = Map.new()
+    let reachable: Vec<bool> = []
+    for b in 0..f.blocks.len() {
+        let block: view Block = f.blocks[b]
+        if block.stmts.is_empty() || block.preds.len() != 1 { continue }
+        let .Branch { cond, yes, no } = f.blocks[block.preds[0]].end else { continue }
+        let check = f.node(cond)
+        if yes == no || !f.is_const(check.b, 0) { continue }
+        if check.op != (if yes == b.to_u32() { Op.Ne } else { Op.Eq }) { continue }
+        for s in block.stmts {
+            let .Store { value, .. } = s else { continue }
+            let .Some(edge) = f.guarded_seed(f.resolve(value), check.a) else { continue }
+            if reachable.is_empty() { reachable = f.reachable() }
+            if reachable[b] { stores.insert(edge, (stores.get_cloned(edge) ?? 0) + 1) }
+        }
+    }
+    if stores.is_empty() { return false }
+    let users = if kept.is_empty() { f.users(live) } else { f.users(f.live_with(kept)) }
+    for id in kept { if id != NONE { users[f.resolve(id)].push(NONE) } }
+    let changed = false
+    stores.for_each { edge, count =>
+        let (i, entry) = edge
+        let old = f.phis[i].node
+        let saved = f.resolve(f.phis[i].args[1 - entry])
+        // The only uses must be each other and the stores just proved safe.
+        if users[old].len() == 1 && users[saved].len() == count + 1 {
+            let zero = f.constant(f.nodes[old].bits, 0)
+            f.phis[i].args[entry] = zero
+            changed = true
+        }
+    }
+    changed
+}
+
 /// Cuts the ties of values to bits that nothing needs, apart from those in `kept`. Returns whether
 /// there were any.
 pub fn Func.drop_unused_bits(mut f: Func, kept: Vec<u32>) -> bool {
@@ -230,8 +315,9 @@ pub fn Func.drop_unused_bits(mut f: Func, kept: Vec<u32>) -> bool {
         gone[i] = if wanted[i] == 0 { is_computed(n.op) } else { n.op == .Insert && (wanted[i] & ~(mask(f.node(n.b).bits) << n.imm)) == 0 }
         if gone[i] { changed = true }
     }
-    if !changed { return false }
-    f.forget(gone)
+    let initialized = f.initialize_guarded(live, kept)
+    if !changed && !initialized { return false }
+    if changed { f.forget(gone) }
     for i in 0..wanted.len() {
         if !gone[i] { continue }
         let n = f.nodes[i]
