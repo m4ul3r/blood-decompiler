@@ -9,12 +9,17 @@ priv fn project_integer(text: str) -> Option<u64> {
     (try std.num.parse_u64(text)).ok()
 }
 
+priv fn boundary_name(addr: u64) -> str { "sub_${elf.hex(addr)}" }
+
 priv fn project_target(im: elf.Image, edits: [Edit], text: str) -> u64 needs { std.sys.Stdio } fails { Exit } {
     if text.starts_with("0x") {
         let .Some(raw) = project_integer(text) else { fail project_error("invalid address $text") }
         return raw
     }
     for edit in edits { if edit.kind == "rename" && edit.value == text { return edit.addr } }
+    for edit in edits {
+        if edit.kind == "boundary" && boundary_name(edit.addr) == text && !(im.function_at(edit.addr) is .Some(f) && f.addr == edit.addr) { return edit.addr }
+    }
     if im.function_named(text) is .Some(f) { return f.addr }
     for s in im.symbols { if s.name == text { return s.addr } }
     fail project_error("no symbol called $text")
@@ -53,16 +58,42 @@ priv fn apply_patches(mut bytes: Vec<u8>, edits: [Edit]) needs { std.sys.Stdio }
     }
 }
 
-priv fn label_function(mut im: elf.Image, addr: u64, name: str) needs { std.sys.Stdio } fails { Exit } {
-    if !c_identifier(name) || emit.reserved_names().contains(name) {
-        fail project_error("invalid or reserved function name: $name")
+/// A name released by another edit is available regardless of address order.
+/// Apply the set first, then check conflicts against the final symbol table.
+priv fn label_functions(mut im: elf.Image, edits: [Edit]) needs { std.sys.Stdio } fails { Exit } {
+    let renames: Map<u64, u64> = Map.new()
+    let owners: Map<str, u64> = Map.new()
+    let reserved = emit.reserved_names()
+    for i in 0..edits.len() {
+        let e: view Edit = edits[i]
+        if e.kind != "rename" { continue }
+        if !c_identifier(e.value) || reserved.contains(e.value) || emit.generated_global(im, e.value) {
+            fail project_error("invalid or reserved function name: ${e.value}")
+        }
+        if owners.contains(e.value) { fail project_error("duplicate function name: ${e.value}") }
+        owners.insert(e.value.clone(), e.addr)
+        renames.insert(e.addr, i)
+        if im.by_addr.get_cloned(e.addr) is .Some(k) { im.symbols[k].name = e.value.clone() }
     }
-    if im.function_named(name) is .Some(other) && other.addr != addr { fail project_error("duplicate function name: $name") }
-    for s in im.symbols { if s.name == name && s.addr != addr { fail project_error("name already used by a symbol: $name") } }
     for f in mut im.functions {
-        if f.addr == addr { f.name = name.clone(); break }
+        if renames.get_cloned(f.addr) is .Some(i) { f.name = edits[i].value.clone() }
+        else if owners.contains(f.name) { fail project_error("duplicate function name: ${f.name}") }
     }
-    if im.by_addr.get_cloned(addr) is .Some(i) { im.symbols[i].name = name.clone() }
+    for s in im.symbols {
+        if owners.get_cloned(s.name) is .Some(addr) && addr != s.addr { fail project_error("name already used by a symbol: ${s.name}") }
+    }
+}
+
+/// Instruction starts alone do not constrain a variable-length decoder.
+/// Check the reachable instruction at the cut, not a linear sweep through data.
+priv fn check_extent(im: elf.Image, tables: x86.Tables, f: elf.Function) needs { std.sys.Stdio } fails { Exit } {
+    let end = f.addr + f.size
+    let graph = cfg.build(im, tables, f, Set.new(), cfg.Hints.new())
+    for b in graph.blocks {
+        if b.last_addr() < end && b.after() > end {
+            fail project_error("boundary at 0x${elf.hex(end)} cuts the instruction at 0x${elf.hex(b.last_addr())}")
+        }
+    }
 }
 
 /// Split a containing function only when an explicit new entry is placed in it.
@@ -84,17 +115,21 @@ priv fn set_boundary(mut im: elf.Image, edit: Edit) needs { std.sys.Stdio } fail
     let existing = at < im.functions.len() && im.functions[at].addr == addr
     let next = if existing { at + 1 } else { at }
     if next < im.functions.len() && im.functions[next].addr < addr + size { fail project_error("boundary overlaps the next function") }
+    let split = !existing && at != 0 && im.functions[at - 1].size > addr - im.functions[at - 1].addr
     if existing {
         im.functions[at].size = size
         im.functions[at].estimated = false
         im.functions[at].is_part = false
     } else {
-        if at != 0 && im.functions[at - 1].size > addr - im.functions[at - 1].addr {
-            let before = addr - im.functions[at - 1].addr
-            im.functions[at - 1].size = before
-        }
-        im.functions.push(elf.Function { addr, size, name: "sub_${elf.hex(addr)}", is_part: false })
+        if split { im.functions[at - 1].size = addr - im.functions[at - 1].addr }
+        im.functions.push(elf.Function { addr, size, name: boundary_name(addr), is_part: false })
         im.functions.sort_by { a, b => a.addr.cmp(b.addr) }
+    }
+    if im.machine is .X86 | .I386 | .Arm32 {
+        let tables = im.take_tables()
+        if split { check_extent(im, tables, im.functions[at - 1])? }
+        check_extent(im, tables, im.functions[at])?
+        im.decoder = .Some(tables)
     }
 }
 
@@ -115,8 +150,8 @@ priv fn apply_project_facts(mut im: elf.Image, edits: [Edit]) needs { std.sys.St
         if !(im.function_at(edit.addr) is .Some(f) && f.addr == edit.addr) {
             fail project_error("orphaned ${edit.kind} at 0x${elf.hex(edit.addr)}; clear the edit or restore its boundary")
         }
-        if edit.kind == "rename" { label_function(mut im, edit.addr, edit.value)? }
     }
+    if (edits.any { e => e.kind == "rename" }) { label_functions(mut im, edits)? }
     validate_declarations(im, edits)?
 }
 
@@ -221,7 +256,7 @@ priv fn edit_command(request: Options) needs { std.sys.Fs, std.sys.Random, std.s
     defer bsqlite.Database.close(move db)
     check_identity(mut db, state)?
     record_edits(mut db, state, [move change], author_name(), request.action)?
-    let _ = db.exec("COMMIT")?
+    commit_project(mut db, request.file)?
 }
 
 priv fn project_command(request: Options, mut out: std.bytes.Bytes, trouble: Trouble) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, Exit } {
@@ -233,8 +268,10 @@ priv fn project_command(request: Options, mut out: std.bytes.Bytes, trouble: Tro
             defer bsqlite.Database.close(move db)
             let id = project_image(mut db, request.image)?
             if project_version(mut db)? == 1 { return }
+            let start = out.len()
+            errdefer out.truncate(start)
             project_history(mut db, id, request.action, request.operands.get_cloned(0) ?? "", author_name(), mut out)?
-            if write { let _ = db.exec("COMMIT")? }
+            if write { commit_project(mut db, request.file)? }
         }
         "analyze" | "reanalyze" | "why" | "callers" | "xrefs" | "cfg" | "dependencies" => indexed_command(request, mut out, trouble)?
         _ => edit_command(request)?

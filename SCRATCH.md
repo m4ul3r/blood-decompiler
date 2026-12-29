@@ -34,7 +34,9 @@ unmapped bytes), and for PE, the matching PDB if used at import. Use `--no-pdb` 
 select one. Queries against a project don't search for sidecars; the same flags can disable or override its stored
 symbols for one query. Treat a project and the cache as private copies of the input. `import` and `export` publish
 a completed file by hard link in the destination directory. They require hard-link support and won't overwrite
-another file. Only move a closed project, not a database with a live or interrupted transaction.
+another file. Edit a project through one path, not a symlink or hard-link alias: the rollback journal lives
+beside that path. Only move a closed project, not a database with a live or interrupted transaction. If a
+commit reports an uncertain outcome, reopen and check `history` or `images` before retrying, especially undo.
 
 ```sh
 bc=target/bloodcomp
@@ -55,7 +57,9 @@ default to the input basename. Each image has its own history. Compare two proje
 pairs images by name and compares the original inputs, PDBs and current decisions, not revision numbers.
 
 `analyze` builds a whole-image readable index; the other graph commands build it on demand. `cfg` gives
-inclusive ranges of decoded bytes, blocks, exits and typed edges. `callers` includes resolved calls and tail
+inclusive ranges of decoded bytes, blocks, exits and typed edges. `cfg`, `why` and `dependencies` accept an
+entry or an address in one decoded range, including a cold part. Shared code needs an explicit entry.
+`callers` and `xrefs` use the requested address itself. `callers` includes resolved calls and tail
 transfers, not guesses about indirect targets. `xrefs` also covers branches, addresses and data accesses;
 `block-read` and `block-write` identify a block when no exact instruction site was established. A missing
 reference is not proof there are no uses. `why` separates the displayed declaration from physical ABI evidence,
@@ -90,8 +94,9 @@ $bc compact study.bcdb
 
 An edit is one transaction. `BLOODCOMP_AUTHOR` (default `USER` or `local`) labels it, not an authenticated
 identity. `clear PROJECT KIND TARGET [KEY]` removes an edit. Comments, tags and bookmarks each have one value
-per address. Names must be C identifiers. `boundary` sets the inclusive start and byte length, without crossing
-another function. `patch` takes pairs of hex digits at a mapped VA or `file:OFFSET`; offsets in the history are
+per address. Names must be C identifiers. The printed local name can gain a suffix to keep a global or callee
+visible. `boundary` sets the inclusive start and byte length, without crossing another function or cutting a
+decoded instruction. `patch` takes pairs of hex digits at a mapped VA or `file:OFFSET`; offsets in the history are
 file offsets. Patches cannot overlap or remap the image. They change what every mode reads, not the original
 chunks. `unit` and `fragments` ignore analyst type, naming and boundary assumptions; a renamed selector still
 resolves to the original entry. An unmatched local or parameter is reported rather than rebound by SSA number.
