@@ -128,16 +128,20 @@ Project keys also distinguish the image, saved debug source and relevant edits. 
 project can reuse a bounded binary SSA snapshot, not a rendered dump. It reconstructs flow, memory and text
 on demand. Small leaves, oversized graphs and multi-selector IR queries are lifted normally.
 Separate `.index` databases hold one generation of graphs, references, summaries, evidence and diagnostics.
-Unlike a project, this is a private, versioned format. In version 3, SQLite orders address keys as signed
+Unlike a project, this is a private, versioned format. In version 4, SQLite orders address keys as signed
 integers with bit 63 flipped. To recover a VA, add 2^63 with unsigned arithmetic. `graphs` and `evidence`
-store each owner's typed records as JSON (zlib-compressed for BLOBs, plain for TEXT). `xrefs` groups
-references per owner and 256-byte target page, with a checksum over the key and the list. Searches seek
+store each owner's typed records as checksummed binary packets, compressed with zlib when that saves space.
+Record layouts travel with the evidence; a changed explanation need not rewrite the graph and its reference indexes.
+`xrefs` groups references per owner and 256-byte target page, with a checksum over the key and the list. Searches seek
 the high 56 bits of the target directly. No rendered function body is stored.
-After signature or variable edits the whole-image readable analysis can replay complete first-batch
-studies of unchanged x86-64 System V functions that have no open or local calls. They enter the same
-ordered inference as fresh studies. Later rounds, final lifts and cross-function type inference still run;
-old inferred signatures are never inputs. Missing or damaged studies are recomputed. `reanalyze` bypasses replay.
-The index rechecks the connected components of changed declarations. If caller visibility, writable
+After signature or variable edits the whole-image readable analysis can replay independent first-batch
+studies of x86-64 System V functions. Later batches, repeated studies and final lifts require the same
+initial declaration presence, ABI, entry locations and ordered roots. The last two recorded contexts
+can be reused, including on undo. Each has a bounded recording, not a complete copy of the program.
+The scheduler still applies reports in order, and missing or damaged records are recomputed. `reanalyze`
+does not read previous studies. Old inferred signatures are never used as input declarations.
+Stack bindings and argument edits without a user prototype affect only their owner's projection.
+Other declaration edits recheck connected components. If caller visibility, writable
 slots or control-flow assumptions change, or separately analyzed split ranges can hide connections,
 it rechecks every function. In both cases only changed facts need to be rewritten.
 A generation records the last rewrite, not the last check. A patch, rename, boundary or type change

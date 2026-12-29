@@ -11,31 +11,54 @@ priv fn index_pc(row: bsqlite.OutRow, column: u64) -> u64 fails { bsqlite.Error 
     db_number(row, column)?.to_u64() ^ KEY_BIAS
 }
 
-@derive(std.Json)
+@derive(bind.Pack)
 priv struct IndexedCode { blocks: Vec<IndexBlock>, edges: Vec<IndexEdge> }
 
-/// Both forms hold the same typed JSON, never rendered lines. Use zlib only
-/// when it makes the packet smaller and the bounded decoder can read it.
-priv fn packet(text: str, mut scratch: std.compress.deflate.CompressScratch) -> bsqlite.OwnedVal {
-    if text.len() <= std.compress.deflate.DEFAULT_MAX_OUT {
-        let packed: Vec<u8> = []
-        let size = std.compress.deflate.deflate_zlib_level_with_scratch_into(text, 1, mut scratch, mut packed)
-        if size < text.len() { return .Blob(move packed) }
-    }
-    bsqlite.OwnedVal.text(text)
+/// Layouts are always read with the owner's evidence. Keep their names for
+/// canonical ordering and duplicate witnesses for the same definition.
+@derive(bind.Pack)
+priv struct IndexedEvidence { reasons: Vec<Reason>, layouts: Vec<(str, str)> }
+
+priv fn wire<T: bind.Pack>(value: T) -> Vec<u8> {
+    let bytes: buf<u8> = std.buf.new()
+    bind.Pack.pack(value, mut bytes)
+    bind.derive.vec_from_buf(move bytes)
 }
 
-priv fn read_packet<T: std.Json>(rows: bsqlite.RowSet) -> T fails { bsqlite.Error } {
+/// Keep short or oversized frames uncompressed. The final flag distinguishes
+/// zlib (which includes a checksum) from a raw frame with a trailing CRC.
+priv fn packet(move bytes: Vec<u8>, mut scratch: std.compress.deflate.CompressScratch) -> bsqlite.OwnedVal {
+    if bytes.len() >= 64 && bytes.len() <= std.compress.deflate.DEFAULT_MAX_OUT {
+        let packed: Vec<u8> = []
+        let size = std.compress.deflate.deflate_zlib_level_with_scratch_into(bytes, 1, mut scratch, mut packed)
+        if size < bytes.len() { packed.push(1); return .Blob(move packed) }
+    }
+    let check = std.hash.crc32(bytes)
+    bytes.push_u32_le(check)
+    bytes.push(0)
+    .Blob(move bytes)
+}
+
+priv fn unpack_record<T: bind.Pack>(bytes: [u8]) -> T fails { bsqlite.Error } {
+    let .Ok(r) = try bind.reader_with_limit(bytes, bytes.len()) else { fail bsqlite.Error.Corrupt }
+    let value: T = bind.Pack.unpack(bytes, mut r) catch { std.Malformed { .. } => fail bsqlite.Error.Corrupt }
+    if (try bind.finished(bytes, r)).is_err() { fail bsqlite.Error.Corrupt }
+    value
+}
+
+priv fn read_packet<T: bind.Pack>(rows: bsqlite.RowSet) -> T fails { bsqlite.Error } {
     if rows.len() != 1 { fail bsqlite.Error.Corrupt }
     let .Some(value) = rows.cell(0, 0) else { fail bsqlite.Error.Corrupt }
-    if value.as_blob() is .Some(bytes) {
-        let .Ok(text) = try std.compress.deflate.inflate_zlib(bytes, std.compress.deflate.Options {}) else { fail bsqlite.Error.Corrupt }
-        let .Ok(result) = try std.json.decode_bytes<T>(text) else { fail bsqlite.Error.Corrupt }
-        return result
+    let .Some(frame) = value.as_blob() else { fail bsqlite.Error.Corrupt }
+    if frame.len() < 5 { fail bsqlite.Error.Corrupt }
+    let end = frame.len() - 1
+    if frame[end] == 1 {
+        let .Ok(raw) = try std.compress.deflate.inflate_zlib(frame[..end], std.compress.deflate.Options {}) else { fail bsqlite.Error.Corrupt }
+        return unpack_record<T>(raw)?
     }
-    let .Some(text) = value.as_str() else { fail bsqlite.Error.Corrupt }
-    let .Ok(result) = try std.json.decode<T>(text) else { fail bsqlite.Error.Corrupt }
-    result
+    let data = frame[..end - 4]
+    if frame[end] != 0 || std.hash.crc32(data) != std.bytes.load_u32_le(frame, end - 4) { fail bsqlite.Error.Corrupt }
+    unpack_record<T>(data)?
 }
 
 /// Match the query's ordering, including an absent related address sorting
@@ -50,12 +73,13 @@ priv fn reason_order(a: Reason, b: Reason) -> Ordering {
     x.cmp(y)
 }
 
-priv fn reason_text(mut reasons: Vec<Reason>) -> str {
+priv fn reason_bytes(move reasons: Vec<Reason>, move layouts: Vec<(str, str)>) -> Vec<u8> {
     reasons.sort_by { a, b => reason_order(a, b) }
-    std.json.encode(reasons)
+    layouts.sort()
+    wire(IndexedEvidence { reasons, layouts })
 }
 
-priv fn graph_text(mut graph: IndexGraph) -> str {
+priv fn graph_bytes(mut graph: IndexGraph) -> Vec<u8> {
     let code = IndexedCode { blocks: std.mem.take(mut graph.blocks), edges: std.mem.take(mut graph.edges) }
     code.blocks.sort_by { a, b => if a.start == b.start { a.last.cmp(b.last) } else { a.start.cmp(b.start) } }
     code.edges.sort_by { a, b =>
@@ -63,7 +87,7 @@ priv fn graph_text(mut graph: IndexGraph) -> str {
         else if a.kind != b.kind { a.kind.cmp(b.kind) }
         else { a.target.cmp(b.target) }
     }
-    std.json.encode(code)
+    wire(code)
 }
 
 priv struct Projection {
@@ -78,10 +102,23 @@ priv fn stamp_text(mut bytes: std.bytes.Bytes, value: str) {
     bytes.push_str(value)
 }
 
-/// Compare only after reanalysis. Every variable-length field is framed;
-/// a change to the diagnostics alone must be enough to replace the rows.
-priv fn projection_stamp(fun: elf.Function, mode: str, rows: Projection, code: str, reasons: str) -> [u8; 32] {
+/// The two digests distinguish changes to the graph and searchable edges
+/// from changes to the explanation, header, layouts or diagnostics.
+priv fn projection_stamp(fun: elf.Function, mode: str, rows: Projection, code: [u8], reasons: [u8]) -> Vec<u8> {
+    let stamp: Vec<u8> = Vec.with_capacity(64)
     let b = std.bytes.Bytes.new()
+    b.push_u64_le(rows.graph.ranges.len())
+    for (first, last) in rows.graph.ranges { b.push_u64_le(first); b.push_u64_le(last) }
+    b.push_u64_le(rows.graph.refs.len())
+    for r in rows.graph.refs { b.push_u64_le(r.site); b.push_u64_le(r.target); stamp_text(mut b, r.kind) }
+    b.push_u64_le(rows.why.dependencies.len())
+    for to in rows.why.dependencies { b.push_u64_le(to) }
+    b.push_u64_le(code.len())
+    let graph = std.hash.Blake3.new()
+    graph.update(b)
+    graph.update(code)
+    stamp.push_bytes(graph.finish())
+    b.clear()
     b.push_u64_le(fun.addr)
     b.push_u64_le(fun.size)
     stamp_text(mut b, fun.name)
@@ -89,23 +126,14 @@ priv fn projection_stamp(fun: elf.Function, mode: str, rows: Projection, code: s
     stamp_text(mut b, rows.why.signature)
     stamp_text(mut b, rows.why.effects)
     stamp_text(mut b, rows.header)
-    b.push_u64_le(rows.graph.ranges.len())
-    for (first, last) in rows.graph.ranges { b.push_u64_le(first); b.push_u64_le(last) }
-    b.push_u64_le(rows.graph.refs.len())
-    for r in rows.graph.refs { b.push_u64_le(r.site); b.push_u64_le(r.target); stamp_text(mut b, r.kind) }
-    b.push_u64_le(rows.why.dependencies.len())
-    for to in rows.why.dependencies { b.push_u64_le(to) }
     b.push_u64_le(rows.graph.problems.len())
     for p in rows.graph.problems { b.push_u64_le(p.addr); stamp_text(mut b, p.category.code()); stamp_text(mut b, p.detail) }
-    b.push_u64_le(rows.layouts.len())
-    for (name, text) in rows.layouts { stamp_text(mut b, name); stamp_text(mut b, text) }
-    b.push_u64_le(code.len())
     b.push_u64_le(reasons.len())
     let hash = std.hash.Blake3.new()
     hash.update(b)
-    hash.update(code)
     hash.update(reasons)
-    hash.finish()
+    stamp.push_bytes(hash.finish())
+    stamp
 }
 
 /// Bind a group through one prepared statement. Reset finishes the write

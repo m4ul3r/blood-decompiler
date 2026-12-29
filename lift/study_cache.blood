@@ -1,0 +1,215 @@
+/// Two kinds of memoized study. An independent first-wave report can survive
+/// a declaration change elsewhere. The rest require exactly the same initial
+/// inference inputs and position in the deterministic solver, not just the
+/// same last published signatures. Both return to the normal ordered apply.
+namespace lift
+
+pub struct StudyCache {
+    pub scope: Option<[u8; 32]> = .None
+    /// A first-wave hit removes its packet. Retire any left on publication.
+    pub previous: Map<u64, Vec<u8>> = Map.new()
+    pub fresh: Vec<(u64, Vec<u8>)> = []
+    /// One ordered run. Only spans into the validated body, never saved IR
+    /// from an arbitrary address or a prior round of the same function.
+    pub key: [u8; 32] = [0; 32]
+    priv body: Vec<u8> = []
+    priv spans: Map<(u64, u64), (u64, u64)> = Map.new()
+    priv limit: u64 = 0
+    priv wave: u64 = 0
+    priv raw: buf<u8> = std.buf.new()
+    priv scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
+    pub hits: u64 = 0
+}
+
+/// The project supplies the engine, original image, debug identity, mode and
+/// all nonlocal edits. An override of a user argument is already reflected in
+/// the ABI and locations. Its spelling and pure local edits are only for emit.
+/// Include presence and order: declaring an otherwise identical prototype can
+/// remove a check or an aggregate projection before inference even starts.
+pub fn StudyCache.new(w: World, starts: Vec<u64>, scope: [u8; 32]) -> StudyCache {
+    let s = StudyCache { scope: .Some(scope) }
+    bind.Pack.pack(starts, mut s.raw)
+    bind.Pack.pack(w.debug.user_signatures.len(), mut s.raw)
+    for pc in w.debug.user_signatures.items_view() {
+        bind.Pack.pack(pc, mut s.raw)
+        let .Some(signature) = w.declared.get_view(pc) else { return StudyCache {} }
+        bind.Pack.pack(signature, mut s.raw)
+        if w.locations.get_view(pc) is .Some(places) { bind.Pack.pack(places, mut s.raw) }
+        else { bind.Pack.pack(0u64, mut s.raw) }
+    }
+    s.key = std.hash.blake3_keyed(scope, s.raw.view_of())
+    s.limit = std.num.clamp(w.image.bytes.len() / 2, 64 * 1024, 4 * 1024 * 1024)
+    s
+}
+
+/// A corrupt, misplaced or over-budget run is a miss. Check the whole stream
+/// including its framing before letting any record become a solver input.
+pub fn StudyCache.load(mut s: StudyCache, move bytes: Vec<u8>) {
+    if bytes.len() <= 32 || bytes.len() - 32 > s.limit { return }
+    let split = bytes.len() - 32
+    let data = bytes.view_of()[..split]
+    if !std.bytes.eq(std.hash.blake3_keyed(s.key, data), bytes.view_of()[split..]) { return }
+    let spans: Map<(u64, u64), (u64, u64)> = Map.new()
+    let reader = std.bytes.Reader.new(data)
+    while !reader.is_empty() {
+        let .Some(wave) = reader.u64_le() else { return }
+        let .Some(pc) = reader.u64_le() else { return }
+        let .Some(size) = reader.u32_le() else { return }
+        let start = reader.pos()
+        if size == 0 || size.to_u64() > MOST_STUDY_BYTES || reader.skip(size.to_u64()).is_none() { return }
+        spans.insert((wave, pc), (start, reader.pos()))
+    }
+    s.spans = move spans
+    s.body = move bytes
+}
+
+/// Only new runs need writing. A miss within a complete, bounded recording
+/// takes the cold path again; the full prior run is never needed for a hit.
+pub fn StudyCache.take_run(mut s: StudyCache) -> Option<Vec<u8>> {
+    if !s.spans.is_empty() || s.body.is_empty() { return .None }
+    let check = std.hash.blake3_keyed(s.key, s.body)
+    s.body.push_bytes(check)
+    .Some(std.mem.take(mut s.body))
+}
+
+/// These observations precede the first apply. The caller graph and even
+/// mentions can change when a user prototype replaces a debug declaration.
+priv fn World.first_scope(w: World, scope: [u8; 32], mut raw: buf<u8>) -> [u8; 32] {
+    raw.clear()
+    bind.Pack.pack(w.surveys, mut raw)
+    bind.Pack.pack(w.scheduler.callers, mut raw)
+    w.pack_implicit_inputs(mut raw)
+    std.hash.blake3_keyed(scope, raw.view_of())
+}
+
+/// A refused slot load, for example, leaves no entry in relied_on.
+pub fn World.pack_implicit_inputs(w: World, mut raw: buf<u8>) {
+    bind.Pack.pack(w.mentions, mut raw)
+    bind.Pack.pack(w.stops, mut raw)
+    bind.Pack.pack(w.resuming, mut raw)
+    bind.Pack.pack(w.written, mut raw)
+}
+
+priv fn World.fixed_import(w: World, to: u64) -> bool {
+    w.image.extern_at(to) is .Some(e) && e.like == 0 && !w.debug.user_signatures.contains(to)
+}
+
+priv fn World.closed_study(w: World, addr: u64) -> bool {
+    if w.debug.user_signatures.contains(addr) { return false }
+    let .Some(s) = w.surveys.get_view(addr) else { return false }
+    !s.is_open && !s.is_partial && (s.callees.all { to => w.fixed_import(to) })
+}
+
+/// Reject open surveys as well as discovered local targets: a negative model
+/// lookup in an earlier lift need not leave a call in the final graph.
+priv fn World.independent(w: World, r: Report) -> bool {
+    let .Done(finding) = r.outcome else { return false }
+    let l: view Lifted = finding.done.lifted
+    if l.is_open || l.survey.is_open || l.survey.is_partial || !l.models.is_empty() || !w.closed_study(r.addr) { return false }
+    for to in l.callees { if !w.fixed_import(to) { return false } }
+    for call in l.f.calls {
+        match call.callee {
+            .Direct(to) => if !w.fixed_import(to) { return false }
+            .Pointer(_) => return false
+            .Helper(_) => ()
+        }
+    }
+    true
+}
+
+priv const MOST_STUDY_BYTES: u64 = 1024 * 1024
+
+priv fn unpack_study<T: bind.Pack>(packed: [u8]) -> Option<T> {
+    let raw = (try std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: MOST_STUDY_BYTES })).ok()?
+    let reader = (try bind.reader(raw)).ok()?
+    let value: T = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => return .None }
+    if (try bind.finished(raw, reader)).is_err() { return .None }
+    .Some(move value)
+}
+
+priv fn restore_study(packed: [u8], addr: u64, clock: u64) -> Option<Report> {
+    let report = unpack_study<Report>(packed)?
+    if report.addr != addr || report.is_witness { return .None }
+    if report.outcome is .Done(finding) && finding.done.at != clock { return .None }
+    .Some(move report)
+}
+
+@derive(Copy, Eq)
+priv enum StudySource { Computed, Independent, Recorded }
+
+priv fn World.cached_result(w: World, addr: u64, first: Option<[u8; 32]>, wave: u64, log: StudyCache) -> (Report, StudySource) needs { Progress } {
+    if first is .Some(key) && log.previous.get_view(addr) is .Some(body) && body.len() > 32 && body.len() <= MOST_STUDY_BYTES && w.closed_study(addr) {
+        let split = body.len() - 32
+        let packed = body.view_of()[..split]
+        if std.bytes.eq(std.hash.blake3_keyed(key, packed), body.view_of()[split..]) && restore_study(packed, addr, w.scheduler.clock) is .Some(report) {
+            return (move report, .Independent)
+        }
+    }
+    if log.spans.get_cloned((wave, addr)) is .Some((start, end)) && restore_study(log.body.view_of()[start..end], addr, w.scheduler.clock) is .Some(report) {
+        return (move report, .Recorded)
+    }
+    Progress.begin(addr)
+    let report = w.study(addr)
+    Progress.end(addr)
+    (move report, .Computed)
+}
+
+priv fn StudyCache.save<T: bind.Pack>(mut log: StudyCache, pc: u64, r: T, independent: Option<[u8; 32]>, wave: u64) {
+    if independent.is_none() && (!log.spans.is_empty() || log.body.len() + 20 >= log.limit) { return }
+    log.raw.clear()
+    bind.Pack.pack(r, mut log.raw)
+    if log.raw.len() > MOST_STUDY_BYTES { return }
+    let body: Vec<u8> = []
+    let n = std.compress.deflate.deflate_zlib_level_with_scratch_into(log.raw.view_of(), 1, mut log.scratch, mut body)
+    if independent is .Some(key) {
+        if n + 32 > MOST_STUDY_BYTES { return }
+        let check = std.hash.blake3_keyed(key, body)
+        body.push_bytes(check)
+        log.fresh.push((pc, move body))
+    } else if n <= MOST_STUDY_BYTES && log.body.len() + 20 + n <= log.limit {
+        log.body.push_u64_le(wave)
+        log.body.push_u64_le(pc)
+        log.body.push_u32_le(n.to_u32())
+        log.body.append_move(move body)
+    } else if n <= log.limit {
+        // The run is full. Don't keep compressing the rest of the image to
+        // fill a few spare bytes. Independent packets have their own limit.
+        log.limit = 0
+    }
+}
+
+/// Number every batch across the initial traversal and every settling pass.
+/// Waits, a miss, or reaching the recording limit cannot shift subsequent
+/// lookups. The *same* scheduler still handles each outcome in input order.
+pub fn World.study_cached(w: World, batch: Vec<u64>, scope: [u8; 32], mut log: StudyCache, settling: bool) -> Vec<Report> needs { std.tasks.Tasks, Progress } {
+    let wave = 3 * log.wave + if settling { 1u64 } else { 0u64 }
+    log.wave += 1
+    let first: Option<[u8; 32]> = if wave == 0 { .Some(w.first_scope(scope, mut log.raw)) } else { .None }
+    let results = std.tasks.par_map_dynamic(batch.view_of(), 1, { addr => w.cached_result(addr, first, wave, log) })
+    let out: Vec<Report> = Vec.with_capacity(batch.len())
+    for (r, source) in move results {
+        match source {
+            .Independent => { let _ = log.previous.remove(r.addr) }
+            .Recorded => log.hits += 1
+            .Computed => log.save(r.addr, r, if first.is_some() && w.independent(r) { first } else { .None }, wave)
+        }
+        out.push(move r)
+    }
+    out
+}
+
+/// A final lift uses the result callers were told and has different output
+/// from study. Its third phase tag keeps those two forms disjoint.
+pub fn StudyCache.final_lift(log: StudyCache, pc: u64, clock: u64) -> Option<(Jumps, Result<Finished, Vec<u64>>)> {
+    let (start, end) = log.spans.get_cloned((3 * log.wave + 2, pc))?
+    let result = unpack_study<(Jumps, Result<Finished, Vec<u64>>)>(log.body.view_of()[start..end])?
+    if result.1 is .Ok(done) && (done.at != clock || done.lifted.f.blocks.is_empty() || done.lifted.f.blocks[0].addr != pc) { return .None }
+    .Some(move result)
+}
+
+pub fn StudyCache.save_finals(mut log: StudyCache, addrs: Vec<u64>, results: Vec<(Jumps, Result<Finished, Vec<u64>>)>) {
+    if log.spans.is_empty() {
+        for i in 0..addrs.len() { log.save(addrs[i], results[i], .None, 3 * log.wave + 2) }
+    }
+    log.wave += 1
+}
