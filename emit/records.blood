@@ -4,6 +4,75 @@ namespace emit
 
 pub enum RecordLayout { Source(u64), Observed(dwarf.Record) }
 
+/// Reserve source spellings before any named function is printed. A
+/// generated tag may also be the name of an unrelated source structure.
+pub struct RecordSelection {
+    pub selected: bool = false
+    priv reserved: Set<str> = Set.new()
+}
+
+pub fn RecordSelection.all() -> RecordSelection { RecordSelection {} }
+
+priv fn RecordSelection.reserve(mut s: RecordSelection, name: str) {
+    if name.starts_with("shared_") || name.starts_with("record_") { let _ = s.reserved.insert(name.clone()) }
+}
+
+/// A pointer can mention a tag whose definition is in another file.
+priv fn RecordSelection.reserve_declaration(mut s: RecordSelection, t: dwarf.Type) {
+    if t.indirect == 0 { return }
+    let .Some(at) = (try t.name.find("struct ")).ok() else { return }
+    let start = at + 7
+    let end = t.name.find_from(" ", start) ?? t.name.len()
+    s.reserve(t.name[start..end].clone())
+}
+
+/// Generated names end in a number. Extra underscores therefore cannot
+/// collide with another generated name. Keep self-references on the same type.
+priv fn RecordSelection.distinguish(s: RecordSelection, mut r: dwarf.Record) {
+    if !s.reserved.contains(r.name) { return }
+    let tag = "${r.name}_"
+    while s.reserved.contains(tag) { tag.push("_") }
+    for f in mut r.fields {
+        if f.type_.kind == .Pointer && f.type_.name == "struct ${r.name} *" { f.type_.name = "struct $tag *" }
+    }
+    r.name = tag
+}
+
+pub fn named_selection(mut info: dwarf.Info) -> RecordSelection {
+    let s = RecordSelection { selected: true }
+    info.records.for_each { _, r =>
+        if r.inferred { return }
+        s.reserve(r.name)
+        for f in r.fields { s.reserve_declaration(f.type_) }
+    }
+    info.functions.for_each { _, f =>
+        s.reserve_declaration(f.result)
+        for p in f.params { s.reserve_declaration(p.type_) }
+    }
+    if !s.reserved.is_empty() { info.records.for_each_mut { _, mut r => if r.inferred { s.distinguish(mut r) } } }
+    s
+}
+
+priv fn distinguish_locals(s: RecordSelection, mut layouts: Map<u64, RecordLayout>) {
+    if s.reserved.is_empty() { return }
+    let clashes = [v for v in layouts.keys_view() if layouts.get_view(v) is .Some(.Observed(r)) && s.reserved.contains(r.name)]
+    for v in clashes {
+        let .Some(.Observed(r)) = layouts.remove(v) else { continue }
+        s.distinguish(mut r)
+        layouts.insert(v, .Observed(r))
+    }
+}
+
+/// Only named readings select fields. An inferred tag identifies one
+/// layout; the byte offset distinguishes its members. Shared definitions
+/// wait for all the requested functions, including users of a call result.
+pub struct RecordViews {
+    pub selected: bool = false
+    priv members: Set<(str, u64)> = Set.new()
+    priv shared: Set<u64> = Set.new()
+    priv complete: Set<u64> = Set.new()
+}
+
 priv fn named_type(spelling: str, name: str) -> str {
     if (try spelling.find("(*)")).ok() is .Some(at) { return "${spelling[..at]}(*$name)${spelling[at + 3..]}" }
     if (try spelling.find("[")).ok() is .Some(at) { return "${spelling[..at]} $name${spelling[at..]}" }
@@ -22,12 +91,26 @@ priv fn header_named(source: dwarf.Function, name: str) -> str {
 }
 
 priv fn record_definition(r: dwarf.Record, origin: str) -> str {
-    let text = if origin.is_empty() { "// Inferred: at least ${r.size} bytes observed.\n" } else { "// $origin: ${r.size} bytes.\n" }
+    record_text(r, origin, RecordViews {})
+}
+
+priv fn record_text(r: dwarf.Record, origin: str, views: RecordViews) -> str {
+    let partial = false
+    if views.selected && r.inferred {
+        let used = false
+        for f in r.fields {
+            if views.members.contains((r.name.clone(), f.offset)) { used = true } else { partial = true }
+        }
+        if !used { return "struct ${r.name};\n\n" }
+    }
+    let text = if partial { "// Partial view: at least ${r.size} bytes observed; only referenced fields shown.\n" }
+        else if origin.is_empty() { "// Inferred: at least ${r.size} bytes observed.\n" } else { "// $origin: ${r.size} bytes.\n" }
     // The program can have the same bytes in other types, too, and need not align them.
     text.push(if r.inferred { "struct __attribute__((packed, may_alias)) ${r.name} {\n" } else { "struct ${r.name} {\n" })
     let end: u64 = 0
     for f in r.fields {
         if f.offset < end { continue }
+        if partial && !views.members.contains((r.name.clone(), f.offset)) { continue }
         if f.offset > end { text.push("    uint8_t gap_${elf.hex(end)}[${f.offset - end}];\n") }
         text.push("    ${named_type(f.type_.name, f.name)}; // +0x${elf.hex(f.offset)}\n")
         end = f.offset + f.type_.size
@@ -47,6 +130,32 @@ priv fn collect_record(info: dwarf.Info, id: u64, mut seen: Set<str>, mut items:
     items.push((r.name.clone(), record_definition(r, if r.inferred { "" } else { info.provenance() })))
     for f in r.fields {
         if f.type_.kind == .Pointer { collect_record(info, f.type_.definition(), mut seen, mut items, depth + 1) }
+    }
+}
+
+/// Source and by-value records always use `collect_record`. Only the
+/// inferred layout behind a pointer can wait for the union of field uses.
+priv fn pointer_record(info: dwarf.Info, id: u64, mut views: RecordViews, mut seen: Set<str>, mut items: Vec<(str, str)>) {
+    if views.selected && info.records.get_view(id) is .Some(r) && r.inferred {
+        let _ = views.shared.insert(id)
+    } else { collect_record(info, id, mut seen, mut items, 0) }
+}
+
+/// A size-sensitive use requires the full layout of that record ID, not
+/// whichever definition happened to have the same spelling.
+pub fn named_records(info: dwarf.Info, done: Vec<Output>, mut seen: Set<str>, mut out: std.bytes.Bytes) {
+    let all = RecordViews { selected: true }
+    for made in done {
+        for id in made.views.complete.items_view() { all.complete.insert(id) }
+        if made.views.shared.is_empty() { continue }
+        for id in made.views.shared.items_view() { all.shared.insert(id) }
+        for member in made.views.members.items_view() { all.members.insert(member.clone()) }
+    }
+    for id in all.shared.items_view() {
+        let .Some(r) = info.records.get_view(id) else { continue }
+        if seen.insert(r.name.clone()) {
+            out.push_str(if all.complete.contains(id) { record_definition(r, "") } else { record_text(r, "", all) })
+        }
     }
 }
 
@@ -474,17 +583,28 @@ priv fn member_at(r: dwarf.Record, offset: u64, t: Type, base: str) -> Option<Ex
     .None
 }
 
+/// A failed lookup uses a scalar cast instead and needs no member.
+priv fn shown_member(r: dwarf.Record, offset: u64, t: Type, base: str, selected: bool) -> Option<(Expr, str)> {
+    let field = member_at(r, offset, t, base)?
+    .Some((field, if selected && r.inferred { r.name.clone() } else { "" }))
+}
+
+priv fn note_member(mut views: RecordViews, move tag: str, offset: u64) {
+    if !tag.is_empty() { let _ = views.members.insert((tag, offset)) }
+}
+
 /// The field that variable `v` points to, `offset` bytes from its start.
 pub fn Printer.member(mut p: Printer, w: lift.World, v: u32, offset: u64, t: Type) -> Option<Expr> {
-    let field = match p.layouts.get_view(v.to_u64())? {
+    let (field, tag) = match p.layouts.get_view(v.to_u64())? {
         .Source(id) => {
             let r = w.debug.records.get_view(id)?
-            member_at(r, offset, t, p.member_base(r.name, v))
+            shown_member(r, offset, t, p.member_base(r.name, v), p.views.selected)?
         }
-        .Observed(r) => member_at(r, offset, t, p.member_base(r.name, v))
+        .Observed(r) => shown_member(r, offset, t, p.member_base(r.name, v), p.views.selected)?
     }
-    if field.is_some() { p.note_use(v) }
-    field
+    note_member(mut p.views, move tag, offset)
+    p.note_use(v)
+    .Some(field)
 }
 
 /// The record that variable `v` is declared as a pointer to. In a fragment, the name of one would mean nothing
@@ -517,23 +637,31 @@ priv fn aggregate_definitions(w: lift.World, at: u64, mut seen: Set<str>, mut it
     for r in agg.records { if seen.insert(r.name.clone()) { items.push((r.name.clone(), record_definition(r, ""))) } }
 }
 
-pub fn Printer.definitions(p: Printer, w: lift.World) -> Vec<(str, str)> {
+pub fn Printer.definitions(p: Printer, w: lift.World, mut views: RecordViews) -> Vec<(str, str)> {
     let items: Vec<(str, str)> = []
     if p.mode.is_exact() { return items }
     let seen: Set<str> = Set.new()
     if w.debug.functions.get_view(p.f.blocks[0].addr) is .Some(source) { related(w.debug, source, mut seen, mut items) }
     let pc = p.f.blocks[0].addr
     aggregate_definitions(w, pc, mut seen, mut items)
-    if w.record_at.get_cloned((pc, RETURN_PORT)) is .Some(id) { collect_record(w.debug, id, mut seen, mut items, 0) }
+    if w.record_at.get_cloned((pc, RETURN_PORT)) is .Some(id) { pointer_record(w.debug, id, mut views, mut seen, mut items) }
     for call in p.f.calls {
         if call.node == ir.NONE { continue }
         let .Direct(to) = call.callee else { continue }
         aggregate_definitions(w, to, mut seen, mut items)
-        if w.record_at.get_cloned((to, RETURN_PORT)) is .Some(id) { collect_record(w.debug, id, mut seen, mut items, 0) }
+        if w.record_at.get_cloned((to, RETURN_PORT)) is .Some(id) { pointer_record(w.debug, id, mut views, mut seen, mut items) }
+    }
+    // A postfix step on the pointer itself needs a complete element.
+    if views.selected {
+        for id in p.plan.steps.keys_view() {
+            let v = p.plan.variable[id].to_u64()
+            if p.layouts.get_view(v) is .Some(.Source(r)) { views.complete.insert(r) }
+            if p.layouts.get_view(v) is .Some(.Observed(r)) && seen.insert(r.name.clone()) { items.push((r.name.clone(), record_definition(r, ""))) }
+        }
     }
     for v in 0..p.names.len() {
-        if p.layouts.get_view(v) is .Some(.Source(id)) { collect_record(w.debug, id, mut seen, mut items, 0) }
-        if p.layouts.get_view(v) is .Some(.Observed(r)) && seen.insert(r.name.clone()) { items.push((r.name.clone(), record_definition(r, ""))) }
+        if p.layouts.get_view(v) is .Some(.Source(id)) { pointer_record(w.debug, id, mut views, mut seen, mut items) }
+        if p.layouts.get_view(v) is .Some(.Observed(r)) && seen.insert(r.name.clone()) { items.push((r.name.clone(), record_text(r, "", views))) }
     }
     items
 }
