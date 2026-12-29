@@ -6,8 +6,8 @@
 namespace lift
 
 /// A sum of one fixed address, `at`, and what is only known when the program runs, in block `block`. `more` is what else is added.
-/// `is_used` says that the block loads or stores something there, and `is_stored` that something is stored there anywhere.
-pub struct Sum { priv block: u32, pub at: u64, priv more: i64, priv parts: Vec<(u32, i64)>, priv addresses: u64, priv is_used: bool, priv is_stored: bool }
+/// `access` is the address node if the block loads or stores there, else `ir.NONE`. `is_stored` counts stores in any block.
+pub struct Sum { priv block: u32, pub at: u64, priv more: i64, priv parts: Vec<(u32, i64)>, priv addresses: u64, priv access: u32, priv is_stored: bool }
 
 /// No index is taken for larger than this, in either direction.
 priv const MOST_INDEX: i64 = 0x1_0000_0000
@@ -189,7 +189,7 @@ pub fn sums_in(f: ir.Func, live: Vec<bool>, base: ir.Op, leads: Vec<bool>, mut k
         let n = f.nodes[id]
         if n.op == base { let _ = kept.insert(n.imm); continue }
         if n.op != .Add && n.op != .Sub { for a in f.operands(id) { work.push((block, a)) }; continue }
-        let s = Sum { block, at: 0, more: 0, parts: [], addresses: 0, is_used: used.contains((block, id)), is_stored: stored.contains(id) }
+        let s = Sum { block, at: 0, more: 0, parts: [], addresses: 0, access: if used.contains((block, id)) { id } else { ir.NONE }, is_stored: stored.contains(id) }
         s.add(f, base, id, 1, 8)
         for (part, _) in s.parts { work.push((block, part)) }
         if s.addresses != 1 { continue }
@@ -219,7 +219,7 @@ priv fn Sum.lead(s: Sum, f: ir.Func, start: i64) -> Lead {
     let range = s.range(f)
     let least = if range is .Some((low, _)) { Option.Some(low) } else { s.least(f) }
     // An address that has a single value and is not used is what a loop left behind, which can be the end of an array of the function.
-    let is_left = !s.is_used && at < start && range is .Some((low, high)) && low == high
+    let is_left = s.access == ir.NONE && at < start && range is .Some((low, high)) && low == high
     if least is .Some(k) && at + k >= start && !is_left { return .Arguments }
     if range is .Some((_, high)) && at + high < start { return .Own }
     if s.goes_down(f) { .Down } else { .Up }
@@ -230,8 +230,37 @@ priv fn own_addresses(f: ir.Func, live: Vec<bool>, start: i64) -> Vec<u32> {
     [i.to_u32() for i in 0..f.nodes.len() if live[i] && f.nodes[i].op == .Frame && f.nodes[i].imm.to_i64() < start]
 }
 
+/// An unbounded index supplied in a register, sometimes by way of a spill without optimization.
+/// The address it counts from is below the registers that hold the start of a structure.
+priv fn register_index(c: abi.Convention, f: ir.Func, s: Sum) -> Option<u64> {
+    if s.access == ir.NONE || s.is_stored || s.parts.len() != 1 || s.parts[0].1 <= 0 || s.range(f).is_some() { return .None }
+    let id = s.parts[0].0
+    let n = f.node(f.spilled(id) ?? id)
+    if n.op == .Input && n.bits == c.word { c.int_index(n.imm) } else { .None }
+}
+
+priv fn index_spill(c: abi.Convention, f: ir.Func, users: Vec<Vec<u32>>, sums: Vec<Sum>) -> Option<(u32, u32)> {
+    if c.style != .Aapcs32 || sums.len() != 1 { return .None }
+    let s: view Sum = sums[0]
+    if s.at.to_i64() >= c.stack_start || s.parts.len() != 1 { return .None }
+    let (id, stride) = s.parts[0]
+    let index = f.nodes[id]
+    if index.op != .Load || index.bits != c.word { return .None }
+    let at = frame_offset(f, index.a)?
+    let k = register_index(c, f, s)?
+    // The spill can itself be an element, as in l[l[1] - 3]. Even after address wrap, all starts agree
+    // modulo the power of two dividing the stride. The whole spill must fit between successive reads.
+    let period = stride & -stride
+    let gap = at.wrapping_sub(s.at.to_i64()).wrapping_sub(s.more) & (period - 1)
+    if at == s.at.to_i64() || gap + c.bytes().to_i64() > period || users[s.access].is_empty() { return .None }
+    for u in users[s.access] {
+        if u == ir.NONE || f.nodes[u].op != .Load || f.nodes[u].bits.to_i64() > gap * 8 { return .None }
+    }
+    .Some((f.resolve(index.a), c.ints[k]))
+}
+
 /// Whether something can have written to the memory at `bases`, other than registers to give back.
-priv fn is_filled(c: abi.Convention, f: ir.Func, live: Vec<bool>, users: Vec<Vec<u32>>, move bases: Vec<u32>) -> bool {
+priv fn is_filled(c: abi.Convention, f: ir.Func, live: Vec<bool>, users: Vec<Vec<u32>>, move bases: Vec<u32>, spill: Option<(u32, u32)>) -> bool {
     let leads = led_by(f, users, move bases, true)
     for i in 0..live.len() { if live[i] && f.nodes[i].op == .Call && f.reads_any(i.to_u32(), leads) { return true } }
     for b in f.blocks {
@@ -239,6 +268,7 @@ priv fn is_filled(c: abi.Convention, f: ir.Func, live: Vec<bool>, users: Vec<Vec
             match s {
                 .Store { addr, value } => {
                     let v = f.node(value)
+                    if v.op == .Input && v.bits == c.word && spill == .Some((f.resolve(addr), v.imm.to_u32())) { continue }
                     if leads[f.resolve(value)] || (leads[f.resolve(addr)] && !(f.node(addr).op == .Frame && (is_kept(c, v) || is_return_address(c, v)))) { return true }
                 }
                 .Asm(_) => return true
@@ -271,7 +301,8 @@ pub fn find_sides(c: abi.Convention, f: ir.Func, live: Vec<bool>, top: i64, end:
     let users = f.users(live)
     let ways: Map<i64, Leads> = Map.new()
     let kept: Set<u64> = Set.new()
-    for s in sums_in(f, live, .Frame, led_by(f, users, [i.to_u32() for i in 0..f.nodes.len() if live[i] && f.nodes[i].op == .Frame]), mut kept) {
+    let sums = sums_in(f, live, .Frame, led_by(f, users, [i.to_u32() for i in 0..f.nodes.len() if live[i] && f.nodes[i].op == .Frame]), mut kept)
+    for s in sums {
         let at = s.at.to_i64()
         let way = ways.get_cloned(at) ?? Leads {}
         if s.parts.len() == 1 { way.is_single = true }
@@ -287,7 +318,7 @@ pub fn find_sides(c: abi.Convention, f: ir.Func, live: Vec<bool>, top: i64, end:
     // An array of its own has to come from somewhere, which can be the store through an index that goes down.
     let bases = own_addresses(f, live, c.stack_start)
     for i in 0..live.len() { if live[i] && f.nodes[i].op == .Frame && f.nodes[i].imm.to_i64() >= c.stack_start && ways.get_cloned(f.nodes[i].imm.to_i64()) is .Some(way) && !way.goes_up && !way.to_arguments { bases.push(i.to_u32()) } }
-    let has_arrays = is_filled(c, f, live, users, move bases)
+    let has_arrays = is_filled(c, f, live, users, move bases, if end == 0 { index_spill(c, f, users, sums) } else { .None })
     ways.for_each { at, way =>
         let is_shown = way.to_own != way.to_arguments
         // Going down from there takes at least one more argument below.
@@ -325,7 +356,7 @@ priv fn sums_up(c: abi.Convention, f: ir.Func) -> Vec<Sum> {
     let kept: Set<u64> = Set.new()
     let sums = sums_in(f, live, .Frame, leads, mut kept)
     if sums.is_empty() { return out }
-    let has_arrays = is_filled(c, f, live, users, own_addresses(f, live, start))
+    let has_arrays = is_filled(c, f, live, users, own_addresses(f, live, start), if start < c.stack_start { index_spill(c, f, users, sums) } else { .None })
     while (try sums.pop()).ok() is .Some(s) {
         let lead = s.lead(f, start)
         if lead == .Arguments || (lead != .Own && (!has_arrays || (lead == .Up && s.at.to_i64() >= 0 && s.parts.len() == 1))) { out.push(s) }
@@ -369,7 +400,7 @@ priv fn places_used(f: ir.Func, live: Vec<bool>) -> Vec<(u32, u32, u64)> {
 /// Where the `size` bytes at the address `addr` can end, if that is a sum whose index has a known range, all of it among the arguments in
 /// memory, which begin at `start`.
 priv fn end_in_arguments(f: ir.Func, block: u32, addr: u32, size: u64, start: i64) -> Option<i64> {
-    let s = Sum { block, at: 0, more: 0, parts: [], addresses: 0, is_used: true, is_stored: false }
+    let s = Sum { block, at: 0, more: 0, parts: [], addresses: 0, access: f.resolve(addr), is_stored: false }
     s.add(f, .Frame, addr, 1, 8)
     if s.addresses != 1 || s.parts.is_empty() { return .None }
     let (low, high) = s.range(f)?

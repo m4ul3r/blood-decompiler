@@ -59,6 +59,9 @@ KEEP int32_t word_beside(int32_t a, u32 k) { return beside((struct eight_words){
 KEEP int32_t last_place(struct eight_words s, int32_t x) { for (int i = 7; i >= 0; i--) if (s.w[i] == x) return i; return -1; }
 struct ten_words { int32_t w[10]; };
 KEEP int32_t nested(int32_t a, struct ten_words s) { u32 t = (u32)a; for (int q = 0; q < 3; q++) for (int i = q; i < 10; i++) t = t * 3 + (u32)s.w[i] * (u32)q; return (int32_t)t; }
+// The first element arrives in r2:r3 on 32-bit ARM. Nothing in the function says how many follow on the stack.
+struct wide_words { int64_t w[20]; };
+KEEP int32_t low_word(int32_t k, struct wide_words s) { return (int32_t)s.w[k - 3]; }
 
 // On i386 the address passed to gather could instead be that of a structure. The only
 // visible call supplies one extra word, but the caller in another file supplies four.
@@ -87,6 +90,14 @@ int32_t last_place(struct eight_words s, int32_t x), nested(int32_t a, struct te
 int32_t finds_place(int32_t a, u32 k) { struct eight_words s = { { a, 12, 3, 14, 5, 16, 7, 18 } }; return last_place(s, s.w[k % 8]); }
 //@ i32 runs_nested i32 i32
 int32_t runs_nested(int32_t a, int32_t b) { return nested(b, (struct ten_words){ { a, 12, 3, 14, 5, 16, 7, 18, 9, 20 } }); }
+struct wide_words { int64_t w[20]; };
+int32_t low_word(int32_t k, struct wide_words s);
+//@ i32 picks_low_word i32 u32
+int32_t picks_low_word(int32_t a, u32 k) {
+    struct wide_words s;
+    for (int i = 0; i < 20; i++) s.w[i] = ((int64_t)(i + 1) << 32) | ((u32)a + 97u * i);
+    return low_word((int32_t)(k % 20) + 3, s);
+}
 #ifdef __i386__
 //@only i386
 u32 relay(u32 n, u32 bias, ...);
