@@ -136,12 +136,15 @@ Record layouts travel with the evidence; a changed explanation need not rewrite 
 the high 56 bits of the target directly. No rendered function body is stored.
 After signature or variable edits the whole-image readable analysis can replay independent first-batch
 studies of x86-64 System V functions. Later batches, repeated studies and final lifts require the same
-initial declaration presence, ABI, entry locations and ordered roots. The eight runs used last can be
+initial declaration presence, ABI, entry locations and ordered roots. Up to eight runs, those used last, can be
 repeated, including on undo. They share each result that several of them left, which is nearly all of them if only
 one prototype differs. A run keeps the results of its largest functions, which take the most time for each stored
-byte, up to the size of the image (at least 128 KiB, at most 8 MiB). The rest is computed again.
+byte, up to the size of the image (at least 128 KiB, at most 8 MiB). The rest is computed again. All runs together
+get twice that, so fewer of them stay if the prototype of a large function differs.
 The scheduler still applies reports in order, and missing or damaged records are recomputed. `reanalyze`
 does not read previous studies. Old inferred signatures are never used as input declarations.
+Queries share a lock beside the index, and whoever changes it has that alone. An index that cannot be read is deleted
+and made again. If it cannot be used at all, the answer comes from memory.
 Stack bindings and argument edits without a user prototype affect only their owner's projection.
 Other declaration edits recheck connected components. If caller visibility, writable
 slots or control-flow assumptions change, or separately analyzed split ranges can hide connections,

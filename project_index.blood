@@ -314,9 +314,18 @@ priv fn run_index(mut db: bsqlite.Database, request: Options, move input: Projec
     query_index(mut db, request, input.state, mut out)?
 }
 
-/// Warm queries share a reader snapshot and never acquire a writer lease.
-/// A miss is checked again under the writer lock in case another worker won.
+/// Warm queries share the lock. Whoever changes the index has it alone, from the first change to the last, so that
+/// neither can get in the way of the other. A miss is checked again there in case another worker won.
 priv fn cached_index(path: str, context: str, request: Options, state: ProjectState, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+    if (try std.sys.Fs.lock_path(path, .Shared)).ok() is .Some(lock) {
+        defer std.sys.Fs.Lock.release(move lock)
+        return read_index(path, context, request, state, mut out)?
+    }
+    // Where nobody can write, nobody changes it either.
+    read_index(path, context, request, state, mut out)?
+}
+
+priv fn read_index(path: str, context: str, request: Options, state: ProjectState, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
     let .Ok(db) = try bsqlite.Database.open(path) else { return false }
     defer bsqlite.Database.close(move db)
     let start = out.len()
@@ -338,34 +347,67 @@ priv fn cached_index(path: str, context: str, request: Options, state: ProjectSt
     }
 }
 
+@derive(Copy, Eq)
+priv enum IndexUse { Answered, Damaged, Unavailable }
+
+/// Brings the index at `path` up to date and answers from it. The caller has the lock.
+priv fn refresh_index(path: str, request: Options, move input: ProjectInput, context: str, scope: [u8; 32], mut out: std.bytes.Bytes, trouble: Trouble) -> IndexUse needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { Exit } {
+    let start = out.len()
+    try {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        run_index(mut db, request, move input, context, .Some(scope), mut out, trouble)?
+        IndexUse.Answered
+    } catch {
+        Exit { code } => fail Exit { code }
+        // Another program reads it, or there is no space for it.
+        bsqlite.Error.Busy | bsqlite.Error.Io | bsqlite.Error.Full | bsqlite.Error.ResourceLimit => { out.truncate(start); .Unavailable }
+        e => {
+            out.truncate(start)
+            std.sys.Stdio.eprintln("bloodcomp: cannot use analysis index $path: $e")
+            .Damaged
+        }
+    }
+}
+
+/// Answers from the index on disk. The project is read again for each attempt, because the name of a
+/// state has to belong to the edits that the index is made from. A damaged index goes.
+priv fn saved_index_command(request: Options, mut out: std.bytes.Bytes, trouble: Trouble) -> IndexUse needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { Exit, bsqlite.Error } {
+    let input = open_project(request.file, true, request.image)?
+    let .Some(cache) = AnalysisCache.open(input.bytes) else { return .Unavailable }
+    let hash = input_context(cache, input.debug, input.state.image)
+    hash.update("index:$INDEX_VERSION:whole:readable")
+    let path = std.path.join(cache.dir, "${std.enc.hex_32(hash.finish())}.index")
+    let scope = hash
+    for edit in input.state.edits {
+        if is_annotation(edit.kind) { continue }
+        hash_choice(mut hash, edit)
+        if edit.kind != "signature" && edit.kind != "variable" { hash_choice(mut scope, edit) }
+    }
+    let context = std.enc.hex_32(hash.finish())
+    if request.action != "reanalyze" && cached_index(path, context, request, input.state, mut out)? { return .Answered }
+    let .Ok(lock) = try std.sys.Fs.lock_path(path) else { return .Unavailable }
+    defer std.sys.Fs.Lock.release(move lock)
+    let how = refresh_index(path, request, move input, context, scope.finish(), mut out, trouble)?
+    if how == .Damaged { for suffix in ["", "-journal", "-wal", "-shm"] { let _ = (try std.sys.Fs.remove("$path$suffix")).ok() } }
+    how
+}
+
 priv fn indexed_command(request: Options, mut out: std.bytes.Bytes, trouble: Trouble) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, Exit } {
+    if request.uses_cache && trouble.failed.is_empty() {
+        // It is only a cache, so it starts again if it cannot be read, once. What is wrong with the project itself shows below.
+        for _ in 0..2 {
+            let how = saved_index_command(request, mut out, trouble)?
+            if how == .Answered { return }
+            if how == .Unavailable { break }
+        }
+    }
     let input = open_project(request.file, true, request.image)?
     if !trouble.failed.is_empty() {
         let failed = trouble.failed.keys()
         failed.sort()
         for pc in failed {
             if trouble.failed.get_view(pc) is .Some(reason) { std.sys.Stdio.eprintln("bloodcomp: incomplete analysis at 0x${elf.hex(pc)}: $reason; index not saved") }
-        }
-    }
-    if request.uses_cache && trouble.failed.is_empty() && AnalysisCache.open(input.bytes) is .Some(cache) {
-        let hash = input_context(cache, input.debug, input.state.image)
-        hash.update("index:$INDEX_VERSION:whole:readable")
-        let path = std.path.join(cache.dir, "${std.enc.hex_32(hash.finish())}.index")
-        let scope = hash
-        for edit in input.state.edits {
-            if is_annotation(edit.kind) { continue }
-            hash_choice(mut hash, edit)
-            if edit.kind != "signature" && edit.kind != "variable" { hash_choice(mut scope, edit) }
-        }
-        let context = std.enc.hex_32(hash.finish())
-        if request.action != "reanalyze" && cached_index(path, context, request, input.state, mut out)? { return }
-        if (try std.sys.Fs.lock_path(path)).ok() is .Some(lock) {
-            defer std.sys.Fs.Lock.release(move lock)
-            if (try bsqlite.Database.open_rw(path)).ok() is .Some(db) {
-                defer bsqlite.Database.close(move db)
-                run_index(mut db, request, move input, context, .Some(scope.finish()), mut out, trouble)?
-                return
-            }
         }
     }
     let db = bsqlite.Database.open_memory_rw()?
