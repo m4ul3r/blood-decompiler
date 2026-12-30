@@ -134,6 +134,12 @@ pub fn Lifter.only_target(l: Lifter, w: World, call: ir.Call, value: u32, k: u64
     k + 1 >= (w.given.get_cloned(addr) ?? 0) && ((w.prepared_words.get_cloned(addr) ?? 0) >> (k + 1)) == 0
 }
 
+/// A saved copy can still be the target after a call has overwritten the
+/// original argument register. Only a stop at that register shows it is still there.
+priv fn stopped_at_input(c: abi.Convention, f: ir.Func, call: ir.Call) -> bool {
+    call.target_word.to_u64() == call.args.len() && call.callee is .Pointer(target) && is_untouched(c, f, target, call.args.len())
+}
+
 /// Whether the code has set one of the registers for arguments from number `from` on for the next call. Then those before it are arguments, too.
 pub fn Lifter.sets_more(l: Lifter, from: u64) -> bool {
     for k in from..l.convention.int_count { if l.unread[l.convention.ints[k]] { return true } }
@@ -1203,7 +1209,8 @@ priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond
         // Calls leave something in `rdx`. In any other register, the code has put it there.
         let is_left = n.op == .CallExtra && c.is_high(index) && !unread[c.high] && !w.returns_pair(l.f, n)
         let is_beside = !unread[c.ints[index]] && (w.is_beside_number(l.f, n) || (n.op == .Call && number_of == .Some(n.imm)))
-        if n.op == .Undef || is_left || is_target || is_beside { break }
+        if n.op == .Undef || is_left || is_beside { break }
+        if is_target { call.target_word = index.to_u32(); break }
         call.args.push(value)
         if unread[c.ints[index]] { call.certain = call.args.len() } else if n.op == .Frame {
             let at = n.imm.to_i64()
@@ -2022,11 +2029,33 @@ priv fn note_held_singles(w: World, f: ir.Func, mut problems: Vec<diagnostic.Pro
     }
 }
 
+priv fn missing_word(at: u64, k: u64, is_known: bool, may_forward: bool) -> diagnostic.Problem {
+    let why = if is_known { "it has what the first function in this place takes, and another one can come later" } else { "nothing shows what the callee takes" }
+    let stack = if may_forward { "; incoming stack arguments may also pass through unchanged" } else { "" }
+    diagnostic.at(.Arguments, at, "the call at 0x${elf.hex(at)} may pass more: $why, and a possible parameter ${k + 1} of this function is still in its register$stack")
+}
+
+/// Caller evidence can arrive after the callback was lifted. Only warn about
+/// a word that was still in its argument register at the actual call.
+priv fn note_held_words(w: World, f: ir.Func, mut problems: Vec<diagnostic.Problem>) {
+    let .Some(prepared) = w.prepared_words.get_cloned(f.blocks[0].addr) else { return }
+    for call in f.calls {
+        if call.node == ir.NONE || !(call.callee is .Pointer(_)) { continue }
+        let next = call.place_of(call.args.len())
+        if next >= w.convention.int_count { continue }
+        let blocked = stopped_at_input(w.convention, f, call)
+        if !blocked && (call.kept_words >> next) & 1 == 0 { continue }
+        if prepared >> (if blocked { next + 1 } else { next }) == 0 { continue }
+        problems.push(missing_word(call.addr, next, w.starts_with(f, call.callee).is_some(), false))
+    }
+}
+
 /// The same callback field may take (value) or (context, value). These
 /// instructions can also call a longer prototype. Diagnose the particular
 /// sites, without changing the arguments or spreading a guess to other uses
 /// of this pointer. `certain` on a call can already include the other arm.
 priv fn note_callback_arity(w: World, f: ir.Func, mut problems: Vec<diagnostic.Problem>) {
+    if !w.mode.is_exact() { note_held_words(w, f, mut problems) }
     if w.convention.style != .SystemV { return }
     if !w.mode.is_exact() { note_held_singles(w, f, mut problems) }
     if f.calls.len() < 2 { return }
@@ -2329,6 +2358,11 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
     let is_stale = false
     for c in 0..f.calls.len() {
         if !w.mode.is_exact() {
+            if hands_on_held(w.convention) {
+                for k in 0..f.calls[c].registers.len() {
+                    if is_untouched(w.convention, f, f.calls[c].registers[k], k) { f.calls[c].kept_words |= 1u64 << k }
+                }
+            }
             for k in 0..std.num.min(f.calls[c].registers.len(), f.calls[c].args.len()) {
                 if is_untouched(w.convention, f, f.calls[c].args[k], k) { out.trusted = true; break }
             }
@@ -2542,8 +2576,8 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
     let waits_for_callers = !w.mode.is_exact() && w.convention.style == .Aapcs64 &&
         !w.has_callers(addr) && !w.declared.contains(addr) && !opened
     // A short caller can leave a register clobbered even though a longer one
-    // sets it for a different callback. Keep the prefix in a unit, or warn a reader.
-    let prepared = w.prepared_words.get_cloned(addr) ?? 0
+    // sets it for a different callback. When reading, `note_held_words` handles that later.
+    let prepared = if w.mode.is_exact() { w.prepared_words.get_cloned(addr) ?? 0 } else { 0 }
     let at: u64 = 0
     for c in 0..f.calls.len() {
         let passes_all = at < guesses.len() && guesses[at].0 == c && w.passes_all(f, g, f.calls[c], is_jump)
@@ -2569,7 +2603,7 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
             // Unknown imports don't prove that all the caller's registers hold arguments.
             let place = f.calls[c].place_of(k)
             let supplied = callback && (prepared >> place) != 0
-            let is_doubtful = !live[input] && !(w.mode.is_exact() && supplied) && (place >= given || (!w.mode.is_exact() && f.calls[c].certain > 0 && !w.given.contains(addr) && is_outside))
+            let is_doubtful = !live[input] && !supplied && (place >= given || (!w.mode.is_exact() && f.calls[c].certain > 0 && !w.given.contains(addr) && is_outside))
             let may_pass = passes_all && place < limit && place < found
             if place >= possible { may_pass = false }
             if is_doubtful && may_pass && !opened { out.holds_back = true; out.dropped = true; continue }
@@ -2577,18 +2611,13 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
                 // A reader needs to know even when the code does more than jump through the pointer.
                 let is_open = (!w.mode.is_exact() && (callback || (is_jump && f.calls.len() == 1 && is_import)))
                     || (is_jump && f.calls.len() == 1 && f.calls[c].callee is .Pointer(target) && !f.needs_argument(w.convention, target))
-                if is_open && (place < limit || supplied) { out.unseen.push((f.calls[c].addr, place, w.starts_with(f, f.calls[c].callee).is_some())) }
+                if is_open && place < limit { out.unseen.push((f.calls[c].addr, place, w.starts_with(f, f.calls[c].callee).is_some())) }
+                else if !w.mode.is_exact() && callback { f.calls[c].kept_words |= 1u64 << place }
                 out.dropped = true
                 continue
             }
             if !live[input] { out.trusted = true }
             f.calls[c].args.push(f.resolve(arg))
-        }
-        // A target register can end argument collection before there is even a guess to drop.
-        let next = f.calls[c].args.len()
-        if !w.mode.is_exact() && prepared != 0 && f.calls[c].callee is .Pointer(target)
-            && is_untouched(w.convention, f, target, next) && (prepared >> (next + 1)) != 0 {
-            out.unseen.push((f.calls[c].addr, next, false))
         }
         // The registers for numbers say nothing by themselves. Only callers and what a function takes show that it gets none.
         // Of what the file has for others, those callers are unknown. Without one at all, it is a part of a table, and these rarely get any.
