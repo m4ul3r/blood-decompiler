@@ -16,29 +16,16 @@ priv fn place_of(addr: u64) -> u16 { (addr & 0xfff).to_u16() }
 @derive(bind.Pack)
 priv struct Group { page: u64, said: Vec<(u64, Vec<u8>)> }
 
-priv fn open_group(cell: bsqlite.OwnedVal, page: u64) -> Vec<(u64, Vec<u8>)> fails { bsqlite.Error } {
-    let .Some(frame) = cell.as_blob() else { fail bsqlite.Error.Corrupt }
+priv fn open_group(frame: [u8], page: u64) -> Vec<(u64, Vec<u8>)> fails { bsqlite.Error } {
     let group: Group = unpack_record(open_frame(frame)?)?
     if group.page != page { fail bsqlite.Error.Corrupt }
     move group.said
 }
 
-/// The groups of `pages`, empty where there is none.
-priv fn groups_at(mut db: bsqlite.Database, table: str, pages: [u64]) -> Vec<Vec<(u64, Vec<u8>)>> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let out: Vec<Vec<(u64, Vec<u8>)>> = Vec.with_capacity(pages.len())
-    let st = db.prepare("SELECT body FROM $table WHERE page=?")?
-    defer finish_rows(move st, mut db)?
-    for page in pages {
-        st.bind(1, page_key(page))?
-        out.push(if st.step(mut db)? == .Row { open_group(st.column(0)?, page)? } else { [] })
-        st.reset(mut db)?
-    }
-    out
-}
-
 priv fn group_at(mut db: bsqlite.Database, table: str, addr: u64) -> Vec<(u64, Vec<u8>)> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let found = groups_at(mut db, table, [page_of(addr)])?
-    std.mem.take(mut found[0])
+    let turns = [Turn { page: page_of(addr) }]
+    read_frames(mut db, table, mut turns)?
+    if turns[0].old.is_empty() { [] } else { open_group(turns[0].old, page_of(addr))? }
 }
 
 /// What the function at `owner` says on its own page.
@@ -66,30 +53,33 @@ priv fn say(mut g: Regroup, page: u64, owner: u64, said: [u8]) {
     let _ = g.pages.insert(page)
 }
 
+/// The group of one page as it was, and which entries of `Regroup.added` come to it.
+priv struct Turn { page: u64, old: Vec<u8> = [], first: u64 = 0, end: u64 = 0 }
+
 /// Writes the changes, and returns what the owners in `gone` had said.
-priv fn write_groups(mut g: Regroup, mut db: bsqlite.Database, mut scratch: std.compress.deflate.CompressScratch) -> Vec<(u64, Vec<u8>)> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let old: Vec<(u64, Vec<u8>)> = []
-    if g.pages.is_empty() { return old }
+priv fn write_groups(mut g: Regroup, mut db: bsqlite.Database) -> Vec<(u64, Vec<u8>)> needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    if g.pages.is_empty() { return [] }
     g.added.sort()
     let pages = g.pages.items()
     pages.sort()
+    let turns: Vec<Turn> = Vec.with_capacity(pages.len())
+    let next: u64 = 0
+    for page in pages {
+        let first = next
+        while next < g.added.len() && g.added[next].0 == page { next += 1 }
+        turns.push(Turn { page, first, end: next })
+    }
+    read_frames(mut db, g.table, mut turns)?
+    let all: view Regroup = g
+    let old: Vec<(u64, Vec<u8>)> = []
     let rows: Vec<(u64, Vec<u8>)> = Vec.with_capacity(pages.len())
     let empty: Vec<u64> = []
-    let next: u64 = 0
     let k: u64 = 0
-    for group in move groups_at(mut db, g.table, pages)? {
-        let page = pages[k]
+    for turned in move std.tasks.par_map_dynamic(turns.view_of(), 1, { turn => try all.regroup(turn) }) {
+        let (gone, frame) = move turned?
+        old.append_move(move gone)
+        if frame.is_empty() { empty.push(pages[k]) } else { rows.push((pages[k], frame)) }
         k += 1
-        let said: Vec<(u64, Vec<u8>)> = []
-        for (owner, bytes) in move group { if g.gone.contains(owner) { old.push((owner, bytes)) } else { said.push((owner, bytes)) } }
-        while next < g.added.len() && g.added[next].0 == page {
-            let (_, owner, start, end) = g.added[next]
-            said.push((owner, g.bytes.view_of()[start..end].to_vec()))
-            next += 1
-        }
-        if said.is_empty() { empty.push(page); continue }
-        said.sort_by { (a: (u64, Vec<u8>), b: (u64, Vec<u8>)) -> Ordering => a.0.cmp(b.0) }
-        rows.push((page, frame(wire(Group { page, said }), mut scratch)))
     }
     write_rows(mut db, "DELETE FROM ${g.table} WHERE page=?", empty, { mut st, page => st.bind(1, page_key(page))? })?
     write_rows(mut db, "INSERT OR REPLACE INTO ${g.table} VALUES (?,?)", rows, { mut st, row =>
@@ -103,6 +93,34 @@ priv fn write_groups(mut g: Regroup, mut db: bsqlite.Database, mut scratch: std.
     old
 }
 
+priv fn read_frames(mut db: bsqlite.Database, table: str, mut turns: [Turn]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare("SELECT body FROM $table WHERE page=?")?
+    defer finish_rows(move st, mut db)?
+    for turn in mut turns {
+        st.bind(1, page_key(turn.page))?
+        if st.step(mut db)? == .Row {
+            let cell = st.column(0)?
+            let .Some(frame) = cell.as_blob() else { fail bsqlite.Error.Corrupt }
+            if frame.is_empty() { fail bsqlite.Error.Corrupt }
+            turn.old = frame.to_vec()
+        }
+        st.reset(mut db)?
+    }
+}
+
+/// What those who go had said about the page of `turn`, and its new group. That is empty if nobody says anything any more.
+priv fn Regroup.regroup(g: Regroup, turn: Turn) -> (Vec<(u64, Vec<u8>)>, Vec<u8>) fails { bsqlite.Error } {
+    let old: Vec<(u64, Vec<u8>)> = []
+    let said: Vec<(u64, Vec<u8>)> = []
+    if !turn.old.is_empty() {
+        for (owner, bytes) in move open_group(turn.old, turn.page)? { if g.gone.contains(owner) { old.push((owner, bytes)) } else { said.push((owner, bytes)) } }
+    }
+    for k in turn.first..turn.end { let (_, owner, start, end) = g.added[k]; said.push((owner, g.bytes.view_of()[start..end].to_vec())) }
+    if said.is_empty() { return (old, []) }
+    said.sort_by { (a: (u64, Vec<u8>), b: (u64, Vec<u8>)) -> Ordering => a.0.cmp(b.0) }
+    (old, frame(wire(Group { page: turn.page, said })))
+}
+
 priv struct IndexGroups {
     graphs: Regroup = Regroup { table: "graphs" }
     evidence: Regroup = Regroup { table: "evidence" }
@@ -110,12 +128,14 @@ priv struct IndexGroups {
     refs: Regroup = Regroup { table: "xrefs" }
     uses: Regroup = Regroup { table: "dependents" }
     bases: Regroup = Regroup { table: "bases" }
-    scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
 }
 
+/// What the graph of a function says on its own page, and on each page where it has code, or that it depends on or refers to.
+priv struct GraphEntries { code: Vec<u8>, ranges: Vec<(u64, Vec<u8>)> = [], uses: Vec<(u64, Vec<u8>)> = [], refs: Vec<(u64, Vec<u8>)> = [] }
+
 /// `packed` is `code`, as it is stored. Both `code.uses` and `refs` are sorted by their targets.
-priv fn add_graph(mut g: IndexGroups, owner: u64, packed: [u8], code: IndexedCode, refs: Vec<IndexRef>) {
-    say(mut g.graphs, page_of(owner), owner, packed)
+priv fn graph_entries(owner: u64, move packed: Vec<u8>, code: IndexedCode, refs: Vec<IndexRef>) -> GraphEntries {
+    let out = GraphEntries { code: packed }
     let on: Vec<(u64, i64, u64)> = []
     for (first, more) in code.ranges { for page in pages_in(owner, first, more) { on.push((page, first, more)) } }
     on.sort()
@@ -124,7 +144,7 @@ priv fn add_graph(mut g: IndexGroups, owner: u64, packed: [u8], code: IndexedCod
         let page = on[at].0
         let ranges: Vec<(i64, u64)> = []
         while at < on.len() && on[at].0 == page { ranges.push((on[at].1, on[at].2)); at += 1 }
-        say(mut g.ranges, page, owner, wire(ranges))
+        out.ranges.push((page, wire(ranges)))
     }
     at = 0
     let uses = undo_steps(code.uses)
@@ -132,7 +152,7 @@ priv fn add_graph(mut g: IndexGroups, owner: u64, packed: [u8], code: IndexedCod
         let page = page_of(uses[at])
         let places: Vec<u16> = []
         while at < uses.len() && page_of(uses[at]) == page { places.push(place_of(uses[at])); at += 1 }
-        say(mut g.uses, page, owner, wire(places))
+        out.uses.push((page, wire(places)))
     }
     at = 0
     while at < refs.len() {
@@ -142,8 +162,16 @@ priv fn add_graph(mut g: IndexGroups, owner: u64, packed: [u8], code: IndexedCod
             places.push((place_of(refs[at].target), refs[at].kind, refs[at].site.wrapping_sub(owner).to_i64()))
             at += 1
         }
-        say(mut g.refs, page, owner, wire(places))
+        out.refs.push((page, wire(places)))
     }
+    out
+}
+
+priv fn add_graph(mut g: IndexGroups, owner: u64, entries: GraphEntries) {
+    say(mut g.graphs, page_of(owner), owner, entries.code)
+    for (page, said) in entries.ranges { say(mut g.ranges, page, owner, said) }
+    for (page, said) in entries.uses { say(mut g.uses, page, owner, said) }
+    for (page, said) in entries.refs { say(mut g.refs, page, owner, said) }
 }
 
 /// What the graph of `owner` says gets replaced.
@@ -153,10 +181,10 @@ priv fn drop_graph(mut g: IndexGroups, owner: u64) {
 }
 
 /// Writes what the functions of a batch say about themselves. Only their old graphs show where else they had entries.
-priv fn write_batch(mut g: IndexGroups, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = write_groups(mut g.evidence, mut db, mut g.scratch)?
-    let _ = write_groups(mut g.bases, mut db, mut g.scratch)?
-    for (owner, said) in move write_groups(mut g.graphs, mut db, mut g.scratch)? {
+priv fn write_batch(mut g: IndexGroups, mut db: bsqlite.Database) needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let _ = write_groups(mut g.evidence, mut db)?
+    let _ = write_groups(mut g.bases, mut db)?
+    for (owner, said) in move write_groups(mut g.graphs, mut db)? {
         let old: IndexedCode = unpack_record(said)?
         for (first, more) in old.ranges { for page in pages_in(owner, first, more) { g.ranges.pages.insert(page) } }
         for to in undo_steps(old.uses) { g.uses.pages.insert(page_of(to)) }
@@ -167,10 +195,10 @@ priv fn write_batch(mut g: IndexGroups, mut db: bsqlite.Database) needs { std.sy
     }
 }
 
-priv fn finish_groups(mut g: IndexGroups, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = write_groups(mut g.ranges, mut db, mut g.scratch)?
-    let _ = write_groups(mut g.refs, mut db, mut g.scratch)?
-    let _ = write_groups(mut g.uses, mut db, mut g.scratch)?
+priv fn finish_groups(mut g: IndexGroups, mut db: bsqlite.Database) needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let _ = write_groups(mut g.ranges, mut db)?
+    let _ = write_groups(mut g.refs, mut db)?
+    let _ = write_groups(mut g.uses, mut db)?
 }
 
 /// The pages of a range that starts `first` bytes after `owner`, and has `more` bytes after the first one.

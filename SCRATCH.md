@@ -1497,6 +1497,6 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On 32-bit machines, `table[k - 1000]` without any test of `k` counts in a unit from what is 4,000 bytes in front of the table. If
   that is another variable, there is no note.
 - An edit to a project still runs everything that goes over the whole program at once: the rounds of the scheduler without the
-  analyses, `World.find_quiet` and `emit.prototypes`. That is most of the time for a large program, and nearly all of it runs on one
-  core. An edit can also have a wide effect. With a prototype for `lua_gettop`, one field of a record that most of Lua shares gets
+  analyses, `World.find_mentions`, and what connects functions in `emit.prototypes`. For a large program, that is about half of the
+  time, mostly on one core. An edit can also have a wide effect. With a prototype for `lua_gettop`, one field of a record that most of Lua shares gets
   another type, so 419 of 646 functions show something else and are printed again.
