@@ -646,8 +646,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   supply its high word without a move. Registers inherited from program startup can only hold three words and
   no floating-point numbers; `main` can still prepare more arguments itself. A word supplied on one path
   through a wrapper survives a shorter call on another path, even behind a changed argument. In `unit`
-  the short call has `UNDEFINED` where startup supplied nothing. Reading reports a possible omission
-  instead. `unit` also hands on words at a call of a function of another file without a prototype, if there is no
+  the short call has `UNDEFINED` where startup supplied nothing. Every copy of one such input
+  still has the same value. Reading reports a possible omission instead. `unit` also hands on
+  words at a call of a function of another file without a prototype, if there is no
   other call. Reading has a note for the latter, again only where the function does nothing else: in libssl, 15 of
   those 28 calls did lose an argument, but
   only 2 of 199 others. Counting what a caller has set in another block as an argument was tried, too, and cost 93 clean
