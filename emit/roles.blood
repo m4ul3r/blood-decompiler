@@ -7,6 +7,149 @@ namespace emit
 @derive(Copy, Eq)
 pub enum Role { Unknown, Index, Pointer }
 
+/// In a plain listing the same parameter can be read from a saved copy
+/// several times. Only a single source identifies the same object.
+priv fn field_place(f: ir.Func, addr: u32) -> Option<(u32, i64)> {
+    let (base, at) = fixed_place(f, addr)?
+    if f.is_plain && f.nodes[base].op == .Load {
+        let local = local_at(f, f.nodes[base].a)
+        if local != ir.NONE {
+            let args: view Vec<u32> = f.phis[f.nodes[local].imm].args
+            if args.len() != 1 { return .None }
+            base = f.resolve(args[0])
+        }
+    }
+    if at < 0 || !may_lead(f, base) { return .None }
+    .Some((base, at))
+}
+
+/// A word of one particular object. A displacement in another object is unrelated.
+priv fn word_field(f: ir.Func, id: u32) -> Option<(u32, i64)> {
+    let n = f.node(id)
+    if n.op != .Load || n.bits != f.word { return .None }
+    field_place(f, n.a)
+}
+
+/// A size argument can include space for another element, or scale a count.
+priv fn size_field(f: ir.Func, id: u32) -> Option<(u32, i64)> {
+    let n = f.node(id)
+    if (n.op == .Add || n.op == .Mul || n.op == .Shl) && f.as_const(n.b).is_some() { word_field(f, n.a) } else { word_field(f, id) }
+}
+
+/// Both arms of the byte address must identify one field each. The data pointer
+/// may also be the new storage returned by a call, instead of the old field.
+priv fn byte_side(f: ir.Func, id: u32, pointers: Set<u32>, addresses: Set<(u32, i64)>) -> Option<(u32, i64)> {
+    let field = Option<(u32, i64)>.None
+    let replaced = false
+    for from in origins(f, id) {
+        if pointers.contains(from) { replaced = true; continue }
+        let key = word_field(f, from)?
+        if field is .Some(old) && old != key { return .None }
+        field = .Some(key)
+    }
+    if replaced && !addresses.contains(field?) { return .None }
+    field
+}
+
+/// With a different base and no independent pointer evidence, this may be
+/// the cursor in cursor[index], not the index in data[length].
+priv fn ambiguous_index(f: ir.Func, addr: u32, counts: Set<(u32, i64)>, pointers: Set<u32>, addresses: Set<(u32, i64)>, mut unclear: Set<(u32, i64)>) {
+    let sum = f.node(addr)
+    if sum.op != .Add || f.as_const(sum.b).is_some() { return }
+    for (side, other) in [(sum.a, sum.b), (sum.b, sum.a)] {
+        let .Some(key) = word_field(f, side) else { continue }
+        if !counts.contains(key) { continue }
+        if !(byte_side(f, other, pointers, addresses) is .Some(base) && addresses.contains(base) && !counts.contains(base)) { unclear.insert(key) }
+    }
+}
+
+/// Only a typed size argument AND an independently based byte access distinguish
+/// a count from a cursor. A pointer use of the same word defeats the inference.
+priv fn counted_fields(w: lift.World, f: ir.Func, live: [bool]) -> Map<(u32, i64), Sort> {
+    let out: Map<(u32, i64), Sort> = Map.new()
+    if w.mode != .Readable || f.calls.is_empty() { return out }
+    let sizes: Map<u32, u32> = Map.new()
+    let pointers: Set<u32> = Set.new()
+    let counts: Set<(u32, i64)> = Set.new()
+    let addresses: Set<(u32, i64)> = Set.new()
+    for c in f.calls {
+        let .Direct(to) = c.callee else { continue }
+        if c.node == ir.NONE || (!live.is_empty() && !live[c.node]) || w.image.extern_at(to) is .None { continue }
+        let .Some(sig) = w.signature(to) else { continue }
+        if sig.result == .Pointer || sig.result == .Text { pointers.insert(f.resolve(c.node)) }
+        let pos: u64 = 0
+        for arg in c.args {
+            let .Some(k) = next_word(.Some(sig), [], mut pos) else { break }
+            if arg == ir.NONE || w.convention.bits(k) != f.word { continue }
+            if k == .Uint || k == .Ulong {
+                if size_field(f, arg) is .Some(key) {
+                    sizes.insert(f.resolve(arg), key.0)
+                    counts.insert(key)
+                }
+                // In unoptimized output the size can have a stack slot.
+                // Its synthetic phi has each value stored to that slot.
+                if f.is_plain && f.node(arg).op == .Load {
+                    let local = local_at(f, f.node(arg).a)
+                    if local != ir.NONE {
+                        for from in origins(f, local) { if size_field(f, from) is .Some(key) { counts.insert(key) } }
+                    }
+                }
+            } else if k == .Pointer || k == .Text {
+                for from in origins(f, arg) {
+                    if fixed_place(f, from) is .Some((base, _)) && word_field(f, base) is .Some(key) { addresses.insert(key) }
+                }
+            }
+        }
+    }
+    if counts.is_empty() || addresses.is_empty() { return out }
+    let numeric_stores: Set<(u32, i64)> = Set.new()
+    let unclear: Set<(u32, i64)> = Set.new()
+    // Optimizers may use one of two equal fields for the growth calculation.
+    // The size stored back on every incoming path says what the other holds.
+    for b in f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            let .Some(key) = field_place(f, addr) else {
+                ambiguous_index(f, addr, counts, pointers, addresses, mut unclear)
+                continue
+            }
+            if word_field(f, key.0) is .Some(at) { addresses.insert(at) }
+            if f.node(value).bits != f.word { continue }
+            let from = origins(f, value)
+            if !from.is_empty() && for x in from { if sizes.get_cloned(x) != .Some(key.0) { break false } } else { true } { counts.insert(key) }
+            for x in from {
+                if pointers.contains(x) || f.nodes[x].op == .Address || f.nodes[x].op == .Frame { addresses.insert(key) }
+                else if fixed_place(f, x) is .Some((base, _)) && (f.nodes[base].op == .Input || word_field(f, base) is .Some(src) && addresses.contains(src)) { unclear.insert(key) }
+                else if is_number(w, f, x) { numeric_stores.insert(key) }
+            }
+        }
+    }
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if n.op != .Load || (!live.is_empty() && !live[i]) || f.forward[i] != i.to_u32() { continue }
+        if fixed_place(f, n.a) is .Some((base, _)) && word_field(f, base) is .Some(key) { addresses.insert(key) }
+        ambiguous_index(f, n.a, counts, pointers, addresses, mut unclear)
+    }
+    let owners: Set<u32> = Set.new()
+    for b in f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            let sum = f.node(addr)
+            if f.node(value).bits != 8 || sum.op != .Add || f.as_const(sum.b).is_some() { continue }
+            let .Some(left) = byte_side(f, sum.a, pointers, addresses) else { continue }
+            let .Some(right) = byte_side(f, sum.b, pointers, addresses) else { continue }
+            if left.0 != right.0 || unclear.contains(left) || unclear.contains(right) { continue }
+            for (base, index) in [(left, right), (right, left)] {
+                if !addresses.contains(base) || counts.contains(base) || numeric_stores.contains(base) || !counts.contains(index) || addresses.contains(index) { continue }
+                out.insert(base, .Text)
+                owners.insert(base.0)
+            }
+        }
+    }
+    for key in counts.items_view() { if owners.contains(key.0) && !addresses.contains(key) && !unclear.contains(key) { out.insert(key, .Uint) } }
+    out
+}
+
 /// The roles of what library functions return. A length that is taken for the address of its own string
 /// makes C compilers drop what is stored there.
 pub fn library_roles(w: lift.World, f: ir.Func) -> Map<u32, Role> {
@@ -21,10 +164,21 @@ pub fn library_roles(w: lift.World, f: ir.Func) -> Map<u32, Role> {
             _ => ()
         }
     }
+    // This function has already been compacted. Seed the loads before choosing
+    // a base for unscaled sums, including reloads on another arm of a phi.
+    let fields = counted_fields(w, f, [])
+    if !fields.is_empty() {
+        for i in 0..f.nodes.len() {
+            if f.nodes[i].op != .Load || f.forward[i] != i.to_u32() { continue }
+            if word_field(f, i.to_u32()) is .Some(key) && fields.get_cloned(key) is .Some(sort) {
+                out.insert(i.to_u32(), if sort == .Uint { .Index } else { .Pointer })
+            }
+        }
+    }
     out
 }
 
-/// The role of every live value, as far as the way it is made shows it. `known` has those of calls.
+/// The role of every live value, as far as the way it is made shows it.
 pub fn find_roles(f: ir.Func, live: Vec<bool>, known: Map<u32, Role>) -> Vec<Role> {
     let out: Vec<Role> = Vec.filled(f.nodes.len(), Role.Unknown)
     for id in known.keys() { out[id] = known.get_cloned(id) ?? .Unknown }

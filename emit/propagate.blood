@@ -327,11 +327,14 @@ pub fn Shapes.observe(mut shapes: Shapes, w: lift.World, pc: u64, done: lift.Fin
     }
     if compatible && returned is .Some(key) { shapes.certain.push((key, (pc, RETURN_PORT))) }
     let users = f.users(live)
+    let fields = counted_fields(w, f, live.view_of())
     for i in 0..f.nodes.len() {
         let n = f.nodes[i]
         if !live[i] || f.forward[i] != i.to_u32() { continue }
         if n.op == .Load {
-            shapes.access(w, f, slots, alike, loaded, n.a, n.bits, load_usage(f, users, i.to_u32()), i.to_u32())
+            let sort = load_usage(f, users, i.to_u32())
+            if sort == .Void && !fields.is_empty() && word_field(f, i.to_u32()) is .Some(key) { sort = fields.get_cloned(key) ?? .Void }
+            shapes.access(w, f, slots, alike, loaded, n.a, n.bits, sort, i.to_u32())
         } else if n.op == .Call {
             let call: view ir.Call = f.calls[n.imm]
             if call.atomic_bits != 0 { shapes.access(w, f, slots, alike, loaded, call.args[0], call.atomic_bits, atomic_sort(f, users, call), i.to_u32()) }
@@ -348,6 +351,166 @@ priv fn compatible_fields(r: dwarf.Record, uses: Vec<Access>) -> bool {
         }
     }
     true
+}
+
+/// Only a single, unchanged result. A choice of objects, a null path or
+/// another return block would need separate evidence.
+priv fn returned_call(f: ir.Func) -> Option<(u32, u64)> {
+    let result = Option<(u32, u64)>.None
+    for b in f.blocks {
+        let .Return { value, .. } = b.end else { continue }
+        if value == ir.NONE || result.is_some() { return .None }
+        let n = f.node(value)
+        if n.op != .Call || n.bits != f.word { return .None }
+        let .Direct(to) = f.calls[n.imm].callee else { return .None }
+        result = .Some((f.resolve(value), to))
+    }
+    result
+}
+
+/// The stores must all be on the returning path. In particular, stores on
+/// mutually exclusive arms are not a complete initialization.
+priv fn constructs(w: lift.World, f: ir.Func, r: dwarf.Record) -> bool {
+    let .Some((id, _)) = returned_call(f) else { return false }
+    if !imported_pointer(w, f, id) { return false }
+    let stores: Vec<Access> = []
+    for b in f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            let .Some((base, offset)) = fixed_place(f, addr) else { return false }
+            if base != id || !(b.end is .Return) { return false }
+            stores.push(Access { offset, bits: f.node(value).bits, scale: 0, value: f.resolve(value), sort: .Void })
+        }
+    }
+    initializes_fields(w, f, r, stores)
+}
+
+/// The role a use in a caller expects of a particular word of the result.
+priv fn agrees_with_result(f: ir.Func, to: u64, r: dwarf.Record, key: (u32, i64), bits: u8, role: Role) -> bool {
+    let n = f.nodes[key.0]
+    if n.op != .Call || f.calls[n.imm].callee != .Direct(to) { return true }
+    if key.1 < 0 || bits != f.word { return false }
+    for field in r.fields {
+        if field.offset == key.1.to_u64() { return role == .Unknown || (role == .Pointer) == (field.type_.kind == .Pointer) }
+    }
+    false
+}
+
+/// An unscaled address using a count must also have a known pointer side.
+priv fn agrees_on_index(f: ir.Func, to: u64, r: dwarf.Record, addr: u32) -> bool {
+    let sum = f.node(addr)
+    if sum.op != .Add { return true }
+    for (side, other) in [(sum.a, sum.b), (sum.b, sum.a)] {
+        let .Some(key) = word_field(f, side) else { continue }
+        if agrees_with_result(f, to, r, key, f.word, .Pointer) { continue }
+        let .Some(base) = word_field(f, other) else { return false }
+        if base.0 != key.0 || !agrees_with_result(f, to, r, base, f.word, .Pointer) { return false }
+    }
+    true
+}
+
+/// A different caller must not give another meaning to the same bytes.
+priv fn consumers_agree(w: lift.World, to: u64, record: u64, r: dwarf.Record) -> bool {
+    let .Some(callers) = w.direct_callers(to) else { return true }
+    for pc in callers.view_of() {
+        let .Some(done) = w.finished.get_view(pc) else { return false }
+        let f: view ir.Func = done.lifted.f
+        let live = f.live()
+        for i in 0..f.nodes.len() {
+            let n = f.nodes[i]
+            if n.op != .Load || !live[i] || f.forward[i] != i.to_u32() { continue }
+            let .Some(key) = fixed_place(f, n.a) else {
+                if !agrees_on_index(f, to, r, n.a) { return false }
+                continue
+            }
+            if !agrees_with_result(f, to, r, key, n.bits, .Unknown) { return false }
+            if word_field(f, key.0) is .Some(used) && !agrees_with_result(f, to, r, used, f.word, .Pointer) { return false }
+        }
+        for b in f.blocks {
+            for s in b.stmts {
+                let .Store { addr, value } = s else { continue }
+                let .Some(key) = fixed_place(f, addr) else {
+                    if !agrees_on_index(f, to, r, addr) { return false }
+                    continue
+                }
+                if word_field(f, key.0) is .Some(used) && !agrees_with_result(f, to, r, used, f.word, .Pointer) { return false }
+                if f.nodes[key.0].op != .Call || f.calls[f.nodes[key.0].imm].callee != .Direct(to) { continue }
+                // A write needs positive evidence on every arm. A parameter,
+                // static address or cursor increment is not a proven count.
+                let from = origins(f, value)
+                if from.is_empty() { return false }
+                for x in from {
+                    let role: Role = if imported_pointer(w, f, x) { .Pointer }
+                        else if f.is_const(x, 0) { .Unknown }
+                        else if size_field(f, x) is .Some(src) && src.0 == key.0 && agrees_with_result(f, to, r, src, f.word, .Index) { .Index }
+                        else if f.nodes[x].op == .Const && is_number(w, f, x) { .Index }
+                        else { return false }
+                    if !agrees_with_result(f, to, r, key, f.node(value).bits, role) { return false }
+                }
+            }
+        }
+        for c in f.calls {
+            if c.node == ir.NONE || !live[c.node] { continue }
+            // Passing this object to an untyped mutator can change the
+            // meaning of any field. Only an already agreed port suffices.
+            if !(c.callee is .Direct(target) && w.image.extern_at(target).is_some()) {
+                for k in 0..c.args.len() {
+                    let arg = c.args[k]
+                    if arg == ir.NONE { continue }
+                    let .Some((base, offset)) = fixed_place(f, arg) else { continue }
+                    if f.nodes[base].op != .Call || f.calls[f.nodes[base].imm].callee != .Direct(to) { continue }
+                    let .Direct(callee) = c.callee else { return false }
+                    if offset != 0 || w.record_at.get_cloned((callee, argument_port(w, callee, k))) != .Some(record) { return false }
+                }
+                continue
+            }
+            let .Direct(target) = c.callee else { continue }
+            let sig = w.signature(target)
+            let pos: u64 = 0
+            for arg in c.args {
+                let .Some(k) = next_word(sig, [], mut pos) else { break }
+                if arg == ir.NONE || w.convention.bits(k) != f.word { continue }
+                let role: Role = if k == .Pointer || k == .Text { .Pointer } else { .Index }
+                if size_field(f, arg) is .Some(key) && !agrees_with_result(f, to, r, key, f.word, role) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Reuse an already agreed parameter record, never the allocator's result
+/// port. Both the forwarding function and its callee must independently show
+/// the same sizes and byte pointer, and the constructor must initialize them.
+priv fn counted_result(w: lift.World, done: lift.Finished, numbers: Set<Port>) -> Option<(u64, u64)> {
+    let f: view ir.Func = done.lifted.f
+    let (id, factory) = returned_call(f)?
+    let init = w.finished.get_view(factory)?
+    for pc in [f.blocks[0].addr, factory] {
+        if w.declared.contains(pc) || w.aggregates.contains(pc) || numbers.contains(port_of(pc, RETURN_PORT)) || w.record_at.contains((pc, RETURN_PORT)) { return .None }
+        let sig = w.found.get_view(pc)?
+        if sig.pair || sig.place != 0 || sig.result.is_float() || w.convention.bits(sig.result) != f.word { return .None }
+    }
+    let record: u64 = 0
+    for c in f.calls {
+        let .Direct(to) = c.callee else { continue }
+        if c.node == ir.NONE { continue }
+        for k in 0..c.args.len() {
+            if f.resolve(c.args[k]) != id { continue }
+            let .Some(r) = w.record_at.get_cloned((to, argument_port(w, to, k))) else { continue }
+            if record != 0 && record != r { return .None }
+            record = r
+        }
+    }
+    if record == 0 { return .None }
+    let r = w.debug.records.get_view(record)?
+    if !r.inferred || !constructs(w, init.lifted.f, r) { return .None }
+    let fields = counted_fields(w, f, f.live().view_of())
+    for field in r.fields {
+        let sort = fields.get_cloned((id, field.offset.to_i64()))?
+        if sort != (if field.type_.kind == .Uint { Sort.Uint } else { Sort.Text }) { return .None }
+    }
+    if !consumers_agree(w, factory, record, r) || !consumers_agree(w, f.blocks[0].addr, record, r) { return .None }
+    .Some((factory, record))
 }
 
 /// Finds the records that functions pass each other, before anything takes the functions out of `finished`. What else
@@ -380,6 +543,15 @@ pub fn share_records(mut w: lift.World, numbers: Set<Port>) {
     for key in shapes.indices.keys() {
         let root = shapes.port(key)
         if !shapes.groups[root].conflict && shapes.groups[root].source != 0 { w.record_at.insert(key, shapes.groups[root].source) }
+    }
+    if w.mode == .Readable && !w.record_at.is_empty() {
+        let results: Vec<(u64, u64, u64)> = []
+        w.finished.for_each { pc, done => if counted_result(w, done, numbers) is .Some((factory, record)) { results.push((pc, factory, record)) } }
+        for (pc, factory, record) in results {
+            if results.any({ other => other.1 == factory && other.2 != record }) { continue }
+            w.record_at.insert((factory, RETURN_PORT), record)
+            w.record_at.insert((pc, RETURN_PORT), record)
+        }
     }
 }
 
