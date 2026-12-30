@@ -1,0 +1,276 @@
+/// A size use alone says nothing about other uses of the same word in memory.
+/// Confirm it with an independently based byte access, and check uses and writes
+/// of the whole word before letting it influence address splitting.
+namespace emit
+
+/// Strip a fixed displacement, not an index or a change of width.
+priv fn field_bias(f: ir.Func, raw: u32) -> (u32, i64) {
+    let id = f.resolve(raw)
+    let offset: i64 = 0
+    while id != ir.NONE {
+        let n = f.nodes[id]
+        if n.bits != f.word || (n.op != .Add && n.op != .Sub) { break }
+        let .Some(k) = f.as_const(n.b) else { break }
+        let delta = ir.signed(k, f.word)
+        offset = if n.op == .Add { offset.wrapping_add(delta) } else { offset.wrapping_sub(delta) }
+        id = f.resolve(n.a)
+    }
+    (id, ir.signed(offset.to_u64() & ir.mask(f.word), f.word))
+}
+
+priv fn field_place(f: ir.Func, addr: u32) -> Option<(u32, i64)> {
+    let (root, offset) = field_bias(f, addr)
+    if root == ir.NONE || offset < 0 { return .None }
+    let base = copied_word(f, root)
+    if may_lead(f, base) { .Some((base, offset)) } else { .None }
+}
+
+priv fn word_field(f: ir.Func, id: u32) -> Option<(u32, i64)> {
+    let n = f.node(id)
+    if n.op != .Load || n.bits != f.word { return .None }
+    field_place(f, n.a)
+}
+
+/// An allocation may count from the next position, or in bytes rather than elements.
+priv fn size_field(f: ir.Func, raw: u32) -> Option<(u32, i64)> {
+    let id = raw
+    loop {
+        id = field_bias(f, id).0
+        let n = f.node(id)
+        if n.bits != f.word { return .None }
+        if (n.op != .Mul && n.op != .Shl) || f.as_const(n.b).is_none() { return word_field(f, id) }
+        id = n.a
+    }
+}
+
+/// Keep every incoming definition. In particular, an unknown alternative is
+/// not the same as a null pointer or a copy of the other alternative.
+priv struct FieldWalk {
+    work: Vec<u32> = []
+    seen: Set<u32> = Set.new()
+    leaves: Vec<u32> = []
+}
+
+priv fn field_origins(f: ir.Func, value: u32, displaced: bool, mut walk: FieldWalk) {
+    walk.seen.clear()
+    walk.leaves.clear()
+    walk.work.push(value)
+    while (try walk.work.pop()).ok() is .Some(raw) {
+        let id = if displaced { field_bias(f, raw).0 } else { f.resolve(raw) }
+        if !walk.seen.insert(id) { continue }
+        if id == ir.NONE { walk.leaves.push(id); continue }
+        let n = f.nodes[id]
+        if n.op == .Phi {
+            let args: view Vec<u32> = f.phis[n.imm].args
+            if args.is_empty() { walk.leaves.push(id) }
+            for a in args { walk.work.push(a) }
+        } else if n.op == .Select {
+            walk.work.push(n.b)
+            walk.work.push(n.c)
+        } else if n.op == .Load && n.bits == f.word && local_at(f, n.a) != ir.NONE {
+            walk.work.push(local_at(f, n.a))
+        } else { walk.leaves.push(id) }
+    }
+}
+
+priv fn field_import(w: lift.World, to: u64) -> Option<view abi.Signature> from w {
+    let e = w.image.extern_at(to)?
+    if !e.is_function || e.like != 0 || !w.is_certain_signature(to) { return .None }
+    w.signature(to)
+}
+
+priv struct FieldCalls {
+    sizes: Map<u32, (u32, i64)> = Map.new()
+    addresses: Vec<u32> = []
+    results: Set<u32> = Set.new()
+}
+
+priv fn field_calls(w: lift.World, f: ir.Func, live: [bool], mut walk: FieldWalk) -> FieldCalls {
+    let out = FieldCalls {}
+    for c in f.calls {
+        let .Direct(to) = c.callee else { continue }
+        if c.node == ir.NONE || !live[c.node] { continue }
+        let .Some(s) = field_import(w, to) else { continue }
+        if s.result == .Pointer || s.result == .Text { out.results.insert(f.resolve(c.node)) }
+        let pos: u64 = 0
+        for arg in c.args {
+            let .Some(k) = next_word(.Some(s), [], mut pos) else { break }
+            if arg == ir.NONE || f.node(arg).bits != f.word || w.convention.bits(k) != f.word { continue }
+            if k == .Pointer || k == .Text { out.addresses.push(arg) }
+            else if k == .Uint || k == .Ulong {
+                field_origins(f, arg, false, mut walk)
+                for id in walk.leaves { if id != ir.NONE && size_field(f, id) is .Some(key) { out.sizes.insert(id, key) } }
+            }
+        }
+    }
+    out
+}
+
+priv struct FieldAddresses {
+    direct: Set<u32> = Set.new()
+    fields: Set<(u32, i64)> = Set.new()
+}
+
+/// An unindexed dereference or a pointer parameter establishes the address
+/// independently of any guess about the types of the operands in a sum.
+priv fn FieldAddresses.note(mut a: FieldAddresses, f: ir.Func, addr: u32, mut walk: FieldWalk) {
+    field_origins(f, addr, true, mut walk)
+    for id in walk.leaves {
+        if id == ir.NONE { continue }
+        a.direct.insert(id)
+        if word_field(f, id) is .Some(key) { a.fields.insert(key) }
+    }
+}
+
+priv fn field_addresses(f: ir.Func, live: [bool], calls: FieldCalls, mut walk: FieldWalk) -> FieldAddresses {
+    let out = FieldAddresses {}
+    for id in calls.addresses { out.note(f, id, mut walk) }
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if !live[i] || f.forward[i] != i.to_u32() { continue }
+        if n.op == .Load { out.note(f, n.a, mut walk) }
+        else if n.op == .Call && f.calls[n.imm].atomic_bits != 0 { out.note(f, f.calls[n.imm].args[0], mut walk) }
+    }
+    for b in f.blocks { for s in b.stmts { if s is .Store { addr, .. } { out.note(f, addr, mut walk) } } }
+    out
+}
+
+priv fn FieldAddresses.is_base(a: FieldAddresses, f: ir.Func, value: u32, results: Set<u32>, counts: Set<(u32, i64)>, mut walk: FieldWalk) -> bool {
+    field_origins(f, value, true, mut walk)
+    if walk.leaves.is_empty() { return false }
+    for id in walk.leaves {
+        if id == ir.NONE { return false }
+        if word_field(f, id) is .Some(key) {
+            if !a.fields.contains(key) || counts.contains(key) { return false }
+        } else if !a.direct.contains(id) && !results.contains(id) && f.nodes[id].op != .Frame && f.nodes[id].op != .Address { return false }
+    }
+    true
+}
+
+priv struct FieldUses {
+    values: Set<u32> = Set.new()
+    fields: Set<(u32, i64)> = Set.new()
+}
+
+/// Follow the possible bases of an address. If neither operand supplies an
+/// independent base, both must remain possible. Displacements, joins, and
+/// casts cannot hide a conflicting use; casts do not establish a base either.
+priv fn follow_field_addresses(f: ir.Func, a: FieldAddresses, results: Set<u32>, counts: Set<(u32, i64)>, mut walk: FieldWalk) -> FieldUses {
+    let out = FieldUses {}
+    let work = a.direct.items()
+    while (try work.pop()).ok() is .Some(raw) {
+        let id = field_bias(f, raw).0
+        if id == ir.NONE || !out.values.insert(id) { continue }
+        let n = f.nodes[id]
+        match n.op {
+            .Add => {
+                let left = a.is_base(f, n.a, results, counts, mut walk)
+                let right = a.is_base(f, n.b, results, counts, mut walk)
+                if left || !right { work.push(n.a) }
+                if right || !left { work.push(n.b) }
+            }
+            .Sub | .Sext | .Zext | .Trunc => work.push(n.a)
+            .And if f.as_const(n.b) is .Some(mask) && ir.signed(mask, n.bits) < 0 => work.push(n.a)
+            .Phi => for x in f.phis[n.imm].args { work.push(x) }
+            .Select => { work.push(n.b); work.push(n.c) }
+            .Load => {
+                let local = local_at(f, n.a)
+                if local != ir.NONE { work.push(local) }
+                // A narrow load may be the result of folding a truncation.
+                else if field_place(f, n.a) is .Some(key) { out.fields.insert(key) }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// A join at the byte access can merge a field with a newly allocated pointer.
+/// It cannot identify two different fields, nor an unrelated count and a field.
+priv fn byte_field(f: ir.Func, value: u32, replacements: Option<view Set<u32>>, mut walk: FieldWalk) -> Option<(u32, i64)> {
+    field_origins(f, value, replacements.is_some(), mut walk)
+    let key = Option<(u32, i64)>.None
+    for id in walk.leaves {
+        if id == ir.NONE { return .None }
+        if replacements is .Some(results) && results.contains(id) { continue }
+        let at = if replacements.is_some() { word_field(f, id)? } else { size_field(f, id)? }
+        if key.is_some() && key != .Some(at) { return .None }
+        key = .Some(at)
+    }
+    key
+}
+
+priv fn counted_fields(w: lift.World, f: ir.Func, live: [bool]) -> Map<(u32, i64), Sort> {
+    let out: Map<(u32, i64), Sort> = Map.new()
+    if w.mode != .Readable || f.calls.is_empty() { return out }
+    let walk = FieldWalk {}
+    let calls = field_calls(w, f, live, mut walk)
+    if calls.sizes.is_empty() { return out }
+    let counts: Set<(u32, i64)> = Set.new()
+    for key in calls.sizes.values_view() { counts.insert(key) }
+    let bases = field_addresses(f, live, calls, mut walk)
+    let writes: Vec<((u32, i64), u32)> = []
+    let bytes: Vec<u32> = []
+    for b in f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            let bits = f.node(value).bits
+            if bits == 8 { bytes.push(addr) }
+            let .Some(key) = field_place(f, addr) else { continue }
+            writes.push((key, f.resolve(value)))
+            if bits != f.word || counts.contains(key) { continue }
+            // On the full-buffer path an optimizer may use length to compute
+            // the new capacity. All incoming values must be allocation sizes.
+            field_origins(f, value, false, mut walk)
+            if !walk.leaves.is_empty() && (for id in walk.leaves {
+                if !(calls.sizes.get_cloned(id) is .Some(src) && src.0 == key.0) { break false }
+            } else { true }) { counts.insert(key) }
+        }
+    }
+    if bytes.is_empty() || bases.fields.is_empty() { return out }
+    let used = follow_field_addresses(f, bases, calls.results, counts, mut walk)
+    let rejected: Set<(u32, i64)> = Set.new()
+    for key in used.fields.items_view() { if counts.contains(key) { rejected.insert(key) } }
+    let depends: Map<(u32, i64), Vec<(u32, i64)>> = Map.new()
+    for (key, value) in writes {
+        if !counts.contains(key) && !bases.fields.contains(key) { continue }
+        field_origins(f, value, false, mut walk)
+        if f.nodes[value].bits != f.word || walk.leaves.is_empty() { rejected.insert(key); continue }
+        for id in walk.leaves {
+            if id == ir.NONE { rejected.insert(key); break }
+            if f.is_const(id, 0) { continue }
+            if counts.contains(key) {
+                if used.values.contains(field_bias(f, id).0) { rejected.insert(key); break }
+                if f.nodes[id].op == .Const && is_number(w, f, id) { continue }
+                if size_field(f, id) is .Some(src) && src.0 == key.0 && counts.contains(src) {
+                    if src != key { depends.push_entry(src, key) }
+                    continue
+                }
+            } else if calls.results.contains(id) || f.nodes[id].op == .Address || f.nodes[id].op == .Frame { continue }
+            else if word_field(f, id) == .Some(key) { continue }
+            rejected.insert(key)
+            break
+        }
+    }
+    // For counts, an address use of the source also vetoes what was stored
+    // from it. A data field's address uses are expected, not conflicts.
+    let pending = [key for key in rejected.items_view() if counts.contains(key)]
+    while (try pending.pop()).ok() is .Some(src) {
+        if depends.get_view(src) is .Some(keys) { for key in keys.view_of() { if rejected.insert(key) { pending.push(key) } } }
+    }
+    let owners: Set<u32> = Set.new()
+    for addr in bytes {
+        let sum = f.node(field_bias(f, addr).0)
+        if sum.op != .Add { continue }
+        for (base, index) in [(sum.a, sum.b), (sum.b, sum.a)] {
+            let .Some(data) = byte_field(f, base, .Some(calls.results), mut walk) else { continue }
+            if !bases.fields.contains(data) || counts.contains(data) || rejected.contains(data) { continue }
+            let .Some(len) = byte_field(f, index, .None, mut walk) else { continue }
+            if len.0 != data.0 || !counts.contains(len) || rejected.contains(len) { continue }
+            out.insert(data, .Text)
+            owners.insert(data.0)
+        }
+    }
+    for key in counts.items_view() { if owners.contains(key.0) && !rejected.contains(key) { out.insert(key, .Uint) } }
+    out
+}

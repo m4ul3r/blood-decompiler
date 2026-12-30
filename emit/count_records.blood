@@ -1,0 +1,175 @@
+/// Keep opaque allocation results separate. A constructor can share a record
+/// with its consumers only when its own stores initialize the observed layout.
+namespace emit
+
+priv fn returned_call(f: ir.Func) -> Option<(u32, u64)> {
+    let out = Option<(u32, u64)>.None
+    for b in f.blocks {
+        let .Return { value, .. } = b.end else { continue }
+        if value == ir.NONE || out.is_some() { return .None }
+        let n = f.node(value)
+        if n.op != .Call || n.bits != f.word { return .None }
+        let .Direct(to) = f.calls[n.imm].callee else { return .None }
+        out = .Some((f.resolve(value), to))
+    }
+    out
+}
+
+priv fn field_kind(r: dwarf.Record, offset: i64, bits: u8) -> Option<dwarf.Kind> {
+    for field in r.fields {
+        if field.offset.to_i64() == offset && field.type_.size * 8 == bits.to_u64() { return .Some(field.type_.kind) }
+    }
+    .None
+}
+
+priv fn imported_pointer(w: lift.World, f: ir.Func, id: u32) -> bool {
+    let n = f.node(id)
+    n.op == .Call && f.calls[n.imm].callee is .Direct(to) && field_import(w, to) is .Some(s) && (s.result == .Pointer || s.result == .Text)
+}
+
+priv fn initializes_count_record(w: lift.World, f: ir.Func, r: dwarf.Record) -> bool {
+    let .Some((base, _)) = returned_call(f) else { return false }
+    if !imported_pointer(w, f, base) { return false }
+    let seen: Set<i64> = Set.new()
+    for b in f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            let .Some((owner, offset)) = field_place(f, addr) else { return false }
+            // A store on one branch does not initialize the object on another.
+            if owner != base || !(b.end is .Return) || !seen.insert(offset) { return false }
+            let n = f.node(value)
+            let .Some(kind) = field_kind(r, offset, n.bits) else { return false }
+            if f.is_const(value, 0) { continue }
+            if kind == .Uint && n.op == .Const && is_number(w, f, value) { continue }
+            if kind == .Pointer && imported_pointer(w, f, value) { continue }
+            return false
+        }
+    }
+    seen.len() == r.fields.len()
+}
+
+priv fn result_store_fits(w: lift.World, f: ir.Func, r: dwarf.Record, place: (u32, i64), value: u32, mut walk: FieldWalk) -> bool {
+    let .Some(kind) = field_kind(r, place.1, f.node(value).bits) else { return false }
+    field_origins(f, value, false, mut walk)
+    if walk.leaves.is_empty() { return false }
+    for id in walk.leaves {
+        if id == ir.NONE { return false }
+        if f.is_const(id, 0) { continue }
+        if kind == .Uint {
+            if f.nodes[id].op == .Const && is_number(w, f, id) { continue }
+            if size_field(f, id) is .Some(src) && src.0 == place.0 && field_kind(r, src.1, f.word) == .Some(.Uint) { continue }
+        } else if kind == .Pointer {
+            if imported_pointer(w, f, id) || f.nodes[id].op == .Address || f.nodes[id].op == .Frame { continue }
+            if word_field(f, id) is .Some(src) && src.0 == place.0 && field_kind(r, src.1, f.word) == .Some(.Pointer) { continue }
+        }
+        return false
+    }
+    true
+}
+
+/// Check the observed direct callers, including ones that do not grow the
+/// object. They must not dereference a count, write a pointer to it, or pass
+/// the object on to an untyped internal mutator.
+priv fn count_record_consumers(w: lift.World, to: u64, record: u64, r: dwarf.Record) -> bool {
+    let .Some(callers) = w.direct_callers(to) else { return true }
+    for pc in callers.view_of() {
+        let .Some(done) = w.finished.get_view(pc) else { return false }
+        let f: view ir.Func = done.lifted.f
+        let live = f.live()
+        let sites: Set<u32> = Set.new()
+        for c in f.calls { if c.node != ir.NONE && live[c.node] && c.callee == .Direct(to) { sites.insert(f.resolve(c.node)) } }
+        if sites.is_empty() { continue }
+        let walk = FieldWalk {}
+        let calls = field_calls(w, f, live.view_of(), mut walk)
+        let addresses = field_addresses(f, live.view_of(), calls, mut walk)
+        let counts: Set<(u32, i64)> = Set.new()
+        for site in sites.items_view() {
+            for field in r.fields {
+                let key = (site, field.offset.to_i64())
+                if field.type_.kind == .Uint { counts.insert(key) } else { addresses.fields.insert(key) }
+            }
+        }
+        let used = follow_field_addresses(f, addresses, calls.results, counts, mut walk)
+        for key in counts.items_view() { if used.fields.contains(key) { return false } }
+        for key in calls.sizes.values_view() { if sites.contains(key.0) && !counts.contains(key) { return false } }
+        for id in addresses.direct.items_view() {
+            let n = f.nodes[id]
+            if n.op == .Add && (sites.contains(field_bias(f, n.a).0) || sites.contains(field_bias(f, n.b).0)) { return false }
+        }
+        for i in 0..f.nodes.len() {
+            let n = f.nodes[i]
+            if !live[i] || f.forward[i] != i.to_u32() || n.op != .Load { continue }
+            if field_place(f, n.a) is .Some(key) && sites.contains(key.0) && field_kind(r, key.1, n.bits).is_none() { return false }
+        }
+        for b in f.blocks {
+            for s in b.stmts {
+                if s is .Store { addr, value } && field_place(f, addr) is .Some(key) && sites.contains(key.0)
+                    && !result_store_fits(w, f, r, key, value, mut walk) { return false }
+            }
+        }
+        for c in f.calls {
+            if c.node == ir.NONE || !live[c.node] || (c.callee is .Direct(ext) && field_import(w, ext).is_some()) { continue }
+            for k in 0..c.args.len() {
+                field_origins(f, c.args[k], false, mut walk)
+                for id in walk.leaves {
+                    let (base, offset) = field_bias(f, id)
+                    if !sites.contains(base) { continue }
+                    let .Direct(target) = c.callee else { return false }
+                    if offset != 0 || w.record_at.get_cloned((target, argument_port(w, target, k))) != .Some(record) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Require independent uses in the forwarding function and its callee, not
+/// just similar-looking stores in a function that returns an allocation.
+priv fn count_record_result(w: lift.World, pc: u64, done: lift.Finished, numbers: watch.Set<Port>) -> Option<(u64, u64)> {
+    let f: view ir.Func = done.lifted.f
+    let (id, factory) = returned_call(f)?
+    let init = w.finished.get_view(factory)?
+    for at in [pc, factory] {
+        if w.declared.contains(at) || w.aggregates.contains(at) || w.record_at.contains((at, RETURN_PORT)) || numbers.contains(port_of(at, RETURN_PORT)) { return .None }
+        let s = w.found.get_view(at)?
+        if s.pair || s.place != 0 || s.result.is_float() || w.convention.bits(s.result) != f.word { return .None }
+    }
+    let record: u64 = 0
+    for c in f.calls {
+        let .Direct(to) = c.callee else { continue }
+        if c.node == ir.NONE { continue }
+        for k in 0..c.args.len() {
+            if f.resolve(c.args[k]) != id { continue }
+            let .Some(r) = w.record_at.get_cloned((to, argument_port(w, to, k))) else { continue }
+            if record != 0 && record != r { return .None }
+            record = r
+        }
+    }
+    if record == 0 { return .None }
+    let r = w.debug.records.get_view(record)?
+    if !r.inferred || !initializes_count_record(w, init.lifted.f, r) { return .None }
+    let fields = counted_fields(w, f, f.live().view_of())
+    for field in r.fields {
+        let sort = fields.get_cloned((id, field.offset.to_i64()))?
+        if sort != (if field.type_.kind == .Uint { Sort.Uint } else { Sort.Text }) { return .None }
+    }
+    if !count_record_consumers(w, factory, record, r) || !count_record_consumers(w, pc, record, r) { return .None }
+    .Some((factory, record))
+}
+
+priv fn share_count_results(mut w: lift.World, numbers: watch.Set<Port>) {
+    if w.mode != .Readable || w.record_at.is_empty() { return }
+    let results: Vec<(u64, u64, u64)> = []
+    let factories: Map<u64, u64> = Map.new()
+    w.finished.for_each { pc, done =>
+        if count_record_result(w, pc, done, numbers) is .Some((factory, record)) {
+            results.push((pc, factory, record))
+            factories.insert(factory, if (factories.get_cloned(factory) ?? record) == record { record } else { 0 })
+        }
+    }
+    for (pc, factory, record) in results {
+        if factories.get_cloned(factory) != .Some(record) { continue }
+        w.record_at.insert((factory, RETURN_PORT), record)
+        w.record_at.insert((pc, RETURN_PORT), record)
+    }
+}
