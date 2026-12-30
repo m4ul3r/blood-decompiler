@@ -23,6 +23,11 @@ pub struct Texts {
     priv from: Map<Port, Vec<Port>> = Map.new()
     /// Addresses of longer texts that parameters get.
     priv given: Map<Port, u64> = Map.new()
+    /// The same suffix passed in different slots. Don't replace just one
+    /// occurrence by a literal when the two slots have different evidence.
+    priv shared_ends: Set<(u64, u64)> = Set.new()
+    /// Shared table evidence other than pointer equality.
+    priv ranges: Set<u64> = Set.new()
 }
 
 priv fn Texts.note(mut t: Texts, port: Port, more: Reading) -> bool {
@@ -191,7 +196,15 @@ pub fn Prototypes.note_texts(mut p: Prototypes, w: lift.World, addr: u64, lifted
         let .Direct(to) = call.callee else { continue }
         if !w.found.contains(to) { continue }
         for k in 0..call.args.len() {
-            if address_in(w, f.node(call.args[k])) is .Some(at) && !(known_kind(w, f, call, k) is .Some((_, true))) && w.clear_text_at(at) is .Some(text) && text.len() >= 3 { p.texts.given.insert(port_of(to, argument_port(w, to, k)), at) }
+            let .Some(at) = address_in(w, f.node(call.args[k])) else { continue }
+            if known_kind(w, f, call, k) is .Some((_, true)) { continue }
+            if w.clear_text_at(at) is .Some(text) && text.len() >= 3 {
+                p.texts.given.insert(port_of(to, argument_port(w, to, k)), at)
+            } else {
+                for j in 0..k {
+                    if f.as_fixed(call.args[j]) == .Some(at) { p.texts.shared_ends.insert((addr, at)); break }
+                }
+            }
         }
     }
 }
@@ -214,6 +227,84 @@ pub fn Prototypes.text_size(p: Prototypes, w: lift.World, f: ir.Func, call: ir.C
     if library_kind(w, f, call, k) is .Some(kind) { return if kind == .Text { .Some(1) } else { .None } }
     let reading = p.texts.readings.get_cloned(port_of(to, argument_port(w, to, k)))?
     if reading.is_text && !reading.is_open { .Some(reading.size) } else { .None }
+}
+
+/// Stay inside the file-backed data, including the terminating zero. The
+/// loader can overwrite a word beginning just before the first character.
+priv fn file_characters(p: Printer, w: lift.World, first: u64, zero: u64) -> bool {
+    let im: view elf.Image = w.image
+    if !im.sections.is_empty() {
+        let known = false
+        for section in im.sections {
+            if first < section.addr || first - section.addr >= section.size { continue }
+            if !section.holds_variables || section.executable || !section.in_file || zero - section.addr >= section.size { return false }
+            known = true
+        }
+        if !known { return false }
+    }
+    let r: view elf.Relocations = im.relocations
+    for addr in first.saturating_sub(w.convention.bytes() - 1)..=zero {
+        if r.pointers.contains(addr) || r.threads.contains(addr) || r.bound.contains(addr) || r.other_changes.contains(addr) || r.in_code.contains(addr) { return false }
+        // A range starting anywhere in this run has the same first
+        // terminator. A copy through it is fine, one beyond it is not.
+        if addr >= first && (p.tables.contains(addr) || p.hints.texts.ranges.contains(addr) || r.copied_at(addr).is_some() || im.is_set_early(addr)) { return false }
+        if addr > first && im.symbol_at(addr) is .Some(s) && s.kind == .Object { return false }
+    }
+    true
+}
+
+/// One or two characters after some other bytes are not evidence of a
+/// string. Look back for a complete, independent text ending at this NUL.
+priv fn Printer.suffix_start(p: Printer, w: lift.World, at: u64, start: u64, size: u64) -> Option<u64> {
+    let segment = w.image.segment_at(at)?
+    if size != 0 && start < segment.addr { return .None }
+    let floor = if size != 0 { start } else { segment.addr }
+    let bytes = w.image.bytes_at(floor)?
+    if at - floor >= bytes.len() { return .None }
+    let parent = at
+    while parent > floor && at - parent < 4096 && bytes[parent - floor - 1] != 0 { parent -= 1 }
+    if parent == at || p.tables.contains(parent) || p.hints.tables.contains(parent) { return .None }
+    let text = w.clear_text_at(parent)?
+    if text.len() < at - parent { return .None }
+    .Some(parent)
+}
+
+/// A comment about the original address, never a replacement expression.
+/// Keep the end visible even when a long initializer is abbreviated.
+priv fn character_note(mut p: Printer, w: lift.World, at: u64, start: u64, size: u64) -> Option<str> {
+    if p.tables.contains(at) || p.hints.texts.ranges.contains(at) || p.tables.contains(start) || p.hints.texts.ranges.contains(start) { return .None }
+    let segment = w.image.segment_at(at)?
+    // A non-executable data section can share a load segment with code.
+    if w.image.is_code(at) || at - segment.addr >= segment.file_size || p.initializers.contains(at) { return .None }
+    let text = w.file_text_at(at)?
+    if p.text_size is .Some(need) && need != ANYWHERE && need > text.len() + 1 { return .None }
+    let zero = at + text.len()
+    if zero - segment.addr >= segment.file_size { return .None }
+    if size != 0 && zero - start + 1 != size { return .None }
+    if size == 0 && at != 0 && w.image.object_at(at - 1).is_some() { return .None }
+    let first = at
+    if segment.writable {
+        // Without an object bound, require a whole run longer than a
+        // machine word. An integer field can also begin with letters.
+        if text.len() < 3 || !lift.has_letters(text) || at != start || (size == 0 && text.len() < w.convention.bytes()) { return .None }
+        if size == 0 && at != segment.addr {
+            let before = w.image.bytes_at(at - 1)?
+            if before[0] != 0 { return .None }
+        }
+    } else if text.len() < 3 {
+        first = p.suffix_start(w, at, start, size)?
+    } else {
+        return .None
+    }
+    if !file_characters(p, w, first, zero) { return .None }
+    if segment.writable { p.initializers.insert(at) }
+    let value = if text.len() > MOST_TEXT {
+        let end = text.floor_char_boundary(MOST_TEXT - 12)
+        let tail = text.floor_char_boundary(text.len() - 12)
+        "${quote(text[..end])} ... ${quote(text[tail..])}, ${text.len()} bytes"
+    } else { quote(text) }
+    let safe = value.replace("*/", "*\\057").replace("/*", "\\057*")
+    .Some(if segment.writable { " /* initial: $safe */" } else { " /* $safe */" })
 }
 
 /// The string at `at`, if it can hardly be anything else. In an argument, one of a letter or of none is a text only for a
