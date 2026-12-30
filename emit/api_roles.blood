@@ -1,0 +1,313 @@
+/// Labels for existing readable locals. This pass does not change the plan,
+/// and nothing it learns goes back into prototypes, types or lifting.
+namespace emit
+
+@derive(Copy, Eq)
+priv enum ApiRole { None, Fd, Buffer, Bytes, Written, Format, Stream, ItemSize, Items, Transferred, Conflict }
+
+priv fn ApiRole.label(role: ApiRole) -> str {
+    match role {
+        .Fd => "fd", .Buffer => "buf", .Bytes => "nbytes", .Written => "written"
+        .Format => "format", .Stream => "stream", .ItemSize => "itemsize", .Items => "nitems", .Transferred => "items"
+        .None | .Conflict => ""
+    }
+}
+
+priv fn ApiRole.is_address(role: ApiRole) -> bool { role == .Buffer || role == .Format || role == .Stream }
+priv fn ApiRole.is_count_result(role: ApiRole) -> bool { role == .Written || role == .Transferred }
+
+@derive(Copy)
+priv struct ApiCall {
+    /// All the APIs with explicit roles here take their fixed operands in the word bank.
+    words: [ApiRole; 4] = [.None; 4]
+    format: Option<u64> = .None
+    measures_text: bool = false
+    produces: ApiRole = .None
+}
+
+priv fn ApiCall.role_at(api: ApiCall, k: u64) -> ApiRole {
+    if api.format == .Some(k) { .Format } else if k < 4 { api.words[k] } else { .None }
+}
+
+/// An explicit declaration may contradict a same-named table entry. Keep
+/// this check for formatters too, whose table format metadata is retained by lifting.
+priv fn same_role_kind(c: abi.Convention, a: abi.Kind, b: abi.Kind) -> bool {
+    if a == b { return true }
+    if a == .Pointer || a == .Text { return b == .Pointer || b == .Text }
+    c.bits(a) == c.bits(b) && ((a == .Int && b == .Long) || (a == .Long && b == .Int) || (a == .Uint && b == .Ulong) || (a == .Ulong && b == .Uint))
+}
+
+/// A known prototype is not evidence that code set every operand. Check
+/// through expressions and across all incoming edges, without following memory.
+priv fn supplies_operands(f: ir.Func, c: ir.Call, sig: abi.Signature) -> bool {
+    let words: u64 = 0
+    let floats: u64 = 0
+    let work: Vec<u32> = []
+    for kind in sig.params {
+        if kind.is_float() {
+            if floats >= c.floats.len() { return false }
+            work.push(c.floats[floats])
+            floats += 1
+        } else {
+            if words >= c.args.len() { return false }
+            work.push(c.args[words])
+            words += 1
+        }
+    }
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        if raw == ir.NONE { return false }
+        let id = f.resolve(raw)
+        let n = f.nodes[id]
+        if n.op == .Undef || n.op == .Unknown { return false }
+        if !seen.insert(id) { continue }
+        if n.op == .Phi { for a in f.phis[n.imm].args { work.push(a) } }
+        else if n.op == .Load { work.push(n.a) }
+        else if n.op.is_pure() { for a in [n.a, n.b, n.c] { if a != ir.NONE { work.push(a) } } }
+    }
+    true
+}
+
+priv fn Printer.api_call(p: Printer, w: lift.World, call: ir.Call) -> Option<ApiCall> {
+    let .Direct(to) = call.callee else { return .None }
+    if !w.image.relocations.glibc_imports.contains(to) { return .None }
+    let e = w.image.extern_at(to)?
+    if !e.is_function || e.is_weak || e.resolver != 0 || e.like != 0 || w.image.relocations.version_conflicts.contains(e.name) { return .None }
+    let name = w.library_name(to)?
+    if name != e.name { return .None }
+    let sig = w.table_signature(to)?
+    let api = match name {
+        "write" => ApiCall { words: [.Fd, .Buffer, .Bytes, .None], produces: .Written }
+        "fwrite" | "fwrite_unlocked" => ApiCall { words: [.Buffer, .ItemSize, .Items, .Stream], produces: .Transferred }
+        "fputs" | "fputs_unlocked" => ApiCall { words: [.None, .Stream, .None, .None] }
+        "fflush" | "fflush_unlocked" | "fprintf" | "__fprintf_chk" => ApiCall { words: [.Stream, .None, .None, .None] }
+        "malloc" => ApiCall { words: [.Bytes, .None, .None, .None], produces: .Buffer }
+        "realloc" => ApiCall { words: [.None, .Bytes, .None, .None], produces: .Buffer }
+        "strlen" => ApiCall { measures_text: true, produces: .Bytes }
+        "gettext" | "dcgettext" | "dgettext" => ApiCall { produces: .Format }
+        "fopen" | "fopen64" | "fdopen" => ApiCall { produces: .Stream }
+        "open" | "open64" | "fileno" | "dup" => ApiCall { produces: .Fd }
+        _ => ApiCall {}
+    }
+    let pos = sig.format.to_u64()
+    if pos > 0 && pos <= sig.params.len() && sig.params[pos - 1] == .Text && !sig.scans {
+        let word: u64 = 0
+        for i in 0..pos - 1 { if !sig.params[i].is_float() { word += 1 } }
+        api.format = .Some(word)
+    }
+    if api.format.is_none() && api.produces == .None && api.words == [.None; 4] { return .None }
+    if w.debug.declarations.get_view(name) is .Some(source) {
+        let (declared, _) = lift.declaration_abi(p.convention, source)?
+        if declared.open != sig.open || declared.params.len() != sig.params.len() || !same_role_kind(p.convention, sig.result, declared.result) { return .None }
+        for k in 0..sig.params.len() { if !same_role_kind(p.convention, sig.params[k], declared.params[k]) { return .None } }
+    }
+    if supplies_operands(p.f, call, sig) { .Some(api) } else { .None }
+}
+
+priv fn keeps_role(f: ir.Func, n: ir.Node, role: ApiRole) -> bool {
+    if role.is_address() { return false }
+    if n.op == .Trunc { return role.is_count_result() && n.bits >= 32 }
+    (n.op == .Zext || n.op == .Sext) && f.node(n.a).bits >= 32
+}
+
+/// Casts may expose a binding; arithmetic, memory and joins cannot create one.
+priv fn Printer.vote_api(p: Printer, mut votes: Map<u32, ApiRole>, value: u32, role: ApiRole) {
+    if role == .None || value == ir.NONE { return }
+    let id = p.f.resolve(value)
+    while !p.plan.is_named(id) {
+        let n = p.f.nodes[id]
+        if n.op == .Trunc || !keeps_role(p.f, n, role) { return }
+        id = p.f.resolve(n.a)
+    }
+    let v = p.plan.variable[id]
+    if v == ir.NONE || !p.names[v].is_empty() || p.edited.contains(v.to_u64()) { return }
+    let old = votes.get_cloned(v) ?? role
+    if old != role { votes.insert(v, .Conflict) }
+    else { votes.insert(v, role) }
+}
+
+priv fn agrees_at_call(f: ir.Func, index: u64, api: ApiCall, id: u32, role: ApiRole) -> bool {
+    let c = f.calls[index]
+    if f.nodes[c.node].a != ir.NONE && f.resolve(f.nodes[c.node].a) == id { return false }
+    if c.floats.any({ a => f.resolve(a) == id }) || c.extra.any({ a => f.resolve(a) == id }) { return false }
+    let found = false
+    for k in 0..c.args.len() {
+        if f.resolve(c.args[k]) != id { continue }
+        if api.role_at(k) != role && !(api.measures_text && role == .Format && k == 0) { return false }
+        found = true
+    }
+    found
+}
+
+/// `Func.users` groups all terminal reads. A scalar may be returned or a size
+/// saved at a fixed address, but not used as a computed destination or consumed by asm.
+priv struct RoleEnds {
+    returns: Map<u32, u64> = Map.new()
+    sizes: Map<u32, u64> = Map.new()
+}
+
+priv fn role_ends(f: ir.Func) -> RoleEnds {
+    let ends = RoleEnds {}
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        if f.blocks[b].end is .Return { value, .. } && value != ir.NONE {
+            let id = f.resolve(value)
+            ends.returns.insert(id, (ends.returns.get_cloned(id) ?? 0) + 1)
+        }
+        for s in f.blocks[b].stmts {
+            if s is .Store { addr, value } && f.as_fixed(addr).is_some() {
+                let id = f.resolve(value)
+                ends.sizes.insert(id, (ends.sizes.get_cloned(id) ?? 0) + 1)
+            }
+        }
+    }
+    ends
+}
+
+priv fn is_choice_input(f: ir.Func, node: ir.Node, id: u32) -> bool {
+    node.op == .Phi || (node.op == .Select && f.resolve(node.a) != id)
+}
+
+/// A known result on one path can be returned alongside another value. That
+/// doesn't give the choice a role, and the choice cannot supply another use.
+priv fn only_returned(f: ir.Func, users: Vec<Vec<u32>>, ends: RoleEnds, start: u32) -> bool {
+    let id = start
+    for _ in 0..f.nodes.len() {
+        if users[id].is_empty() { return false }
+        if (ends.returns.get_cloned(id) ?? 0) == users[id].len() { return true }
+        if users[id].len() != 1 { return false }
+        let next = users[id][0]
+        if next == ir.NONE || !is_choice_input(f, f.nodes[next], id) { return false }
+        id = next
+    }
+    false
+}
+
+priv fn add_role_value(f: ir.Func, raw: u32, mut seen: Set<u32>, mut work: Vec<u32>) {
+    let id = f.resolve(raw)
+    if seen.insert(id) { work.push(id) }
+}
+
+/// Check all definitions of the coalesced variable, then the uses of those
+/// definitions. Incoming values of a join don't get a name of their own from it.
+priv fn Printer.agrees_on_role(p: Printer, v: u32, role: ApiRole, calls: Map<u64, ApiCall>, users: Vec<Vec<u32>>, ends: RoleEnds) -> bool {
+    let f: view ir.Func = p.f
+    let address = role.is_address()
+    let result = role.is_count_result()
+    let t = p.types[v]
+    if address { if t.sort != .Pointer || t.bits != f.word { return false } }
+    else if !t.is_integer() || t.bits < 32 { return false }
+    let values: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    for id in p.plan.variables[v].members { add_role_value(f, id, mut seen, mut values) }
+    let next: u64 = 0
+    while next < values.len() {
+        let id = values[next]
+        next += 1
+        if id == ir.NONE || p.plan.reads_local.contains(id) { return false }
+        let n = f.nodes[id]
+        match n.op {
+            .Phi => for a in f.phis[n.imm].args { add_role_value(f, a, mut seen, mut values) }
+            .Select => { add_role_value(f, n.b, mut seen, mut values); add_role_value(f, n.c, mut seen, mut values) }
+            .Zext | .Sext | .Trunc if keeps_role(f, n, role) => add_role_value(f, n.a, mut seen, mut values)
+            .Load if !result && f.as_fixed(n.a).is_some() => ()
+            .Input if !result => ()
+            .Const if !result && (!address || n.imm == 0) => ()
+            .Address if address => ()
+            .Frame if role == .Buffer => ()
+            .Call if calls.get_cloned(n.imm) is .Some(api) && api.produces == role => ()
+            .Add | .Sub | .Mul if role == .Bytes => ()
+            _ => return false
+        }
+    }
+    // Separate subsequent casts from origins: these may only carry the same
+    // bits on to a use, not supply another definition of the variable.
+    let casts: Set<u32> = Set.new()
+    next = 0
+    while next < values.len() {
+        let id = values[next]
+        next += 1
+        let terminal: u64 = 0
+        for u in users[id] {
+            if u == ir.NONE { terminal += 1; continue }
+            let n = f.nodes[u]
+            match n.op {
+                .Call => {
+                    let .Some(api) = calls.get_cloned(n.imm) else { return false }
+                    if !agrees_at_call(f, n.imm, api, id, role) { return false }
+                }
+                .Phi | .Select => {
+                    if !is_choice_input(f, n, id) { return false }
+                    if !seen.contains(u) && !(result && only_returned(f, users, ends, u)) { return false }
+                }
+                .Eq | .Ne if !address || f.is_const(n.a, 0) || f.is_const(n.b, 0) => ()
+                .Slt | .Sle | .Ult | .Ule if !address => ()
+                .Zext | .Sext | .Trunc if keeps_role(f, n, role) => if !seen.contains(u) && casts.insert(u) { values.push(u) }
+                .Add | .Sub if result || role == .Bytes => ()
+                _ => return false
+            }
+        }
+        if terminal != 0 {
+            let returns = if address { 0 } else { ends.returns.get_cloned(id) ?? 0 }
+            let stores = if role == .Bytes { ends.sizes.get_cloned(id) ?? 0 } else { 0 }
+            if terminal > returns + stores { return false }
+        }
+    }
+    true
+}
+
+/// The role vocabulary and its decimal suffixes contain only letters and
+/// digits. Normalization cannot turn punctuation into one, but can drop a version.
+priv fn claims_role(symbol: str, label: str) -> bool {
+    symbol.starts_with(label) && (symbol.len() == label.len() || symbol.byte(label.len()) == '@')
+}
+
+priv fn Printer.role_taken(p: Printer, w: lift.World, label: str) -> bool {
+    let pc = p.f.blocks[0].addr
+    if w.reserves_name(label) || p.names.contains(label) || captures_name(p, w, label) { return true }
+    // These names are applied later. A guess must not force a parameter or a
+    // user-edited local to acquire a suffix.
+    if w.debug.functions.get_view(pc) is .Some(source) && source.params.any({ a => a.name == label }) { return true }
+    if w.debug.variables.get_view(pc) is .Some(vars) && vars.any({ v => v.value.name == label }) { return true }
+    for i in 0..p.objects.len() { if p.object_name(i) == label { return true } }
+    for s in w.image.symbols { if claims_role(s.name, label) { return true } }
+    for e in w.image.relocations.externs { if claims_role(e.name, label) { return true } }
+    for f in w.image.functions { if claims_role(f.name, label) { return true } }
+    for i in w.image.indirect { if claims_role(i.name, label) { return true } }
+    if w.image.thread_data is .Some(t) { for (_, _, name) in t.names { if claims_role(name, label) { return true } } }
+    for key in w.image.relocations.threads.keys_view() {
+        if w.image.relocations.threads.get_view(key) is .Some(slot) && claims_role(slot.name, label) { return true }
+    }
+    false
+}
+
+priv fn api_names(p: Printer, w: lift.World, params: Vec<u64>, extra: Vec<u64>) -> Map<u32, str> {
+    let names: Map<u32, str> = Map.new()
+    if !w.image.is_linux || w.image.relocations.glibc_imports.is_empty() { return names }
+    let calls: Map<u64, ApiCall> = Map.new()
+    let votes: Map<u32, ApiRole> = Map.new()
+    for i in 0..p.f.calls.len() {
+        let c = p.f.calls[i]
+        if c.node == ir.NONE || !p.plan.live[c.node] { continue }
+        let .Some(api) = p.api_call(w, c) else { continue }
+        calls.insert(i, api)
+        if api.produces.is_count_result() { p.vote_api(mut votes, c.node, api.produces) }
+        for k in 0..c.args.len() { p.vote_api(mut votes, c.args[k], api.role_at(k)) }
+    }
+    if votes.is_empty() { return names }
+    let users = p.f.users(p.f.live())
+    let ends = role_ends(p.f)
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..p.names.len() {
+        let v = i.to_u32()
+        let .Some(role) = votes.get_cloned(v) else { continue }
+        if role == .Conflict || params.contains(i) || extra.contains(i) || !p.agrees_on_role(v, role, calls, users, ends) { continue }
+        let base = role.label()
+        let count = (counts.get_cloned(base) ?? 0) + 1
+        let label = if count == 1 { base.clone() } else { "$base$count" }
+        counts.insert(move base, count)
+        if !p.role_taken(w, label) { names.insert(v, move label) }
+    }
+    names
+}

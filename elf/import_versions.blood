@@ -3,16 +3,24 @@
 namespace elf
 
 priv const SHT_VERNEED: u32 = 0x6fff_fffe
+priv const DT_VERNEEDNUM: u64 = 0x6fff_ffff
 
 pub struct ImportVersions {
     /// By the index of the symbol table.
     priv numbers: Map<u32, binfmt.Shdr> = Map.new()
     /// By the index of its string table and the version number.
     priv names: Map<(u32, u16), str> = Map.new()
+    /// The dynamic symbol table and the version indices it requires from glibc.
+    priv libc_table: u32 = std.u32.MAX
+    priv libc_numbers: Set<u16> = Set.new()
 }
 
 priv fn import_versions(bytes: [u8], elf: binfmt.Elf64File) -> ImportVersions {
     let versions = ImportVersions {}
+    if libc_requirements(bytes, elf) is .Some((table, numbers)) {
+        versions.libc_table = table
+        versions.libc_numbers = move numbers
+    }
     for s in elf.shdrs {
         if s.sh_link.to_u64() >= elf.shdrs.len() { continue }
         if s.sh_type == SHT_VERSIONS { versions.numbers.insert(s.sh_link, s) }
@@ -59,4 +67,134 @@ pub fn ImportVersions.requested(v: ImportVersions, bytes: [u8], symbols: u32, st
     let number = half(bytes, table.sh_offset + index * 2) & 0x7fff
     if number <= 1 { return "" }
     v.names.get_cloned((strings, number)) ?? "?$number"
+}
+
+/// A version is evidence only for the symbol using that index in the loader's own table.
+priv fn uses_glibc(v: ImportVersions, bytes: [u8], symbols: u32, index: u64) -> bool {
+    if v.libc_table != symbols { return false }
+    let .Some(rows) = v.numbers.get_view(symbols) else { return false }
+    index < table_rows(bytes, rows, 2) && v.libc_numbers.contains(half(bytes, rows.sh_offset + index * 2) & 0x7fff)
+}
+
+priv fn need_text(bytes: [u8], strings: binfmt.Shdr, index: u64) -> Option<(u64, u64)> {
+    if index >= strings.sh_size { return .None }
+    let start = strings.sh_offset + index
+    let end = strings.sh_offset + strings.sh_size
+    let zero = std.bytes.find_byte(bytes, start, end, 0)
+    if zero <= start || zero >= end { .None } else { .Some((start, zero)) }
+}
+
+priv fn glibc_version(name: [u8]) -> bool {
+    if !name.starts_with(b"GLIBC_") { return false }
+    let digit = false
+    let dot = false
+    for c in name[6..] {
+        if c == '.' && digit { dot = true; digit = false }
+        else if c >= '0' && c <= '9' { digit = true }
+        else { return false }
+    }
+    digit && dot
+}
+
+/// A requirement stores the SysV ELF hash of its version name.
+priv fn version_hash(name: [u8]) -> u32 {
+    let hash: u32 = 0
+    for c in name {
+        hash = (hash << 4).wrapping_add(c.to_u32())
+        let high = hash & 0xf000_0000
+        hash = (hash ^ (high >> 24)) & ~high
+    }
+    hash
+}
+
+/// A section header alone is not a loader binding. Match its type, address
+/// and file extent, and require one unambiguous table at that address.
+priv fn loader_section(bytes: [u8], elf: binfmt.Elf64File, kind: u32, addr: u64) -> Option<u32> {
+    let (at, room) = place_in_file(bytes, elf, addr)?
+    let found: Option<u32> = .None
+    for i in 0..elf.shdrs.len() {
+        let s = elf.shdrs[i]
+        if s.sh_type != kind || s.sh_addr != addr { continue }
+        if found.is_some() || s.sh_offset != at || s.sh_size > room || s.sh_flags & SHF_ALLOC == 0 { return .None }
+        found = .Some(i.to_u32())
+    }
+    found
+}
+
+/// For role hints we need stronger evidence than the version spelling used in
+/// `.symver`. The requirement must belong to the libc dependency itself.
+priv fn libc_requirements(bytes: [u8], elf: binfmt.Elf64File) -> Option<(u32, Set<u16>)> {
+    let width: u64 = if is_narrow(bytes) { 4 } else { 8 }
+    let entry: Option<binfmt.Phdr> = .None
+    for p in elf.phdrs {
+        if p.p_type != binfmt.PT_DYNAMIC { continue }
+        if entry.is_some() { return .None }
+        entry = .Some(p)
+    }
+    let dynamic = entry?
+    let (at, room) = place_in_file(bytes, elf, dynamic.p_vaddr)?
+    if at != dynamic.p_offset || dynamic.p_filesz > room { return .None }
+    let tags: Map<u64, u64> = Map.new()
+    let needed: Vec<u64> = []
+    let ended = for i in 0..dynamic.p_filesz / (2 * width) {
+        let row = at + i * 2 * width
+        let tag = load_word(bytes, row, width)
+        if tag == 0 { break true }
+        let value = load_word(bytes, row + width, width)
+        match tag {
+            DT_NEEDED => needed.push(value)
+            DT_STRTAB | DT_STRSZ | DT_SYMTAB | DT_VERSYM | DT_VERNEED | DT_VERNEEDNUM => {
+                if tags.contains(tag) { return .None }
+                tags.insert(tag, value)
+            }
+            _ => ()
+        }
+    } else { false }
+    if !ended || needed.is_empty() { return .None }
+    let strings_index = loader_section(bytes, elf, SHT_STRTAB, tags.lookup(DT_STRTAB)?)?
+    let strings = elf.shdrs[strings_index]
+    if strings.sh_size != tags.lookup(DT_STRSZ)? { return .None }
+    if !needed.any({ index => need_text(bytes, strings, index) is .Some((start, end)) && bytes[start..end] == b"libc.so.6" }) { return .None }
+    let symbols = loader_section(bytes, elf, SHT_DYNSYM, tags.lookup(DT_SYMTAB)?)?
+    let numbers = loader_section(bytes, elf, SHT_VERSIONS, tags.lookup(DT_VERSYM)?)?
+    let requirements = loader_section(bytes, elf, SHT_VERNEED, tags.lookup(DT_VERNEED)?)?
+    let needs = elf.shdrs[requirements]
+    let count = tags.lookup(DT_VERNEEDNUM)?
+    if elf.shdrs[symbols].sh_link != strings_index || elf.shdrs[numbers].sh_link != symbols || needs.sh_link != strings_index { return .None }
+    // The tolerant reader must pick the very same tables.
+    for i in 0..elf.shdrs.len() {
+        let s = elf.shdrs[i]
+        if i != numbers.to_u64() && s.sh_type == SHT_VERSIONS && s.sh_link == symbols { return .None }
+        if i != requirements.to_u64() && s.sh_type == SHT_VERNEED && s.sh_link == strings_index { return .None }
+    }
+    let seen: Set<u16> = Set.new()
+    let libc: Set<u16> = Set.new()
+    let need = needs.sh_offset
+    let end = need + needs.sh_size
+    if count == 0 || count > needs.sh_size / 16 { return .None }
+    for i in 0..count {
+        if end - need < 16 || half(bytes, need) != 1 { return .None }
+        let (file, file_end) = need_text(bytes, strings, wide(bytes, need + 4))?
+        let is_libc = bytes[file..file_end] == b"libc.so.6"
+        let next = wide(bytes, need + 12)
+        if (next == 0) != (i + 1 == count) || (next != 0 && (next < 16 || next % 4 != 0 || next > end - need)) { return .None }
+        let limit = if next == 0 { end } else { need + next }
+        let first = wide(bytes, need + 8)
+        let rows = half(bytes, need + 2).to_u64()
+        if first < 16 || first % 4 != 0 || first > limit - need || rows == 0 || rows > (limit - need - first) / 16 { return .None }
+        let aux = need + first
+        for j in 0..rows {
+            if limit - aux < 16 { return .None }
+            let (start, stop) = need_text(bytes, strings, wide(bytes, aux + 8))?
+            let version: [u8] = bytes[start..stop]
+            let number = half(bytes, aux + 6) & 0x7fff
+            if number <= 1 || !seen.insert(number) || word32(bytes, aux) != version_hash(version) { return .None }
+            if is_libc && half(bytes, aux + 4) == 0 && glibc_version(version) { libc.insert(number) }
+            let step = wide(bytes, aux + 12)
+            if (step == 0) != (j + 1 == rows) || (step != 0 && (step < 16 || step % 4 != 0 || step > limit - aux)) { return .None }
+            aux += step
+        }
+        need = limit
+    }
+    if libc.is_empty() { .None } else { .Some((symbols, move libc)) }
 }
