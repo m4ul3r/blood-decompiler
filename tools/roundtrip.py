@@ -1148,7 +1148,7 @@ def check_readable(target, tool, source, specs, build, trials, work, show_partia
     return tally, failures, dict(build=build, source=source, command=command, functions=outcomes)
 
 
-def compare_readable(target, tool, original_path, specs, trials, prefix, label, show_partial, fragment=None):
+def compare_readable(target, tool, original_path, specs, trials, prefix, label, show_partial, fragment=None, *, compiled=None):
     """Check named fragments, or the exact definitions with preamble supplied by climb.py. A compile
     failure can be WRONG without a comparison having taken place."""
     tally, failures, outcomes, compared = collections.Counter(), [], {}, set()
@@ -1168,43 +1168,56 @@ def compare_readable(target, tool, original_path, specs, trials, prefix, label, 
         shown = re.search(r"^// Function: (\w+) @", text, re.M)
         definition = text[shown.start():] if shown else text
         header = next((line for line in definition.splitlines() if not line.startswith("//")), "")
-        rename = [f"-D{shown[1]}={spec[0]}"] if shown and shown[1] != spec[0] else []
-        caller, renames = ("", []) if rename else as_c_calls(header, target.machine[0])
-        rename += renames
-        with open(path + ".c", "w") as out:
-            if target.rebuild == "clang" and "_Float128" in text:
-                # Clang does not know GCC's name for a number of 128 bits.
-                out.write(f"typedef {target.float128} _Float128;\n")
-            out.write(text)
-            out.write(caller)
-        rebuild = [*target.rebuilder(), *STRICT, *rename, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
-        built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
-        missing, bare = sorted(set(re.findall(r"undefined reference to `(\w+)'", built.stderr))), []
-        if missing and failure is None:
-            found = {name: place for name in missing if (place := twin.find(name))}
-            unknown = [name for name in missing if name not in found and name.startswith("unknown_")]
-            rest = [name for name in missing if name not in found and name not in unknown and name != "thread_offset"]
-            if rest and not helpers:
-                helpers = compile_helpers([*target.compiler("gcc"), "-O1", *target.flags], tool, original_path, prefix + "-helpers")
-            if not rest or helpers[0]:
-                # Without a declaration, C takes a function to return an `int`.
-                bare = [name for name in rest if name in helpers[1] and not re.search(rf"^\s*extern\b.*\b{name}\(", text, re.M)]
-                Path(path + ".twin.c").write_text(twin.pointers(found, unknown, "thread_offset" in missing))
-                lines = [helpers[1][name] for name in bare] + ["intptr_t thread_offset(const char *);"] * ("thread_offset" in missing)
-                Path(path + ".h").write_text("\n".join(["#include <stdint.h>", *(f"struct {tag};" for tag in sorted(set(re.findall(r"struct (\w+)", " ".join(lines))))), *lines, ""]))
-                more = [*(f"-D{name}=(*original_{name})" for name in found), "-include", path + ".h", "-D_GNU_SOURCE", path + ".twin.c", *([helpers[0]] if rest else []), "-Wl,--no-as-needed"]
-                built = subprocess.run([*rebuild, *more, twin.path, "-lm"], capture_output=True, text=True)
+        # The complete text includes the preamble. Reuse only a successful link, never a verdict:
+        # compare_one loads fresh copies of the original and rebuilt libraries in another process.
+        previous = compiled.get(spec[0]) if compiled is not None else None
+        bare, error = [], None
+        if previous and previous[0] == text:
+            path = previous[1]
+        else:
+            rename = [f"-D{shown[1]}={spec[0]}"] if shown and shown[1] != spec[0] else []
+            caller, renames = ("", []) if rename else as_c_calls(header, target.machine[0])
+            rename += renames
+            with open(path + ".c", "w") as out:
+                if target.rebuild == "clang" and "_Float128" in text:
+                    # Clang does not know GCC's name for a number of 128 bits.
+                    out.write(f"typedef {target.float128} _Float128;\n")
+                out.write(text)
+                out.write(caller)
+            rebuild = [*target.rebuilder(), *STRICT, *rename, "-shared", "-fPIC", "-Wl,-Bsymbolic,-z,defs", "-o", path + ".so", path + ".c"]
+            built = subprocess.run([*rebuild, twin.path, "-lm"], capture_output=True, text=True)
+            missing = sorted(set(re.findall(r"undefined reference to `(\w+)'", built.stderr)))
+            rest = []
+            if missing and failure is None:
+                found = {name: place for name in missing if (place := twin.find(name))}
+                unknown = [name for name in missing if name not in found and name.startswith("unknown_")]
+                rest = [name for name in missing if name not in found and name not in unknown and name != "thread_offset"]
+                if rest and not helpers:
+                    helpers = compile_helpers([*target.compiler("gcc"), "-O1", *target.flags], tool, original_path, prefix + "-helpers")
+                if not rest or helpers[0]:
+                    # Without a declaration, C takes a function to return an `int`.
+                    bare = [name for name in rest if name in helpers[1] and not re.search(rf"^\s*extern\b.*\b{name}\(", text, re.M)]
+                    Path(path + ".twin.c").write_text(twin.pointers(found, unknown, "thread_offset" in missing))
+                    lines = [helpers[1][name] for name in bare] + ["intptr_t thread_offset(const char *);"] * ("thread_offset" in missing)
+                    Path(path + ".h").write_text("\n".join(["#include <stdint.h>", *(f"struct {tag};" for tag in sorted(set(re.findall(r"struct (\w+)", " ".join(lines))))), *lines, ""]))
+                    more = [*(f"-D{name}=(*original_{name})" for name in found), "-include", path + ".h", "-D_GNU_SOURCE", path + ".twin.c", *([helpers[0]] if rest else []), "-Wl,--no-as-needed"]
+                    built = subprocess.run([*rebuild, *more, twin.path, "-lm"], capture_output=True, text=True)
+            if built.returncode:
+                error = built.stderr
+            elif compiled is not None and not rest:
+                # A helper object comes from this tool's `unit`, not the fragment, and may differ.
+                compiled[spec[0]] = text, path
         if failure is not None:
             message = f"{spec[0]}: bloodcomp failed: {failure}"
-        elif built.returncode and "undefined reference" in built.stderr:
+        elif error is not None and "undefined reference" in error:
             tally["apart"] += 1
-            lacks = sorted(set(re.findall(r"undefined reference to `(\w+)'", built.stderr)))
+            lacks = sorted(set(re.findall(r"undefined reference to `(\w+)'", error)))
             message = f"{spec[0]} needs {', '.join(lacks)}"
             outcomes[spec[0]] = ("apart", message)
             failures.append(f"{label} left out: {message}")
             continue
-        elif built.returncode:
-            message = f"{spec[0]} does not compile: {errors_in(built.stderr)[:300]}"
+        elif error is not None:
+            message = f"{spec[0]} does not compile: {errors_in(error)[:300]}"
         else:
             message = target.compare_one(original_path, path + ".so", spec, shown_kind(header, spec[1]), trials)
             # Count matches and observed mismatches, not skipped trials or runner errors.
@@ -1223,7 +1236,7 @@ def compare_readable(target, tool, original_path, specs, trials, prefix, label, 
             tally["WRONG"] += 1
             failures.append(f"{label} {message}")
         outcomes[spec[0]] = (next(iter(tally - before)), message)
-        if bare and not built.returncode:
+        if bare and error is None:
             tally["bare"] += 1
             if show_partial:
                 failures.append(f"{label} without declaration: {spec[0]} calls {', '.join(bare)}")
@@ -1267,7 +1280,7 @@ def main():
     builds = options.builds.split(",") if options.builds else target.builds
     trials = Trials(options.trials, options.seed, target.nan)
     total, all_failures, report, broken = collections.Counter(), [], [], []
-    with tempfile.TemporaryDirectory() as temporary, concurrent.futures.ProcessPoolExecutor() as pool:
+    with tempfile.TemporaryDirectory() as temporary:
         work = options.keep or temporary
         os.makedirs(work, exist_ok=True)
         for first in range(0, options.random, 50):
@@ -1296,16 +1309,21 @@ def main():
             if found or outside or not elsewhere:
                 for is_outside, listed in ((False, found), (True, outside)):
                     specs[source, is_outside] = [s for s in listed if not options.only or s[0] in options.only.split(",")]
-        target.prepare(pool, work, specs, trials)
+        # Don't fork a machine's worth of workers for a single source and build.
+        cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+        workers = min(cpus, max(1, len(builds) * len(options.sources)))
         jobs = []
-        for build in builds:
-            for source, is_outside in specs:
-                if is_outside:
-                    continue
-                listed = specs[source, False]
-                check = (check_readable, target, options.tool, source, listed, build, trials, work, options.partial) if options.readable else (
-                    check_build, target, options.tool, source, listed, specs[source, True], lost[source], build, trials, work, options.partial, options.tool_is_source)
-                jobs.append((build, source, pool.submit(*check)))
+        with concurrent.futures.ProcessPoolExecutor(workers) as pool:
+            # Readable fragments generate their own per-function calls in compare_one.
+            target.prepare(pool, work, {} if options.readable else specs, trials)
+            for build in builds:
+                for source, is_outside in specs:
+                    if is_outside:
+                        continue
+                    listed = specs[source, False]
+                    check = (check_readable, target, options.tool, source, listed, build, trials, work, options.partial) if options.readable else (
+                        check_build, target, options.tool, source, listed, specs[source, True], lost[source], build, trials, work, options.partial, options.tool_is_source)
+                    jobs.append((build, source, pool.submit(*check)))
         for build in builds:
             tally = collections.Counter()
             for _, source, job in (j for j in jobs if j[0] == build):
