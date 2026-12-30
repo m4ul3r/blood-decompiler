@@ -1,3 +1,4 @@
+import json
 import pathlib
 import tempfile
 import unittest
@@ -40,6 +41,33 @@ class Regressions(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "missing_function"):
             regressions.lint(self.base)
 
+    def test_cached_verdict_must_cover_each_case_and_be_reusable(self):
+        pin = regressions.pin(pathlib.Path(__file__).resolve().parents[1])
+        (self.head / "package.blood").write_text(f'Package {{\n    name: "sample"\n    toolchain: "{pin}"\n}}\n')
+        source = self.head / "main.blood"
+        program = 'fn increment(n: u64) -> u64 { n + 1 }\ntest "increases" (seed: u64) { assert increment(seed) > seed }\n'
+        source.write_text(program)
+        for _ in range(2):
+            report = json.loads(regressions.blood(self.head, "test", "--json", capture_output=True, check=True).stdout)
+            regressions.check_tests(report)
+        test, = report["choices"]
+        self.assertTrue(test["cached"])
+        test["observation"]["ran"] -= 1
+        with self.assertRaisesRegex(SystemExit, "increases: incomplete"):
+            regressions.check_tests(report)
+        test["observation"]["ran"] += 1
+        test["tier"] = "HostEffectful"
+        with self.assertRaisesRegex(SystemExit, "increases: reused"):
+            regressions.check_tests(report)
+
+        # The test itself hasn't changed, but the code it calls has.
+        source.write_text(program.replace("n + 1", "n"))
+        failed = regressions.blood(self.head, "test", "--json", capture_output=True)
+        self.assertNotEqual(failed.returncode, 0)
+        failure, = json.loads(failed.stdout)["choices"]
+        self.assertFalse(failure["cached"])
+        self.assertEqual(failure["observation"]["stop"], "Failed")
+
     def test_one_fix_does_not_excuse_a_new_wrong_function(self):
         source = self.base.parent / "calls.c"
         text = """//@ i32 first i32
@@ -68,4 +96,5 @@ def load_tests(loader, tests, pattern):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    # Expected negative controls print warnings and Actions notices. Show them only if the test fails.
+    unittest.main(buffer=True)
