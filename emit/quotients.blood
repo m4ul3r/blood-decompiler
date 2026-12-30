@@ -1,0 +1,111 @@
+/// Reconnect the split uses of a signed loop quotient without disturbing the
+/// original signedness evidence, the assignment schedule, or other live products.
+namespace emit
+
+/// The two operands of a zero test once written as a subtraction, and the
+/// signed division that the back edge already carries into its own dividend.
+priv fn loop_reciprocal(f: ir.Func, loop_: Loop) -> Option<((u32, u32), u32)> {
+    if loop_.latches.len() != 1 { return .None }
+    let latch = loop_.latches[0]
+    let .Branch { cond, yes, no } = f.blocks[latch].end else { return .None }
+    let check = f.node(cond)
+    if yes == no || (check.op != .Eq && check.op != .Ne) { return .None }
+    let header = loop_.header
+    if (if check.op == .Eq { no } else { yes }) != header { return .None }
+    let left = f.resolve(check.a)
+    let right = f.resolve(check.b)
+    for (a, b) in [(left, right), (right, left)] {
+        let .Some((x, d)) = f.signed_reciprocal(a, b) else { continue }
+        let n = f.nodes[x]
+        if n.op != .Phi || f.phis[n.imm].block != header { continue }
+        for i in 0..f.blocks[header].preds.len() {
+            if f.blocks[header].preds[i] != latch || i >= f.phis[n.imm].args.len() { continue }
+            let at = f.resolve(f.phis[n.imm].args[i])
+            if at == ir.NONE { continue }
+            let q = f.nodes[at]
+            if q.op == .Sdiv && q.bits == n.bits && f.resolve(q.a) == x && f.is_const(q.b, d) { return .Some(((a, b), at)) }
+        }
+    }
+    .None
+}
+
+priv fn cut_source(f: ir.Func, id: u32, bits: u8) -> Option<u32> {
+    let n = f.node(id)
+    if n.op == .Trunc && n.bits == bits { .Some(f.resolve(n.a)) } else { .None }
+}
+
+/// Truncation distributes over subtraction and multiplication. Reuse the
+/// whole quotient only for the exact cuts in `x - q*d` or its opposite.
+priv fn loop_digit(f: ir.Func, n: ir.Node, quotients: Map<(u32, u32), u32>) -> Option<((u32, u32), u32, bool)> {
+    for reversed in [false, true] {
+        let .Some(x) = cut_source(f, if reversed { n.b } else { n.a }, n.bits) else { continue }
+        let times = f.node(if reversed { n.a } else { n.b })
+        if times.op != .Mul || times.bits != n.bits { continue }
+        let difference = f.node(times.a)
+        if difference.op != .Sub || difference.bits != n.bits { continue }
+        let .Some(a) = cut_source(f, difference.a, n.bits) else { continue }
+        let .Some(b) = cut_source(f, difference.b, n.bits) else { continue }
+        let .Some(next) = quotients.get_cloned((a, b)) else { continue }
+        let q = f.nodes[next]
+        if n.bits < q.bits && f.resolve(q.a) == x && f.as_const(times.b) == f.as_const(q.b) { return .Some(((a, b), next, reversed)) }
+    }
+    .None
+}
+
+/// The discarded operators are pure. If the planner gave any of them a
+/// variable, however, it can have reused the dividend's variable by now.
+priv fn reads_dividend(f: ir.Func, plan: Plan, id: u32, x: u32) -> bool {
+    let reads = plan.reads_of_use(f, id)
+    reads.len() == 1 && reads[0] == x
+}
+
+priv fn comparison_key(a: u32, b: u32) -> (u32, u32) { if a < b { (a, b) } else { (b, a) } }
+
+priv fn loop_quotient_spellings(mut f: ir.Func, plan: Plan, flow: Flow) -> Map<u32, u32> {
+    let quotients: Map<(u32, u32), u32> = Map.new()
+    for l in flow.loops {
+        if loop_reciprocal(f, l) is .Some((pair, at)) { quotients.insert(pair, at) }
+    }
+    let spellings = Map.new()
+    if quotients.is_empty() { return spellings }
+    let nodes = f.nodes.len()
+    let tests: Map<(u32, u32), (u32, u32)> = Map.new()
+    for i in 0..plan.live.len() {
+        let n = f.nodes[i]
+        if n.op != .Sub || (n.bits != 8 && n.bits != 16 && n.bits != 32) || !plan.live[i] { continue }
+        let id = i.to_u32()
+        if f.resolve(id) != id { continue }
+        let .Some(((a, b), next, reversed)) = loop_digit(f, n, quotients) else { continue }
+        let q = f.nodes[next]
+        if !reads_dividend(f, plan, id, f.resolve(q.a)) { continue }
+        // The positive divisor is at least two: neither division of INT_MIN
+        // nor negating its remainder can overflow. Keep the original cut.
+        let remainder = f.fresh(ir.Node { op: .Srem, ..q })
+        let value = if reversed { f.fresh(ir.Node { op: .Neg, bits: q.bits, a: remainder, b: ir.NONE, c: ir.NONE, imm: 0 }) } else { remainder }
+        spellings.insert(id, f.fresh(ir.Node { op: .Trunc, bits: n.bits, a: value, b: ir.NONE, c: ir.NONE, imm: 0 }))
+        let pair = comparison_key(a, b)
+        if !tests.contains(pair) {
+            // Inline a fresh division, not the back-edge value's variable,
+            // which may be computed after the test.
+            let quotient = f.fresh(q)
+            let zero = f.fresh(ir.Node { op: .Const, bits: q.bits, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: 0 })
+            tests.insert(pair, (quotient, zero))
+        }
+    }
+    if tests.is_empty() { return spellings }
+    // Structuring can invert a test. Either comparison of the same whole
+    // words is a zero test; a comparison of their cuts is not.
+    for i in 0..nodes {
+        let n = f.nodes[i]
+        if n.op != .Eq && n.op != .Ne { continue }
+        let id = i.to_u32()
+        if f.resolve(id) != id { continue }
+        let a = f.resolve(n.a)
+        let b = f.resolve(n.b)
+        let .Some((next, zero)) = tests.get_cloned(comparison_key(a, b)) else { continue }
+        if reads_dividend(f, plan, id, f.resolve(f.nodes[next].a)) {
+            spellings.insert(id, f.fresh(ir.Node { a: next, b: zero, ..n }))
+        }
+    }
+    spellings
+}
