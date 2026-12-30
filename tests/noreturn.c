@@ -105,3 +105,15 @@ KEEP int32_t checked_third(int32_t a) {
     if (r < 0 && never_set) return gives_up(a);
     return r;
 }
+
+//@only arm32
+#ifdef __arm__
+// Unlike checked_third, this caller really needs the original upper half in r1.
+KEEP uint64_t give_up_pair(int32_t code) { return gives_up(code); }
+//@ u64 checked_half u64
+KEEP uint64_t checked_half(uint64_t a) {
+    int32_t r = third((int32_t)a);
+    if (r < 0 && never_set) return give_up_pair((int32_t)a);
+    return (a & (UINT64_MAX << 32)) | (uint32_t)r;
+}
+#endif

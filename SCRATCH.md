@@ -1268,6 +1268,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   return (`World.keeps_call_word`). A lone comparison of a loaded word can just be a check. Otherwise a jump
   beside a dedicated result can still show the C return type of the callee: `return luaL_error(...)` next to
   `return 0` (`World.dead_returns`).
+- On 32-bit ARM a call can supply a new low word while the high word is the incoming `r1`. With no caller to
+  distinguish this from a scalar result, `unit` preserves both. An explicit, separate restore of `r1` for the
+  return also shows the reader the upper half; leaving it untouched does not.
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `lift/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
