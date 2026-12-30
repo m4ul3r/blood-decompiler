@@ -35,8 +35,16 @@ priv fn check_edit_id(e: Edit) fails { bsqlite.Error } {
     if !valid { fail bsqlite.Error.Corrupt }
 }
 
-priv fn stored_edit(row: bsqlite.OutRow) -> Edit fails { bsqlite.Error } {
-    let e = Edit { kind: db_text(row, 0)?, addr: parse_index_address(db_text(row, 1)?)?, key: db_text(row, 2)?, value: db_text(row, 3)? }
+/// Transfer the UTF-8 buffer out of a query result: patch values can be large.
+priv fn take_edit_value(mut row: bsqlite.OutRow, column: u64) -> str fails { bsqlite.Error } {
+    let cell = row.vals.replace(column, .Null) catch { _ => fail bsqlite.Error.Corrupt }
+    let .Text(bytes) = move cell else { fail bsqlite.Error.Corrupt }
+    std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(move bytes)) catch { _ => fail bsqlite.Error.Corrupt }
+}
+
+priv fn stored_edit(mut row: bsqlite.OutRow) -> Edit fails { bsqlite.Error } {
+    let value = take_edit_value(mut row, 3)?
+    let e = Edit { kind: db_text(row, 0)?, addr: parse_index_address(db_text(row, 1)?)?, key: db_text(row, 2)?, value: move value }
     check_edit_id(e)?
     move e
 }
@@ -55,8 +63,8 @@ priv fn project_edits(mut db: bsqlite.Database, image: i64) -> ProjectState need
         state.revision = db_number(head.rows[0], 0)?
         if state.revision <= 0 || db_number(head.rows[0], 1)? != rows.len().to_i64() { fail bsqlite.Error.Corrupt }
     }
-    for row in rows.rows {
-        let e = stored_edit(row)?
+    for row in mut rows.rows {
+        let e = stored_edit(mut row)?
         let n = state.edits.len()
         if e.value.is_empty() || (n != 0 && history_order(state.edits[n - 1], e) != .Less) { fail bsqlite.Error.Corrupt }
         state.edits.push(move e)
@@ -100,6 +108,7 @@ priv struct Revision {
     label: str
     target: i64
     count: i64
+    active: i64
     offset: u64 = 0
 }
 
@@ -175,19 +184,19 @@ priv struct Journal {
 /// Reconstruct stacks from headers only. Checkpointing never loses redo; new
 /// edits abandon redo without discarding the old branch or any of its names.
 priv fn read_journal(mut db: bsqlite.Database, state: ProjectState) -> Journal needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params("SELECT revision, action, author, label, target, delta_count FROM revisions WHERE image=? ORDER BY revision", [bsqlite.OwnedVal.Int(state.image)])?
+    let rows = db.query_params("SELECT revision, action, author, label, target, delta_count, active_count FROM revisions WHERE image=? ORDER BY revision", [bsqlite.OwnedVal.Int(state.image)])?
     if rows.len().to_i64() != state.revision { fail bsqlite.Error.Corrupt }
-    let journal = Journal {}
+    let journal = Journal { entries: Vec.with_capacity(rows.len()) }
     for row in rows.rows {
         let n = db_number(row, 0)?
-        let r = Revision { action: db_text(row, 1)?, author: db_text(row, 2)?, label: db_text(row, 3)?, target: db_number(row, 4)?, count: db_number(row, 5)? }
-        if n != journal.entries.len().to_i64() + 1 || r.target < 0 || r.target >= n { fail bsqlite.Error.Corrupt }
+        let r = Revision { action: db_text(row, 1)?, author: db_text(row, 2)?, label: db_text(row, 3)?, target: db_number(row, 4)?, count: db_number(row, 5)?, active: db_number(row, 6)? }
+        if n != journal.entries.len().to_i64() + 1 || r.target < 0 || r.target >= n || r.active < 0 { fail bsqlite.Error.Corrupt }
         match r.action {
             "edit" | "restore" => {
                 if r.count <= 0 { fail bsqlite.Error.Corrupt }
                 if r.action == "edit" {
                     if r.target != 0 { fail bsqlite.Error.Corrupt }
-                } else if journal.checkpoints.lookup(r.label) != .Some(r.target) { fail bsqlite.Error.Corrupt }
+                } else if journal.checkpoints.lookup(r.label) != .Some(r.target) || journal.entries[r.target.to_u64() - 1].active != r.active { fail bsqlite.Error.Corrupt }
                 journal.undo.push(n)
                 journal.redo.clear()
             }
@@ -212,16 +221,34 @@ priv fn read_journal(mut db: bsqlite.Database, state: ProjectState) -> Journal n
 
 priv struct Delta { edit: Edit, old: str }
 
-priv fn read_deltas(rows: bsqlite.RowSet, n: i64, count: i64, mut deltas: Vec<Delta>) fails { bsqlite.Error } {
+priv fn read_deltas(mut rows: bsqlite.RowSet, n: i64, count: i64, mut deltas: Vec<Delta>) fails { bsqlite.Error } {
     let start = deltas.len()
     if count.to_u64() > rows.len() - start { fail bsqlite.Error.Corrupt }
     for i in start..start + count.to_u64() {
-        let row: view bsqlite.OutRow = rows.rows[i]
-        let edit = stored_edit(row)?
-        let old = db_text(row, 4)?
-        if db_number(row, 5)? != n || old == edit.value || (i > start && history_order(deltas[i - 1].edit, edit) != .Less) { fail bsqlite.Error.Corrupt }
+        let edit = stored_edit(mut rows.rows[i])?
+        let old = take_edit_value(mut rows.rows[i], 4)?
+        if db_number(rows.rows[i], 5)? != n || old == edit.value || (i > start && history_order(deltas[i - 1].edit, edit) != .Less) { fail bsqlite.Error.Corrupt }
         deltas.push(Delta { edit: move edit, old: move old })
     }
+}
+
+priv fn journal_deltas(mut db: bsqlite.Database, image: i64, mut journal: Journal) -> Vec<Delta> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT kind, address, slot, new_value, old_value, revision FROM edit_changes WHERE image=? ORDER BY revision, kind, address, slot", [bsqlite.OwnedVal.Int(image)])?
+    let deltas: Vec<Delta> = Vec.with_capacity(rows.len())
+    for i in 0..journal.entries.len() {
+        let source = journal.entries[i].target
+        if journal.entries[i].action == "undo" || journal.entries[i].action == "redo" {
+            let offset = journal.entries[source.to_u64() - 1].offset
+            let count = journal.entries[source.to_u64() - 1].count
+            journal.entries[i].offset = offset
+            journal.entries[i].count = count
+        } else {
+            journal.entries[i].offset = deltas.len()
+            read_deltas(mut rows, i.to_i64() + 1, journal.entries[i].count, mut deltas)?
+        }
+    }
+    if deltas.len() != rows.len() { fail bsqlite.Error.Corrupt }
+    move deltas
 }
 
 priv fn quote_history(mut out: std.bytes.Bytes, s: str) {
@@ -268,35 +295,93 @@ priv fn applied_delta(d: Delta, reverse: bool) -> Edit {
 @derive(Eq, Hash)
 priv struct EditSlot { kind: str, addr: u64, key: str }
 
-/// Walk the chronological journal backwards, not the current undo stack:
-/// restoring a checkpoint on an abandoned branch must recover that branch.
-priv fn rewind_edits(state: ProjectState, entries: [Revision], deltas: [Delta], stop: i64) -> Vec<Edit> fails { bsqlite.Error } {
-    // Each slot points into the immutable log; don't copy large patch bodies
-    // on every step, or at all when only checking history for display.
-    let slots: Map<EditSlot, (u64, bool)> = Map.new()
+@derive(Copy)
+priv struct DeltaSide { index: u64, old: bool }
+
+priv fn delta_value(deltas: [Delta], side: DeltaSide) -> view str {
+    if side.old { deltas[side.index].old } else { deltas[side.index].edit.value }
+}
+
+@derive(Copy)
+priv struct RewoundSlot { current: DeltaSide, span: u64 = std.u64.MAX }
+
+@derive(Copy)
+priv struct EditSpan { before: DeltaSide, after: DeltaSide }
+
+/// Check the complete chronological journal, including abandoned branches.
+/// For each slot touched in (lo, hi], keep just the two outer values, by
+/// reference into the immutable deltas. History alone needs no spans.
+priv fn rewind_edits(state: ProjectState, entries: [Revision], deltas: [Delta], lo: i64, hi: i64) -> Vec<EditSpan> fails { bsqlite.Error } {
+    let slots: Map<EditSlot, RewoundSlot> = Map.new()
+    let spans: Vec<EditSpan> = []
+    let active = state.edits.len().to_i64()
     let i = entries.len()
-    while i > stop.to_u64() {
+    while i > 0 {
         i -= 1
         let r: view Revision = entries[i]
+        if r.active != active { fail bsqlite.Error.Corrupt }
+        let undo = r.action == "undo"
+        let capture = i >= lo.to_u64() && i < hi.to_u64()
         for j in r.offset..r.offset + r.count.to_u64() {
             let d: view Delta = deltas[j]
             let id = EditSlot { kind: d.edit.kind.clone(), addr: d.edit.addr, key: d.edit.key.clone() }
-            let undo = r.action == "undo"
-            let after: view str = if undo { d.old } else { d.edit.value }
-            if slots.replace(move id, (j, undo)) is .Some(previous) {
-                let p: view Delta = deltas[previous.0]
-                let current: view str = if previous.1 { p.edit.value } else { p.old }
-                if current != after { fail bsqlite.Error.Corrupt }
-            } else if active_value(state, d.edit) != after { fail bsqlite.Error.Corrupt }
+            let before = DeltaSide { index: j, old: !undo }
+            let after = DeltaSide { index: j, old: undo }
+            let value: view str = delta_value(deltas, after)
+            let n = slots.len()
+            let slot = slots.ensure(move id, RewoundSlot { current: before })
+            let values = slots.values_view_mut()
+            if slot == n {
+                if active_value(state, d.edit) != value { fail bsqlite.Error.Corrupt }
+            } else {
+                if delta_value(deltas, values[slot].current) != value { fail bsqlite.Error.Corrupt }
+                values[slot].current = before
+            }
+            if value.is_empty() { active += 1 }
+            if delta_value(deltas, before).is_empty() { active -= 1 }
+            if capture {
+                let at = values[slot].span
+                if at == std.u64.MAX {
+                    values[slot].span = spans.len()
+                    spans.push(EditSpan { before, after })
+                } else {
+                    spans[at].before = before
+                }
+            }
         }
     }
-    let changes: Vec<Edit> = []
-    if stop != 0 {
-        for (j, undo) in slots.values_view() {
-            changes.push(applied_delta(deltas[j], !undo))
-        }
+    spans.retain { s => delta_value(deltas, s.before) != delta_value(deltas, s.after) }
+    move spans
+}
+
+priv fn checkpoint_revision(journal: Journal, name: str) -> i64 needs { std.sys.Stdio } fails { Exit } {
+    let .Some(n) = journal.checkpoints.lookup(name) else { fail project_error("unknown checkpoint: $name") }
+    n
+}
+
+priv fn show_decision(mut out: std.bytes.Bytes, value: str) {
+    if value.is_empty() { out.push_str("<absent>") } else { quote_history(mut out, value) }
+}
+
+priv fn checkpoint_changes(mut db: bsqlite.Database, image: i64, operands: [str], mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, Exit } {
+    let state = project_edits(mut db, image)?
+    let journal = read_journal(mut db, state)?
+    let from = checkpoint_revision(journal, operands[0])?
+    let to = if operands.len() == 2 { checkpoint_revision(journal, operands[1])? } else { state.revision }
+    let deltas = journal_deltas(mut db, image, mut journal)?
+    let spans = rewind_edits(state, journal.entries, deltas, std.num.min(from, to), std.num.max(from, to))?
+    spans.sort_by { a, b => history_order(deltas[a.before.index].edit, deltas[b.before.index].edit) }
+    for s in spans {
+        let before: view str = delta_value(deltas, if from <= to { s.before } else { s.after })
+        let after: view str = delta_value(deltas, if from <= to { s.after } else { s.before })
+        out.push_str(if before.is_empty() { "added " } else if after.is_empty() { "removed " } else { "changed " })
+        show_edit_id(mut out, deltas[s.before.index].edit)
+        out.push_str(": ")
+        show_decision(mut out, before)
+        out.push_str(" -> ")
+        show_decision(mut out, after)
+        out.push_byte('\n')
     }
-    move changes
 }
 
 priv fn project_history(mut db: bsqlite.Database, image: i64, action: str, arg: str, author: str, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, Exit } {
@@ -323,8 +408,8 @@ priv fn project_history(mut db: bsqlite.Database, image: i64, action: str, arg: 
         let rows = db.query_params("SELECT kind, address, slot, new_value, old_value, revision FROM edit_changes WHERE image=? AND revision=? ORDER BY kind, address, slot", [bsqlite.OwnedVal.Int(image), .Int(target)])?
         let count = journal.entries[target.to_u64() - 1].count
         if rows.len().to_i64() != count { fail bsqlite.Error.Corrupt }
-        let deltas: Vec<Delta> = []
-        read_deltas(rows, target, count, mut deltas)?
+        let deltas: Vec<Delta> = Vec.with_capacity(rows.len())
+        read_deltas(mut rows, target, count, mut deltas)?
         for d in deltas {
             let old = active_value(state, d.edit)
             let expected: view str = if action == "undo" { d.edit.value } else { d.old }
@@ -332,30 +417,15 @@ priv fn project_history(mut db: bsqlite.Database, image: i64, action: str, arg: 
             changes.push(applied_delta(d, action == "undo"))
         }
     } else if action == "history" || action == "restore" {
-        target = 0
-        if action == "restore" {
-            let .Some(n) = journal.checkpoints.lookup(arg) else { fail project_error("unknown checkpoint: $arg") }
-            target = n
-        }
-        let rows = db.query_params("SELECT kind, address, slot, new_value, old_value, revision FROM edit_changes WHERE image=? ORDER BY revision, kind, address, slot", [bsqlite.OwnedVal.Int(image)])?
-        let deltas: Vec<Delta> = []
-        for i in 0..journal.entries.len() {
-            let source = journal.entries[i].target
-            if journal.entries[i].action == "undo" || journal.entries[i].action == "redo" {
-                let offset = journal.entries[source.to_u64() - 1].offset
-                let count = journal.entries[source.to_u64() - 1].count
-                journal.entries[i].offset = offset
-                journal.entries[i].count = count
-            } else {
-                journal.entries[i].offset = deltas.len()
-                read_deltas(rows, i.to_i64() + 1, journal.entries[i].count, mut deltas)?
-            }
-        }
-        if deltas.len() != rows.len() { fail bsqlite.Error.Corrupt }
-        changes = rewind_edits(state, journal.entries, deltas, target)?
+        target = if action == "restore" { checkpoint_revision(journal, arg)? } else { state.revision }
+        let deltas = journal_deltas(mut db, image, mut journal)?
+        let spans = rewind_edits(state, journal.entries, deltas, target, state.revision)?
         if action == "history" {
             show_journal(journal.entries, deltas, mut out)
             return
+        }
+        for s in spans {
+            changes.push(applied_delta(deltas[s.before.index], s.before.old))
         }
     } else { fail project_error("unknown history action: $action") }
     let n = append_revision(mut db, state, changes, action, author, arg, target)?

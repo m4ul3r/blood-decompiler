@@ -233,11 +233,10 @@ priv fn annotation_lines(im: elf.Image, edits: [Edit]) -> Map<u64, str> {
     by_function
 }
 
-priv fn choice(request: Options, im: elf.Image, edits: [Edit]) -> Edit needs { std.sys.Stdio } fails { Exit } {
-    let args: [str] = request.operands
-    let clearing = request.action == "clear"
+priv fn choice(action: str, args: [str], im: elf.Image, edits: [Edit]) -> Edit needs { std.sys.Stdio } fails { Exit } {
+    let clearing = action == "clear"
     let i: u64 = if clearing { 1 } else { 0 }
-    let kind = if clearing { args[0].clone() } else { request.action.clone() }
+    let kind = if clearing { args[0].clone() } else { action.clone() }
     let value = if clearing { "" } else { args[args.len() - 1].clone() }
     if !clearing && !valid_label(value) { fail project_error("empty or multiline value for $kind") }
     let target = args[i]
@@ -264,35 +263,69 @@ priv fn choice(request: Options, im: elf.Image, edits: [Edit]) -> Edit needs { s
     Edit { kind, addr, key, value }
 }
 
-priv fn with_choice(edits: [Edit], change: Edit) -> Vec<Edit> needs { std.sys.Stdio } fails { Exit } {
-    let next: Vec<Edit> = []
-    let replaced = false
-    for e in edits {
-        if e.kind == change.kind && e.addr == change.addr && e.key == change.key { replaced = true; continue }
-        next.push(e.clone())
-    }
-    if !change.value.is_empty() { next.push(change.clone()) }
-    else if !replaced { fail project_error("no matching ${change.kind} edit") }
-    next.sort_by { a, b => history_order(a, b) }
-    next
-}
-
 priv fn author_name() -> str needs { std.sys.Env } {
     let name = std.sys.Env.var("BLOODCOMP_AUTHOR") ?? std.sys.Env.var("USER") ?? "local"
     if valid_label(name) { name } else { "local" }
 }
 
-/// Resolve a name against the current edits, but validate the proposed set
-/// from the original facts. Only changing the bytes requires a second load.
+/// Each row has the verb and its literal arguments. In particular there is no
+/// way for a row to switch projects or images or to run another command.
+priv fn read_batch(path: str) -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail project_error("cannot read edits from $path: $kind")
+        std.Malformed { .. } => fail project_error("$path: expected UTF-8")
+    }
+    let rows: Vec<Vec<str>> = std.json.decode(text) catch {
+        std.json.Bad { .. } => fail project_error("$path: expected a JSON array of edit argument arrays")
+    }
+    if rows.is_empty() { fail project_error("$path: no edits") }
+    for k in 0..rows.len() {
+        let row: [str] = rows[k]
+        if row.is_empty() || edit_arity(row[0], row[1..]) != .Some(row.len() - 1) {
+            fail project_error("$path: invalid edit or argument count in row ${k + 1}")
+        }
+        if row.any({ arg => !valid_label(arg) }) { fail project_error("$path: empty or multiline argument in row ${k + 1}") }
+    }
+    rows
+}
+
+priv fn edit_slot(e: Edit) -> EditSlot { EditSlot { kind: e.kind.clone(), addr: e.addr, key: e.key.clone() } }
+
+/// Names and clears see earlier rows. All addresses refer to the image at the
+/// start of the transaction. Validate the resulting overlay as a whole, so
+/// related types and signatures can be replaced together.
+priv fn proposed_edits(request: Options, batch: [Vec<str>], im: elf.Image, state: ProjectState, mut changes: Vec<Edit>) -> Vec<Edit> needs { std.sys.Stdio } fails { Exit } {
+    let active: Map<EditSlot, Edit> = Map.new()
+    active.reserve(state.edits.len() + batch.len())
+    for e in state.edits { active.insert(edit_slot(e), e.clone()) }
+    for i in 0..std.num.max(1u64, batch.len()) {
+        let e = if batch.is_empty() { choice(request.action, request.operands, im, active.values_view())? }
+            else { choice(batch[i][0], batch[i].view_of()[1..], im, active.values_view())? }
+        if e.value.is_empty() {
+            if active.remove(edit_slot(e)).is_none() { fail project_error("no matching ${e.kind} edit") }
+        } else { active.insert(edit_slot(e), e.clone()) }
+        changes.push(move e)
+    }
+    let next: Vec<Edit> = Vec.with_capacity(active.len())
+    for (_, edit) in move active.into_entries() { next.push(move edit) }
+    next.sort_by { a, b => history_order(a, b) }
+    next
+}
+
+priv fn changes_bytes(action: str, args: [str]) -> bool { action == "patch" || (action == "clear" && args[0] == "patch") }
+
 priv fn edit_command(request: Options) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { bsqlite.Error, Exit } {
+    let batch = if request.action == "apply" { read_batch(request.operands[0])? } else { [] }
+    let patch = changes_bytes(request.action, request.operands) || batch.any({ row => changes_bytes(row[0], row.view_of()[1..]) })
     let ProjectInput { bytes, debug, state } = open_project(request.file, true, request.image)?
-    let patch = request.action == "patch" || (request.action == "clear" && request.operands[0] == "patch")
+    // Resolve targets against the same patched discovery as the project queries.
+    let cache: Option<AnalysisCache> = if request.uses_cache && index_location(state) is .Some(found) { .Some(found.discovery) } else { .None }
     let original: Vec<u8> = if patch { bytes.clone() } else { [] }
     let sidecar = if patch { debug.clone() } else { Option<Vec<u8>>.None }
     apply_patches(mut bytes, state.edits)?
-    let (im, external) = load(request.file, move bytes, .Automatic, .None, move debug)?
-    let change = choice(request, im, state.edits)?
-    let next = with_choice(state.edits, change)?
+    let (im, external) = load(request.file, move bytes, .Automatic, cache, move debug)?
+    let changes: Vec<Edit> = Vec.with_capacity(std.num.max(1u64, batch.len()))
+    let next = proposed_edits(request, batch, im, state, mut changes)?
     if patch {
         apply_patches(mut original, next)?
         let (updated, info) = load(request.file, move original, .Automatic, .None, move sidecar)?
@@ -309,25 +342,30 @@ priv fn edit_command(request: Options) needs { std.sys.Fs, std.sys.Random, std.s
     let (db, lease) = project_db(request.file, true)?
     defer close_project(move db, move lease)
     check_identity(mut db, state)?
-    record_edits(mut db, state, [move change], author_name(), request.action)?
+    record_edits(mut db, state, changes, author_name(), request.action)?
     commit_project(mut db, request.file)?
 }
 
 priv fn project_command(request: Options, mut out: std.bytes.Bytes, trouble: Trouble) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, Exit } {
+    if is_index_command(request.action) { indexed_command(request, mut out, trouble)?; return }
     match request.action {
         "add" | "images" | "diff" | "export" | "compact" => project_tools(request, request.action, mut out)?
-        "history" | "edits" | "checkpoint" | "restore" | "undo" | "redo" => {
-            let write = request.action != "history" && request.action != "edits"
+        "status" => project_status(request, mut out)?
+        "history" | "edits" | "changes" | "checkpoint" | "restore" | "undo" | "redo" => {
+            let write = request.action != "history" && request.action != "edits" && request.action != "changes"
             let (db, lease) = project_db(request.file, write)?
             defer close_project(move db, move lease)
             let id = project_image(mut db, request.image)?
-            if project_version(mut db)? == 1 { return }
+            if project_version(mut db)? == 1 {
+                if request.action == "changes" { fail project_error("unknown checkpoint: ${request.operands[0]}") }
+                return
+            }
             let start = out.len()
             errdefer out.truncate(start)
+            if request.action == "changes" { checkpoint_changes(mut db, id, request.operands, mut out)?; return }
             project_history(mut db, id, request.action, request.operands.get_cloned(0) ?? "", author_name(), mut out)?
             if write { commit_project(mut db, request.file)? }
         }
-        "analyze" | "reanalyze" | "why" | "callers" | "xrefs" | "cfg" | "dependencies" => indexed_command(request, mut out, trouble)?
         _ => edit_command(request)?
     }
 }
