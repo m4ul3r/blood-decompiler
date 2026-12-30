@@ -640,9 +640,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - A call through a variable takes at least what the function takes whose address is in there at the start, or in the first
   entry of the table (`World.starts_with`). Another one can come later and take more, so a function that only jumps there
   (`is_only_jump`) has a note if a register is left. If nothing is in there, or only a function that never returns, such a
-  function hands on all it gets, up to the first register that some caller leaves with nothing. `unit` always does that,
-  and also at a call of a function of another file without a prototype, if there is no other call. Reading has a note for
-  the latter, again only where the function does nothing else: in libssl, 15 of those 28 calls did lose an argument, but
+  function hands on all it gets, up to the first register that some caller leaves with nothing. Where numbers have registers
+  of their own, `unit` also keeps possible words at other calls through pointers, even behind an argument that a caller
+  changed. It waits for the limits from the whole chain of callers (`World.possible_words`). Reading reports a possible
+  omission instead. `unit` also hands on words at a call of a function of another file without a prototype, if there is no
+  other call. Reading has a note for the latter, again only where the function does nothing else: in libssl, 15 of those
+  28 calls did lose an argument, but
   only 2 of 199 others. Counting what a caller has set in another block as an argument was tried, too, and cost 93 clean
   functions. It may only do so once everything has settled without it (`World.open_jumps`): before all callers are known,
   that would be all registers, the callers would hand them on as well, and functions that call each other in a circle
