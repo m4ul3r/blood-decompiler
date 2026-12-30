@@ -96,8 +96,10 @@ Order, repeated requests and empty answers are preserved. An invalid pair fails 
 
 `status` reads the selected image and checks the saved index without building or repairing it. It reports `missing`,
 `current`, `stale`, `damaged`, `unavailable` or, with `--no-cache`, `disabled`. A valid index shows the generation,
-revision, completeness and how many function rows were rewritten, not how many were studied. An annotation or
-checkpoint can advance the revision without making the index stale.
+revision, completeness and how many function rows were rewritten. It also shows how many studies were reused
+or computed across all rounds, and how many finished bodies needed new type inputs. If it could restore the
+previous analysis instead, it says so. An annotation or checkpoint can advance the revision without making
+the index stale.
 
 Examples of edits (use addresses and types appropriate to the selected image):
 
@@ -190,12 +192,23 @@ The index has the names of the file, and a query adds the ones that somebody cho
 calls that, else what still has the name in the file, else what had it there before somebody chose another one. A stub for something
 that the image itself exports does not count, and commands that print a function only look at functions. A name that only the
 debug information has works in queries, but not in edits, which do not read that.
-After an edit, the scheduler still checks the program as a whole. It reuses analyses of individual functions
+When the analysis inputs return to their previous state, as on undo or redo, the index can switch back without
+running inference. It checks the saved pages and restores only what changed. It keeps one such change, with
+a budget for old pages of four times the input size, at least 128 KiB and at most 2 MiB. If they don't fit,
+none are kept. A different mapping or other global assumption rules out this shortcut. The project's own
+journal and its checkpoints have no such limit.
+
+For new inputs the scheduler still checks the program as a whole. It reuses analyses of individual functions
 when their inputs have not changed. Maps record which entries a task looks up, including missing ones (`watch/`).
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
 undo. The scheduler still applies all results in the usual order, and an old result never counts as something that is known.
 Each function's index rows likewise keep a record of the lookups made while describing and printing it.
+The type pass saves each body's own observations, including strings, tables and the uses of call results,
+with the body and the other inputs it read. It combines them in the current order, never starting with an old
+inferred type. A removed caller can thus withdraw the only evidence for a shared type. When two records
+don't fit, the retry leaves unrelated groups alone. Caller evidence is formatted only for descriptions
+that have to be made again.
 A patch runs discovery on the patched image. The analysis watches the file pages it reads, including reads outside
 the function, and the names, extents and callers it looks up. A boundary or a name with special meaning, such as
 `main`, can change the list of functions or how they are called without discarding independent analyses. An edit
@@ -1555,6 +1568,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   note, if the function saves a register right below it (`word_before` in `tests/by_value.c`).
 - On 32-bit machines, `table[k - 1000]` without any test of `k` counts in a unit from what is 4,000 bytes in front of the table. If
   that is another variable, there is no note.
-- An edit to a project still runs the rounds of the scheduler without the analyses and what connects functions in
-  `emit.prototypes`, mostly on one core. An edit can also have a wide effect. With a prototype for `lua_gettop`, one field of a record that most of Lua shares gets
-  another type, so 419 of 646 functions show something else and are printed again.
+- New project inputs still require the scheduler to check earlier analyses. Type evidence from individual
+  bodies can be reused, but its propagation and parts of record inference still run across functions.
+  An edit can have a wide effect: a prototype for `lua_gettop` can change a field in a record shared
+  by most of Lua, requiring hundreds of new descriptions.
