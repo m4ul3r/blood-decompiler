@@ -1340,7 +1340,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   cost a record: it is left out where the fields do not fit together (`Shapes.connect`).
 - Compatible loads of the same imported standard stream share one observed view, not one value. A call can change
   the stream. Only a versioned GNU stream on Linux gives the buffer pointers their library names; the view is
-  still not a complete `FILE`. A local name or a pair of matching offsets does not establish the type. Generated
+  still not a complete `FILE`. If different streams disagree, each slot keeps its own compatible
+  view. A local name or a pair of matching offsets does not establish the type. Generated
   tags avoid source names in both named and whole listings, including `structs`. Opaque declarations
   and enum names share that namespace even when there is no record definition to print.
 - A wrong record is worse than none. So a function that shows only one place of what it gets connects nothing, but takes
