@@ -241,6 +241,7 @@ priv fn World.finalize(w: World, addr: u64, move lifted: Lifted, keep_result: bo
     let place_callees: Vec<u64> = []
     let (place, unbounded) = w.place_size(lifted, mut place_callees)
     let shape = if keep_result && w.found.get_view(addr) is .Some(s) { s.shape() } else { w.decide_result(lifted, place) }
+    if shape.kind == .Int && !shape.pair && shape.real == .Void && w.scheduler.byte_results.contains(addr) { shape.kind = .Byte }
     if w.convention.style == .SystemV && w.numbers_handed_on(lifted) is .Some(handed) && (handed.shape.kind == .Void || shape.kind.is_float()) { lifted.handed_numbers = .Some(handed) }
     let undecided = if w.scheduler.subjects.len() > 0 { w.is_undecided(lifted, shape, !w.can_be_pair(lifted)) } else { Undecided {} }
     // The next step takes the second word away if the function does not seem to have one.
@@ -275,6 +276,150 @@ priv fn World.finalize(w: World, addr: u64, move lifted: Lifted, keep_result: bo
         } else { false }) { signature.ignored = 0 }
     }
     Finished { lifted, signature, pair_offer, at: w.scheduler.clock, basis: w.basis(addr, is_doubtful), place_callees, undecided, hands_on: handed_results(lifted.f), reads_first: w.reads_first(lifted.f), needs_number: w.needs_number(lifted) }
+}
+
+/// A byte is written over the last argument register and copied out
+/// through a wider result. All other alternatives must fit in a byte,
+/// and nothing except the discarded high part may need that input.
+priv fn has_stale_upper(w: World, done: Finished) -> bool {
+    let s: view abi.Signature = done.signature
+    if s.result != .Int || s.pair || s.real != .Void || s.place != 0 || s.open || !s.extra.is_empty()
+        || s.params.is_empty() || s.params.len() > w.convention.int_count || s.params.any({ k => k.is_float() }) { return false }
+    let f: view ir.Func = done.lifted.f
+    if !f.calls.is_empty() || done.lifted.is_open || !done.lifted.unmodelled.is_empty() { return false }
+    let reg = w.convention.ints[s.params.len() - 1].to_u64()
+    if !(f.nodes.any { n => n.op == .Insert && n.imm == 0 && f.node(n.b).bits == 8 }) { return false }
+    let work: Vec<u32> = []
+    for b in f.blocks { if b.end is .Return { value, .. } && value != ir.NONE { work.push(value) } }
+    let seen: Set<u32> = Set.new()
+    let kept = f.consumed.clone()
+    let partial = false
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.resolve(raw)
+        if !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Const if n.imm <= 255 => ()
+            .Select => { kept.push(n.a); work.push(n.b); work.push(n.c) }
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Zext | .Trunc => work.push(n.a)
+            .Insert if n.imm == 0 && f.node(n.b).bits == 8 => {
+                let base = f.node(n.a)
+                if base.op == .Trunc { base = f.node(base.a) }
+                if base.op != .Input || base.imm != reg { return false }
+                partial = true
+                kept.push(n.b)
+            }
+            _ if n.bits <= 8 => kept.push(at)
+            _ => return false
+        }
+    }
+    if !partial { return false }
+    let needed = f.needed_for(kept)
+    for i in 0..needed.len() { if needed[i] && f.nodes[i].op == .Input && f.nodes[i].imm == reg { return false } }
+    true
+}
+
+/// An incomplete dependency of a witness may hide a use of a result.
+/// Check the machine code itself until EAX is overwritten. Reject even
+/// copies and spills of more than AL; no alias tracking is needed then.
+/// All paths share a small budget. A loop or a missing edge vetoes the proof.
+priv fn byte_dies_locally(w: World, g: cfg.Graph, site: u64, addr: u64) -> bool {
+    let work: Vec<(u64, u64)> = []
+    for b in 0..g.blocks.len() {
+        let block: view cfg.Block = g.blocks[b]
+        if site < block.start || site > block.last_addr() { continue }
+        let .Some(xs) = block.x86_code() else { return false }
+        for k in 0..xs.len() {
+            if xs[k].addr != site { continue }
+            if w.tables.name(xs[k].name) != "call" || xs[k].operands[0] != .Target(addr) { return false }
+            work.push((b, k + 1))
+        }
+    }
+    if work.len() != 1 { return false }
+    let left: u64 = 64
+    while (try work.pop()).ok() is .Some((b, start)) {
+        let block: view cfg.Block = g.blocks[b]
+        if left == 0 || block.is_open || block.is_unsure || block.leads_away || block.exit is .Guarded { return false }
+        left -= 1
+        let .Some(xs) = block.x86_code() else { return false }
+        let overwritten = false
+        for k in start..xs.len() {
+            if left == 0 { return false }
+            left -= 1
+            let i = xs[k]
+            let name: view str = w.tables.name(i.name)
+            if name == "call" {
+                // A fixed SysV library prototype has no input in RAX.
+                // A word result replaces EAX. Unknown calls prove neither.
+                let .Target(stub) = i.operands[0] else { return false }
+                let to = w.image.target_of(stub)
+                if !w.is_certain_signature(to) { return false }
+                let .Some(s) = w.table_signature(to) else { return false }
+                if s.open || !s.extra.is_empty() || s.result.is_float() || s.result.bits() < 32 { return false }
+                overwritten = true
+                break
+            }
+            if name.starts_with("j") && i.operands[0] is .Target { continue }
+            let writes = name == "mov" || name == "movzx" || name == "movsx" || name == "lea"
+            if !writes && name != "test" && name != "cmp" && name != "add" && name != "sub" && name != "sbb" && name != "nop" { return false }
+            for j in 0..i.count.to_u64() {
+                let op = i.operands[j]
+                if op is .Mem(m) && (m.base == x86.RAX || m.index == x86.RAX) { return false }
+                let .Reg(r) = op else { continue }
+                if r.class == .High { return false }
+                if r.class != .Gpr || r.num != x86.RAX || r.size == 1 { continue }
+                if j != 0 || !writes || r.size < 4 { return false }
+                overwritten = true
+            }
+            if overwritten { break }
+        }
+        if overwritten { continue }
+        if !(block.exit is .Next | .Jump | .Branch) { return false }
+        for pc in block.exit.targets() {
+            let .Some(next) = g.index.get_cloned(pc) else { return false }
+            work.push((next.to_u64(), 0))
+        }
+    }
+    true
+}
+
+/// Positive evidence at both ends: at least one caller has only a
+/// clobbered register, and every call has a reader of the low byte and
+/// no reader of any higher bit. Returning the result counts as a use.
+priv fn reads_only_byte(w: World, addr: u64, sites: Vec<u64>) -> bool {
+    let .Some(callers) = w.direct_callers(addr) else { return false }
+    let .Some(done) = w.finished.get_view(addr) else { return false }
+    if !w.is_current(addr) || !has_stale_upper(w, done) { return false }
+    let last = done.signature.params.len() - 1
+    let found: Set<u64> = Set.new()
+    let missing = false
+    for from in callers.view_of() {
+        let .Some(caller) = w.finished.get_view(from) else { return false }
+        if !w.is_current(from) || caller.lifted.is_open || !caller.lifted.unmodelled.is_empty()
+            || !(w.surveys.get_view(from) is .Some(s) && !s.is_partial) { return false }
+        // Keep a partial witness partial. Only this call's result may
+        // be discharged independently of the witness's other callees.
+        let local = if w.is_partial(from) {
+            let .Some(fun) = w.image.function_at(from) else { return false }
+            if fun.size > MOST_READ || fun.addr != from || fun.is_part { return false }
+            Option.Some(w.graph_of(fun.to_owned()))
+        } else { Option<cfg.Graph>.None }
+        let f: view ir.Func = caller.lifted.f
+        let bits: Vec<u64> = []
+        for call in f.calls {
+            if !(call.callee is .Direct(to) && to == addr) { continue }
+            if call.node == ir.NONE || call.args.len() <= last { return false }
+            if bits.is_empty() { bits = ir.demanded(f, [], true) }
+            let used = bits[f.resolve(call.node)]
+            if used == 0 || used > 255 { return false }
+            if local is .Some(g) && !byte_dies_locally(w, g, call.addr, addr) { return false }
+            let arg = f.node(call.args[last])
+            if arg.op == .Undef && arg.left_by().is_some() { missing = true }
+            found.insert(call.addr)
+        }
+    }
+    missing && sites.all({ pc => found.contains(pc) })
 }
 
 /// Lifts `f` with everything that is known by now, and with the result that callers have been told about.
