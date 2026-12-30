@@ -624,19 +624,22 @@ def main():
             if labels[p["label"]] > 1:
                 p["label"] = p["path"]
         programs.sort(key=lambda p: -os.path.getsize(p["path"]))
+        paths = {p["label"]: p["path"] for p in programs}
         sources, missing = Sources(options.sources), []
         with concurrent.futures.ProcessPoolExecutor(max(1, options.jobs)) as pool:
             if options.tests or not options.programs:
                 own, missing = own_programs(work, pool)
+                # Keep report order, but start the longest builds first: every spec compiles a separate fragment.
+                paths.update((p["label"], p["path"]) for p in own)
+                own.sort(key=lambda p: len(p["specs"]), reverse=True)
                 programs += own
             if not programs:
                 sys.exit("no programs: a directory for --programs has pairs NAME and NAME.dbg, and tests/*.c need gcc or clang")
             for p in programs:
                 p.update(tools=tools, sources=sources, graphs=options.graphs)
             measured = dict(pool.map(measure, programs))
-        new = {label: runs[0] for label, runs in measured.items()}
-        base = {label: runs[1] for label, runs in measured.items()} if options.base else None
-        paths = {p["label"]: p["path"] for p in programs}
+        new = {label: measured[label][0] for label in paths}
+        base = {label: measured[label][1] for label in paths} if options.base else None
         changed = changes(new, base) if base else {}
         failures = [f"{label} fails: {run['status']} {run['error']}" for label, run in sorted(new.items()) if run["status"] != 0] if not base else gates(
             new, base, changed, lambda label: [min(run_tool(tool, paths[label])[3] for _ in range(2)) for tool in reversed(tools)])
