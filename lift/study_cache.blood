@@ -17,15 +17,19 @@ pub fn fingerprint(raw: [u8]) -> Fingerprint {
 }
 
 /// The three kinds of analysis, in the order above.
-@derive(Copy, Eq, Hash, bind.Pack)
+@derive(Copy, Eq, Hash, Ord, bind.Pack)
 priv enum Stage { Survey, Study, Last }
 
 /// What one analysis left. `seen` stands for what it found where it looked.
 @derive(bind.Pack)
 priv struct Study { pc: u64, stage: Stage, looks: Vec<watch.Look>, seen: Fingerprint, left: Vec<u8> }
 
-/// One from before, and the pack that has it.
-priv struct KnownStudy { pack: u64, study: Study }
+priv fn Study.compare(a: Study, b: Study) -> std.Ordering {
+    if a.pc != b.pc { a.pc.cmp(b.pc) } else if a.stage != b.stage { a.stage.cmp(b.stage) } else { a.seen.cmp(b.seen) }
+}
+
+/// One from before, its place among those of the same function and stage, and the pack that has it.
+priv struct KnownStudy { place: u64, pack: u64, study: Study }
 
 priv struct NewStudy { weight: u64, study: Study }
 
@@ -37,8 +41,9 @@ pub struct StudyCache {
     /// The program, and all that is known about it before the first analysis.
     pub base: [u8; 32] = [0; 32]
     priv known: Map<(u64, Stage), Vec<KnownStudy>> = Map.new()
-    /// Which of the packs from before had something that was needed.
+    /// Which of the packs from before had something that was needed, and what.
     pub used: Vec<bool> = []
+    priv needed: Set<(u64, Stage, u64)> = Set.new()
     priv new: Vec<NewStudy> = []
     priv size: u64 = 0
     /// How many bytes to keep of one run, and the least weight that can still be among them.
@@ -127,16 +132,34 @@ pub fn StudyCache.open(mut s: StudyCache, packs: Vec<Vec<u8>>) needs { std.tasks
     let base = s.base
     let k: u64 = 0
     for studies in move std.tasks.par_map_dynamic(packs.view_of(), 1, { body => open_pack(base, body) }) {
-        for study in move studies { s.known.push_entry((study.pc, study.stage), KnownStudy { pack: k, study }) }
+        for study in move studies {
+            let place = if s.known.get_view((study.pc, study.stage)) is .Some(all) { all.len() } else { 0u64 }
+            s.known.push_entry((study.pc, study.stage), KnownStudy { place, pack: k, study })
+        }
         s.used.push(false)
         k += 1
     }
 }
 
-/// What this run found out, for `StudyCache.open` in another one.
-pub fn StudyCache.close(mut s: StudyCache) -> Vec<StudyPack> needs { std.tasks.Tasks } {
+/// How many bytes this run has to add.
+pub fn StudyCache.added(s: StudyCache) -> u64 { std.num.min(s.size, s.limit) }
+
+/// What this run found out, for `StudyCache.open` in another one. With `is_alone`, no other packs stay, so this also has what the run
+/// needed from them.
+pub fn StudyCache.close(mut s: StudyCache, is_alone: bool = false) -> Vec<StudyPack> needs { std.tasks.Tasks } {
+    if is_alone {
+        let known = std.mem.take(mut s.known)
+        for key in known.keys() {
+            let all = known.remove(key) ?? []
+            for one in move all {
+                if !s.needed.contains((key.0, key.1, one.place)) { continue }
+                s.size += one.study.left.len()
+                s.new.push(NewStudy { weight: one.study.left.len(), study: one.study })
+            }
+        }
+    }
     s.trim()
-    s.new.sort_by { (a: NewStudy, b: NewStudy) -> std.Ordering => if a.study.pc != b.study.pc { a.study.pc.cmp(b.study.pc) } else { a.study.seen.cmp(b.study.seen) } }
+    s.new.sort_by { (a: NewStudy, b: NewStudy) -> std.Ordering => a.study.compare(b.study) }
     let parts: Vec<(u64, u64)> = []
     let start: u64 = 0
     let size: u64 = 0
@@ -166,8 +189,8 @@ priv fn StudyCache.find(s: StudyCache, w: World, pc: u64, stage: Stage) -> Optio
     .None
 }
 
-/// Where a result comes from.
-priv enum Source { Known(u64), New(NewStudy), Lost }
+/// Where a result comes from: `StudyCache.needed` has the first ones.
+priv enum Source { Known(u64, Stage, u64), New(NewStudy), Lost }
 
 /// Has to come right after the analysis that left `left`, in the same task.
 priv fn World.note_study(w: World, pc: u64, stage: Stage, weight: u64, move left: Vec<u8>) -> Source {
@@ -205,7 +228,7 @@ priv fn change_last(mut l: LastLift, clock: Option<u64>) {
 }
 
 priv fn World.survey_or_find(w: World, addr: u64, s: StudyCache) -> (Survey, Source) needs { Progress } {
-    if s.find(w, addr, .Survey) is .Some(known) && unpack_whole<Survey>(known.study.left) is .Some(survey) { return (survey, .Known(known.pack)) }
+    if s.find(w, addr, .Survey) is .Some(known) && unpack_whole<Survey>(known.study.left) is .Some(survey) { return (survey, .Known(addr, .Survey, known.place)) }
     Progress.begin(addr)
     let survey = w.survey_at(addr)
     Progress.end(addr)
@@ -217,7 +240,7 @@ priv fn World.study_or_find(w: World, addr: u64, s: StudyCache) -> (Report, Sour
     if s.find(w, addr, .Study) is .Some(known) && unpack_whole<Report>(known.study.left) is .Some(found) {
         let report = found
         change_report(mut report, .Some(w.scheduler.clock))
-        return (report, .Known(known.pack))
+        return (report, .Known(addr, .Study, known.place))
     }
     Progress.begin(addr)
     let report = w.study(addr)
@@ -225,7 +248,10 @@ priv fn World.study_or_find(w: World, addr: u64, s: StudyCache) -> (Report, Sour
     // What only says who to wait for takes next to nothing.
     let weight = if report.outcome is .Done(finding) { finding.done.lifted.f.nodes.len() } else { std.u64.MAX }
     change_report(mut report, .None)
-    let source = w.note_study(addr, .Study, weight, packed(report))
+    let left = packed(report)
+    // What was stored has its sets in another order. So this always goes on with such a result, whether it is new or not.
+    if unpack_whole<Report>(left) is .Some(same) { report = same }
+    let source = w.note_study(addr, .Study, weight, move left)
     change_report(mut report, .Some(w.scheduler.clock))
     (report, source)
 }
@@ -234,7 +260,7 @@ priv fn World.lift_or_find(w: World, f: elf.Function, s: StudyCache) -> (LastLif
     if s.find(w, f.addr, .Last) is .Some(known) && unpack_whole<LastLift>(known.study.left) is .Some(found) {
         let last = found
         change_last(mut last, .Some(w.scheduler.clock))
-        return (last, .Known(known.pack))
+        return (last, .Known(f.addr, .Last, known.place))
     }
     Progress.begin(f.addr)
     let (jumps, result) = w.lift_once_more(f)
@@ -242,14 +268,20 @@ priv fn World.lift_or_find(w: World, f: elf.Function, s: StudyCache) -> (LastLif
     let last = LastLift { jumps, result }
     let weight = if last.result is .Ok(done) { done.lifted.f.nodes.len() } else { std.u64.MAX }
     change_last(mut last, .None)
-    let source = w.note_study(f.addr, .Last, weight, packed(last))
+    let left = packed(last)
+    if unpack_whole<LastLift>(left) is .Some(same) { last = same }
+    let source = w.note_study(f.addr, .Last, weight, move left)
     change_last(mut last, .Some(w.scheduler.clock))
     (last, source)
 }
 
 pub fn StudyCache.keep(mut s: StudyCache, move source: Source) {
     match source {
-        .Known(pack) => { s.used[pack] = true; s.hits += 1 }
+        .Known(pc, stage, place) => {
+            if s.known.get_view((pc, stage)) is .Some(all) { s.used[all[place].pack] = true }
+            let _ = s.needed.insert((pc, stage, place))
+            s.hits += 1
+        }
         .New(new) => {
             s.misses += 1
             if new.weight < s.least { return }
@@ -296,9 +328,7 @@ pub fn World.lift_cached(mut w: World, functions: [elf.Function], rest: [u64], m
 pub fn StudyCache.trim(mut s: StudyCache) {
     if s.size <= s.limit { return }
     s.new.sort_by { (a: NewStudy, b: NewStudy) -> std.Ordering =>
-        if a.weight != b.weight { b.weight.cmp(a.weight) }
-        else if a.study.pc != b.study.pc { a.study.pc.cmp(b.study.pc) }
-        else { a.study.seen.cmp(b.study.seen) }
+        if a.weight != b.weight { b.weight.cmp(a.weight) } else { a.study.compare(b.study) }
     }
     let all = std.mem.take(mut s.new)
     s.size = 0
