@@ -1,0 +1,179 @@
+/// Byte runs assembled by ordinary stores, for the reading view only.
+namespace emit
+
+priv const STORE_BYTES: u64 = 32
+priv const STORE_LIMIT: u64 = 16
+
+priv struct StoreText { at: Point, count: u64, text: str }
+
+/// Keep the actual address expression as the base. In particular two
+/// registers that might alias do not establish a common byte range.
+priv fn written_at(f: ir.Func, s: ir.Stmt, floating: Vec<bool>) -> Option<ir.Place> {
+    let .Store { addr, value } = s else { return .None }
+    let id = f.resolve(value)
+    let n = f.nodes[id]
+    if n.op != .Const || (n.bits != 8 && n.bits != 16 && n.bits != 32 && n.bits != 64) { return .None }
+    if id.to_u64() < floating.len() && floating[id] { return .None }
+    let place = f.place(addr, n.bits)
+    if place.offset > std.i64.MAX - place.size.to_i64() { return .None }
+    match place.base {
+        .Value(root) => if f.nodes[root].op == .Undef || f.nodes[root].op == .Unknown { return .None }
+        .Frame => ()
+        // A device register, a flag or a table in the image.
+        .Image | .Fixed => return .None
+    }
+    .Some(place)
+}
+
+@derive(Copy)
+priv enum ByteReader { Unknown, Text, Counted(u64) }
+
+/// A copy proves an extent, not a type. A text reader must start at the
+/// same byte, not at some other argument or a suffix of the run.
+priv fn byte_reader(w: lift.World, f: ir.Func, next: ir.Stmt, run: ir.Place) -> ByteReader {
+    let .Call(id) = next else { return .Unknown }
+    let n = f.node(id)
+    if n.op != .Call { return .Unknown }
+    let c: view ir.Call = f.calls[n.imm]
+    let .Direct(to) = c.callee else { return .Unknown }
+    let .Some(name) = library_name(w, c) else { return .Unknown }
+    for k in 0..c.args.len() {
+        let at = f.place(c.args[k], 8)
+        if at.base != run.base || at.offset != run.offset { continue }
+        let reads = match name {
+            "memcmp" | "bcmp" => k < 2
+            "write" | "memcpy" | "memmove" | "mempcpy" => k == 1
+            "fwrite" | "fwrite_unlocked" => k == 0
+            _ => false
+        }
+        if reads { return .Counted(library_reach(w, f, c, to, k)) }
+        if reads_library_text(w, f, c, k) && length_argument(w, c, k).is_none() { return .Text }
+    }
+    .Unknown
+}
+
+/// An indexed lookup can still be a table of masks even if the compiler
+/// split a word, overlapped two stores or cleared the last byte. Do not
+/// guess text where the function itself reads the data back.
+priv fn reads_stores(f: ir.Func, run: ir.Place) -> bool {
+    for n in f.nodes {
+        if n.op != .Load { continue }
+        let read = f.place(n.a, n.bits)
+        if read.base == run.base {
+            if f.overlap(run, read) != .Apart { return true }
+        } else if read.base is .Value(id) && (f.nodes[id].op == .Add || f.nodes[id].op == .Sub) {
+            for part in f.parts_of(id) { if f.place(part, 8).base == run.base { return true } }
+        }
+    }
+    false
+}
+
+/// Apply the writes in execution order, independently of the order of
+/// their addresses. A coverage bit is not a value: a hole is not a NUL.
+priv fn store_excerpt(f: ir.Func, writes: [ir.Stmt], run: ir.Place, big: bool, reader: ByteReader) -> Option<str> {
+    if run.size < 4 || run.size > STORE_BYTES || writes.len() > STORE_LIMIT { return .None }
+    let data: [u8; 32] = [0; 32]
+    let covered: u64 = 0
+    let packed = false
+    let varied = false
+    let first: u64 = 0
+    let last: u64 = 0
+    for stmt in writes {
+        let .Store { addr, value } = stmt else { return .None }
+        let n = f.node(value)
+        let part = f.place(addr, n.bits)
+        let offset = (part.offset - run.offset).to_u64()
+        if first == 0 { first = part.size }
+        last = part.size
+        if part.size >= 4 { packed = true }
+        if part.size != first || covered & (ir.mask(part.size.to_u8()) << offset) != 0 { varied = true }
+        for i in 0..part.size {
+            let k = if big { part.size - 1 - i } else { i }
+            data[offset + i] = ((n.imm >> (8 * k)) & 255).to_u8()
+            covered |= 1u64 << (offset + i)
+        }
+    }
+    // If the last store covers everything, this is just a word.
+    if !packed || last == run.size || covered != ir.mask(run.size.to_u8()) { return .None }
+    if reader is .Counted(count) && count != run.size { return .None }
+    let counted = reader is .Counted(_)
+    let terminated = data[run.size - 1] == 0
+    // A zero high byte in a row of words is not a separate terminator.
+    if reader is .Text { if !terminated { return .None } } else if !varied { return .None }
+    let end = if terminated { run.size - 1 } else { run.size }
+    let letters = false
+    let differs = false
+    let shown: u64 = 0
+    for k in 0..end {
+        let c = data[k]
+        if c == 0 && counted { continue }
+        if c != '\n' && c != '\t' && c != '\r' && (c < ' ' || c > 126) { return .None }
+        // Four-character tags may be printable and mixed case.
+        if end == 4 && c >= 'A' && c <= 'Z' && !(reader is .Text) { return .None }
+        if c >= 'a' && c <= 'z' { letters = true }
+        if c != data[0] { differs = true }
+        shown += 1
+    }
+    if !letters || !differs || shown < 4 || reads_stores(f, run) { return .None }
+    let bytes = (try std.text.from_utf8_slice(data[..end])).ok()?
+    // Quoting protects the literal, not the surrounding C comment.
+    let text = quote(bytes).replace("*/", "*\\057").replace("/*", "\\057*")
+    let end_note = if terminated { "NUL at +$end" } else if counted { "${run.size} counted bytes" } else { "${run.size} bytes, no NUL" }
+    .Some("/* bytes: $text ($end_note) */")
+}
+
+/// Inspect the actual memory statements first: a load that the printer
+/// inlines into a later expression is still a barrier here.
+priv fn store_texts(w: lift.World, f: ir.Func, floating: Vec<bool>) -> Map<(u32, u32), StoreText> {
+    let notes: Map<(u32, u32), StoreText> = Map.new()
+    if w.mode != .Readable || f.keeps_order || w.image.microcontroller { return notes }
+    for b in 0..f.blocks.len() {
+        let list: view Vec<ir.Stmt> = f.blocks[b].stmts
+        let k: u64 = 0
+        while k + 1 < list.len() {
+            let start = k
+            k += 1
+            if !(list[k] is .Store) { continue }
+            let .Some(one) = written_at(f, list[start], floating) else { continue }
+            let lo = one.offset
+            let hi = lo + one.size.to_i64()
+            while k < list.len() {
+                let .Some(next) = written_at(f, list[k], floating) else { break }
+                if next.base != one.base { break }
+                let end = next.offset + next.size.to_i64()
+                if next.offset >= hi.saturating_add(STORE_BYTES.to_i64()) || lo >= end.saturating_add(STORE_BYTES.to_i64()) { break }
+                lo = std.num.min(lo, next.offset)
+                hi = std.num.max(hi, end)
+                k += 1
+            }
+            if k == start + 1 || hi > lo.saturating_add(STORE_BYTES.to_i64()) { continue }
+            let run = ir.Place { base: one.base, offset: lo, size: (hi - lo).to_u64() }
+            let reader = if k < list.len() { byte_reader(w, f, list[k], run) } else { ByteReader.Unknown }
+            let .Some(text) = store_excerpt(f, list.view_of()[start..k], run, w.image.big_endian, reader) else { continue }
+            let .Store { addr, value } = list[start] else { continue }
+            notes.insert((f.resolve(addr), f.resolve(value)), StoreText { at: Point { block: b.to_u32(), index: start.to_u32() }, count: k - start, text })
+        }
+    }
+    if notes.is_empty() { return notes }
+    // Tree.Store does not carry an instruction ID. Never attach a note
+    // to a different occurrence of the same (address, value) pair.
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].stmts.len() {
+            let .Store { addr, value } = f.blocks[b].stmts[i] else { continue }
+            let key = (f.resolve(addr), f.resolve(value))
+            if notes.get_view(key) is .Some(note) && (note.at.block.to_u64() != b || note.at.index.to_u64() != i) { notes.remove(key) }
+        }
+    }
+    notes
+}
+
+/// All the stores must also be here, together, in the rendered path.
+priv fn still_together(f: ir.Func, note: StoreText, rest: Vec<Rest>) -> bool {
+    if rest.len() < note.count - 1 { return false }
+    for j in 1..note.count {
+        let .One(.Store { addr, value }) = rest[rest.len() - j] else { return false }
+        let .Store { addr: at, value: word } = f.blocks[note.at.block].stmts[note.at.index.to_u64() + j] else { return false }
+        if f.resolve(at) != addr || f.resolve(word) != value { return false }
+    }
+    true
+}
