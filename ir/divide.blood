@@ -171,6 +171,67 @@ pub fn Func.remainder_limit(f: Func, id: u32) -> Option<u64> {
     if f.resolve(n.a) == x && f.is_const(product.b, d) { .Some(d) } else { .None }
 }
 
+/// Look up an exact use without building speculative cuts and arithmetic.
+priv fn Func.live_part(f: Func, live: Vec<bool>, op: Op, bits: u8, a: u32, b: u32) -> Option<u32> {
+    let key = Node { op, bits, a, b, c: NONE, imm: 0 }
+    let id = f.known.get_cloned(key)?
+    if id.to_u64() < live.len() && live[id] && f.forward[id] == id && f.nodes[id] == key { .Some(id) } else { .None }
+}
+
+/// The loop carries a proven quotient q = a - b back to its dividend. `equality`
+/// may have split the zero test into a == b, and `narrow` the digit into cuts
+/// of a and b. Reconnect just those uses, not any other uses of the product.
+priv fn Func.share_loop_quotient(mut f: Func, live: Vec<bool>, id: u32, x: u32, q: u32) {
+    let n = f.nodes[id]
+    let phi = f.nodes[x]
+    if n.op != .Sub || phi.op != .Phi { return }
+    let block = f.phis[phi.imm].block
+    let .Branch { cond, yes, no } = f.blocks[block].end else { return }
+    if yes != block && no != block { return }
+    let carried = false
+    for i in 0..f.blocks[block].preds.len() {
+        if f.blocks[block].preds[i] == block && f.resolve(f.phis[phi.imm].args[i]) == id { carried = true }
+    }
+    if !carried { return }
+    let check = f.node(cond)
+    if check.op != .Eq && check.op != .Ne { return }
+    let a = f.resolve(n.a)
+    let b = f.resolve(n.b)
+    let left = f.resolve(check.a)
+    let right = f.resolve(check.b)
+    // Comparing the low parts is not a test of the whole quotient.
+    if !((left == a && right == b) || (left == b && right == a)) { return }
+    let divisor = f.nodes[q].b
+    let found = false
+    for bits in [8u8, 16, 32] {
+        if bits >= n.bits { continue }
+        let .Some(lo) = f.live_part(live, .Trunc, bits, a, NONE) else { continue }
+        let .Some(sign) = f.live_part(live, .Trunc, bits, b, NONE) else { continue }
+        let .Some(low) = f.live_part(live, .Sub, bits, lo, sign) else { continue }
+        let .Some(input) = f.live_part(live, .Trunc, bits, x, NONE) else { continue }
+        let .Some(factor) = f.known.get_cloned(Node { bits, ..f.nodes[divisor] }) else { continue }
+        let .Some(scaled) = f.live_part(live, .Mul, bits, low, factor) else { continue }
+        // Only the digit x - q*d (or its opposite) is a signed remainder.
+        // Keep that signed use of x when the sign shift disappears.
+        let digit = f.live_part(live, .Sub, bits, input, scaled)
+        let opposite = f.live_part(live, .Sub, bits, scaled, input)
+        if digit.is_none() && opposite.is_none() { continue }
+        let remainder = f.bin(.Srem, n.bits, x, divisor)
+        let part = f.trunc(bits, remainder)
+        if digit is .Some(d) { f.replace(d, part) }
+        if opposite is .Some(d) { f.replace(d, f.un(.Neg, bits, part)) }
+        let next = f.trunc(bits, q)
+        f.replace(low, next)
+        if f.live_part(live, .Sub, bits, sign, lo) is .Some(back) { f.replace(back, f.un(.Neg, bits, next)) }
+        found = true
+    }
+    if found {
+        let zero = f.constant(n.bits, 0)
+        let condition = f.bin(check.op, 1, q, zero)
+        f.replace(cond, condition)
+    }
+}
+
 /// Rewrites every division that was compiled to a multiplication. Returns whether it found any.
 pub fn Func.restore_divisions(mut f: Func) -> bool {
     let changed = false
@@ -181,11 +242,90 @@ pub fn Func.restore_divisions(mut f: Func) -> bool {
         if f.match_division(id) is .Some((op, x, d)) {
             let divisor = f.constant(f.nodes[id].bits, d)
             let quotient = f.bin(op, f.nodes[id].bits, x, divisor)
+            if op == .Sdiv { f.share_loop_quotient(live, id, x, quotient) }
             f.replace(id, quotient)
             changed = true
         }
     }
     changed
+}
+
+test "the decimal digit and loop test use the same signed quotient as the update" {
+    for (bits, m) in [(32u8, 0x6666_6667u64), (64, 0x6666_6666_6666_6667)] {
+        for reverse in [false, true] {
+            let f = Func.new()
+            let start = f.input(0, bits)
+            let x = f.phi(1, 0, bits)
+            let high = f.bin(.MulHighS, bits, x, f.constant(bits, m))
+            let shifted = f.bin(.Sar, bits, high, f.constant(bits, 2))
+            let sign = f.bin(.Sar, bits, x, f.constant(bits, bits.to_u64() - 1))
+            let next = f.bin(.Sub, bits, shifted, sign)
+            f.phis[0].args = [start, next]
+            let low = f.trunc(8, f.trunc(32, next))
+            let backwards = f.bin(.Sub, 8, f.trunc(8, sign), f.trunc(8, shifted))
+            let scaled = f.bin(.Mul, 8, low, f.constant(8, 10))
+            let byte = f.trunc(8, x)
+            let digit = if reverse { f.bin(.Sub, 8, scaled, byte) } else { f.bin(.Sub, 8, byte, scaled) }
+            let op: Op = if reverse { .Eq } else { .Ne }
+            let check = if reverse { f.bin(op, 1, sign, shifted) } else { f.bin(op, 1, next, f.constant(bits, 0)) }
+            let out = f.input(1, 64)
+            f.blocks = [
+                Block { addr: 0, stmts: [], end: .Jump(1), preds: [] },
+                Block { addr: 1, stmts: [.Store { addr: out, value: digit }], end: .Branch { cond: check, yes: if reverse { 2 } else { 1 }, no: if reverse { 1 } else { 2 } }, preds: [0, 1] },
+                Block { addr: 2, stmts: [], end: .Return { value: backwards, float: NONE, high: NONE, rest: NONE }, preds: [1] },
+            ]
+            assert f.restore_divisions()
+            f.settle()
+            let q = f.node(next)
+            assert q.op == .Sdiv && q.bits == bits && f.resolve(q.a) == x && f.is_const(q.b, 10)
+            assert f.node(low).op == .Trunc && f.resolve(f.node(low).a) == f.resolve(next)
+            assert f.node(backwards).op == .Neg && f.resolve(f.node(backwards).a) == f.resolve(low)
+            let remainder = f.bin(.Srem, bits, x, q.b)
+            let part = f.trunc(8, remainder)
+            assert f.resolve(digit) == (if reverse { f.un(.Neg, 8, part) } else { part })
+            let condition = f.node(check)
+            assert condition.op == op && f.resolve(condition.a) == f.resolve(next) && f.is_const(condition.b, 0)
+            assert f.node(condition.b).bits == bits && !f.live()[high]
+        }
+    }
+}
+
+test "decimal projections cannot borrow another dividend's sign or an inexact multiplier" {
+    for (m, shift, last, other) in [(0x4000_0000u64, 0u64, 31u64, false), (0x6666_6666, 2, 31, false), (0x6666_6667, 2, 30, false), (0x6666_6667, 2, 31, true)] {
+        let f = Func.new()
+        let x = f.input(0, 32)
+        let high = f.bin(.MulHighS, 32, x, f.constant(32, m))
+        let shifted = f.bin(.Sar, 32, high, f.constant(32, shift))
+        let sign = f.bin(.Sar, 32, if other { f.input(1, 32) } else { x }, f.constant(32, last))
+        let difference = f.bin(.Sub, 32, shifted, sign)
+        let low = f.trunc(8, difference)
+        let zero = f.bin(.Eq, 1, difference, f.constant(32, 0))
+        f.blocks = [Block { addr: 0, stmts: [.Store { addr: f.input(2, 64), value: low }], end: .Return { value: zero, float: NONE, high: NONE, rest: NONE }, preds: [] }]
+        assert !f.restore_divisions()
+    }
+}
+
+test "a decimal quotient's low byte can be zero when the quotient is not" {
+    let f = Func.new()
+    let start = f.input(0, 64)
+    let x = f.phi(1, 0, 64)
+    let high = f.bin(.MulHighS, 64, x, f.constant(64, 0x6666_6666_6666_6667))
+    let shifted = f.bin(.Sar, 64, high, f.constant(64, 2))
+    let sign = f.bin(.Sar, 64, x, f.constant(64, 63))
+    let q = f.bin(.Sub, 64, shifted, sign)
+    f.phis[0].args = [start, q]
+    let low = f.trunc(8, q)
+    let zero = f.bin(.Eq, 1, low, f.constant(8, 0))
+    f.blocks = [
+        Block { addr: 0, stmts: [], end: .Jump(1), preds: [] },
+        Block { addr: 1, stmts: [.Store { addr: f.input(1, 64), value: low }], end: .Branch { cond: zero, yes: 2, no: 1 }, preds: [0, 1] },
+        Block { addr: 2, stmts: [], end: .Stop, preds: [1] },
+    ]
+    assert f.restore_divisions()
+    f.settle()
+    // For example, 2560 / 10 is 256. Only the low byte compares equal.
+    let condition = f.node(zero)
+    assert condition.op == .Eq && f.node(condition.a).bits == 8 && f.node(condition.b).bits == 8
 }
 
 test "a bound on a remainder needs both the same divisor and the same dividend" {
