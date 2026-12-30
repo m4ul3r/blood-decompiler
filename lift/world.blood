@@ -11,12 +11,6 @@ pub fn OutputMode.needs_declarations(mode: OutputMode) -> bool { mode != .Readab
 
 /// Derived once from the input, before any function is analyzed.
 priv struct ProgramFacts {
-    /// Names, as C identifiers, that more than one address has. True if several imports need the name.
-    ambiguous: Map<str, bool>
-    /// Which of them has the name for others, if one does.
-    owners: Map<str, u64>
-    /// A prefix that no input symbol or its C spelling uses, for versioned imports.
-    import_prefix: str
     /// The variable with the value that guards the stack, for a machine where it is one. Else 0.
     stack_guard: u64
     /// Functions of the image that a stub of the linker leads to, so that calls can go through it.
@@ -35,6 +29,20 @@ priv struct ProgramFacts {
     is_go: bool
 }
 
+/// Which names have to look different in C, because of what else has the same ones.
+priv struct Spelling {
+    /// Names, as C identifiers, that more than one address has. True if several imports need the name.
+    ambiguous: Map<str, bool>
+    /// Which of them has the name for others, if one does.
+    owners: Map<str, u64>
+    /// A prefix that no input symbol or its C spelling uses, for versioned imports.
+    import_prefix: str
+}
+
+/// What something in the program is called, in C and by the linker. `name` is empty if that did not change.
+@derive(Eq, bind.Pack)
+pub struct Naming { name: str, label: str, symbol: str }
+
 @derive(watch.Facts)
 pub struct World {
     @watch.Facts(fixed) pub image: elf.Image
@@ -42,6 +50,9 @@ pub struct World {
     @watch.Facts(fixed) pub convention: abi.Convention
     @watch.Facts(fixed) pub tables: x86.Tables
     @watch.Facts(fixed) priv facts: ProgramFacts
+    @watch.Facts(fixed) priv spelling: Spelling
+    /// Everything that has another name, or looks different in C, because somebody chose names. See `World.rename`.
+    priv named: watch.Map<u64, Naming> = watch.Map.new()
     priv scheduler: Scheduler = Scheduler {}
     pub debug: dwarf.Info = dwarf.Info {}
     /// Source-level prototypes which map directly to this machine's ABI.
@@ -220,11 +231,15 @@ pub struct World {
     pub place_handers: watch.Map<u64, Set<u64>> = watch.Map.new()
 }
 
-priv fn ProgramFacts.new(image: elf.Image, tables: x86.Tables) -> ProgramFacts {
+priv fn Spelling.new(image: elf.Image) -> Spelling {
     let import_prefix = "__import"
     let ambiguous = ambiguous_names(image, mut import_prefix)
     let owners: Map<str, u64> = Map.new()
     for s in image.symbols { if s.is_exported && (s.kind == .Function || s.kind == .Object) { let name = identifier(s.name); if ambiguous.contains(name) { owners.insert(name, s.addr) } } }
+    Spelling { ambiguous, owners, import_prefix }
+}
+
+priv fn ProgramFacts.new(image: elf.Image, tables: x86.Tables) -> ProgramFacts {
     let outside = callable_from_outside(image)
     let mentioned = mentioned_functions(image)
     let stack_guard = if image.machine == .Arm64 { image.place_of("__stack_chk_guard") } else { 0 }
@@ -236,7 +251,7 @@ priv fn ProgramFacts.new(image: elf.Image, tables: x86.Tables) -> ProgramFacts {
         if s.name == ".gopclntab" || s.name == ".data.rel.ro.gopclntab" || s.name == "__gopclntab" || s.name == ".go.buildinfo" { break true }
     } else { false }
     let thread_readers = arm32_thread_readers(image)
-    ProgramFacts { ambiguous, owners, import_prefix, stack_guard, behind_stubs, thread_readers, removed, outside, mentioned, wipes, is_go }
+    ProgramFacts { stack_guard, behind_stubs, thread_readers, removed, outside, mentioned, wipes, is_go }
 }
 
 pub fn World.new(move image: elf.Image, mode: OutputMode = .Readable) -> World {
@@ -257,7 +272,8 @@ pub fn World.new(move image: elf.Image, mode: OutputMode = .Readable) -> World {
     }
     let tables = image.take_tables()
     let facts = ProgramFacts.new(image, tables)
-    World { image, mode, convention, tables, facts, library, declared, pointees: abi.pointees() }
+    let spelling = Spelling.new(image)
+    World { image, mode, convention, tables, facts, spelling, library, declared, pointees: abi.pointees() }
 }
 
 /// A C identifier close to `name`, without a symbol version.
@@ -303,11 +319,55 @@ priv fn ambiguous_names(im: elf.Image, mut prefix: str) -> Map<str, bool> {
 /// Has the output use other names than these for functions and variables of the program.
 pub fn World.reserve(mut w: World, names: Vec<str>) {
     for name in names { w.reserved.insert("$name") }
+    w.avoid_reserved()
+}
+
+priv fn World.avoid_reserved(mut w: World) {
     let taken: Set<str> = Set.new()
     for s in w.image.symbols { let name = identifier(s.name); if w.reserved.contains(name) { taken.insert(name) } }
     for e in w.image.relocations.externs { let name = identifier(e.name); if w.reserved.contains(name) { taken.insert(name) } }
     w.taken = taken
     if w.image.thread_data.is_some() || !w.image.relocations.threads.is_empty() { w.reserve_threads() }
+}
+
+/// Has the output call functions what somebody chose, which is what `names` has for the symbol and the function at each address.
+///
+/// Whoever asks for a name gets the chosen one, so a call of what is called `memcpy` from now on is one of `memcpy`. The image keeps its
+/// own names. They say more than what to print: that `f.cold` is a part of `f`, or that a compiler made `f.isra.0` for one caller.
+/// And as this only changes what is there for the few addresses in `World.named`, only those who have asked about them are concerned.
+pub fn World.rename(mut w: World, move names: Map<u64, (str, str)>) {
+    if names.is_empty() { return }
+    let chosen = names
+    let places: Set<u64> = Set.new()
+    for s in w.image.symbols { places.insert(s.addr) }
+    for f in w.image.functions { places.insert(f.addr) }
+    for i in 0..w.image.relocations.externs.len() { places.insert(w.image.relocations.extern_address(i)) }
+    // One name can also change how others look. So this looks at all of them as if the file had the new ones.
+    w.image.exchange_names(mut chosen)
+    let new = Spelling.new(w.image)
+    let spelling = std.mem.replace(mut w.spelling, move new)
+    let thread_functions = std.mem.take(mut w.thread_functions)
+    w.thread_area = "thread_data"
+    if !w.reserved.is_empty() { w.avoid_reserved() }
+    let all: Vec<Naming> = [w.naming(addr) for addr in places.items_view()]
+    w.image.exchange_names(mut chosen)
+    w.spelling = spelling
+    w.thread_functions = thread_functions
+    let k: u64 = 0
+    for new in move all {
+        let addr = places.items_view()[k]
+        k += 1
+        let own = w.naming(addr)
+        if own == new { continue }
+        let naming = new
+        if own.name == naming.name { naming.name = "" }
+        w.named.insert(addr, naming)
+    }
+}
+
+pub fn World.naming(w: World, addr: u64) -> Naming {
+    let name = if w.name_of(addr) is .Some(name) { name.to_owned() } else { "" }
+    Naming { name, label: w.label(addr), symbol: w.symbol(addr) }
 }
 
 /// Moving past a C spelling that stands for a different linker name can turn a duplicate
@@ -428,19 +488,20 @@ priv fn is_local_name(name: str) -> bool {
 
 /// Whether several things in the file are called `plain`, and the one at `addr` cannot have the name.
 priv fn World.is_ambiguous(w: World, plain: str, addr: u64) -> bool {
-    let .Some(repeated) = w.facts.ambiguous.get_cloned(plain) else { return false }
+    let .Some(repeated) = w.spelling.ambiguous.get_cloned(plain) else { return false }
     if w.image.extern_at(addr) is .Some(e) {
-        repeated || (w.image.format == .Elf && (e.name != plain || w.image.relocations.versions.contains(addr)) && w.facts.owners.contains(plain))
-    } else { w.facts.owners.get_cloned(plain) != .Some(addr) }
+        repeated || (w.image.format == .Elf && (e.name != plain || w.image.relocations.versions.contains(addr)) && w.spelling.owners.contains(plain))
+    } else { w.spelling.owners.get_cloned(plain) != .Some(addr) }
 }
 
 /// The C name of whatever is at `addr`, which nothing else has.
 pub fn World.label(w: World, addr: u64) -> str {
+    if w.named.get_view(addr) is .Some(naming) { return naming.label.clone() }
     if w.thread_functions.get_cloned(addr) is .Some(label) { return label }
     let .Some(name) = w.name_of(addr) else { return "g_${elf.hex(addr)}" }
     let plain = identifier(name)
     if w.is_ambiguous(plain, addr) || w.reserved.contains(plain) || is_local_name(plain) {
-        if w.image.relocations.versions.contains(addr) { return "${w.facts.import_prefix}_${plain}_${elf.hex(addr)}" }
+        if w.image.relocations.versions.contains(addr) { return "${w.spelling.import_prefix}_${plain}_${elf.hex(addr)}" }
         return "${plain}_${elf.hex(addr)}"
     }
     plain
@@ -457,7 +518,8 @@ pub fn is_plain_symbol(name: str) -> bool {
 pub fn World.symbol(w: World, addr: u64) -> str {
     // `.symver` applies to every use of its left side, including calls introduced by the compiler.
     // Do not give it the public spelling or a name C could use for something else.
-    if w.mode.needs_declarations() && w.image.relocations.versions.contains(addr) { return "${w.facts.import_prefix}.${elf.hex(addr)}" }
+    if w.mode.needs_declarations() && w.image.relocations.versions.contains(addr) { return "${w.spelling.import_prefix}.${elf.hex(addr)}" }
+    if w.named.get_view(addr) is .Some(naming) { return naming.symbol.clone() }
     if w.thread_functions.get_cloned(addr) is .Some(label) { return label }
     let .Some(name) = w.name_of(addr) else { return w.label(addr) }
     if w.image.format == .Elf && w.image.extern_at(addr) is .Some(e) && e.resolver == 0 && is_plain_symbol(name) { return name.to_owned() }
@@ -467,11 +529,15 @@ pub fn World.symbol(w: World, addr: u64) -> str {
 
 /// The name of whatever is at `addr`.
 pub fn World.name_of(w: World, addr: u64) -> Option<view str> {
+    if w.named.get_view(addr) is .Some(naming) && !naming.name.is_empty() { return .Some(naming.name) }
     if w.image.symbol_at(addr) is .Some(s) { return .Some(s.name) }
     if w.image.extern_at(addr) is .Some(e) { return .Some(e.name) }
     if w.image.function_at(addr) is .Some(f) && f.addr == addr { return .Some(f.name) }
     .None
 }
+
+/// What to call `f` where the output shows names as they are.
+pub fn World.title(w: World, f: elf.Function) -> str { if w.named.get_view(f.addr) is .Some(naming) && !naming.name.is_empty() { naming.name.clone() } else { f.name.clone() } }
 
 /// Leaves out the functions whose analysis `failed`.
 pub fn World.leave_out(mut w: World, failed: Map<u64, str>) {

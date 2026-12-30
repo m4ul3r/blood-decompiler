@@ -127,30 +127,27 @@ entries. Whole-file exports and `unit` bypass the answer cache, as do raw PE que
 Project keys also distinguish the image, saved debug source and relevant edits. A single `ir` selector in a
 project can reuse a bounded binary SSA snapshot, not a rendered dump. It reconstructs flow, memory and text
 on demand. Small leaves, oversized graphs and multi-selector IR queries are lifted normally.
-Separate `.index` databases hold one generation of graphs, references, summaries, evidence and diagnostics.
-Unlike a project, this is a private, versioned format. In version 4, SQLite orders address keys as signed
-integers with bit 63 flipped. To recover a VA, add 2^63 with unsigned arithmetic. `graphs` and `evidence`
-store each owner's typed records as checksummed binary packets, compressed with zlib when that saves space.
-Record layouts travel with the evidence; a changed explanation need not rewrite the graph and its reference indexes.
-`xrefs` groups references per owner and 256-byte target page, with a checksum over the key and the list. Searches seek
-the high 56 bits of the target directly. No rendered function body is stored.
-After signature or variable edits the whole-image readable analysis can replay independent first-batch
-studies of x86-64 System V functions. Later batches, repeated studies and final lifts require the same
-initial declaration presence, ABI, entry locations and ordered roots. Up to eight runs, those used last, can be
-repeated, including on undo. They share each result that several of them left, which is nearly all of them if only
-one prototype differs. A run keeps the results of its largest functions, which take the most time for each stored
-byte, up to the size of the image (at least 128 KiB, at most 8 MiB). The rest is computed again. All runs together
-get twice that, so fewer of them stay if the prototype of a large function differs.
-The scheduler still applies reports in order, and missing or damaged records are recomputed. `reanalyze`
-does not read previous studies. Old inferred signatures are never used as input declarations.
+Separate `.index` databases hold one generation of the graphs, references, evidence and diagnostics of a whole image, from the
+readable analysis. Unlike a project, this is a private, versioned format. Each row of `graphs`, `evidence`, `ranges`, `xrefs`,
+`dependents` and `bases` has all that is said about 4 KiB of addresses, by the function that says it. A row is checked when it is
+read, and compressed if that saves space. No rendered function body is stored. SQLite orders address keys as signed integers
+with bit 63 flipped: to recover a VA, add 2^63 with unsigned arithmetic. All names are those of the file. A query adds the ones
+that somebody chose, and finds functions by both.
+An edit only costs the work that depends on what it changes. Everything that the analysis learns is in maps that can say
+which entries a task looks up, also those that are missing (`watch/`). The analysis of one function has no effects, so what it
+leaves follows from the program and from these looks. `studies` keeps each result with them, and with a hash of what was
+there. Whenever the same is there again, the result is used again: after another edit, in another order of rounds, or on
+undo. The scheduler still applies all results in the usual order, and an old result never counts as something that is known.
+The rows of a function are kept in the same way for as long as `bases` still holds, which has where describing and
+printing it looked.
+What nobody watches is part of the key of all studies: the program with its debug information, patches, boundaries, and names that
+have a role in the image (`main`, and those that C reserves). A change there makes everything again.
+A run keeps the results of its largest functions, which take the most time for each stored byte: up to 16 times the size of
+the image before compression, but at least 2 MiB and at most 64 MiB. All runs together get twice that. Then those go which nobody
+has needed for the longest time. Damaged ones are made again. `reanalyze` starts without any studies and rows.
 Queries share a lock beside the index, and whoever changes it has that alone. An index that cannot be read is deleted
 and made again. If it cannot be used at all, the answer comes from memory.
-Stack bindings and argument edits without a user prototype affect only their owner's projection.
-Other declaration edits recheck connected components. If caller visibility, writable
-slots or control-flow assumptions change, or separately analyzed split ranges can hide connections,
-it rechecks every function. In both cases only changed facts need to be rewritten.
-A generation records the last rewrite, not the last check. A patch, rename, boundary or type change
-invalidates the whole image. Annotations are displayed without rerunning analysis. Do not depend on these
+A generation records the last rewrite of a row, not the last check. Annotations are displayed without rerunning analysis. Do not depend on these
 files for persistence: deleting the entire cache must only cost time.
 Use `bloodcomp --no-cache COMMAND FILE ...` to skip reads and writes, or set
 `BLOODCOMP_CACHE_DIR` to an absolute directory (default `$XDG_CACHE_HOME` or `~/.cache`).
@@ -205,6 +202,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `pdb/` | Native MSF 7, procedure and public symbols, CodeView types and field lists |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `switches` (tests that were a `switch`), `labels` (its cases), `memory`, `alias` and `clobber` (which writes each load can see) |
+| `watch/` | Maps and sets that can say which entries a task has looked up, for the index of a project. Everything that inference learns is in one |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM and i386 (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`, `many_tables`), `sums` (which object an address and an index lead to), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `untouched` (vector registers that nobody has used, which are no result); `resumed` (calls that go on in a saved context); `inside` (calls into a function's own middle, on x86); `passing` (functions that only jump to another library); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
@@ -1498,7 +1496,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   note, if the function saves a register right below it (`word_before` in `tests/by_value.c`).
 - On 32-bit machines, `table[k - 1000]` without any test of `k` counts in a unit from what is 4,000 bytes in front of the table. If
   that is another variable, there is no note.
-- After a new prototype, the index of a project studies every function again, apart from the independent ones in the first batch.
-  Nearly all results come out the same: 1,108 of 1,111 for Lua. Using them again takes proof of all that a study read from
-  `World`, also of what was not there, and `par_map_dynamic` has nothing that a task could log its reads in. What
-  `ir.Func.settle` starts from did not change at all there, but those graphs are too large to keep.
+- An edit to a project still runs everything that goes over the whole program at once: the rounds of the scheduler without the
+  analyses, `World.find_quiet` and `emit.prototypes`. That is most of the time for a large program, and nearly all of it runs on one
+  core. An edit can also have a wide effect. With a prototype for `lua_gettop`, one field of a record that most of Lua shares gets
+  another type, so 419 of 646 functions show something else and are printed again.
