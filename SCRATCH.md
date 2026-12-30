@@ -141,15 +141,16 @@ The index has the names of the file, and a query adds the ones that somebody cho
 calls that, else what still has the name in the file, else what had it there before somebody chose another one. A stub for something
 that the image itself exports does not count, and commands that print a function only look at functions. A name that only the
 debug information has works in queries, but not in edits, which do not read that.
-An edit only costs the work that depends on what it changes. Everything that the analysis learns is in maps that can say
-which entries a task looks up, also those that are missing (`watch/`). The analysis of one function has no effects, so what it
-leaves follows from the program and from these looks. The index keeps each result with them, and with a hash of what was
-there, as a study. Whenever the same is there again, the result is used again: after another edit, in another order of rounds, or on
+After an edit, the scheduler still checks the program as a whole. It reuses analyses of individual functions
+when their inputs have not changed. Maps record which entries a task looks up, including missing ones (`watch/`).
+The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
+those answers match, whether after another edit, in another round of inference, or on
 undo. The scheduler still applies all results in the usual order, and an old result never counts as something that is known.
-The rows of a function are kept in the same way for as long as their basis still holds, which has where describing and
-printing it looked.
-What nobody watches is part of the key of all studies: the program with its debug information, patches, boundaries, and names that
-have a role in the image (`main`, and those that C reserves). A change there makes everything again.
+Each function's index rows likewise keep a record of the lookups made while describing and printing it.
+A patch runs discovery on the patched image. The analysis watches the file pages it reads, including reads outside
+the function, and the names, extents and callers it looks up. A boundary or a name with special meaning, such as
+`main`, can change the list of functions or how they are called without discarding independent analyses. An edit
+that changes a shared assumption, such as the loader's memory map or the calling convention, still needs a full pass.
 A run keeps the results of its largest functions, which take the most time for each stored byte: up to 16 times the size of
 the image before compression, but at least 2 MiB and at most 64 MiB. All runs together get about twice that. Then those packs go
 which nobody has needed for the longest time. If one run needs something from too many, new packs take over just that. Damaged
