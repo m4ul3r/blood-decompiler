@@ -659,7 +659,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   startup or a previous call supplied nothing. Every copy of one such input still has the same value.
   Reading follows untouched words through wrappers after inference, so that an omission note cannot
   change a signature. A named query also looks through short, straight-line wrappers, following
-  the argument registers that the wrapper leaves in place even when it changes others.
+  the argument registers that the wrapper leaves in place even when it changes others. A call
+  stops that search, but the same function can still set a fresh word after it.
   A saved copy of the callback address does not show that the argument register still holds it after
   another call. `unit` also hands on words at a call of a function of another file without a prototype, if there is no
   other call. Reading has a note for the latter, again only where the function does nothing else: in libssl, 15 of
