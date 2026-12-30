@@ -974,6 +974,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   parts of a `_Complex long double`, real part in `st(0)`. Only System V on x86-64 returns anything like that, so
   elsewhere a second value still loses the stack. If something was there before the call, it can still be there, so
   then nothing shows what the call left.
+- One or two results in `st(0)` and `st(1)` don't occupy `xmm0` or `xmm1`. A caller can keep using a vector
+  register across such a call if the callee's body shows that it leaves that register alone.
 - How many values a function returns there is up to its own code. What a caller seems to need is a guess
   (`World.stack_results`): it only counts if every return just passes on what a call left (`World.passed_on`), or if the
   stack is lost, and never against a caller that calculates with `rax` or `xmm0`. For imports, that is the same.
