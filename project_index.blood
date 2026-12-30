@@ -15,7 +15,7 @@ priv fn index_mode(im: elf.Image, addr: u64) -> str {
     }
 }
 
-priv fn index_directory(mut db: bsqlite.Database, im: elf.Image) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn index_directory(mut db: bsqlite.Database, im: elf.Image, former: Map<u64, (str, str)> = Map.new()) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("DELETE FROM regions; DELETE FROM symbols")?
     for i in 0..im.segments.len() {
         let s = im.segments[i]
@@ -24,29 +24,37 @@ priv fn index_directory(mut db: bsqlite.Database, im: elf.Image) needs { std.sys
             bsqlite.OwnedVal.bool(s.writable), bsqlite.OwnedVal.bool(s.executable),
         ])?
     }
-    let defined: Set<str> = Set.new()
-    // In the order of `by_symbol`, which takes a fraction of the time.
-    let order = [i for i in 0..im.symbols.len()]
-    order.sort_by { a, b => im.symbols[a].name.cmp(im.symbols[b].name) }
-    write_rows(mut db, "INSERT INTO symbols VALUES (?,?)", order, { mut st, i =>
-        st.bind(1, bsqlite.OwnedVal.text(im.symbols[i].name))?
-        st.bind(2, index_key(im.symbols[i].addr))?
-    })?
-    if !im.relocations.externs.is_empty() { for s in im.symbols { defined.insert(s.name.clone()) } }
+    // A name means what the image has, not a stub that also leads there.
+    let own: Set<str> = Set.new()
+    for s in im.symbols {
+        if !s.is_exported || s.kind == .Import { continue }
+        let _ = own.insert(s.name.clone())
+        if former.get_view(s.addr) is .Some(pair) { let _ = own.insert(pair.0.clone()) }
+    }
+    let stubs: Set<str> = Set.new()
+    let names: Vec<(str, u64, i64)> = []
+    for s in im.symbols {
+        if s.kind == .Import { if own.contains(s.name) { continue }; let _ = stubs.insert(s.name.clone()) }
+        names.push((s.name.clone(), s.addr, SYMBOL))
+    }
     // A split-off range can have a generated name but no symbol. It is a
     // valid selector, not an independent inference root.
-    for f in im.functions {
-        if !f.is_part { continue }
-        if !im.relocations.externs.is_empty() { defined.insert(f.name.clone()) }
-        let _ = db.exec_params("INSERT INTO symbols VALUES (?,?)", [bsqlite.OwnedVal.text(f.name), index_key(f.addr)])?
-    }
-    // GOT-only imports have no local symbol or PLT entry. Do not make a
-    // local definition ambiguous by adding a second meaning for its name.
+    for f in im.functions { if f.is_part { names.push((f.name.clone(), f.addr, SYMBOL)) } }
+    // GOT-only imports have no local symbol or PLT entry.
     for i in 0..im.relocations.externs.len() {
         let name: view str = im.relocations.externs[i].name
-        if name.is_empty() || defined.contains(name) { continue }
-        let _ = db.exec_params("INSERT INTO symbols VALUES (?,?)", [bsqlite.OwnedVal.text(name), index_key(im.relocations.extern_address(i))])?
+        if !own.contains(name) && !stubs.contains(name) { names.push(("$name", im.relocations.extern_address(i), IMPORT)) }
     }
+    former.for_each { addr, pair => names.push((pair.0.clone(), addr, FORMER)); names.push((pair.1.clone(), addr, FORMER)) }
+    names.retain { row => !row.0.is_empty() }
+    // In the order of `by_symbol`, which takes a fraction of the time.
+    names.sort()
+    names.dedup()
+    write_rows(mut db, "INSERT INTO symbols VALUES (?,?,?)", names, { mut st, row =>
+        st.bind(1, bsqlite.OwnedVal.text(row.0))?
+        st.bind(2, index_key(row.1))?
+        st.bind(3, bsqlite.OwnedVal.Int(row.2))?
+    })?
 }
 
 /// All rows of a function, as they are stored.
@@ -209,10 +217,11 @@ priv fn calls_of(w: lift.World, fun: elf.Function) -> Vec<(u64, Reason)> needs {
     out
 }
 
-priv fn index_world(file: str, move bytes: Vec<u8>, move debug: Option<Vec<u8>>, edits: [Edit], trouble: Trouble, cache: Option<AnalysisCache>) -> lift.World needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+priv fn index_world(file: str, move bytes: Vec<u8>, move debug: Option<Vec<u8>>, edits: [Edit], trouble: Trouble, cache: Option<AnalysisCache>) -> (lift.World, Map<u64, (str, str)>) needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
     apply_patches(mut bytes, edits)?
     let (im, external) = load(file, move bytes, .Automatic, cache, move debug)?
     apply_project_facts(mut im, edits)?
+    let former = assign_roles(mut im, edits)
     let w = lift.World.new(move im)
     w.reserve(emit.reserved_names())
     w.leave_out(trouble.failed)
@@ -221,12 +230,12 @@ priv fn index_world(file: str, move bytes: Vec<u8>, move debug: Option<Vec<u8>>,
     if colon > 0 && w.image.function_named(trouble.provoked[..colon]) is .Some(f) { w.provoked = .Some((f.addr, "${trouble.provoked[colon + 1..]}")) }
     w.use_debug(move external)
     apply_project_debug(mut w, edits)?
-    w
+    (w, former)
 }
 
 /// Analyzes the whole program and brings all rows up to date. Those of a function whose basis still holds stay as they are.
 /// Without `scope`, or if that is not `prior`, which this returned the last time, there are none.
-priv fn fill_index(mut db: bsqlite.Database, move w: lift.World, edits: [Edit], generation: i64, scope: Option<[u8; 32]>, reset: bool, prior: str) -> (u64, str) needs { std.sys.Fs, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error } {
+priv fn fill_index(mut db: bsqlite.Database, move w: lift.World, edits: [Edit], generation: i64, scope: Option<[u8; 32]>, reset: bool, prior: str, former: Map<u64, (str, str)> = Map.new()) -> (u64, str) needs { std.sys.Fs, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error } {
     let functions = [f.clone() for f in w.image.functions if !f.is_part]
     let roots = [f.addr for f in functions]
     w.image.transfers = []
@@ -250,7 +259,7 @@ priv fn fill_index(mut db: bsqlite.Database, move w: lift.World, edits: [Edit], 
     if is_new {
         let _ = db.exec("DELETE FROM functions; DELETE FROM diagnostics")?
         for table in GROUP_TABLES { let _ = db.exec("DELETE FROM $table")? }
-        index_directory(mut db, w.image)?
+        index_directory(mut db, w.image, former)?
     }
     for fun in functions {
         let pc = fun.addr
@@ -341,8 +350,8 @@ priv fn run_index(mut db: bsqlite.Database, request: Options, move input: Projec
     if old == 0 || request.action == "reanalyze" || db_text(run.rows[0], 0)? != context {
         if old < 0 || old == std.i64.MAX { fail bsqlite.Error.Corrupt }
         let prior = if run.is_empty() { "" } else { db_text(run.rows[0], 2)? }
-        let w = index_world(request.file, move input.bytes, move input.debug, input.state.edits, trouble, cache)?
-        let (count, guard) = fill_index(mut db, move w, input.state.edits, old + 1, scope, old == 0 || request.action == "reanalyze", prior)?
+        let (w, former) = index_world(request.file, move input.bytes, move input.debug, input.state.edits, trouble, cache)?
+        let (count, guard) = fill_index(mut db, move w, input.state.edits, old + 1, scope, old == 0 || request.action == "reanalyze", prior, former)?
         publish_index(mut db, request, input.state, context, old + 1, count, guard)?
     }
     query_index(mut db, request, input.state, mut out)?
