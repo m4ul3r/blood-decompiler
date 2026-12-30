@@ -1,0 +1,402 @@
+/// What the code needs of the original storage, independently of whether its bytes spell anything.
+namespace emit
+
+@derive(Copy, Eq, bind.Pack)
+priv struct TextUse {
+    /// Widths of proven text consumers (1, 2 or 4 bytes); a union of widths is a conflict.
+    widths: u8 = 0
+    /// Where that text starts relative to the origin, or `ANYWHERE` if the uses disagree.
+    offset: u64 = 0
+    /// The required end offset in bytes, including any displacement; `ANYWHERE` means no bound.
+    bytes: u64 = 0
+    /// Writes, escapes and identity uses require the original even if it looks like text.
+    keeps_storage: bool = false
+}
+
+priv fn TextUse.join(a: TextUse, b: TextUse) -> TextUse {
+    // Offsets only join when there is a text consumer. Counting an offset for
+    // a numeric load would otherwise keep changing even after its range is unbounded.
+    let offset = if b.widths == 0 || a.offset == b.offset { a.offset } else if a.widths == 0 { b.offset } else { ANYWHERE }
+    TextUse { widths: a.widths | b.widths, offset, bytes: std.num.max(a.bytes, b.bytes), keeps_storage: a.keeps_storage || b.keeps_storage }
+}
+
+priv fn TextUse.unbounded(use: TextUse) -> TextUse {
+    TextUse { bytes: ANYWHERE, offset: if use.widths == 0 { 0u64 } else { ANYWHERE }, keeps_storage: true, ..use }
+}
+
+priv fn TextUse.shifted(use: TextUse, by: u64) -> TextUse {
+    TextUse { bytes: use.bytes.saturating_add(by), offset: if use.widths == 0 { 0u64 } else { use.offset.saturating_add(by) }, ..use }
+}
+
+priv fn TextUse.displaced(use: TextUse, f: ir.Func, index: u32) -> TextUse {
+    if f.as_const(index) is .Some(k) {
+        if ir.signed(k, f.node(index).bits) < 0 { return use.unbounded() }
+        return use.shifted(k)
+    }
+    let last = largest(f, index, 6)
+    if ir.signed(last, f.node(index).bits) < 0 { return use.unbounded() }
+    TextUse { bytes: use.bytes.saturating_add(last), offset: if use.widths == 0 { 0u64 } else { ANYWHERE }, ..use }
+}
+
+/// The end of the actual file-backed object, or the next boundary if it has no size.
+priv fn object_bytes_end(im: elf.Image, at: u64) -> u64 {
+    let end = im.section_end(at)
+    if im.object_at(at) is .Some(s) { return std.num.min(end, s.addr.saturating_add(s.size)) }
+    let low: u64 = 0
+    let high = im.symbols.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if im.symbols[middle].addr <= at { low = middle + 1 } else { high = middle }
+    }
+    for k in low..im.symbols.len() {
+        let s: view elf.Symbol = im.symbols[k]
+        if s.addr >= end { break }
+        if s.kind == .Object { return s.addr }
+    }
+    end
+}
+
+priv fn call_text_use(readings: watch.Map<Port, Reading>, w: lift.World, f: ir.Func, call: ir.Call, k: u64, users: Vec<Vec<u32>>, mut tested: Vec<Option<bool>>) -> TextUse {
+    let lost = TextUse { keeps_storage: true, bytes: ANYWHERE }
+    let .Direct(to) = call.callee else { return lost }
+    if length_argument(w, call, k) is .Some(n) {
+        // These are the existing counted byte-text arguments, not proof of a NUL-terminated string.
+        return TextUse { bytes: f.as_const(call.args[n]) ?? ANYWHERE, keeps_storage: needs_more(w, f, call, k) || text_can_escape(w, f, call, k, users, mut tested) }
+    }
+    let wide = wide_argument(w, call, k)
+    if wide > 0 { return TextUse { widths: wide, bytes: wide.to_u64() } }
+    if reads_library_text(w, f, call, k) {
+        return TextUse { widths: 1, bytes: 1, keeps_storage: text_can_escape(w, f, call, k, users, mut tested) }
+    }
+    if readings.get_cloned(port_of(to, argument_port(w, to, k))) is .Some(r) && !r.is_open {
+        return TextUse { widths: r.wide | if r.is_text { 1u8 } else { 0u8 }, bytes: r.size }
+    }
+    // A counted read or a numeric pointee is a storage use, not another text encoding.
+    TextUse { keeps_storage: true, bytes: library_reach(w, f, call, to, k) }
+}
+
+priv struct TextFlow {
+    needs: Map<u32, TextUse> = Map.new()
+    changes: Map<u32, u8> = Map.new()
+    work: Vec<u32> = []
+}
+
+priv fn TextFlow.need(mut flow: TextFlow, f: ir.Func, raw: u32, use: TextUse) {
+    if raw == ir.NONE || use == (TextUse {}) { return }
+    let id = f.resolve(raw)
+    let old = flow.needs.get_cloned(id) ?? TextUse {}
+    let next = old.join(use)
+    if next == old { return }
+    if next.bytes > old.bytes && f.nodes[id].op == .Phi {
+        let count = (flow.changes.get_cloned(id) ?? 0) + 1
+        flow.changes.insert(id, count)
+        if count > MOST_CHANGES { next = next.unbounded() }
+    }
+    flow.needs.insert(id, next)
+    flow.work.push(id)
+}
+
+priv fn TextFlow.follow(mut flow: TextFlow, f: ir.Func) {
+    while (try flow.work.pop()).ok() is .Some(id) {
+        let use = flow.needs.get_cloned(id) ?? TextUse {}
+        let n = f.nodes[id]
+        match n.op {
+            .Phi => for a in f.phis[n.imm].args { flow.need(f, a, use) }
+            .Select => { flow.need(f, n.b, use); flow.need(f, n.c, use) }
+            .Add => for (a, b) in [(n.a, n.b), (n.b, n.a)] {
+                if !f.node(b).is_fixed() || f.as_const(b).is_some() { flow.need(f, a, use.displaced(f, b)) }
+            }
+            .Sub => {
+                if f.as_const(n.b) is .Some(k) && ir.signed(k, n.bits) < 0 {
+                    let by = (0u64).wrapping_sub(k) & ir.mask(n.bits)
+                    flow.need(f, n.a, use.shifted(by))
+                } else { flow.need(f, n.a, use.unbounded()) }
+            }
+            .Trunc | .Zext | .Sext => flow.need(f, n.a, if n.bits >= f.word && f.node(n.a).bits >= f.word { use } else { use.unbounded() })
+            .And | .Or | .Xor | .Insert | .Pair => for a in f.operands(id) { flow.need(f, a, use.unbounded()) }
+            _ => ()
+        }
+    }
+}
+
+priv fn note_text_use(mut out: Map<u64, TextUse>, at: u64, use: TextUse) {
+    out.insert(at, (out.get_cloned(at) ?? TextUse {}).join(use))
+}
+
+/// Known initialized targets also need protecting if the table might be changed. Such a table
+/// cannot prove how any of its targets is read. Relocations take precedence over raw words.
+priv fn slot_target(w: lift.World, slot: u64) -> Option<u64> {
+    if w.image.relocations.pointers.get_cloned(slot) is .Some(at) { return .Some(at) }
+    let at = w.word_at(slot)?
+    if w.image.may_point_to(at) { .Some(at) } else { .None }
+}
+
+priv fn index_offsets(f: ir.Func, id: u32, width: u64) -> Option<(u64, u64)> {
+    let high = largest(f, id, 6)
+    if ir.signed(high, f.node(id).bits) < 0 || f.possible_bits(id, 6) % width != 0 { return .None }
+    .Some((f.as_const(id) ?? 0, high))
+}
+
+priv struct SlotTargets { addresses: Vec<u64> = [], is_fixed: bool = false }
+
+/// Find the initialized targets of a slot window without crossing its object or section.
+priv fn slot_targets(w: lift.World, at: u64, range: Option<(u64, u64)>) -> SlotTargets {
+    let width = w.convention.bytes()
+    if at % width != 0 { return SlotTargets {} }
+    let end = object_bytes_end(w.image, at)
+    if end <= at || end - at < width { return SlotTargets {} }
+    let exact = range is .Some((first, last)) && first <= last && last <= end - at - width
+    let start = at
+    let stop = end
+    let is_sized = w.image.object_at(at).is_some()
+    if exact && range is .Some((first, last)) { start += first; stop = at + last + width }
+    else if w.image.object_at(at) is .Some(s) { start = s.addr; if start % width != 0 { return SlotTargets {} } }
+    let targets = SlotTargets { is_fixed: exact }
+    let slot = start
+    while slot <= stop - width {
+        if !exact && !is_sized && slot != at && !w.image.relocations.pointers.contains(slot) { break }
+        if slot_target(w, slot) is .Some(to) {
+            targets.addresses.push(to)
+            if targets.is_fixed && w.read_only(slot, w.convention.word).is_none() { targets.is_fixed = false }
+        } else {
+            targets.is_fixed = false
+            if !exact && !is_sized { break }
+        }
+        slot += width
+    }
+    targets
+}
+
+@derive(Copy)
+priv enum TableBase { Fixed(u64), Loaded(u32) }
+
+/// A load address can go back to a fixed place or to another loaded pointer. Revisit a node
+/// with disagreeing offsets only once, with an unknown range.
+priv fn table_bases(w: lift.World, f: ir.Func, addr: u32) -> Vec<(TableBase, Option<(u64, u64)>)> {
+    let bases: Vec<(TableBase, Option<(u64, u64)>)> = []
+    let width = w.convention.bytes()
+    let seen: Map<u32, Option<(u64, u64)>> = Map.new()
+    let work: Vec<(u32, Option<(u64, u64)>)> = [(addr, .Some((0, 0)))]
+    while (try work.pop()).ok() is .Some((raw, incoming)) {
+        let range = incoming
+        let id = f.resolve(raw)
+        if seen.get_cloned(id) is .Some(old) {
+            if old == range || old.is_none() { continue }
+            range = .None
+        }
+        seen.insert(id, range)
+        let n = f.nodes[id]
+        if address_in(w, n) is .Some(at) { bases.push((.Fixed(at), range)); continue }
+        match n.op {
+            .Phi => for a in f.phis[n.imm].args { work.push((a, range)) }
+            .Select => { work.push((n.b, range)); work.push((n.c, range)) }
+            .Add => for (a, b) in [(n.a, n.b), (n.b, n.a)] {
+                if address_in(w, f.node(b)).is_some() { continue }
+                let offset = Option<(u64, u64)>.None
+                if range is .Some((lo, hi)) && index_offsets(f, b, width) is .Some((first, last)) && last <= std.u64.MAX - hi {
+                    offset = .Some((lo + first, hi + last))
+                }
+                work.push((a, offset))
+            }
+            .Load if n.bits == f.word => bases.push((.Loaded(id), range))
+            .Trunc | .Sext | .Zext => work.push((n.a, if n.bits >= f.word && f.node(n.a).bits >= f.word { range } else { .None }))
+            _ => ()
+        }
+    }
+    bases
+}
+
+/// Only a proven, direct table read contributes text evidence. Nested paths carry the
+/// downstream extent and storage veto, not a new claim about the encoding.
+@derive(Copy, Eq, Hash)
+priv enum TablePath { Direct, Indirect, Unclear }
+
+priv struct TableWalk {
+    windows: Map<(u64, Option<(u64, u64)>), SlotTargets> = Map.new()
+    seen: Set<(u32, u64, TablePath)> = Set.new()
+    work: Vec<(u32, u64, TablePath)> = []
+}
+
+priv fn TableWalk.read(mut walk: TableWalk, w: lift.World, id: u32, at: u64, range: Option<(u64, u64)>, path: TablePath) {
+    let key = (at, range)
+    if !walk.windows.contains(key) { walk.windows.insert(key, slot_targets(w, at, range)) }
+    let .Some(window) = walk.windows.get_view(key) else { return }
+    let found = if window.is_fixed { path } else { TablePath.Unclear }
+    for to in window.addresses {
+        let step = (id, to, found)
+        if walk.seen.insert(step) { walk.work.push(step) }
+    }
+}
+
+/// Resolve each relevant load once, then forward each distinct target along the load edges.
+/// A cycle can only revisit existing (load, target, proof) facts and cannot grow offsets.
+priv fn loaded_text_uses(w: lift.World, f: ir.Func, needs: Map<u32, TextUse>, move loads: Vec<u32>, mut out: Map<u64, TextUse>) {
+    let pending = move loads
+    let seen: Set<u32> = Set.new()
+    let readers: Map<u32, Vec<(u32, Option<(u64, u64)>)>> = Map.new()
+    let walk = TableWalk {}
+    while (try pending.pop()).ok() is .Some(id) {
+        if !seen.insert(id) { continue }
+        for (base, range) in table_bases(w, f, f.nodes[id].a) {
+            match base {
+                .Fixed(at) => walk.read(w, id, at, range, .Direct)
+                .Loaded(from) => { readers.push_entry(from, (id, range)); pending.push(from) }
+            }
+        }
+    }
+    while (try walk.work.pop()).ok() is .Some((id, to, path)) {
+        if needs.get_cloned(id) is .Some(use) {
+            let fact = match path {
+                .Direct => use
+                .Indirect => TextUse { bytes: use.bytes, keeps_storage: use.keeps_storage || use.widths > 1 }
+                .Unclear => use.unbounded()
+            }
+            note_text_use(mut out, to, fact)
+        }
+        if readers.get_view(id) is .Some(next) {
+            for (reader, range) in next { walk.read(w, reader, to, range, if path == .Unclear { .Unclear } else { .Indirect }) }
+        }
+    }
+}
+
+priv fn text_slots(w: lift.World) -> Vec<u64> {
+    let slots = w.image.relocations.pointers.keys_view().to_vec()
+    slots.sort()
+    slots
+}
+
+/// With no object size, only cross plausible null slots, not arbitrary data or long padding.
+priv fn null_slots(w: lift.World, from: u64, to: u64) -> bool {
+    if from == to { return true }
+    if to < from || to - from > LONGEST_TABLE * w.convention.bytes() { return false }
+    let .Some(bytes) = w.image.prefix(from, to - from) else { return false }
+    if to - from > bytes.len() { return false }
+    for byte in bytes[..to - from] { if byte != 0 { return false } }
+    true
+}
+
+/// A table handed out as an object can expose any initialized pointer in it, not just the
+/// first slot or the slots reached by loads we have seen. Only consider the object's own slots.
+priv fn escaped_slots(w: lift.World, at: u64, slots: Vec<u64>, mut out: Map<u64, TextUse>) {
+    if slots.is_empty() { return }
+    let keep = TextUse { bytes: ANYWHERE, keeps_storage: true }
+    let object = w.image.object_at(at)
+    let start = if object is .Some(s) { s.addr } else { at }
+    let width = w.convention.bytes()
+    if object.is_none() && start % width != 0 { return }
+    let end = object_bytes_end(w.image, start)
+    let low: u64 = 0
+    let high = slots.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if slots[middle] < start { low = middle + 1 } else { high = middle }
+    }
+    let next = start
+    while low < slots.len() && slots[low] < end {
+        let slot = slots[low]
+        if end - slot < width { break }
+        if object.is_none() && (slot % width != 0 || !null_slots(w, next, slot)) { break }
+        if w.image.relocations.pointers.get_cloned(slot) is .Some(to) { note_text_use(mut out, to, keep) }
+        next = slot + width
+        low += 1
+    }
+}
+
+priv fn text_uses_in(w: lift.World, f: ir.Func, readings: watch.Map<Port, Reading>, slots: Vec<u64>) -> Map<u64, TextUse> {
+    let out: Map<u64, TextUse> = Map.new()
+    if !(for n in f.nodes { if address_in(w, n).is_some() { break true } } else { false }) { return out }
+    let live = f.live()
+    let users = f.users(live)
+    let tested: Vec<Option<bool>> = Vec.filled(f.nodes.len(), .None)
+    let flow = TextFlow {}
+    let keep = TextUse { keeps_storage: true }
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        if !live[i] || f.resolve(id) != id { continue }
+        let n = f.nodes[i]
+        match n.op {
+            .Load => flow.need(f, n.a, TextUse { bytes: n.bits.to_u64() / 8 })
+            .Eq | .Ne | .Ult | .Ule | .Slt | .Sle | .Sub if f.node(n.a).bits == f.word => {
+                if need_of(w, f, n) == .All { flow.need(f, n.a, keep); flow.need(f, n.b, keep) }
+            }
+            .Call => {
+                let call: view ir.Call = f.calls[n.imm]
+                for k in 0..call.args.len() { flow.need(f, call.args[k], call_text_use(readings, w, f, call, k, users, mut tested)) }
+                for a in call.extra { flow.need(f, a, keep) }
+                if call.callee is .Pointer(a) { flow.need(f, a, keep) }
+                flow.need(f, n.a, keep)
+            }
+            _ => ()
+        }
+    }
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            if s is .Store { addr, value } {
+                flow.need(f, addr, TextUse { bytes: f.node(value).bits.to_u64() / 8, keeps_storage: true })
+                flow.need(f, value, keep)
+            }
+        }
+        match f.blocks[b].end {
+            .Return { value, high, rest, .. } => for a in [value, high, rest] { flow.need(f, a, keep) }
+            .Unknown(a) => flow.need(f, a, keep)
+            _ => ()
+        }
+    }
+    for id in f.consumed { flow.need(f, id, keep) }
+    flow.follow(f)
+    let loads: Vec<u32> = []
+    flow.needs.for_each { id, use =>
+        let n = f.nodes[id]
+        if address_in(w, n) is .Some(at) {
+            // Text may be in a mapped range even without a data section, or in an ARM literal pool.
+            if w.image.segment_at(at).is_none() || (w.image.is_code(at) && !(w.image.microcontroller && w.image.mode_at(at) == .Data)) { return }
+            note_text_use(mut out, at, use)
+            // If code can keep or inspect a pointer table itself, do not replace its initial addresses either.
+            if use.keeps_storage { escaped_slots(w, at, slots, mut out) }
+        } else if n.op == .Load && n.bits == f.word {
+            loads.push(id)
+        }
+    }
+    if !loads.is_empty() { loaded_text_uses(w, f, flow.needs, move loads, mut out) }
+    out
+}
+
+@derive(bind.Pack)
+priv struct TextFacts { addr: u64, uses: Map<u64, TextUse> }
+
+priv fn collect_text_at(w: lift.World, readings: watch.Map<Port, Reading>, pc: u64, slots: Vec<u64>, cache: FactCache) -> Option<(TextFacts, Option<Vec<u8>>)> {
+    if cache.enabled && cache.previous.get_view(pc) is .Some(raw) {
+        let old: Option<TextFacts> = previous_facts(w, readings, raw.view_of())
+        if move old is .Some(facts) && facts.addr == pc { return .Some((move facts, .None)) }
+    }
+    let done = w.finished.get_view(pc)?
+    let facts = TextFacts { addr: pc, uses: text_uses_in(w, done.lifted.f, readings, slots) }
+    let saved: Option<Vec<u8>> = if cache.enabled { .Some(save_facts(w, readings, facts)) } else { .None }
+    .Some((move facts, move saved))
+}
+
+/// A body's storage demands can see the settled readings of its callees. Revalidate those
+/// separately from the raw type inputs, then combine only the bodies present in this run.
+priv fn find_text_uses(mut p: Prototypes, mut w: lift.World, mut cache: FactCache) needs { std.tasks.Tasks } {
+    let slots = text_slots(w)
+    let addrs = w.finished.keys()
+    if cache.enabled {
+        watch.start(mut p.texts.readings, w.room())
+        watch.listen(mut p.texts.readings, true)
+    }
+    for part in 0..(addrs.len() + 1023) / 1024 {
+        let some = addrs.view_of()[part * 1024..std.num.min((part + 1) * 1024, addrs.len())]
+        if cache.enabled { watch.listen(mut w, true) }
+        let all = std.tasks.par_map_dynamic(some, 16, { addr => collect_text_at(w, p.texts.readings, addr, slots, cache) })
+        if cache.enabled { watch.listen(mut w, false) }
+        for entry in move all {
+            if move entry is .Some((TextFacts { addr, uses }, saved)) {
+                note_facts(mut cache, addr, move saved)
+                uses.for_each { at, use => p.text_uses.insert(at, (p.text_uses.get_cloned(at) ?? TextUse {}).join(use)) }
+            }
+        }
+    }
+    if cache.enabled { watch.listen(mut p.texts.readings, false) }
+}
