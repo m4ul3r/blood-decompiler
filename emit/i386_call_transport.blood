@@ -1,0 +1,304 @@
+/// An i386 call may already have all its arguments but still show the
+/// stores and reloads that carried them there. Only the reading view can
+/// omit that round trip, never the memory representation of a live local.
+namespace emit
+
+/// No second call may implicitly reuse the arguments before the caller
+/// reclaims the row. An unknown reader need not have any IR loads at all.
+priv fn reclaimed_rows(w: lift.World, fun: elf.Function) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for block in w.graph_of(fun).blocks {
+        let .X86(code) = block.code else { continue }
+        let words: u64 = 0
+        let pushed: u64 = 0
+        let site: u64 = 0
+        for insn in code {
+            let name = w.tables.name(insn.name)
+            if name == "call" {
+                pushed = words
+                words = 0
+                site = insn.addr
+                continue
+            }
+            let change = lift.stack_change_i386(w.tables, insn)
+            if change == .Some(0) { continue }
+            if pushed > 0 && name == "add" && change == .Some(4 * pushed.to_i64()) { out.insert(site, pushed) }
+            pushed = 0
+            words = if name == "push" && change == .Some(-4) { words + 1 } else { 0 }
+        }
+    }
+    out
+}
+
+/// Require the existing, fixed library prototype and the actual word
+/// loads in argument order. No store gets to supply an extra argument.
+priv fn outgoing_row(w: lift.World, f: ir.Func, call: ir.Call, s: abi.Signature) -> Option<i64> {
+    if call.node == ir.NONE || call.args.is_empty() || call.args.len() != call.certain || !call.extra.is_empty() || !call.floats.is_empty() { return .None }
+    if call.guard != ir.NONE || call.returns_twice || f.node(call.node).a != ir.NONE { return .None }
+    let .Direct(to) = call.callee else { return .None }
+    if f.node(call.args[0]).op != .Load || !w.is_certain_signature(to) { return .None }
+    if s.open || s.format != 0 || s.place != 0 || s.registers != 0 || s.params.len() != call.args.len() { return .None }
+    let first = f.place_of(call.args[0])
+    if first.base != .Frame || first.offset % 4 != 0 || first.offset + 4 * s.params.len().to_i64() > 0 { return .None }
+    for k in 0..call.args.len() {
+        if s.params[k].is_float() || w.convention.bits(s.params[k]) != 32 { return .None }
+        let n = f.node(call.args[k])
+        if n.op != .Load || n.bits != 32 || f.node(n.a).op != .Frame || f.node(n.a).imm.to_i64() != first.offset + 4 * k.to_i64() { return .None }
+    }
+    .Some(first.offset)
+}
+
+priv struct TransportLimits {
+    /// A pointer from here on can expose higher words of the frame.
+    exposed: i64 = 0
+    /// Partly accessed or read without a fresh local definition.
+    shared: Set<i64> = Set.new()
+}
+
+priv fn TransportLimits.escape(mut limits: TransportLimits, f: ir.Func, id: u32) {
+    if id != ir.NONE && f.node(id).op == .Frame { limits.exposed = std.num.min(limits.exposed, f.node(id).imm.to_i64()) }
+}
+
+/// A spill can first hold a pointer, then an unrelated array index. An
+/// arithmetic use is independent only if the reaching store proves that
+/// the old pointer is gone. A join or an intervening clobber is not proof.
+priv fn fresh_indices(f: ir.Func, starts: Vec<u64>, mut indices: Set<u32>) -> bool {
+    if indices.is_empty() { return true }
+    let m = ir.Memory.new(f, Flow.new(f).order)
+    for u in m.uses {
+        if !indices.remove(u.load) { continue }
+        let at = f.place_of(u.load)
+        if !f.is_own(at) { return false }
+        let .Def { block, index, .. } = m.versions[m.clobber(f, at, u.version)] else { return false }
+        let .Store { addr, value } = f.blocks[block].stmts[index] else { return false }
+        if f.overlap(at, f.place(addr, f.node(value).bits)) != .Same || starts[f.resolve(value)] != 0 { return false }
+    }
+    indices.is_empty()
+}
+
+/// Remember uses throughout the function, not just up to the call. In
+/// particular a load at a join, on a back edge or after the call can see
+/// the same bytes. Reuse for a different call needs a new complete word.
+priv fn transport_limits(f: ir.Func, live: Vec<bool>, users: Vec<Vec<u32>>, starts: Vec<u64>) -> TransportLimits {
+    let limits = TransportLimits {}
+    let cursors: Set<i64> = Set.new()
+    let indices: Set<u32> = Set.new()
+    for id in 0..f.nodes.len() {
+        if !live[id] { continue }
+        let n = f.nodes[id]
+        // Indexing before spilling a pointer and indexing after its
+        // reload can both reach below the original frame address.
+        if n.op == .Load && f.node(n.a).op != .Frame && starts[f.resolve(n.a)] != 0 {
+            if f.node(n.a).op == .Load {
+                let p = f.place_of(n.a)
+                if !f.is_own(p) || p.size != 4 || p.offset % 4 != 0 { return TransportLimits { exposed: lift.BOTTOM } }
+                cursors.insert(p.offset)
+            } else {
+                for part in f.parts_of(n.a) {
+                    if starts[part] == 0 { continue }
+                    let op = f.nodes[part].op
+                    if op == .Load { indices.insert(part) }
+                    else if op == .Frame || !op.is_pure() { return TransportLimits { exposed: lift.BOTTOM } }
+                }
+            }
+        }
+        if n.op != .Frame { continue }
+        for use in users[id] {
+            if use != ir.NONE && f.nodes[use].op != .Load { limits.escape(f, id.to_u32()); break }
+        }
+    }
+    if !fresh_indices(f, starts, mut indices) { return TransportLimits { exposed: lift.BOTTOM } }
+    // Finite descents lower the limit. The unbounded case can also be
+    // scalar arithmetic on a reused spill, hence the read proofs above.
+    for (_, to) in lift.descents(f, live) { if to != lift.BOTTOM { limits.exposed = std.num.min(limits.exposed, to) } }
+    for r in lift.stack_reach(f, live) { if !r.is_direct { limits.exposed = std.num.min(limits.exposed, r.at) } }
+    let written: Map<i64, u64> = Map.new()
+    let epoch: u64 = 0
+    for b in f.blocks {
+        epoch += 1
+        if b.end is .Return { value, high, rest, .. } { for id in [value, high, rest] { limits.escape(f, id) } }
+        for stmt in b.stmts {
+            let place = match stmt {
+                .Store { addr, value } => {
+                    limits.escape(f, value)
+                    let dest = f.place(addr, f.node(value).bits)
+                    // stack_starts follows pointers through direct frame
+                    // slots only. Once a cursor leaves those slots, any
+                    // later reload could observe the row, even if the
+                    // signed displacement is added only after the call.
+                    if !f.is_own(dest) || f.node(addr).op != .Frame || dest.size != 4 || dest.offset % 4 != 0 {
+                        for part in f.parts_of(value) {
+                            if starts[part] != 0 { return TransportLimits { exposed: lift.BOTTOM } }
+                        }
+                    } else if cursors.contains(dest.offset) && starts[f.resolve(value)] != 0 && f.node(value).op != .Frame {
+                        // A reloaded cursor needs a literal lower bound
+                        // on every path, not just the last store seen.
+                        return TransportLimits { exposed: lift.BOTTOM }
+                    }
+                    dest
+                }
+                .Load(id) => { if !live[f.resolve(id)] { continue }; f.place_of(id) }
+                .Asm(_) | .Call(_) => { epoch += 1; continue }
+            }
+            if place.base != .Frame || place.offset >= 0 { continue }
+            let at = place.offset
+            if place.size != 4 || at % 4 != 0 {
+                let word = at & ~3i64
+                while word < at + place.size.to_i64() {
+                    if cursors.contains(word) { return TransportLimits { exposed: lift.BOTTOM } }
+                    limits.shared.insert(word)
+                    word += 4
+                }
+            } else if stmt is .Store { written.insert(at, epoch) }
+            else if written.get_cloned(at) != .Some(epoch) { let _ = limits.shared.insert(at) }
+        }
+    }
+    limits
+}
+
+/// The callee itself can read a push through another argument. A
+/// pointer spill is safe only if every stack address saved on a path to
+/// this call is covered by the lower bound on literal frame addresses.
+/// The same slot may be a counter in a disjoint loop.
+priv fn plain_spill(f: ir.Func, starts: Vec<u64>, block: u32, place: ir.Place) -> bool {
+    if !f.is_own(place) || place.size != 4 || place.offset % 4 != 0 { return false }
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [block]
+    while (try work.pop()).ok() is .Some(b) {
+        if !seen.insert(b) { continue }
+        for stmt in f.blocks[b].stmts {
+            let .Store { addr, value } = stmt else { continue }
+            let p = f.place(addr, f.node(value).bits)
+            if p.base != .Frame || f.overlap(place, p) == .Apart { continue }
+            if p != place { return false }
+            if starts[f.resolve(value)] != 0 && f.node(value).op != .Frame { return false }
+        }
+        for from in f.blocks[b].preds { work.push(from) }
+    }
+    true
+}
+
+/// An advancing cursor can join a loop with its original frame address.
+/// A signed or variable displacement, even on just one arm, is not a
+/// lower bound. The proof is needed only for pointer parameters.
+priv fn bounded_argument(f: ir.Func, starts: Vec<u64>, block: u32, value: u32) -> bool {
+    if starts[f.resolve(value)] == 0 || f.node(value).op == .Frame { return true }
+    let work: Vec<u32> = [f.resolve(value)]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(id) {
+        if starts[id] == 0 || !seen.insert(id) { continue }
+        let n = f.nodes[id]
+        match n.op {
+            .Frame => ()
+            .Load => if !plain_spill(f, starts, block, f.place_of(id)) { return false }
+            .Phi => for a in f.phis[n.imm].args { work.push(f.resolve(a)) }
+            .Select => { work.push(f.resolve(n.b)); work.push(f.resolve(n.c)) }
+            .Add if f.as_const(n.b) is .Some(k) && ir.signed(k, n.bits) >= 0 => work.push(f.resolve(n.a))
+            _ => return false
+        }
+    }
+    true
+}
+
+/// A push sequence writes the last argument first. A live spill can be
+/// interleaved with it, but cannot serve as one of those definitions.
+priv fn row_stores(f: ir.Func, users: Vec<Vec<u32>>, limits: TransportLimits, block: u32, start: u32, at: u32, call: ir.Call, low: i64) -> Option<Vec<u32>> {
+    let size = call.args.len()
+    let end = low + 4 * size.to_i64()
+    if end > limits.exposed || at - start < size.to_u32() * 2 { return .None }
+    let list: view Vec<ir.Stmt> = f.blocks[block].stmts
+    let loads = at - size.to_u32()
+    for k in 0..size {
+        let .Load(raw) = list[loads.to_u64() + k] else { return .None }
+        let id = f.resolve(raw)
+        if id != f.resolve(call.args[k]) || users[id].len() != 1 || users[id][0] != call.node || limits.shared.contains(low + 4 * k.to_i64()) { return .None }
+    }
+    let stores: Vec<u32> = []
+    let i = loads
+    while i > start {
+        i -= 1
+        if list[i] is .Load(id) {
+            let p = f.place_of(id)
+            if p.base == .Frame && p.offset >= low && p.offset < end { return .None }
+            continue
+        }
+        let .Store { addr, value } = list[i] else { return .None }
+        let dest = f.node(addr)
+        if dest.op != .Frame { if stores.len() < size { return .None }; continue }
+        let offset = dest.imm.to_i64()
+        if offset < low || offset >= end { continue }
+        if offset != low + 4 * stores.len().to_i64() || f.node(value).bits != 32 { return .None }
+        for part in f.parts_of(value) {
+            let n = f.nodes[part]
+            if n.op == .Undef || n.op == .Unknown || f.may_trap(part) || (n.op == .Call && users[part].len() == 1) { return .None }
+        }
+        stores.push(i)
+    }
+    if stores.len() == size { .Some(stores) } else { .None }
+}
+
+/// Capture the proof before ordinary store forwarding or compaction
+/// removes a reload. Retain original call indices, not transient node IDs.
+priv fn fold_call_transport(w: lift.World, fun: elf.Function, mut f: ir.Func) -> Vec<u64> {
+    if !f.owns_frame || w.image.microcontroller || !f.consumed.is_empty() || !f.overwritten.is_empty() { return [] }
+    if !(w.surveys.get_view(f.blocks[0].addr) is .Some(s) && !s.is_partial) { return [] }
+    if !(f.calls.any { c => c.node != ir.NONE && !c.args.is_empty() && c.args.len() == c.certain && f.node(c.args[0]).op == .Load }) { return [] }
+    let rows = reclaimed_rows(w, fun)
+    if rows.is_empty() { return [] }
+    let live = f.live()
+    let users = f.users(live)
+    let starts = stack_starts(f, live, w.convention)
+    let limits = transport_limits(f, live, users, starts)
+    if limits.exposed == lift.BOTTOM { return [] }
+    let changed: Vec<u64> = []
+    for b in 0..f.blocks.len() {
+        let start: u32 = 0
+        let omit: Set<u32> = Set.new()
+        for i in 0..f.blocks[b].stmts.len().to_u32() {
+            let stmt = f.blocks[b].stmts[i]
+            if stmt is .Asm(_) { start = i + 1; continue }
+            let .Call(id) = stmt else { continue }
+            let before = start
+            start = i + 1
+            let k = f.node(id).imm
+            if rows.get_cloned(f.calls[k].addr) != .Some(f.calls[k].args.len()) { continue }
+            let .Direct(to) = f.calls[k].callee else { continue }
+            let .Some(s) = w.table_signature(to) else { continue }
+            let .Some(low) = outgoing_row(w, f, f.calls[k], s) else { continue }
+            // words_at can probe the same row again after the actual
+            // operands. A dead probe is not the load consumed by the call.
+            let end = i
+            while end > before && f.blocks[b].stmts[end - 1] is .Load(raw) && !live[f.resolve(raw)] { end -= 1 }
+            let .Some(stores) = row_stores(f, users, limits, b.to_u32(), before, end, f.calls[k], low) else { continue }
+            let safe = for j in 0..stores.len() {
+                if s.params[j] != .Pointer && s.params[j] != .Text { continue }
+                let .Store { value, .. } = f.blocks[b].stmts[stores[j]] else { break false }
+                if !bounded_argument(f, starts, b.to_u32(), value) { break false }
+            } else { true }
+            if !safe { continue }
+            for j in 0..stores.len() {
+                let at = stores[j]
+                if f.blocks[b].stmts[at] is .Store { value, .. } { f.calls[k].args[j] = f.resolve(value) }
+                omit.insert(at)
+                omit.insert(end - 1 - j.to_u32())
+            }
+            changed.push(k)
+        }
+        if !omit.is_empty() { f.blocks[b].stmts = [f.blocks[b].stmts[i] for i in 0..f.blocks[b].stmts.len().to_u32() if !omit.contains(i)] }
+    }
+    changed
+}
+
+/// C does not order argument expressions. Keep source dereferences at
+/// their own statements instead of moving them into the new argument list.
+priv fn transport_reads(f: ir.Func, changed: Vec<u64>) -> Vec<bool> {
+    if changed.is_empty() { return [] }
+    let pinned: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    for k in changed {
+        if f.calls[k].node == ir.NONE { continue }
+        for arg in f.calls[k].args {
+            for part in f.parts_of(arg) { if f.nodes[part].op == .Load { pinned[part] = true } }
+        }
+    }
+    pinned
+}
