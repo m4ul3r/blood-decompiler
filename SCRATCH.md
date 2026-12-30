@@ -644,8 +644,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   of their own, `unit` also keeps possible words at other calls through pointers, even behind an argument that a caller
   changed. It waits for the limits from the whole chain of callers (`World.possible_words`). A known pair can
   supply its high word without a move. Registers inherited from program startup can only hold three words and
-  no floating-point numbers; `main` can still prepare more arguments itself. A word supplied on one path
-  through a wrapper survives a shorter call on another path, even behind a changed argument. A register
+  no floating-point numbers; `main` can still prepare more arguments itself. A direct call or jump to
+  `main` from another function rules out that bound even when a named unit omits the caller. A word
+  supplied through a wrapper survives a shorter call on another path, even behind a changed argument. A register
   clobbered on the short path limits guesses, but cannot cancel a write for a different callback. In `unit`
   the short call has `UNDEFINED` where startup or a previous call supplied nothing. Every copy of one such
   input still has the same value. Reading reports a possible omission instead. `unit` also hands on
