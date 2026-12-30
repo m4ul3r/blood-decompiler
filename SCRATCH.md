@@ -654,13 +654,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
   A word supplied through a wrapper survives a shorter call on another path, even behind a changed
   argument or a register loaded with the callback address. This includes writes before a branch.
   A flag can be preserved, replaced or computed from an earlier flag across a jump. After an
-  increment a carry test still sees the preceding comparison, even when the code copied the
-  updated operand. A zero test sees the increment. Testing either of two prepared argument
-  copies of a target can guard both; an untouched incoming address is not a second preparation.
+  increment a carry test still sees the preceding comparison, even when an incoming operand
+  is first updated after a jump. A test alone does not show that a word was prepared.
+  Testing either of two prepared copies of a target can guard both. An incoming address
+  can also be an argument when a separate word already fills the row up to the copy.
   On the payload-only arm of a word-only callback, the selector and cursor bound do not establish
-  more arguments. A word with its own earlier guard can also participate in the selector.
-  A number prepared in a predecessor rules out this pattern; a join of an untouched number and
-  a clobber alone does not. A register clobbered on the short path limits guesses,
+  more arguments. An independently guarded register still counts, even if it holds the same
+  value as the cursor. A number prepared in a predecessor rules out this pattern. A join of
+  an untouched number and a clobber does not, even in a whole vector, nor does scratch work
+  beyond that gap. A register clobbered on the short path limits guesses,
   but cannot cancel a write for a different callback. In `unit` the short call has `UNDEFINED` where
   startup or a previous call supplied nothing. Every copy of one such input still has the same value.
   Reading follows untouched words through wrappers after inference, so that an omission note cannot
