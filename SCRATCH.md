@@ -48,11 +48,18 @@ $bc add study.bcdb program2 --image other
 $bc images study.bcdb
 $bc funcs study.bcdb --image other
 $bc analyze study.bcdb
+$bc status study.bcdb
+$bc search study.bcdb parse
+$bc issues study.bcdb unresolved_jump
 $bc callers study.bcdb main
+$bc callees study.bcdb main
+$bc refs-from study.bcdb main
+$bc callpath study.bcdb main process
 $bc xrefs study.bcdb 0x401000
 $bc cfg study.bcdb main
 $bc why study.bcdb main
 $bc dependencies study.bcdb main
+$bc query study.bcdb why main cfg main xrefs 0x401000
 ```
 
 Without `--image NAME` or `--image NUMBER`, a query or edit uses image 1. Image numbers start at 1, and names
@@ -70,6 +77,27 @@ including caller observations, competing debug declarations, register effects an
 can differ from a named query with fewer witnesses. `dependencies` includes data and other inputs to inference
 as well as direct calls. `reanalyze` forces a fresh index without removing edits. `--no-cache` uses memory only
 for the index. An isolated worker failure returns status 3 and does not publish a partial generation.
+
+`callees` and `refs-from` look in the other direction, from a function to the targets of its calls or all its
+references. They accept an entry or an address in one decoded range. `callpath PROJECT FROM TO` follows known
+calls and tail transfers from such a function to the exact target. It shows one shortest path with call sites,
+including a zero-hop path to the same entry. It never walks a guessed edge. No known path does not rule out
+an indirect call.
+
+`search` looks for a literal substring in indexed names, active renames, comments, tags, bookmarks, signatures,
+variables and types. It ignores ASCII case and distinguishes current and former names. `issues` lists all indexed
+diagnostics, including those that do not count as incomplete. Filter by `unresolved_jump`, `stack`, `arguments`,
+`unsupported_instruction`, `ambiguous_result` or `incomplete_analysis`. Both commands quote text as JSON strings.
+
+`query` takes pairs of command and target: `why`, `cfg`, `dependencies`, `callers`, `callees`, `xrefs` or
+`refs-from`. It opens the project once and reads a single generation. Each pair gives one JSON line with `image`,
+`revision`, `command`, `target`, the resolved `address` as hex, and `output` exactly as for that individual command.
+Order, repeated requests and empty answers are preserved. An invalid pair fails the whole request without partial output.
+
+`status` reads the selected image and checks the saved index without building or repairing it. It reports `missing`,
+`current`, `stale`, `damaged`, `unavailable` or, with `--no-cache`, `disabled`. A valid index shows the generation,
+revision, completeness and how many function rows were rewritten, not how many were studied. An annotation or
+checkpoint can advance the revision without making the index stale.
 
 Examples of edits (use addresses and types appropriate to the selected image):
 
@@ -111,9 +139,28 @@ function-pointer declarations and unsupported ABI projections are rejected. `arg
 `sp:-N` is a byte offset below the entry stack pointer. Use one line per value.
 
 Undo and redo are recorded, not database rollbacks. A new edit abandons redo, but not a named checkpoint.
+`changes PROJECT FROM [TO]` shows the net decisions added, changed or removed between named checkpoints, or
+from `FROM` to the current state. It does not restore anything. No differences produce no output.
 Restoring a checkpoint is itself undoable. `compact` reclaims SQLite space without deleting history. A clean
 export rebuilds all images and active edits at revision zero. It drops old edits, authors and checkpoints,
 **not** input bytes, embedded debug information or current annotations.
+
+`apply PROJECT FILE` reads a nonempty JSON array of edits as one transaction. Each row is an array of strings:
+an edit command followed by its literal arguments, without the project path or options. For example:
+
+```json
+[
+    ["rename", "main", "entry_point"],
+    ["comment", "entry_point", "Check the input length"],
+    ["tag", "entry_point", "reviewed"],
+    ["clear", "bookmark", "0x401000"]
+]
+```
+
+Use the same edit commands as above, including `clear`, but not history or project commands. Select the image
+once on the `apply` command. Names and clears see earlier edits in the file; use addresses to disambiguate names
+when exchanging them. Patches are relative to the starting image. The final set must be valid together. The last
+value for a slot wins. An error commits nothing, a net no-op makes no revision, and one `undo` reverses a batch.
 
 The portable SQLite file has application ID `BCDB`, schema version 2. `project`, `image_info`, `regions`,
 `modes`, `parts` and `chunks` describe the images, mappings and original bytes. Addresses use 16 unsigned
