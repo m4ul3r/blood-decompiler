@@ -699,7 +699,10 @@ priv fn find_variadic_in_a_row(w: World, slots: Vec<Slot>, f: ir.Func, words: u6
             let is_more = words > 0 && c.int_count + words > named
             let is_named = named > ints + 1 || (ints < used.len() && used[ints])
             for k in ints + 1..c.int_count { if saved[k] && !used[k] && !is_named { is_more = true } }
-            is_list = is_more || (!is_named && way != .HandsOver) || w.hands_list(f, first)
+            is_list = !is_named && way != .HandsOver || (handed_list(w, slots, f, first, ints, is_named) ?? is_more)
+            if !is_list && c.style == .Cdecl && w.image.format == .Elf && way == .GoesOn && named > ints + 1 {
+                is_list = dispatched_list(c, slots, f, first, ints)
+            }
             // A private i386 function can take early arguments in registers,
             // unlike a variadic function. A fixed loop over the following
             // stack words or an index into them is not evidence for throwing
@@ -719,6 +722,21 @@ priv fn find_variadic_in_a_row(w: World, slots: Vec<Slot>, f: ir.Func, words: u6
         let place = if has_last_named(c, slots, f, first) { EMPTY } else { NOWHERE }
         return .Some(Variadic { ints: c.int_count, floats: 0, on_stack: ints - c.int_count, area: place, vectors: NOWHERE })
     }
+}
+
+/// A switch on the last named word can choose between fixed accesses and
+/// a list ending in zero. The largest case is not a minimum for the others.
+priv fn dispatched_list(c: abi.Convention, slots: Vec<Slot>, f: ir.Func, first: i64, named: u64) -> bool {
+    if !(f.blocks.any { b => b.end is .Switch { value, .. } && place_of_argument(c, slots, f, value) == .Some(named - 1) }) { return false }
+    for i in 0..f.blocks.len() {
+        let .Branch { cond, .. } = f.blocks[i].end else { continue }
+        let check = f.node(cond)
+        if (check.op != .Eq && check.op != .Ne) || !f.is_const(check.b, 0) { continue }
+        let word = f.node(check.a)
+        if word.op == .Load && word.bits == c.word && f.counter(word.a, i.to_u32()) is .Some((base, step)) &&
+            f.is_frame(base, first) && step == c.bytes().to_i64() { return true }
+    }
+    false
 }
 
 priv fn saves_last_argument(c: abi.Convention, f: ir.Func) -> bool {
@@ -1187,6 +1205,12 @@ pub fn World.note_forwarder(w: World, slots: Vec<Slot>, f: ir.Func, v: Variadic,
                 let .Some(at) = f.as_fixed(format) else { continue }
                 s.fixed_format = .Some(at)
             } else if mingw { s.params[named - 1] = .Text }
+            // Exact output keeps the raw ABI words, not a guessed type for
+            // each conversion. Only a verified list position can bound them.
+            if w.mode.is_exact() {
+                if w.list_of(call) == .Some(k) { s.reads_format = reader }
+                continue
+            }
             s.forwards_rest = true
             s.indirect_extended = mingw
             s.scans = reader == .Scans
@@ -1197,12 +1221,28 @@ pub fn World.note_forwarder(w: World, slots: Vec<Slot>, f: ir.Func, v: Variadic,
     }
 }
 
-/// Whether the function hands on the address `first` where a callee takes a list of variable arguments.
-priv fn World.hands_list(w: World, f: ir.Func, first: i64) -> bool {
+priv fn has_format_list(w: World, call: ir.Call) -> bool {
+    w.convention.style == .Cdecl && w.image.format == .Elf && call.callee is .Direct(to) &&
+        w.found.get_view(to) is .Some(s) && s.reads_format != .Nothing && s.list > 0
+}
+
+/// A library list is authoritative. For a local format reader, require the
+/// exact pair (last named input, address of the next word). Independent uses
+/// of the following parameters contradict that interpretation, even when a
+/// different call has left additional words on the stack.
+priv fn handed_list(w: World, slots: Vec<Slot>, f: ir.Func, first: i64, named: u64, is_named: bool) -> Option<bool> {
     for call in f.calls {
-        if w.list_of(call) is .Some(k) && f.is_frame(call.args[k], first) { return true }
+        let .Some(k) = w.list_of(call) else { continue }
+        if !f.is_frame(call.args[k], first) { continue }
+        if has_format_list(w, call) {
+            if is_named { return .Some(false) }
+            // A specialized wrapper may supply a constant format instead.
+            // It still has whatever independent evidence its callers gave.
+            if k == 0 || place_of_argument(w.convention, slots, f, call.args[k - 1]) != .Some(named - 1) { continue }
+        }
+        return .Some(true)
     }
-    false
+    .None
 }
 
 /// See `abi.Signature.list`.
@@ -1210,9 +1250,202 @@ pub fn World.passes_list(w: World, slots: Vec<Slot>, f: ir.Func) -> u8 {
     let c = w.convention
     if !c.is_in_a_row() { return 0 }
     for call in f.calls {
-        if w.list_of(call) is .Some(k) && place_of_argument(c, slots, f, call.args[k]) is .Some(at) { return (at + 1).to_u8() }
+        let .Some(k) = w.list_of(call) else { continue }
+        let .Some(at) = place_of_argument(c, slots, f, call.args[k]) else { continue }
+        // Carry a local reader's evidence only as the same adjacent pair.
+        // In a private i386 helper the first stack slot can follow register
+        // inputs; by itself it does not establish a list in parameter one.
+        if has_format_list(w, call) && (k == 0 || at == 0 || place_of_argument(c, slots, f, call.args[k - 1]) != .Some(at - 1)) { continue }
+        return (at + 1).to_u8()
     }
     0
+}
+
+/// A percent in a tag can choose an initial value while a completely
+/// independent list runs to a zero sentinel. In that case a literal must
+/// not bound the list, even when other callers already made it variadic.
+priv fn note_format_list(w: World, slots: Vec<Slot>, f: ir.Func, mut s: abi.Signature) {
+    let c = w.convention
+    if !looks_for(f, PERCENT) { return }
+    if walked_input(c, slots, f) is .Some((k, reads)) && k > 0 {
+        if format_controls(w, slots, f, k - 1, reads) { s.list = (k + 1).to_u8() }
+        else { s.reads_format = .Nothing }
+        return
+    }
+    for call in f.calls {
+        let .Direct(to) = call.callee else { continue }
+        let .Some(other) = w.finished.get_view(to) else { continue }
+        if other.signature.registers != 0 || other.signature.open || other.lifted.f.phis.is_empty() { continue }
+        let .Some((i, reads)) = walked_input(c, other.lifted.slots, other.lifted.f) else { continue }
+        if i >= call.args.len() { continue }
+        let .Some(k) = decoder_input(c, slots, f, call.args[i]) else { continue }
+        if k == 0 { continue }
+        if uses_conversions(w, slots, f, k - 1, call, other.lifted, reads) { s.list = (k + 1).to_u8() }
+        else { s.reads_format = .Nothing }
+        return
+    }
+}
+
+/// Does a search for '%' in the format input guard the list accesses?
+/// Neither entry nor the non-matching edge may reach them without the
+/// test. A one-time test before an independent loop is not enough.
+priv fn format_controls(w: World, slots: Vec<Slot>, f: ir.Func, index: u64, blocks: Set<u32>) -> bool {
+    if blocks.is_empty() { return false }
+    let input = for i in 0..f.nodes.len() {
+        if f.forward[i] == i.to_u32() && place_of_argument(w.convention, slots, f, i.to_u32()) == .Some(index) { break i.to_u32() }
+    } else { return false }
+    let text = f.moved_from(f.users(f.live()), input)
+    for i in 0..f.blocks.len() {
+        let .Branch { cond, yes, no } = f.blocks[i].end else { continue }
+        let n = f.node(cond)
+        let operand = n.a
+        let skip = if n.op == .Eq { no } else { yes }
+        // A switch over conversion markers can put '%' at the start of
+        // its range, testing the unsigned distance before indexing a mask.
+        if n.op == .Ult || n.op == .Ule {
+            let offset = if f.as_const(n.a).is_some() { f.node(n.b) } else if f.as_const(n.b).is_some() {
+                skip = no
+                f.node(n.a)
+            } else { continue }
+            if offset.op != .Add || !f.is_const(offset.b, (std.u64.MAX - PERCENT + 1) & ir.mask(offset.bits)) { continue }
+            operand = offset.a
+        } else if n.op != .Eq && n.op != .Ne { continue }
+        else if !f.is_const(n.b, PERCENT) && !(f.is_const(n.b, 0) && f.node(n.a).op == .Call) { continue }
+        let byte = f.node(operand)
+        if byte.op != .Call {
+            if !is_character(f, operand) { continue }
+            if byte.op == .Zext || byte.op == .Sext { byte = f.node(byte.a) }
+            if byte.op == .Phi {
+                if !(f.phis[byte.imm].args.any { a => f.node(a).op == .Load && text.contains(f.resolve(f.node(a).a)) }) { continue }
+            } else if byte.op != .Load || !text.contains(f.resolve(byte.a)) { continue }
+        } else if f.is_const(n.b, 0) && f.node(n.a).op == .Call {
+            let call: view ir.Call = f.calls[f.node(n.a).imm]
+            let .Direct(to) = call.callee else { continue }
+            if call.args.len() != 2 || !(w.image.extern_at(w.image.target_of(to)) is .Some(e) && e.name == "strchr") { continue }
+            if !f.is_const(f.spilled(call.args[1]) ?? call.args[1], PERCENT) || !text.contains(f.resolve(f.spilled(call.args[0]) ?? call.args[0])) { continue }
+            skip = if n.op == .Eq { yes } else { no }
+        } else { continue }
+        let guard = i.to_u32()
+        if controls_access(f, guard, skip, blocks) && (blocks.items_view().any { b => is_reached_from(f, b, guard, ir.NONE) }) { return true }
+    }
+    false
+}
+
+priv fn controls_access(f: ir.Func, guard: u32, skip: u32, blocks: Set<u32>) -> bool {
+    for b in blocks.items_view() {
+        if b == 0 || b == guard || b == skip || (guard != 0 && is_reached_from(f, 0, b, guard)) ||
+            (skip != guard && is_reached_from(f, skip, b, guard)) { return false }
+    }
+    true
+}
+
+/// Split readers first parse the format into a local descriptor, then
+/// pass it to a decoder. Match the actual object and prove that its count
+/// gates the word loads. An unrelated decoder of a fixed row has no link.
+priv fn uses_conversions(w: World, slots: Vec<Slot>, f: ir.Func, text: u64, call: ir.Call, decoder: Lifted, reads: Set<u32>) -> bool {
+    let c = w.convention
+    let g: view ir.Func = decoder.f
+    for b in 0..g.blocks.len() {
+        let .Branch { cond, yes, no } = g.blocks[b].end else { continue }
+        let check = g.node(cond)
+        if (check.op != .Eq && check.op != .Ne) || !g.is_const(check.b, 0) || g.node(check.a).op != .Load { continue }
+        let .Some(k) = place_of_argument(c, decoder.slots, g, g.node(check.a).a) else { continue }
+        if k >= call.args.len() || !controls_access(g, b.to_u32(), if check.op == .Eq { yes } else { no }, reads) { continue }
+        let object = f.resolve(f.spilled(call.args[k]) ?? call.args[k])
+        if f.nodes[object].op != .Frame { continue }
+        for before in f.calls {
+            if before.addr == call.addr { break }
+            let .Direct(to) = before.callee else { continue }
+            let .Some(parser) = w.finished.get_view(to) else { continue }
+            if parser.signature.reads_format == .Nothing || parser.signature.registers != 0 { continue }
+            let h: view ir.Func = parser.lifted.f
+            for j in 0..before.args.len() {
+                if f.resolve(f.spilled(before.args[j]) ?? before.args[j]) != object { continue }
+                let writes: Set<u32> = Set.new()
+                for m in 0..h.blocks.len() {
+                    for stmt in h.blocks[m].stmts {
+                        if stmt is .Store { addr, value } && place_of_argument(c, parser.lifted.slots, h, addr) == .Some(j) &&
+                            !h.is_const(value, 0) { writes.insert(m.to_u32()) }
+                    }
+                }
+                for pos in 0..before.args.len() {
+                    if decoder_input(c, slots, f, before.args[pos]) == .Some(text) && format_controls(w, parser.lifted.slots, h, pos, writes) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A parser can spill its list over a call that decodes the format, then
+/// reload it into the outgoing area. Only follow complete, agreeing stores
+/// in a straight-line prefix where no pointer can lead to those words.
+priv fn decoder_input(c: abi.Convention, slots: Vec<Slot>, f: ir.Func, id: u32) -> Option<u64> {
+    if f.node(id).op == .Input { return place_of_argument(c, slots, f, id) }
+    let value = id
+    let top = std.i64.MIN
+    for _ in 0..4 {
+        let word = f.node(value)
+        if word.op != .Load || word.bits != c.word { return .None }
+        let at = frame_offset(f, word.a)?
+        if at >= 0 { return .None }
+        top = std.num.max(top, at + c.bytes().to_i64())
+        value = f.spilled(value)?
+        if f.node(value).op == .Input { break }
+    }
+    let input = place_of_argument(c, slots, f, value)?
+    let block = for b in 0..f.blocks.len() {
+        if (f.blocks[b].stmts.any { s => s is .Load(raw) && f.resolve(raw) == f.resolve(id) }) { break b.to_u32() }
+    } else { return .None }
+    for _ in 0..16 {
+        for s in f.blocks[block].stmts {
+            match s {
+                .Load(raw) => if f.resolve(raw) == f.resolve(id) { break }
+                .Store { addr, value } => if frame_offset(f, addr).is_none() || !away_from_spill(f, value, top) { return .None }
+                .Call(raw) => {
+                    let n = f.node(raw)
+                    if n.op != .Call { return .None }
+                    for arg in f.calls[n.imm].args { if !away_from_spill(f, arg, top) { return .None } }
+                }
+                .Asm(_) => return .None
+            }
+        }
+        if block == 0 { return .Some(input) }
+        if f.blocks[block].preds.len() != 1 { return .None }
+        block = f.blocks[block].preds[0]
+    }
+    .None
+}
+
+priv fn away_from_spill(f: ir.Func, id: u32, top: i64) -> bool {
+    let n = f.node(id)
+    match n.op { .Frame => n.imm.to_i64() >= top, .Input | .Const | .Address | .Canary | .Load => true, _ => false }
+}
+
+priv fn walked_input(c: abi.Convention, slots: Vec<Slot>, f: ir.Func) -> Option<(u64, Set<u32>)> {
+    if f.phis.is_empty() { return .None }
+    let users = f.users(f.live())
+    for i in 0..f.nodes.len() {
+        if f.forward[i] != i.to_u32() || users[i].is_empty() { continue }
+        let .Some(k) = place_of_argument(c, slots, f, i.to_u32()) else { continue }
+        let advances = false
+        let loads: Set<u32> = Set.new()
+        for at in f.moved_from(users, i.to_u32()).items_view() {
+            let n = f.nodes[at]
+            for u in users[at] {
+                if u == ir.NONE { continue }
+                if n.op == .Add && f.is_const(n.b, c.bytes()) && f.nodes[u].op == .Phi { advances = true }
+                if f.nodes[u].op == .Load && f.nodes[u].bits >= c.word { loads.insert(u) }
+            }
+        }
+        if !advances || loads.is_empty() { continue }
+        let blocks: Set<u32> = Set.new()
+        for b in 0..f.blocks.len() {
+            for stmt in f.blocks[b].stmts { if stmt is .Load(raw) && loads.contains(f.resolve(raw)) { blocks.insert(b.to_u32()); break } }
+        }
+        if !blocks.is_empty() { return .Some((k, move blocks)) }
+    }
+    .None
 }
 
 /// Which argument of `call` is a list of variable arguments, as its callee has it. If the callee is in the file, its code
@@ -1428,15 +1661,76 @@ priv fn format_at(s: abi.Signature, f: ir.Func, call: ir.Call) -> Option<u64> {
     if f.as_fixed(call.args[index - 1]) is .Some(at) { .Some(at) } else { call.format }
 }
 
-/// Declared library formats are authoritative. For unnamed forwarders only
-/// use a read-only literal with actual conversions, never an arbitrary tag.
+/// Exact i386 output can use a proved cursor to bound plain words without
+/// guessing how to group them into wider or floating-point arguments.
+priv fn call_format(w: World, s: abi.Signature, f: ir.Func, call: ir.Call) -> Option<Vec<abi.Kind>> {
+    if w.mode.is_exact() && s.open && s.reads_format != .Nothing && s.format == 0 {
+        if s.params.is_empty() || s.params.len() > call.args.len() || s.reads_format == .Mixed { return .None }
+        let text = w.text_at(f.as_fixed(call.args[s.params.len() - 1])?)?
+        let kinds = s.format_slots(w.convention, text, s.reads_format == .Scans, .None)?
+        for i in 0..kinds.len() {
+            if kinds[i].is_float() || w.convention.bits(kinds[i]) > w.convention.word { return .None }
+            kinds[i] = .Int
+        }
+        return .Some(kinds)
+    }
+    w.format_kinds(s, f, call)
+}
+
+/// The extra argument types the format describes. An exact raw word count
+/// is not type information for the emitter.
 pub fn World.format_kinds(w: World, s: abi.Signature, f: ir.Func, call: ir.Call) -> Option<Vec<abi.Kind>> {
     let text = w.text_at(format_at(s, f, call)?)?
     // Programs have many printers of their own and hardly a scanner, so it prints if neither the function nor the call says otherwise.
     let scans = if s.is_mixed { call.scans? } else if s.is_unsure { call.scans ?? false } else { s.scans }
     let kinds = s.format_slots(w.convention, text, scans, call.long_double)?
-    if s.format == 0 && kinds.is_empty() { return .None }
+    if s.format == 0 && kinds.is_empty() && !(w.convention.style == .Cdecl && w.image.format == .Elf && s.forwards_rest) { return .None }
     .Some(kinds)
+}
+
+/// Even a literal at a known forwarder cannot supply a word the caller did
+/// not prepare. A store for an earlier call, a partial write or a saved
+/// register does not count. The first lift only collects these stores.
+priv fn prepared_word(l: Lifter, w: World, call: ir.Call, sp: u32) -> bool {
+    let .Some(start) = frame_offset(l.f, sp) else { return false }
+    let at = start + (l.stack_used * l.convention.bytes()).to_i64()
+    if l.outgoing.restored.contains((call.addr, at)) { return false }
+    if l.outgoing.fresh.contains((call.addr, at)) { return true }
+    if l.outgoing.written.get_cloned((call.addr, at)) != .Some(4) || l.outgoing.stored.get_cloned((call.addr, at)) != .Some(true) || l.only_room.contains(at) { return false }
+    if l.put_values.get_cloned(at) is .Some(value) && l.put.contains(at) && l.is_unset(value) { return l.is_meant(w, at, value) }
+    true
+}
+
+priv fn local_format(w: World, call: ir.Call) -> bool {
+    w.convention.style == .Cdecl && w.image.format == .Elf && call.callee is .Direct(to) &&
+        w.signature(to) is .Some(s) && s.open && (s.forwards_rest || (w.mode.is_exact() && s.reads_format != .Nothing))
+}
+
+/// Two branches can push different values and join to push the format.
+/// The ordinary carried set is a union: for a definite argument each
+/// incoming block must have written the entire word after its last call.
+priv fn pushed_on_all_paths(f: ir.Func, out: Outgoing, block: u32, at: i64) -> bool {
+    for p in f.blocks[block].preds {
+        if !out.words.contains((p, at)) || out.carried.contains((p, at)) { return false }
+        let found = false
+        let stmts: view Vec<ir.Stmt> = f.blocks[p].stmts
+        for back in 0..stmts.len() {
+            match stmts[stmts.len() - 1 - back] {
+                .Call(_) | .Asm(_) => return false
+                .Store { addr, value } => {
+                    let .Some(place) = frame_offset(f, addr) else { continue }
+                    let n = f.node(value)
+                    if place >= at + 4 || place + n.bits.to_i64() / 8 <= at { continue }
+                    if place != at || n.bits != 32 || n.op == .Undef || n.op == .Input { return false }
+                    found = true
+                    break
+                }
+                _ => ()
+            }
+        }
+        if !found { return false }
+    }
+    !f.blocks[block].preds.is_empty()
 }
 
 /// Notes what the code itself shows about the arguments that a format describes, before the call takes them: which of the two
@@ -2627,14 +2921,16 @@ pub struct Outgoing {
     /// The words that are for the call at some address, because no call before it can have taken them, and
     /// whether they are certain to be arguments. Only known where all arguments are in a row.
     pub stored: Map<(u64, i64), bool>
-    /// For the calls of imports with a stub in i386 code for Windows: the words that were put on the stack on some way there, and that
-    /// no call has taken since. See `find_fresh`.
+    /// Windows import stubs: a word left on some path (see `find_fresh`).
+    /// ELF i386 format calls: a full word freshly written on every incoming edge.
     pub fresh: Set<(u64, i64)> = Set.new()
     /// Where the words for each call begin.
     pub starts: Map<u64, i64> = Map.new()
     /// Everything that the block has written for the call at some address since another one could take it, and how many
     /// bytes. That can also be a variable.
     pub written: Map<(u64, i64), u8>
+    /// A later pop restores a live word saved across this call.
+    pub restored: Set<(u64, i64)> = Set.new()
     /// Those in a part of the stack that only has arguments. See `argument_areas`.
     pub areas: Set<(u32, i64)> = Set.new()
     /// The function stores and reloads its parameters as unoptimized code does.
@@ -3073,6 +3369,7 @@ priv fn outgoing_arguments(w: World, g: cfg.Graph, mut l: Lifter, given: u64) ->
     // The stores that save a register, by block and number, and those that `pop` takes back before any call.
     let saves: Set<(u32, u64)> = Set.new()
     let undone: Set<(u32, u64)> = Set.new()
+    let live_pops: Vec<bool> = []
     for b in f.blocks {
         let list: Vec<(i64, i64, bool)> = []
         let block = touches.len().to_u32()
@@ -3088,6 +3385,7 @@ priv fn outgoing_arguments(w: World, g: cfg.Graph, mut l: Lifter, given: u64) ->
         let is_early = true
         // Where the stores since the last call are in `list`.
         let since: u64 = 0
+        let previous = Option<u64>.None
         let kept = if c.word == 32 { kept_places(c, f, arrays, given_away, b) } else { Map.new() }
         // The array that the last statement made. Storing a zero at its start only makes sure that the memory is
         // there.
@@ -3103,6 +3401,10 @@ priv fn outgoing_arguments(w: World, g: cfg.Graph, mut l: Lifter, given: u64) ->
                 .Load(id) if popped.contains(f.resolve(id)) => if stack_place(c, f, arrays, f.node(id).a) is .Some(at) {
                     for k in since..list.len() { if list[k].0 == at && !list[k].2 { undone.insert((block, k)) } }
                     waiting.retain { x => x.0 != at }
+                    if previous is .Some(call) {
+                        if live_pops.is_empty() { live_pops = f.needed(true, true, false) }
+                        if live_pops[f.resolve(id)] { out.restored.insert((call, at)) }
+                    }
                 }
                 .Store { addr, value } if !probes.contains(f.resolve(value)) => if (if kept.contains(index) { kept.get_cloned(index) } else { stack_place(c, f, arrays, addr) }) is .Some(at) && at < above {
                     // GCC copies the return address next to the frame pointer that it saves if it aligns the stack.
@@ -3120,6 +3422,7 @@ priv fn outgoing_arguments(w: World, g: cfg.Graph, mut l: Lifter, given: u64) ->
                 .Call(id) => {
                     since = list.len()
                     let call: view ir.Call = f.calls[f.node(id).imm]
+                    previous = if !popped.is_empty() && local_format(w, call) { .Some(call.addr) } else { .None }
                     fresh = if call.callee is .Helper(name) && f.asms[name] == "__builtin_alloca" { f.resolve(id) } else { ir.NONE }
                     if fresh != ir.NONE && c.style == .Aapcs32 { waiting.retain { x => x.0 < 2 * BELOW_ARRAYS } }
                     for (at, size) in waiting { out.written.insert((call.addr, at), size) }
@@ -3194,8 +3497,11 @@ priv fn outgoing_arguments(w: World, g: cfg.Graph, mut l: Lifter, given: u64) ->
         if c.style == .Aapcs32 && !left.is_empty() && call.callee is .Helper(name) && f.asms[name] == "__builtin_alloca" {
             for at in left.keys() { if at >= 2 * BELOW_ARRAYS { left.remove(at) } }
         }
+        let checks_format = !left.is_empty() && local_format(w, call)
         for at in left.keys_view() {
             out.stored.insert((call.addr, at), true)
+            if checks_format && !out.written.contains((call.addr, at)) && starts.get_cloned(call.addr) is .Some(start) &&
+                at >= start && pushed_on_all_paths(f, out, block, at) { out.fresh.insert((call.addr, at)) }
             if at >= 2 * BELOW_ARRAYS && c.style == .Aapcs32 && !out.written.contains((call.addr, at)) && left.get_cloned(at) is .Some(size) { out.written.insert((call.addr, at), size) }
         }
         if c.style != .Windows || left.is_empty() { continue }
