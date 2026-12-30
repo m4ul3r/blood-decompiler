@@ -88,6 +88,264 @@ priv fn double_on_stack(w: World, pc: u64, offset: i64) -> bool {
     false
 }
 
+/// An input assembled from two physical cdecl words. `join` and `callback` refer
+/// to the finished body, never to a new lift with a different layout.
+@derive(Copy)
+priv struct StackDouble {
+    word: u64
+    join: u32
+    callback: u64 = std.u64.MAX
+    proved: bool = false
+}
+
+/// The halves of one actual value, in low/high order. In particular, a
+/// pair of plausible constants is not evidence of a double.
+priv fn split_qword(f: ir.Func, low: u32, high: u32) -> Option<u32> {
+    let a = f.node(low)
+    let b = f.node(high)
+    if a.op != .Trunc || b.op != .Trunc || a.bits != 32 || b.bits != 32 { return .None }
+    let shift = f.node(b.a)
+    if shift.op != .Shr || !f.is_const(shift.b, 32) || f.resolve(shift.a) != f.resolve(a.a) || f.node(a.a).bits != 64 { return .None }
+    .Some(f.resolve(a.a))
+}
+
+/// Loading and storing through x87 alone can just be copying two words.
+/// Require arithmetic, a reloaded floating result, or an independent
+/// spill/reload followed by another floating store for a pointer call.
+priv fn x87_use(f: ir.Func, users: Vec<Vec<u32>>, id: u32, mut pair: StackDouble) {
+    for u in users[id] {
+        if u == ir.NONE { continue }
+        let n = f.nodes[u]
+        match n.op {
+            .Fadd | .Fsub | .Fmul | .Fdiv | .Fsqrt | .Fabs | .Fneg | .Fround | .FloatToInt | .Feq | .Fle | .Flt | .Funordered => pair.proved = true
+            .FloatCast if n.bits == 64 => for reload in users[u] {
+                if reload == ir.NONE || f.nodes[reload].op != .FloatCast || f.nodes[reload].bits != 80 { continue }
+                for b in f.blocks {
+                    let .Return { float, .. } = b.end else { continue }
+                    if float == ir.NONE { continue }
+                    let result = f.node(float)
+                    if float == reload || (result.op == .Phi && f.phis[result.imm].args.contains(reload)) { pair.proved = true }
+                }
+                for i in 0..f.calls.len() {
+                    let c: view ir.Call = f.calls[i]
+                    if c.node == ir.NONE || !(c.callee is .Pointer(_)) || c.args.len() != 2 || !c.floats.is_empty() || !c.extra.is_empty() || c.stack_unit != 0 { continue }
+                    let .Some(value) = split_qword(f, c.args[0], c.args[1]) else { continue }
+                    if f.nodes[value].op == .FloatCast && f.nodes[value].a == reload { pair.callback = i; pair.proved = true }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn World.stack_doubles(w: World, addr: u64, done: Finished) -> Vec<StackDouble> {
+    let s: view abi.Signature = done.signature
+    let l: view Lifted = done.lifted
+    if s.params.len() < 2 || s.open || s.format != 0 || s.list != 0 || s.place != 0 || s.registers != 0 || !s.extra.is_empty() || s.ignored != 0 { return [] }
+    if l.is_plain || l.is_addressed || l.survey.is_partial || w.declared.contains(addr) || w.debug.functions.contains(addr) || w.locations.contains(addr) || w.aggregates.contains(addr) || w.is_partial(addr) { return [] }
+    if !(l.slots.any { slot => slot.whole_qword }) || (s.params.any { k => k != .Int }) { return [] }
+    if !(w.found.get_view(addr) is .Some(told) && told.params == s.params) { return [] }
+    let f: view ir.Func = l.f
+    let users = f.users(f.live())
+    let out: Vec<StackDouble> = []
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if n.op != .Insert || n.imm != 32 || n.bits != 64 || users[i].len() != 1 { continue }
+        let z = f.node(n.a)
+        if z.op != .Zext { continue }
+        let low = f.node(z.a)
+        let high = f.node(n.b)
+        if low.op != .Input || low.bits != 32 || high.op != .Input || high.bits != 32 || low.imm < SLOTS.to_u64() || high.imm != low.imm + 1 { continue }
+        if users[z.a].len() != 1 || users[n.a].len() != 1 || users[n.b].len() != 1 { continue }
+        let .Some(slot) = l.slots.get_cloned(low.imm - SLOTS.to_u64()) else { continue }
+        let .Some(next) = l.slots.get_cloned(high.imm - SLOTS.to_u64()) else { continue }
+        if !slot.whole_qword || slot.saved || next.saved || slot.in_memory || next.in_memory || next.offset != slot.offset + 4 { continue }
+        let .Some(word) = w.convention.stack_index(slot.offset) else { continue }
+        let id = users[i][0]
+        if word + 1 >= s.params.len() || id == ir.NONE || f.nodes[id].op != .FloatCast || f.nodes[id].bits != 80 { continue }
+        let pair = StackDouble { word, join: i.to_u32() }
+        x87_use(f, users, id, mut pair)
+        out.push(pair)
+    }
+    out.sort_by { a, b => a.word.cmp(b.word) }
+    out
+}
+
+/// Adjacent addresses are not enough: the low word can have been saved
+/// before both words changed. Require one snapshot, in either load order.
+/// Index actual statements only when a caller transports a pair this way.
+priv fn reads_one_qword(f: ir.Func, low: u32, high: u32, mut loads: Map<u32, (u32, u32)>) -> bool {
+    let first = f.place_of(low)
+    let next = f.place_of(high)
+    if first.base != next.base || first.offset.wrapping_add(4) != next.offset { return false }
+    if loads.is_empty() {
+        for b in 0..f.blocks.len() {
+            for i in 0..f.blocks[b].stmts.len() {
+                if f.blocks[b].stmts[i] is .Load(id) { loads.insert(f.resolve(id), (b.to_u32(), i.to_u32())) }
+            }
+        }
+    }
+    let .Some((block, a)) = loads.get_cloned(f.resolve(low)) else { return false }
+    let .Some((other, b)) = loads.get_cloned(f.resolve(high)) else { return false }
+    if block != other { return false }
+    let both = ir.Place { size: 8, ..first }
+    for i in std.num.min(a, b) + 1..std.num.max(a, b) {
+        if f.can_write(f.blocks[block].stmts[i], both) { return false }
+    }
+    true
+}
+
+/// Literal words and adjacent halves of one memory source may transport
+/// a known double. They cannot establish one; independent operands veto it.
+priv fn number_at_call(f: ir.Func, low: u32, high: u32, mut loads: Map<u32, (u32, u32)>) -> Evidence {
+    if split_qword(f, low, high) is .Some(id) {
+        let n = f.nodes[id]
+        if n.op == .Load { return .Neither }
+        if n.op != .FloatCast || f.node(n.a).bits != 80 { return .Against }
+        let from = f.node(n.a)
+        if from.op == .FloatCast && f.node(from.a).op != .Const { return .Neither }
+        return if from.op.is_float() { .For } else { .Neither }
+    }
+    let a = f.node(low)
+    let b = f.node(high)
+    if a.bits != 32 || b.bits != 32 { return .Against }
+    if a.op == .Const && b.op == .Const { return .Neither }
+    if a.op == .Load && b.op == .Load && reads_one_qword(f, low, high, mut loads) { return .Neither }
+    .Against
+}
+
+priv struct DoubleEvidence {
+    possible: Map<u64, Vec<StackDouble>> = Map.new()
+    proved: Set<(u64, u64)> = Set.new()
+    against: Set<(u64, u64)> = Set.new()
+    checked: Set<(u64, u64)> = Set.new()
+    affected: Set<u64> = Set.new()
+}
+
+priv fn DoubleEvidence.observe(mut d: DoubleEvidence, w: World, addr: u64, lifted: Lifted) {
+    let f: view ir.Func = lifted.f
+    let loads: Map<u32, (u32, u32)> = Map.new()
+    for call in f.calls {
+        let .Direct(target) = call.callee else { continue }
+        if call.node == ir.NONE { continue }
+        let to = w.code_behind(target)
+        let .Some(pairs) = d.possible.get_view(to) else { continue }
+        let .Some(s) = w.found.get_view(to) else { continue }
+        d.checked.insert((to, call.addr))
+        d.affected.insert(addr)
+        let fits = !lifted.is_plain && !lifted.survey.is_partial && call.args.len() == s.params.len() && call.floats.is_empty() && call.extra.is_empty() && call.stack_unit == 0
+        for pair in pairs.view_of() {
+            let k = pair.word
+            let evidence = if fits { number_at_call(f, call.args[k], call.args[k + 1], mut loads) } else { Evidence.Against }
+            if evidence == .For { d.proved.insert((to, k)) }
+            if evidence == .Against { d.against.insert((to, k)) }
+        }
+    }
+}
+
+/// A query for one caller must not elect a type by hiding a conflicting
+/// sibling. Inspect missing direct callers once, without learning from
+/// them or following their dependencies. Never use a sample as consensus.
+priv fn DoubleEvidence.siblings(mut d: DoubleEvidence, w: World) needs { Progress } {
+    let missing: Vec<(u64, u64)> = []
+    let callers: Set<u64> = Set.new()
+    let size: u64 = 0
+    for (site, dest) in w.image.transfers {
+        let to = w.code_behind(w.image.target_of(dest))
+        if !d.possible.contains(to) || d.checked.contains((to, site)) { continue }
+        missing.push((to, site))
+        let .Some(fun) = w.image.function_at(site) else { continue }
+        if fun.size == 0 || w.finished.contains(fun.addr) || w.failed.contains(fun.addr) || w.suspects.contains(fun.addr) { continue }
+        if callers.insert(fun.addr) { size = size.saturating_add(fun.size) }
+    }
+    if callers.len() <= 64 && size <= 32768 {
+        let order = callers.items()
+        order.sort()
+        for from in order {
+            let .Some(done) = stack_witness(w, from) else { continue }
+            if !done.lifted.survey.is_partial { d.observe(w, from, done.lifted) }
+        }
+    }
+    for (to, site) in missing { if !d.checked.contains((to, site)) { d.possible.remove(to) } }
+}
+
+/// Group only the two physical operands of a proven parameter. Preserve
+/// every x87 cast, including rounding at a spill, and the raw stack count.
+priv fn project_arguments(mut f: ir.Func, index: u64, pairs: Vec<StackDouble>) {
+    let args = std.mem.take(mut f.calls[index].args)
+    let word: u64 = 0
+    for p in pairs {
+        while word < p.word { f.calls[index].args.push(args[word]); word += 1 }
+        let a = args[word]
+        let b = args[word + 1]
+        let value = if split_qword(f, a, b) is .Some(id) { id } else { f.insert(f.zext(64, a), b, 32) }
+        f.calls[index].floats.push(value)
+        word += 2
+    }
+    while word < args.len() { f.calls[index].args.push(args[word]); word += 1 }
+    f.calls[index].certain = f.calls[index].args.len()
+    f.calls[index].certain_floats = pairs.len()
+}
+
+/// Only at the reading boundary, after inference and before type propagation.
+/// All decisions refer to the original signatures and unmodified call sites.
+pub fn World.project_stack_doubles(mut w: World) needs { Progress } {
+    let d = DoubleEvidence {}
+    w.finished.for_each { addr, done =>
+        let pairs = w.stack_doubles(addr, done)
+        if !pairs.is_empty() { d.possible.insert(addr, move pairs); let _ = d.affected.insert(addr) }
+    }
+    if d.possible.is_empty() { return }
+    w.finished.for_each { addr, done => d.observe(w, addr, done.lifted) }
+    d.siblings(w)
+    let approved: Map<u64, Vec<StackDouble>> = Map.new()
+    d.possible.for_each { addr, pairs => for p in pairs {
+        if (p.proved || d.proved.contains((addr, p.word))) && !d.against.contains((addr, p.word)) { approved.push_entry(addr, p) }
+    } }
+    if approved.is_empty() { return }
+    for addr in d.affected.items_view() {
+        let .Some(done) = w.finished.remove(addr) else { continue }
+        let changed = false
+        for i in 0..done.lifted.f.calls.len() {
+            let .Direct(target) = done.lifted.f.calls[i].callee else { continue }
+            if done.lifted.f.calls[i].node == ir.NONE { continue }
+            if approved.get_view(w.code_behind(target)) is .Some(pairs) {
+                project_arguments(mut done.lifted.f, i, pairs)
+                changed = true
+            }
+        }
+        if approved.get_view(addr) is .Some(pairs) {
+            let places: Vec<EntryArgument> = []
+            let port: u64 = 0
+            let stack: u64 = 0
+            let next: u64 = 0
+            while stack < done.signature.params.len() {
+                let kind = done.signature.params[stack]
+                if next < pairs.len() && pairs[next].word == stack {
+                    let pair = pairs[next]
+                    let join = done.lifted.f.nodes[pair.join]
+                    let low = done.lifted.f.node(done.lifted.f.node(join.a).a)
+                    done.lifted.f.nodes[pair.join] = ir.Node { bits: 64, ..low }
+                    if pair.callback != std.u64.MAX {
+                        project_arguments(mut done.lifted.f, pair.callback, [StackDouble { word: 0, join: pair.join }])
+                        done.lifted.f.calls[pair.callback].on_stack = [true]
+                    }
+                    kind = .Double
+                    next += 1
+                }
+                places.push(EntryArgument { source: places.len(), variable: ir.NONE, stack, port, kind })
+                if kind == .Double { stack += 2 } else { stack += 1; port += 1 }
+            }
+            done.signature.params = [p.kind for p in places]
+            w.locations.insert(addr, move places)
+            w.found.insert(addr, done.signature.clone())
+            changed = true
+        }
+        if changed { done.lifted.f.compact() }
+        w.finished.insert(addr, move done)
+    }
+}
+
 test "an unused parameter only disappears with evidence of a shifted entry location" {
     let real = dwarf.Type { name: "float", kind: .Float, size: 4, record: 0 }
     let word = dwarf.Type { name: "int", kind: .Int, size: 4, record: 0 }
