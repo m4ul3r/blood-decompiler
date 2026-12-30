@@ -1,0 +1,213 @@
+/// Register shifts on ARM take an eight-bit count. The lifter cannot rule
+/// out counts >= 32 while the loop phis still have missing inputs.
+namespace emit
+
+/// Follow only a single value, with constants on the side. Evaluate the
+/// actual cuts, extensions and arithmetic, not an unbounded affine guess:
+/// in particular 4*(i-8) can arrive as (lo8(i)*4 + 224) mod 256.
+priv fn count_base(f: ir.Func, raw: u32) -> Option<u32> {
+    let id = f.resolve(raw)
+    for _ in 0..12 {
+        let n = f.nodes[id]
+        if n.bits == 0 || n.bits > 32 { return .None }
+        match n.op {
+            .Phi | .Load => return .Some(id)
+            .Trunc | .Zext | .Sext => ()
+            .Add | .Sub | .Mul => if f.as_const(n.b).is_none() { return .None }
+            _ => return .None
+        }
+        id = f.resolve(n.a)
+    }
+    .None
+}
+
+/// Only called for the bounded expression walked by count_base.
+priv fn count_at(f: ir.Func, raw: u32, value: u64) -> Option<u64> {
+    let n = f.node(raw)
+    if n.op is .Phi | .Load { return .Some(value) }
+    let a = count_at(f, n.a, value)?
+    match n.op {
+        .Trunc | .Zext => .Some(a & ir.mask(n.bits))
+        .Sext => .Some(ir.signed(a, f.node(n.a).bits).to_u64() & ir.mask(n.bits))
+        _ => ir.fold(n.op, n.bits, a, f.node(n.b).imm)
+    }
+}
+
+/// A preceding loop may leave its final index for the next one. Use
+/// only its actual exit edge, possibly across a straight jump.
+priv fn count_start(f: ir.Func, flow: Flow, entry: u32, header: u32, raw: u32) -> Option<u64> {
+    if f.as_const(raw) is .Some(k) { return .Some(k) }
+    let base = count_base(f, raw)?
+    let from = entry
+    let to = header
+    if f.blocks[from].end is .Jump(_) {
+        if from == 0 || f.blocks[from].preds.len() != 1 { return .None }
+        to = from
+        from = f.blocks[to].preds[0]
+    }
+    let .Branch { cond, yes, no } = f.blocks[from].end else { return .None }
+    let check = f.node(cond)
+    if yes == no || f.nodes[base].op != .Phi || !check.op.is_comparison() || f.resolve(check.a) != base { return .None }
+    let cut = f.as_const(check.b)?
+    if yes == to && check.op == .Eq || no == to && check.op == .Ne { return count_at(f, raw, cut) }
+    // Normalization may have changed i != end to i < end. It still
+    // exits at exactly end if it enters below end and can only add one.
+    if no != to || !(check.op is .Slt | .Ult) || f.blocks[from].preds.len() != 2 { return .None }
+    let prev = flow.loop_at[from]
+    if prev == ir.NONE || flow.loops[prev].latches.len() != 1 || flow.has(prev.to_u64(), to) { return .None }
+    let p: view ir.Phi = f.phis[f.nodes[base].imm]
+    if p.block != from || p.args.len() != 2 { return .None }
+    let back = if f.blocks[from].preds[0] == flow.loops[prev].latches[0] { 0u64 } else { 1 }
+    let initial = f.as_const(p.args[1 - back])?
+    if initial > cut || ir.fold(check.op, f.nodes[base].bits, initial, cut) != .Some(1) { return .None }
+    let step = f.node(p.args[back])
+    if step.op != .Add || step.bits != f.nodes[base].bits || f.resolve(step.a) != base || !f.is_const(step.b, 1) { return .None }
+    count_at(f, raw, cut)
+}
+
+@derive(Copy)
+priv struct CountStep { first: u64, by: u64, limit: u64 }
+
+/// A single entry and a single back edge, with exactly one unconditional
+/// step per traversal. A second phi has to use these very same edges.
+priv fn count_step(f: ir.Func, flow: Flow, header: u32, latch: u32, phi: u32) -> Option<CountStep> {
+    let n = f.nodes[phi]
+    if n.op != .Phi { return .None }
+    let p: view ir.Phi = f.phis[n.imm]
+    if p.block != header || p.args.len() != 2 { return .None }
+    let preds: view Vec<u32> = f.blocks[header].preds
+    let back = if preds[0] == latch { 0u64 } else { 1 }
+    let start = p.args[1 - back]
+    let next = p.args[back]
+    if start == ir.NONE || next == ir.NONE || f.node(start).bits != n.bits { return .None }
+    let add = f.node(next)
+    if add.op != .Add || add.bits != n.bits || f.resolve(add.a) != phi { return .None }
+    let by = f.as_const(add.b)?
+    if ir.signed(by, n.bits) <= 0 { return .None }
+    let first = count_start(f, flow, preds[1 - back], header, start)?
+    .Some(CountStep { first, by, limit: ir.mask(n.bits) })
+}
+
+/// Plain code keeps the index in a private stack slot, not a register
+/// phi. Recover the same two inputs only for a definite initialization
+/// and an unconditional latch increment, with no other possible writes.
+/// All three reads must precede that increment on their own iteration.
+priv fn local_count_step(f: ir.Func, flow: Flow, p: Planner, k: u64, tested: u32, index: u32) -> Option<CountStep> {
+    let header = flow.loops[k].header
+    let latch = flow.loops[k].latches[0]
+    let preds: view Vec<u32> = f.blocks[header].preds
+    let entry = if preds[0] == latch { preds[1] } else { preds[0] }
+    if !p.reads_local.contains(tested) || p.stands[tested].block != header || !(f.blocks[latch].end is .Jump(_)) { return .None }
+    let place = f.place_of(index)
+    if f.place_of(tested) != place || f.nodes[tested].bits != f.nodes[index].bits { return .None }
+    let first: Option<u64> = .None
+    let by: Option<u64> = .None
+    for b in flow.order {
+        if b != entry && !flow.has(k, b) { continue }
+        for i in 0..f.blocks[b].stmts.len() {
+            let s = f.blocks[b].stmts[i]
+            if !f.can_write(s, place) { continue }
+            let .Store { addr, value } = s else { return .None }
+            let n = f.node(value)
+            if n.bits != f.nodes[index].bits || f.place(addr, n.bits) != place { return .None }
+            if b == entry {
+                if first.is_some() { return .None }
+                first = .Some(f.as_const(value)?)
+            } else {
+                if b != latch || by.is_some() || n.op != .Add { return .None }
+                if p.stands[index].block == latch && p.stands[index].index.to_u64() >= i { return .None }
+                let old = f.resolve(n.a)
+                let at = p.stands[old]
+                if at.block != latch || at.index.to_u64() >= i || f.nodes[old].op != .Load || f.place_of(old) != place { return .None }
+                let step = f.as_const(n.b)?
+                if ir.signed(step, n.bits) <= 0 { return .None }
+                by = .Some(step)
+            }
+        }
+    }
+    .Some(CountStep { first: first?, by: by?, limit: ir.mask(f.nodes[index].bits) })
+}
+
+/// A test at the top excludes the failing iteration from the body. A
+/// bottom test includes it, even when the comparison uses the old index.
+priv fn near_in_loop(f: ir.Func, flow: Flow, p: Planner, block: u32, count: u32) -> bool {
+    let .Some(index) = count_base(f, count) else { return false }
+    let local = f.nodes[index].op == .Load
+    let k = if local {
+        if !p.reads_local.contains(index) || p.stands[index].block != block { return false }
+        let around = flow.loops_around(block)
+        if around.is_empty() { return false }
+        around[around.len() - 1]
+    } else {
+        let at = flow.loop_at[f.phis[f.nodes[index].imm].block]
+        if at == ir.NONE || !flow.has(at.to_u64(), block) { return false }
+        at.to_u64()
+    }
+    let header = flow.loops[k].header
+    if flow.loops[k].latches.len() != 1 || f.blocks[header].preds.len() != 2 { return false }
+    let latch = flow.loops[k].latches[0]
+    let bottom = f.blocks[latch].end is .Branch
+    let .Branch { cond, yes, no } = f.blocks[if bottom { latch } else { header }].end else { return false }
+    let again = flow.has(k, yes)
+    if again == flow.has(k, no) { return false }
+    if bottom {
+        if (if again { yes } else { no }) != header { return false }
+    } else if block == header { return false }
+    let check = f.node(cond)
+    if !(check.op is .Eq | .Ne | .Ult | .Ule | .Slt | .Sle) { return false }
+    let left = f.as_const(check.b).is_some()
+    let .Some(cut) = f.as_const(if left { check.b } else { check.a }) else { return false }
+    let tested = if left { check.a } else { check.b }
+    let .Some(primary) = count_base(f, tested) else { return false }
+    if local && bottom { return false }
+    let .Some(counter) = (if local { local_count_step(f, flow, p, k, primary, index) } else { count_step(f, flow, header, latch, primary) }) else { return false }
+    let .Some(shift) = (if local || primary == index { Option.Some(counter) } else { count_step(f, flow, header, latch, index) }) else { return false }
+    // Exhaust these small loops exactly. No endpoint extrapolation across
+    // a wrap, and no proof unless the back edge demonstrably stops.
+    let i = counter.first
+    let j = shift.first
+    for _ in 0..=32 {
+        if i > counter.limit || j > shift.limit { return false }
+        let .Some(x) = count_at(f, tested, i) else { return false }
+        let .Some(result) = ir.fold(check.op, f.node(tested).bits, if left { x } else { cut }, if left { cut } else { x }) else { return false }
+        let stay = (result != 0) == again
+        if !bottom && !stay { return true }
+        let .Some(amount) = count_at(f, count, j) else { return false }
+        if amount >= 32 { return false }
+        if !stay { return true }
+        i += counter.by
+        j += shift.by
+    }
+    false
+}
+
+/// Mark the choice, never the underlying comparison: it can be shared
+/// with flags or an unguarded use after the loop. The planner's point is
+/// the actual assignment or a common dominator of every inline use,
+/// including phi inputs on their predecessor edges.
+priv fn arm_near_shifts(f: ir.Func, flow: Flow, order: Vec<u32>, p: Planner) -> Set<u32> {
+    let near: Set<u32> = Set.new()
+    for id in order {
+        let n = f.nodes[id]
+        if n.op != .Select || p.evaluated[id].block == ir.NONE { continue }
+        let far = f.node(n.a)
+        if far.op != .Ult || !f.is_const(far.a, 31) { continue }
+        // ASR saturates its count; LSL and LSR select a zero result,
+        // sometimes already cut to the width of a store.
+        let moved = f.resolve(n.c)
+        let result = f.is_const(n.b, 0)
+        if result && f.nodes[moved].op == .Trunc { moved = f.resolve(f.nodes[moved].a) }
+        let op = f.nodes[moved].op
+        if result {
+            if !(op is .Shl | .Shr) || f.nodes[moved].bits != 32 { continue }
+        } else if !f.is_const(n.b, 31) || n.bits != 32 { continue }
+        let low = f.node(if result { f.nodes[moved].b } else { moved })
+        let mask = if low.op == .Zext { f.node(low.a) } else { low }
+        if mask.op != .And || !f.is_const(mask.b, 31) || f.resolve(mask.a) != f.resolve(far.b) { continue }
+        if near_in_loop(f, flow, p, p.evaluated[id].block, far.b) {
+            near.insert(id)
+            if op == .Shl { near.insert(moved) }
+        }
+    }
+    near
+}
