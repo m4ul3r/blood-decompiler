@@ -133,10 +133,11 @@ page empty. Most rows are all that is said about one topic and 4 KiB of addresse
 (`project_groups.blood`), and compressed if that saves space. No rendered function body is stored.
 The first row has a checksum of every other one, and each row is compared with that when it is read. So nothing old, missing or
 foreign can pass for the truth, and nothing has to wait for the disk: after a power cut, the file can be any mixture of old,
-new and empty pages, and what is wrong with it is noticed. Then the index is deleted and made again.
+new and empty pages, and what is wrong with it is noticed as soon as something needs it. Then the index is deleted and made again.
 The index has the names of the file, and a query adds the ones that somebody chose. In all commands, a name means what somebody
 calls that, else what still has the name in the file, else what had it there before somebody chose another one. A stub for something
-that the image itself exports does not count, and commands that print a function only look at functions.
+that the image itself exports does not count, and commands that print a function only look at functions. A name that only the
+debug information has works in queries, but not in edits, which do not read that.
 An edit only costs the work that depends on what it changes. Everything that the analysis learns is in maps that can say
 which entries a task looks up, also those that are missing (`watch/`). The analysis of one function has no effects, so what it
 leaves follows from the program and from these looks. The index keeps each result with them, and with a hash of what was
