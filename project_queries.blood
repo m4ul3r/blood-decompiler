@@ -1,0 +1,137 @@
+/// The index describes a whole-image readable analysis, never a substitute for
+/// a named-root lift or an exact unit. Query only within one DB transaction.
+namespace bloodcomp
+
+priv fn is_index_command(action: str) -> bool {
+    match action { "analyze" | "reanalyze" | "cfg" | "why" | "callers" | "xrefs" | "dependencies" => true, _ => false }
+}
+
+priv const INDEX_SCHEMA: str = """
+CREATE TABLE groups (id INTEGER PRIMARY KEY, body BLOB NOT NULL);
+"""
+
+/// Which kind of thing a name means first.
+priv const FUNCTION: u8 = 0
+priv const SYMBOL: u8 = 1
+/// An import that the file has no symbol for. A definition of its own with that name comes first.
+priv const IMPORT: u8 = 2
+/// What the file calls something that has a role under another name. See `assign_roles`.
+priv const FORMER: u8 = 3
+
+priv fn db_addr(addr: u64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(index_address(addr)) }
+
+priv fn addr_column(row: bsqlite.OutRow, col: u64) -> u64 fails { bsqlite.Error } {
+    parse_index_address(db_text(row, col)?)?
+}
+
+/// The same rule as in `address_called`: names that somebody chose, those that something still has in the file, and then the former ones.
+priv fn query_target(mut ix: IndexStore, name: str, edits: [Edit] = []) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, Exit } {
+    if name.starts_with("0x") {
+        let .Some(raw) = project_integer(name) else { fail project_error("invalid address $name") }
+        if raw & 1 != 0 {
+            if indexed_function(mut ix, raw - 1)? is .Some(f) && f.mode == "thumb" { return raw - 1 }
+        }
+        return raw
+    }
+    for e in edits { if e.kind == "rename" && e.value == name { return e.addr } }
+    let found: Vec<(u8, u64)> = []
+    for (addr, said) in group_at(mut ix, NAMES, name_page(name))? {
+        let (text, tier): (str, u8) = unpack_record(said)?
+        if text == name { found.push((if is_renamed(edits, addr) { FORMER } else { tier }, addr)) }
+    }
+    found.sort()
+    found.dedup()
+    if found.is_empty() { fail project_error("no symbol called $name") }
+    let (tier, addr) = found[0]
+    if found.len() > 1 && found[1].0 == tier { fail project_error("ambiguous name $name; use its address") }
+    addr
+}
+
+priv fn read_graph(mut ix: IndexStore, addr: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let code = said_by<IndexedCode>(mut ix, GRAPHS, addr)?
+    for (first, more) in code.ranges { out.push_str("range ${two_places(addr, first, "..", more)}\n") }
+    for (start, more, status) in code.blocks { out.push_str("block ${two_places(addr, start, "..", more)} $status\n") }
+    for (site, to, kind) in code.edges { out.push_str("edge ${two_places(addr, site, " -> ", to.to_u64())} $kind\n") }
+}
+
+priv fn two_places(owner: u64, first: i64, between: str, distance: u64) -> str {
+    let at = owner.wrapping_add(first.to_u64())
+    "0x${elf.hex(at)}${between}0x${elf.hex(at.wrapping_add(distance))}"
+}
+
+priv fn read_evidence(mut ix: IndexStore, addr: u64, facts: IndexedEvidence, edits: [Edit], mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bsqlite.Error } {
+    out.push_str("readable: ${facts.header}\nABI: ${facts.abi}\neffects: ${facts.effects}\n")
+    for r in facts.reasons {
+        let extra = if r.related is .Some(other) { " (related: 0x${elf.hex(other)})" } else { "" }
+        out.push_str("[${r.origin}] ${r.rule} at 0x${elf.hex(r.site)}: ${r.detail}$extra\n")
+    }
+    for (_, definition) in facts.layouts { out.push_str(definition); out.push_byte('\n') }
+    if !(edits.any { e => is_annotation(e.kind) }) { return }
+    let ranges = said_by<IndexedCode>(mut ix, GRAPHS, addr)?.ranges
+    for e in edits {
+        if !is_annotation(e.kind) || !(e.addr == addr || covers(addr, ranges, e.addr)) { continue }
+        out.push_str("[user] ${e.kind} at 0x${elf.hex(e.addr)}: ${e.value}\n")
+    }
+}
+
+/// Whether one of the ranges of the function at `owner` has code at `at`.
+priv fn covers(owner: u64, ranges: [(i64, u64)], at: u64) -> bool {
+    for (first, more) in ranges { if at.wrapping_sub(owner.wrapping_add(first.to_u64())) <= more { return true } }
+    false
+}
+
+/// The whole-image graph belongs to the entry, including its cold code.
+/// A byte shared by two graphs cannot select one of them on its own.
+priv fn graph_owner(mut ix: IndexStore, at: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, Exit } {
+    let owners: Vec<u64> = []
+    for (owner, said) in group_at(mut ix, RANGES, page_of(at))? {
+        let ranges: Vec<(i64, u64)> = unpack_record(said)?
+        if covers(owner, ranges, at) { owners.push(owner) }
+    }
+    if owners.is_empty() { fail project_error("no indexed function at 0x${elf.hex(at)}") }
+    if owners.len() > 1 { fail project_error("0x${elf.hex(at)} is shared by multiple functions; specify a function entry") }
+    owners[0]
+}
+
+priv fn indexed_function(mut ix: IndexStore, addr: u64) -> Option<IndexedFunction> needs { std.sys.Fs } fails { bsqlite.Error } {
+    for (owner, said) in group_at(mut ix, FUNCTIONS, page_of(addr))? { if owner == addr { return .Some(unpack_record(said)?) } }
+    .None
+}
+
+priv fn query_index(mut ix: IndexStore, request: Options, state: ProjectState, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, Exit } {
+    let action = request.action
+    if action == "analyze" || action == "reanalyze" {
+        out.push_str("image ${state.image}, revision ${state.revision}: ${ix.run.count} functions, ${ix.run.incomplete} incomplete\n")
+        return
+    }
+    let name = request.operands[0]
+    let addr = query_target(mut ix, name, state.edits)?
+    if action == "callers" || action == "xrefs" {
+        read_refs(mut ix, addr, action == "callers", mut out, state.edits)?
+        return
+    }
+    let requested = addr
+    let found = indexed_function(mut ix, addr)?
+    if found.is_none() {
+        addr = graph_owner(mut ix, requested)?
+        found = indexed_function(mut ix, addr)?
+    }
+    let .Some(f) = found else { fail bsqlite.Error.Corrupt }
+    let chosen = chosen_names(state.edits)
+    let shown: view str = if chosen.get_view(addr) is .Some(pair) { pair.0 } else { f.name }
+    out.push_str("0x${elf.hex(addr)} $shown (${f.mode})")
+    if addr != requested { out.push_str(" containing 0x${elf.hex(requested)}") }
+    out.push_byte('\n')
+    if action == "dependencies" {
+        for to in undo_steps(said_by<IndexedCode>(mut ix, GRAPHS, addr)?.uses) { out.push_str("uses 0x${elf.hex(to)}\n") }
+        for (owner, said) in group_at(mut ix, USES, page_of(addr))? {
+            let places: Vec<u16> = unpack_record(said)?
+            if places.contains(place_of(addr)) { out.push_str("used by 0x${elf.hex(owner)}\n") }
+        }
+        return
+    }
+    let facts = said_by<IndexedEvidence>(mut ix, EVIDENCE, addr)?
+    if action == "cfg" { read_graph(mut ix, addr, mut out)? }
+    else { read_evidence(mut ix, addr, facts, state.edits, mut out)? }
+    for (site, category, detail) in facts.problems { out.push_str("! 0x${elf.hex(site)} $category: $detail\n") }
+}

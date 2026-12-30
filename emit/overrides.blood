@@ -1,0 +1,144 @@
+/// Project storage identities deliberately outlive a plan. Resolve them only
+/// against the current plan; an unmatched edit must never move to another slot.
+namespace emit
+
+priv fn argument_position(w: lift.World, pc: u64, s: abi.Signature, i: u64) -> Option<u64> {
+    if w.aggregates.contains(pc) { return .None }
+    if w.locations.get_view(pc) is .Some(places) { return if i < places.len() { .Some(places[i].source) } else { .None } }
+    if s.has_place_first(w.convention) { return if i == 0 { .None } else { .Some(i - 1) } }
+    .Some(i)
+}
+
+priv fn fits_argument(kind: abi.Kind, t: dwarf.Type) -> bool {
+    if kind.is_float() { t.kind == .Float && kind.bits().to_u64() == t.size * 8 }
+    else { t.kind != .Float && kind != .Quad && kind != .Void }
+}
+
+priv fn argument_override(w: lift.World, pc: u64, s: abi.Signature, i: u64) -> Option<view dwarf.Param> {
+    let vars = w.debug.variables.get_view(pc)?
+    let ordinal = argument_position(w, pc, s, i)?
+    for k in 0..vars.len() {
+        if vars[k].place == .Argument(ordinal) && fits_argument(s.params[i], vars[k].value.type_) { return .Some(vars[k].value) }
+    }
+    .None
+}
+
+/// `signatures` can print a known source before visiting its body.
+priv fn edited_source(w: lift.World, pc: u64, source: dwarf.Function) -> Option<dwarf.Function> {
+    if !w.debug.has_argument_edits(pc) || w.debug.user_signatures.contains(pc) { return .None }
+    let s = w.declared.get_view(pc)?
+    let f = source.clone()
+    for i in 0..s.params.len() {
+        if argument_override(w, pc, s, i) is .Some(p) && argument_position(w, pc, s, i) is .Some(k) { f.params[k] = p.to_owned() }
+    }
+    .Some(f)
+}
+
+pub fn edited_header(w: lift.World, pc: u64, source: dwarf.Function) -> str {
+    if edited_source(w, pc, source) is .Some(f) { source_header(f) } else { source_header(source) }
+}
+
+pub fn edited_records(w: lift.World, pc: u64, source: dwarf.Function, mut seen: Set<str>, mut out: std.bytes.Bytes) {
+    if edited_source(w, pc, source) is .Some(f) { source_records(w.debug, f, mut seen, mut out) }
+    else { source_records(w.debug, source, mut seen, mut out) }
+}
+
+priv fn declared_type(t: dwarf.Type, word: u8) -> Type {
+    let bits = (t.size * 8).to_u8()
+    match t.kind { .Int => int_type(bits), .Uint => uint_type(bits), .Float => float_type(bits), _ => source_pointer(t, word) }
+}
+
+priv fn bind_type(w: lift.World, v: u64, t: dwarf.Type, mut types: Vec<Type>, mut layouts: Map<u64, RecordLayout>) {
+    let _ = layouts.remove(v)
+    if t.record != 0 && w.debug.records.contains(t.record) { layouts.insert(v, .Source(t.record)) }
+    types[v] = declared_type(t, w.convention.word)
+}
+
+/// A promoted variable must have one unambiguous home and occupy the same
+/// bytes. Apply before settling increments: a pointer's stride may have changed.
+priv fn edited_locals(w: lift.World, pc: u64, body: lift.Lifted, plan: Plan, params: Vec<u64>, mut types: Vec<Type>, mut layouts: Map<u64, RecordLayout>) -> Map<u64, dwarf.Param> {
+    let edits: Map<u64, dwarf.Param> = Map.new()
+    let .Some(vars) = w.debug.variables.get_view(pc) else { return edits }
+    if !(vars.any { v => v.place is .Stack(_) }) { return edits }
+    let origins = stack_origins(body.f, plan, body.slots)
+    for item in vars.view_of() {
+        let .Stack(offset) = item.place else { continue }
+        let found: Option<u64> = .None
+        for i in 0..origins.len() {
+            if origins[i] != offset || params.contains(i) { continue }
+            if found.is_some() { found = .None; break }
+            found = .Some(i)
+        }
+        let .Some(v) = found else { continue }
+        let t: view dwarf.Type = item.value.type_
+        if t.size * 8 != plan.variables[v].bits.to_u64() || (t.kind == .Float) != (types[v].sort == .Float) { continue }
+        bind_type(w, v, t, mut types, mut layouts)
+        edits.insert(v, item.value.clone())
+    }
+    edits
+}
+
+/// An anonymous mapped object can be referred to by address alone; it need
+/// not have a symbol or an explicit declaration in this function.
+pub fn generated_global(im: elf.Image, name: str) -> bool {
+    let start: u64 = if name.starts_with("g_") { 2 } else if name.starts_with("code_") { 5 } else { return false }
+    let .Some(addr) = (try std.num.parse_u64_radix(name[start..], 16)).ok() else { return false }
+    im.segment_at(addr).is_some() && name[start..] == elf.hex(addr)
+}
+
+priv fn captures_name(p: Printer, w: lift.World, label: str) -> bool {
+    if w.debug.typedefs.contains(label) || generated_global(w.image, label) { return true }
+    for g in p.globals.values_view() { if g.name == label { return true } }
+    for c in p.f.calls {
+        if c.node == ir.NONE { continue }
+        if c.callee is .Direct(to) && w.label(to) == label { return true }
+        if c.callee is .Helper(k) && p.f.asms[k] == label { return true }
+    }
+    false
+}
+
+priv fn Printer.local_label(p: Printer, w: lift.World, name: str, v: u64) -> str {
+    let label = name.clone()
+    loop {
+        let taken = for i in 0..p.names.len() { if i != v && p.names[i] == label { break true } } else { false }
+        if !taken { taken = for k in 0..p.objects.len() { if p.object_name(k) == label { break true } } else { false } }
+        if !taken && !captures_name(p, w, label) { return label }
+        label.push("_")
+    }
+}
+
+priv fn bind_edits(mut p: Printer, w: lift.World, pc: u64, s: abi.Signature) {
+    let .Some(vars) = w.debug.variables.get_view(pc) else { return }
+    for item in vars.view_of() {
+        if item.place is .Argument(ordinal) {
+            let used = for i in 0..s.params.len() {
+                if argument_position(w, pc, s, i) == .Some(ordinal) && fits_argument(s.params[i], item.value.type_) && extended_word(p.hints.extended.get_view(pc), i) is .Ordinary { break true }
+            } else { false }
+            if !used { p.note(.Arguments, pc, "orphaned variable ${item.storage}: no matching argument for ${item.value.name}") }
+            continue
+        }
+        let .Stack(offset) = item.place else { continue }
+        let used = for v in p.edited.keys_view() {
+            if p.edited.get_view(v) is .Some(param) && param.name == item.value.name {
+                let label = p.local_label(w, param.name, v)
+                p.names[v] = label
+                break true
+            }
+        } else { false }
+        if !used && p.is_split {
+            for k in 0..p.objects.len() {
+                let o = p.objects[k]
+                if o.offset != offset || !o.is_single || o.frame.is_some() { continue }
+                let t = declared_type(item.value.type_, p.f.word)
+                if t.bits != o.type_.bits || !same_family(o.type_, t) { continue }
+                p.objects[k].type_ = t
+                let param = item.value.clone()
+                if param.name != p.object_name(k) || captures_name(p, w, param.name) { param.name = p.local_label(w, param.name, ir.NONE.to_u64()) }
+                p.edited_objects.insert(k, param)
+                used = true
+                break
+            }
+        }
+        if !used { p.note(.Stack, pc, "orphaned variable ${item.storage}: no unambiguous scalar of this size and kind for ${item.value.name}") }
+    }
+}

@@ -9,6 +9,7 @@ goes for 42 of 45 programs of Ubuntu 24.04, with a few commands each, and for 44
 export PATH="$HOME/.blood/bin:$PATH"
 blood pkg fetch                              # once, in a new clone
 blood build -o target/bloodcomp
+target/bloodcomp import FILE -o FILE.bcdb   # make a new, self-contained project
 target/bloodcomp funcs FILE                  # also finds functions in stripped files
 target/bloodcomp disasm FILE [NAME...]       # NAME can be an address
 target/bloodcomp modes FILE                  # ARM, Thumb and data ranges
@@ -26,11 +27,134 @@ target/bloodcomp ir FILE NAME...             # the form in between, for debuggin
 of 1 to 2 GB for each checkout in `~/.cache/blood` and does not delete it with the checkout. `BLOOD_CACHE_DIR` moves all of
 them, and `BLOOD_DB` one of them; both have to be outside of the checkout.
 
+## Saved projects
+
+`import` and `add` accept the same linked images as `decompile`. A project contains the entire input (including
+unmapped bytes), and for PE, the matching PDB if used at import. Use `--no-pdb` to exclude it or `--pdb PATH` to
+select one. Queries against a project don't search for sidecars; the same flags can disable or override its stored
+symbols for one query. Treat a project and the cache as private copies of the input. `import` and `export` publish
+a completed file by hard link in the destination directory. They require hard-link support and won't overwrite
+another file. Edit a project through one path, not a symlink or hard-link alias: the rollback journal lives
+beside that path. Only move a closed project, not a database with a live or interrupted transaction. If a
+commit reports an uncertain outcome, reopen and check `history` or `images` before retrying, especially undo.
+
+```sh
+bc=target/bloodcomp
+$bc import program -o study.bcdb --image original
+$bc add study.bcdb program2 --image other
+$bc images study.bcdb
+$bc funcs study.bcdb --image other
+$bc analyze study.bcdb
+$bc callers study.bcdb main
+$bc xrefs study.bcdb 0x401000
+$bc cfg study.bcdb main
+$bc why study.bcdb main
+$bc dependencies study.bcdb main
+```
+
+Without `--image NAME` or `--image NUMBER`, a query or edit uses image 1. Image numbers start at 1, and names
+default to the input basename. Each image has its own history. Compare two projects with `diff LEFT RIGHT`: it
+pairs images by name and compares the original inputs, PDBs and current decisions, not revision numbers.
+
+`analyze` builds a whole-image readable index; the other graph commands build it on demand. `cfg` gives
+inclusive ranges of decoded bytes, blocks, exits and typed edges. `cfg`, `why` and `dependencies` accept an
+entry or an address in one decoded range, including a cold part. Shared code needs an explicit entry.
+`callers` and `xrefs` use the requested address itself. `callers` includes resolved calls and tail
+transfers, not guesses about indirect targets. `xrefs` also covers branches, addresses and data accesses;
+`block-read` and `block-write` identify a block when no exact instruction site was established. A missing
+reference is not proof there are no uses. `why` separates the displayed declaration from physical ABI evidence,
+including caller observations, competing debug declarations, register effects and diagnostics. Its answers
+can differ from a named query with fewer witnesses. `dependencies` includes data and other inputs to inference
+as well as direct calls. `reanalyze` forces a fresh index without removing edits. `--no-cache` uses memory only
+for the index. An isolated worker failure returns status 3 and does not publish a partial generation.
+
+Examples of edits (use addresses and types appropriate to the selected image):
+
+```sh
+$bc checkpoint study.bcdb before
+$bc rename study.bcdb 0x401000 process
+$bc type study.bcdb Request 'struct Request { int flags; const char *data; };'
+$bc signature study.bcdb process 'int process(struct Request *req, size_t n)'
+$bc variable study.bcdb process arg:1 'size_t length'
+$bc variable study.bcdb process sp:-12 'int remaining'
+$bc comment study.bcdb process 'Check the length first'
+$bc tag study.bcdb process reviewed
+$bc bookmark study.bcdb 0x401008 dispatch
+$bc boundary study.bcdb 0x401000 32
+$bc patch study.bcdb 0x401008 9090
+$bc clear study.bcdb variable process arg:1
+$bc edits study.bcdb
+$bc history study.bcdb
+$bc undo study.bcdb
+$bc redo study.bcdb
+$bc restore study.bcdb before
+$bc export study.bcdb --clean -o share.bcdb
+$bc compact study.bcdb
+```
+
+An edit is one transaction. `BLOODCOMP_AUTHOR` (default `USER` or `local`) labels it, not an authenticated
+identity. `clear PROJECT KIND TARGET [KEY]` removes an edit. Comments, tags and bookmarks each have one value
+per address. Names must be C identifiers. The printed local name can gain a suffix to keep a global or callee
+visible. `boundary` sets the inclusive start and byte length, without crossing another function or cutting a
+decoded instruction. `patch` takes pairs of hex digits at a mapped VA or `file:OFFSET`; offsets in the history are
+file offsets. Patches cannot overlap or remap the image. They change what every mode reads, not the original
+chunks. `unit` and `fragments` ignore analyst type, naming and boundary assumptions; a renamed selector still
+resolves to the original entry. An unmatched local or parameter is reported rather than rebound by SSA number.
+
+`signature` uses the selected function's name and native calling convention. It accepts up to 32 scalar or
+pointer parameters with optional names, and `(void)` for none. `type` accepts a named struct or a typedef,
+including fixed-length fields and nested records. Use the target ABI's sizes and alignment. Variadic and
+function-pointer declarations and unsupported ABI projections are rejected. `arg:0` is the first argument;
+`sp:-N` is a byte offset below the entry stack pointer. Use one line per value.
+
+Undo and redo are recorded, not database rollbacks. A new edit abandons redo, but not a named checkpoint.
+Restoring a checkpoint is itself undoable. `compact` reclaims SQLite space without deleting history. A clean
+export rebuilds all images and active edits at revision zero. It drops old edits, authors and checkpoints,
+**not** input bytes, embedded debug information or current annotations.
+
+The portable SQLite file has application ID `BCDB`, schema version 2. `project`, `image_info`, `regions`,
+`modes`, `parts` and `chunks` describe the images, mappings and original bytes. Addresses use 16 unsigned
+hex digits. `edits` is the active set; `revisions` and `edit_changes` hold history. Version 1 opens as a
+single `main` image and upgrades on the first committed write. Other versions are refused.
+
+## Disposable caches
+
 `funcs` and named `decompile`, `fragments`, `signatures`, `structs`, `disasm` and `ir` queries reuse a disk cache
 when `/proc/self/exe` is available. It keeps the x86-64 and ARM64 discovery scan per
 image, and answers per command and ordered list of names: asking for a caller as well can change a
 callee's signature, because then all that the caller leads to counts, too. Changing the input bytes or rebuilding the tool invalidates those
-entries. Whole-file exports and `unit` bypass it, and so do commands that look for a PDB, for every PE file.
+entries. Whole-file exports and `unit` bypass the answer cache, as do raw PE queries that look for a PDB.
+Project keys also distinguish the image, saved debug source and relevant edits. A single `ir` selector in a
+project can reuse a bounded binary SSA snapshot, not a rendered dump. It reconstructs flow, memory and text
+on demand. Small leaves, oversized graphs and multi-selector IR queries are lifted normally.
+Separate `.index` databases hold one generation of the graphs, references, evidence and diagnostics of a whole image, from the
+readable analysis. Unlike a project, this is a private, versioned format: one table, because each small one would leave most of a
+page empty. Most rows are all that is said about one topic and 4 KiB of addresses, by the function that says it
+(`project_groups.blood`), and compressed if that saves space. No rendered function body is stored.
+The first row has a checksum of every other one, and each row is compared with that when it is read. So nothing old, missing or
+foreign can pass for the truth, and nothing has to wait for the disk: after a power cut, the file can be any mixture of old,
+new and empty pages, and what is wrong with it is noticed as soon as something needs it. Then the index is deleted and made again.
+The index has the names of the file, and a query adds the ones that somebody chose. In all commands, a name means what somebody
+calls that, else what still has the name in the file, else what had it there before somebody chose another one. A stub for something
+that the image itself exports does not count, and commands that print a function only look at functions. A name that only the
+debug information has works in queries, but not in edits, which do not read that.
+An edit only costs the work that depends on what it changes. Everything that the analysis learns is in maps that can say
+which entries a task looks up, also those that are missing (`watch/`). The analysis of one function has no effects, so what it
+leaves follows from the program and from these looks. The index keeps each result with them, and with a hash of what was
+there, as a study. Whenever the same is there again, the result is used again: after another edit, in another order of rounds, or on
+undo. The scheduler still applies all results in the usual order, and an old result never counts as something that is known.
+The rows of a function are kept in the same way for as long as their basis still holds, which has where describing and
+printing it looked.
+What nobody watches is part of the key of all studies: the program with its debug information, patches, boundaries, and names that
+have a role in the image (`main`, and those that C reserves). A change there makes everything again.
+A run keeps the results of its largest functions, which take the most time for each stored byte: up to 16 times the size of
+the image before compression, but at least 2 MiB and at most 64 MiB. All runs together get about twice that. Then those packs go
+which nobody has needed for the longest time. If one run needs something from too many, new packs take over just that. Damaged
+ones are made again. `reanalyze` starts without any studies and rows.
+Queries share a lock beside the index, and whoever changes it has that alone. If the index cannot be used at all, the answer comes
+from memory.
+A generation records the last rewrite of a row, not the last check. Annotations are displayed without rerunning analysis. Do not depend on these
+files for persistence: deleting the entire cache must only cost time.
 Use `bloodcomp --no-cache COMMAND FILE ...` to skip reads and writes, or set
 `BLOODCOMP_CACHE_DIR` to an absolute directory (default `$XDG_CACHE_HOME` or `~/.cache`).
 The private `bloodcomp/` subdirectory can contain decompiled text. It is safe to remove.
@@ -84,6 +208,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `pdb/` | Native MSF 7, procedure and public symbols, CodeView types and field lists |
 | `cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
 | `ir/` | SSA graph; `simplify` (identities only), `settle` (phis), `demand` (drops bits nothing needs), `divide` (division by constants), `flags`, `packed` (SSE lanes), `tidy` (blocks), `switches` (tests that were a `switch`), `labels` (its cases), `memory`, `alias` and `clobber` (which writes each load can see) |
+| `watch/` | Maps and sets that can say which entries a task has looked up, for the index of a project. Everything that inference learns is in one |
 | `abi/` | Calling convention, `printf` formats, system calls (`tools/syscalls.py` writes them); `library` has 2,495 prototypes and what their pointers point to, with others for 32-bit ARM and i386 (`tools/prototypes.py`) |
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`, `many_tables`), `sums` (which object an address and an index lead to), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `untouched` (vector registers that nobody has used, which are no result); `resumed` (calls that go on in a saved context); `inside` (calls into a function's own middle, on x86); `passing` (functions that only jump to another library); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
@@ -1377,3 +1502,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   note, if the function saves a register right below it (`word_before` in `tests/by_value.c`).
 - On 32-bit machines, `table[k - 1000]` without any test of `k` counts in a unit from what is 4,000 bytes in front of the table. If
   that is another variable, there is no note.
+- An edit to a project still runs everything that goes over the whole program at once: the rounds of the scheduler without the
+  analyses, `World.find_mentions`, and what connects functions in `emit.prototypes`. For a large program, that is about half of the
+  time, mostly on one core. An edit can also have a wide effect. With a prototype for `lua_gettop`, one field of a record that most of Lua shares gets
+  another type, so 419 of 646 functions show something else and are printed again.

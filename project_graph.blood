@@ -1,0 +1,371 @@
+/// Machine facts for one function. The final SSA can resolve a transfer or an
+/// access, but is not a listing: optimizations can erase whole instructions.
+namespace bloodcomp
+
+priv struct GraphIndex {
+    out: IndexGraph = IndexGraph {}
+    seen: Set<(u64, u64, str)> = Set.new()
+    callees: Map<u64, Option<u64>> = Map.new()
+    accesses: Set<(u64, u64, bool)> = Set.new()
+}
+
+priv fn GraphIndex.reference(mut s: GraphIndex, site: u64, target: u64, kind: str) {
+    if s.seen.insert((site, target, kind.clone())) { s.out.refs.push(IndexEdge { site, target, kind: kind.clone() }) }
+}
+
+priv fn GraphIndex.edge(mut s: GraphIndex, site: u64, target: u64, kind: str) {
+    s.out.edges.push(IndexEdge { site, target, kind: kind.clone() })
+}
+
+/// Use only the last lift. In particular, a call in a loop can acquire a
+/// second possible destination as a switch exposes more predecessors.
+priv fn GraphIndex.learn_sites(mut s: GraphIndex, w: lift.World, f: ir.Func) {
+    for c in f.calls {
+        // Compaction keeps the call number even when the call and its
+        // indirect target have gone. Only live calls can resolve a site.
+        if c.node == ir.NONE || c.callee is .Helper(_) { continue }
+        let to = w.callee_in(f, c)
+        if s.callees.get_cloned(c.addr) is .Some(old) && old != to { to = .None }
+        s.callees.insert(c.addr, to)
+    }
+    // Unlike calls, IR loads and stores have no instruction address. Keep
+    // block evidence only where the decoder cannot give a more precise site.
+    let reachable = f.reachable()
+    for k in 1..f.blocks.len() {
+        if !reachable[k] { continue }
+        let b: view ir.Block = f.blocks[k]
+        for stmt in b.stmts {
+            let addr = match stmt {
+                .Load(id) => { let n = f.node(id); if n.op != .Load { continue }; n.a }
+                .Store { addr, .. } => addr
+                _ => continue
+            }
+            if f.as_fixed(addr) is .Some(to) { s.accesses.insert((b.addr, to, stmt is .Store)) }
+        }
+    }
+}
+
+priv fn GraphIndex.access(mut s: GraphIndex, block: u64, site: u64, target: u64, write: bool) {
+    s.accesses.remove((block, target, write))
+    s.reference(site, target, if write { "write" } else { "read" })
+}
+
+/// Both the actual instruction operand and a resolved destination matter
+/// (e.g. a direct call to a linkage stub). Never substitute an IFUNC example.
+priv fn GraphIndex.call(mut s: GraphIndex, im: elf.Image, site: u64, direct: Option<u64>) {
+    if direct is .Some(to) {
+        s.reference(site, to, "call")
+        let dest = im.target_of(to)
+        if dest != to { s.reference(site, dest, "call") }
+    }
+    if s.callees.get_cloned(site) is .Some(.Some(to)) && direct != .Some(to) { s.reference(site, to, "call") }
+}
+
+priv fn GraphIndex.x86_sites(mut s: GraphIndex, w: lift.World, block: u64, code: [x86.Insn]) {
+    for i in code {
+        let name: view str = w.tables.name(i.name)
+        if name == "nop" { continue }
+        if name == "call" {
+            if w.tables.is_i386 && i.asks_address() { s.reference(i.addr, i.end() & 0xffff_ffff, "address") }
+            else { s.call(w.image, i.addr, cfg.callee_of(w.image, i)) }
+        }
+        // Retpolines and return thunks are already represented by their
+        // effects in the CFG. Keep the reference to the thunk as well.
+        if (name == "call" || name == "jmp" || name == "ret") && !(i.operands[0] is .Target(_)) && i.len >= 2 && w.image.bytes_at(i.addr) is .Some(bytes) {
+            if (try x86.decode(w.tables, bytes, 0, i.addr)).ok() is .Some(raw) && raw.operands[0] is .Target(to) { s.reference(i.addr, to, "thunk") }
+        }
+        for k in 0..i.count.to_u64() {
+            if i.operands[k] is .Imm { value, .. } && w.image.is_address_before(i.end(), value.to_u64() & 0xffff_ffff) {
+                s.reference(i.addr, value.to_u64() & 0xffff_ffff, "address")
+            }
+            let .Mem(m) = i.operands[k] else { continue }
+            let .Some(to) = i.absolute(m) else { continue }
+            if name == "lea" { s.reference(i.addr, to, "address"); continue }
+            if k != 0 || x86.reads_first(name, i.count) { s.access(block, i.addr, to, false) }
+            if k < x86.written_operands(name) && !x86.keeps_first(name, i.count) { s.access(block, i.addr, to, true) }
+        }
+    }
+}
+
+/// PC-relative address formation is unambiguous even for a literal pool
+/// which disappeared into a constant during lifting.
+priv fn GraphIndex.arm32_sites(mut s: GraphIndex, im: elf.Image, block: u64, code: [arm32.Insn]) {
+    for i in code {
+        match i.flow() {
+            .Call { to, .. } => s.call(im, i.addr, .Some(to))
+            .CallRegister => s.call(im, i.addr, .None)
+            _ => ()
+        }
+        match i.class {
+            .LoadLiteral | .FloatLoadStore => if i.target() is .Some(to) {
+                s.access(block, i.addr, to, i.class == .FloatLoadStore && !i.bit(20))
+                if i.class == .LoadLiteral && i.access().size == 8 { s.access(block, i.addr, (to + 4) & 0xffff_ffff, false) }
+            }
+            .DataImmediate | .WideAdd => {
+                let d = i.data()
+                if d.rn != arm32.PC || (d.op != .Add && d.op != .Sub) { continue }
+                if d.operand is .Immediate { value, .. } {
+                    let base = i.pc() & ~3u64
+                    let to = if d.op == .Add { base + value.to_u64() } else { base.wrapping_sub(value.to_u64()) }
+                    s.reference(i.addr, to & 0xffff_ffff, "address")
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Follow local ADR/ADRP bases across independent instructions, not across
+/// calls, unknown effects or joins. An ADRP names a page, not an object.
+priv fn GraphIndex.arm64_sites(mut s: GraphIndex, im: elf.Image, block: u64, code: [arm64.Insn]) {
+    let bases: [u64; 32] = [0; 32]
+    let known: u32 = 0
+    for i in code {
+        match i.flow() {
+            .Call(to) => { s.call(im, i.addr, .Some(to)); known = 0; continue }
+            .CallRegister => { s.call(im, i.addr, .None); known = 0; continue }
+            _ => ()
+        }
+        let base = bases[i.rn()]
+        let has_base = known & (1u32 << i.rn().to_u32()) != 0
+        known &= ~i.written()
+        match i.class {
+            .LoadLiteral => if i.bits(30, 2) != 3 && i.target() is .Some(to) { s.access(block, i.addr, to, false) }
+            .PcRelative => if i.rd() != 31 && i.target() is .Some(to) {
+                bases[i.rd()] = to
+                known |= 1u32 << i.rd().to_u32()
+                s.reference(i.addr, to, if i.bit(31) { "page" } else { "address" })
+            }
+            .AddSubImmediate if has_base && i.is_wide() && i.rd() != 31 => {
+                let by = i.bits(10, 12).to_u64() << (if i.bit(22) { 12u64 } else { 0 })
+                let to = if i.bit(30) { base.wrapping_sub(by) } else { base.wrapping_add(by) }
+                bases[i.rd()] = to
+                known |= 1u32 << i.rd().to_u32()
+                s.reference(i.addr, to, "address")
+            }
+            .Unsigned | .Unscaled | .Unprivileged | .PreIndex | .PostIndex | .OrderedUnscaled => if has_base {
+                let how = i.bits(22, 2)
+                if !i.bit(26) && i.scale() == 3 && how >= 2 { continue }
+                let by = match i.class {
+                    .Unsigned => i.bits(10, 12).to_u64() << i.scale().to_u64()
+                    .PostIndex => 0
+                    _ => i.signed_bits(12, 9).to_u64()
+                }
+                s.access(block, i.addr, base.wrapping_add(by), if i.bit(26) { how & 1 == 0 } else { how == 0 })
+            }
+            .Pair if has_base => {
+                let size = 1u64 << i.pair_scale().to_u64()
+                let to = if i.bits(23, 2) == 1 { base } else { base.wrapping_add((i.signed_bits(15, 7) * size.to_i64()).to_u64()) }
+                s.access(block, i.addr, to, !i.bit(22))
+                s.access(block, i.addr, to.wrapping_add(size), !i.bit(22))
+            }
+            .Exception | .Unknown => known = 0
+            _ => ()
+        }
+    }
+}
+
+priv fn GraphIndex.mips_sites(mut s: GraphIndex, im: elf.Image, block: u64, code: [mips.Insn]) {
+    // Register zero always holds zero. LUI followed by an offset is the
+    // common absolute access. A delay slot runs before the call clobbers it.
+    let bases: [u64; 32] = [0; 32]
+    let known: u32 = 1
+    for i in code {
+        if i.flow() == .Call || (i.flow() == .Branch && i.link() != 0) { s.call(im, i.addr, i.target()) }
+        let base = bases[i.rs()]
+        let fixed = known & (1u32 << i.rs()) != 0
+        known &= ~i.written()
+        if i.op == .Lui && i.rt() != 0 {
+            bases[i.rt()] = i.immediate() << 16
+            known |= 1u32 << i.rt()
+        } else if fixed {
+            let to = base.wrapping_add(i.offset().to_u64()) & 0xffff_ffff
+            match i.op {
+                .Ori | .Addiu => if i.rt() != 0 {
+                    bases[i.rt()] = if i.op == .Ori { base | i.immediate() } else { to }
+                    known |= 1u32 << i.rt()
+                }
+                .Lb | .Lbu | .Lh | .Lhu | .Lw | .Ll | .Lwc1 | .Ldc1 => s.access(block, i.addr, to, false)
+                .Sb | .Sh | .Sw | .Sc | .Swc1 | .Sdc1 => s.access(block, i.addr, to, true)
+                _ => ()
+            }
+        }
+        if i.after_call || i.op == .Syscall { known = 1 }
+    }
+}
+
+/// The CFG represents a predicated ARM run by a test at the real address
+/// and a body one byte later. Neither that extra byte nor an exception
+/// trampoline is an instruction address to show a project user.
+priv fn machine_start(g: cfg.Graph, addr: u64) -> u64 {
+    if addr & 1 != 0 && g.index.get_cloned(addr) is .Some(k) && g.blocks[k].code is .Arm32(_) { return addr - 1 }
+    addr
+}
+
+/// A conditional transfer out of the function goes through a synthetic
+/// tail block. Its *predecessor* contains the transfer; the destination's
+/// bytes belong to the other function, not this one.
+priv fn GraphIndex.transfer(mut s: GraphIndex, im: elf.Image, g: cfg.Graph, start: u64, site: u64, to: u64, kind: str, uncertain: bool = false) {
+    let target = machine_start(g, to)
+    let tail = kind == "tail"
+    if g.index.get_cloned(to) is .Some(k) && g.blocks[k].count() == 0 && g.blocks[k].exit is .Tail(dest) {
+        target = dest
+        tail = true
+    }
+    s.edge(start, target, kind)
+    if tail {
+        let label = if uncertain { "possible-tail" } else { "tail" }
+        s.reference(site, target, label)
+        let dest = im.target_of(target)
+        if dest != target { s.reference(site, dest, label) }
+    } else if kind != "fallthrough" && kind != "skip" {
+        s.reference(site, target, if uncertain { "possible-branch" } else { "branch" })
+    }
+}
+
+priv fn GraphIndex.exit(mut s: GraphIndex, w: lift.World, g: cfg.Graph, b: cfg.Block, start: u64) -> str {
+    let pc = b.last_addr()
+    match b.exit {
+        .Next(to) => {
+            s.transfer(w.image, g, start, pc, to, "fallthrough")
+            if !g.index.contains(to) { s.out.problems.push(cfg.past_end(pc)); return "gap" }
+            "fallthrough"
+        }
+        .Jump(to) => {
+            s.transfer(w.image, g, start, pc, to, "jump")
+            if g.gap_behind(b) is .Some(note) { s.out.problems.push(diagnostic.at(.UnresolvedJump, pc, move note)); return "gap" }
+            "jump"
+        }
+        .Branch { taken, next, .. } => {
+            // A MIPS likely branch executes its slot only if taken. The
+            // unaligned block for that slot is not the branch destination.
+            if b.code is .Mips(xs) && taken == pc + 1 {
+                for i in xs { if i.addr == pc && i.link() == 0 && i.target() is .Some(to) { s.transfer(w.image, g, start, pc, to, "branch") } }
+            } else { s.transfer(w.image, g, start, pc, taken, "branch") }
+            s.transfer(w.image, g, start, pc, next, "fallthrough")
+            "branch"
+        }
+        .Table(_) => {
+            let guessed = false
+            if w.jumps.get_view(g.entry) is .Some(j) {
+                guessed = j.misses_cases(b) || j.guessed_tables.contains(pc) || j.assumed_tables.contains(pc)
+                    || j.lost_jumps.contains(pc) || j.doubted_tables.contains(pc) || j.extra_cases.contains(pc)
+            }
+            let lost = false
+            let before = s.out.edges.len()
+            for to in b.exit.targets() {
+                if to == lift.NO_CODE { continue }
+                if !g.index.contains(to) { lost = true }
+                s.transfer(w.image, g, start, pc, to, if guessed { "possible-table" } else { "table" }, guessed)
+            }
+            if s.out.edges.len() == before { lost = true }
+            if lost { s.out.problems.push(diagnostic.at(.UnresolvedJump, pc, "the switch at 0x${elf.hex(pc)} has cases in code that was not found")) }
+            if guessed { s.out.problems.push(diagnostic.at(.UnresolvedJump, pc, "the targets of the switch at 0x${elf.hex(pc)} are uncertain")) }
+            if guessed { "possible-table" } else if lost { "gap" } else { "table" }
+        }
+        .Tail(to) => { s.transfer(w.image, g, start, pc, to, "tail"); "tail" }
+        .Indirect => {
+            if w.jumps.get_view(g.entry) is .Some(j) && j.returns.contains(pc) { return "return" }
+            if s.callees.get_cloned(pc) is .Some(.Some(to)) { s.transfer(w.image, g, start, pc, to, "tail"); return "tail" }
+            // A loader-bound jump slot, unlike the initial contents of a
+            // writable pointer, names a callee even without a final lift.
+            if b.code is .X86(xs) && cfg.callee_of(w.image, xs[xs.len() - 1]) is .Some(to) {
+                s.transfer(w.image, g, start, pc, to, "tail")
+                return "tail"
+            }
+            if w.jumps.get_view(g.entry) is .Some(j) && j.pointer_tails.contains(pc) { return "indirect-tail" }
+            s.out.problems.push(diagnostic.at(.UnresolvedJump, pc, "the destination of the jump at 0x${elf.hex(pc)} is unknown"))
+            "indirect"
+        }
+        .Guarded { pad, next } => {
+            if next != 0 { s.transfer(w.image, g, start, pc, next, "fallthrough") }
+            if w.image.call_site_at(pc) is .Some(site) && site.pad != 0 {
+                s.edge(start, site.pad, "exception")
+                s.reference(pc, site.pad, "exception")
+            } else if pad != cfg.HANDLERS { s.edge(start, cfg.behind(pad), "exception") }
+            if next != 0 && !g.index.contains(next) {
+                s.out.problems.push(diagnostic.at(.IncompleteAnalysis, pc, "the code after the guarded call was not found", false))
+                return "gap"
+            }
+            "guarded"
+        }
+        .Return => "return"
+        .Stop => {
+            if b.undecoded != 0 { return "undecoded" }
+            if b.is_open { return "gap" }
+            if b.leads_away { return "away" }
+            if b.is_unsure || b.ends_unsaid { return "unsure" }
+            "stop"
+        }
+    }
+}
+
+/// Sort and join only the bytes actually decoded. In particular, trailing
+/// alignment, data embedded in code and synthetic blocks have no ownership.
+priv fn coalesce_code(mut ranges: Vec<(u64, u64)>) {
+    if ranges.len() < 2 { return }
+    ranges.sort()
+    let n: u64 = 1
+    for k in 1..ranges.len() {
+        let (start, last) = ranges[k]
+        let end = ranges[n - 1].1
+        if start <= end || start - end == 1 {
+            if last > end { ranges[n - 1].1 = last }
+        } else { ranges[n] = (start, last); n += 1 }
+    }
+    ranges.truncate(n)
+}
+
+priv fn index_graph(w: lift.World, fun: elf.Function) -> IndexGraph {
+    if w.failed.get_view(fun.addr) is .Some(reason) {
+        return IndexGraph { problems: [diagnostic.at(.IncompleteAnalysis, fun.addr, reason.to_owned(), false)] }
+    }
+    let g = w.machine_graph(fun)
+    let s = GraphIndex {}
+    s.out.problems = std.mem.take(mut g.problems)
+    if w.finished.get_view(fun.addr) is .Some(done) { s.learn_sites(w, done.lifted.f) }
+    for b in g.blocks {
+        if cfg.is_handler(b.start) { continue }
+        if b.count() == 0 {
+            if b.exit is .Branch { taken, .. } { s.transfer(w.image, g, b.start, b.start, taken, "skip") }
+            else if b.is_open { s.out.blocks.push(IndexBlock { start: b.start, last: b.start, status: if b.undecoded != 0 { "undecoded" } else { "gap" } }) }
+            continue
+        }
+        let start = machine_start(g, b.start)
+        let last = b.after().wrapping_sub(1)
+        match b.code {
+            .X86(xs) => s.x86_sites(w, b.start, xs)
+            .Arm64(xs) => s.arm64_sites(w.image, b.start, xs)
+            .Arm32(xs) => {
+                s.arm32_sites(w.image, b.start, xs)
+                // Correlating two predicated runs can skip intervening bytes.
+                let from = xs[0].addr
+                let end = from
+                for i in xs {
+                    if i.addr != end { s.out.ranges.push((from, end - 1)); from = i.addr }
+                    end = i.end()
+                }
+                s.out.ranges.push((from, end - 1))
+            }
+            .Mips(xs) => {
+                s.mips_sites(w.image, b.start, xs)
+                if b.start & 3 != 0 { continue }
+                if b.exit is .Branch { taken, .. } && taken == b.last_addr() + 1 && g.index.get_cloned(taken) is .Some(k) {
+                    for slot in g.blocks[k].mips_code() ?? [] { last = std.num.max(last, slot.addr + 3) }
+                }
+            }
+            .Empty => continue
+        }
+        if !(b.code is .Arm32(_)) { s.out.ranges.push((start, last)) }
+        let status = s.exit(w, g, b, start)
+        s.out.blocks.push(IndexBlock { start, last, status })
+    }
+    for (block, to, write) in s.accesses.items_view() {
+        if !g.index.contains(block) || cfg.is_handler(block) { continue }
+        let site = if w.image.machine == .Mips32 && block & 3 == 1 { block - 1 } else { machine_start(g, block) }
+        s.out.refs.push(IndexEdge { site, target: to, kind: if write { "block-write" } else { "block-read" } })
+    }
+    coalesce_code(mut s.out.ranges)
+    if s.out.blocks.is_empty() && s.out.problems.is_empty() { s.out.problems.push(diagnostic.at(.IncompleteAnalysis, fun.addr, "no code was found at the function entry")) }
+    s.out
+}

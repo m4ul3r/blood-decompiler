@@ -1,0 +1,344 @@
+/// Keeps what the analysis of each function left, with all that it has looked up for that.
+///
+/// `World.survey_at`, `World.study` and `World.lift_once_more` have no effects. So what they leave follows from the program and from
+/// what they look up in `World`, and one that would find the same there again does not have to run, whatever else has changed since.
+/// Nothing escapes that: `watch.Facts` knows every field that can change, and `StudyCache.base` stands for all others.
+///
+/// This changes nothing about what happens with a result. `World.apply` gets all of them in the usual order, wherever they come from.
+namespace lift
+
+/// The start of a hash.
+@derive(Copy, Eq, Ord, bind.Pack)
+pub struct Fingerprint { a: u64, b: u64 }
+
+pub fn fingerprint(raw: [u8]) -> Fingerprint {
+    let hash = std.hash.blake3(raw)
+    Fingerprint { a: std.bytes.load_u64_le(hash, 0), b: std.bytes.load_u64_le(hash, 8) }
+}
+
+/// The three kinds of analysis, in the order above.
+@derive(Copy, Eq, Hash, Ord, bind.Pack)
+priv enum Stage { Survey, Study, Last }
+
+/// What one analysis left. `seen` stands for what it found where it looked.
+@derive(bind.Pack)
+priv struct Study { pc: u64, stage: Stage, looks: Vec<watch.Look>, seen: Fingerprint, left: Vec<u8> }
+
+priv fn Study.compare(a: Study, b: Study) -> std.Ordering {
+    if a.pc != b.pc { a.pc.cmp(b.pc) } else if a.stage != b.stage { a.stage.cmp(b.stage) } else { a.seen.cmp(b.seen) }
+}
+
+/// One from before, its place among those of the same function and stage, and the pack that has it.
+priv struct KnownStudy { place: u64, pack: u64, study: Study }
+
+priv struct NewStudy { weight: u64, study: Study }
+
+/// Studies that are stored together, and how many bytes that is before they are compressed.
+pub struct StudyPack { pub body: Vec<u8>, pub size: u64 }
+
+pub struct StudyCache {
+    pub is_on: bool = false
+    /// The program, and all that is known about it before the first analysis.
+    pub base: [u8; 32] = [0; 32]
+    priv known: Map<(u64, Stage), Vec<KnownStudy>> = Map.new()
+    /// Which of the packs from before had something that was needed, and what.
+    pub used: Vec<bool> = []
+    priv needed: Set<(u64, Stage, u64)> = Set.new()
+    priv new: Vec<NewStudy> = []
+    priv size: u64 = 0
+    /// How many bytes to keep of one run, and the least weight that can still be among them.
+    pub limit: u64 = 0
+    priv least: u64 = 0
+    /// How many analyses were not needed, and how many were.
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+}
+
+/// `scope` stands for the program with the debug information, and for what somebody decided about its code. Any other decision only changes
+/// maps that are watched, or something in `World.fixed`.
+pub fn StudyCache.new(mut w: World, scope: [u8; 32]) -> StudyCache {
+    if w.mentions.is_empty() { w.find_mentions() }
+    StudyCache { is_on: true, base: std.hash.blake3_keyed(scope, w.fixed()), limit: std.num.clamp(16 * w.image.bytes.len(), 2 * 1024 * 1024, 64 * 1024 * 1024) }
+}
+
+/// What nobody watches, although it does not only depend on the program: a prototype can say that some constant is no address, and a name
+/// can have a role. See `World.rename`.
+priv fn World.fixed(w: World) -> Vec<u8> {
+    let raw: buf<u8> = std.buf.new()
+    bind.Pack.pack(w.mentions, mut raw)
+    bind.Pack.pack(w.image.functions.len(), mut raw)
+    for f in w.image.functions {
+        bind.Pack.pack(f.name, mut raw)
+        for word in [f.addr, f.size] { bind.Pack.pack(word, mut raw) }
+        for flag in [f.is_part, f.estimated, f.has_unwind] { bind.Pack.pack(flag, mut raw) }
+    }
+    for s in w.image.symbols { bind.Pack.pack(s.name, mut raw) }
+    bind.Pack.pack(w.thread_area, mut raw)
+    let taken = w.taken.items()
+    taken.sort()
+    bind.Pack.pack(taken, mut raw)
+    bind.derive.vec_from_buf(move raw)
+}
+
+/// Hardly any function looks at more than 50 others. One that looks at more than there is room for depends on all of them.
+pub fn World.room(w: World) -> watch.Room needs { std.tasks.Tasks } {
+    let all = w.image.functions.len() + w.image.relocations.externs.len()
+    let entries: u64 = 64
+    while entries < all && entries < 512 { entries *= 2 }
+    watch.Room { tasks: std.tasks.Tasks.width() + 2, entries }
+}
+
+priv fn packed<T: bind.Pack>(value: T) -> Vec<u8> {
+    let raw: buf<u8> = std.buf.new()
+    bind.Pack.pack(value, mut raw)
+    bind.derive.vec_from_buf(move raw)
+}
+
+priv fn unpack_whole<T: bind.Pack>(raw: [u8]) -> Option<T> {
+    let reader = (try bind.reader(raw)).ok()?
+    let value: T = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => return .None }
+    if (try bind.finished(raw, reader)).is_err() { return .None }
+    .Some(move value)
+}
+
+/// Studies of about so many bytes are compressed together. Those of one function repeat most of what the others have.
+priv const PACK: u64 = 256 * 1024
+/// The largest function of SQLite takes an eighth of this.
+priv const MOST_STUDY_BYTES: u64 = 1024 * 1024
+
+/// A pack of another base is as good as none, and so is a damaged one.
+priv fn open_pack(base: [u8; 32], body: [u8]) -> Vec<Study> {
+    if body.len() <= 32 { return [] }
+    let packed = body[32..]
+    if !std.bytes.eq(std.hash.blake3_keyed(base, packed), body[..32]) { return [] }
+    let .Ok(raw) = try std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options {}) else { return [] }
+    unpack_whole<Vec<Study>>(raw) ?? []
+}
+
+priv fn close_pack(base: [u8; 32], studies: [NewStudy]) -> StudyPack {
+    let raw: buf<u8> = std.buf.new()
+    bind.Pack.pack(studies.len(), mut raw)
+    for s in studies { bind.Pack.pack(s.study, mut raw) }
+    let packed: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_zlib_level_into(raw.view_of(), 1, mut packed)
+    let body: Vec<u8> = Vec.with_capacity(32 + packed.len())
+    body.push_bytes(std.hash.blake3_keyed(base, packed))
+    body.push_bytes(packed)
+    StudyPack { body, size: raw.len() }
+}
+
+/// Makes the studies in `packs` available.
+pub fn StudyCache.open(mut s: StudyCache, packs: Vec<Vec<u8>>) needs { std.tasks.Tasks } {
+    let base = s.base
+    let k: u64 = 0
+    for studies in move std.tasks.par_map_dynamic(packs.view_of(), 1, { body => open_pack(base, body) }) {
+        for study in move studies {
+            let place = if s.known.get_view((study.pc, study.stage)) is .Some(all) { all.len() } else { 0u64 }
+            s.known.push_entry((study.pc, study.stage), KnownStudy { place, pack: k, study })
+        }
+        s.used.push(false)
+        k += 1
+    }
+}
+
+/// How many bytes this run has to add.
+pub fn StudyCache.added(s: StudyCache) -> u64 { std.num.min(s.size, s.limit) }
+
+/// What this run found out, for `StudyCache.open` in another one. With `is_alone`, no other packs stay, so this also has what the run
+/// needed from them.
+pub fn StudyCache.close(mut s: StudyCache, is_alone: bool = false) -> Vec<StudyPack> needs { std.tasks.Tasks } {
+    if is_alone {
+        let known = std.mem.take(mut s.known)
+        for key in known.keys() {
+            let all = known.remove(key) ?? []
+            for one in move all {
+                if !s.needed.contains((key.0, key.1, one.place)) { continue }
+                s.size += one.study.left.len()
+                s.new.push(NewStudy { weight: one.study.left.len(), study: one.study })
+            }
+        }
+    }
+    s.trim()
+    s.new.sort_by { (a: NewStudy, b: NewStudy) -> std.Ordering => a.study.compare(b.study) }
+    let parts: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let size: u64 = 0
+    for k in 0..s.new.len() {
+        size += s.new[k].study.left.len()
+        if size >= PACK || k + 1 == s.new.len() { parts.push((start, k + 1)); start = k + 1; size = 0 }
+    }
+    let base = s.base
+    let new: view Vec<NewStudy> = s.new
+    std.tasks.par_map_dynamic(parts.view_of(), 1, { part => close_pack(base, new[part.0..part.1]) })
+}
+
+/// Stands for what is there now at the places in `looks`.
+priv fn World.seen_at(w: World, looks: [watch.Look]) -> Fingerprint {
+    let told = watch.Told.new()
+    told.add(w, looks)
+    fingerprint(told.bytes())
+}
+
+/// An earlier result that would come out again now. The last one is the most likely.
+priv fn StudyCache.find(s: StudyCache, w: World, pc: u64, stage: Stage) -> Option<view KnownStudy> {
+    let all = s.known.get_view((pc, stage))?
+    for back in 0..all.len() {
+        let known: view KnownStudy = all[all.len() - 1 - back]
+        if w.seen_at(known.study.looks) == known.study.seen { return .Some(known) }
+    }
+    .None
+}
+
+/// Where a result comes from: `StudyCache.needed` has the first ones.
+priv enum Source { Known(u64, Stage, u64), New(NewStudy), Lost }
+
+/// Has to come right after the analysis that left `left`, in the same task.
+priv fn World.note_study(w: World, pc: u64, stage: Stage, weight: u64, move left: Vec<u8>) -> Source {
+    let looks = watch.Looks.new()
+    looks.add(w)
+    let .Some(all) = looks.known() else { return .Lost }
+    if left.len() > MOST_STUDY_BYTES { return .Lost }
+    let seen = w.seen_at(all)
+    .New(NewStudy { weight, study: Study { pc, stage, looks: all, seen, left } })
+}
+
+/// What is stored does not say when it was found, nor that each node of a compact function stands for itself.
+/// Without `clock`, this takes both out. With it, both are back.
+priv fn Finished.change(mut done: Finished, clock: Option<u64>) {
+    done.at = clock ?? 0
+    if clock.is_some() { done.lifted.f.relink() } else { done.lifted.f.unlink() }
+}
+
+priv fn change_report(mut r: Report, clock: Option<u64>) {
+    r.outcome = match std.mem.replace(mut r.outcome, Outcome.Waits([])) {
+        .Done(found) => { let finding = found; finding.done.change(clock); .Done(finding) }
+        other => other
+    }
+}
+
+/// See `World.lift_once_more`.
+@derive(bind.Pack)
+priv struct LastLift { jumps: Jumps, result: Result<Finished, Vec<u64>> }
+
+priv fn change_last(mut l: LastLift, clock: Option<u64>) {
+    l.result = match std.mem.replace(mut l.result, .Err([])) {
+        .Ok(last) => { let done = last; done.change(clock); .Ok(done) }
+        other => other
+    }
+}
+
+priv fn World.survey_or_find(w: World, addr: u64, s: StudyCache) -> (Survey, Source) needs { Progress } {
+    if s.find(w, addr, .Survey) is .Some(known) && unpack_whole<Survey>(known.study.left) is .Some(survey) { return (survey, .Known(addr, .Survey, known.place)) }
+    Progress.begin(addr)
+    let survey = w.survey_at(addr)
+    Progress.end(addr)
+    let source = w.note_study(addr, .Survey, std.u64.MAX, packed(survey))
+    (survey, source)
+}
+
+priv fn World.study_or_find(w: World, addr: u64, s: StudyCache) -> (Report, Source) needs { Progress } {
+    if s.find(w, addr, .Study) is .Some(known) && unpack_whole<Report>(known.study.left) is .Some(found) {
+        let report = found
+        change_report(mut report, .Some(w.scheduler.clock))
+        return (report, .Known(addr, .Study, known.place))
+    }
+    Progress.begin(addr)
+    let report = w.study(addr)
+    Progress.end(addr)
+    // What only says who to wait for takes next to nothing.
+    let weight = if report.outcome is .Done(finding) { finding.done.lifted.f.nodes.len() } else { std.u64.MAX }
+    change_report(mut report, .None)
+    let left = packed(report)
+    // What was stored has its sets in another order. So this always goes on with such a result, whether it is new or not.
+    if unpack_whole<Report>(left) is .Some(same) { report = same }
+    let source = w.note_study(addr, .Study, weight, move left)
+    change_report(mut report, .Some(w.scheduler.clock))
+    (report, source)
+}
+
+priv fn World.lift_or_find(w: World, f: elf.Function, s: StudyCache) -> (LastLift, Source) needs { Progress } {
+    if s.find(w, f.addr, .Last) is .Some(known) && unpack_whole<LastLift>(known.study.left) is .Some(found) {
+        let last = found
+        change_last(mut last, .Some(w.scheduler.clock))
+        return (last, .Known(f.addr, .Last, known.place))
+    }
+    Progress.begin(f.addr)
+    let (jumps, result) = w.lift_once_more(f)
+    Progress.end(f.addr)
+    let last = LastLift { jumps, result }
+    let weight = if last.result is .Ok(done) { done.lifted.f.nodes.len() } else { std.u64.MAX }
+    change_last(mut last, .None)
+    let left = packed(last)
+    if unpack_whole<LastLift>(left) is .Some(same) { last = same }
+    let source = w.note_study(f.addr, .Last, weight, move left)
+    change_last(mut last, .Some(w.scheduler.clock))
+    (last, source)
+}
+
+pub fn StudyCache.keep(mut s: StudyCache, move source: Source) {
+    match source {
+        .Known(pc, stage, place) => {
+            if s.known.get_view((pc, stage)) is .Some(all) { s.used[all[place].pack] = true }
+            let _ = s.needed.insert((pc, stage, place))
+            s.hits += 1
+        }
+        .New(new) => {
+            s.misses += 1
+            if new.weight < s.least { return }
+            s.size += new.study.left.len()
+            s.new.push(new)
+            // Not after every result, because this sorts them.
+            if s.size > 2 * s.limit { s.trim() }
+        }
+        .Lost => s.misses += 1
+    }
+}
+
+/// `World.survey_at` for each function in `wave`, as far as that is needed.
+pub fn World.survey_cached(mut w: World, wave: Vec<u64>, mut s: StudyCache) -> Vec<Survey> needs { std.tasks.Tasks, Progress } {
+    let out: Vec<Survey> = Vec.with_capacity(wave.len())
+    watch.listen(mut w, true)
+    let done = std.tasks.par_map_dynamic(wave.view_of(), 8, { addr => w.survey_or_find(addr, s) })
+    watch.listen(mut w, false)
+    for (survey, source) in move done { s.keep(move source); out.push(survey) }
+    out
+}
+
+/// `World.study` for each function in `batch`, as far as that is needed.
+pub fn World.study_cached(mut w: World, batch: Vec<u64>, mut s: StudyCache) -> Vec<Report> needs { std.tasks.Tasks, Progress } {
+    let out: Vec<Report> = Vec.with_capacity(batch.len())
+    watch.listen(mut w, true)
+    let done = std.tasks.par_map_dynamic(batch.view_of(), 1, { addr => w.study_or_find(addr, s) })
+    watch.listen(mut w, false)
+    for (report, source) in move done { s.keep(move source); out.push(report) }
+    out
+}
+
+/// `World.lift_once_more` for each of the `functions` that `rest` has the place of, as far as that is needed.
+pub fn World.lift_cached(mut w: World, functions: [elf.Function], rest: [u64], mut s: StudyCache) -> Vec<(Jumps, Result<Finished, Vec<u64>>)> needs { std.tasks.Tasks, Progress } {
+    let out: Vec<(Jumps, Result<Finished, Vec<u64>>)> = Vec.with_capacity(rest.len())
+    watch.listen(mut w, true)
+    let done = std.tasks.par_map_dynamic(rest, 1, { k => w.lift_or_find(functions[k], s) })
+    watch.listen(mut w, false)
+    for (last, source) in move done { s.keep(move source); out.push((last.jumps, last.result)) }
+    out
+}
+
+/// Keeps the largest functions, as far as they fit. A study takes far longer for each byte that it leaves if the function is large.
+pub fn StudyCache.trim(mut s: StudyCache) {
+    if s.size <= s.limit { return }
+    s.new.sort_by { (a: NewStudy, b: NewStudy) -> std.Ordering =>
+        if a.weight != b.weight { b.weight.cmp(a.weight) } else { a.study.compare(b.study) }
+    }
+    let all = std.mem.take(mut s.new)
+    s.size = 0
+    for new in move all {
+        let size = new.study.left.len()
+        // A smaller one may still fit.
+        if s.size + size > s.limit { continue }
+        s.size += size
+        s.new.push(new)
+    }
+    // With next to no space left, smaller functions are not worth the work any more.
+    s.least = if s.new.len() > 0 && s.limit - s.size < s.limit / 16 { s.new[s.new.len() - 1].weight } else { 0 }
+}
