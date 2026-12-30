@@ -653,20 +653,21 @@ proves correct behavior. For timing and peak memory, run one input per process.
   bound and a forced `int` for the first argument, even when a named unit omits the caller.
   A word supplied through a wrapper survives a shorter call on another path, even behind a changed
   argument or a register loaded with the callback address. This includes writes before a branch.
-  A guard may test a word across a jump. The flags it uses matter: after an increment a carry
-  test still sees the preceding comparison, a zero test sees the increment, and a branch can
-  use both. A tested target can itself be an argument when an earlier argument holds another
-  copy of its address. On a payload-only arm the selector and cursor bound do not establish
-  more arguments, even if a jump separates the flag setter from the branch or the gap is only
-  visible at a join. An independent guard or a new write on the arm still can.
-  A register clobbered on the short path limits guesses,
+  A flag can be preserved, replaced or computed from an earlier flag across a jump. After an
+  increment a carry test still sees the preceding comparison, even when the code copied the
+  updated operand. A zero test sees the increment. Testing either of two prepared argument
+  copies of a target can guard both; an untouched incoming address is not a second preparation.
+  On the payload-only arm of a word-only callback, the selector and cursor bound do not establish
+  more arguments. A word with its own earlier guard can also participate in the selector.
+  A number prepared in a predecessor rules out this pattern; a join of an untouched number and
+  a clobber alone does not. A register clobbered on the short path limits guesses,
   but cannot cancel a write for a different callback. In `unit` the short call has `UNDEFINED` where
   startup or a previous call supplied nothing. Every copy of one such input still has the same value.
   Reading follows untouched words through wrappers after inference, so that an omission note cannot
   change a signature. A named query also looks through short wrappers, following the argument
-  registers left in place even when the wrapper changes others. Where a guard jumps to the
-  transfer, both the taken path and a fallthrough that reaches it count. A return on the other
-  path supplies nothing; a call there kills only that path's earlier writes.
+  registers left in place even when the wrapper changes others. Short forward paths can rejoin
+  before or at the transfer. A return supplies nothing on that path; a call in a shared suffix
+  kills the earlier writes on all paths through it.
   A saved copy of the callback address does not show that the argument register still holds it after
   another call. `unit` also hands on words at a call of a function of another file without a prototype, if there is no
   other call. Reading has a note for the latter, again only where the function does nothing else: in libssl, 15 of
