@@ -37,6 +37,9 @@ a completed file by hard link in the destination directory. They require hard-li
 another file. Edit a project through one path, not a symlink or hard-link alias: the rollback journal lives
 beside that path. Only move a closed project, not a database with a live or interrupted transaction. If a
 commit reports an uncertain outcome, reopen and check `history` or `images` before retrying, especially undo.
+Project readers can run together. A writer waits for them and excludes other writers. A command waits up to
+30 seconds for project access; it does not retry a transaction. If an edit changed the state while another
+command was analyzing it, that command refuses to publish its result. Retry it against the new state.
 
 ```sh
 bc=target/bloodcomp
