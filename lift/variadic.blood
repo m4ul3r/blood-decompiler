@@ -2084,8 +2084,9 @@ priv fn listed_rest(f: ir.Func, floats: u64) -> Option<Variadic> {
     .None
 }
 
-/// A named register, possibly truncated to the width of a selector.
-priv fn list_key(c: abi.Convention, f: ir.Func, v: Variadic, end: ir.End) -> Option<(u64, u8)> {
+/// The named argument tested by a list dispatch. A promoted stack slot
+/// must still be the original word, not a cursor or a loop-carried value.
+priv fn list_key(c: abi.Convention, f: ir.Func, v: Variadic, end: ir.End, slots: Vec<Slot> = []) -> Option<(u64, u8)> {
     let id = match end {
         .Branch { cond, .. } => {
             let n = f.node(cond)
@@ -2096,6 +2097,11 @@ priv fn list_key(c: abi.Convention, f: ir.Func, v: Variadic, end: ir.End) -> Opt
         _ => return .None
     }
     let a = f.node(id)
+    if c.style == .Cdecl {
+        if a.op != .Input || a.bits != c.word { return .None }
+        let k = place_of_argument(c, slots, f, id)?
+        return if k < v.on_stack { .Some((k, c.word)) } else { .None }
+    }
     let input = if a.op == .Trunc { f.node(a.a) } else { a }
     if input.op != .Input { return .None }
     let k = c.int_index(input.imm)?
@@ -2141,14 +2147,14 @@ priv fn selected_words(c: abi.Convention, lifted: Lifted, v: Variadic, key: (u64
             .Jump(to) => blocks.push(to)
             .Branch { cond, yes, no } => {
                 work.push(cond)
-                if list_key(c, f, v, f.blocks[i].end) == .Some(key) {
+                if list_key(c, f, v, f.blocks[i].end, lifted.slots) == .Some(key) {
                     let n = f.node(cond)
                     blocks.push(if (f.as_const(n.b) == choice) == (n.op == .Eq) { yes } else { no })
                 } else { blocks.push(yes); blocks.push(no) }
             }
             .Switch { value, cases, default } => {
                 work.push(value)
-                if list_key(c, f, v, f.blocks[i].end) == .Some(key) {
+                if list_key(c, f, v, f.blocks[i].end, lifted.slots) == .Some(key) {
                     let to = default
                     for case in cases { if choice == .Some(case.value) { to = case.block; break } }
                     if to == ir.NONE { return .None }
@@ -2164,7 +2170,7 @@ priv fn selected_words(c: abi.Convention, lifted: Lifted, v: Variadic, key: (u64
         }
     }
     let seen = Vec.filled(f.nodes.len(), false)
-    let words = v.ints
+    let words = if c.style == .Cdecl { v.on_stack } else { v.ints }
     let start = v.area + (v.ints * c.bytes()).to_i64()
     // A return register can hold the cursor itself. Its address does not
     // depend on the contents. Visit all effects first so a call that gets
@@ -2178,7 +2184,7 @@ priv fn selected_words(c: abi.Convention, lifted: Lifted, v: Variadic, key: (u64
         seen[id] = true
         let n = f.nodes[id]
         if n.op == .Input && place_of_argument(c, lifted.slots, f, id) is .Some(k) { words = std.num.max(words, k + 1) }
-        if n.op == .Frame && !result { return .None }
+        if n.op == .Frame && !result && (c.style != .Cdecl || n.imm.to_i64() >= c.stack_start) { return .None }
         if n.op == .Load {
             let from = f.node(n.a)
             let last = frame_offset(f, n.a)
@@ -2208,6 +2214,131 @@ priv fn selected_words(c: abi.Convention, lifted: Lifted, v: Variadic, key: (u64
     .Some(words)
 }
 
+priv fn list_choices(c: abi.Convention, lifted: Lifted, v: Variadic) -> Map<(u64, u8), Set<u64>> {
+    let f: view ir.Func = lifted.f
+    let keys: Map<(u64, u8), Set<u64>> = Map.new()
+    for b in f.blocks {
+        let .Some(key) = list_key(c, f, v, b.end, lifted.slots) else { continue }
+        let values = keys.remove(key) ?? Set.new()
+        match b.end {
+            .Branch { cond, .. } => { values.insert(f.as_const(f.node(cond).b) ?? 0) }
+            .Switch { cases, .. } => for item in cases { values.insert(item.value) }
+            _ => ()
+        }
+        keys.insert(key, move values)
+    }
+    keys
+}
+
+/// A selector alone cannot distinguish a list from a fixed function that
+/// sometimes ignores its last arguments. Look for an actual shorter call:
+/// the longer row would run into the caller's own return address.
+priv fn World.short_row(w: World, caller: u64, to: u64, most: u64, selector: u64, counts: Map<u64, u64>) -> bool {
+    let .Some(source) = w.image.function_at(caller) else { return false }
+    let g = w.graph_of(source)
+    let starts = frame_offsets(w, g)
+    for b in 0..g.blocks.len() {
+        let .Some(code) = g.blocks[b].x86_code() else { continue }
+        let state = starts[b + 1]
+        for i in 0..code.len() {
+            let insn: view x86.Insn = code[i]
+            let sp = state[x86.RSP]
+            step_i386(w.tables, insn, mut state, w.removed_by(insn))
+            if sp >= 0 || sp <= -(most * 4).to_i64() || w.tables.name(insn.name) != "call" || insn.operands[0] != .Target(to) { continue }
+            let pushed: u64 = 0
+            let count = Option<u64>.None
+            for j in 0..i {
+                let prev: view x86.Insn = code[i - 1 - j]
+                let name: view str = w.tables.name(prev.name)
+                if (name == "lea" || name == "mov") && i386_whole(prev.operands[0]) is .Some(r) && r != x86.RSP { continue }
+                if name != "push" || prev.size != 4 { break }
+                if pushed == selector && prev.operands[0] is .Imm { value, .. } { count = counts.get_cloned(value.to_u32().to_u64()) }
+                pushed += 1
+            }
+            if count == .Some(pushed) && (pushed * 4).to_i64() <= -sp { return true }
+        }
+    }
+    false
+}
+
+/// The whole-file pass has surveyed callers; a named query can have only
+/// the image's direct transfers. In both cases verify the actual instructions.
+priv fn World.has_short_row(w: World, to: u64, most: u64, selector: u64, counts: Map<u64, u64>) -> bool {
+    let seen: Set<u64> = Set.new()
+    if w.direct_callers(to) is .Some(callers) {
+        for from in callers { if seen.insert(from) && w.short_row(from, to, most, selector, counts) { return true } }
+    }
+    for (site, dest) in w.image.transfers {
+        if dest == to && w.image.function_at(site) is .Some(f) && seen.insert(f.addr) && w.short_row(f.addr, to, most, selector, counts) { return true }
+    }
+    false
+}
+
+/// An optional word cannot be factored out of disjoint cases. Bound the
+/// expansion per word, counting repeated uses as well as long chains. A
+/// load, phi or call has its own place and stops this walk.
+priv fn bounded_row(c: abi.Convention, lifted: Lifted, live: Vec<bool>, named: u64) -> bool {
+    let f: view ir.Func = lifted.f
+    let users = f.users(live)
+    let work: Vec<u32> = []
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        if !live[i] || f.nodes[i].op != .Input || f.resolve(id) != id { continue }
+        let .Some(k) = place_of_argument(c, lifted.slots, f, id) else { continue }
+        if k < named { continue }
+        let left: u64 = 64
+        work.push(id)
+        while (try work.pop()).ok() is .Some(at) {
+            for user in users[at] {
+                if user == ir.NONE || !f.nodes[user].op.is_pure() { continue }
+                if left == 0 { return false }
+                left -= 1
+                work.push(user)
+            }
+        }
+    }
+    true
+}
+
+/// Optimized cdecl lists can be just a dispatch and independent incoming
+/// words. Do not treat an escaping row or a partial graph as such a list.
+priv fn select_stack(w: World, lifted: Lifted, live: Vec<bool>, mut s: abi.Signature) {
+    let most = s.params.len()
+    let f: view ir.Func = lifted.f
+    let entry = f.blocks[0].addr
+    if most < 3 || most >= NO_LIMIT || s.registers != 0 || s.ignored != 0 || s.list != 0 || lifted.is_addressed
+        || lifted.survey.is_partial || w.is_partial(entry) || !f.consumed.is_empty() || !lifted.unmodelled.is_empty() { return }
+    let c = w.convention
+    for slot in lifted.slots {
+        if slot.offset >= c.stack_start && (slot.size != 4 || slot.offset % 4 != 0 || slot.in_memory) { return }
+    }
+    let v = Variadic { ints: 0, floats: 0, on_stack: most, area: c.stack_start, vectors: NOWHERE }
+    let keys = list_choices(c, lifted, v)
+    for key in keys.keys_view() {
+        let named = key.0 + 1
+        let .Some(values) = keys.get_view(key) else { continue }
+        if named + 1 >= most || values.len() < 3 || values.len() > 32 { continue }
+        v.on_stack = named
+        let counts: Map<u64, u64> = Map.new()
+        let short = false
+        let long = false
+        for value in values.items_view() {
+            let .Some(n) = selected_words(c, lifted, v, key, .Some(value)) else { continue }
+            if n == named { short = true }
+            if n == most { long = true }
+            counts.insert(value, n)
+        }
+        if !short || !long || !w.has_short_row(entry, most, key.0, counts) { continue }
+        if !bounded_row(c, lifted, live, named) { return }
+        s.open = true
+        s.params.truncate(named)
+        // Only explicit choices are proved. Neither an unknown selector nor
+        // the default path makes the longest row mandatory.
+        counts.for_each { value, n => s.selected.push((key.0, key.1, .Some(value), n)) }
+        return
+    }
+}
+
 priv fn select_list(c: abi.Convention, lifted: Lifted, v: Variadic, mut s: abi.Signature) {
     let f: view ir.Func = lifted.f
     if !f.consumed.is_empty() { return }
@@ -2219,18 +2350,8 @@ priv fn select_list(c: abi.Convention, lifted: Lifted, v: Variadic, mut s: abi.S
     }
     // Follow one selector at a time. The default is only valid after we
     // have accounted for every constant tested against this register.
-    let keys: Map<(u64, u8), Set<u64>> = Map.new()
+    let keys = list_choices(c, lifted, v)
     let left: u64 = 32
-    for b in f.blocks {
-        let .Some(key) = list_key(c, f, v, b.end) else { continue }
-        let values = keys.remove(key) ?? Set.new()
-        match b.end {
-            .Branch { cond, .. } => { values.insert(f.as_const(f.node(cond).b) ?? 0) }
-            .Switch { cases, .. } => for item in cases { values.insert(item.value) }
-            _ => ()
-        }
-        keys.insert(key, move values)
-    }
     for key in keys.keys_view() {
         let .Some(values) = keys.get_view(key) else { continue }
         let other = selected_words(c, lifted, v, key, .None) ?? most
