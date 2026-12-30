@@ -130,6 +130,8 @@ entries. Whole-file exports and `unit` bypass the answer cache, as do raw PE que
 Project keys also distinguish the image, saved debug source and relevant edits. A single `ir` selector in a
 project can reuse a bounded binary SSA snapshot, not a rendered dump. It reconstructs flow, memory and text
 on demand. Small leaves, oversized graphs and multi-selector IR queries are lifted normally.
+Project refreshes can also reuse the scan for possible callers in a checked cache slot. A patch, different function bounds
+or a change to which entries have debug parameter checks needs another scan. Losing the slot only costs time.
 Separate `.index` databases hold one generation of the graphs, references, evidence and diagnostics of a whole image, from the
 readable analysis. Unlike a project, this is a private, versioned format: one table, because each small one would leave most of a
 page empty. Most rows are all that is said about one topic and 4 KiB of addresses, by the function that says it
@@ -1506,7 +1508,6 @@ proves correct behavior. For timing and peak memory, run one input per process.
   note, if the function saves a register right below it (`word_before` in `tests/by_value.c`).
 - On 32-bit machines, `table[k - 1000]` without any test of `k` counts in a unit from what is 4,000 bytes in front of the table. If
   that is another variable, there is no note.
-- An edit to a project still runs everything that goes over the whole program at once: the rounds of the scheduler without the
-  analyses, `World.find_mentions`, and what connects functions in `emit.prototypes`. For a large program, that is about half of the
-  time, mostly on one core. An edit can also have a wide effect. With a prototype for `lua_gettop`, one field of a record that most of Lua shares gets
+- An edit to a project still runs the rounds of the scheduler without the analyses and what connects functions in
+  `emit.prototypes`, mostly on one core. An edit can also have a wide effect. With a prototype for `lua_gettop`, one field of a record that most of Lua shares gets
   another type, so 419 of 646 functions show something else and are printed again.
