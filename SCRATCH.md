@@ -642,17 +642,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`is_only_jump`) has a note if a register is left. If nothing is in there, or only a function that never returns, such a
   function hands on all it gets, up to the first register that some caller leaves with nothing. Where numbers have registers
   of their own, `unit` also keeps possible words at other calls through pointers, even behind an argument that a caller
-  changed. It waits for the limits from the whole chain of callers (`World.possible_words`). A known pair can
-  supply its high word without a move, even if a shorter caller clobbers that register. Registers inherited
-  from program startup can only hold three words and no floating-point numbers; `main` can still prepare
-  more arguments itself. A direct call or jump to `main` from another function rules out that bound even
-  when a named unit omits the caller. A word supplied through a wrapper survives a shorter call on
-  another path, even behind a changed argument. A register clobbered on the short path limits guesses,
+  changed. It waits for the limits from the whole chain of callers (`World.possible_words`). A known pair
+  or a 64-bit integer result on ARM32 can supply its high word without a move, even if a shorter path
+  clobbers it before the same call. Registers inherited from program startup can only hold three words
+  and no floating-point numbers; `main` can still prepare more arguments itself. A direct call or jump
+  (even a conditional one) from another function rules out that bound and a forced `int` for the first
+  argument, even when a named unit omits the caller. A word supplied through a wrapper survives a shorter
+  call on another path, even behind a changed argument. A register clobbered on the short path limits guesses,
   but cannot cancel a write for a different callback. In `unit` the short call has `UNDEFINED` where
   startup or a previous call supplied nothing. Every copy of one such input still has the same value.
-  Reading reports a possible omission after inference, so that the note cannot change a signature.
-  A saved copy of the callback address does not show that the argument register still holds it after
-  another call. `unit` also hands on
+  Reading follows untouched words through wrappers after inference,
+  so that an omission note cannot change a signature. A saved copy of the callback address does not
+  show that the argument register still holds it after another call. `unit` also hands on
   words at a call of a function of another file without a prototype, if there is no
   other call. Reading has a note for the latter, again only where the function does nothing else: in libssl, 15 of
   those 28 calls did lose an argument, but
