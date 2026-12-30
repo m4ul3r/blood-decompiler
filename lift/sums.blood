@@ -6,8 +6,9 @@
 namespace lift
 
 /// A sum of one fixed address, `at`, and what is only known when the program runs, in block `block`. `more` is what else is added.
-/// `access` is the address node if the block loads or stores there, else `ir.NONE`. `is_stored` counts stores in any block.
-pub struct Sum { priv block: u32, pub at: u64, priv more: i64, priv parts: Vec<(u32, i64)>, priv addresses: u64, priv access: u32, priv is_stored: bool }
+/// `access` is the address node if the block loads or stores there, else `ir.NONE`. `bytes` covers its widest use
+/// in this block. `is_stored` counts stores in any block.
+pub struct Sum { priv block: u32, pub at: u64, priv more: i64, priv parts: Vec<(u32, i64)>, priv addresses: u64, pub access: u32, priv bytes: u64 = 0, priv is_stored: bool }
 
 /// No index is taken for larger than this, in either direction.
 priv const MOST_INDEX: i64 = 0x1_0000_0000
@@ -46,6 +47,59 @@ pub fn Sum.range(s: Sum, f: ir.Func) -> Option<(i64, i64)> {
 
 /// The address `distance` bytes from the one that `s` counts from.
 pub fn Sum.place(s: Sum, f: ir.Func, distance: i64) -> u64 { s.at.wrapping_add(distance.to_u64()) & ir.mask(f.word) }
+
+/// Project a checked interval through the casts that make the index.
+/// Only walk from the index back to the exact checked value: a check of
+/// the low byte cannot bound a signed halfword of the same input.
+priv fn cast_interval(f: ir.Func, id: u32, checked: u32, low: i64, high: i64, depth: u64) -> Option<(i64, i64)> {
+    if f.resolve(id) == checked { return .Some((low, high)) }
+    let n = f.node(id)
+    if depth == 0 || !(n.op is .Sext | .Zext | .Trunc) { return .None }
+    let (a, b) = cast_interval(f, n.a, checked, low, high, depth - 1)?
+    let bits = if n.op == .Trunc { n.bits } else { f.node(n.a).bits }
+    let first = if n.op == .Zext { (a.to_u64() & ir.mask(bits)).to_i64() } else { ir.signed(a.to_u64(), bits) }
+    let last = if n.op == .Zext { (b.to_u64() & ir.mask(bits)).to_i64() } else { ir.signed(b.to_u64(), bits) }
+    if last < first || last.wrapping_sub(first) != high - low { return .None }
+    .Some((first, last))
+}
+
+/// The jump-table search can look through cuts on either side of a
+/// comparison. To rule out an object the guard must instead check
+/// every bit that reaches the address.
+priv fn checked_index(f: ir.Func, block: u32, index: u32) -> Option<(i64, i64)> {
+    for (cond, holds) in f.known_at(block) {
+        let c = f.node(cond)
+        if c.op != .Ult { continue }
+        let (value, limit) = if holds { (c.a, c.b) } else { (c.b, c.a) }
+        let .Some(k) = f.as_const(limit) else { continue }
+        let count = if holds { k } else { k.wrapping_add(1) }
+        if count == 0 || count > MOST_ENTRIES { continue }
+        let n = f.node(value)
+        let (source, bias) = if n.op == .Add && f.as_const(n.b) is .Some(add) { (n.a, add) } else { (value, 0u64) }
+        let low = ir.signed((0u64).wrapping_sub(bias), n.bits)
+        let high = ir.signed((count - 1).wrapping_sub(bias), n.bits)
+        if low < -MOST_INDEX || high > MOST_INDEX || high < low { continue }
+        if cast_interval(f, index, f.resolve(source), low, high, 8) is .Some(pair) { return .Some(pair) }
+    }
+    .None
+}
+
+/// The first and last bytes of a guarded indexed access. Reject a
+/// wrap before masking the endpoints, including an entire address turn.
+pub fn Sum.touched(s: Sum, f: ir.Func) -> Option<(u64, u64)> {
+    if s.bytes == 0 || s.parts.len() != 1 { return .None }
+    let (id, scale) = s.parts[0]
+    let (a, b) = checked_index(f, s.block, id)?
+    if a < -MOST_INDEX || b > MOST_INDEX { return .None }
+    let low = s.more.wrapping_add((if scale < 0 { b } else { a }) * scale)
+    let high = s.more.wrapping_add((if scale < 0 { a } else { b }) * scale)
+    let limit = ir.mask(f.word)
+    if low > high || s.at > limit || (low < 0 && (0u64).wrapping_sub(low.to_u64()) > s.at) { return .None }
+    if high > 0 && high.to_u64() > limit - s.at { return .None }
+    let last = s.place(f, high)
+    if s.bytes - 1 > limit - last { return .None }
+    .Some((s.place(f, low), last + (s.bytes - 1)))
+}
 
 /// The least that `s` adds, also if nothing limits it above.
 pub fn Sum.least(s: Sum, f: ir.Func) -> Option<i64> {
@@ -163,10 +217,16 @@ pub fn sums_in(f: ir.Func, live: Vec<bool>, base: ir.Op, leads: Vec<bool>, mut k
     if !(for i in 0..leads.len() { if leads[i] && (f.nodes[i].op == .Add || f.nodes[i].op == .Sub) { break true } } else { false }) { return out }
     let seen: Set<(u32, u32)> = Set.new()
     let reachable = f.reachable()
-    let used: Set<(u32, u32)> = Set.new()
+    let used: Map<(u32, u32), u64> = Map.new()
     let stored: Set<u32> = Set.new()
     let work: Vec<(u32, u32)> = []
-    for (block, addr, _) in places_used(f, live) { let id = f.resolve(addr); if leads[id] && used.insert((block, id)) { work.push((block, id)) } }
+    for (block, addr, bytes) in places_used(f, live) {
+        let id = f.resolve(addr)
+        if !leads[id] { continue }
+        let previous = used.get_cloned((block, id))
+        if previous.is_none() { work.push((block, id)) }
+        if previous.is_none() || bytes > (previous ?? 0) { used.insert((block, id), bytes) }
+    }
     for b in 0..f.blocks.len() {
         if !reachable[b] { continue }
         let block = b.to_u32()
@@ -189,7 +249,8 @@ pub fn sums_in(f: ir.Func, live: Vec<bool>, base: ir.Op, leads: Vec<bool>, mut k
         let n = f.nodes[id]
         if n.op == base { let _ = kept.insert(n.imm); continue }
         if n.op != .Add && n.op != .Sub { for a in f.operands(id) { work.push((block, a)) }; continue }
-        let s = Sum { block, at: 0, more: 0, parts: [], addresses: 0, access: if used.contains((block, id)) { id } else { ir.NONE }, is_stored: stored.contains(id) }
+        let bytes = used.get_cloned((block, id))
+        let s = Sum { block, at: 0, more: 0, parts: [], addresses: 0, access: if bytes.is_some() { id } else { ir.NONE }, bytes: bytes ?? 0, is_stored: stored.contains(id) }
         s.add(f, base, id, 1, 8)
         for (part, _) in s.parts { work.push((block, part)) }
         if s.addresses != 1 { continue }
