@@ -87,66 +87,85 @@ priv fn index_function(mut db: bsqlite.Database, im: elf.Image, fun: elf.Functio
     if replace_graph { add_graph(mut groups, pc, packed, code, refs) }
 }
 
-priv fn prior_projections(mut db: bsqlite.Database, plan: Invalidation) -> Map<u64, Vec<u8>> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// What `projection_stamp` said about the functions at `entries` that have rows.
+priv fn prior_stamps(mut db: bsqlite.Database, entries: [u64]) -> Map<u64, Vec<u8>> needs { std.sys.Fs } fails { bsqlite.Error } {
     let old: Map<u64, Vec<u8>> = Map.new()
-    if plan.all {
-        let _ = db.exec("DELETE FROM functions; DELETE FROM diagnostics")?
-        for table in GROUP_TABLES { let _ = db.exec("DELETE FROM $table")? }
-        return old
-    }
-    if plan.local_only && !plan.recheck_all {
-        for pc in plan.affected.items_view() {
-            let row = db.query_params("SELECT stamp FROM functions WHERE entry=?", [index_key(pc)])?
-            if row.is_empty() { continue }
-            let .Some(stamp) = row.rows[0].vals[0].as_blob() else { fail bsqlite.Error.Corrupt }
+    let st = db.prepare("SELECT stamp FROM functions WHERE entry=?")?
+    defer finish_rows(move st, mut db)?
+    for pc in entries {
+        st.bind(1, index_key(pc))?
+        if st.step(mut db)? == .Row {
+            let cell = st.column(0)?
+            let .Some(stamp) = cell.as_blob() else { fail bsqlite.Error.Corrupt }
             old.insert(pc, stamp.to_vec())
         }
-        return old
-    }
-    let rows = db.query("SELECT entry,stamp FROM functions")?
-    for row in rows.rows {
-        let pc = index_pc(row, 0)?
-        if !recheck(plan, pc) { continue }
-        let .Some(stamp) = row.vals[1].as_blob() else { fail bsqlite.Error.Corrupt }
-        old.insert(pc, stamp.to_vec())
+        st.reset(mut db)?
     }
     old
 }
 
-/// New indirect targets and caller demand can connect components that the old
-/// index considered independent. Close over both graphs before retaining rows.
-priv fn extend_plan(mut plan: Invalidation, w: lift.World, functions: [elf.Function]) {
-    if plan.all || plan.local_only { return }
-    for fun in functions {
-        let pc = fun.addr
-        let .Some(done) = w.finished.get_view(pc) else { continue }
-        for to in done.lifted.callees { connect_dependency(mut plan, pc, to) }
-        for to in done.lifted.imports { connect_dependency(mut plan, pc, to) }
-        for to in done.lifted.survey.callees { connect_dependency(mut plan, pc, to) }
-        for to in done.lifted.models { connect_dependency(mut plan, pc, to) }
-        for to in done.lifted.open_jumps { connect_dependency(mut plan, pc, to) }
-        for to in done.place_callees { connect_dependency(mut plan, pc, to) }
-        if done.lifted.passes_on is .Some(pass) {
-            connect_dependency(mut plan, pc, pass.next)
-            connect_dependency(mut plan, pc, pass.to)
-        }
-        for to in done.lifted.relied_on.items_view() { connect_dependency(mut plan, pc, to) }
-        for call in done.lifted.f.calls {
-            if call.node != ir.NONE && call.callee is .Direct(to) {
-                connect_dependency(mut plan, pc, to)
-                let model = w.stands_for(to)
-                let code = w.code_behind(to)
-                if model != to { connect_dependency(mut plan, pc, model) }
-                if code != to && code != model { connect_dependency(mut plan, pc, code) }
-            }
-        }
+/// What the rows of a function were made from. As long as both still hold, so do the rows.
+@derive(bind.Pack)
+priv struct RowBasis { described: emit.Basis, printed: emit.Basis }
+
+priv fn prior_bases(mut db: bsqlite.Database) -> Map<u64, RowBasis> needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let out: Map<u64, RowBasis> = Map.new()
+    let rows = db.query("SELECT page,body FROM bases")?
+    for group in move std.tasks.par_map_dynamic(rows.rows.view_of(), 4, { row => try bases_in(row) }) {
+        let bases = move group?
+        for (owner, basis) in move bases { out.insert(owner, basis) }
     }
-    invalidate_closure(mut plan)
+    out
 }
 
-priv fn index_world(file: str, move bytes: Vec<u8>, move debug: Option<Vec<u8>>, edits: [Edit], trouble: Trouble) -> lift.World needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+priv fn bases_in(row: bsqlite.OutRow) -> Vec<(u64, RowBasis)> fails { bsqlite.Error } {
+    let out: Vec<(u64, RowBasis)> = []
+    for (owner, said) in open_group(row.vals[1], db_number(row, 0)?.to_u64())? { out.push((owner, unpack_record<RowBasis>(said)?)) }
+    out
+}
+
+/// What the rows of a function show besides the program and what is known about it: decisions about it, and the evidence that its
+/// callers have.
+priv struct Given { edits: Vec<Edit> = [], reasons: Vec<Reason> = [] }
+
+priv fn Given.bytes(g: Given) -> Vec<u8> {
+    let raw: buf<u8> = std.buf.new()
+    for e in g.edits { bind.Pack.pack((e.kind.clone(), e.key.clone(), e.value.clone()), mut raw) }
+    bind.Pack.pack(g.reasons, mut raw)
+    bind.derive.vec_from_buf(move raw)
+}
+
+/// Whether the rows with this basis would come out the same again.
+priv fn RowBasis.holds(b: RowBasis, w: lift.World, hints: emit.Prototypes, given: Given) -> bool {
+    hints.seen_at(w, b.described.looks, given.bytes()) == b.described.seen && hints.seen_at(w, b.printed.looks, []) == b.printed.seen
+}
+
+/// Everything in the rows of `fun` that does not come from the printer, and what that is based on.
+priv fn describe(w: lift.World, hints: emit.Prototypes, fun: elf.Function, given: Given) -> (Projection, Option<emit.Basis>) needs { lift.Progress } {
+    let pc = fun.addr
+    let _ = hints.looks(w)
+    lift.Progress.begin(pc)
+    let graph = index_graph(w, fun)
+    let why = explain_function(w, fun, graph, given.edits)
+    for reason in given.reasons { why.reasons.push(reason.clone()) }
+    // The printer gets the body itself, so this has to be a look at all of it.
+    if w.finished.get_view(pc) is .Some(done) { graph.problems.append_cloned(done.lifted.problems) }
+    lift.Progress.end(pc)
+    let basis = hints.basis(w, hints.looks(w), given.bytes())
+    (Projection { graph, why }, basis)
+}
+
+/// What the calls in `fun` show about other functions. Nobody asks where this has looked.
+priv fn calls_of(w: lift.World, fun: elf.Function) -> Vec<(u64, Reason)> needs { lift.Progress } {
+    lift.Progress.begin(fun.addr)
+    let out = explain_calls(w, fun)
+    lift.Progress.end(fun.addr)
+    out
+}
+
+priv fn index_world(file: str, move bytes: Vec<u8>, move debug: Option<Vec<u8>>, edits: [Edit], trouble: Trouble, cache: Option<AnalysisCache>) -> lift.World needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
     apply_patches(mut bytes, edits)?
-    let (im, external) = load(file, move bytes, .Automatic, .None, move debug)?
+    let (im, external) = load(file, move bytes, .Automatic, cache, move debug)?
     apply_project_facts(mut im, edits)?
     let w = lift.World.new(move im)
     w.reserve(emit.reserved_names())
@@ -159,16 +178,19 @@ priv fn index_world(file: str, move bytes: Vec<u8>, move debug: Option<Vec<u8>>,
     w
 }
 
-priv fn fill_index(mut db: bsqlite.Database, move w: lift.World, edits: [Edit], generation: i64, scope: Option<[u8; 32]>, reset: bool, previous_guard: str) -> (u64, str) needs { std.sys.Fs, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error } {
+/// Analyzes the whole program and brings all rows up to date. Those of a function whose basis still holds stay as they are.
+/// Without `scope`, or if that is not `prior`, which this returned the last time, there are none.
+priv fn fill_index(mut db: bsqlite.Database, move w: lift.World, edits: [Edit], generation: i64, scope: Option<[u8; 32]>, reset: bool, prior: str) -> (u64, str) needs { std.sys.Fs, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error } {
     let functions = [f.clone() for f in w.image.functions if !f.is_part]
     let roots = [f.addr for f in functions]
     w.image.transfers = []
-    let plan = index_changes(mut db, edits, reset, w.debug.user_signatures)?
+    let base = ""
     if scope is .Some(key) {
-        let studies = prior_studies(mut db, w, roots, key, plan.all)?
+        let (studies, ids) = prior_studies(mut db, mut w, key, reset)?
         w.learn_indexed(roots, mut studies)
         w.finish_indexed(functions, false, mut studies)
-        store_studies(mut db, mut studies, generation)?
+        if studies.is_on { base = std.enc.hex_32(studies.base) }
+        store_studies(mut db, mut studies, ids, generation)?
     } else {
         w.learn_watched(roots, [])
         w.finish_all_watched(functions, false)
@@ -177,77 +199,68 @@ priv fn fill_index(mut db: bsqlite.Database, move w: lift.World, edits: [Edit], 
     w.find_quiet()
     if w.convention.style == .Aapcs32 { w.infer_aggregates() }
     let hints = emit.prototypes(mut w)
-    let guard = projection_guard(w)
-    if !plan.all && (guard.is_empty() || guard != previous_guard) { plan.recheck_all = true }
-    else { extend_plan(mut plan, w, functions) }
-    let previous = prior_projections(mut db, plan)?
-    if plan.all { index_directory(mut db, w.image)? }
-    let at: Map<u64, Vec<Edit>> = Map.new()
-    for e in edits {
-        if e.kind == "rename" || e.kind == "variable" || e.kind == "signature" || e.kind == "boundary" { at.push_entry(e.addr, e.clone()) }
-    }
-    // Caller witnesses belong to the callee. Gather them before packing any
-    // owner's evidence, regardless of function order or recursion.
-    let incoming: Map<u64, Vec<Reason>> = Map.new()
     let count = functions.len()
+    let is_new = reset || base.is_empty() || base != prior
+    if is_new {
+        let _ = db.exec("DELETE FROM functions; DELETE FROM diagnostics")?
+        for table in GROUP_TABLES { let _ = db.exec("DELETE FROM $table")? }
+        index_directory(mut db, w.image)?
+    }
     for fun in functions {
         let pc = fun.addr
         if w.convention.style == .Cdecl && w.signature(pc) is .Some(sig) && sig.registers != 0 && !w.failed.contains(pc) { w.printed.insert(pc) }
-        if plan.local_only && !plan.recheck_all {
-            // The body of an unedited caller still contributes evidence to the
-            // edited entry. No other target's evidence is being republished.
-            if !(w.finished.get_view(pc) is .Some(done) && (done.lifted.f.calls.any { call =>
-                call.callee is .Direct(to) && plan.affected.contains(to)
-            })) { continue }
-        } else if !recheck(plan, pc) { continue }
-        lift.Progress.begin(pc)
-        for (to, reason) in move explain_calls(w, fun) {
-            if recheck(plan, to) { incoming.push_entry(to, move reason) }
-        }
-        lift.Progress.end(pc)
     }
+    let given: Vec<Given> = []
+    let place: Map<u64, u64> = Map.new()
+    for f in functions { place.insert(f.addr, given.len()); given.push(Given {}) }
+    for e in edits {
+        if (e.kind == "rename" || e.kind == "variable" || e.kind == "signature" || e.kind == "boundary") && place.get_cloned(e.addr) is .Some(k) { given[k].edits.push(e.clone()) }
+    }
+    // Caller witnesses belong to the callee. Gather them before packing any owner's evidence, regardless of function order or recursion.
+    for told in move std.tasks.par_map_dynamic(functions.view_of(), 16, { f => calls_of(w, f) }) {
+        for (to, reason) in move told { if place.get_cloned(to) is .Some(k) { given[k].reasons.push(reason) } }
+    }
+    if !base.is_empty() { watch.start(mut hints, w.room()); watch.listen(mut w, true); watch.listen(mut hints, true) }
+    let bases = if is_new { Map.new() } else { prior_bases(mut db)? }
     let groups = IndexGroups {}
-    // Capture each graph before print_all takes its lifted body. A bounded
-    // batch lets us compare all facts, including printer diagnostics, before
-    // doing any compression or changing that function's rows.
+    // Describe each function before print_all takes its body.
     for part in 0..(count + PART - 1) / PART {
         let end = std.num.min((part + 1) * PART, count)
-        let batch = functions.view_of()[part * PART..end]
-        let wanted: Vec<bool> = if plan.all || plan.recheck_all { [] } else { [plan.affected.contains(f.addr) for f in batch] }
-        let pending: Vec<(u64, Projection)> = Vec.with_capacity(if wanted.is_empty() { batch.len() } else { wanted.count { yes => yes } })
-        for i in 0..batch.len() {
-            if !wanted.is_empty() && !wanted[i] { continue }
-            let fun: view elf.Function = batch[i]
-            let pc = fun.addr
-            lift.Progress.begin(pc)
-            let graph = index_graph(w, fun)
-            let local = at.remove(pc) ?? []
-            let facts = explain_function(w, fun, graph, local)
-            if incoming.remove(pc) is .Some(reasons) { facts.reasons.append_move(move reasons) }
-            if w.finished.get_view(pc) is .Some(done) { graph.problems.append_cloned(done.lifted.problems) }
-            pending.push((i, Projection { graph, why: facts }))
-            lift.Progress.end(pc)
+        let start = part * PART
+        let batch = functions.view_of()[start..end]
+        let all = [k for k in 0..batch.len()]
+        let wanted: Vec<bool> = if is_new { Vec.filled(batch.len(), true) } else {
+            std.tasks.par_map_dynamic(all.view_of(), 8, { k => !(bases.get_view(batch[k].addr) is .Some(basis) && basis.holds(w, hints, given[start + k])) })
         }
+        let places = [k for k in all if wanted[k]]
+        let pending = std.tasks.par_map_dynamic(places.view_of(), 1, { k => describe(w, hints, batch[k], given[start + k]) })
         let outputs = print_all(mut w, batch, mut hints, emit.RecordSelection.all(), wanted)
+        let previous = if is_new { Map.new() } else { prior_stamps(mut db, [batch[k].addr for k in places])? }
         // print_all keeps input order, omitting entries without a body.
+        let i: u64 = 0
         let j: u64 = 0
-        for (i, rows) in move pending {
-            let pc = batch[i].addr
+        for (rows, described) in move pending {
+            let pc = batch[places[i]].addr
+            let basis: Option<RowBasis> = .None
             if j < outputs.len() && outputs[j].addr == pc {
                 rows.header = std.mem.take(mut outputs[j].header)
                 rows.layouts = std.mem.take(mut outputs[j].layouts)
                 rows.graph.problems.append_move(std.mem.take(mut outputs[j].problems))
+                if move described is .Some(first) && std.mem.take(mut outputs[j].basis) is .Some(second) { basis = .Some(RowBasis { described: first, printed: second }) }
                 j += 1
             }
             lift.Progress.begin(pc)
-            index_function(mut db, w.image, batch[i], move rows, generation, mut groups, previous)?
+            index_function(mut db, w.image, batch[places[i]], move rows, generation, mut groups, previous)?
+            if !is_new { let _ = groups.bases.gone.insert(pc); let _ = groups.bases.pages.insert(page_of(pc)) }
+            if basis is .Some(b) { say(mut groups.bases, page_of(pc), pc, wire(b)) }
             lift.Progress.end(pc)
+            i += 1
         }
         if j != outputs.len() { fail bsqlite.Error.Corrupt }
         write_batch(mut groups, mut db)?
     }
     finish_groups(mut groups, mut db)?
-    (count, move guard)
+    (count, move base)
 }
 
 /// Recheck the revision under a reader lease before making any output from
@@ -265,7 +278,7 @@ priv fn publish_index(mut db: bsqlite.Database, request: Options, state: Project
     let _ = db.exec("COMMIT")?
 }
 
-priv fn run_index(mut db: bsqlite.Database, request: Options, move input: ProjectInput, context: str, scope: Option<[u8; 32]>, mut out: std.bytes.Bytes, trouble: Trouble) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, Exit } {
+priv fn run_index(mut db: bsqlite.Database, request: Options, move input: ProjectInput, context: str, scope: Option<[u8; 32]>, mut out: std.bytes.Bytes, trouble: Trouble, cache: Option<AnalysisCache> = .None) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, Exit } {
     let _ = db.exec("BEGIN IMMEDIATE")?
     let version = project_version(mut db)?
     if version == 0 {
@@ -277,7 +290,7 @@ priv fn run_index(mut db: bsqlite.Database, request: Options, move input: Projec
     if old == 0 || request.action == "reanalyze" || db_text(run.rows[0], 0)? != context {
         if old < 0 || old == std.i64.MAX { fail bsqlite.Error.Corrupt }
         let prior = if run.is_empty() { "" } else { db_text(run.rows[0], 2)? }
-        let w = index_world(request.file, move input.bytes, move input.debug, input.state.edits, trouble)?
+        let w = index_world(request.file, move input.bytes, move input.debug, input.state.edits, trouble, cache)?
         let (count, guard) = fill_index(mut db, move w, input.state.edits, old + 1, scope, old == 0 || request.action == "reanalyze", prior)?
         publish_index(mut db, request, input.state, context, old + 1, count, guard)?
     }
@@ -321,12 +334,12 @@ priv fn read_index(path: str, context: str, request: Options, state: ProjectStat
 priv enum IndexUse { Answered, Damaged, Unavailable }
 
 /// Brings the index at `path` up to date and answers from it. The caller has the lock.
-priv fn refresh_index(path: str, request: Options, move input: ProjectInput, context: str, scope: [u8; 32], mut out: std.bytes.Bytes, trouble: Trouble) -> IndexUse needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { Exit } {
+priv fn refresh_index(path: str, request: Options, move input: ProjectInput, context: str, scope: [u8; 32], mut out: std.bytes.Bytes, trouble: Trouble, cache: Option<AnalysisCache>) -> IndexUse needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { Exit } {
     let start = out.len()
     try {
         let db = bsqlite.Database.open_rw(path)?
         defer bsqlite.Database.close(move db)
-        run_index(mut db, request, move input, context, .Some(scope), mut out, trouble)?
+        run_index(mut db, request, move input, context, .Some(scope), mut out, trouble, cache)?
         IndexUse.Answered
     } catch {
         Exit { code } => fail Exit { code }
@@ -349,6 +362,8 @@ priv fn saved_index_command(request: Options, mut out: std.bytes.Bytes, trouble:
     hash.update("index:$INDEX_VERSION:whole:readable")
     let path = std.path.join(cache.dir, "${std.enc.hex_32(hash.finish())}.index")
     let scope = hash
+    // Where functions start does not depend on any choice but a patch.
+    let known: Option<AnalysisCache> = if input.state.edits.any({ e => e.kind == "patch" }) { .None } else { .Some(AnalysisCache { dir: cache.dir.clone(), image: scope.finish() }) }
     for edit in input.state.edits {
         if is_annotation(edit.kind) { continue }
         hash_choice(mut hash, edit)
@@ -358,7 +373,7 @@ priv fn saved_index_command(request: Options, mut out: std.bytes.Bytes, trouble:
     if request.action != "reanalyze" && cached_index(path, context, request, input.state, mut out)? { return .Answered }
     let .Ok(lock) = try std.sys.Fs.lock_path(path) else { return .Unavailable }
     defer std.sys.Fs.Lock.release(move lock)
-    let how = refresh_index(path, request, move input, context, scope.finish(), mut out, trouble)?
+    let how = refresh_index(path, request, move input, context, scope.finish(), mut out, trouble, known)?
     if how == .Damaged { for suffix in ["", "-journal", "-wal", "-shm"] { let _ = (try std.sys.Fs.remove("$path$suffix")).ok() } }
     how
 }

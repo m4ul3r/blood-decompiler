@@ -1,103 +1,35 @@
-/// These are inputs to an incremental run, not final projections. A leaf's
-/// final ABI may change on a caller edit even when its first study is reused.
+/// Studies stay in the index as long as there is space for them. See `lift.StudyCache` for when one can be used again.
 namespace bloodcomp
 
-/// How many recorded runs to keep, for undo, redo and local edits after them. They share most of what their
-/// studies left, so another one takes little more than its list of steps.
-priv const MOST_RUNS: u64 = 8
-
-priv fn take_blob(mut row: bsqlite.OutRow, column: u64) -> Vec<u8> {
-    let body = std.mem.replace(mut row.vals[column], bsqlite.OwnedVal.Null)
-    if move body is .Blob(bytes) { bytes } else { [] }
+/// The number of each pack belongs to its place in `lift.StudyCache.used`.
+priv fn prior_studies(mut db: bsqlite.Database, mut w: lift.World, scope: [u8; 32], reset: bool) -> (lift.StudyCache, Vec<i64>) needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let studies = lift.StudyCache.new(mut w, scope)
+    let ids: Vec<i64> = []
+    if reset { let _ = db.exec("DELETE FROM studies")?; return (studies, ids) }
+    let packs: Vec<Vec<u8>> = []
+    let rows = db.query("SELECT id,body FROM studies ORDER BY id")?
+    for row in mut rows.rows {
+        ids.push(db_number(row, 0)?)
+        let .Blob(body) = std.mem.replace(mut row.vals[1], bsqlite.OwnedVal.Null) else { fail bsqlite.Error.Corrupt }
+        packs.push(body)
+    }
+    studies.open(packs)
+    (studies, ids)
 }
 
-/// What a row of `studies` has, and how long each part is.
-priv fn pack_contents(row: bsqlite.OutRow, column: u64) -> Vec<(lift.Fingerprint, u64)> fails { bsqlite.Error } {
-    let .Some(contents) = row.vals[column].as_blob() else { fail bsqlite.Error.Corrupt }
-    unpack_record(contents)?
-}
-
-priv fn read_studies(mut db: bsqlite.Database, mut studies: lift.StudyCache) needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
-    let run = db.query_params("SELECT steps FROM study_runs WHERE context=?", [bsqlite.OwnedVal.blob(studies.key)])?
-    if run.is_empty() {
-        // A new run can refer to what others have.
-        let packs = db.query("SELECT contents FROM studies")?
-        for row in packs.rows { for (print, size) in pack_contents(row, 0)? { studies.stored.insert(print, size) } }
-        return
+/// Adds the new ones. Once all of them are too many, those go that nobody has needed for the longest time.
+priv fn store_studies(mut db: bsqlite.Database, mut studies: lift.StudyCache, ids: [i64], generation: i64) needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    for k in 0..ids.len() {
+        if studies.used[k] { let _ = db.exec_params("UPDATE studies SET used=? WHERE id=?", [bsqlite.OwnedVal.Int(generation), .Int(ids[k])])? }
     }
-    let bodies: Map<lift.Fingerprint, Vec<u8>> = Map.new()
-    let packs = db.query("SELECT contents,bodies FROM studies")?
-    for row in packs.rows {
-        let .Some(pack) = row.vals[1].as_blob() else { fail bsqlite.Error.Corrupt }
-        let at: u64 = 0
-        for (print, size) in pack_contents(row, 0)? {
-            if size > pack.len() - at { fail bsqlite.Error.Corrupt }
-            bodies.insert(print, pack[at..at + size].to_vec())
-            at += size
-        }
+    for pack in studies.close() {
+        let _ = db.exec_params("INSERT INTO studies VALUES (NULL,?,?,?)", [bsqlite.OwnedVal.Int(generation), .Int(pack.size.to_i64()), .blob(pack.body)])?
     }
-    if !studies.load(take_blob(mut run.rows[0], 0), bodies) { fail bsqlite.Error.Corrupt }
-}
-
-priv fn prior_studies(mut db: bsqlite.Database, w: lift.World, roots: Vec<u64>, scope: [u8; 32], reset: bool) -> lift.StudyCache needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
-    let studies = lift.StudyCache.new(w, roots, scope)
-    if reset {
-        let _ = db.exec("DELETE FROM first_studies; DELETE FROM study_runs; DELETE FROM studies")?
-        return studies
-    }
-    let first = db.query("SELECT body FROM first_studies")?
-    if !first.is_empty() { studies.saved_first = take_blob(mut first.rows[0], 0) }
-    try { read_studies(mut db, mut studies)? } catch {
-        // One damaged study can belong to several runs. Record all of them again
-        // instead of letting a new one refer to it.
-        bsqlite.Error.Corrupt => {
-            studies.stored = Map.new()
-            let _ = db.exec("DELETE FROM study_runs; DELETE FROM studies")?
-        }
-        _ => ?
-    }
-    studies
-}
-
-priv fn store_studies(mut db: bsqlite.Database, mut studies: lift.StudyCache, generation: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    if studies.take_first() is .Some(body) { let _ = db.exec_params("INSERT OR REPLACE INTO first_studies VALUES (1,?)", [bsqlite.OwnedVal.blob(body)])? }
-    if studies.take_run() is .Some(run) {
-        if !run.contents.is_empty() {
-            let _ = db.exec_params("INSERT INTO studies VALUES (NULL,?,?)", [bsqlite.OwnedVal.blob(wire(run.contents)), .Blob(run.bodies)])?
-        }
-        let _ = db.exec_params("INSERT OR REPLACE INTO study_runs VALUES (?,?,?)", [bsqlite.OwnedVal.blob(studies.key), .Int(generation), .Blob(run.steps)])?
-        forget_runs(mut db, 2 * studies.limit)?
-    } else {
-        // The next edit is likely to come back to this one.
-        let _ = db.exec_params("UPDATE study_runs SET generation=? WHERE context=?", [bsqlite.OwnedVal.Int(generation), .blob(studies.key)])?
-    }
-}
-
-/// Keeps the runs that were used last, as long as all packs that they refer to fit in `limit` bytes. A pack stays
-/// as long as one of them needs something in it.
-priv fn forget_runs(mut db: bsqlite.Database, limit: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let packs: Map<lift.Fingerprint, u64> = Map.new()
-    let sizes: Vec<u64> = []
-    let rows = db.query("SELECT id,contents FROM studies ORDER BY id")?
-    for row in rows.rows {
-        let total: u64 = 0
-        for (print, size) in pack_contents(row, 1)? { packs.insert(print, sizes.len()); total += size }
-        sizes.push(total)
-    }
-    let is_used: Vec<bool> = Vec.filled(sizes.len(), false)
     let total: u64 = 0
-    let count: u64 = 0
-    let runs = db.query("SELECT generation,steps FROM study_runs ORDER BY generation DESC")?
-    for row in runs.rows {
-        let .Some(steps) = row.vals[1].as_blob() else { fail bsqlite.Error.Corrupt }
-        let more: Vec<u64> = []
-        for print in lift.prints_of(steps) { if packs.get_cloned(print) is .Some(k) && !is_used[k] && !more.contains(k) { more.push(k); total += sizes[k] } }
-        if count > 0 && (count == MOST_RUNS || total > limit) {
-            let _ = db.exec_params("DELETE FROM study_runs WHERE generation<=?", [bsqlite.OwnedVal.Int(db_number(row, 0)?)])?
-            break
-        }
-        for k in more { is_used[k] = true }
-        count += 1
+    let rows = db.query("SELECT id,used,size FROM studies ORDER BY used DESC,id DESC")?
+    for row in rows.rows {
+        total += db_number(row, 2)?.to_u64()
+        if db_number(row, 1)? == generation || total <= 2 * studies.limit { continue }
+        let _ = db.exec_params("DELETE FROM studies WHERE id=?", [bsqlite.OwnedVal.Int(db_number(row, 0)?)])?
     }
-    for k in 0..is_used.len() { if !is_used[k] { let _ = db.exec_params("DELETE FROM studies WHERE id=?", [bsqlite.OwnedVal.Int(db_number(rows.rows[k], 0)?)])? } }
 }
