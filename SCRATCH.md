@@ -1261,9 +1261,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the lower half alone wants a `float`, also if the upper one stays where the next call may look.
 - `xor eax,eax` before the return can be `return 0`, but compilers also clear the registers that were in use if they are
   asked to (`-fzero-call-used-regs=used`). Next to a number that a call left, nothing in the function tells the two apart.
-  Next to a value that is there for nothing but the return, a jump to a function that never returns says nothing about
-  the result. Otherwise, it is a way out like any other (`World.candidate`). It also shows that the other
-  one has that result as well, as far as C is concerned: `return luaL_error(...)` next to `return 0` (`World.dead_returns`).
+  In `unit`, a proven non-returning tail call ends that path without contributing result registers. Reading does
+  the same for a word that a call supplies across a branch if it comes from a calculation or reaches a shared
+  return (`World.keeps_call_word`). A lone comparison of a loaded word can just be a check. Otherwise a jump
+  beside a dedicated result can still show the C return type of the callee: `return luaL_error(...)` next to
+  `return 0` (`World.dead_returns`).
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `lift/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
