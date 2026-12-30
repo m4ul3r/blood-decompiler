@@ -1039,7 +1039,7 @@ pub fn print(w: lift.World, move ready: Prepared, known: Map<u64, Global>, hints
     }
     let ints: u64 = 0
     for k in signature.params { if !k.is_float() { ints += 1 } }
-    p.name_variables(tree, slots, params, ints, signature.params.len() - ints)
+    p.name_variables(w, tree, slots, params, ints, signature.params.len() - ints)
     let result = hints.result(fun.addr, convention.word, result_type(signature, convention))
     // A void function already returns at its closing brace. Early exits
     // inside conditionals and loops remain explicit.
@@ -1162,7 +1162,260 @@ priv fn Printer.is_beside(p: Printer, params: Vec<u64>, k: u64, variable: u64) -
     true
 }
 
-priv fn Printer.name_variables(mut p: Printer, tree: Vec<Tree>, slots: Vec<lift.Slot>, params: Vec<u64>, ints: u64, floats: u64) {
+/// Roles describe the value at a particular fixed operand, not the type
+/// of the register, the spelling of a user function, or a variadic tail.
+@derive(Copy, Eq)
+priv enum ApiRole { None, Fd, Buffer, Bytes, Written, Format, Stream, ItemSize, Items, Transferred, Conflict }
+
+/// A prototype lookup uses the bare symbol. For a name suggestion a
+/// different version namespace is contrary evidence, even at equal arity.
+priv fn libc_version(version: str) -> bool {
+    if !version.starts_with("GLIBC_") { return false }
+    let digit = false
+    let dot = false
+    for i in 6..version.len() {
+        let c = version.byte(i)
+        if c == '.' && digit { dot = true; digit = false }
+        else if c >= '0' && c <= '9' { digit = true }
+        else { return false }
+    }
+    digit && dot
+}
+
+/// Don't take the library table's expectation as evidence for an operand
+/// the caller didn't supply, including on one arm of a join.
+priv fn complete_operands(f: ir.Func, call: ir.Call, s: abi.Signature) -> bool {
+    let work: Vec<u32> = []
+    let words: u64 = 0
+    let numbers: u64 = 0
+    for kind in s.params {
+        if kind.is_float() {
+            if numbers >= call.floats.len() { return false }
+            work.push(call.floats[numbers])
+            numbers += 1
+        } else {
+            if words >= call.args.len() { return false }
+            work.push(call.args[words])
+            words += 1
+        }
+    }
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let id = f.resolve(raw)
+        let n = f.nodes[id]
+        if n.op == .Undef || n.op == .Unknown { return false }
+        if (n.op == .Phi || n.op.is_pure()) && seen.insert(id) { work.append_move(f.operands(id)) }
+    }
+    true
+}
+
+priv fn imported_api(w: lift.World, f: ir.Func, call: ir.Call, s: abi.Signature) -> Option<view str> {
+    let .Direct(to) = call.callee else { return .None }
+    let external = w.image.extern_at(to)?
+    if !external.is_function || external.is_weak || external.like != 0 || external.resolver != 0 { return .None }
+    if external.name.contains("@") || w.image.relocations.version_conflicts.contains(external.name) { return .None }
+    if w.image.relocations.versions.get_view(to) is .Some(binding) {
+        if !w.image.is_linux || binding.0 != external.name || !libc_version(binding.1) { return .None }
+    }
+    if !complete_operands(f, call, s) { return .None }
+    .Some(external.name)
+}
+
+priv fn argument_role(name: str, s: abi.Signature, k: u64) -> ApiRole {
+    let pos = word_position(s, k)
+    if pos >= s.params.len() { return .None }
+    if s.format.to_u64() == pos + 1 && s.params[pos] == .Text && !s.scans { return .Format }
+    match name {
+        "write" => match pos { 0 => .Fd, 1 => .Buffer, 2 => .Bytes, _ => .None }
+        "fwrite" | "fwrite_unlocked" => match pos { 0 => .Buffer, 1 => .ItemSize, 2 => .Items, 3 => .Stream, _ => .None }
+        "fputs" | "fputs_unlocked" if pos == 1 => .Stream
+        "fflush" | "fflush_unlocked" if pos == 0 => .Stream
+        "malloc" if pos == 0 => .Bytes
+        "realloc" if pos == 1 => .Bytes
+        _ => .None
+    }
+}
+
+priv fn result_role(name: str) -> ApiRole {
+    match name {
+        "write" => .Written
+        "fwrite" | "fwrite_unlocked" => .Transferred
+        _ => .None
+    }
+}
+
+priv fn ApiRole.label(role: ApiRole) -> str {
+    match role {
+        .Fd => "fd", .Buffer => "buf", .Bytes => "nbytes", .Written => "written"
+        .Format => "format", .Stream => "stream", .ItemSize => "itemsize", .Items => "nitems", .Transferred => "items"
+        .None | .Conflict => ""
+    }
+}
+
+/// No vote goes through an offset or a computation of a new size.
+priv fn Printer.vote_for(p: Printer, mut votes: Map<u32, ApiRole>, value: u32, role: ApiRole) {
+    if role == .None { return }
+    let id = p.f.resolve(value)
+    while !p.plan.is_named(id) {
+        let n = p.f.nodes[id]
+        if (n.op != .Zext && n.op != .Sext) || p.f.node(n.a).bits < 32 { return }
+        id = p.f.resolve(n.a)
+    }
+    let v = p.plan.variable[id]
+    if v == ir.NONE || !p.names[v].is_empty() { return }
+    let old = votes.get_cloned(v) ?? role
+    votes.insert(v, if old == role { role } else { .Conflict })
+}
+
+priv fn agrees_with_call(w: lift.World, f: ir.Func, call: ir.Call, id: u32, role: ApiRole) -> bool {
+    let .Direct(to) = call.callee else { return false }
+    let .Some(s) = w.table_signature(to) else { return false }
+    let .Some(name) = imported_api(w, f, call, s) else { return false }
+    let seen = false
+    for k in 0..call.args.len() {
+        if f.resolve(call.args[k]) != id { continue }
+        seen = true
+        if role == .Format && name == "strlen" && k == 0 { continue }
+        if argument_role(name, s, k) != role { return false }
+    }
+    seen
+}
+
+priv fn source_role(name: str, role: ApiRole) -> bool {
+    match role {
+        .Format => name == "gettext" || name == "dcgettext" || name == "dgettext"
+        .Stream => name == "fopen" || name == "fopen64" || name == "fdopen"
+        .Fd => name == "open" || name == "open64" || name == "fileno" || name == "dup"
+        .Bytes => name == "strlen"
+        .Buffer => name == "malloc" || name == "realloc"
+        _ => result_role(name) == role
+    }
+}
+
+/// Returning a count on just one path does not make the other return
+/// values counts. Don't send a vote through the choice in either direction.
+priv fn returned_choice(f: ir.Func, users: Vec<Vec<u32>>, start: u32) -> bool {
+    let id = start
+    for _ in 0..f.nodes.len() {
+        if users[id].len() != 1 { return false }
+        let next = users[id][0]
+        if next == ir.NONE {
+            for b in f.blocks {
+                if b.end is .Return { value, .. } && value != ir.NONE && f.resolve(value) == id { return true }
+            }
+            return false
+        }
+        if f.nodes[next].op != .Phi && f.nodes[next].op != .Select { return false }
+        id = next
+    }
+    false
+}
+
+/// Check every definition of the final variable, including both sides of
+/// a join. The incoming variables need not get the name of the join.
+priv fn Printer.agrees(p: Printer, w: lift.World, v: u32, role: ApiRole, users: Vec<Vec<u32>>) -> bool {
+    let f: view ir.Func = p.f
+    let pointer = role == .Format || role == .Stream || role == .Buffer
+    let result = role == .Written || role == .Transferred
+    let t = p.types[v]
+    if (pointer && t.bits != f.word) || (!pointer && (!t.is_integer() || t.bits < 32)) { return false }
+    let work = p.plan.variables[v].members.clone()
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let id = f.resolve(raw)
+        if !seen.insert(id) { continue }
+        let n = f.nodes[id]
+        match n.op {
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Select => { work.push(n.b); work.push(n.c) }
+            .Zext | .Sext if f.node(n.a).bits >= 32 => work.push(n.a)
+            .Trunc if result && n.bits >= 32 => work.push(n.a)
+            .Load if !result && f.as_fixed(n.a).is_some() => ()
+            .Input | .Address | .Const if !result => ()
+            .Call => {
+                let .Direct(to) = f.calls[n.imm].callee else { return false }
+                let .Some(s) = w.table_signature(to) else { return false }
+                let .Some(name) = imported_api(w, f, f.calls[n.imm], s) else { return false }
+                if !source_role(name, role) { return false }
+            }
+            .Add | .Sub | .Mul if role == .Bytes => ()
+            _ => return false
+        }
+        for u in users[id] {
+            if u == ir.NONE {
+                if pointer { return false }
+                continue
+            }
+            let user = f.nodes[u]
+            match user.op {
+                .Call => if !agrees_with_call(w, f, f.calls[user.imm], id, role) { return false }
+                .Phi | .Select => {
+                    if p.plan.is_named(u) && p.plan.variable[u] == v { continue }
+                    if !result || !returned_choice(f, users, u) { return false }
+                }
+                .Eq | .Ne | .Slt | .Sle | .Ult | .Ule => ()
+                .Zext | .Sext if n.bits >= 32 => work.push(u)
+                // A signed count can be returned as int, but the low word
+                // could also escape or be reused as a descriptor.
+                .Trunc if result && user.bits >= 32 => work.push(u)
+                .Add | .Sub if result || role == .Bytes => ()
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
+/// Role words and their decimal suffixes contain only letters and digits.
+/// Punctuation could not normalize to one; a symbol version can disappear.
+priv fn claims_role(symbol: str, label: str) -> bool {
+    symbol.starts_with(label) && (symbol.len() == label.len() || symbol.byte(label.len()) == '@')
+}
+
+priv fn role_taken(w: lift.World, pc: u64, label: str) -> bool {
+    if w.debug.functions.get_view(pc) is .Some(source) && source.params.any({ a => a.name == label }) { return true }
+    for s in w.image.symbols { if claims_role(s.name, label) { return true } }
+    for e in w.image.relocations.externs { if claims_role(e.name, label) { return true } }
+    for f in w.image.functions { if claims_role(f.name, label) { return true } }
+    for i in w.image.indirect { if claims_role(i.name, label) { return true } }
+    if w.image.thread_data is .Some(t) { for (_, _, name) in t.names { if claims_role(name, label) { return true } } }
+    for key in w.image.relocations.threads.keys_view() {
+        if w.image.relocations.threads.get_view(key) is .Some(slot) && claims_role(slot.name, label) { return true }
+    }
+    w.taken.contains(label)
+}
+
+priv fn Printer.api_names(p: Printer, w: lift.World) -> Map<u32, str> {
+    let names: Map<u32, str> = Map.new()
+    if p.mode != .Readable { return names }
+    let votes: Map<u32, ApiRole> = Map.new()
+    for c in p.f.calls {
+        if c.node == ir.NONE || !p.plan.live[c.node] { continue }
+        let .Direct(to) = c.callee else { continue }
+        let .Some(s) = w.table_signature(to) else { continue }
+        let .Some(name) = imported_api(w, p.f, c, s) else { continue }
+        p.vote_for(mut votes, c.node, result_role(name))
+        for k in 0..std.num.min(c.args.len(), s.params.len()) {
+            p.vote_for(mut votes, c.args[k], argument_role(name, s, k))
+        }
+    }
+    if votes.is_empty() { return names }
+    let users = p.f.users(p.f.live())
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..p.names.len() {
+        let v = i.to_u32()
+        let .Some(role) = votes.get_cloned(v) else { continue }
+        if role == .Conflict || !p.agrees(w, v, role, users) { continue }
+        let base = role.label()
+        let count = (counts.get_cloned(base) ?? 0) + 1
+        let name = if count == 1 { base.clone() } else { "$base$count" }
+        counts.insert(move base, count)
+        if !role_taken(w, p.f.blocks[0].addr, name) && !p.names.contains(name) { names.insert(v, move name) }
+    }
+    names
+}
+
+priv fn Printer.name_variables(mut p: Printer, w: lift.World, tree: Vec<Tree>, slots: Vec<lift.Slot>, params: Vec<u64>, ints: u64, floats: u64) {
     let count = p.plan.variables.len()
     p.used = Vec.filled(count, false)
     for _ in 0..count { p.names.push("") }
@@ -1212,10 +1465,11 @@ priv fn Printer.name_variables(mut p: Printer, tree: Vec<Tree>, slots: Vec<lift.
     if !p.mode.is_exact() { p.name_locals(slots) }
     let used: Vec<u64> = Vec.filled(6, 0)
     name_counters(tree, 0, mut p.names, mut used)
+    let roles = p.api_names(w)
     let next: u64 = 1
     for v in 0..count {
         if p.names[v].len() > 0 { continue }
-        p.names[v] = "v$next"
+        p.names[v] = roles.get_cloned(v.to_u32()) ?? "v$next"
         next += 1
     }
 }
