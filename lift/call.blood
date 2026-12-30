@@ -1982,7 +1982,7 @@ priv fn certain_uses(f: ir.Func, users: Vec<Vec<u32>>) -> Vec<bool> {
 /// The first call on one side of a branch, through an untyped field.
 /// Another predecessor or a write before the call would break the link
 /// between the test, the loaded field and the argument setup.
-priv fn callback_arm(w: World, f: ir.Func, block: u32) -> Option<(u64, ir.Place)> {
+priv fn callback_arm(w: World, f: ir.Func, block: u32, before_trim: bool) -> Option<(u64, ir.Place)> {
     if f.blocks[block].preds.len() != 1 { return .None }
     for stmt in f.blocks[block].stmts {
         if stmt is .Load(_) { continue }
@@ -1990,7 +1990,11 @@ priv fn callback_arm(w: World, f: ir.Func, block: u32) -> Option<(u64, ir.Place)
         let index = f.node(id).imm
         let call: view ir.Call = f.calls[index]
         let .Pointer(target) = call.callee else { return .None }
-        if call.args.is_empty() || call.sets & 1 == 0 || call.vectors.is_some() || !call.floats.is_empty() || !call.on_stack.is_empty() { return .None }
+        if call.args.is_empty() || call.sets & 1 == 0 || call.vectors.is_some() || !call.on_stack.is_empty() { return .None }
+        // Before trimming, a call on one incoming path can leave speculative
+        // vector phis. They don't establish a floating-point prefix.
+        if before_trim { if call.certain_floats != 0 { return .None } }
+        else if !call.floats.is_empty() { return .None }
         if f.node(target).op != .Load || f.node(target).bits != w.convention.word || w.starts_with(f, call.callee).is_some() { return .None }
         let field = f.place_of(target)
         if field.base is .Value(_) { return .Some((index, field)) }
@@ -2000,9 +2004,9 @@ priv fn callback_arm(w: World, f: ir.Func, block: u32) -> Option<(u64, ir.Place)
 }
 
 /// The same payload in the first register on one arm and after a context pointer on the other.
-priv fn callback_sides(w: World, f: ir.Func, yes: u32, no: u32) -> Option<(u64, u64)> {
-    let (a, field) = callback_arm(w, f, yes)?
-    let (b, other) = callback_arm(w, f, no)?
+priv fn callback_sides(w: World, f: ir.Func, yes: u32, no: u32, before_trim: bool = false) -> Option<(u64, u64)> {
+    let (a, field) = callback_arm(w, f, yes, before_trim)?
+    let (b, other) = callback_arm(w, f, no, before_trim)?
     if field != other { return .None }
     let first = f.calls[b].args.len() >= 2 && f.resolve(f.calls[a].args[0]) == f.resolve(f.calls[b].args[1])
     let second = f.calls[a].args.len() >= 2 && f.resolve(f.calls[b].args[0]) == f.resolve(f.calls[a].args[1])
@@ -2020,12 +2024,16 @@ priv fn callback_sides(w: World, f: ir.Func, yes: u32, no: u32) -> Option<(u64, 
 priv fn plain_arm_controls(w: World, l: Lifter, t: Touches) -> u32 {
     let f: view ir.Func = l.f
     let call: view ir.Call = f.calls[t.call]
-    if call.args.len() != 1 || call.held_words.is_empty() || call.target_word != ir.NONE || !(call.callee is .Pointer(_)) { return 0 }
+    if call.args.is_empty() || call.certain > 1 || call.target_word != ir.NONE || !(call.callee is .Pointer(_)) { return 0 }
     let preds: view Vec<u32> = f.blocks[t.block].preds
     if preds.len() != 1 { return 0 }
     let .Branch { yes, no, .. } = f.blocks[preds[0]].end else { return 0 }
-    let .Some((plain, extra)) = callback_sides(w, f, yes, no) else { return 0 }
+    let .Some((plain, extra)) = callback_sides(w, f, yes, no, true) else { return 0 }
     if plain != t.call { return 0 }
+    // Use the same first gap as trim_guesses. A phi with one clobbered
+    // input can leave all the words in args, without a separate snapshot.
+    if call.args.len() > 1 && w.is_defined(f, call.args[1], !w.convention.is_high(1)) { return 0 }
+    let words: view Vec<u32> = if call.held_words.is_empty() { call.args } else { call.held_words }
     let controls = l.ends[preds[0]].tested
     let payload = f.resolve(call.args[0])
     let object = f.place_of(f.calls[extra].args[0]).base
@@ -2036,8 +2044,8 @@ priv fn plain_arm_controls(w: World, l: Lifter, t: Touches) -> u32 {
             let sum = f.node(cursor)
             if sum.op != .Add || f.resolve(sum.a) != payload || f.as_const(sum.b).is_none() { continue }
             if f.node(limit).op != .Load || f.place_of(limit).base != object { continue }
-            for k in 1..call.held_words.len() {
-                if f.resolve(call.held_words[k]) == f.resolve(cursor) { controls |= 1u32 << w.convention.ints[k] }
+            for k in 1..words.len() {
+                if f.resolve(words[k]) == f.resolve(cursor) { controls |= 1u32 << w.convention.ints[k] }
             }
         }
     }
@@ -2343,6 +2351,21 @@ priv fn callback_prefix(w: World, f: ir.Func, call: ir.Call, kept: u64, gap: u64
     .None
 }
 
+/// A fresh write beyond an unresolved join can advance `certain` during
+/// collection. It proves the write, not that an earlier register survived on
+/// all paths. In reading modes leave that suffix to `callback_prefix` for a
+/// note, before another call through the same pointer can inherit the guess.
+priv fn joined_prefix(w: World, f: ir.Func, call: ir.Call) -> u64 {
+    if call.certain < 2 || call.certain > call.written || !(call.callee is .Pointer(_)) { return call.certain }
+    for k in 0..call.certain - 1 {
+        if call.sets & (1u64 << k) != 0 || f.node(call.args[k]).op != .Phi { continue }
+        if w.is_defined(f, call.args[k], !w.convention.is_high(k)) { continue }
+        if w.starts_with(f, call.callee).is_some() || w.shape_of(f, call.callee).is_some() { break }
+        return k
+    }
+    call.certain
+}
+
 /// Decides which guessed arguments to keep.
 ///
 /// Missing one would make the output wrong, while an extra one does no harm to the call. So
@@ -2371,6 +2394,9 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
     // Do this before liveness, so a spare register never becomes a parameter.
     for i in 0..f.calls.len() {
         if f.calls[i].args.len() < 2 || !f.calls[i].on_stack.is_empty() { continue }
+        if !w.mode.is_exact() && hands_on_held(w.convention) {
+            f.calls[i].certain = joined_prefix(w, f, f.calls[i])
+        }
         let .Direct(to) = f.calls[i].callee else { continue }
         let .Some(s) = w.signature(to) else { continue }
         // An incoming edge can prepare an otherwise unused position before
