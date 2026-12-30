@@ -3,50 +3,165 @@
 namespace elf
 
 priv const SHT_VERNEED: u32 = 0x6fff_fffe
+priv const DT_VERNEEDNUM: u64 = 0x6fff_ffff
+priv const DT_SYMENT: u64 = 11
+
+/// Section data is useful for symbol spellings even when it isn't what
+/// the loader will use. Only trust a table covered by one file mapping.
+priv fn loaded_table(bytes: [u8], elf: binfmt.Elf64File, addr: u64, offset: u64, size: u64) -> bool {
+    if size == 0 || addr > std.u64.MAX - size { return false }
+    let found = false
+    for p in elf.phdrs {
+        if p.p_type != binfmt.PT_LOAD || addr + size <= p.p_vaddr || addr >= p.p_vaddr.saturating_add(p.p_memsz) { continue }
+        if found || !is_loaded(bytes, p) || p.p_filesz > p.p_memsz || addr < p.p_vaddr || size > p.p_filesz { return false }
+        let within = addr - p.p_vaddr
+        if within > p.p_filesz - size || p.p_offset + within != offset { return false }
+        found = true
+    }
+    found
+}
+
+priv struct Requirements {
+    needed: Set<u64> = Set.new()
+    count: u64 = 0
+}
+
+/// Reject missing and duplicate authorities. In particular, two DSOs
+/// can request the very same version spelling under different indices.
+priv fn loader_requirements(bytes: [u8], elf: binfmt.Elf64File) -> Option<Requirements> {
+    let output = Requirements {}
+    let tags: Map<u64, u64> = Map.new()
+    let size: u64 = if is_narrow(bytes) { 4 } else { 8 }
+    let terminated = false
+    for p in elf.phdrs {
+        if p.p_type != binfmt.PT_DYNAMIC { continue }
+        if terminated || p.p_filesz % (2 * size) != 0 || p.p_filesz > p.p_memsz || !loaded_table(bytes, elf, p.p_vaddr, p.p_offset, p.p_filesz) { return .None }
+        for k in 0..p.p_filesz / (2 * size) {
+            let at = p.p_offset + k * 2 * size
+            let tag = load_word(bytes, at, size)
+            if tag == 0 { terminated = true; break }
+            let value = load_word(bytes, at + size, size)
+            if tag == DT_NEEDED { output.needed.insert(value); continue }
+            if tags.contains(tag) { return .None }
+            tags.insert(tag, value)
+        }
+        if !terminated { return .None }
+    }
+    output.count = tags.get_cloned(DT_VERNEEDNUM)?
+    if output.count == 0 || output.needed.is_empty() { return .None }
+    let symbols = tags.get_cloned(DT_SYMTAB)?
+    let strings = tags.get_cloned(DT_STRTAB)?
+    let row = tags.get_cloned(DT_SYMENT)?
+    if row != (if size == 4 { 16 } else { 24 }) { return .None }
+    let seen: Set<u32> = Set.new()
+    for table in elf.shdrs {
+        if table.sh_flags & SHF_ALLOC == 0 { continue }
+        let kind = table.sh_type
+        if kind != SHT_VERSIONS && kind != SHT_VERNEED && kind != SHT_REL && kind != SHT_RELA { continue }
+        let other = elf.shdrs.get_view(table.sh_link.to_u64())?
+        if !loaded_table(bytes, elf, table.sh_addr, table.sh_offset, table.sh_size) || other.sh_flags & SHF_ALLOC == 0 { return .None }
+        if kind == SHT_VERNEED {
+            if !seen.insert(kind) || table.sh_addr != tags.get_cloned(DT_VERNEED)? || other.sh_type != SHT_STRTAB || other.sh_addr != strings { return .None }
+            if other.sh_size != tags.get_cloned(DT_STRSZ)? || !loaded_table(bytes, elf, strings, other.sh_offset, other.sh_size) { return .None }
+            // The reconstructed headers of sectionless files have no sh_info.
+            if elf.ehdr.e_shoff != 0 && table.sh_info.to_u64() != output.count { return .None }
+            continue
+        }
+        if other.sh_type != SHT_DYNSYM || other.sh_addr != symbols || other.sh_entsize != row || other.sh_size % row != 0 { return .None }
+        if !loaded_table(bytes, elf, symbols, other.sh_offset, other.sh_size) { return .None }
+        if kind == SHT_VERSIONS {
+            if !seen.insert(kind) || table.sh_addr != tags.get_cloned(DT_VERSYM)? || table.sh_entsize != 2 || table.sh_size != other.sh_size / row * 2 { return .None }
+        } else {
+            let (tag, length, width) = if kind == SHT_REL { (DT_REL, DT_RELSZ, 2 * size) } else { (DT_RELA, DT_RELASZ, 3 * size) }
+            if table.sh_entsize != width || table.sh_size % width != 0 { return .None }
+            if tags.get_cloned(DT_JMPREL) == .Some(table.sh_addr) {
+                if tags.get_cloned(DT_PLTREL)? != tag || tags.get_cloned(DT_PLTRELSZ)? != table.sh_size { return .None }
+            } else if tags.get_cloned(tag)? != table.sh_addr || tags.get_cloned(length)? != table.sh_size { return .None }
+        }
+    }
+    if !seen.contains(SHT_VERSIONS) || !seen.contains(SHT_VERNEED) { return .None }
+    .Some(output)
+}
+
+/// The ELF lookup hash stored with a version requirement.
+priv fn version_hash(name: [u8]) -> u64 {
+    let value: u64 = 0
+    for byte in name {
+        value = (value << 4) + byte.to_u64()
+        value = (value & 0x0fff_ffff) ^ ((value & 0xf000_0000) >> 24)
+    }
+    value
+}
 
 pub struct ImportVersions {
     /// By the index of the symbol table.
     priv numbers: Map<u32, binfmt.Shdr> = Map.new()
-    /// By the index of its string table and the version number.
-    priv names: Map<(u32, u16), str> = Map.new()
+    /// Name and requested provider evidence, by string table and version number.
+    priv names: Map<(u32, u16), (str, bool)> = Map.new()
+    priv reliable: bool = false
 }
 
 priv fn import_versions(bytes: [u8], elf: binfmt.Elf64File) -> ImportVersions {
     let versions = ImportVersions {}
+    let source: Option<Requirements> = if elf.shdrs.any({ s => s.sh_type == SHT_VERNEED }) { loader_requirements(bytes, elf) } else { .None }
+    versions.reliable = source.is_some()
     for s in elf.shdrs {
         if s.sh_link.to_u64() >= elf.shdrs.len() { continue }
-        if s.sh_type == SHT_VERSIONS { versions.numbers.insert(s.sh_link, s) }
-        if s.sh_type != SHT_VERNEED || !fits(bytes, s.sh_offset, s.sh_size) { continue }
+        if s.sh_type == SHT_VERSIONS {
+            if versions.numbers.contains(s.sh_link) || s.sh_flags & SHF_ALLOC == 0 { versions.reliable = false }
+            versions.numbers.insert(s.sh_link, s)
+        }
+        if s.sh_type != SHT_VERNEED { continue }
+        if !fits(bytes, s.sh_offset, s.sh_size) { versions.reliable = false; continue }
         let strings = elf.shdrs[s.sh_link]
-        if !fits(bytes, strings.sh_offset, strings.sh_size) { continue }
+        if !fits(bytes, strings.sh_offset, strings.sh_size) { versions.reliable = false; continue }
+        if s.sh_flags & SHF_ALLOC == 0 { versions.reliable = false }
         // Each library has its own chain of requirements. Never follow an offset into the next library.
         let at = s.sh_offset
         let end = at + s.sh_size
+        let libraries: u64 = 0
         while end - at >= 16 {
+            libraries += 1
             let next = wide(bytes, at + 12)
-            if next != 0 && (next < 16 || next > end - at) { break }
+            if next != 0 && (next < 16 || next > end - at) { versions.reliable = false; break }
+            if next != 0 && end - at - next < 16 { versions.reliable = false }
             let limit = if next == 0 { end } else { at + next }
+            let file = wide(bytes, at + 4)
+            let libc = source is .Some(req) && req.needed.contains(file) && file < strings.sh_size
+                && bytes[strings.sh_offset + file..strings.sh_offset + strings.sh_size].starts_with(b"libc.so.6\0")
             let offset = wide(bytes, at + 8)
             if half(bytes, at) == 1 && offset >= 16 && offset <= limit - at {
                 let aux = at + offset
-                for _ in 0..half(bytes, at + 2) {
-                    if limit - aux < 16 { break }
+                let count = half(bytes, at + 2)
+                if count == 0 { versions.reliable = false }
+                for i in 0..count {
+                    if limit - aux < 16 { versions.reliable = false; break }
                     let number = half(bytes, aux + 6) & 0x7fff
                     let start = wide(bytes, aux + 8)
                     if number > 1 && start < strings.sh_size {
                         let from = strings.sh_offset + start
                         let stop = strings.sh_offset + strings.sh_size
                         let zero = std.bytes.find_byte(bytes, from, stop, 0)
-                        if zero > from && zero < stop { versions.names.insert((s.sh_link, number), std.text.from_utf8_lossy(bytes[from..zero])) }
-                    }
+                        if zero > from && zero < stop {
+                            let key = (s.sh_link, number)
+                            if versions.names.contains(key) { versions.reliable = false }
+                            let known = libc && half(bytes, aux + 4) == 0 && half(bytes, aux + 6) == number && wide(bytes, aux) == version_hash(bytes[from..zero])
+                            versions.names.insert(key, (std.text.from_utf8_lossy(bytes[from..zero]), known))
+                        } else { versions.reliable = false }
+                    } else { versions.reliable = false }
                     let step = wide(bytes, aux + 12)
-                    if step < 16 || step > limit - aux { break }
+                    if i + 1 == count && step != 0 { versions.reliable = false }
+                    if step < 16 || step > limit - aux {
+                        if i + 1 != count { versions.reliable = false }
+                        break
+                    }
                     aux += step
                 }
-            }
+            } else { versions.reliable = false }
             if next == 0 { break }
             at = limit
         }
+        if source is .Some(req) && libraries != req.count { versions.reliable = false }
     }
     versions
 }
@@ -54,9 +169,15 @@ priv fn import_versions(bytes: [u8], elf: binfmt.Elf64File) -> ImportVersions {
 /// Zero and one have no version name. A damaged reference must not look like either of them
 /// or merge with a different request. The emitter reports a name it cannot put in `.symver`.
 pub fn ImportVersions.requested(v: ImportVersions, bytes: [u8], symbols: u32, strings: u32, index: u64) -> str {
-    let .Some(table) = v.numbers.get_view(symbols) else { return "" }
-    if index >= table_rows(bytes, table, 2) { return "?symbol_$index" }
-    let number = half(bytes, table.sh_offset + index * 2) & 0x7fff
-    if number <= 1 { return "" }
-    v.names.get_cloned((strings, number)) ?? "?$number"
+    version_requirement(v, bytes, symbols, strings, index).0
+}
+
+priv fn version_requirement(v: ImportVersions, bytes: [u8], symbols: u32, strings: u32, index: u64) -> (str, bool) {
+    let .Some(table) = v.numbers.get_view(symbols) else { return ("", false) }
+    if index >= table_rows(bytes, table, 2) { return ("?symbol_$index", false) }
+    let raw = half(bytes, table.sh_offset + index * 2)
+    let number = raw & 0x7fff
+    if number <= 1 { return ("", false) }
+    let .Some(request) = v.names.get_view((strings, number)) else { return ("?$number", false) }
+    (request.0.clone(), request.1 && v.reliable && raw == number)
 }
