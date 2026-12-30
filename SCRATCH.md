@@ -653,8 +653,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   bound and a forced `int` for the first argument, even when a named unit omits the caller.
   A word supplied through a wrapper survives a shorter call on another path, even behind a changed
   argument or a register loaded with the callback address. This includes writes before a branch.
-  Testing a calculated word, either directly or through its flags, can leave it in place for the
-  callback. A register clobbered on the short path limits guesses,
+  Testing a calculated word, even after copying it, can leave it in place for the callback.
+  A guard can test an argument after a gap as well as after the target itself. A branch choosing
+  between a payload alone and a context with that payload explains the flag on the shorter arm.
+  A register clobbered on the short path limits guesses,
   but cannot cancel a write for a different callback. In `unit` the short call has `UNDEFINED` where
   startup or a previous call supplied nothing. Every copy of one such input still has the same value.
   Reading follows untouched words through wrappers after inference, so that an omission note cannot
