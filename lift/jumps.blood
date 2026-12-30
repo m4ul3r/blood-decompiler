@@ -9,6 +9,8 @@ pub struct Jumps {
     pub pointer_tails: Set<u64>
     /// Jumps that go to one of several known addresses, rather than through a table.
     pub label_jumps: Set<u64>
+    /// Label sets that depend on the absence of other writes to a local copy.
+    priv local_labels: Set<u64> = Set.new()
     /// The index of the first entry that was read from each jump's table.
     pub first_cases: Map<u64, u64>
     /// How often each jump table was read differently than before.
@@ -733,6 +735,108 @@ priv fn World.labels_of(w: World, f: ir.Func, target: u32, entry: u64) -> Vec<u6
     }
     out.sort()
     out
+}
+
+/// A bounded word index into a private array. Keep the actual load as
+/// the dispatch value: each fetch has its own index, even around a loop.
+priv fn ir.Func.local_row(f: ir.Func, target: u32) -> Option<ir.Place> {
+    let load = f.node(target)
+    if load.op != .Load || load.bits != f.word { return .None }
+    let sum = f.node(load.a)
+    if sum.op != .Add { return .None }
+    let (base, offset) = if f.node(sum.a).op == .Frame { (sum.a, sum.b) } else { (sum.b, sum.a) }
+    let stride = f.word.to_u64() / 8
+    let scaled = f.node(offset)
+    if f.node(base).op != .Frame || scaled.op != .Mul || !f.is_const(scaled.b, stride) { return .None }
+    let index = f.node(scaled.a)
+    if index.op == .Zext { index = f.node(index.a) }
+    if index.op != .And { return .None }
+    let mask = f.as_const(index.b)?
+    if mask == 0 || mask > 255 || mask & (mask + 1) != 0 { return .None }
+    let row = ir.Place { base: .Frame, offset: f.node(base).imm.to_i64(), size: (mask + 1) * stride }
+    if !row.is_below() || row.offset % stride.to_i64() != 0 { return .None }
+    .Some(row)
+}
+
+/// A common branch can join targets that were already fetched on the
+/// incoming edges. Keep that phi, not the first predecessor's index.
+priv fn ir.Func.fetched_row(f: ir.Func, target: u32, mut loads: Set<u32>) -> Option<ir.Place> {
+    let n = f.node(target)
+    if n.op != .Phi {
+        let row = f.local_row(target)?
+        loads.insert(target)
+        return .Some(row)
+    }
+    let row = Option<ir.Place>.None
+    for raw in f.phis[n.imm].args {
+        let id = f.resolve(raw)
+        let own = f.local_row(id)?
+        if row is .Some(other) && other != own { return .None }
+        loads.insert(id)
+        row = .Some(own)
+    }
+    row
+}
+
+/// A full copy in the single-entry prologue, not a search for nearby
+/// labels. Every covered byte must have exactly one definition, before
+/// the fetch. Recheck the whole graph as new cases become reachable.
+priv fn World.copied_labels(w: World, f: ir.Func, g: cfg.Graph, spans: Vec<Span>, target: u32) -> Vec<u64> {
+    let loads: Set<u32> = Set.new()
+    let .Some(row) = f.fetched_row(target, mut loads) else { return [] }
+    let .Some(owner) = w.image.function_at(g.entry) else { return [] }
+    if owner.addr != g.entry || owner.is_part || !f.consumed.is_empty() || !f.overwritten.is_empty() { return [] }
+    let .Jump(start) = f.blocks[0].end else { return [] }
+    if f.blocks[start].preds.len() != 1 || f.blocks[start].preds[0] != 0 { return [] }
+    let bytes = w.convention.bytes()
+    let entries: Vec<u64> = Vec.filled(row.size / bytes, NO_CODE)
+    let filled: u64 = 0
+    for b in 0..f.blocks.len() {
+        for stmt in f.blocks[b].stmts {
+            match stmt {
+                .Call(_) | .Asm(_) => return []
+                .Load(id) => {
+                    let at = f.resolve(id)
+                    if loads.remove(at) {
+                        if b == start.to_u64() && filled != entries.len() { return [] }
+                    } else if f.nodes[at].op == .Load {
+                        let a = f.node(f.nodes[at].a)
+                        if a.op == .Add && (f.node(a.a).op == .Frame || f.node(a.b).op == .Frame) && f.local_row(at).is_none() { return [] }
+                    }
+                }
+                .Store { addr, value } => {
+                    let p = f.place(addr, f.node(value).bits)
+                    // A pointer passed on entry cannot point into the new
+                    // frame. Accept a spill only with one proven source.
+                    if p.base is .Value(id) {
+                        let origin = f.node(f.spilled(id) ?? id)
+                        if origin.op == .Input && origin.bits == f.word && origin.imm != w.convention.stack_pointer.to_u64() { continue }
+                    }
+                    if p.base != .Frame { return [] }
+                    if f.overlap(row, p) == .Apart { continue }
+                    if b != start.to_u64() || p.size != bytes || p.offset % bytes.to_i64() != 0 { return [] }
+                    let k = (p.offset - row.offset).to_u64() / bytes
+                    if entries[k] != NO_CODE { return [] }
+                    let n = f.node(value)
+                    if n.bits != f.word { return [] }
+                    let to = match n.op {
+                        .Address => n.imm
+                        .Load if f.node(n.a).op == .Address => w.read_only(f.node(n.a).imm, f.word) ?? NO_CODE
+                        _ => return []
+                    }
+                    if to == NO_CODE || to == g.entry || !same_function(w, g.entry, to) || !w.starts_insn(to) || splits_insn(g, spans, to) { return [] }
+                    entries[k] = to
+                    filled += 1
+                }
+            }
+        }
+    }
+    if !loads.is_empty() || filled != entries.len() || hands_out(f, f.live(), BOTTOM) { return [] }
+    // The switch keys are the loaded addresses. Repeated destinations
+    // share a case, not an index: the array and all its reads stay intact.
+    let out: Vec<u64> = []
+    for to in entries { if !out.contains(to) { out.push(to) } }
+    if out.len() > 1 { out } else { [] }
 }
 
 /// Stands for the target of a case that cannot occur.
@@ -2108,6 +2212,28 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
         if j.lost_jumps.contains(jump) { continue }
         let known = if g.blocks[b - 1].exit is .Table(targets) { targets.clone() } else { [] }
         let targets: Vec<u64> = []
+        if j.local_labels.contains(jump) || (known.is_empty() && table.is_none() && !several.contains(b)) {
+            targets = w.copied_labels(f, g, spans, target)
+            if !targets.is_empty() && (known.is_empty() || known == targets) {
+                if known.is_empty() {
+                    j.local_labels.insert(jump)
+                    j.hints.tables.insert(jump, targets)
+                    j.use_single(jump, .None, false, true)
+                    learned = true
+                }
+                continue
+            }
+            // An arm reached only through the tentative table may write
+            // an entry. Withdrawing that edge hides the write again.
+            if j.local_labels.remove(jump) {
+                j.hints.tables.remove(jump)
+                j.use_single(jump, .None, false, false)
+                j.lost_jumps.insert(jump)
+                is_misled = true
+                learned = true
+                continue
+            }
+        }
         // Whether the first of the cases has another number than in the last round.
         let is_shifted = false
         let first_case = Option<u64>.None
