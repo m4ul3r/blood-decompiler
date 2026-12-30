@@ -1,0 +1,184 @@
+namespace elf
+
+/// Make the call and its fixed target visible independently of the
+/// assembler's choice of padding or argument registers.
+priv fn fixed_transfer(setup: [u8], cleanup: [u8], body: [u8], mode: lift.OutputMode) -> lift.World needs { std.tasks.Tasks } {
+    let code = std.bytes.Bytes.new()
+    code.push_bytes(setup)
+    code.push_byte(0xe8)
+    code.push_u32_le((0x40 - code.len() - 4).to_u32())
+    code.push_bytes(cleanup)
+    code.push_byte(0xc3)
+    while code.len() < 0x40 { code.push_byte(0x90) }
+    code.push_bytes(body)
+    let w = lift.World.new(bare_program(.I386, code.view_of(), [0x1000, 0x1040]), mode)
+    w.learn([0x1000])
+    w.finish_all(w.image.functions.clone())
+    w
+}
+
+priv fn entry_word(lifted: lift.Lifted, raw: u32, offset: i64) -> bool {
+    let n = lifted.f.node(raw)
+    n.op == .Input && n.bits == 32 && n.imm >= lift.SLOTS.to_u64() && lifted.slots[n.imm - lift.SLOTS.to_u64()].offset == offset
+}
+
+test "i386 fixed copies retain the second word and do not claim the leaf reads it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for mode in [lift.OutputMode.Readable, .Unit, .Fragments] {
+            // Both pushes use [esp+8], hence SP+8 then SP+4.
+            let w = fixed_transfer(b"\xff\x74\x24\x08\xff\x74\x24\x08", b"\x83\xc4\x08", b"\x8b\x44\x24\x04\xc3", mode)
+            let .Some((caller, s)) = w.take_finished(0x1000) else { assert false; return }
+            assert s.params.len() == 2 && caller.f.calls[0].args.len() == 2
+            assert entry_word(caller, caller.f.calls[0].args[0], 4) && entry_word(caller, caller.f.calls[0].args[1], 8)
+            let .Some((leaf, t)) = w.take_finished(0x1040) else { assert false; return }
+            assert t.params.len() == 2 && t.ignored == 2 && w.signature(0x1040) == .Some(t)
+            assert w.describe(leaf, t.result).params.len() == 1
+        }
+    }
+}
+
+test "i386 fixed copies preserve a literal followed by the second argument" {
+    let w = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        fixed_transfer(b"\xff\x74\x24\x08\x6a\x01", b"\x83\xc4\x08", b"\xb8\x13\x00\x00\x00\xc3", .Readable)
+    }
+    let .Some((caller, s)) = w.take_finished(0x1000) else { assert false; return }
+    assert s.params.len() == 2 && caller.f.calls[0].args.len() == 2
+    assert caller.f.is_const(caller.f.calls[0].args[0], 1) && entry_word(caller, caller.f.calls[0].args[1], 8)
+    let .Some((_, t)) = w.take_finished(0x1040) else { assert false; return }
+    assert t.params.len() == 2 && t.ignored == 3
+}
+
+test "i386 fixed copies preserve the highest lane of adjacent loads" {
+    let w = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // mov eax,[esp+4]; push [eax+12], [eax+8], [eax+4], [eax]
+        fixed_transfer(b"\x8b\x44\x24\x04\xff\x70\x0c\xff\x70\x08\xff\x70\x04\xff\x30", b"\x83\xc4\x10", b"\x8b\x44\x24\x0c\xc3", .Readable)
+    }
+    let .Some((caller, s)) = w.take_finished(0x1000) else { assert false; return }
+    assert s.params.len() == 1 && caller.f.calls[0].args.len() == 4
+    for i in 1..4 { assert caller.f.follows(caller.f.calls[0].args[i - 1], caller.f.calls[0].args[i]) }
+    let .Some((_, t)) = w.take_finished(0x1040) else { assert false; return }
+    assert t.params.len() == 4 && t.ignored == 11
+}
+
+test "i386 fixed copies distinguish caller restores from pop cleanup" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let pushes: [u8] = b"\xff\x74\x24\x08\xff\x74\x24\x08"
+        let leaf: [u8] = b"\x8b\x44\x24\x04\xc3"
+        // Same two pushes: add esp,4; pop ecx; add eax,ecx
+        // keeps a2 across the call, whereas pop ecx; pop edx discards both.
+        for mode in [lift.OutputMode.Readable, .Unit, .Fragments] {
+            let w = fixed_transfer(pushes, b"\x83\xc4\x04\x59\x01\xc8", leaf, mode)
+            let .Some((caller, s)) = w.take_finished(0x1000) else { assert false; return }
+            assert s.params.len() == 2 && caller.f.calls[0].args.len() == 1
+            assert w.signature(0x1040) is .Some(t) && t.params.len() == 1
+            let other = fixed_transfer(pushes, b"\x59\x5a", leaf, mode)
+            let .Some((both, _)) = other.take_finished(0x1000) else { assert false; return }
+            assert both.f.calls[0].args.len() == 2 && entry_word(both, both.f.calls[0].args[1], 8)
+        }
+    }
+}
+
+test "i386 fixed copies track which bytes of a popped register are still live" {
+    // add esp,4; pop edx; write DL, DH, DX or EDX; add eax,edx
+    let cases: Vec<([u8], u64)> = [
+        (b"\x83\xc4\x04\x5a\xb2\x01\x01\xd0", 1),
+        (b"\x83\xc4\x04\x5a\xb6\x01\x01\xd0", 1),
+        (b"\x83\xc4\x04\x5a\x66\xba\x01\x00\x01\xd0", 1),
+        (b"\x83\xc4\x04\x5a\xba\x01\x00\x00\x00\x01\xd0", 2),
+        // Read only the overwritten byte.
+        (b"\x83\xc4\x04\x5a\xb2\x01\x0f\xb6\xd2\x01\xd0", 2)]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (cleanup, count) in cases {
+            let w = fixed_transfer(b"\xff\x74\x24\x08\xff\x74\x24\x08", cleanup, b"\x8b\x44\x24\x04\xc3", .Readable)
+            let .Some((caller, _)) = w.take_finished(0x1000) else { assert false; return }
+            assert caller.f.calls[0].args.len() == count
+            assert w.signature(0x1040) is .Some(t) && t.params.len() == count
+        }
+    }
+}
+
+test "i386 fixed copies do not fill a short store-based call from an earlier longer query" {
+    // The long caller pushes both parameters. The short one reserves
+    // twelve bytes but stores only its first parameter at [esp].
+    let code: [u8] = b"\x8b\x44\x24\x04\x83\xc0\x07\xc3\xff\x74\x24\x08\xff\x74\x24\x08\xe8\xeb\xff\xff\xff\x83\xc4\x08\xc3\x83\xec\x0c\x8b\x44\x24\x10\x89\x04\x24\xe8\xd8\xff\xff\xff\x83\xc4\x0c\xc3"
+    let starts: [u64] = [0x1000, 0x1008, 0x1019]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for reverse in [false, true] {
+            let w = lift.World.new(bare_program(.I386, code, starts))
+            for k in 1..3 {
+                let f = w.image.functions[if reverse { 3 - k } else { k }].clone()
+                w.learn([f.addr])
+                w.finish_all([f.clone()])
+                let .Some((caller, _)) = w.take_finished(f.addr) else { assert false; return }
+                let args: view Vec<u32> = caller.f.calls[0].args
+                assert args.len() == (if f.addr == 0x1019 { 1 } else { 2 }) && entry_word(caller, args[0], 4)
+            }
+        }
+    }
+}
+
+test "i386 fixed copies distinguish short and long callers in either query order" {
+    // Both sites call 1020, which reads only one word. 1000 pushes two;
+    // 1011 pushes one. The short site does not supply a zero.
+    let code: [u8] = b"\xff\x74\x24\x08\xff\x74\x24\x08\xe8\x13\x00\x00\x00\x83\xc4\x08\xc3\xff\x74\x24\x04\xe8\x06\x00\x00\x00\x83\xc4\x04\xc3\x90\x90\x8b\x44\x24\x04\xc3"
+    let starts: [u64] = [0x1000, 0x1011, 0x1020]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for reverse in [false, true] {
+            let w = lift.World.new(bare_program(.I386, code, starts))
+            for k in 0..3 {
+                let f = w.image.functions[if reverse { 2 - k } else { k }].clone()
+                w.learn([f.addr])
+                w.finish_all([f.clone()])
+                let .Some((caller, _)) = w.take_finished(f.addr) else { assert false; return }
+                if f.addr == 0x1020 { continue }
+                let args: view Vec<u32> = caller.f.calls[0].args
+                assert args.len() == (if f.addr == 0x1000 { 2 } else { 1 }) && entry_word(caller, args[0], 4)
+                if f.addr == 0x1000 { assert entry_word(caller, args[1], 8) }
+            }
+        }
+        // A joint declaration must work for both, and the excess is
+        // diagnosed at the longer transfer, not the shorter one.
+        let w = lift.World.new(bare_program(.I386, code, starts), .Unit)
+        w.learn(starts.to_vec())
+        w.finish_all(w.image.functions.clone())
+        let .Some((longer, _)) = w.take_finished(0x1000) else { assert false; return }
+        let .Some((shorter, _)) = w.take_finished(0x1011) else { assert false; return }
+        assert longer.f.calls[0].args.len() == 1 && shorter.f.calls[0].args.len() == 1
+        assert longer.problems.any { p => p.addr == 0x1008 } && shorter.problems.is_empty()
+        assert w.signature(0x1020) is .Some(s) && !s.open && s.params.len() == 1
+    }
+}
+
+test "i386 fixed copies leave repeated payloads to the callee's own reads" {
+    // mov eax,[esp+8]; push eax; push eax; push [esp+12].
+    // The repeated register alone cannot distinguish padding from (a,b,b).
+    let setup: [u8] = b"\x8b\x44\x24\x08\x50\x50\xff\x74\x24\x0c"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for mode in [lift.OutputMode.Readable, .Unit, .Fragments] {
+            let w = fixed_transfer(setup, b"\x83\xc4\x0c", b"\x8b\x44\x24\x04\xc3", mode)
+            let .Some((shorter, _)) = w.take_finished(0x1000) else { assert false; return }
+            assert shorter.f.calls[0].args.len() == 1 && shorter.problems.is_empty()
+            let other = fixed_transfer(setup, b"\x83\xc4\x0c", b"\x8b\x44\x24\x04\x03\x44\x24\x08\x03\x44\x24\x0c\xc3", mode)
+            let .Some((longer, _)) = other.take_finished(0x1000) else { assert false; return }
+            let args: view Vec<u32> = longer.f.calls[0].args
+            assert args.len() == 3 && entry_word(longer, args[0], 4)
+            assert entry_word(longer, args[1], 8) && entry_word(longer, args[2], 8)
+        }
+    }
+}
+
+test "i386 fixed copies do not count saves, reservations or repeated push padding" {
+    let cases: Vec<([u8], [u8])> = [
+        (b"\x53\xff\x74\x24\x08", b"\x83\xc4\x04\x5b"),
+        (b"\x83\xec\x0c\xff\x74\x24\x10", b"\x83\xc4\x10"),
+        (b"\x50\x50\xff\x74\x24\x0c", b"\x83\xc4\x0c"),
+        (b"\x31\xd2\x52\x52\xff\x74\x24\x0c", b"\x83\xc4\x0c")]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (setup, cleanup) in cases {
+            let w = fixed_transfer(setup, cleanup, b"\x8b\x44\x24\x04\xc3", .Readable)
+            let .Some((caller, s)) = w.take_finished(0x1000) else { assert false; return }
+            assert s.params.len() == 1 && w.signature(0x1040) is .Some(t) && t.params.len() == 1
+            assert caller.f.calls[0].args.len() == 1 && entry_word(caller, caller.f.calls[0].args[0], 4)
+        }
+    }
+}

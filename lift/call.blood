@@ -3,7 +3,7 @@ namespace lift
 
 /// How many words this block has put on the stack as arguments for the call at `addr`, which is made with the stack
 /// pointer at `sp`.
-priv fn Lifter.words_at(mut l: Lifter, w: World, addr: u64, sp: u32) -> u64 {
+priv fn Lifter.words_at(mut l: Lifter, w: World, addr: u64, sp: u32, mut copied: u64) -> u64 {
     let arrays: Set<u32> = Set.new()
     for a in l.arrays { arrays.insert(l.f.resolve(a)) }
     let .Some(start) = stack_place(l.convention, l.f, arrays, sp) else { return 0 }
@@ -24,6 +24,7 @@ priv fn Lifter.words_at(mut l: Lifter, w: World, addr: u64, sp: u32) -> u64 {
     let count: u64 = 0
     let computed: u64 = 0
     let last = ir.NONE
+    let fresh = c.style == .Cdecl && start < 0 && l.outgoing.is_found
     while count < MOST_ON_STACK && start + (count * c.bytes()).to_i64() < end {
         let at = start + (count * c.bytes()).to_i64()
         if !l.is_left_for(addr, at) {
@@ -31,7 +32,8 @@ priv fn Lifter.words_at(mut l: Lifter, w: World, addr: u64, sp: u32) -> u64 {
             count += 1
             continue
         }
-        let is_for_this = l.outgoing.written.contains((addr, at))
+        let written = l.outgoing.written.get_cloned((addr, at))
+        let is_for_this = written.is_some()
         if only_extended {
             let place = l.above(sp, count)
             if !l.outgoing.words.contains((l.block, at)) || !l.holds_extended(place) { break }
@@ -55,18 +57,41 @@ priv fn Lifter.words_at(mut l: Lifter, w: World, addr: u64, sp: u32) -> u64 {
             continue
         }
         // A copy has no other purpose, and a load here would look like one.
-        if l.is_filled(at) && !l.outgoing.words.contains((l.block, at)) { count += 1; computed += 1; continue }
+        if l.is_filled(at) && !l.outgoing.words.contains((l.block, at)) { fresh = false; count += 1; computed += 1; continue }
         if l.called_here && !l.rewritten.contains(at) { break }
         let place = l.above(sp, count)
         let value = l.load(place, c.word)
         // Saving a register for the caller looks the same.
         if l.is_unset(value) { break }
-        last = value
         let v = l.f.node(value)
+        if fresh {
+            // Count the physical copies separately from the width estimate.
+            // A gap, an old slot or a repeated alignment register ends the run.
+            // A load of an already named word can itself exclude that
+            // word from outgoing.words. The per-call write is essential.
+            fresh = at < 0 && written == .Some(4) && l.pushes.contains(at)
+                && !l.outgoing.carried.contains((l.block, at)) && !l.outgoing.doubtful.contains((l.block, at))
+                && !l.only_room.contains(at) && v.bits == 32 && v.op != .Unknown
+                && (!l.idle.contains(at) || l.refilled.contains(at)) && (last == ir.NONE || l.f.resolve(last) != l.f.resolve(value))
+            if fresh {
+                // An unpromoted load can just read back this very slot.
+                // Adjacent destinations say nothing about the sources.
+                if (v.op == .Input && l.put.get_cloned(at) == .Some(l.own_calls))
+                    || (v.op == .Load && last != ir.NONE && frame_offset(l.f, v.a) != .Some(at) && l.f.follows(last, value))
+                    || (count == 0 && !l.outgoing.written.contains((addr, at + 4))) {
+                    copied = count + 1
+                }
+            }
+        }
+        last = value
         if v.op != .Input { computed += 1 }
-        let size = l.outgoing.written.get_cloned((addr, at)) ?? (l.outgoing.words.get_cloned((l.block, at)) ?? 1)
+        let size = written ?? (l.outgoing.words.get_cloned((l.block, at)) ?? 1)
         count += c.stack_words(size * 8)
     }
+    // A shorter proved prefix followed by other outgoing values is not
+    // evidence of a shorter call. A single copied word can contradict a
+    // longer proposal, but must not start one on its own.
+    if copied != count { copied = 0 }
     if count != 1 || computed > 0 || (!l.pushes.contains(start) && l.fills_registers(w, last)) { return count }
     // Pushing whatever is in some register is a short way to align the stack. And without optimization, Clang stores a parameter that it
     // does not need in the same place as an argument.
@@ -106,6 +131,22 @@ pub fn Lifter.is_left_for(l: Lifter, addr: u64, at: i64) -> bool {
     // A word at the start of a variable allocation has no incoming
     // value. A store elsewhere, possibly after this call, is not enough.
     c.style == .Aapcs32 && (l.is_filled(at) || (at < 2 * BELOW_ARRAYS && !l.outgoing.words.contains((l.block, at))))
+}
+
+/// A caller can reserve space and store its arguments instead of
+/// pushing. Count only the fixed prefix it actually rewrote here:
+/// these stores can contradict a wider site, never extend the list.
+priv fn Lifter.stored_prefix(l: Lifter, addr: u64, sp: u32, named: u64) -> u64 {
+    let .Some(start) = frame_offset(l.f, sp) else { return 0 }
+    if start >= 0 || !l.outgoing.is_found || l.pushes.contains(start) { return 0 }
+    let count: u64 = 0
+    while count < std.num.max(named, 1) {
+        let at = start + 4 * count.to_i64()
+        if at >= 0 || l.outgoing.written.get_cloned((addr, at)) != .Some(4)
+            || l.outgoing.carried.contains((l.block, at)) || l.outgoing.doubtful.contains((l.block, at)) { break }
+        count += 1
+    }
+    if l.outgoing.written.contains((addr, start + 4 * count.to_i64())) { 0 } else { count }
 }
 
 /// Whether this block has put something at `at` for a call, on its own or as a part of a copy.
@@ -1914,6 +1955,79 @@ priv fn weak_callback_suffix(c: abi.Convention, f: ir.Func, certain: Vec<bool>, 
     used
 }
 
+/// A pop can just discard an argument. If its destination is read
+/// before it is overwritten, the push can instead have saved a value
+/// across the call. Such a site cannot establish a longer prototype.
+priv fn World.pops_live(w: World, code: [x86.Insn], start: u64, bytes: i64) -> bool {
+    let at: i64 = 0
+    for k in start..code.len() {
+        let name: view str = w.tables.name(code[k].name)
+        if name == "call" { break }
+        if name == "pop" {
+            let .Some(r) = i386_whole(code[k].operands[0]) else { return true }
+            if w.convention.is_preserved(r.to_u64()) { return true }
+            // One bit per byte of the popped value. A write to DL
+            // does not make the next read of EDX independent of it.
+            let live: u8 = 15
+            for j in k + 1..code.len() {
+                let later: view x86.Insn = code[j]
+                let next: view str = w.tables.name(later.name)
+                if next == "call" { break }
+                if next == "ret" { if r == x86.RAX { return true }; break }
+                let clears = (next == "xor" || next == "sub") && later.operands[0] == later.operands[1]
+                let killed: u8 = 0
+                for n in 0..later.count.to_u64() {
+                    match later.operands[n] {
+                        .Reg(o) if (o.class == .Gpr || o.class == .High) && o.num == r => {
+                            let mask: u8 = if o.class == .High { 2 } else if o.size == 1 { 1 } else if o.size == 2 { 3 } else { 15 }
+                            if !clears && live & mask != 0 && (n != 0 || next == "push" || x86.reads_first(next, later.count)) { return true }
+                            if n == 0 && !x86.keeps_first(next, later.count) && !next.starts_with("cmov") { killed = mask }
+                        }
+                        .Mem(m) if next != "nop" && (m.base == r || m.index == r) => return true
+                        _ => ()
+                    }
+                }
+                live &= ~killed
+                if live == 0 { break }
+            }
+        }
+        let .Some(delta) = stack_change_i386(w.tables, code[k]) else { break }
+        at += delta
+        if at >= bytes || at < 0 { break }
+    }
+    false
+}
+
+priv fn World.exclude_saves(w: World, mut f: ir.Func, g: cfg.Graph) {
+    if !(f.calls.any { c => c.copied_words > 1 }) { return }
+    for b in 0..g.blocks.len() {
+        let .Some(code) = g.blocks[b].x86_code() else { continue }
+        let k: u64 = 0
+        for stmt in f.blocks[b + 1].stmts {
+            let .Call(id) = stmt else { continue }
+            let index = f.node(id).imm
+            let count = f.calls[index].copied_words
+            if count < 2 { continue }
+            let addr = f.calls[index].addr
+            while k < code.len() && code[k].addr < addr { k += 1 }
+            if k < code.len() && code[k].addr == addr && w.pops_live(code, k + 1, count.to_i64() * 4) { f.calls[index].copied_words = 0 }
+        }
+    }
+}
+
+/// A fixed C declaration cannot represent two different, concrete
+/// widths. Keep the evidence at the longer site without manufacturing
+/// an argument at the shorter one or turning the function variadic.
+priv fn note_stack_copies(w: World, f: ir.Func, mut problems: Vec<diagnostic.Problem>) {
+    if w.convention.style != .Cdecl { return }
+    for call in f.calls {
+        if call.node == ir.NONE || call.copied_words < 2 || call.copied_words <= call.args.len() || call.removed != 0 { continue }
+        let .Direct(to) = call.callee else { continue }
+        if w.is_partial(to) || w.is_foreign(to) { continue }
+        problems.push(diagnostic.at(.Arguments, call.addr, "the call at 0x${elf.hex(call.addr)} copies ${call.copied_words} stack words, but only ${call.args.len()} fit the fixed parameters"))
+    }
+}
+
 /// The same callback field may take (value) or (context, value). These
 /// instructions can also call a longer prototype. Diagnose the particular
 /// sites, without changing the arguments or spreading a guess to other uses
@@ -2098,6 +2212,7 @@ priv fn abi.Signature.list_limit(s: abi.Signature, f: ir.Func, call: ir.Call) ->
 priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_pair: bool, g: cfg.Graph, written: Vec<(u32, u64, u32)> = []) -> Trimmed {
     let is_jump = is_only_jump(g)
     let out = Trimmed { used: 0, dropped: false, trusted: false, drops_numbers: false, unseen: [], unseen_numbers: [], holds_back: false }
+    if w.convention.style == .Cdecl { w.exclude_saves(mut f, g) }
     if w.convention.style == .Windows { w.drop_second_words(mut f) }
     w.narrow_numbers(mut f)
     if w.convention.style == .Windows {
@@ -3079,7 +3194,13 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     if is_open && !is_settled && (handed > 0 || !call.on_stack.is_empty() || shown > 0 || w.names_more_words(l.f.blocks[0].addr, callee)) { l.hidden_words.push(addr) }
     let unread = l.unread
     l.lone_push = false
-    call.words = l.words_at(w, addr, sp)
+    let copied: u64 = 0
+    call.words = l.words_at(w, addr, sp, mut copied)
+    if c.style == .Cdecl && !tail && !is_partial && target is .Direct(to) && callee == target && !w.declared.contains(to) && !w.locations.contains(to)
+        && signature is .Some(s) && !s.open && s.format == 0 && s.registers == 0 && s.place == 0 && s.extra.is_empty()
+        && call.args.len() == l.stack_used && call.floats.is_empty() {
+        call.copied_words = if copied > 0 { copied } else { l.stored_prefix(addr, sp, s.params.len()) }
+    }
     if c.int_count == 4 && !tail && !l.lone_push { call.has_words = .Some(call.words > 0) }
     // Without registers for them, a jump shows the ones that it has put there itself.
     if c.style == .Cdecl && call.words > 0 { call.has_words = .Some(true) }
