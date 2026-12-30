@@ -128,25 +128,30 @@ Project keys also distinguish the image, saved debug source and relevant edits. 
 project can reuse a bounded binary SSA snapshot, not a rendered dump. It reconstructs flow, memory and text
 on demand. Small leaves, oversized graphs and multi-selector IR queries are lifted normally.
 Separate `.index` databases hold one generation of the graphs, references, evidence and diagnostics of a whole image, from the
-readable analysis. Unlike a project, this is a private, versioned format. Each row of `graphs`, `evidence`, `ranges`, `xrefs`,
-`dependents` and `bases` has all that is said about 4 KiB of addresses, by the function that says it. A row is checked when it is
-read, and compressed if that saves space. No rendered function body is stored. SQLite orders address keys as signed integers
-with bit 63 flipped: to recover a VA, add 2^63 with unsigned arithmetic. All names are those of the file. A query adds the ones
-that somebody chose, and finds functions by both.
+readable analysis. Unlike a project, this is a private, versioned format: one table, because each small one would leave most of a
+page empty. Most rows are all that is said about one topic and 4 KiB of addresses, by the function that says it
+(`project_groups.blood`), and compressed if that saves space. No rendered function body is stored.
+The first row has a checksum of every other one, and each row is compared with that when it is read. So nothing old, missing or
+foreign can pass for the truth, and nothing has to wait for the disk: after a power cut, the file can be any mixture of old,
+new and empty pages, and what is wrong with it is noticed. Then the index is deleted and made again.
+The index has the names of the file, and a query adds the ones that somebody chose. In all commands, a name means what somebody
+calls that, else what still has the name in the file, else what had it there before somebody chose another one. A stub for something
+that the image itself exports does not count, and commands that print a function only look at functions.
 An edit only costs the work that depends on what it changes. Everything that the analysis learns is in maps that can say
 which entries a task looks up, also those that are missing (`watch/`). The analysis of one function has no effects, so what it
-leaves follows from the program and from these looks. `studies` keeps each result with them, and with a hash of what was
-there. Whenever the same is there again, the result is used again: after another edit, in another order of rounds, or on
+leaves follows from the program and from these looks. The index keeps each result with them, and with a hash of what was
+there, as a study. Whenever the same is there again, the result is used again: after another edit, in another order of rounds, or on
 undo. The scheduler still applies all results in the usual order, and an old result never counts as something that is known.
-The rows of a function are kept in the same way for as long as `bases` still holds, which has where describing and
+The rows of a function are kept in the same way for as long as their basis still holds, which has where describing and
 printing it looked.
 What nobody watches is part of the key of all studies: the program with its debug information, patches, boundaries, and names that
 have a role in the image (`main`, and those that C reserves). A change there makes everything again.
 A run keeps the results of its largest functions, which take the most time for each stored byte: up to 16 times the size of
-the image before compression, but at least 2 MiB and at most 64 MiB. All runs together get twice that. Then those go which nobody
-has needed for the longest time. Damaged ones are made again. `reanalyze` starts without any studies and rows.
-Queries share a lock beside the index, and whoever changes it has that alone. An index that cannot be read is deleted
-and made again. If it cannot be used at all, the answer comes from memory.
+the image before compression, but at least 2 MiB and at most 64 MiB. All runs together get about twice that. Then those packs go
+which nobody has needed for the longest time. If one run needs something from too many, new packs take over just that. Damaged
+ones are made again. `reanalyze` starts without any studies and rows.
+Queries share a lock beside the index, and whoever changes it has that alone. If the index cannot be used at all, the answer comes
+from memory.
 A generation records the last rewrite of a row, not the last check. Annotations are displayed without rerunning analysis. Do not depend on these
 files for persistence: deleting the entire cache must only cost time.
 Use `bloodcomp --no-cache COMMAND FILE ...` to skip reads and writes, or set
