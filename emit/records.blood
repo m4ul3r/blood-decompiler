@@ -527,6 +527,117 @@ priv fn has_fields(r: dwarf.Record, accesses: Vec<Access>) -> bool {
     true
 }
 
+/// A node may be tested for null, read at fixed offsets or passed to a library pointer consumer such as free.
+/// Don't turn a word into a link if it also escapes as a number or an address of part of an object.
+priv fn node_uses(w: lift.World, f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> bool {
+    for u in users[id] {
+        if u == ir.NONE { return false }
+        let n = f.nodes[u]
+        match n.op {
+            .Eq | .Ne if f.is_const(n.a, 0) || f.is_const(n.b, 0) => ()
+            .Load => ()
+            .Add | .Sub if fixed_place(f, u).is_some() => {
+                for use in users[u] { if use == ir.NONE || f.nodes[use].op != .Load { return false } }
+            }
+            .Call => {
+                let call: view ir.Call = f.calls[n.imm]
+                let .Direct(to) = call.callee else { return false }
+                if w.found.contains(to) || call.args.len() != 1 || !(w.signature(to) is .Some(s) && s.params.len() == 1 && s.params[0] == .Pointer) { return false }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// In a plain function the planner can give a value, its store and all its reloads one variable. Only take
+/// the original value when the local has one definition. A phi in the control flow is not such a local.
+priv fn node_value(f: ir.Func, plan: Plan, v: u64) -> u32 {
+    let first = plan.variables[v].members[0]
+    if plan.variables[v].members.len() == 1 { return first }
+    let n = f.nodes[first]
+    if !f.is_plain || n.op != .Phi { return ir.NONE }
+    let phi: view ir.Phi = f.phis[n.imm]
+    if phi.variable < lift.SLOTS || phi.args.len() != 1 { return ir.NONE }
+    let value = f.resolve(phi.args[0])
+    if plan.variable[value] == v.to_u32() { value } else { ir.NONE }
+}
+
+priv fn one_node(w: lift.World, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, id: u32, v: u64) -> bool {
+    if node_value(f, plan, v) != id { return false }
+    if plan.variables[v].members.len() == 1 { return node_uses(w, f, users, id) }
+    let local = plan.variables[v].members[0]
+    // One statement use (the store) and the local's synthetic phi. No other escapes.
+    if users[id].len() != 2 || !users[id].contains(ir.NONE) || !users[id].contains(local) { return false }
+    for member in plan.variables[v].members {
+        if member == local || member == id { continue }
+        if !plan.reads_local.contains(member) || local_at(f, f.nodes[member].a) != local || !node_uses(w, f, users, member) { return false }
+    }
+    true
+}
+
+/// An unrolled traversal. Start at the actual parameter and follow only its field loads. Every path must end in
+/// that same parameter of a direct recursive call, and together they must account for all such calls.
+priv fn Inference.node_family(inf: Inference, w: lift.World, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, layouts: Map<u64, RecordLayout>, root: u32, port: u64, calls: u64) -> Vec<u64> {
+    let pc = f.blocks[0].addr
+    let .Some(.Observed(shape)) = layouts.get_view(plan.variable[root].to_u64()) else { return [] }
+    if shape.fields.len() < 2 || w.record_at.contains((pc, port)) { return [] }
+    let pending: Vec<u32> = [root]
+    let family: Vec<u64> = []
+    let ends: u64 = 0
+    while (try pending.pop()).ok() is .Some(id) {
+        if plan.variable[id] == ir.NONE { return [] }
+        let v = plan.variable[id].to_u64()
+        if !one_node(w, f, plan, users, id, v) { return [] }
+        let .Some(.Observed(r)) = layouts.get_view(v) else { return [] }
+        let e: view Evidence = inf.evidence[v]
+        // Check every access, not just the fields that survived clear_layout. observed_layout sorted them by offset.
+        if e.clashes || e.text || e.floating || r.size != shape.size || r.fields.len() != shape.fields.len() || e.accesses.len() != shape.fields.len() { return [] }
+        for i in 0..e.accesses.len() {
+            let a = e.accesses[i]
+            if a.moves || a.scale != 0 || a.bits != f.word || (a.sort != .Void && a.sort != .Pointer) { return [] }
+            if a.offset != shape.fields[i].offset.to_i64() || r.fields[i].offset != shape.fields[i].offset || r.fields[i].type_.size * 8 != f.word.to_u64() { return [] }
+            let child = a.value
+            if child == ir.NONE || f.nodes[child].op != .Load { return [] }
+            let .Some((base, distance)) = fixed_place(f, f.nodes[child].a) else { return [] }
+            if distance != a.offset || plan.variable[base] != v.to_u32() || copied_word(f, base) != id { return [] }
+            if plan.is_named(child) { pending.push(child); continue }
+            if users[child].len() != 1 { return [] }
+            let u = users[child][0]
+            if u == ir.NONE || f.nodes[u].op != .Call { return [] }
+            let call: view ir.Call = f.calls[f.nodes[u].imm]
+            if !(call.callee is .Direct(to) && to == pc) { return [] }
+            let same = for k in 0..call.args.len() { if f.resolve(call.args[k]) == child && argument_port(w, pc, k) == port { break true } } else { false }
+            if !same { return [] }
+            ends += 1
+        }
+        family.push(v)
+    }
+    if ends == calls && family.len() > 1 { family } else { [] }
+}
+
+/// Share only the local record, never the variables or the loads. Source records and records shared between
+/// functions already have a type identity; don't give that name to a newly inferred layout.
+priv fn Inference.recursive_records(inf: Inference, w: lift.World, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, slots: Vec<lift.Slot>, groups: Vec<Vec<u64>>, mut layouts: Map<u64, RecordLayout>) {
+    let pc = f.blocks[0].addr
+    if w.mode != .Readable || layouts.len() < 2 || w.declared.contains(pc) || w.aggregates.contains(pc) { return }
+    let calls: u64 = 0
+    for call in f.calls { if call.node != ir.NONE && plan.live[call.node] && call.callee is .Direct(to) && to == pc { calls += 1 } }
+    if calls == 0 { return }
+    for group in groups {
+        if group.len() != 1 { continue }
+        let v = group[0]
+        let root = node_value(f, plan, v)
+        if root == ir.NONE || f.nodes[root].op != .Input { continue }
+        let .Some((_, port)) = direct_port(w, f, slots, root) else { continue }
+        let family = inf.node_family(w, f, plan, users, layouts, root, port, calls)
+        if family.is_empty() { continue }
+        let links = [Access { sort: .Pointer, recursive: true, ..a } for a in inf.evidence[v].accesses]
+        let .Some(r) = record_with(links, "record_${elf.hex(pc)}_$v") else { continue }
+        for member in family { layouts.insert(member, .Observed(r.clone())) }
+    }
+}
+
 /// The records that variables point to, by variable. `returned` are the pointers that calls return without a variable.
 /// `left_out` gets the variables that lead to a record which `fragments` does not show.
 pub fn Inference.records(mut inf: Inference, w: lift.World, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, returned: Set<u32>, move groups: Vec<Vec<u64>>, alike: Alike, slots: Vec<lift.Slot>, mut left_out: Set<u64>) -> Map<u64, RecordLayout> {
@@ -557,6 +668,7 @@ pub fn Inference.records(mut inf: Inference, w: lift.World, f: ir.Func, plan: Pl
             for v in groups[g] { let _ = left_out.insert(v) }
         }
     }
+    inf.recursive_records(w, f, plan, users, slots, groups, mut out)
     out
 }
 
