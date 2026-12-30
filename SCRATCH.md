@@ -1328,7 +1328,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Compatible loads of the same imported standard stream share one observed view, not one value. A call can change
   the stream. Only a versioned GNU stream on Linux gives the buffer pointers their library names; the view is
   still not a complete `FILE`. A local name or a pair of matching offsets does not establish the type. Generated
-  tags avoid source names in both named and whole listings, including `structs`.
+  tags avoid source names in both named and whole listings, including `structs`. Opaque declarations
+  and enum names share that namespace even when there is no record definition to print.
 - A wrong record is worse than none. So a function that shows only one place of what it gets connects nothing, but takes
   the record of what it gets if that is one: it may free anything, or look at a mark that all kinds of things have. If
   it also gets what has no port, like the address of a variable, it can be for a counter, and takes none. A
