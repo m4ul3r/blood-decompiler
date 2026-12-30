@@ -652,7 +652,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   own cold part is still local. A direct call or jump from another function rules out the startup
   bound and a forced `int` for the first argument, even when a named unit omits the caller.
   A word supplied through a wrapper survives a shorter call on another path, even behind a changed
-  argument. A register clobbered on the short path limits guesses,
+  argument or a register loaded with the callback address. A branch can test a calculation's flags
+  while leaving its value for a later argument. A register clobbered on the short path limits guesses,
   but cannot cancel a write for a different callback. In `unit` the short call has `UNDEFINED` where
   startup or a previous call supplied nothing. Every copy of one such input still has the same value.
   Reading follows untouched words through wrappers after inference, so that an omission note cannot
