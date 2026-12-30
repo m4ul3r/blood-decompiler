@@ -18,6 +18,7 @@ pub fn field_port(key: (u64, u64), distance: i64) -> Option<(u64, u64)> {
 
 /// The name of the record that the group of port `key` leads to.
 priv fn record_label(key: (u64, u64)) -> str {
+    if key.1 == HERE { return "record_at_${elf.hex(key.0)}" }
     if key.1 == RETURN_PORT { return "shared_${elf.hex(key.0)}_0" }
     if key.1 < FIELDS { return "shared_${elf.hex(key.0)}_${key.1 + 1}" }
     let field = key.1 - FIELDS
@@ -39,6 +40,10 @@ pub struct Shape {
 
 pub struct Shapes {
     pub indices: Map<(u64, u64), u64>
+    /// Variable-size pool returns, by the argument that supplies the byte count.
+    priv pools: Map<u64, u64> = Map.new()
+    /// Only the particular call, not its callee, owns this many bytes.
+    priv extents: Map<u64, u64> = Map.new()
     /// Parameters that get something which has no port itself, but which may be the same record.
     pub passed: Set<(u64, u64)> = Set.new()
     /// Parameters that get something which has no port, and is not null.
@@ -130,7 +135,144 @@ priv fn entry_port(w: lift.World, pc: u64, slots: Vec<lift.Slot>, variable: u64)
     input_port(w.convention_of(pc), slots, variable)
 }
 
-priv fn direct_port(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, id: u32) -> Option<(u64, u64)> {
+/// Does the old cursor come from the location being updated? A refill
+/// can merge both the current chunk and its cursor. Match the same edge.
+priv fn old_cursor(f: ir.Func, old: u32, owner: u32, offset: i64) -> bool {
+    let n = f.node(old)
+    if n.op == .Load { return fixed_place(f, n.a) == .Some((owner, offset)) }
+    let base = f.node(owner)
+    if n.op != .Phi || base.op != .Phi { return false }
+    let x: view ir.Phi = f.phis[n.imm]
+    let y: view ir.Phi = f.phis[base.imm]
+    if x.block != y.block || x.args.is_empty() { return false }
+    for k in 0..x.args.len() {
+        let read = f.node(x.args[k])
+        if read.op != .Load || fixed_place(f, read.a) != .Some((f.resolve(y.args[k]), offset)) { return false }
+    }
+    true
+}
+
+/// Before narrowing register inputs, an unsigned int in a 64-bit argument
+/// register still has an explicit low-word read, sometimes widened again.
+priv fn size_input(f: ir.Func, count: ir.Node) -> Option<u64> {
+    let n = count
+    if n.op == .Zext { n = f.node(n.a) }
+    if n.op == .Trunc && n.bits == 32 && f.word == 64 { n = f.node(n.a) }
+    if n.op == .Input { .Some(n.imm) } else { .None }
+}
+
+/// The caller's byte count, possibly rounded up to a power-of-two
+/// alignment. An arbitrary change to the cursor does not prove an extent.
+priv fn requested(f: ir.Func, amount: u32) -> Option<u64> {
+    let n = f.node(amount)
+    if n.op == .And {
+        let sum = f.node(n.a)
+        if sum.op != .Add { return .None }
+        let padding = f.as_const(sum.b)?
+        if padding == ir.mask(n.bits) || (padding + 1).popcount() != 1 || !f.is_const(n.b, ir.mask(n.bits) ^ padding) { return .None }
+        n = f.node(sum.a)
+    }
+    size_input(f, n)
+}
+
+/// A successful pool allocation returns base + old and writes old + size
+/// to the cursor in the very same object. The pool capacity is not a size
+/// of the result, nor is a selector passed to an ordinary array factory.
+priv fn pool_size(f: ir.Func, result: ir.Node, success: u32) -> Option<u64> {
+    if result.op != .Add || result.bits != f.word || success == ir.NONE { return .None }
+    for (base, index) in [(result.a, result.b), (result.b, result.a)] {
+        let start = f.node(base)
+        if start.op != .Load || start.bits != f.word { continue }
+        let .Some((owner, at)) = fixed_place(f, start.a) else { continue }
+        let old = f.resolve(index)
+        if f.nodes[old].op == .Zext { old = f.resolve(f.nodes[old].a) }
+        // An advance on a different arm (e.g. skip or peek) says
+        // nothing about the size of the object returned here.
+        for s in f.blocks[success].stmts {
+            let .Store { addr, value } = s else { continue }
+            let update = f.node(value)
+            if update.op != .Add || update.bits != f.nodes[old].bits { continue }
+            let step = if f.resolve(update.a) == old { update.b } else if f.resolve(update.b) == old { update.a } else { continue }
+            let .Some((to, offset)) = fixed_place(f, addr) else { continue }
+            if owner != to || offset == at || !old_cursor(f, old, owner, offset) { continue }
+            if requested(f, step) is .Some(input) { return .Some(input) }
+        }
+    }
+    .None
+}
+
+/// The non-null result and the block supplying it. Several blocks can
+/// forward the same call (including through a library copy), but then
+/// no one of them proves a cursor update on every successful path.
+priv fn successful_result(w: lift.World, f: ir.Func) -> Option<(u32, u32)> {
+    let found = ir.NONE
+    let success = ir.NONE
+    for b in 0..f.blocks.len() {
+        let .Return { value, .. } = f.blocks[b].end else { continue }
+        if value == ir.NONE { return .None }
+        let first = f.resolve(value)
+        let result = f.nodes[first]
+        if result.op == .Pair && f.word == 32 && f.resolve(result.a) == f.resolve(result.b) { first = f.resolve(result.a) }
+        let part = f.nodes[first]
+        let count = if part.op == .Phi { f.phis[part.imm].args.len() } else { 1 }
+        for k in 0..count {
+            let id = if part.op == .Phi { f.resolve(f.phis[part.imm].args[k]) } else { first }
+            if f.is_const(id, 0) { continue }
+            let n = f.nodes[id]
+            if n.op == .Trunc && n.bits == f.word && f.node(n.a).op == .Call { id = f.resolve(n.a); n = f.nodes[id] }
+            if n.op == .Call {
+                let c: view ir.Call = f.calls[n.imm]
+                if c.callee is .Direct(to) && !w.found.contains(to) && !c.args.is_empty() && w.library_name(to) is .Some(name)
+                    && (name == "memcpy" || name == "memmove") { id = f.resolve(c.args[0]) }
+            }
+            if found != ir.NONE && id != found { return .None }
+            let source = if part.op == .Phi { f.blocks[f.phis[part.imm].block].preds[k] } else { b.to_u32() }
+            if found == ir.NONE { success = source } else if success != source { success = ir.NONE }
+            found = id
+        }
+    }
+    if found == ir.NONE { .None } else { .Some((found, success)) }
+}
+
+priv fn size_argument(w: lift.World, to: u64, call: ir.Call, port: u64) -> Option<u32> {
+    if w.convention.style != .Windows { return call.args.get_cloned(port) }
+    for k in 0..call.args.len() { if argument_port(w, to, k) == port { return .Some(call.args[k]) } }
+    .None
+}
+
+/// Propagate only a forwarded size and the unchanged result together.
+/// A fixed-size constructor can still have its own shared result type.
+priv fn pool_returns(w: lift.World) -> Map<u64, u64> {
+    let sizes: Map<u64, u64> = Map.new()
+    let work: Vec<u64> = []
+    w.finished.for_each { pc, done =>
+        if w.declared.contains(pc) || done.signature.place != 0 || done.signature.result.is_float() { return }
+        let f: view ir.Func = done.lifted.f
+        let .Some((value, success)) = successful_result(w, f) else { return }
+        let .Some(input) = pool_size(f, f.nodes[value], success) else { return }
+        if entry_port(w, pc, done.lifted.slots, input) is .Some(index) { sizes.insert(pc, index); work.push(pc) }
+    }
+    while (try work.pop()).ok() is .Some(to) {
+        let .Some(callers) = w.direct_callers(to) else { continue }
+        let index = sizes.get_cloned(to) ?? ir.NONE.to_u64()
+        for pc in callers.view_of() {
+            if sizes.contains(pc) || w.declared.contains(pc) { continue }
+            let .Some(done) = w.finished.get_view(pc) else { continue }
+            let f: view ir.Func = done.lifted.f
+            let .Some((value, _)) = successful_result(w, f) else { continue }
+            let n = f.nodes[value]
+            if n.op != .Call { continue }
+            let c: view ir.Call = f.calls[n.imm]
+            if c.callee != .Direct(to) { continue }
+            let .Some(raw) = size_argument(w, to, c, index) else { continue }
+            let .Some(input) = size_input(f, f.node(raw)) else { continue }
+            if entry_port(w, pc, done.lifted.slots, input) is .Some(arg) { sizes.insert(pc, arg); work.push(pc) }
+        }
+    }
+    sizes
+}
+
+priv fn direct_port(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, id: u32, pools: Map<u64, u64> = Map.new()) -> Option<(u64, u64)> {
     if id == ir.NONE { return .None }
     let n = f.node(id)
     if n.bits != f.word { return .None }
@@ -140,6 +282,8 @@ priv fn direct_port(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, id: u32) -
             let .Direct(to) = f.calls[n.imm].callee else { return .None }
             let s = w.found.get_view(to)?
             if w.aggregates.contains(to) || s.pair || s.place != 0 || s.result.is_float() || w.convention.bits(s.result) != f.word { return .None }
+            let site = f.calls[n.imm].addr
+            if pools.contains(to) || w.record_at.contains((site, HERE)) { return .Some((site, HERE)) }
             // An opaque allocation can hold a different record at every call site.
             if s.result == .Text || (s.result == .Pointer && !w.declared.contains(to)) { return .None }
             .Some((to, RETURN_PORT))
@@ -149,23 +293,23 @@ priv fn direct_port(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, id: u32) -
 }
 
 /// The ports of all live values that have one.
-priv fn direct_ports(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, live: Vec<bool>) -> Map<u32, (u64, u64)> {
+priv fn direct_ports(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, live: Vec<bool>, pools: Map<u64, u64> = Map.new()) -> Map<u32, (u64, u64)> {
     let out: Map<u32, (u64, u64)> = Map.new()
     for i in 0..f.nodes.len() {
         let id = i.to_u32()
         if !live[i] || f.forward[i] != id || (f.nodes[i].op != .Input && f.nodes[i].op != .Call) { continue }
-        if direct_port(w, f, slots, id) is .Some(key) { out.insert(id, key) }
+        if direct_port(w, f, slots, id, pools) is .Some(key) { out.insert(id, key) }
     }
     out
 }
 
 /// Permit a null alternative and a linked-list backedge, but not a choice of unrelated
 /// parameters. Never unify a phi's alternatives just because they share a register.
-priv fn origin(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, raw: u32) -> Option<(u64, u64)> {
+priv fn origin(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, raw: u32, pools: Map<u64, u64> = Map.new()) -> Option<(u64, u64)> {
     if raw == ir.NONE { return .None }
     let id = f.resolve(raw)
     let n = f.nodes[id]
-    if n.op != .Phi && n.op != .Select { return direct_port(w, f, slots, id) }
+    if n.op != .Phi && n.op != .Select { return direct_port(w, f, slots, id, pools) }
     let key = Option<(u64, u64)>.None
     for a in f.operands(id) {
         if n.op == .Select && a == f.resolve(n.a) { continue }
@@ -175,7 +319,7 @@ priv fn origin(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, raw: u32) -> Op
             let at = f.node(arg.a)
             if f.resolve(arg.a) == id || (at.op == .Add && f.resolve(at.a) == id && f.as_const(at.b).is_some()) { continue }
         }
-        let next = direct_port(w, f, slots, a)?
+        let next = direct_port(w, f, slots, a, pools)?
         if key is .Some(old) && old != next { return .None }
         key = .Some(next)
     }
@@ -183,10 +327,10 @@ priv fn origin(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, raw: u32) -> Op
 }
 
 /// The same for all that is like `raw` as well.
-priv fn port_like(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, alike: Alike, raw: u32) -> Option<(u64, u64)> {
+priv fn port_like(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, alike: Alike, raw: u32, pools: Map<u64, u64>) -> Option<(u64, u64)> {
     if raw == ir.NONE { return .None }
     let port = alike.ports.get_cloned(alike.root(f.resolve(raw)))
-    if port.is_some() { port } else { origin(w, f, slots, raw) }
+    if port.is_some() { port } else { origin(w, f, slots, raw, pools) }
 }
 
 /// The base and the distance of the address `addr`, if that is a fixed one.
@@ -211,15 +355,15 @@ priv fn Shapes.access(mut shapes: Shapes, w: lift.World, f: ir.Func, slots: Vec<
         // An unscaled sum does not tell us which input is the index.
         let n = f.node(addr)
         for side in [n.a, n.b] {
-            let from = origin(w, f, slots, side)
+            let from = origin(w, f, slots, side, shapes.pools)
             if from.is_none() && side != ir.NONE { from = loaded.get_cloned(f.resolve(side)) }
             if from is .Some(key) { let root = shapes.port(key); shapes.groups[root].conflict = true }
         }
         return
     }
-    let own = origin(w, f, slots, base)
+    let own = origin(w, f, slots, base, shapes.pools)
     if own.is_none() { own = loaded.get_cloned(base) }
-    let .Some(key) = if own.is_some() { own } else { port_like(w, f, slots, alike, base) } else { return }
+    let .Some(key) = if own.is_some() { own } else { port_like(w, f, slots, alike, base, shapes.pools) } else { return }
     let root = shapes.port(key)
     let is_link = bits == f.word && alike.root(f.resolve(value)) == alike.root(base)
     let access = Access { offset, scale: 0, bits, sort, seems_link: is_link && own.is_some(), recursive: is_link && own.is_none(), leads: bits == f.word && alike.is_followed[f.resolve(value)] }
@@ -266,7 +410,7 @@ pub fn Shapes.observe(mut shapes: Shapes, w: lift.World, pc: u64, done: lift.Fin
         shapes.seed((pc, RETURN_PORT), source.result)
     }
     let live = f.live()
-    let alike = find_alike(f, live, direct_ports(w, f, slots, live))
+    let alike = find_alike(f, live, direct_ports(w, f, slots, live, shapes.pools))
     // What is loaded from fields, as far as the function does anything with that but look whether it is null.
     let loaded: Map<u32, (u64, u64)> = Map.new()
     for i in 0..f.nodes.len() {
@@ -274,19 +418,22 @@ pub fn Shapes.observe(mut shapes: Shapes, w: lift.World, pc: u64, done: lift.Fin
         if !live[i] || f.forward[i] != id || f.nodes[i].op != .Load || f.nodes[i].bits != f.word || alike.ports.contains(alike.root(id)) { continue }
         if device_base(w, f, f.nodes[i].a).is_some() { continue }
         let .Some((field, key, distance)) = field_at(w, f, slots, f.nodes[i].a) else { continue }
-        if numbers.contains(port_of(key.0, key.1)) || numbers.contains(word_at(port_of(key.0, key.1), distance)) { continue }
+        if (key.1 == RETURN_PORT && shapes.pools.contains(key.0)) || numbers.contains(port_of(key.0, key.1)) || numbers.contains(word_at(port_of(key.0, key.1), distance)) { continue }
         loaded.insert(id, field)
         shapes.fields.insert(field, (key, distance))
     }
     for i in 0..f.nodes.len() {
         let id = i.to_u32()
         if !live[i] || f.forward[i] != id || (f.nodes[i].op != .Input && f.nodes[i].op != .Call) { continue }
-        if direct_port(w, f, slots, id) is .Some(key) && alike.ports.get_cloned(alike.root(id)) is .Some(first) && first != key { shapes.likely.push((first, key)) }
+        if direct_port(w, f, slots, id, shapes.pools) is .Some(key) && alike.ports.get_cloned(alike.root(id)) is .Some(first) && first != key { shapes.likely.push((first, key)) }
     }
     for call in f.calls {
         if call.node == ir.NONE || !live[call.node] { continue }
         let .Direct(to) = call.callee else { continue }
         let .Some(sig) = w.found.get_view(to) else { continue }
+        if shapes.pools.get_cloned(to) is .Some(at) && size_argument(w, to, call, at) is .Some(arg) && f.as_const(arg) is .Some(size) {
+            shapes.extents.insert(call.addr, size)
+        }
         let ordinal: u64 = 0
         for pos in 0..sig.params.len() {
             let kind = sig.params[pos]
@@ -297,11 +444,11 @@ pub fn Shapes.observe(mut shapes: Shapes, w: lift.World, pc: u64, done: lift.Fin
             ordinal += 1
             if kind == .Text || w.convention.bits(kind) != f.word || (at < 64 && (sig.ignored >> at) & 1 != 0) { continue }
             if numbers.contains(port_of(to, at)) { continue }
-            let own = origin(w, f, slots, value)
+            let own = origin(w, f, slots, value, shapes.pools)
             if value != ir.NONE && !f.is_const(value, 0) && !(own is .Some(from) && !numbers.contains(port_of(from.0, from.1))) { let _ = shapes.unsure.insert((to, at)) }
             if own is .Some(from) {
                 if !numbers.contains(port_of(from.0, from.1)) { shapes.certain.push((from, (to, at))) }
-            } else if port_like(w, f, slots, alike, value) is .Some(from) {
+            } else if port_like(w, f, slots, alike, value, shapes.pools) is .Some(from) {
                 if !numbers.contains(port_of(from.0, from.1)) { shapes.likely.push((from, (to, at))) }
             } else if value != ir.NONE && may_lead(f, f.resolve(value)) {
                 let _ = shapes.passed.insert((to, at))
@@ -310,15 +457,15 @@ pub fn Shapes.observe(mut shapes: Shapes, w: lift.World, pc: u64, done: lift.Fin
         }
     }
     let returned = Option<(u64, u64)>.None
-    let compatible = !done.signature.pair && done.signature.place == 0 && !done.signature.result.is_float() && w.convention.bits(done.signature.result) == f.word
+    let compatible = !shapes.pools.contains(pc) && !done.signature.pair && done.signature.place == 0 && !done.signature.result.is_float() && w.convention.bits(done.signature.result) == f.word
     for b in f.blocks {
         for s in b.stmts {
             if s is .Store { addr, value } { shapes.access(w, f, slots, alike, loaded, addr, f.node(value).bits, if f.node(value).makes_number() { .Float } else { .Void }, value) }
         }
         if compatible && b.end is .Return { value, .. } && value != ir.NONE && !f.is_const(value, 0) {
-            let .Some(key) = origin(w, f, slots, value) else {
+            let .Some(key) = origin(w, f, slots, value, shapes.pools) else {
                 compatible = false
-                if port_like(w, f, slots, alike, value) is .Some(from) { shapes.likely.push((from, (pc, RETURN_PORT))) }
+                if port_like(w, f, slots, alike, value, shapes.pools) is .Some(from) { shapes.likely.push((from, (pc, RETURN_PORT))) }
                 continue
             }
             if returned is .Some(prev) && prev != key { compatible = false }
@@ -353,9 +500,16 @@ priv fn compatible_fields(r: dwarf.Record, uses: Vec<Access>) -> bool {
 /// Finds the records that functions pass each other, before anything takes the functions out of `finished`. What else
 /// is known about pointers is in `prototypes`, which also knows the places for `numbers`: those lead to no record.
 pub fn share_records(mut w: lift.World, numbers: Set<Port>) {
-    let shapes = Shapes { indices: Map.new(), groups: [] }
+    let shapes = Shapes { indices: Map.new(), groups: [], pools: pool_returns(w) }
     w.finished.for_each { pc, done => shapes.observe(w, pc, done, numbers) }
     shapes.connect(numbers)
+    let limits: Map<u64, u64> = Map.new()
+    for site in shapes.extents.keys_view() {
+        if !shapes.indices.contains((site, HERE)) { continue }
+        let root = shapes.port((site, HERE))
+        let size = shapes.extents.get_cloned(site) ?? 0
+        limits.insert(root, std.num.min(limits.get_cloned(root) ?? size, size))
+    }
     for key in shapes.passed.items_view() { let root = shapes.port(key); shapes.groups[root].weight += 1 }
     let next = std.u64.MAX
     for i in 0..shapes.groups.len() {
@@ -365,13 +519,23 @@ pub fn share_records(mut w: lift.World, numbers: Set<Port>) {
             if !(w.debug.records.get_view(group.source) is .Some(r) && compatible_fields(r, group.uses)) { shapes.groups[i].conflict = true }
             continue
         }
-        if group.weight < 2 { continue }
+        let limit = limits.get_cloned(i)
+        if group.weight < 2 && limit.is_none() { continue }
         let label = record_label(group.port)
         // Where not all of it fits together, what is only alike is something else.
         let all = shapes.groups[i].uses.clone()
         for access in shapes.groups[i].more { all.push(access) }
         let whole = record_from(mut all, label.clone(), true)
+        if whole.is_none() && limit is .Some(size) {
+            // Adjacent same-width writes alone look like an array. Here
+            // the known allocation also supplies the exact end.
+            if places_of(mut all) is .Some(places) && places.len() > 1 && places[0].offset == 0 {
+                let last = places[places.len() - 1]
+                if last.offset.to_u64() + last.bits.to_u64() / 8 == size { whole = record_with(places, label.clone()) }
+            }
+        }
         let .Some(r) = if whole.is_some() { whole } else { record_from(mut shapes.groups[i].uses, move label, true) } else { continue }
+        if limit is .Some(size) && r.size > size { continue }
         while w.debug.records.contains(next) { next -= 1 }
         shapes.groups[i].source = next
         w.debug.records.insert(next, r)
