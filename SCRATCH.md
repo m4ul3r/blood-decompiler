@@ -656,13 +656,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   A flag can be preserved, replaced or computed from an earlier flag across a jump. After an
   increment a carry test still sees the preceding comparison, even when an incoming operand
   is first updated after a jump. A test alone does not show that a word was prepared.
-  Testing either of two prepared copies of a target can guard both. An incoming address
-  can also be an argument when a separate word already fills the row up to the copy.
-  On the payload-only arm of a word-only callback, the selector and cursor bound do not establish
-  more arguments. An independently guarded register still counts, even if it holds the same
-  value as the cursor. A number prepared in a predecessor rules out this pattern. A join of
-  an untouched number and a clobber does not, even in a whole vector, nor does scratch work
-  beyond that gap. A register clobbered on the short path limits guesses,
+  Testing one copy of a target can guard all prepared copies, even those after the transfer
+  register. An incoming address can also be an argument when a separate word fills the row
+  up to the copy. On the payload-only arm of a word-only callback, the selector and repeated
+  bounds on the cursor do not establish more arguments. An independently guarded register
+  still counts, even if it holds the same value as the cursor. Decide whether the pair is
+  word-only after selecting the numbers on both arms: a later double can be an argument
+  across a clobbered slot, but a scratch store need not be. A register clobbered on the
+  short path limits guesses,
   but cannot cancel a write for a different callback. In `unit` the short call has `UNDEFINED` where
   startup or a previous call supplied nothing. Every copy of one such input still has the same value.
   Reading follows untouched words through wrappers after inference, so that an omission note cannot

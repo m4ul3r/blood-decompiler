@@ -1991,18 +1991,9 @@ priv fn callback_arm(w: World, f: ir.Func, block: u32, before_trim: bool) -> Opt
         let call: view ir.Call = f.calls[index]
         let .Pointer(target) = call.callee else { return .None }
         if call.args.is_empty() || call.sets & 1 == 0 || call.vectors.is_some() || !call.on_stack.is_empty() { return .None }
-        // Only a reachable number can rule out the word-only pattern.
-        // An incoming register joined with a clobber is a gap, even when
-        // ARM64 collected the two speculative halves as one vector.
-        if !call.floats.is_empty() {
-            if !before_trim || call.certain_floats != 0 { return .None }
-            for k in 0..call.floats.len() {
-                let id = f.without_empty_half(call.floats[k])
-                let here = contents(w, f, id, XMM_LOW.to_u64() + k, false)
-                if here.other { return .None }
-                if !here.present { break }
-            }
-        }
+        // Do not predict which speculative vector slots will survive.
+        // A later calculation can be an argument even across a gap.
+        if call.certain_floats != 0 || (!before_trim && !call.floats.is_empty()) { return .None }
         if f.node(target).op != .Load || f.node(target).bits != w.convention.word || w.starts_with(f, call.callee).is_some() { return .None }
         let field = f.place_of(target)
         if field.base is .Value(_) { return .Some((index, field)) }
@@ -2027,53 +2018,68 @@ priv fn callback_sides(w: World, f: ir.Func, yes: u32, no: u32, before_trim: boo
     .Some((plain, extra))
 }
 
+/// Argument positions explained by the selector or cursor checks, provided
+/// neither callback takes a number. These are local to a single lift.
+@derive(Copy)
+pub struct CallbackControls { pub plain: u64, pub context: u64, pub slots: u64 }
+
+/// Only the physical register tested against a limit on the same object
+/// is explained by that bound. Equal copies can have independent guards.
+priv fn cursor_controls(w: World, f: ir.Func, at: u32, checked: u32, words: Vec<u32>, payload: u32, object: ir.Place) -> u32 {
+    let .Branch { cond, .. } = f.blocks[at].end else { return 0 }
+    let n = f.node(cond)
+    if !n.op.is_comparison() { return 0 }
+    for (cursor, limit) in [(n.a, n.b), (n.b, n.a)] {
+        let sum = f.node(cursor)
+        if sum.op != .Add || f.resolve(sum.a) != payload || f.as_const(sum.b).is_none() { continue }
+        if f.node(limit).op != .Load || f.place_of(limit).base != object.base { continue }
+        let bound: u32 = 0
+        for k in 1..words.len() {
+            let bit = 1u32 << w.convention.ints[k]
+            if checked & bit != 0 && f.resolve(words[k]) == f.resolve(cursor) { bound |= bit }
+        }
+        return bound
+    }
+    0
+}
+
 /// On the payload-only arm, the selector and a cursor compared with a limit
 /// from the same object have another use. Other guards can protect real words.
-priv fn plain_arm_controls(w: World, l: Lifter, t: Touches, starts: Vec<Reaching>) -> u32 {
+priv fn plain_arm_controls(w: World, l: Lifter, t: Touches, starts: Vec<Reaching>) -> Option<(u64, u32)> {
     let f: view ir.Func = l.f
     let call: view ir.Call = f.calls[t.call]
-    if call.args.is_empty() || call.certain > 1 || call.target_word != ir.NONE || !(call.callee is .Pointer(_)) { return 0 }
+    if call.args.is_empty() || call.certain > 1 || call.target_word != ir.NONE || !(call.callee is .Pointer(_)) { return .None }
     let preds: view Vec<u32> = f.blocks[t.block].preds
-    if preds.len() != 1 { return 0 }
-    let .Branch { yes, no, .. } = f.blocks[preds[0]].end else { return 0 }
-    let .Some((plain, extra)) = callback_sides(w, f, yes, no, true) else { return 0 }
-    if plain != t.call { return 0 }
+    if preds.len() != 1 { return .None }
+    let .Branch { yes, no, .. } = f.blocks[preds[0]].end else { return .None }
+    let (plain, extra) = callback_sides(w, f, yes, no, true)?
+    if plain != t.call { return .None }
     // Use the same first gap as trim_guesses. A phi with one clobbered
     // input can leave all the words in args, without a separate snapshot.
-    if call.args.len() > 1 && w.is_defined(f, call.args[1], !w.convention.is_high(1)) { return 0 }
+    if call.args.len() > 1 && w.is_defined(f, call.args[1], !w.convention.is_high(1)) { return .None }
     let words: view Vec<u32> = if call.held_words.is_empty() { call.args } else { call.held_words }
-    // Follow the same single-predecessor chain as known_at, but keep each
-    // test's physical registers. A copy of the cursor can have its own
-    // guard even though the SSA comparison uses the very same value.
+    // Follow the single-predecessor chain as in known_at. Exclude a
+    // register only when every test of that live value is accounted for.
     let remaining = starts[t.block].tested & ~t.changed
     let controls: u32 = 0
     let at = t.block
     let payload = f.resolve(call.args[0])
-    let object = f.place_of(f.calls[extra].args[0]).base
+    let object = f.place_of(f.calls[extra].args[0])
     for _ in 0..16 {
         if remaining == 0 || f.blocks[at].preds.len() != 1 { break }
         at = f.blocks[at].preds[0]
         let branch = l.ends[at]
         let checked = branch.tested & remaining
         remaining &= ~(branch.tested | branch.changed)
-        // An independent test of the same live word still counts.
-        let only = checked & ~(starts[at].tested & ~branch.changed)
-        if only == 0 { continue }
-        if at == preds[0] { controls |= only; continue }
-        let .Branch { cond, .. } = f.blocks[at].end else { continue }
-        let n = f.node(cond)
-        if !n.op.is_comparison() { continue }
-        for (cursor, limit) in [(n.a, n.b), (n.b, n.a)] {
-            let sum = f.node(cursor)
-            if sum.op != .Add || f.resolve(sum.a) != payload || f.as_const(sum.b).is_none() { continue }
-            if f.node(limit).op != .Load || f.place_of(limit).base != object { continue }
-            for k in 1..words.len() {
-                let bit = 1u32 << w.convention.ints[k]
-                if only & bit != 0 && f.resolve(words[k]) == f.resolve(cursor) { controls |= bit }
-            }
-        }
+        if checked == 0 { continue }
+        let explained = if at == preds[0] { checked } else { cursor_controls(w, f, at, checked, words, payload, object) }
+        // Keep looking through repeated bounds, but never past an
+        // independent guard or a replacement of the register.
+        let earlier = starts[at].tested & ~branch.changed
+        remaining |= explained & earlier
+        controls |= explained & ~earlier
     }
-    controls
+    .Some((extra, controls))
 }
 
 /// Each extra word must have another explanation: an incoming register,
@@ -2375,6 +2381,26 @@ priv fn callback_prefix(w: World, f: ir.Func, call: ir.Call, kept: u64, gap: u64
     .None
 }
 
+/// Preserve register positions across a gap in a unit. When reading,
+/// diagnose the omitted suffix instead of turning it into a prototype.
+priv fn keep_callback(w: World, mut f: ir.Func, c: u64, keep: u64, gap: u64, mut out: Trimmed) -> u64 {
+    let .Some((end, high)) = callback_prefix(w, f, f.calls[c], keep, gap) else { return keep }
+    if !w.mode.is_exact() {
+        out.unseen_callback.push((f.calls[c].addr, high))
+        return keep
+    }
+    while f.calls[c].args.len() < end {
+        let k = f.calls[c].args.len()
+        let value = f.calls[c].held_words[k]
+        if w.convention.is_high(k) && k + 1 < end {
+            let part = contents(w, f, value, w.convention.high.to_u64(), true)
+            if !part.high && !part.own && !part.other { value = f.undef(w.convention.word) }
+        }
+        f.calls[c].args.push(value)
+    }
+    end
+}
+
 /// A fresh write beyond an unresolved join can advance `certain` during
 /// collection. It proves the write, not that an earlier register survived on
 /// all paths. In reading modes leave that suffix to `callback_prefix` for a
@@ -2399,7 +2425,7 @@ priv fn joined_prefix(w: World, f: ir.Func, call: ir.Call) -> u64 {
 /// `rdx` alone until the end only is a use if the function `is_pair`, one that returns it.
 ///
 /// `g` is the graph of `f`, and `written` is `Lifter.number_writes`.
-priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_pair: bool, g: cfg.Graph, written: Vec<(u32, u64, u32)> = []) -> Trimmed {
+priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_pair: bool, g: cfg.Graph, written: Vec<(u32, u64, u32)> = [], controls: Vec<CallbackControls> = []) -> Trimmed {
     let is_jump = is_only_jump(g)
     let out = Trimmed { used: 0, dropped: false, trusted: false, drops_numbers: false, unseen: [], unseen_numbers: [], holds_back: false }
     if w.convention.style == .Windows { w.drop_second_words(mut f) }
@@ -2482,6 +2508,8 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
     let own_numbers = if w.convention.style == .Windows { [] } else { own_number_widths(w.convention, f, users, numbers) }
     // What is certain about the numbers or the padding of one call can change that for the next ones.
     let is_stale = false
+    let next_control: u64 = 0
+    let pending: Vec<(CallbackControls, Vec<u32>)> = []
     for c in 0..f.calls.len() {
         // A register target can hide unchanged inputs. Their callers may
         // be discovered later, after compaction drops the snapshot.
@@ -2540,22 +2568,19 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
                 out.trusted = true
             }
         }
-        if callback_prefix(w, f, f.calls[c], keep, gap) is .Some((end, high)) {
-            if w.mode.is_exact() {
-                // This is evidence at this site, not a new prototype for the
-                // pointer. Preserve register positions even across a clobber.
-                keep = end
-                while f.calls[c].args.len() < keep {
-                    let k = f.calls[c].args.len()
-                    let value = f.calls[c].held_words[k]
-                    if w.convention.is_high(k) && k + 1 < keep {
-                        let part = contents(w, f, value, w.convention.high.to_u64(), true)
-                        if !part.high && !part.own && !part.other { value = f.undef(w.convention.word) }
-                    }
-                    f.calls[c].args.push(value)
-                }
-            } else { out.unseen_callback.push((f.calls[c].addr, high)) }
-        }
+        let paired = next_control < controls.len() && controls[next_control].plain == c
+        if paired && keep == 1 && gap == 1 && (held.len() == 1 || held[1] == ir.NONE) {
+            // There is no forwarded guess to reconsider at the hole. Expose
+            // only the payload during number inference, saving the original
+            // row if a join hid the gap during collection.
+            let row: Vec<u32> = []
+            if f.calls[c].args.len() > 1 {
+                let payload = f.calls[c].args[0]
+                row = std.mem.replace(mut f.calls[c].args, [payload])
+            }
+            pending.push((controls[next_control], move row))
+        } else { keep = keep_callback(w, mut f, c, keep, gap, mut out) }
+        if paired { next_control += 1 }
         for k in keep..f.calls[c].args.len() {
             if held[k] == ir.NONE { out.dropped = true; break }
             guesses.push((c, k, f.calls[c].args[k], held[k]))
@@ -2705,6 +2730,18 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
             let id = f.resolve(f.calls[c].floats[k])
             if f.nodes[id].bits == 64 && f.as_const(id) is .Some(bits) && (bits >> 32) == 0 && (bits & 0x7fff_ffff) >= 0x80_0000 { f.calls[c].floats[k] = f.trunc(32, id) }
         }
+    }
+    // Both arms have now made the actual number decision, including
+    // numbers used only by calls and scratch slots dropped after a gap.
+    for (pair, row) in move pending {
+        let c = pair.plain
+        if !row.is_empty() { f.calls[c].args = move row }
+        if f.calls[c].floats.is_empty() && f.calls[pair.context].floats.is_empty() {
+            f.calls[c].made &= ~pair.slots
+            f.calls[c].tested_words &= ~pair.slots
+        }
+        let keep = keep_callback(w, mut f, c, 1, 1, mut out)
+        if keep < f.calls[c].args.len() { out.dropped = true; f.calls[c].args.truncate(keep) }
     }
     let singles = supplied_singles(w, f.blocks[0].addr)
     if singles != 0 { narrow_callback_inputs(mut f, users, singles) }
