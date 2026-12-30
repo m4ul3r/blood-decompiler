@@ -652,8 +652,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   own cold part is still local. A direct call or jump from another function rules out the startup
   bound and a forced `int` for the first argument, even when a named unit omits the caller.
   A word supplied through a wrapper survives a shorter call on another path, even behind a changed
-  argument or a register loaded with the callback address. A branch can test a calculation's flags
-  while leaving its value for a later argument. A register clobbered on the short path limits guesses,
+  argument or a register loaded with the callback address. This includes writes before a branch.
+  Testing a calculated word, either directly or through its flags, can leave it in place for the
+  callback. A register clobbered on the short path limits guesses,
   but cannot cancel a write for a different callback. In `unit` the short call has `UNDEFINED` where
   startup or a previous call supplied nothing. Every copy of one such input still has the same value.
   Reading follows untouched words through wrappers after inference, so that an omission note cannot
@@ -1082,6 +1083,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   register that nobody set, so results lose their upper half and calls their arguments. Registers that it names as its
   result, or that hold its answer (`x86.answers`), get the same with the width of the operand. All that it only may change
   gets `Undef`: a call for a hypervisor or an instruction that nobody knows would pass every register on to the next call.
+  An unknown result stays in a contiguous list, but is not evidence for extending it across a missing word.
   In `fragments`, the comment behind `UNDEFINED` says which instruction it was (`Node.made_by`). What it reads from a
   variable is in `ir.Func.consumed` and counts as used until the last `compact` before the text: otherwise parameters and
   results that only such an instruction gets would be missing, or narrower than what it gets. An analysis that goes
