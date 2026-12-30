@@ -394,14 +394,14 @@ def prepare_test(job):
     return places, problem
 
 
-def check_behavior(job, tool, prefix, places, preamble, shown):
+def check_behavior(job, tool, prefix, places, preamble, shown, compiled):
     """Record even the functions with no debug information and the comparisons we could not make."""
     specs = [s for s in job["specs"] if places[s[0]] in shown and shown[places[s[0]]]["result"] is not None]
     outcomes, compared = {}, set()
     if specs:
         _, _, outcomes, compared = roundtrip.compare_readable(
             job["target"], tool, job["path"], specs, job["trials"], prefix, job["label"], False,
-            lambda name: preamble + shown[places[name]]["text"])
+            lambda name: preamble + shown[places[name]]["text"], compiled=compiled)
     behavior = {}
     for name, address in places.items():
         if name in outcomes:
@@ -418,11 +418,13 @@ def measure(job):
     truth = Truth(job["debug"], job["sources"]) if not problem else None
     wanted = truth.functions if truth else {}
     runs, graphs = [], {}
+    # Share links only within this original library and target. --keep promises each tool's files.
+    compiled = {} if places and len(job["tools"]) > 1 and not job.get("keep") else None
     for index, tool in enumerate(job["tools"]):
         text, status, error, seconds = run_tool(tool, job["path"])
         preamble, shown = read_output(text if status == 0 else "", truth.mask if truth else ~0)
         distances = graphs_of(job, wanted, shown, graphs) if job["graphs"] and wanted else {}
-        behavior = check_behavior(job, tool, f"{job['path']}-{index}", places, preamble, shown) if places else {}
+        behavior = check_behavior(job, tool, f"{job['path']}-{index}", places, preamble, shown, compiled) if places else {}
         functions = {f"{address:x}": judge(want, shown.get(address), behavior.get(address), distances.get(address), truth.word) for address, want in wanted.items()}
         wrong = sorted(item["name"] for item in behavior.values() if item["outcome"] == "WRONG")
         incomplete = any(address not in shown or shown[address]["result"] is None for address in wanted)
@@ -636,7 +638,7 @@ def main():
             if not programs:
                 sys.exit("no programs: a directory for --programs has pairs NAME and NAME.dbg, and tests/*.c need gcc or clang")
             for p in programs:
-                p.update(tools=tools, sources=sources, graphs=options.graphs)
+                p.update(tools=tools, sources=sources, graphs=options.graphs, keep=bool(options.keep))
             measured = dict(pool.map(measure, programs))
         new = {label: measured[label][0] for label in paths}
         base = {label: measured[label][1] for label in paths} if options.base else None

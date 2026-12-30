@@ -95,6 +95,31 @@ EOF
         self.assertEqual(changed["new_wrong"], changed["lost_clean"])
         self.assertTrue(any("more WRONG" in reason for reason in failures))
 
+    def test_identical_body_does_not_hide_a_preamble_change(self):
+        bad = self.script("macro", f'"{self.good}" "$@" | sed \'/^#define ADD/s/+ 1/+ 2/\'\n')
+        _, new, old, changed, _ = self.compare(bad)
+        self.assertEqual((old["wrong"], new["wrong"], len(changed["new_wrong"])), (0, 1, 1))
+
+    def test_identical_fragment_can_use_different_unit_helpers(self):
+        fragment = self.tool("fragment", "extern int adjust(int); return adjust(a1);")
+
+        def with_helper(name, step):
+            return self.script(name, f'''if [ "$1" != unit ]; then exec "{fragment}" "$@"; fi
+cat <<EOF
+static inline int adjust(int x) {{ return x + {step}; }}
+
+int answer(int x);
+
+int answer(int x) {{
+    return adjust(x);
+}}
+EOF
+''')
+
+        self.good = with_helper("old", 1)
+        _, new, old, changed, _ = self.compare(with_helper("new", 2))
+        self.assertEqual((old["verified_clean"], new["wrong"], len(changed["new_wrong"])), (1, 1, 1))
+
     def test_unavailable_is_not_a_match(self):
         tool = self.tool("unavailable", "extern int32_t absent(void); return absent();")
         run, new, old, changed, failures = self.compare(tool)
