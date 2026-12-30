@@ -9,8 +9,6 @@ priv const MOST_ON_STACK: u64 = 512
 pub struct Finished {
     pub lifted: Lifted
     pub signature: abi.Signature
-    /// When that was, in terms of `Scheduler.clock`.
-    pub at: u64
     pub basis: Basis
     /// Incoming precision at the time of the lift, also checked when
     /// applying reports from callers that were analyzed in the same batch.
@@ -192,7 +190,8 @@ priv fn World.shows_unwanted(w: World, addr: u64) -> bool {
         let from = callers[k]
         if from == addr { continue }
         let .Some(last) = w.finished.get_view(from) else { return false }
-        if last.at < told || last.hands_on.numbers.contains(addr) { return false }
+        let .Some(at) = w.scheduler.finished_at.get_cloned(from) else { return false }
+        if at < told || last.hands_on.numbers.contains(addr) { return false }
     }
     w.sees_callers(addr)
 }
@@ -239,7 +238,8 @@ priv fn handed_results(f: ir.Func) -> HandedResults {
 priv fn World.is_current(w: World, addr: u64) -> bool {
     let .Some(last) = w.finished.get_view(addr) else { return false }
     if last.singles != supplied_singles(w, addr) || last.basis != w.basis(addr, w.doubtful.contains(addr)) || w.is_misled(last.lifted) { return false }
-    !w.scheduler.changed_since(last.lifted, last.at)
+    let .Some(at) = w.scheduler.finished_at.get_cloned(addr) else { return false }
+    !w.scheduler.changed_since(last.lifted, at)
 }
 
 priv const LOST_SECOND: str = "it may return a second word in rdx, which C cannot do on 64-bit Windows, so that word is missing"
@@ -292,7 +292,7 @@ priv fn World.finalize(w: World, addr: u64, move lifted: Lifted, keep_result: bo
             break true
         } else { false }) { signature.ignored = 0 }
     }
-    Finished { lifted, signature, pair_offer, at: w.scheduler.clock, basis: w.basis(addr, is_doubtful), singles: supplied_singles(w, addr), place_callees, undecided, hands_on: handed_results(lifted.f), reads_first: w.reads_first(lifted.f), needs_number: w.needs_number(lifted) }
+    Finished { lifted, signature, pair_offer, basis: w.basis(addr, is_doubtful), singles: supplied_singles(w, addr), place_callees, undecided, hands_on: handed_results(lifted.f), reads_first: w.reads_first(lifted.f), needs_number: w.needs_number(lifted) }
 }
 
 /// Lifts `f` with everything that is known by now, and with the result that callers have been told about.
@@ -534,10 +534,39 @@ pub fn World.finish_indexed(mut w: World, functions: Vec<elf.Function>, lift_run
     } else { w.finish_calls(functions, lift_runtime, mut studies) }
 }
 
+/// `at` is always from before the whole batch. The relative order of changes
+/// matters to the scheduler, not to those who only inspect a finished body.
+priv fn remember_finished(mut w: World, addr: u64, at: u64, move done: Finished) {
+    w.scheduler.finished_at.insert(addr, at)
+    w.finished.insert(addr, move done)
+}
+
+/// Validate everything on entry and after learning new callees. Otherwise `previous` holds
+/// every eligible index that was not current, including those at the round limit. Only
+/// those functions could have a new body or become doubtful. For the rest, neither their
+/// basis nor incoming precision nor written slots changed: only callee contracts could
+/// expire. Use the actual lift's dependencies, not the reverse edges from earlier studies.
+priv fn open_lifts(w: World, functions: [elf.Function], lift_runtime: bool, previous: [u64] = [], checked_at: u64 = 0) -> Vec<u64> {
+    let open: Vec<u64> = []
+    let i: u64 = 0
+    for k in 0..functions.len() {
+        let addr = functions[k].addr
+        if previous.is_empty() || (i < previous.len() && previous[i] == k) {
+            if !previous.is_empty() { i += 1 }
+            if w.is_current(addr) { continue }
+        } else {
+            let .Some(last) = w.finished.get_view(addr) else { continue }
+            if !w.scheduler.changed_since(last.lifted, checked_at) { continue }
+        }
+        if !w.failed.contains(addr) && (lift_runtime || !w.image.soft_floats.contains(addr)) { open.push(k) }
+    }
+    open
+}
+
 priv fn World.finish_calls(mut w: World, functions: Vec<elf.Function>, lift_runtime: bool, mut studies: StudyCache) needs { std.tasks.Tasks, Progress } {
     let rounds: Map<u64, u64> = Map.new()
+    let open = open_lifts(w, functions, lift_runtime)
     loop {
-        let open = [k for k in 0..functions.len() if !w.is_current(functions[k].addr) && !w.failed.contains(functions[k].addr) && (lift_runtime || !w.image.soft_floats.contains(functions[k].addr))]
         let rest = [k for k in open if (rounds.get_cloned(functions[k].addr) ?? 0) < MOST_LAST_ROUNDS]
         if rest.len() == 0 {
             for k in open {
@@ -550,13 +579,15 @@ priv fn World.finish_calls(mut w: World, functions: Vec<elf.Function>, lift_runt
         }
         for k in rest { rounds.insert(functions[k].addr, (rounds.get_cloned(functions[k].addr) ?? 0) + 1) }
         let addrs = [functions[k].addr for k in rest]
+        let at = w.scheduler.clock
         let done = if studies.is_on { w.lift_cached(functions, rest, mut studies) } else {
             also_alone(addrs, std.tasks.par_map_dynamic(rest.view_of(), 1, { k => w.lift_watched(functions[k]) }), { k => w.lift_once_more(functions[rest[k]]) })
         }
-        let made: Vec<(u64, Jumps, Result<Finished, Vec<u64>>)> = []
-        for (j, last) in move done { made.push((addrs[made.len()], j, last)) }
         let new: Vec<u64> = []
-        for (addr, j, result) in move made {
+        let i: u64 = 0
+        for (j, result) in move done {
+            let addr = addrs[i]
+            i += 1
             w.jumps.insert(addr, j)
             match move result {
                 .Ok(last) => {
@@ -578,12 +609,19 @@ priv fn World.finish_calls(mut w: World, functions: Vec<elf.Function>, lift_runt
                         w.found.insert(addr, last.signature.clone())
                         w.scheduler.touch(addr)
                     }
-                    w.finished.insert(addr, last)
+                    remember_finished(mut w, addr, at, move last)
                 }
                 .Err(callees) => for to in callees { new.push(to) }
             }
         }
-        if new.len() > 0 { w.learn_watched(new, []) }
+        if !new.is_empty() {
+            w.learn_watched(new, [])
+            open = open_lifts(w, functions, lift_runtime)
+        } else if w.scheduler.clock == at {
+            open.retain { k => !w.is_current(functions[k].addr) }
+        } else {
+            open = open_lifts(w, functions, lift_runtime, open, at)
+        }
     }
 }
 
@@ -652,7 +690,7 @@ pub fn World.study(w: World, addr: u64) -> Report {
 
 /// Adds what the analysis of the function at `addr` showed, and marks the functions that this changes
 /// something for.
-pub fn World.apply(mut w: World, addr: u64, move found: Finding) {
+pub fn World.apply(mut w: World, addr: u64, move found: Finding, at: u64) {
     let Finding { done, returns, is_single, second, leftover, is_starved, is_starved_of_numbers, takes_flags, demand, notes } = move found
     // Only the world needs the direct callee list. Keep this lift's register
     // observations with its body, just as a final relift does.
@@ -718,9 +756,9 @@ pub fn World.apply(mut w: World, addr: u64, move found: Finding) {
     }
     // Others that were analyzed at the same time may have shown more about it. Among them can be a callee
     // that only turned up while this one was lifted.
-    if w.demand(addr) != demand || supplied_singles(w, addr) != done.singles || w.is_misled(lifted) || w.scheduler.changed_since(lifted, done.at) { w.mark_stale(addr) }
+    if w.demand(addr) != demand || supplied_singles(w, addr) != done.singles || w.is_misled(lifted) || w.scheduler.changed_since(lifted, at) { w.mark_stale(addr) }
     let callees = lifted.callees.clone()
-    w.finished.insert(addr, done)
+    remember_finished(mut w, addr, at, move done)
     for to in callees { if w.shows_unwanted(to) { w.unwanted.insert(to); w.mark_stale(to) } }
     if changed { w.tell_callers(addr) }
 }

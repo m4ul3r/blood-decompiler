@@ -198,11 +198,16 @@ a budget for old pages of four times the input size, at least 128 KiB and at mos
 none are kept. A different mapping or other global assumption rules out this shortcut. The project's own
 journal and its checkpoints have no such limit.
 
-For new inputs the scheduler still checks the program as a whole. It reuses analyses of individual functions
-when their inputs have not changed. Maps record which entries a task looks up, including missing ones (`watch/`).
+For new inputs the scheduler still considers all roots. Each wave sees a single snapshot, even when the
+results are applied one by one. Changing when a function ran does not change what another function reads
+from its finished body. A real change to an input does: maps record the lookups a task makes, including
+missing entries (`watch/`).
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
 undo. The scheduler still applies all results in the usual order, and an old result never counts as something that is known.
+On a long chain of invalidations it keeps track of which callees still hold a caller back. A new call can
+change that order. The final pass checks every selected function on entry and after learning new callees;
+between rounds it rechecks unresolved functions and looks for changes to the contracts the others used.
 Each function's index rows likewise keep a record of the lookups made while describing and printing it.
 The type pass saves each body's own observations, including strings, tables and the uses of call results,
 with the body and the other inputs it read. It combines them in the current order, never starting with an old
