@@ -644,17 +644,21 @@ proves correct behavior. For timing and peak memory, run one input per process.
   of their own, `unit` also keeps possible words at other calls through pointers, even behind an argument that a caller
   changed. It waits for the limits from the whole chain of callers (`World.possible_words`). A known pair
   or a 64-bit integer result on ARM32 can supply its high word without a move, even if a shorter path
-  clobbers it before the same call. Registers inherited from program startup can only hold three words
-  and no floating-point numbers; `main` can still prepare more arguments itself. A direct call or jump
-  (even a conditional one) from another function rules out that bound and a forced `int` for the first
-  argument, even when a named unit omits the caller. A word supplied through a wrapper survives a shorter
-  call on another path, even behind a changed argument. A register clobbered on the short path limits guesses,
+  clobbers it before the same call. This also applies when the paths meet at the callback itself.
+  A unit assigns `UNDEFINED` on the missing path rather than reading an uninitialized local.
+  Registers inherited from program startup can only hold three words and no floating-point numbers;
+  `main` can still prepare more arguments itself. Only after discovery has settled the function bounds
+  can a conditional jump back to the entry be told from a tail call. A backedge in the function's
+  own cold part is still local. A direct call or jump from another function rules out the startup
+  bound and a forced `int` for the first argument, even when a named unit omits the caller.
+  A word supplied through a wrapper survives a shorter call on another path, even behind a changed
+  argument. A register clobbered on the short path limits guesses,
   but cannot cancel a write for a different callback. In `unit` the short call has `UNDEFINED` where
   startup or a previous call supplied nothing. Every copy of one such input still has the same value.
-  Reading follows untouched words through wrappers after inference,
-  so that an omission note cannot change a signature. A saved copy of the callback address does not
-  show that the argument register still holds it after another call. `unit` also hands on
-  words at a call of a function of another file without a prototype, if there is no
+  Reading follows untouched words through wrappers after inference, so that an omission note cannot
+  change a signature. A named query also looks through a short frame setup before a forwarding call.
+  A saved copy of the callback address does not show that the argument register still holds it after
+  another call. `unit` also hands on words at a call of a function of another file without a prototype, if there is no
   other call. Reading has a note for the latter, again only where the function does nothing else: in libssl, 15 of
   those 28 calls did lose an argument, but
   only 2 of 199 others. Counting what a caller has set in another block as an argument was tried, too, and cost 93 clean
