@@ -1,0 +1,471 @@
+/// Byte runs assembled by ordinary stores, for the reading view only.
+namespace emit
+
+priv const STORE_BYTES: u64 = 32
+priv const STORE_LIMIT: u64 = 16
+priv const READ_RANGES: u64 = 8
+priv const STORE_BASE_STEPS: u64 = 64
+priv const SPILL_STEPS: u64 = 32
+
+priv struct StoreText { at: Point, count: u64, text: str }
+
+@derive(Copy)
+priv struct ReadRange { lo: i64, hi: i64 }
+
+priv fn add_offset(at: i64, by: i64) -> Option<i64> {
+    if (by > 0 && at > std.i64.MAX - by) || (by < 0 && at < std.i64.MIN - by) { return .None }
+    .Some(at + by)
+}
+
+priv fn fits_offset(f: ir.Func, at: i64) -> bool { ir.signed(at.to_u64() & ir.mask(f.word), f.word) == at }
+
+/// Move a read back to its base by an exact or bounded displacement. An uncertain range can only veto.
+priv fn moved_read(f: ir.Func, range: Option<ReadRange>, low: i64, high: i64) -> Option<ReadRange> {
+    let r = range?
+    let lo = add_offset(r.lo, low)?
+    let hi = add_offset(r.hi, high)?
+    if !fits_offset(f, lo) || !fits_offset(f, hi - 1) { return .None }
+    .Some(ReadRange { lo, hi })
+}
+
+@derive(Copy)
+priv enum ReadBase { Value(u32), Image }
+
+@derive(Copy)
+priv enum ReturnedAddress { Unknown, Fresh, FirstArgument }
+
+/// Only library contracts say that an allocation cannot return one of its size arguments.
+/// A realloc can keep its first argument, at the same base. Unknown calls may return an alias.
+priv fn returned_address(w: lift.World, call: ir.Call) -> ReturnedAddress {
+    let .Direct(raw) = call.callee else { return .Unknown }
+    let to = w.stands_for(raw)
+    let .Some(sig) = w.table_signature(to) else { return .Unknown }
+    if sig.result != .Pointer { return .Unknown }
+    let .Some(name) = w.library_name(to) else { return .Unknown }
+    match name {
+        "malloc" | "calloc" | "aligned_alloc" | "memalign" | "valloc" | "pvalloc" => .Fresh
+        "realloc" | "reallocarray" => .FirstArgument
+        _ => .Unknown
+    }
+}
+
+/// An explicit full-width write to the same slot supplies a possible pointer origin.
+/// A write through another base could alias the slot, but need not: the saved value stays
+/// a possibility for vetoing a note, never a proof that a load may be replaced.
+priv fn saved_in(f: ir.Func, block: u32, index: u64, slot: ir.Place) -> Option<u32> {
+    let b = block
+    let i = index
+    let crosses_block = false
+    for _ in 0..SPILL_STEPS {
+        if i == 0 {
+            let preds: view Vec<u32> = f.blocks[b].preds
+            if preds.len() != 1 || (!crosses_block && !f.is_steady(slot.base)) { return .None }
+            crosses_block = true
+            b = preds[0]
+            i = f.blocks[b].stmts.len()
+            continue
+        }
+        i -= 1
+        match f.blocks[b].stmts[i] {
+            .Store { addr, value } => {
+                let write = f.place(addr, f.node(value).bits)
+                if write.base != slot.base { continue }
+                match f.overlap(slot, write) {
+                    .Same => return if f.node(value).bits == f.word { .Some(f.resolve(value)) } else { .None }
+                    .Maybe => return .None
+                    .Apart => ()
+                }
+            }
+            .Call(_) | .Asm(_) => return .None
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv struct AddressSources {
+    spills: Map<u32, u32>
+    returns: Vec<ReturnedAddress>
+}
+
+priv fn address_sources(w: lift.World, f: ir.Func, live: Vec<bool>) -> AddressSources {
+    let spills: Map<u32, u32> = Map.new()
+    for b in 0..f.blocks.len() {
+        let s: view Vec<ir.Stmt> = f.blocks[b].stmts
+        for i in 0..s.len() {
+            let .Load(raw) = s[i] else { continue }
+            let id = f.resolve(raw)
+            let n = f.nodes[id]
+            if !live[id] || n.op != .Load || n.bits != f.word { continue }
+            if saved_in(f, b.to_u32(), i, f.place_of(id)) is .Some(value) { spills.insert(id, value) }
+        }
+    }
+    AddressSources { spills, returns: [returned_address(w, c) for c in f.calls] }
+}
+
+/// `NONE` indexes the frame and an empty row means an unbounded access. Keep disjoint
+/// alternatives separate until widening is needed to finish a cycle.
+priv struct StoreReads {
+    ranges: Map<u32, Vec<ReadRange>> = Map.new()
+    work: Vec<(ReadBase, Option<ReadRange>)> = []
+    expanded: Set<u32> = Set.new()
+    steps_left: u64 = std.u64.MAX
+}
+
+priv fn StoreReads.need(mut reads: StoreReads, f: ir.Func, raw: u32, range: Option<ReadRange>) {
+    if raw == ir.NONE { return }
+    let id = f.resolve(raw)
+    let n = f.nodes[id]
+    if n.op == .Const { return }
+    if n.op == .Address {
+        let offset = ir.signed(n.imm, f.word)
+        reads.work.push((.Image, moved_read(f, range, offset, offset)))
+        return
+    }
+    let base = if n.op == .Frame { ir.NONE } else { id }
+    let at = if n.op == .Frame { moved_read(f, range, n.imm.to_i64(), n.imm.to_i64()) } else { range }
+    if reads.ranges.get_view(base) is .Some(old) {
+        if old.is_empty() { return }
+        if at is .Some(r) {
+            for one in old { if one.lo <= r.lo && one.hi >= r.hi { return } }
+            if old.len() >= READ_RANGES { at = .None }
+        }
+    }
+    if at is .Some(r) { reads.ranges.push_entry(base, r) } else { reads.ranges.insert(base, []) }
+    reads.work.push((.Value(base), at))
+}
+
+/// Follow the address sources, not the condition of a select. Charge the store walk for
+/// each node's fan-in once; range widening bounds subsequent updates on loop edges.
+priv fn StoreReads.follow(mut reads: StoreReads, f: ir.Func, links: AddressSources, id: u32, range: Option<ReadRange>) {
+    if id == ir.NONE { return }
+    if range.is_some() && reads.ranges.get_view(id) is .Some(row) && row.is_empty() { return }
+    let n = f.nodes[id]
+    let args = if n.op == .Call { links.returns[n.imm] } else { ReturnedAddress.Unknown }
+    if reads.steps_left != std.u64.MAX && reads.expanded.insert(id) {
+        let cost = match n.op {
+            .Phi => f.phis[n.imm].args.len()
+            .Call => match args {
+                .Fresh => 0
+                .FirstArgument => 1
+                .Unknown => f.calls[n.imm].args.len()
+            }
+            _ => 3
+        }
+        reads.steps_left = reads.steps_left.saturating_sub(cost)
+        if reads.steps_left == 0 { return }
+    }
+    match n.op {
+        .Load => if links.spills.get_cloned(id) is .Some(value) { reads.need(f, value, range) }
+        .Phi => for a in f.phis[n.imm].args { reads.need(f, a, range) }
+        .Select => { reads.need(f, n.b, range); reads.need(f, n.c, range) }
+        .Add if n.bits == f.word => for (base, index) in [(n.a, n.b), (n.b, n.a)] {
+            if f.as_const(base).is_some() { continue }
+            let at: Option<ReadRange> = if range.is_none() { .None } else if f.as_const(index) is .Some(k) {
+                let by = ir.signed(k, n.bits)
+                moved_read(f, range, by, by)
+            } else {
+                let last = largest(f, index, 6)
+                if ir.signed(last, f.node(index).bits) >= 0 { moved_read(f, range, 0, last.to_i64()) } else { .None }
+            }
+            reads.need(f, base, at)
+        }
+        .Sub if n.bits == f.word => {
+            if f.as_const(n.b) is .Some(k) {
+                let by = ir.signed(k, n.bits)
+                reads.need(f, n.a, if by == std.i64.MIN { .None } else { moved_read(f, range, -by, -by) })
+            } else { reads.need(f, n.a, .None); reads.need(f, n.b, .None) }
+        }
+        .Trunc | .Zext | .Sext => reads.need(f, n.a, if n.bits >= f.word && f.node(n.a).bits >= f.word { range } else { .None })
+        .Call => match args {
+            .Fresh => ()
+            .FirstArgument => if f.calls[n.imm].args.len() > 0 { reads.need(f, f.calls[n.imm].args[0], range) }
+            .Unknown => for a in f.calls[n.imm].args { reads.need(f, a, .None) }
+        }
+        .CallExtra => reads.need(f, f.calls[n.call_index()].node, .None)
+        _ if n.op.is_pure() => for a in [n.a, n.b, n.c] { reads.need(f, a, .None) }
+        _ => ()
+    }
+}
+
+priv struct StoreReaders {
+    values: Map<u32, Vec<ReadRange>>
+    links: AddressSources
+    image: Vec<ReadRange>
+    any_image: bool
+}
+
+/// Index reads once, not once per note. Image offsets share a coordinate system even
+/// when unrelated objects use different address nodes; index their interval union.
+priv fn store_reads(w: lift.World, f: ir.Func) -> StoreReaders {
+    let reads = StoreReads {}
+    let live = f.live()
+    let links = address_sources(w, f, live)
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if live[i] && n.op == .Load { reads.need(f, n.a, .Some(ReadRange { lo: 0, hi: (n.bits.to_i64() + 7) / 8 })) }
+    }
+    let image: Vec<ReadRange> = []
+    let any_image = false
+    while (try reads.work.pop()).ok() is .Some((base, range)) {
+        if base is .Value(id) { reads.follow(f, links, id, range) }
+        else if range is .Some(r) { if !any_image { image.push(r) } }
+        else { any_image = true; image.clear() }
+    }
+    image.sort_by { a, b => a.lo.cmp(b.lo) }
+    for i in 1..image.len() { image[i].hi = std.num.max(image[i].hi, image[i - 1].hi) }
+    StoreReaders { values: move reads.ranges, links: move links, image: move image, any_image }
+}
+
+priv fn overlaps_read(reads: StoreReaders, base: ReadBase, range: Option<ReadRange>) -> bool {
+    if base is .Value(id) {
+        let .Some(ranges) = reads.values.get_view(id) else { return false }
+        let .Some(one) = range else { return true }
+        if ranges.is_empty() { return true }
+        for r in ranges { if r.lo < one.hi && one.lo < r.hi { return true } }
+        return false
+    }
+    if reads.any_image { return true }
+    let .Some(one) = range else { return !reads.image.is_empty() }
+    let low: u64 = 0
+    let high = reads.image.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if reads.image[mid].lo < one.hi { low = mid + 1 } else { high = mid }
+    }
+    low > 0 && one.lo < reads.image[low - 1].hi
+}
+
+/// A selected or reloaded store base can share a source with a direct reader, too.
+priv fn reads_stores(f: ir.Func, reads: StoreReaders, run: ir.Place, mut walk: StoreReads) -> bool {
+    if reads.values.is_empty() && reads.image.is_empty() && !reads.any_image { return false }
+    let range: Option<ReadRange> = .Some(ReadRange { lo: run.offset, hi: run.offset + run.size.to_i64() })
+    let .Value(root) = run.base else { return overlaps_read(reads, .Value(ir.NONE), range) }
+    if overlaps_read(reads, .Value(root), range) { return true }
+    match f.nodes[root].op {
+        .Input | .Undef | .Unknown | .Weak => return false
+        .Load if !reads.links.spills.contains(root) => return false
+        _ => ()
+    }
+    walk.ranges.clear()
+    walk.work.clear()
+    walk.expanded.clear()
+    walk.steps_left = STORE_BASE_STEPS
+    walk.follow(f, reads.links, root, range)
+    while (try walk.work.pop()).ok() is .Some((base, at)) {
+        if overlaps_read(reads, base, at) { return true }
+        if base is .Value(id) { walk.follow(f, reads.links, id, at) }
+        if walk.steps_left == 0 { return true }
+    }
+    walk.steps_left == 0
+}
+
+/// A compiler can duplicate the stores and the following load in both arms instead of
+/// selecting the destination. Recognize that pair only when it has matching writes
+/// and the same image read, not merely an unrelated store or load of a global.
+priv fn image_arm(f: ir.Func, b: u32, count: u64) -> bool {
+    let preds: view Vec<u32> = f.blocks[b].preds
+    if preds.len() != 1 { return false }
+    let .Branch { yes, no, .. } = f.blocks[preds[0]].end else { return false }
+    let other = if yes == b { no } else { yes }
+    if other == b || f.blocks[other].preds.len() != 1 { return false }
+    let here: view Vec<ir.Stmt> = f.blocks[b].stmts
+    let there: view Vec<ir.Stmt> = f.blocks[other].stmts
+    let reader = if here.len() > count && there.len() > count {
+        let .Load(a) = here[count] else { return false }
+        let .Load(c) = there[count] else { return false }
+        if f.node(a).op != .Load || f.node(c).op != .Load || f.place_of(a) != f.place_of(c) { return false }
+        f.place_of(a)
+    } else {
+        if here.len() != count || there.len() != count { return false }
+        let .Jump(to) = f.blocks[b].end else { return false }
+        let .Jump(join) = f.blocks[other].end else { return false }
+        if to != join || f.blocks[to].stmts.is_empty() { return false }
+        let .Load(a) = f.blocks[to].stmts[0] else { return false }
+        if f.node(a).op != .Load { return false }
+        f.place_of(a)
+    }
+    if reader.base != .Image { return false }
+    let shift: i64 = 0
+    let overlaps = false
+    for k in 0..count {
+        let .Store { addr: left, value } = here[k] else { return false }
+        let .Store { addr: right, value: word } = there[k] else { return false }
+        if f.resolve(value) != f.resolve(word) { return false }
+        let bits = f.node(value).bits
+        let from = f.place(left, bits)
+        let at = f.place(right, bits)
+        if at.base != .Image { return false }
+        if k == 0 { shift = at.offset.wrapping_sub(from.offset) }
+        if from.offset.wrapping_add(shift) != at.offset { return false }
+        if f.overlap(at, reader) != .Apart { overlaps = true }
+    }
+    overlaps
+}
+
+/// Only writes to an actual shared address expression establish one run. Fixed addresses
+/// can be device registers, and a store through another pointer may intervene.
+priv fn written_at(f: ir.Func, s: ir.Stmt, floating: Vec<bool>) -> Option<ir.Place> {
+    let .Store { addr, value } = s else { return .None }
+    let id = f.resolve(value)
+    let n = f.nodes[id]
+    if n.op != .Const || (n.bits != 8 && n.bits != 16 && n.bits != 32 && n.bits != 64) { return .None }
+    if id.to_u64() < floating.len() && floating[id] { return .None }
+    let place = f.place(addr, n.bits)
+    let last = add_offset(place.offset, place.size.to_i64())? - 1
+    if !fits_offset(f, place.offset) || !fits_offset(f, last) { return .None }
+    match place.base {
+        .Value(root) => if f.nodes[root].op == .Undef || f.nodes[root].op == .Unknown || f.nodes[root].op == .Weak { return .None }
+        .Frame => ()
+        .Image | .Fixed => return .None
+    }
+    .Some(place)
+}
+
+@derive(Copy)
+priv enum ByteReader { Unknown, Text, Counted { size: u64, compares: bool } }
+
+/// A counted reader proves an extent, not termination. Either kind of reader must start at
+/// the first byte of the run, not at an interior offset or another argument.
+priv fn byte_reader(w: lift.World, f: ir.Func, next: ir.Stmt, run: ir.Place) -> ByteReader {
+    let .Call(id) = next else { return .Unknown }
+    let n = f.node(id)
+    if n.op != .Call { return .Unknown }
+    let c: view ir.Call = f.calls[n.imm]
+    let .Direct(to) = c.callee else { return .Unknown }
+    let .Some(name) = library_name(w, c) else { return .Unknown }
+    for k in 0..c.args.len() {
+        let at = f.place(c.args[k], 8)
+        if at.base != run.base || at.offset != run.offset { continue }
+        let counted = match name {
+            "memcmp" | "bcmp" => k < 2
+            "write" | "memcpy" | "memmove" | "mempcpy" => k == 1
+            "fwrite" | "fwrite_unlocked" => k == 0
+            _ => false
+        }
+        if counted { return .Counted { size: library_reach(w, f, c, to, k), compares: name == "memcmp" || name == "bcmp" } }
+        if reads_library_text(w, f, c, k) && length_argument(w, c, k).is_none() { return .Text }
+    }
+    .Unknown
+}
+
+/// Apply writes in execution order, independently of address order. A coverage bit is not
+/// a value: a hole is not a NUL, and a final write can replace a byte already covered.
+priv fn store_excerpt(f: ir.Func, writes: [ir.Stmt], run: ir.Place, big: bool, reader: ByteReader, returns: bool) -> Option<str> {
+    if run.size < 4 || run.size > STORE_BYTES || writes.len() > STORE_LIMIT { return .None }
+    if reader is .Counted { size, .. } && size != run.size { return .None }
+    let data: [u8; 32] = [0; 32]
+    let covered: u64 = 0
+    let packed = false
+    let varied = false
+    let first: u64 = 0
+    let last: u64 = 0
+    for stmt in writes {
+        let .Store { addr, value } = stmt else { return .None }
+        let n = f.node(value)
+        let part = f.place(addr, n.bits)
+        let offset = (part.offset - run.offset).to_u64()
+        if first == 0 { first = part.size }
+        last = part.size
+        if part.size >= 4 { packed = true }
+        if part.size != first || covered & (ir.mask(part.size.to_u8()) << offset) != 0 { varied = true }
+        for i in 0..part.size {
+            let k = if big { part.size - 1 - i } else { i }
+            data[offset + i] = ((n.imm >> (8 * k)) & 255).to_u8()
+            covered |= 1u64 << (offset + i)
+        }
+    }
+    if last == run.size || covered != ir.mask(run.size.to_u8()) { return .None }
+    let counted = reader is .Counted { .. }
+    let compares = if reader is .Counted { compares, .. } { compares } else { false }
+    let terminated = data[run.size - 1] == 0
+    if reader is .Text && !terminated { return .None }
+    // Split subword stores lack the width changes of a packed write. Without a consumer
+    // or a real NUL, accept only a full run beyond one word directly before return.
+    if !packed {
+        if run.size <= 4 || (!terminated && !counted && !returns) { return .None }
+    } else if !varied && !(reader is .Text) { return .None }
+    let end = if terminated { run.size - 1 } else { run.size }
+    let letters = false
+    let differs = false
+    let characters: u64 = 0
+    let first_char: u8 = 0
+    for k in 0..end {
+        let c = data[k]
+        if compares && c == 0 { continue }
+        if c != '\n' && c != '\t' && c != '\r' && (c < ' ' || c > 126) { return .None }
+        // Four-character tags can look printable even with a zero after the word.
+        if end == 4 && c >= 'A' && c <= 'Z' && !(reader is .Text) { return .None }
+        if c >= 'a' && c <= 'z' { letters = true }
+        if characters == 0 { first_char = c }
+        if c != first_char { differs = true }
+        characters += 1
+    }
+    if !letters || !differs || characters < 4 { return .None }
+    let shown = if counted { run.size } else { end }
+    let bytes = (try std.text.from_utf8_slice(data[..shown])).ok()?
+    // Quoting protects the literal, not the surrounding C comment.
+    let text = quote(bytes).replace("*/", "*\\057").replace("/*", "\\057*")
+    let end_note = if counted { "${run.size} counted bytes" } else if terminated { "NUL at +$end" } else { "${run.size} bytes, no NUL" }
+    .Some("/* bytes: $text ($end_note) */")
+}
+
+/// Use the actual memory statements: even a load inlined during printing is a barrier.
+priv fn store_texts(w: lift.World, f: ir.Func, floating: Vec<bool>) -> Map<(u32, u32), StoreText> {
+    let notes: Map<(u32, u32), StoreText> = Map.new()
+    if w.mode != .Readable || f.keeps_order || w.image.microcontroller { return notes }
+    let reads = Option<StoreReaders>.None
+    let walk = StoreReads {}
+    for b in 0..f.blocks.len() {
+        let list: view Vec<ir.Stmt> = f.blocks[b].stmts
+        let k: u64 = 0
+        while k + 1 < list.len() {
+            let start = k
+            k += 1
+            if !(list[k] is .Store) { continue }
+            let .Some(one) = written_at(f, list[start], floating) else { continue }
+            let lo = one.offset
+            let hi = lo + one.size.to_i64()
+            while k < list.len() {
+                let .Some(next) = written_at(f, list[k], floating) else { break }
+                if next.base != one.base { break }
+                let end = next.offset + next.size.to_i64()
+                if next.offset >= hi.saturating_add(STORE_BYTES.to_i64()) || lo >= end.saturating_add(STORE_BYTES.to_i64()) { break }
+                lo = std.num.min(lo, next.offset)
+                hi = std.num.max(hi, end)
+                k += 1
+            }
+            if k == start + 1 || hi > lo.saturating_add(STORE_BYTES.to_i64()) { continue }
+            let run = ir.Place { base: one.base, offset: lo, size: (hi - lo).to_u64() }
+            let reader = if k < list.len() { byte_reader(w, f, list[k], run) } else { ByteReader.Unknown }
+            let returns = k == list.len() && f.blocks[b].end is .Return
+            let .Some(text) = store_excerpt(f, list.view_of()[start..k], run, w.image.big_endian, reader, returns) else { continue }
+            if start == 0 && image_arm(f, b.to_u32(), k) { continue }
+            if reads.is_none() { reads = .Some(store_reads(w, f)) }
+            if reads is .Some(known) && reads_stores(f, known, run, mut walk) { continue }
+            let .Store { addr, value } = list[start] else { continue }
+            notes.insert((f.resolve(addr), f.resolve(value)), StoreText { at: Point { block: b.to_u32(), index: start.to_u32() }, count: k - start, text })
+        }
+    }
+    if notes.is_empty() { return notes }
+    // Tree stores have no instruction ID. A repeated first store is not a safe anchor.
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].stmts.len() {
+            let .Store { addr, value } = f.blocks[b].stmts[i] else { continue }
+            let key = (f.resolve(addr), f.resolve(value))
+            if notes.get_view(key) is .Some(note) && (note.at.block.to_u64() != b || note.at.index.to_u64() != i) { notes.remove(key) }
+        }
+    }
+    notes
+}
+
+/// A note describes only the stores that still appear together on this rendered path.
+priv fn still_together(f: ir.Func, note: StoreText, rest: Vec<Rest>) -> bool {
+    if rest.len() < note.count - 1 { return false }
+    for j in 1..note.count {
+        let .One(.Store { addr, value }) = rest[rest.len() - j] else { return false }
+        let .Store { addr: at, value: word } = f.blocks[note.at.block].stmts[note.at.index.to_u64() + j] else { return false }
+        if f.resolve(at) != addr || f.resolve(word) != value { return false }
+    }
+    true
+}
