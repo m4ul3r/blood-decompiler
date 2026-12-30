@@ -97,9 +97,11 @@ Order, repeated requests and empty answers are preserved. An invalid pair fails 
 `status` reads the selected image and checks the saved index without building or repairing it. It reports `missing`,
 `current`, `stale`, `damaged`, `unavailable` or, with `--no-cache`, `disabled`. A valid index shows the generation,
 revision, completeness and how many function rows were rewritten. It also shows how many studies were reused
-or computed across all rounds, and how many finished bodies needed new type inputs. If it could restore the
-previous analysis instead, it says so. An annotation or checkpoint can advance the revision without making
-the index stale.
+or computed across all rounds and how many bodies needed new type inputs. `roots` counts entry decisions,
+not lifted functions. It shows how many came from unchanged groups, how many needed individual checks and
+whether the scheduler could reuse the order of waits. The surveys and reports reused in groups are part
+of the study count, not extra work. If it restored the previous analysis instead, it says so.
+An annotation or checkpoint can advance the revision without making the index stale.
 
 Examples of edits (use addresses and types appropriate to the selected image):
 
@@ -198,13 +200,20 @@ a budget for old pages of four times the input size, at least 128 KiB and at mos
 none are kept. A different mapping or other global assumption rules out this shortcut. The project's own
 journal and its checkpoints have no such limit.
 
-For new inputs the scheduler still considers all roots. Each wave sees a single snapshot, even when the
-results are applied one by one. Changing when a function ran does not change what another function reads
-from its finished body. A real change to an input does: maps record the lookups a task makes, including
-missing entries (`watch/`).
+For new inputs the scheduler checks groups of root addresses against what made them eligible last time.
+Changed groups are decided again, not just the function an edit names. With the same ordered roots and
+calls, it can use the earlier wait order without traversing the graph. It checks targets outside the roots
+even if they were not functions before: a new split part can change its callers without moving the call.
+Each wave sees a single snapshot, even when the results are applied one by one. Changing when a function
+ran does not change what another function reads from its finished body. Maps record the lookups a task
+makes, including missing entries (`watch/`).
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
 undo. The scheduler still applies all results in the usual order, and an old result never counts as something that is known.
+In a wave, unchanged groups can skip the individual jobs. A group names the exact studies from checked
+packs, in order. All the lookups of its members must still match in this wave. A mismatch, a lost read
+log or a removed pack sends the work back to individual checks. The optional scheduling data is bounded
+by a quarter of the study budget for one run.
 On a long chain of invalidations it keeps track of which callees still hold a caller back. A new call can
 change that order. The final pass checks every selected function on entry and after learning new callees;
 between rounds it rechecks unresolved functions and looks for changes to the contracts the others used.
@@ -1576,7 +1585,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   note, if the function saves a register right below it (`word_before` in `tests/by_value.c`).
 - On 32-bit machines, `table[k - 1000]` without any test of `k` counts in a unit from what is 4,000 bytes in front of the table. If
   that is another variable, there is no note.
-- New project inputs still require the scheduler to check earlier analyses. Type evidence from individual
-  bodies can be reused, but its propagation and parts of record inference still run across functions.
+- A project refresh can reuse admission decisions and the wait order, but still needs to validate studies
+  and apply their results in order. Type propagation and parts of record inference still run across functions.
   An edit can have a wide effect: a prototype for `lua_gettop` can change a field in a record shared
   by most of Lua, requiring hundreds of new descriptions.

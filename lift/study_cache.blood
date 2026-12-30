@@ -29,7 +29,7 @@ priv struct Study { pc: u64, stage: Stage, looks: watch.Log, seen: Fingerprint, 
 @derive(Copy, Eq, Ord)
 priv struct StudyKey { pc: u64, stage: Stage, seen: Fingerprint }
 
-priv struct SavedStudy { study: StudyKey, weight: u64, size: u64, raw: Vec<u8> }
+priv struct SavedStudy { study: StudyKey, weight: u64, size: u64, raw: Vec<u8>, serial: u64 }
 
 /// Older answers for the same function and stage form a chain, newest first.
 priv struct KnownStudy { older: Option<u64>, pack: u64, study: Study, needed: bool = false }
@@ -39,10 +39,20 @@ priv struct NewStudy { weight: u64, study: Study }
 /// Studies that are stored together, and how many bytes that is before they are compressed.
 pub struct StudyPack { pub body: Vec<u8>, pub size: u64 }
 
+/// Slots in the exact ordered sequence of packs, not addresses or projected dependencies.
+@derive(bind.Pack)
+priv struct Proof { slots: Vec<u64>, seen: Fingerprint }
+
+priv const WIDTH: u64 = 16
+priv const MIN_GROUP: u64 = 8
+
 pub struct StudyCache {
     pub is_on: bool = false
     /// The program, and all that is known about it before the first analysis.
     pub base: [u8; 32] = [0; 32]
+    pub roots: RootPlan = RootPlan {}
+    pub roots_reused: u64 = 0
+    pub order_reused: bool = false
     priv latest: Map<(u64, Stage), u64> = Map.new()
     priv known: Vec<KnownStudy> = []
     /// Which of the packs from before had something that was needed.
@@ -55,6 +65,12 @@ pub struct StudyCache {
     /// How many analyses were not needed, and how many were.
     pub hits: u64 = 0
     pub misses: u64 = 0
+    pub group_surveys: u64 = 0
+    pub group_reports: u64 = 0
+    priv tags: Vec<u8> = []
+    priv prior: Map<(u64, Stage), Proof> = Map.new()
+    priv pending: Vec<Proof> = []
+    priv trimmed: bool = false
 }
 
 /// `scope` identifies the original program and debug source. A patch can affect the loader as well as the bytes a function reads.
@@ -129,6 +145,9 @@ priv fn close_pack(base: [u8; 32], studies: [SavedStudy]) -> StudyPack {
 
 /// Makes the studies in `packs` available.
 pub fn StudyCache.open(mut s: StudyCache, packs: Vec<Vec<u8>>) needs { std.tasks.Tasks } {
+    s.prior = Map.new()
+    s.pending = []
+    let first = s.used.len()
     let base = s.base
     let opened = std.tasks.par_map_dynamic(packs.view_of(), 1, { body => open_pack(base, body) })
     let count: u64 = 0
@@ -136,6 +155,7 @@ pub fn StudyCache.open(mut s: StudyCache, packs: Vec<Vec<u8>>) needs { std.tasks
     s.known.reserve(count)
     s.latest.reserve(count)
     for studies in move opened {
+        if !studies.is_empty() { s.tags.push_bytes(packs[s.used.len() - first].view_of()[..32]) }
         let pack = s.used.len()
         for study in move studies {
             let older = s.latest.replace((study.pc, study.stage), s.known.len())
@@ -145,12 +165,44 @@ pub fn StudyCache.open(mut s: StudyCache, packs: Vec<Vec<u8>>) needs { std.tasks
     }
 }
 
+/// Only packs accepted under this base contribute tags. Removing or replacing
+/// even one of them invalidates the slot numbers, including after compaction.
+pub fn StudyCache.open_groups(mut s: StudyCache, raw: [u8]) {
+    s.prior = Map.new()
+    if raw.len() <= 32 || s.tags.is_empty() { return }
+    let key = std.hash.blake3_keyed(s.base, s.tags)
+    if !std.bytes.eq(std.hash.blake3_keyed(key, raw[32..]), raw[..32]) { return }
+    let .Some(groups) = unpack_whole<Vec<Proof>>(raw[32..]) else { return }
+    for proof in move groups {
+        if proof.slots.is_empty() || proof.slots.any({ k => k >= s.known.len() }) { continue }
+        let head: view Study = s.known[proof.slots[0]].study
+        // Earlier waves often saw different inputs for the very same job.
+        // Bind the slots to their exact packs above and check their reads in
+        // the actual wave. Pack order alone cannot tell which study applies.
+        if !proof.slots.any({ k => s.known[k].study.stage != head.stage }) {
+            s.prior.insert((head.pc, head.stage), move proof)
+        }
+    }
+}
+
+/// Call after close. If an unused pack is then evicted, open_groups will
+/// decline this hint and the next run can build a fresh one.
+pub fn StudyCache.close_groups(s: StudyCache) -> Vec<u8> {
+    if s.pending.is_empty() { return [] }
+    let raw = packed(s.pending)
+    let key = std.hash.blake3_keyed(s.base, s.tags)
+    let out: Vec<u8> = Vec.with_capacity(32 + raw.len())
+    out.push_bytes(std.hash.blake3_keyed(key, raw))
+    out.push_bytes(raw)
+    out
+}
+
 /// Trimming and pack boundaries count only the result, not what was looked up.
 priv fn StudyCache.save(mut s: StudyCache, study: Study, weight: u64) {
     let size = study.left.len()
     s.size += size
     let key = StudyKey { pc: study.pc, stage: study.stage, seen: study.seen }
-    s.new.push(SavedStudy { study: key, weight, size, raw: packed(study) })
+    s.new.push(SavedStudy { study: key, weight, size, raw: packed(study), serial: s.new.len() })
 }
 
 /// How many bytes this run has to add.
@@ -160,6 +212,9 @@ pub fn StudyCache.added(s: StudyCache) -> u64 { std.num.min(s.size, s.limit) }
 /// needed from them.
 pub fn StudyCache.close(mut s: StudyCache, is_alone: bool = false) -> Vec<StudyPack> needs { std.tasks.Tasks } {
     s.latest = Map.new()
+    s.prior = Map.new()
+    let old = s.known.len()
+    if is_alone { s.pending = []; s.tags = [] }
     if is_alone {
         for one in move std.mem.take(mut s.known) {
             if one.needed { s.save(one.study, one.study.left.len()) }
@@ -169,6 +224,13 @@ pub fn StudyCache.close(mut s: StudyCache, is_alone: bool = false) -> Vec<StudyP
     }
     s.trim()
     s.new.sort_by { a, b => a.study.cmp(b.study) }
+    if !s.pending.is_empty() && !s.new.is_empty() {
+        let positions = Vec.filled(s.new.len(), 0u64)
+        for k in 0..s.new.len() { positions[s.new[k].serial] = old + k }
+        for proof in mut s.pending {
+            for slot in mut proof.slots { if slot >= old { slot = positions[slot - old] } }
+        }
+    }
     let parts: Vec<(u64, u64)> = []
     let start: u64 = 0
     let size: u64 = 0
@@ -180,11 +242,13 @@ pub fn StudyCache.close(mut s: StudyCache, is_alone: bool = false) -> Vec<StudyP
     // No more lookups or writes this run. Release the results before the index stores the packs.
     let new = std.mem.take(mut s.new)
     s.size = 0
-    std.tasks.par_map_dynamic(parts.view_of(), 1, { part => close_pack(base, new[part.0..part.1]) })
+    let packs = std.tasks.par_map_dynamic(parts.view_of(), 1, { part => close_pack(base, new[part.0..part.1]) })
+    if !s.pending.is_empty() { for pack in packs { s.tags.push_bytes(pack.body.view_of()[..32]) } }
+    packs
 }
 
 /// Stands for what is there now at the places in `looks`.
-priv fn World.seen_at(w: World, looks: watch.Log) -> Fingerprint {
+priv fn seen_at(w: World, looks: watch.Log) -> Fingerprint {
     let told = watch.Told.new()
     told.add(w, looks)
     fingerprint(told.bytes())
@@ -193,11 +257,11 @@ priv fn World.seen_at(w: World, looks: watch.Log) -> Fingerprint {
 /// An earlier result that would come out again now. The last one is the most likely.
 priv fn StudyCache.find(s: StudyCache, w: World, pc: u64, stage: Stage) -> Option<u64> {
     let k = s.latest.get_cloned((pc, stage))?
-    let seen = w.seen_at(s.known[k].study.looks)
+    let seen = seen_at(w, s.known[k].study.looks)
     while seen != s.known[k].study.seen {
         let older = s.known[k].older?
         // Several rounds can ask exactly the same questions but have received different answers.
-        if s.known[older].study.looks != s.known[k].study.looks { seen = w.seen_at(s.known[older].study.looks) }
+        if s.known[older].study.looks != s.known[k].study.looks { seen = seen_at(w, s.known[older].study.looks) }
         k = older
     }
     .Some(k)
@@ -214,7 +278,7 @@ priv fn World.note_study(w: World, pc: u64, stage: Stage, weight: u64, move left
     looks.add(w)
     let .Some(all) = looks.known() else { return .Lost }
     if left.len() > MOST_STUDY_BYTES { return .Lost }
-    let seen = w.seen_at(all)
+    let seen = seen_at(w, all)
     .New(NewStudy { weight, study: Study { pc, stage, looks: all, seen, left } })
 }
 
@@ -279,30 +343,33 @@ priv fn save_answer<T: bind.Pack + Answer>(mut answer: T) -> Vec<u8> {
     left
 }
 
-priv fn World.survey_or_find(w: World, addr: u64, s: StudyCache) -> (Survey, Source) needs { Progress } {
-    if s.find(w, addr, .Survey) is .Some(k) && unpack_whole<Survey>(s.known[k].study.left) is .Some(survey) { return (survey, .Known(k)) }
-    Progress.begin(addr)
-    let survey = w.survey_at(addr)
-    Progress.end(addr)
-    let source = w.note_study(addr, .Survey, std.u64.MAX, packed(survey))
-    (survey, source)
+priv trait InWave {
+    fn restore(raw: [u8]) -> Option<Self>;
+    fn analyze(w: World, addr: u64) -> Self;
+    fn save(mut one: Self, w: World, addr: u64) -> Source;
 }
 
-priv fn World.study_or_find(w: World, addr: u64, s: StudyCache) -> (Report, Source) needs { Progress } {
-    if s.find(w, addr, .Study) is .Some(k) && unpack_whole<Report>(s.known[k].study.left) is .Some(found) {
-        let report = found
+impl InWave for Survey {
+    fn restore(raw: [u8]) -> Option<Self> { unpack_whole<Survey>(raw) }
+    fn analyze(w: World, addr: u64) -> Self { w.survey_at(addr) }
+    fn save(mut survey: Self, w: World, addr: u64) -> Source { w.note_study(addr, .Survey, std.u64.MAX, packed(survey)) }
+}
+
+impl InWave for Report {
+    fn restore(raw: [u8]) -> Option<Self> {
+        let report = unpack_whole<Report>(raw)?
         report.edit { mut done => done.lifted.f.relink() }
-        return (report, .Known(k))
+        .Some(move report)
     }
-    Progress.begin(addr)
-    let report = w.study(addr)
-    Progress.end(addr)
-    // What only says who to wait for takes next to nothing.
-    let weight = if report.outcome is .Done(finding) { finding.done.lifted.f.nodes.len() } else { std.u64.MAX }
-    let left = save_answer(mut report)
-    let source = w.note_study(addr, .Study, weight, move left)
-    report.edit { mut done => done.lifted.f.relink() }
-    (report, source)
+    fn analyze(w: World, addr: u64) -> Self { w.study(addr, true) }
+    fn save(mut report: Self, w: World, addr: u64) -> Source {
+        // What only says who to wait for takes next to nothing.
+        let weight = if report.outcome is .Done(finding) { finding.done.lifted.f.nodes.len() } else { std.u64.MAX }
+        let left = save_answer(mut report)
+        let source = w.note_study(addr, .Study, weight, move left)
+        report.edit { mut done => done.lifted.f.relink() }
+        source
+    }
 }
 
 priv fn World.lift_or_find(w: World, f: elf.Function, s: StudyCache) -> (LastLift, Source) needs { Progress } {
@@ -340,24 +407,130 @@ pub fn StudyCache.keep(mut s: StudyCache, move source: Source) {
     }
 }
 
+/// A group fits only at its exact position in the new order relative to the
+/// other members. The wave may have gained or lost unrelated jobs.
+priv fn Proof.fits(p: Proof, batch: Vec<u64>, start: u64, s: StudyCache) -> bool {
+    if p.slots.len() > batch.len() - start { return false }
+    for i in 0..p.slots.len() { if s.known[p.slots[i]].study.pc != batch[start + i] { return false } }
+    true
+}
+
+priv fn Proof.replay<T: InWave>(p: Proof, w: World, s: StudyCache) -> Vec<T> {
+    let g = watch.Group.new()
+    for k in p.slots { if !g.add(s.known[k].study.looks) { return [] } }
+    if fingerprint(g.answers(w).bytes()) != p.seen { return [] }
+    let out: Vec<T> = Vec.with_capacity(p.slots.len())
+    for k in p.slots {
+        let one: Option<T> = InWave.restore(s.known[k].study.left)
+        let .Some(value) = move one else { return [] }
+        out.push(move value)
+    }
+    out
+}
+
+priv struct Forming { group: watch.Group = watch.Group.new(), slots: Vec<u64> = [] }
+
+priv fn Forming.finish(mut f: Forming, w: World, mut s: StudyCache) {
+    if !s.trimmed && f.slots.len() >= MIN_GROUP {
+        let seen = fingerprint(f.group.answers(w).bytes())
+        s.pending.push(Proof { slots: std.mem.take(mut f.slots), seen })
+    }
+    f = Forming {}
+}
+
+priv fn Forming.add(mut f: Forming, w: World, mut s: StudyCache, src: Source) {
+    let ok = match src {
+        .Known(k) => { f.slots.push(k); f.group.add(s.known[k].study.looks) }
+        .New(n) => { f.slots.push(s.known.len() + s.new.len()); f.group.add(n.study.looks) }
+        .Lost => false
+    }
+    if !ok { f = Forming {} }
+    else if f.slots.len() == WIDTH { f.finish(w, mut s) }
+}
+
+priv fn World.one<T: InWave>(w: World, pc: u64, s: StudyCache, stage: Stage) -> (T, Source) needs { Progress } {
+    if s.find(w, pc, stage) is .Some(k) {
+        let one: Option<T> = InWave.restore(s.known[k].study.left)
+        if one is .Some(value) { return (value, .Known(k)) }
+    }
+    Progress.begin(pc)
+    let value: T = InWave.analyze(w, pc)
+    Progress.end(pc)
+    let source = InWave.save(mut value, w, pc)
+    (value, source)
+}
+
+/// Check groups without listening. Only the gaps and failed proofs need
+/// individual jobs. Commit both kinds in the original batch order.
+priv fn World.wave<T: InWave + std.Portable + std.Storable>(mut w: World, batch: Vec<u64>, mut s: StudyCache, stage: Stage, grain: u64) -> Vec<T> needs { std.tasks.Tasks, Progress } {
+    let plans: Vec<(u64, Proof)> = []
+    if batch.len() >= MIN_GROUP && !s.prior.is_empty() {
+        let i: u64 = 0
+        while i < batch.len() {
+            let key = (batch[i], stage)
+            if s.prior.get_view(key) is .Some(p) && p.fits(batch, i, s) {
+                let start = i
+                i += p.slots.len()
+                if s.prior.remove(key) is .Some(proof) { plans.push((start, proof)) }
+            } else { i += 1 }
+        }
+    }
+    let parts = std.tasks.par_map_dynamic(plans.view_of(), 1, { plan => plan.1.replay<T>(w, s) })
+    let gaps: Vec<u64> = []
+    let at: u64 = 0
+    for i in 0..plans.len() {
+        if parts[i].is_empty() { continue }
+        while at < plans[i].0 { gaps.push(batch[at]); at += 1 }
+        at += parts[i].len()
+    }
+    if at != 0 { while at < batch.len() { gaps.push(batch[at]); at += 1 } }
+    let jobs = if at == 0 { batch.view_of() } else { gaps.view_of() }
+    let done: Vec<(T, Source)> = []
+    if !jobs.is_empty() {
+        watch.listen(mut w, true)
+        done = std.tasks.par_map_dynamic(jobs, grain, { addr => w.one<T>(addr, s, stage) })
+        watch.listen(mut w, false)
+    }
+    let out: Vec<T> = Vec.with_capacity(batch.len())
+    let f = Forming {}
+    let next: u64 = 0
+    let remaining = done.len()
+    for (report, source) in move done {
+        while next < plans.len() && plans[next].0 == out.len() {
+            if !parts[next].is_empty() {
+                f.finish(w, mut s)
+                s.accept(stage, mut plans[next].1, mut out, std.mem.take(mut parts[next]))
+            }
+            next += 1
+        }
+        if !s.trimmed && (remaining >= MIN_GROUP || !f.slots.is_empty()) { f.add(w, mut s, source) }
+        s.keep(move source)
+        out.push(move report)
+        remaining -= 1
+    }
+    f.finish(w, mut s)
+    while next < plans.len() {
+        s.accept(stage, mut plans[next].1, mut out, std.mem.take(mut parts[next]))
+        next += 1
+    }
+    out
+}
+
+priv fn StudyCache.accept<T>(mut s: StudyCache, stage: Stage, mut proof: Proof, mut out: Vec<T>, move part: Vec<T>) {
+    if stage == .Survey { s.group_surveys += part.len() } else { s.group_reports += part.len() }
+    for k in proof.slots { s.keep(.Known(k)) }
+    if !s.trimmed { s.pending.push(Proof { slots: std.mem.take(mut proof.slots), seen: proof.seen }) }
+    out.append_move(move part)
+}
+
 /// `World.survey_at` for each function in `wave`, as far as that is needed.
 pub fn World.survey_cached(mut w: World, wave: Vec<u64>, mut s: StudyCache) -> Vec<Survey> needs { std.tasks.Tasks, Progress } {
-    let out: Vec<Survey> = Vec.with_capacity(wave.len())
-    watch.listen(mut w, true)
-    let done = std.tasks.par_map_dynamic(wave.view_of(), 8, { addr => w.survey_or_find(addr, s) })
-    watch.listen(mut w, false)
-    for (survey, source) in move done { s.keep(move source); out.push(survey) }
-    out
+    w.wave<Survey>(wave, mut s, .Survey, 8)
 }
 
 /// `World.study` for each function in `batch`, as far as that is needed.
 pub fn World.study_cached(mut w: World, batch: Vec<u64>, mut s: StudyCache) -> Vec<Report> needs { std.tasks.Tasks, Progress } {
-    let out: Vec<Report> = Vec.with_capacity(batch.len())
-    watch.listen(mut w, true)
-    let done = std.tasks.par_map_dynamic(batch.view_of(), 1, { addr => w.study_or_find(addr, s) })
-    watch.listen(mut w, false)
-    for (report, source) in move done { s.keep(move source); out.push(report) }
-    out
+    w.wave<Report>(batch, mut s, .Study, 1)
 }
 
 /// `World.lift_once_more` for each of the `functions` that `rest` has the place of, as far as that is needed.
@@ -373,6 +546,9 @@ pub fn World.lift_cached(mut w: World, functions: [elf.Function], rest: [u64], m
 /// Keeps the largest functions, as far as they fit. A study takes far longer for each byte that it leaves if the function is large.
 pub fn StudyCache.trim(mut s: StudyCache) {
     if s.size <= s.limit { return }
+    // Saved slots may no longer have an answer after the trim.
+    s.trimmed = true
+    s.pending = []
     s.new.sort_by { a, b =>
         if a.weight != b.weight { b.weight.cmp(a.weight) } else { a.study.cmp(b.study) }
     }
