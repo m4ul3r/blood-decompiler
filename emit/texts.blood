@@ -23,6 +23,12 @@ pub struct Texts {
     priv from: Map<Port, Vec<Port>> = Map.new()
     /// Addresses of longer texts that parameters get.
     priv given: Map<Port, u64> = Map.new()
+    /// The target's unit width, only for addresses seen by a wide text reader.
+    priv wide: Map<u64, u8> = Map.new()
+    priv address_tables: Set<u64> = Set.new()
+    /// Fixed reads of more than one byte, as [start, end). After collection
+    /// these are sorted with the largest end up to each start.
+    priv ranges: Vec<(u64, u64)> = []
 }
 
 priv fn Texts.note(mut t: Texts, port: Port, more: Reading) -> bool {
@@ -172,13 +178,111 @@ priv fn Texts.passes(mut t: Texts, w: lift.World, f: ir.Func, users: Vec<Vec<u32
     true
 }
 
+/// A readable initializer can still substitute a literal when only
+/// the table has a known extent, not the objects that it points to.
+priv fn Texts.keep_table(mut t: Texts, w: lift.World, f: ir.Func, raw: u32) {
+    if raw == ir.NONE || w.mode != .Readable { return }
+    // A constant displacement selects a location in the same object.
+    // It can be on the result of a join or on either incoming value.
+    let source = f.apart(raw).0
+    let from = f.node(source)
+    if from.bits != f.word || (from.op != .Load && from.op != .Phi && from.op != .Select) { return }
+    for id in origins(f, source) {
+        let n = f.node(f.apart(id).0)
+        if n.op != .Load { continue }
+        let a = f.node(n.a)
+        let base = if a.op == .Add { address_in(w, f.node(a.b)) ?? (address_in(w, f.node(a.a)) ?? 0) } else { address_in(w, a) ?? 0 }
+        if base != 0 && w.image.object_at(base) is .Some(s) { t.address_tables.insert(s.addr) }
+    }
+}
+
+/// Only a reader gives the bytes a width. A row of small integers
+/// can have the very same representation.
+priv fn Texts.note_storage(mut t: Texts, w: lift.World, f: ir.Func, call: ir.Call, to: u64, sig: abi.Signature) {
+    let .Some(name) = library_name(w, call) else { return }
+    let wide = takes_wide_text(name)
+    for k in 0..call.args.len() {
+        let arg = call.args[k]
+        let n = f.node(arg)
+        if n.bits != f.word || (address_in(w, n).is_none() && n.op != .Select && n.op != .Phi && !(wide && (n.op == .Load || n.op == .Add))) { continue }
+        let position = word_position(sig, k)
+        if position >= sig.params.len() { continue }
+        let width: u8 = 0
+        if sig.params[position] == .Pointer && wide && w.pointees_at(to) is .Some(known) {
+            for (at, p) in known.view_of() {
+                if at != position + 1 { continue }
+                if p is .Signed(bits) && (bits == 16 || bits == 32) && w.image.format != .Pe { width = bits }
+            }
+        }
+        if width != 0 { t.keep_table(w, f, arg) }
+        let bounded = listed_extent(name, k).is_some()
+        let size = if length_argument(w, call, k) is .Some(i) { f.as_const(call.args[i]) ?? 0 }
+            else if bounded { library_reach(w, f, call, to, k) } else { 0 }
+        let counted = size > 1 && size != ANYWHERE
+        if width == 0 && !counted { continue }
+        for id in origins(f, arg) {
+            let .Some(addr) = address_in(w, f.nodes[id]) else { continue }
+            if counted { t.ranges.push((addr, addr.saturating_add(size))) }
+            if width != 0 && !bounded {
+                let old = t.wide.get_cloned(addr) ?? width
+                t.wide.insert(addr, if old == width { width } else { 0 })
+            }
+        }
+    }
+}
+
+/// A read can start before the first letter, or in the middle, yet
+/// extend beyond exactly the same terminating byte.
+priv fn crosses_zero(t: Texts, addr: u64, length: u64) -> bool {
+    let zero = addr.saturating_add(length)
+    let lo: u64 = 0
+    let hi = t.ranges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.ranges[mid].0 <= zero { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && t.ranges[lo - 1].1 > zero.saturating_add(1)
+}
+
+/// A preview, never a new object. Stop at an entire zero unit, or
+/// omit the preview if the source is ambiguous or truncated.
+priv fn wide_preview(t: Texts, w: lift.World, at: u64) -> Option<str> {
+    let bits = t.wide.get_cloned(at)?
+    let step = bits.to_u64() / 8
+    if step == 0 || at % step != 0 || w.image.is_code(at) || w.image.segment_at(at)?.writable { return .None }
+    let end = std.num.min(w.image.section_end(at), at.saturating_add(64 * step))
+    if w.image.object_at(at) is .Some(s) { end = std.num.min(end, s.addr.saturating_add(s.size)) }
+    let pos = at
+    let out = std.bytes.Bytes.new()
+    while pos < end && end - pos >= step {
+        if pos != at && w.image.symbol_at(pos).is_some() { return .None }
+        let unit = w.read_only(pos, bits)?
+        if unit == 0 {
+            if pos == at || crosses_zero(t, at, pos - at + step - 1) { return .None }
+            let text = (try std.bytes.Bytes.into_str(move out)).ok()?
+            if text.contains("*/") { return .None }
+            return .Some(" /* $bits-bit units: ${quote(text)} */")
+        }
+        if unit < 32 || unit > 126 { return .None }
+        out.push_byte(unit.to_u8())
+        pos += step
+    }
+    .None
+}
+
 /// Notes what the function at `addr` does with its parameters, and which texts it passes to others.
 pub fn Prototypes.note_texts(mut p: Prototypes, w: lift.World, addr: u64, lifted: lift.Lifted, users: Vec<Vec<u32>>) {
     let f: view ir.Func = lifted.f
     let is_known = true
     // What `is_only_tested` has found out.
     let tested: Vec<Option<bool>> = Vec.filled(users.len(), .None)
-    for b in f.blocks { for s in b.stmts { if s is .Asm(_) { is_known = false } } }
+    for b in f.blocks {
+        if b.end is .Return { value, .. } { p.texts.keep_table(w, f, value) }
+        for s in b.stmts {
+            if s is .Asm(_) { is_known = false }
+            if s is .Store { value, .. } { p.texts.keep_table(w, f, value) }
+        }
+    }
     for i in 0..f.nodes.len() {
         let id = i.to_u32()
         if users[i].is_empty() && f.nodes[i].op != .Call { continue }
@@ -189,6 +293,7 @@ pub fn Prototypes.note_texts(mut p: Prototypes, w: lift.World, addr: u64, lifted
         if n.op != .Call || f.resolve(id) != id { continue }
         let call: view ir.Call = f.calls[n.imm]
         let .Direct(to) = call.callee else { continue }
+        if w.table_signature(to) is .Some(sig) { p.texts.note_storage(w, f, call, to, sig) }
         if !w.found.contains(to) { continue }
         for k in 0..call.args.len() {
             if address_in(w, f.node(call.args[k])) is .Some(at) && !(known_kind(w, f, call, k) is .Some((_, true))) && w.clear_text_at(at) is .Some(text) && text.len() >= 3 { p.texts.given.insert(port_of(to, argument_port(w, to, k)), at) }
@@ -198,6 +303,8 @@ pub fn Prototypes.note_texts(mut p: Prototypes, w: lift.World, addr: u64, lifted
 
 /// Hands on what is known about the functions that a parameter is passed to. This comes after `find_tables`.
 pub fn Prototypes.find_texts(mut p: Prototypes) {
+    p.texts.ranges.sort()
+    for i in 1..p.texts.ranges.len() { p.texts.ranges[i].1 = std.num.max(p.texts.ranges[i].1, p.texts.ranges[i - 1].1) }
     for port in p.texts.given.keys() { if p.texts.given.get_cloned(port) is .Some(at) && !p.tables.contains(at) && p.texts.readings.contains(port) { let _ = p.texts.note(port, Reading { is_text: true }) } }
     for port in p.texts.from.keys() { if !p.texts.readings.contains(port) { p.texts.readings.insert(port, Reading { is_open: true }) } }
     let work = p.texts.from.keys()
