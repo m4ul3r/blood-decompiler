@@ -239,6 +239,8 @@ even if they were not functions before: a new split part can change its callers 
 Each wave sees a single snapshot, even when the results are applied one by one. Changing when a function
 ran does not change what another function reads from its finished body. Maps record the lookups a task
 makes, including missing entries (`src/watch/`).
+Where many tasks look at a large value, each is told its hash, which the map keeps until the value changes
+(`watch.Map.for_large`): signatures, surveys, kept registers and debug records.
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
 undo. Results still take effect in order. An unchanged survey or an already registered edge need not be
