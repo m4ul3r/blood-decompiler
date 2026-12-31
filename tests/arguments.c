@@ -36,6 +36,20 @@ KEEP long clamped(long a, long b, long c) { if (a > 5) { c = limit; if (c > 100)
 //@ long loaded_or_own long* long long
 KEEP long loaded_or_own(struct item *p, long b, long c) { if (b > 5) { c = p->value; p->extra = c; } return p3(b, b, c) + 1; }
 
+// Only the helper knows that there is a callback. Neither function writes the last argument.
+struct reader { long (*read)(struct reader *, long, long); long base; };
+KEEP long read_source(struct reader *r, long at, long n) { return r->base + at * 5 + n * 7; }
+KEEP long call_read(struct reader *r, long at, long n) {
+    long base = r->base;
+    return r->read(r, at, n) + base;
+}
+//@ long read_at long long long
+long read_at(long base, long at, long n) { struct reader r = { read_source, base }; return call_read(&r, at, n) * 2; }
+static KEEP long read_next(struct reader *r, long at, long n) { long base = r->base; return r->read(r, at, n) - base; }
+static KEEP long read_later(struct reader *r, long at, long n) { return read_next(r, at + 1, n) * 3; }
+//@ long read_again long long long
+long read_again(long base, long at, long n) { struct reader r = { read_source, base }; return read_later(&r, at, n) + n; }
+
 // The same in functions whose callers hand on a parameter that they do not touch, also by several steps.
 KEEP long inner(long a, long b, long c) { if (a > 5) { c = b * 3; other = c; } return p3(a, b, c) + 1; }
 //@ long outer long long long
