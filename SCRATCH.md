@@ -106,6 +106,9 @@ for subsequent use. Temporary reads by parallel tasks are counted separately and
 graph more than once. `retired packed` counts final graphs skipped at printing, not intermediate reports
 that a later round replaced.
 `study packs` counts the packs selected for the current loader assumptions, before inspecting their contents.
+`study decompression` counts successful control and payload inflations and the bytes they produced, not
+compressed file sizes. Logical bytes count the studies in accepted packs before compression. Repeated
+private graph reads can inflate the same bytes more than once. Uncompressed members need no inflation.
 `row checks` counts functions checked together and individual proof pages fetched when a group could not
 be reused. The same page can be requested in two print batches. `body-only inputs` counts individual
 observations proved by body identity and their direct arguments without replaying a table log.
@@ -221,6 +224,11 @@ undo. The scheduler still applies all results in the usual order, and an old res
 The directory lets a run skip packs for a different mapping or debug source. It is not evidence for a
 hit: each selected pack must still match the program and the loader. A group can replay its combined
 read list without unpacking the individual lists. A changed input sends it back to those lists.
+The index checks a pack's complete contents before trusting its directory. Looking up a job or a group
+in that directory needs no decompression. Jobs in the same wave share a control stream once any of
+them needs it. It contains contracts and individual lookups but not the function graphs. Older answers
+can stay compressed when a newer one fits. Graphs and final lifts have independent frames. Keeping
+an answer through compaction does not require decompressing its frame.
 In a wave, unchanged groups can skip the individual jobs. A group names the exact studies from checked
 packs, in order. All the lookups of its members must still match in this wave. A mismatch, a lost read
 log or a removed pack sends the work back to individual checks. The optional scheduling data is bounded
@@ -1609,8 +1617,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   note, if the function saves a register right below it (`word_before` in `tests/by_value.c`).
 - On 32-bit machines, `table[k - 1000]` without any test of `k` counts in a unit from what is 4,000 bytes in front of the table. If
   that is another variable, there is no note.
-- A project refresh can skip unrelated proof pages and individual read logs. It still inflates the
-  eligible study packs, applies results in order and combines the retained inputs for all current bodies.
+- A project refresh still reads and authenticates the eligible study packs, even those it never
+  decompresses. It applies results in order and combines the retained inputs for all current bodies.
   Type and record propagation still cross functions.
   ARM32 aggregate inference reads the calls and register pairs of every final body.
   An edit can have a wide effect: a prototype for `lua_gettop` can change a field in a record shared
