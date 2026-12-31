@@ -1,0 +1,208 @@
+/// Unrolled readers of a stack list. The first group can be indistinguishable
+/// from named parameters. Keep it in the signature and bound only the suffix.
+namespace lift
+
+/// Every use of an incoming address, the local cursor and its advances must
+/// be accounted for. In particular, handing a cursor to a call is not a read
+/// of just the first word. Count edges, since addresses can be shared.
+priv struct CursorUses {
+    expected: Map<u32, u64> = Map.new()
+    reloads: Set<u32> = Set.new()
+    advances: Set<u32> = Set.new()
+}
+
+priv fn CursorUses.use(mut uses: CursorUses, f: ir.Func, raw: u32) {
+    let id = f.resolve(raw)
+    uses.expected.insert(id, (uses.expected.get_cloned(id) ?? 0) + 1)
+}
+
+/// An advance can serve both as the next address to save and as the address
+/// of the following load. Either way the addition uses the old cursor once.
+priv fn CursorUses.from_cursor(mut uses: CursorUses, f: ir.Func, raw: u32, base: u32, bytes: u64) -> bool {
+    let id = f.resolve(raw)
+    if bytes == 0 { if id != base { return false } }
+    else {
+        let n = f.nodes[id]
+        if n.op != .Add || n.bits != f.word || f.resolve(n.a) != base || f.as_const(n.b) != .Some(bytes) { return false }
+        if uses.advances.insert(id) { uses.use(f, base) }
+    }
+    uses.use(f, id)
+    true
+}
+
+/// A consumer may use just the low half even when the cursor reads a full word.
+priv fn group_source(f: ir.Func, id: u32) -> u32 {
+    let n = f.node(id)
+    f.resolve(if n.op == .Trunc { n.a } else { id })
+}
+
+/// The same call, with only the group of fields at the end changing.
+priv fn same_consumer(f: ir.Func, call: ir.Call, sink: ir.Call, words: u64) -> bool {
+    if call.callee != sink.callee || call.args.len() != sink.args.len() { return false }
+    for k in 0..sink.args.len() - words { if f.resolve(call.args[k]) != f.resolve(sink.args[k]) { return false } }
+    true
+}
+
+/// One single-entry continuation. Each field advances the same local slot
+/// by a word and is read through the cursor from before that advance.
+priv fn CursorUses.group(mut uses: CursorUses, f: ir.Func, block: u32, slot: i64, words: u64, sink: ir.Call) -> bool {
+    let row: view Vec<ir.Stmt> = f.blocks[block].stmts
+    if row.len() != 2 * words + 2 { return false }
+    let .Load(raw) = row[0] else { return false }
+    let base = f.resolve(raw)
+    let n = f.nodes[base]
+    if n.op != .Load || n.bits != f.word || frame_offset(f, n.a) != .Some(slot) || !uses.reloads.insert(base) { return false }
+    let .Call(id) = row[row.len() - 1] else { return false }
+    let call: view ir.Call = f.calls[f.node(id).imm]
+    if !same_consumer(f, call, sink, words) { return false }
+    let stride = f.word.to_u64() / 8
+    for k in 0..words {
+        let .Store { addr, value } = row[1 + 2 * k] else { return false }
+        let .Load(field) = row[2 + 2 * k] else { return false }
+        let part = f.node(field)
+        if frame_offset(f, addr) != .Some(slot) || !uses.from_cursor(f, value, base, (k + 1) * stride) ||
+            part.op != .Load || part.bits != f.word || !uses.from_cursor(f, part.a, base, k * stride) ||
+            group_source(f, call.args[call.args.len() - words + k]) != f.resolve(field) { return false }
+    }
+    true
+}
+
+/// In reading output, distinguish an independently initialized and updated
+/// scalar passed by address *before* the cursor is reset. Require the very
+/// same consumer, with the scalar's exact size in the length position. This
+/// is not a no-escape contract for rebuilding a unit.
+priv fn CursorUses.local_scalar(mut uses: CursorUses, f: ir.Func, entry: u32, block: u32, before: u64, slot: i64, sink: ir.Call) {
+    let row: view Vec<ir.Stmt> = f.blocks[block].stmts
+    let last = sink.args.len() - 1
+    for i in 0..before {
+        let .Call(id) = row[i] else { continue }
+        let call: view ir.Call = f.calls[f.node(id).imm]
+        if !same_consumer(f, call, sink, 2) { continue }
+        let .Some(at) = frame_offset(f, call.args[last]) else { continue }
+        let .Some(size) = f.as_const(call.args[last - 1]) else { continue }
+        if size == 0 || size > f.word.to_u64() / 8 || at.saturating_add(size.to_i64()) != slot { return }
+        let bits = (size * 8).to_u8()
+        let initialized = false
+        for j in 0..f.blocks[entry].stmts.len() {
+            if block == entry && j >= i { break }
+            if f.blocks[entry].stmts[j] is .Store { addr, value } && frame_offset(f, addr) == .Some(at) && f.node(value).bits == bits { initialized = true }
+        }
+        if !initialized { return }
+        for pred in f.blocks[block].preds {
+            if !(f.blocks[pred].end is .Branch { .. }) { continue }
+            for s in f.blocks[pred].stmts {
+                let .Store { addr, value } = s else { continue }
+                let n = f.node(value)
+                if frame_offset(f, addr) != .Some(at) || n.bits != bits || n.op != .Add || f.as_const(n.b).is_none() { continue }
+                let old = f.node(n.a)
+                if old.op == .Load && old.bits == bits && frame_offset(f, old.a) == .Some(at) { uses.use(f, call.args[last]); return }
+            }
+        }
+        return
+    }
+}
+
+/// Reject conflicting stores, other reads of the slot, and any other
+/// way to reach the unnamed portion, including through a promoted input.
+priv fn CursorUses.closed(mut uses: CursorUses, lifted: Lifted, entry: u32, slot: i64, start: i64) -> bool {
+    let f: view ir.Func = lifted.f
+    // Even an unused load can read the stack. Include its address in the
+    // use counts rather than relying on the arguments the consumer kept.
+    let reads: Vec<u32> = []
+    for block in f.blocks { for s in block.stmts { if s is .Load(id) { reads.push(id) } } }
+    let live = f.live_with(reads)
+    let users = f.users(live)
+    let width = f.word.to_i64() / 8
+    for b in 0..f.blocks.len() {
+        for s in f.blocks[b].stmts {
+            match s {
+                .Asm(_) => return false
+                .Call(_) => ()
+                .Load(raw) => {
+                    let n = f.node(raw)
+                    if n.op != .Load { continue }
+                    let .Some(at) = frame_offset(f, n.a) else { continue }
+                    let end = at.saturating_add(n.bits.to_i64() / 8)
+                    if end > start || (at < slot + width && end > slot && !uses.reloads.contains(f.resolve(raw))) { return false }
+                    uses.use(f, n.a)
+                }
+                .Store { addr, value } => {
+                    let .Some(at) = frame_offset(f, addr) else { return false }
+                    let end = at.saturating_add(f.node(value).bits.to_i64() / 8)
+                    if end > 0 { return false }
+                    if at < slot + width && end > slot {
+                        if at != slot || end != slot + width || !(frame_offset(f, value) == .Some(start) || uses.advances.contains(f.resolve(value)) ||
+                            (b == entry.to_u64() && f.as_const(value) == .Some(0))) { return false }
+                    }
+                    uses.use(f, addr)
+                }
+            }
+        }
+    }
+    for i in 0..f.nodes.len() {
+        if !live[i] || f.forward[i] != i.to_u32() { continue }
+        let n = f.nodes[i]
+        if n.op == .Input && n.imm >= SLOTS.to_u64() && n.imm - SLOTS.to_u64() < lifted.slots.len() &&
+            lifted.slots[n.imm - SLOTS.to_u64()].offset.saturating_add(n.bits.to_i64() / 8) > start { return false }
+        if n.op == .Frame && !uses.expected.contains(i.to_u32()) { return false }
+    }
+    for id in uses.expected.keys_view() { if uses.expected.get_cloned(id) != .Some(users[id].len()) { return false } }
+    true
+}
+
+priv fn counted_stack_list(w: World, lifted: Lifted, v: Variadic) -> Option<Vec<abi.ListBound>> {
+    let c = w.convention
+    let f: view ir.Func = lifted.f
+    if v.on_stack == 0 || v.on_stack > c.int_count || v.ints != c.int_count || v.floats != 0 || lifted.is_open ||
+        lifted.survey.is_open || lifted.survey.is_partial || lifted.hands_over || !f.consumed.is_empty() || !f.overwritten.is_empty() { return .None }
+    let start = (v.on_stack * c.bytes()).to_i64()
+    for b in 0..f.blocks.len() {
+        let row: view Vec<ir.Stmt> = f.blocks[b].stmts
+        if row.len() < 2 { continue }
+        let .Store { addr, value } = row[row.len() - 2] else { continue }
+        if frame_offset(f, value) != .Some(start) { continue }
+        let slot = frame_offset(f, addr)?
+        if slot >= 0 || slot % c.bytes().to_i64() != 0 { return .None }
+        let .Call(id) = row[row.len() - 1] else { return .None }
+        let sink: view ir.Call = f.calls[f.node(id).imm]
+        let .Direct(to) = sink.callee else { return .None }
+        if sink.args.len() < v.on_stack || w.is_partial(to) || w.image.function_at(to).is_none() { return .None }
+        for k in 0..v.on_stack {
+            let arg = group_source(f, sink.args[sink.args.len() - v.on_stack + k])
+            let n = f.node(arg)
+            if n.bits != c.word || !(n.op == .Load && frame_offset(f, n.a) == .Some((k * c.bytes()).to_i64()) ||
+                place_of_argument(c, lifted.slots, f, arg) == .Some(c.int_count + k)) { return .None }
+        }
+        let key = list_key(c, f, v, f.blocks[b].end)?
+        let entry = if f.blocks[0].stmts.is_empty() && f.blocks[0].end is .Jump(to) { to } else { 0u32 }
+        let uses = CursorUses {}
+        uses.use(f, value)
+        if v.on_stack == 2 { uses.local_scalar(f, entry, b.to_u32(), row.len() - 2, slot, sink) }
+        let bounds: Vec<abi.ListBound> = []
+        let words = c.int_count + v.on_stack
+        let block = b.to_u32()
+        let exit = ir.NONE
+        // Follow just the chain of cases. Every other way into a later
+        // group would invalidate its starting offset, including a backedge.
+        while words + v.on_stack < NO_LIMIT {
+            let .Branch { cond, yes, no } = f.blocks[block].end else { return .None }
+            if list_key(c, f, v, f.blocks[block].end) != .Some(key) { return .None }
+            let n = f.node(cond)
+            let (done, next) = if n.op == .Eq { (yes, no) } else { (no, yes) }
+            if exit == ir.NONE { exit = done }
+            if done != exit || next == exit || f.blocks[next].preds.len() != 1 || f.blocks[next].preds[0] != block { return .None }
+            let selector = f.as_const(n.b)?
+            if bounds.any({ item => item.value == .Some(selector) }) || !uses.group(f, next, slot, v.on_stack, sink) { return .None }
+            bounds.push(abi.ListBound { argument: key.0, bits: key.1, value: .Some(selector), words })
+            words += v.on_stack
+            block = next
+            if f.blocks[block].end is .Jump(to) && to == exit {
+                if !uses.closed(lifted, entry, slot, start) { return .None }
+                bounds.push(abi.ListBound { argument: 0, bits: 0, value: .None, words })
+                return .Some(bounds)
+            }
+        }
+        return .None
+    }
+    .None
+}
