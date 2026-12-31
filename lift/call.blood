@@ -101,10 +101,11 @@ priv fn Lifter.fills_registers(mut l: Lifter, w: World, word: u32) -> bool {
 /// Whether what the function has written at `at` can still be for the call at `addr`. On Windows, the words that a call gets
 /// belong to its callee, which may use them for its own variables. So compilers store all of them again for the next call,
 /// even if they are the same, and what an earlier call got (`World.taken_words`) is no argument. The function's own
-/// arguments are not among those. On 32-bit ARM, a callee may change its arguments as well.
+/// arguments are not among those. Darwin also tracks the stores per call: a word written
+/// later in the block must not make an earlier call appear to use all eight registers.
 pub fn Lifter.is_left_for(l: Lifter, addr: u64, at: i64) -> bool {
     let c = l.convention
-    if (c.style != .Windows && c.style != .Aapcs32) || (at >= c.stack_start && at < BELOW_ARRAYS) || l.outgoing.stored.contains((addr, at)) { return true }
+    if (c.style != .Windows && c.style != .Aapcs32 && !c.stack_varargs) || (at >= c.stack_start && at < BELOW_ARRAYS) || l.outgoing.stored.contains((addr, at)) { return true }
     // A word at the start of a variable allocation has no incoming
     // value. A store elsewhere, possibly after this call, is not enough.
     c.style == .Aapcs32 && (l.is_filled(at) || (at < 2 * BELOW_ARRAYS && !l.outgoing.words.contains((l.block, at))))
@@ -206,7 +207,16 @@ pub fn Lifter.stack_argument(mut l: Lifter, sp: u32, bits: u8) -> u32 {
     if bits > c.word && c.style != .Cdecl { l.stack_used += l.stack_used % 2 }
     let at = l.above(sp, l.stack_used)
     l.stack_used += c.stack_words(bits)
-    if bits <= c.word || c.style == .Cdecl || bits == 80 { return l.take_argument(at, bits) }
+    if bits <= c.word || c.style == .Cdecl || bits == 80 {
+        let value = l.take_argument(at, bits)
+        // Reading a fixed stack operand for a later call is not a load by
+        // the caller. It may reuse just part of an earlier Darwin list slot.
+        if c.stack_varargs && !l.outgoing.is_found {
+            let n = l.f.node(value)
+            if n.op == .Load && l.f.resolve(n.a) == l.f.resolve(at) { l.touched.push(value) }
+        }
+        return value
+    }
     let next = l.above(sp, l.stack_used - 1)
     let low = l.take_argument(at, c.word)
     let high = l.take_argument(next, c.word)
@@ -351,10 +361,15 @@ priv fn Lifter.take_pushed(mut l: Lifter, at: u32) -> Option<u32> {
     .None
 }
 
-/// Appends an argument of `kind`, taking the next integer or vector register.
-priv fn Lifter.argument(mut l: Lifter, kind: abi.Kind, sp: u32, mut call: ir.Call) {
+/// Only named arguments use registers on Darwin ARM64. The same stack cursor follows any named spills.
+priv fn Lifter.argument(mut l: Lifter, kind: abi.Kind, sp: u32, mut call: ir.Call, unnamed: bool = false) {
     if l.convention.is_narrow() { l.arm32_argument(kind, sp, mut call); return }
     let bits = l.convention.bits(kind)
+    if unnamed && l.convention.stack_varargs {
+        let value = l.stack_argument(sp, bits)
+        if kind.is_float() { call.floats.push(value) } else { call.args.push(value) }
+        return
+    }
     if l.convention.style == .Windows {
         let k = call.args.len() + call.floats.len()
         let value = if k >= l.convention.int_count { l.stack_argument(sp, bits) }
@@ -1089,6 +1104,58 @@ priv fn behind_result(l: Lifter) -> bool {
     prepared_number(other, reg.to_u64(), 1) || prepared_on_both(l.f, other, reg.to_u64(), 1)
 }
 
+/// Unlike ordinary overflow arguments, a Darwin list starts even when both register banks have room.
+/// Without a format, only take consecutive outgoing slots attributable to this call, not saved registers,
+/// escaped locals or words left by a previous call.
+priv fn Lifter.stack_list(mut l: Lifter, w: World, sp: u32, mut call: ir.Call) {
+    let .Some(start) = l.place_of(sp) else { return }
+    for k in l.stack_used..MOST_ON_STACK {
+        if l.stored_word(call.addr, start, k) != .Some(true) { break }
+        let at = start + (k * l.convention.bytes()).to_i64()
+        let .Some(size) = l.outgoing_size(call.addr, l.block, at) else { break }
+        if size != 4 && size != 8 { break }
+        let place = l.above(sp, k)
+        let value = l.take_argument(place, size * 8)
+        if l.is_unset(value) { break }
+        let n = l.f.node(value)
+        let number = size == 8 && (n.makes_number() || w.is_float_result(l.f, n)
+            || (n.op == .Input && n.imm >= XMM_LOW.to_u64() && n.imm < XMM_LOW.to_u64() + l.convention.float_count))
+        if number { call.floats.push(value) } else { call.args.push(value) }
+        call.on_stack.push(number)
+    }
+    call.certain = call.args.len()
+    call.certain_floats = call.floats.len()
+}
+
+/// A stack store alone is not evidence that an unprototyped import takes every register. Require a
+/// literal with conversions in the last prepared register and a matching, freshly written list.
+priv fn Lifter.stacked_format(mut l: Lifter, w: World, sp: u32, call: ir.Call) -> Option<Vec<abi.Kind>> {
+    let c = l.convention
+    if call.written == 0 || call.written >= c.int_count || !l.outgoing.is_found { return .None }
+    let .Direct(to) = call.callee else { return .None }
+    if !calls_outside(w, to) || w.signature(to).is_some() { return .None }
+    let start = l.place_of(sp)?
+    if l.stored_word(call.addr, start, 0) != .Some(true) { return .None }
+    for k in 0..c.float_count { if l.unread[XMM_LOW.to_u64() + k] { return .None } }
+    let literal = l.f.as_fixed(l.read_in(l.block, c.ints[call.written - 1]))?
+    let kinds = c.format_arguments(w.text_at(literal)?, false)?
+    if kinds.is_empty() || !l.has_stack_list(call.addr, start, kinds) || l.stored_word(call.addr, start, kinds.len()) == .Some(true) { return .None }
+    .Some(kinds)
+}
+
+/// The stores must cover every slot of an inferred format, after any named spills.
+priv fn Lifter.has_stack_list(l: Lifter, addr: u64, start: i64, kinds: Vec<abi.Kind>) -> bool {
+    let c = l.convention
+    if l.stack_used + kinds.len() > MOST_ON_STACK { return false }
+    for i in 0..kinds.len() {
+        let k = l.stack_used + i
+        if l.stored_word(addr, start, k) != .Some(true) { return false }
+        let .Some(size) = l.outgoing_size(addr, l.block, start + (k * c.bytes()).to_i64()) else { return false }
+        if size != 8 && !(size == 4 && c.bits(kinds[i]) == 32) { return false }
+    }
+    true
+}
+
 /// Without a prototype, any argument register that no earlier call clobbered may hold one.
 ///
 /// One that this block wrote and did not read holds an argument for certain: the call destroys the
@@ -1097,6 +1164,17 @@ priv fn behind_result(l: Lifter) -> bool {
 /// `abi.Signature.beyond` for `is_beyond`. The function's own first `handed` words on the stack are still there for the
 /// callee.
 priv fn Lifter.guess_arguments(mut l: Lifter, w: World, is_open: bool, is_beyond: bool, handed: u64, sp: u32, mut call: ir.Call) {
+    if l.convention.stack_varargs && !is_open && l.stacked_format(w, sp, call) is .Some(kinds) {
+        for k in 0..call.written { call.args.push(l.read(l.convention.ints[k])) }
+        call.format = l.f.as_fixed(call.args[call.written - 1])
+        for kind in kinds {
+            l.argument(kind, sp, mut call, true)
+            call.on_stack.push(kind.is_float())
+        }
+        call.certain = call.args.len()
+        call.certain_floats = call.floats.len()
+        return
+    }
     if l.convention.is_narrow() { l.arm32_guess(w, is_beyond, handed, sp, mut call); return }
     let unread = l.unread
     let c = l.convention
@@ -1493,15 +1571,15 @@ priv fn World.variadic_uses(w: World, f: ir.Func, call: ir.Call) -> Option<(u64,
         _ => {
             let (most, selector) = abi.variadic_limits(name)?
             let uses: u64 = 0
-            for what in f.constants_of(call.args[selector]) { uses = std.num.max(uses, w.convention.variadic_uses(name, most, what)) }
+            for what in constant_choices(f, call.args[selector], false) { uses = std.num.max(uses, w.convention.variadic_uses(name, most, what)) }
             .Some((most, if uses == 0 { most } else { uses }))
         }
     }
 }
 
 /// The constants that `id` can be, depending on the way there. Empty if it can also be something else, or if not every way is
-/// known yet.
-priv fn ir.Func.constants_of(f: ir.Func, id: u32) -> Vec<u64> {
+/// known yet. For addresses the full pointer must be intact on every path.
+priv fn constant_choices(f: ir.Func, id: u32, addresses: bool) -> Vec<u64> {
     let out: Vec<u64> = []
     let work: Vec<u32> = [id]
     let seen: Set<u32> = Set.new()
@@ -1509,12 +1587,12 @@ priv fn ir.Func.constants_of(f: ir.Func, id: u32) -> Vec<u64> {
         if raw == ir.NONE { return [] }
         let at = f.resolve(raw)
         if !seen.insert(at) { continue }
-        if f.as_const(at) is .Some(k) { out.push(k); continue }
         let n = f.nodes[at]
+        if n.op == .Const || (addresses && n.op == .Address) { out.push(n.imm); continue }
         match n.op {
-            .Phi if f.phis[n.imm].args.len() == f.blocks[f.phis[n.imm].block].preds.len() => for a in f.phis[n.imm].args { work.push(a) }
+            .Phi if !f.phis[n.imm].args.is_empty() && f.phis[n.imm].args.len() == f.blocks[f.phis[n.imm].block].preds.len() => for a in f.phis[n.imm].args { work.push(a) }
             .Select => { work.push(n.b); work.push(n.c) }
-            .Zext | .Trunc => work.push(n.a)
+            .Zext | .Trunc if !addresses => work.push(n.a)
             _ => return []
         }
     }
@@ -2009,6 +2087,13 @@ priv fn World.forget_placed_results(w: World, mut f: ir.Func) {
 /// only there for calls.
 priv fn is_made(c: abi.Convention, call: ir.Call, k: u64) -> bool { k >= c.int_count || (call.made >> k) & 1 != 0 }
 
+/// For a hole before a later ARM64 word, look for writes on incoming
+/// edges too. Floating parameters use a separate bank of registers.
+priv fn waits_for_writes(w: World, s: abi.Signature) -> bool {
+    s.ignored != 0 && w.convention.style == .Aapcs64 && !w.mode.is_exact() && !s.open &&
+        s.named_words(w.convention) <= w.convention.int_count
+}
+
 /// An untouched register followed only by values already needed elsewhere
 /// is not proof of a longer call. Retain anything computed just for this call. If a caller shows that the register `is_empty`,
 /// that also goes for values which the code has read from their registers, whatever for.
@@ -2173,6 +2258,15 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
         if f.calls[i].args.len() < 2 || !f.calls[i].on_stack.is_empty() { continue }
         let .Direct(to) = f.calls[i].callee else { continue }
         let .Some(s) = w.signature(to) else { continue }
+        // An incoming edge can prepare an otherwise unused position before
+        // the block containing the call. Only now does `made` cover those edges.
+        if waits_for_writes(w, s) && !w.is_partial(to) {
+            for k in 0..std.num.min(f.calls[i].args.len(), w.convention.int_count) {
+                if (s.ignored >> k) & 1 == 0 || is_made(w.convention, f.calls[i], k) { continue }
+                let bits = f.node(f.calls[i].args[k]).bits
+                f.calls[i].args[k] = f.constant(bits, 0)
+            }
+        }
         let .Some(limit) = s.list_limit(f, f.calls[i]) else { continue }
         // A partial save does not establish the arity of a callback whose
         // callers we cannot see. If it forwards a named input, prepares no
@@ -2419,6 +2513,12 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
     let limit = w.limits.get_cloned(f.blocks[0].addr) ?? w.convention.int_count
     // What another call left there can be an argument, or not. Text to read has a note instead.
     let found = if w.mode.is_exact() { limit } else { w.left_over.get_cloned(f.blocks[0].addr) ?? limit }
+    // A direct caller may only turn up when a register call or a switch
+    // is resolved. Until then, do not let guesses at a callback become
+    // the evidence for every register around a cycle of direct calls.
+    let entry = f.blocks[0].addr
+    let waits_for_callers = !w.mode.is_exact() && w.convention.style == .Aapcs64 &&
+        !w.has_callers(entry) && !w.declared.contains(entry) && !w.opened.contains(entry)
     let at: u64 = 0
     for c in 0..f.calls.len() {
         let passes_all = at < guesses.len() && guesses[at].0 == c && w.passes_all(f, g, f.calls[c], is_jump)
@@ -2433,6 +2533,11 @@ priv fn trim_guesses(w: World, mut f: ir.Func, given: u64, before_list: u64, is_
             // Once a guess was dropped, nothing after it in the same call can come back.
             if k != f.calls[c].args.len() { continue }
             if k >= most && !live[input] { out.dropped = true; continue }
+            if waits_for_callers && !live[input] && f.calls[c].callee is .Pointer(_) {
+                out.holds_back = true
+                out.dropped = true
+                continue
+            }
             // Unknown imports don't prove that all the caller's registers hold arguments.
             let place = f.calls[c].place_of(k)
             let is_doubtful = !live[input] && (place >= given || (!w.mode.is_exact() && f.calls[c].certain > 0 && !w.given.contains(f.blocks[0].addr) && is_outside))
@@ -2943,7 +3048,8 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
                 if c.style == .Aapcs32 && l.sets_only_half(k.to_u32(), unread) { call.small_floats |= 1u32 << k.to_u32() }
                 if c.style != .SystemV { continue }
             }
-            let n = l.f.node(l.read(XMM_LOW + k.to_u32()))
+            let value = l.read(XMM_LOW + k.to_u32())
+            let n = l.f.node(value)
             if c.style == .SystemV {
                 // Observe the raw register before the inferred prototype
                 // selects a width. Only a fresh calculation proves a single.
@@ -2958,7 +3064,11 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
             }
             if !w.parameter_checks.is_empty() && l.loaded_pointee(w, to, k, n) { call.written_floats = k + 1 }
             // What is only guessed about the functions of the file would go on from call to call.
-            if k == 0 && w.is_float_result(l.f, n) && l.f.calls[n.call_index()].callee is .Direct(from) && w.is_certain_signature(from) { call.left_float = l.f.resolve(l.read(XMM_LOW)) }
+            if k == 0 {
+                let left = if n.op == .FloatWord && n.imm == 0 && l.f.is_other_half(value, l.read(XMM_HIGH)) { n.a } else { value }
+                let by = l.f.node(left)
+                if w.is_float_result(l.f, by) && l.f.calls[by.call_index()].callee is .Direct(from) && w.is_certain_signature(from) { call.left_float = l.f.resolve(left) }
+            }
             if n.op == .Input && n.imm == XMM_LOW.to_u64() + k {
                 call.kept_floats |= 1u64 << k
                 if call.passed_floats == k { call.passed_floats = k + 1 }
@@ -3028,6 +3138,7 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
         // A literal format says more than what the callee reads by itself.
         let reads = if s.format == 0 { s.reads } else { 0 }
         let end = s.params.len() + reads
+        let wait = waits_for_writes(w, s)
         for index in 0..end {
             // A selector already available here rules out speculative stack
             // loads and extra "certain" inputs in the first, unpromoted lift.
@@ -3045,22 +3156,39 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
             let is_word = !is_partial && c.style != .Windows && !kind.is_float()
             let is_ignored = is_word && k + l.taken.leading() < c.int_count && ((s.ignored >> k) & 1) != 0
             // Unless this code put something there for the call, it is a leftover.
-            if is_ignored && !l.unread[c.ints[k]] { call.args.push(l.f.constant(c.bits(kind), 0)); l.taken.words += 1; continue }
+            if is_ignored && !wait && !l.unread[c.ints[k]] {
+                call.args.push(l.f.constant(c.bits(kind), 0))
+                l.taken.words += 1
+                continue
+            }
             if is_word && l.ignores_word(s, in_registers, k) && l.is_leftover(addr, sp) { call.args.push(l.f.constant(c.bits(kind), 0)); l.stack_used += 1; continue }
-            l.argument(kind, sp, mut call)
+            l.argument(kind, sp, mut call, index >= s.params.len())
         }
         call.certain = call.args.len()
         call.certain_floats = call.floats.len()
         if s.format > 0 || s.forwards_rest { l.tell_format(w, s, sp, mut call) }
-        if w.format_kinds(s, l.f, call) is .Some(kinds) {
-            for kind in kinds { l.argument(kind, sp, mut call) }
+        let format = w.format_kinds(s, l.f, call)
+        if format.is_none() && (!w.mode.is_exact() || c.style == .Cdecl || c.stack_varargs) && (s.format > 0 || s.forwards_rest) { l.hidden_formats.insert(addr) }
+        let missing = false
+        if c.stack_varargs && s.forwards_rest && format is .Some(kinds) {
+            // The first lift discovers stores. Loading guessed operands then would make
+            // the stores look like locals and hide gaps in the next lift.
+            if l.outgoing.is_found && l.place_of(sp) is .Some(start) {
+                missing = !l.has_stack_list(addr, start, kinds)
+                let end = l.stack_used + kinds.len()
+                // More words than expected: keep the actual operands rather than the guess.
+                if missing || l.stored_word(addr, start, end) == .Some(true) { format = .None }
+            } else { missing = true; format = .None }
+        }
+        if format is .Some(kinds) {
+            for kind in kinds { l.argument(kind, sp, mut call, true) }
             call.certain = call.args.len()
             call.certain_floats = call.floats.len()
         } else if s.open || s.format > 0 {
-            if (!w.mode.is_exact() || c.style == .Cdecl) && (s.format > 0 || s.forwards_rest) { l.hidden_formats.insert(addr) }
             let named = call.args.len()
-            l.guess_arguments(w, true, s.beyond, handed, sp, mut call)
-            if call.args.len() <= named && (s.beyond || (callee is .Direct(to) && w.surely_reads_stack(to))) { l.lost_arguments.push(addr) }
+            if c.stack_varargs { l.stack_list(w, sp, mut call) }
+            else { l.guess_arguments(w, true, s.beyond, handed, sp, mut call) }
+            if missing || (call.args.len() <= named && !(c.stack_varargs && !call.on_stack.is_empty()) && (s.beyond || (callee is .Direct(to) && w.surely_reads_stack(to)))) { l.lost_arguments.push(addr) }
             w.end_arguments(l.f, mut call)
         } else if is_partial { l.guess_arguments(w, false, false, handed, sp, mut call) }
         l.pass_extra(s, mut call)
@@ -3151,7 +3279,7 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     if is_open && !is_settled && (handed > 0 || !call.on_stack.is_empty() || shown > 0 || w.names_more_words(l.f.blocks[0].addr, callee)) { l.hidden_words.push(addr) }
     let unread = l.unread
     l.lone_push = false
-    call.words = l.words_at(w, addr, sp)
+    call.words = if c.stack_varargs && signature is .Some(s) && (s.open || s.format > 0) { l.stack_used + call.on_stack.len() } else { l.words_at(w, addr, sp) }
     if c.int_count == 4 && !tail && !l.lone_push { call.has_words = .Some(call.words > 0) }
     // Without registers for them, a jump shows the ones that it has put there itself.
     if c.style == .Cdecl && call.words > 0 { call.has_words = .Some(true) }
@@ -3209,6 +3337,17 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
         l.notes.push(diagnostic.at(.Arguments, addr, "the call at 0x${elf.hex(addr)} does not take what was put in $$f12 for it"))
     }
     l.after_call(w, index, node, kept, signature, from_prototype)
+    // Splitting a returned number defines both halves, but is not an instruction
+    // preparing an argument for the next call.
+    if result == .Quad || (result == .Extended && c.extended == 128) {
+        let whole = l.number_after(index, 0, 128)
+        for (r, at) in [(XMM_LOW, 0u64), (XMM_HIGH, 8)] {
+            let word = l.f.float_word(whole, at)
+            l.write(r, word)
+        }
+    }
+    l.forget_touched()
+    l.pass_call()
     for k in 0..c.int_count {
         if !kept.contains(c.ints[k]) || l.f.calls[index].sets & (1u64 << k) == 0 { continue }
         let calls = l.held_over.get_cloned((l.block, c.ints[k])) ?? []
@@ -3220,13 +3359,6 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
     if signature is .Some(s) && s.place > 0 {
         // On 32-bit x86, the address of that structure is there.
         l.write(c.result, if s.has_place_first(c) { l.f.calls[index].args[0] } else { l.f.left_in(c.result, c.word, index) })
-    }
-    if result == .Quad || (result == .Extended && l.convention.extended == 128) {
-        let whole = l.f.intern(ir.Node { op: .CallExtra, bits: 128, a: ir.NONE, b: ir.NONE, c: ir.NONE, imm: index | ir.EXTRA_FLOAT })
-        for (r, at) in [(XMM_LOW, 0u64), (XMM_HIGH, 8)] {
-            let word = l.f.float_word(whole, at)
-            l.write(r, word)
-        }
     }
     if !(callee is .Direct(to) && w.keeps_all_numbers(to)) { l.height = 0 }
     let is_extended = result == .Extended && l.convention.extended == 80
@@ -3324,9 +3456,7 @@ priv fn Lifter.after_call(mut l: Lifter, w: World, index: u64, call_node: u32, k
     }
     let gone = l.f.undef(8)
     l.write(FLAGS, gone)
-    l.forget_touched()
     l.has_place = false
-    l.pass_call()
 }
 
 /// Keeps an instruction this program has no model for as text, and forgets what it may write.
