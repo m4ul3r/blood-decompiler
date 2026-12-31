@@ -1,0 +1,251 @@
+/// An index is one table, because many small ones would each leave most of a page empty. Most rows have all that is said about 4 KiB of
+/// addresses, by the function that says it: the names, graphs and evidence of the functions that start there with what these were made
+/// from, and which functions refer to something there, depend on it or have code there. Functions next to each other say much the same,
+/// so a group compresses far better than its parts, and with a row for each fact, the B-trees took several times the space of the facts.
+namespace project
+
+/// What a group is about, which is the upper part of its key. The page is the rest. A new index gets them in this order, because rows that
+/// come between others leave the pages of a table half empty. The first two are no groups. See `IndexRun` and `store_studies`.
+priv const RUN: u64 = 0
+priv const STUDIES: u64 = 1
+priv const NAMES: u64 = 2
+priv const FUNCTIONS: u64 = 3
+priv const GRAPHS: u64 = 4
+priv const EVIDENCE: u64 = 5
+priv const RANGES: u64 = 6
+priv const REFS: u64 = 7
+priv const USES: u64 = 8
+priv const BASES: u64 = 9
+priv const TYPE_INPUTS: u64 = 10
+priv const CHECKS: u64 = 11
+
+priv fn group_id(topic: u64, page: u64) -> u64 { topic << 52 | page }
+
+priv fn page_of(addr: u64) -> u64 { addr >> 12 }
+
+/// Names are spread over a few groups, as if these were pages.
+priv fn name_page(name: str) -> u64 { (std.hash.crc32(name) & 63).to_u64() }
+
+/// The place of `addr` on its page.
+priv fn place_of(addr: u64) -> u16 { (addr & 0xfff).to_u16() }
+
+/// A named byte-vector field lets the packer copy the bytes in bulk rather than encode and decode each as an integer.
+@derive(bind.Pack)
+priv struct Contribution { owner: u64, bytes: Vec<u8> }
+
+/// The owners are in the order of their addresses.
+priv fn open_group(body: [u8]) -> Vec<Contribution> fails { bsqlite.Error } { if body.is_empty() { [] } else { unpack_record(open_frame(body)?)? } }
+
+priv fn group_at(mut ix: IndexStore, topic: u64, page: u64) -> Vec<Contribution> needs { std.sys.Fs } fails { bsqlite.Error } { open_group(read_pages(mut ix, [group_id(topic, page)])?[0])? }
+/// Walk owner records in place. Contribution.bytes is a length-prefixed byte
+/// vector: the callback need not allocate a copy or even decode an obsolete
+/// payload. The page frame and each record boundary are always checked.
+priv fn read_members(body: [u8], read: |u64, [u8]| -> () fails E) fails { bsqlite.Error, E } {
+    if body.is_empty() { return }
+    let raw = open_frame(body)?
+    let .Ok(reader) = try bind.reader_with_limit(raw, raw.len()) else { fail bsqlite.Error.Corrupt }
+    let .Ok(count) = try bind.open_vec_header<Contribution>(raw, mut reader) else { fail bsqlite.Error.Corrupt }
+    defer bind.leave(mut reader)
+    for _ in 0..count {
+        let pc: u64 = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => fail bsqlite.Error.Corrupt }
+        let size: u64 = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => fail bsqlite.Error.Corrupt }
+        if size > raw.len() - reader.at { fail bsqlite.Error.Corrupt }
+        read(pc, raw.view_of()[reader.at..reader.at + size])?
+        reader.at += size
+    }
+    if (try bind.finished(raw, reader)).is_err() { fail bsqlite.Error.Corrupt }
+}
+
+
+/// What the function at `owner` says on its own page.
+priv fn said_by<T: bind.Pack>(mut ix: IndexStore, topic: u64, owner: u64) -> T needs { std.sys.Fs } fails { bsqlite.Error } {
+    for one in group_at(mut ix, topic, page_of(owner))? { if one.owner == owner { return unpack_record<T>(one.bytes)? } }
+    fail bsqlite.Error.Corrupt
+}
+
+/// Changes to all groups about one thing. They are collected, so that each group is read and written once for all functions that
+/// change together.
+priv struct Regroup {
+    topic: u64
+    replace_all: bool = false
+    /// The page, the owner, and where `bytes` has what that says now.
+    added: Vec<(u64, u64, u64, u64)> = []
+    bytes: Vec<u8> = []
+    /// Owners whose old entries go, and the pages where they can be.
+    gone: Set<u64> = Set.new()
+    pages: Set<u64> = Set.new()
+}
+
+priv fn say(mut g: Regroup, page: u64, owner: u64, said: [u8]) {
+    let start = g.bytes.len()
+    g.bytes.push_bytes(said)
+    g.added.push((page, owner, start, g.bytes.len()))
+    let _ = g.pages.insert(page)
+}
+
+/// A group as it was, and which entries of `Regroup.added` come to it.
+priv struct Turn { old: Vec<u8>, first: u64, end: u64 }
+
+/// Writes the changes, and returns what the owners in `gone` had said.
+priv fn write_groups(mut g: Regroup, mut ix: IndexStore) -> Vec<(u64, Vec<u8>)> needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    if g.pages.is_empty() { return [] }
+    g.added.sort()
+    let pages = g.pages.items()
+    pages.sort()
+    let turns: Vec<Turn> = Vec.with_capacity(pages.len())
+    let next: u64 = 0
+    for old in move read_pages(mut ix, [group_id(g.topic, page) for page in pages])? {
+        let first = next
+        while next < g.added.len() && g.added[next].0 == pages[turns.len()] { next += 1 }
+        turns.push(Turn { old, first, end: next })
+    }
+    let all: view Regroup = g
+    let old: Vec<(u64, Vec<u8>)> = []
+    let rows: Vec<(u64, Vec<u8>)> = Vec.with_capacity(pages.len())
+    let k: u64 = 0
+    for turned in move std.tasks.par_map_dynamic(turns.view_of(), 1, { turn => try all.regroup(turn) }) {
+        let (gone, body) = move turned?
+        old.append_move(move gone)
+        let id = group_id(g.topic, pages[k])
+        let previous = std.mem.take(mut turns[k].old)
+        k += 1
+        if previous == body { continue }
+        remember_page(mut ix.changes, id, move previous)
+        rows.push((id, move body))
+    }
+    write_pages(mut ix, rows)?
+    g.replace_all = false
+    g.added.clear()
+    g.bytes.clear()
+    g.gone = Set.new()
+    g.pages = Set.new()
+    old
+}
+
+/// What those who go had said about the page of `turn`, and its new group. That is empty if nobody says anything any more.
+priv fn Regroup.regroup(g: Regroup, turn: Turn) -> (Vec<(u64, Vec<u8>)>, Vec<u8>) fails { bsqlite.Error } {
+    let old: Vec<(u64, Vec<u8>)> = []
+    let said: Vec<Contribution> = Vec.with_capacity(turn.end - turn.first)
+    // Only a whole directory replacement drops every alias on a page.
+    if !g.replace_all {
+        for one in move open_group(turn.old)? {
+            if g.gone.contains(one.owner) {
+                if g.topic == GRAPHS { old.push((one.owner, one.bytes)) }
+            } else { said.push(one) }
+        }
+    }
+    let kept = said.len()
+    for k in turn.first..turn.end {
+        let (_, owner, start, end) = g.added[k]
+        said.push(Contribution { owner, bytes: g.bytes.view_of()[start..end].to_vec() })
+    }
+    if said.is_empty() { return (old, []) }
+    if kept > 0 && kept < said.len() { said.sort_by { a, b => a.owner.cmp(b.owner) } }
+    (old, frame(wire(said)))
+}
+
+priv struct IndexGroups {
+    names: Regroup = Regroup { topic: NAMES }
+    functions: Regroup = Regroup { topic: FUNCTIONS }
+    graphs: Regroup = Regroup { topic: GRAPHS }
+    evidence: Regroup = Regroup { topic: EVIDENCE }
+    ranges: Regroup = Regroup { topic: RANGES }
+    refs: Regroup = Regroup { topic: REFS }
+    uses: Regroup = Regroup { topic: USES }
+    bases: Regroup = Regroup { topic: BASES }
+    inputs: Regroup = Regroup { topic: TYPE_INPUTS }
+    checks: Regroup = Regroup { topic: CHECKS }
+}
+
+/// What the graph of a function says on its own page, and on each page where it has code, or that it depends on or refers to.
+priv struct GraphEntries { code: Vec<u8>, ranges: Vec<(u64, Vec<u8>)> = [], uses: Vec<(u64, Vec<u8>)> = [], refs: Vec<(u64, Vec<u8>)> = [] }
+
+/// `packed` is `code`, as it is stored. Both `code.uses` and `refs` are sorted by their targets.
+priv fn graph_entries(owner: u64, move packed: Vec<u8>, code: IndexedCode, refs: Vec<IndexRef>) -> GraphEntries {
+    let out = GraphEntries { code: packed }
+    let on: Vec<(u64, i64, u64)> = []
+    for (first, more) in code.ranges { for page in pages_in(owner, first, more) { on.push((page, first, more)) } }
+    on.sort()
+    let at: u64 = 0
+    while at < on.len() {
+        let page = on[at].0
+        let ranges: Vec<(i64, u64)> = []
+        while at < on.len() && on[at].0 == page { ranges.push((on[at].1, on[at].2)); at += 1 }
+        out.ranges.push((page, wire(ranges)))
+    }
+    at = 0
+    let uses = undo_steps(code.uses)
+    while at < uses.len() {
+        let page = page_of(uses[at])
+        let places: Vec<u16> = []
+        while at < uses.len() && page_of(uses[at]) == page { places.push(place_of(uses[at])); at += 1 }
+        out.uses.push((page, wire(places)))
+    }
+    at = 0
+    while at < refs.len() {
+        let page = page_of(refs[at].target)
+        let places: Vec<(u16, u8, i64)> = []
+        while at < refs.len() && page_of(refs[at].target) == page {
+            places.push((place_of(refs[at].target), refs[at].kind, refs[at].site.wrapping_sub(owner).to_i64()))
+            at += 1
+        }
+        out.refs.push((page, wire(places)))
+    }
+    out
+}
+
+priv fn add_graph(mut g: IndexGroups, owner: u64, entries: GraphEntries) {
+    say(mut g.graphs, page_of(owner), owner, entries.code)
+    for (page, said) in entries.ranges { say(mut g.ranges, page, owner, said) }
+    for (page, said) in entries.uses { say(mut g.uses, page, owner, said) }
+    for (page, said) in entries.refs { say(mut g.refs, page, owner, said) }
+}
+
+/// What the graph of `owner` says gets replaced.
+priv fn drop_graph(mut g: IndexGroups, owner: u64) {
+    let _ = g.graphs.gone.insert(owner)
+    let _ = g.graphs.pages.insert(page_of(owner))
+}
+
+/// Writes everything, in the order of the keys. Only their old graphs show where else functions had entries.
+priv fn finish_groups(mut g: IndexGroups, mut ix: IndexStore) needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let _ = write_groups(mut g.names, mut ix)?
+    let _ = write_groups(mut g.functions, mut ix)?
+    for (owner, said) in move write_groups(mut g.graphs, mut ix)? {
+        let old: IndexedCode = unpack_record(said)?
+        for (first, more) in old.ranges { for page in pages_in(owner, first, more) { g.ranges.pages.insert(page) } }
+        for to in undo_steps(old.uses) { g.uses.pages.insert(page_of(to)) }
+        for page in undo_steps(old.pages) { g.refs.pages.insert(page) }
+        let _ = g.ranges.gone.insert(owner)
+        let _ = g.uses.gone.insert(owner)
+        let _ = g.refs.gone.insert(owner)
+    }
+    let _ = write_groups(mut g.evidence, mut ix)?
+    let _ = write_groups(mut g.ranges, mut ix)?
+    let _ = write_groups(mut g.refs, mut ix)?
+    let _ = write_groups(mut g.uses, mut ix)?
+    let _ = write_groups(mut g.bases, mut ix)?
+    let _ = write_groups(mut g.inputs, mut ix)?
+    let _ = write_groups(mut g.checks, mut ix)?
+}
+
+/// The pages of a range that starts `first` bytes after `owner`, and has `more` bytes after the first one.
+priv fn pages_in(owner: u64, first: i64, more: u64) -> Vec<u64> {
+    let start = owner.wrapping_add(first.to_u64())
+    [page for page in page_of(start)..=page_of(start.wrapping_add(more))]
+}
+
+/// Ascending numbers as the distance of each from the one before.
+priv fn as_steps(numbers: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(numbers.len())
+    let last: u64 = 0
+    for n in numbers { out.push(n - last); last = n }
+    out
+}
+
+priv fn undo_steps(steps: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(steps.len())
+    let last: u64 = 0
+    for step in steps { last = last.wrapping_add(step); out.push(last) }
+    out
+}
