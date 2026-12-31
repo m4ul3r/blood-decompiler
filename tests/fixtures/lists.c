@@ -16,6 +16,9 @@ int64_t t_restart(int64_t x, int64_t y) { return restart(2, x, y) + restart(7, x
 int t_pick(int a, int b) { return pick(&a, 0) + pick(0, 1, a) * 3 + pick(0, 2, a, b) * 5 + pick(&b, 3, b, a, 4) + pick(0, 9); }
 //@ i64 t_mid i64 i64
 int64_t t_mid(int64_t x, int64_t y) { return copy_mid(3, x, y, x ^ y); }
+APART int64_t through_last(int n, ...) { va_list l; va_start(l, n); int64_t s = 0; while (n--) s = s * 3 + va_arg(l, int64_t); int64_t *p = va_arg(l, int64_t *); s += p[0] * 5 + p[1]; p[1] = s; va_end(l); return s; }
+//@ i64 t_through_last i64 i64
+int64_t t_through_last(int64_t x, int64_t y) { int64_t t[2] = { x, y }; return through_last(8, x, y, x, y, 1ll, 2ll, 3ll, 4ll, t) + t[0] + t[1]; }
 // Lists of numbers. A `long double` is on the stack at a multiple of 16, and if nothing else reads the list, its address is all
 // that is left of it. For the others, the test of how many registers the caller has filled stays.
 // On ARM64, a `long double` has 128 bits and comes in a vector register. Lists with those are still wrong there.
