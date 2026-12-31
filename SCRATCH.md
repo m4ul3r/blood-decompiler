@@ -106,6 +106,9 @@ for subsequent use. Temporary reads by parallel tasks are counted separately and
 graph more than once. `retired packed` counts final graphs skipped at printing, not intermediate reports
 that a later round replaced.
 `study packs` counts the packs selected for the current loader assumptions, before inspecting their contents.
+`study decompression` counts successful control and payload inflations and the bytes they produced, not
+compressed file sizes. Logical bytes count the studies in accepted packs before compression. Repeated
+private graph reads can inflate the same bytes more than once. Uncompressed members need no inflation.
 `row checks` counts functions checked together and individual proof pages fetched when a group could not
 be reused. The same page can be requested in two print batches. `body-only inputs` counts individual
 observations proved by body identity and their direct arguments without replaying a table log.
@@ -194,7 +197,7 @@ or a change to which entries have debug parameter checks needs another scan. Los
 Separate `.index` databases hold one generation of the graphs, references, evidence and diagnostics of a whole image, from the
 readable analysis. Unlike a project, this is a private, versioned format: one table, because each small one would leave most of a
 page empty. Most rows are all that is said about one topic and 4 KiB of addresses, by the function that says it
-(`project_groups.blood`), and compressed if that saves space. No rendered function body is stored.
+(`project/groups.blood`), and compressed if that saves space. No rendered function body is stored.
 The first row has a checksum of every other one, and each row is compared with that when it is read. So nothing old, missing or
 foreign can pass for the truth, and nothing has to wait for the disk: after a power cut, the file can be any mixture of old,
 new and empty pages, and what is wrong with it is noticed as soon as something needs it. Then the index is deleted and made again.
@@ -221,6 +224,11 @@ undo. The scheduler still applies all results in the usual order, and an old res
 The directory lets a run skip packs for a different mapping or debug source. It is not evidence for a
 hit: each selected pack must still match the program and the loader. A group can replay its combined
 read list without unpacking the individual lists. A changed input sends it back to those lists.
+The index checks a pack's complete contents before trusting its directory. Looking up a job or a group
+in that directory needs no decompression. Jobs in the same wave share a control stream once any of
+them needs it. It contains contracts and individual lookups but not the function graphs. Older answers
+can stay compressed when a newer one fits. Graphs and final lifts have independent frames. Keeping
+an answer through compaction does not require decompressing its frame.
 In a wave, unchanged groups can skip the individual jobs. A group names the exact studies from checked
 packs, in order. All the lookups of its members must still match in this wave. A mismatch, a lost read
 log or a removed pack sends the work back to individual checks. The optional scheduling data is bounded
@@ -318,7 +326,8 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `lift/` | Machine code to IR: stack (`frame`, `slots`), `call`, `variadic`, jump tables (`jumps`, `many_tables`), `sums` (which object an address and an index lead to), `integer`, `vector` with `across` and `newer` (AVX, FMA, AES, SHA), `x87`, `special` (system calls, atomics); `effects` (calls that write no memory); `endings` (what a function leaves behind for its result); `untouched` (vector registers that nobody has used, which are no result); `resumed` (calls that go on in a saved context); `inside` (calls into a function's own middle, on x86); `passing` (functions that only jump to another library); `plain` (code without optimization); `learn` infers signatures over the call graph, with `trails` and `results` for what comes back, `world` keeps them, `schedule` spreads the work over threads |
 | `lift/arm64*` | The same for ARM64's instructions: `arm64` (integers, memory), `_float`, `_vector`, `_crypto`, `_atomic` (and system calls), `_call`, `_frame`. All that comes after is shared |
 | `lift/mips*` | The same for MIPS32: `mips` (delay slots), `_integer`, `_memory` (also `lwl` with `lwr`), `_float` (coprocessor 1), `_frame`. Arguments under O32 are in `arm32_arguments` (`Taken.leads`) |
-| `supervise.blood` | Commands for a whole file run in a second process. If a function ends it, others leave that one out: `World.failed`, exit status 3. `BLOODCOMP_FAIL=NAME:HOW` has a function fail on purpose (`trap`, `recursion` or `memory`, or `print`: a trap while it is printed) |
+| `driver/` | Command parsing, selectors and worker supervision. A failed worker leaves out the function that stopped it on the next attempt (`World.failed`, exit status 3). `BLOODCOMP_FAIL=NAME:HOW` has a function fail on purpose (`trap`, `recursion`, `memory` or `print`) |
+| `project/` | `session` opens a linked file or saved project for a command. `database` stores immutable inputs; `edits` and `history` keep analyst decisions. `cache` and the whole-image `index` are disposable. Both the index and the renderer use `emit/batch.blood` to print functions |
 | `emit/` | IR to C: control flow (`flow`, `loops`, `tree`, `tails`, `threads`, `depth`), variables (`plan`, `locals`, `objects`), `types`, `prototypes` and `arguments` (types across calls), `records`, `alike`, `propagate` and `connect` (structures, which values of a function lead to the same one, which functions and fields share them, and what gets different ones), `aggregates` (structures by value on ARM32), `tables` (addresses that are more than those of texts), `far` (tables whose first index is far from 0), `texts` (parameters that are texts up to the zero), `roles`, `expr`, `data`, single functions (`fragments`), whole files (`unit`); `listing` prints the disassembly |
 | `tests/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `returned.c` functions that return a number which came through a pointer, `stackargs.c` what calls pass on the stack, `by_value.c` structures that a function goes through, `far_tables.c` tables whose first index is far from 0, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `complex.c` complex results with callers that the decompiler does not get to see, `noreturn.c` functions of the program that are called `err` or `error`, `passing.c` functions that only jump to another library, `x87.c` what calls and returns leave on the x87 register stack, `arm64_*.c` what only ARM64 has, `vectors.c` whole vector registers as arguments and results on x86-64, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
 | `tools/` | The checks below |
@@ -1612,8 +1621,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   note, if the function saves a register right below it (`word_before` in `tests/by_value.c`).
 - On 32-bit machines, `table[k - 1000]` without any test of `k` counts in a unit from what is 4,000 bytes in front of the table. If
   that is another variable, there is no note.
-- A project refresh can skip unrelated proof pages and individual read logs. It still inflates the
-  eligible study packs, applies results in order and combines the retained inputs for all current bodies.
+- A project refresh still reads and authenticates the eligible study packs, even those it never
+  decompresses. It applies results in order and combines the retained inputs for all current bodies.
   Type and record propagation still cross functions.
   ARM32 aggregate inference reads the calls and register pairs of every final body.
   An edit can have a wide effect: a prototype for `lua_gettop` can change a field in a record shared
