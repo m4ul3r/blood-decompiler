@@ -4,7 +4,7 @@
     tools/climb.py TOOL [--base OLD] [--programs DIR]... [--tests] [--sources ROOT] [--graphs] [--metrics]
 
 A program is a pair of files that we compiled ourselves: NAME without debug information, which the tool gets,
-and NAME.dbg with DWARF, which says what is true. Without --programs, tests/*.c are built that way with the
+and NAME.dbg with DWARF, which says what is true. Without --programs, tests/fixtures/*.c are built that way with the
 compilers that are there (gcc and clang for x86-64, aarch64-linux-gnu-gcc, each with -O0 and -O2), and
 the readable round trip checks the very definitions from `fragments FILE` for the functions marked `//@`.
 --tests adds them to --programs. Programs supplied by path are never executed.
@@ -452,7 +452,7 @@ def same_code(path, other):
 def own_programs(work, pool):
     """Schedule trusted sources only. The worker builds each original once, then checks both tools in place."""
     here = os.path.dirname(os.path.abspath(__file__))
-    sources = sorted(glob.glob(os.path.join(here, "..", "tests", "*.c")))
+    sources = sorted(glob.glob(os.path.join(here, "..", "tests", "fixtures", "*.c")))
     programs, missing = [], []
     for machine, builds, needed in OWN:
         there = [b for b in builds if shutil.which(CROSS.get(machine, "") + b.split()[0])] if machine != "x86-64" or platform.machine() in ("x86_64", "AMD64") else []
@@ -596,14 +596,14 @@ def main():
     parser.add_argument("tool")
     parser.add_argument("--base", metavar="OLD", help="an older binary to compare with; decides the exit status")
     parser.add_argument("--programs", action="append", default=[], metavar="DIR", help="a directory with pairs NAME and NAME.dbg, or one NAME")
-    parser.add_argument("--tests", action="store_true", help="also tests/*.c, when there are --programs")
+    parser.add_argument("--tests", action="store_true", help="also tests/fixtures/*.c, when there are --programs")
     parser.add_argument("--sources", action="append", default=[], metavar="ROOT", help="where the sources of the programs are now")
     parser.add_argument("--graphs", action="store_true", help="for the shape, compare graphs with DecBench's parser instead of counting gotos")
     parser.add_argument("--metrics", action="store_true", help="print METRIC lines at the end")
     parser.add_argument("--json", metavar="FILE", help="write everything about each function there")
     parser.add_argument("--top", type=int, default=12, metavar="N", help="show the N largest groups (default 12)")
     parser.add_argument("--jobs", type=int, default=len(os.sched_getaffinity(0)), metavar="N")
-    parser.add_argument("--keep", metavar="DIR", help="a directory for what is built from tests/*.c")
+    parser.add_argument("--keep", metavar="DIR", help="a directory for what is built from tests/fixtures/*.c")
     options = parser.parse_args()
     if options.graphs:
         try:
@@ -634,7 +634,7 @@ def main():
                 own.sort(key=lambda p: len(p["specs"]), reverse=True)
                 programs += own
             if not programs:
-                sys.exit("no programs: a directory for --programs has pairs NAME and NAME.dbg, and tests/*.c need gcc or clang")
+                sys.exit("no programs: a directory for --programs has pairs NAME and NAME.dbg, and tests/fixtures/*.c need gcc or clang")
             for p in programs:
                 p.update(tools=tools, sources=sources, graphs=options.graphs)
             measured = dict(pool.map(measure, programs))

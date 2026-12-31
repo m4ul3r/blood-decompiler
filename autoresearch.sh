@@ -6,7 +6,7 @@
 # if a gate of climb.py does. These variables are optional:
 #
 #   CLIMB_BASE      an older bloodcomp to compare with. Without one there are no gates
-#   CLIMB_PROGRAMS  directories with pairs NAME and NAME.dbg, separated by colons, to measure along with tests/*.c
+#   CLIMB_PROGRAMS  directories with pairs NAME and NAME.dbg, separated by colons, to measure along with tests/fixtures/*.c
 #   CLIMB_SOURCES   where the sources of those programs are, if not where their debug information says
 #   CLIMB_PYTHON    a Python that has pyelftools (default python3)
 set -eu

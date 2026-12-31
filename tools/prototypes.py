@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes abi/library.blood: how to call every function that this system's C headers declare.
+"""Writes src/abi/library.blood: how to call every function that this system's C headers declare.
 
 The compiler lists the functions, and a C++ program that includes the same headers classifies the
 types of each one. Keep GCC's spelling of long: on LP64 it can be a typedef like size_t.
@@ -371,7 +371,7 @@ def main():
     for name in list(pointees):
         for prefix in ("__isoc23_", "__isoc99_"):
             pointees.setdefault(prefix + name, pointees[name])
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "abi", "library.blood")
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "abi", "library.blood")
     with open(path, "w") as out:
         out.write("/// How to call the functions of the C library, written by tools/prototypes.py.\nnamespace abi\n\n/// `result parameters: names`, in the letters of `kind_of`: `~` after the last named\n/// parameter of a variadic function, and `F` or `S` for a format like that of printf or scanf.\npriv const LIBRARY: str = r#\"\n")
         out.write(table(found) + "\n\"#\n")
