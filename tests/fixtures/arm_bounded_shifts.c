@@ -1,5 +1,29 @@
 //@only arm32
 
+// CLZ is defined even for zero. Keep the actual instruction instead of
+// asking the compiler to choose how to implement the equality.
+//@ u32 clz_empty u16*
+unsigned clz_empty(volatile unsigned short *p) {
+    unsigned count;
+    __asm__("clz %0, %1" : "=r"(count) : "r"((unsigned)*p));
+    return count >> 5;
+}
+
+//@ u32 clz_one u32
+unsigned clz_one(unsigned x) {
+    unsigned count;
+    __asm__("clz %0, %1" : "=r"(count) : "r"(x - 1));
+    return count >> 5;
+}
+
+//@ u32 clz_shared u32 u32*
+unsigned clz_shared(unsigned x, unsigned *out) {
+    unsigned count;
+    __asm__("clz %0, %1" : "=r"(count) : "r"(x));
+    *out = count;
+    return count >> 5;
+}
+
 //@ u32 weave u32 u32
 unsigned weave(unsigned bits, unsigned mode) {
     unsigned out = 0;
