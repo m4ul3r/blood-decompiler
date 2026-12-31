@@ -4,7 +4,7 @@
     check_types.py OLD NEW [PROGRAM...]
 
 Takes programs with debug information (`-g`), removes that from copies, and looks at each parameter, result and stack
-variable in the output of `fragments`. Without a PROGRAM, it builds the C files in tests/. Large programs show more:
+variable in the output of `fragments`. Without a PROGRAM, it builds the C files in tests/fixtures/. Large programs show more:
 those that keep numbers and pointers in the same field, such as Lua and SQLite, found errors that no test had.
 
   right   the type of the source. A number has to have its width, but not its sign.
@@ -152,10 +152,10 @@ def compare(old, new, path, folder):
 
 
 def build_tests(folder):
-    tests = pathlib.Path(__file__).resolve().parent.parent / "tests"
+    fixtures = pathlib.Path(__file__).resolve().parent.parent / "tests" / "fixtures"
     for compiler, level in BUILDS:
         if not shutil.which(compiler): print(f"without {compiler}, which is not installed"); continue
-        for source in sorted(tests.glob("*.c")):
+        for source in sorted(fixtures.glob("*.c")):
             out = pathlib.Path(folder) / f"{source.stem}-{compiler.split('-')[0]}{level}"
             # Some are for one architecture only.
             if subprocess.run([compiler, level, "-g", "-w", "-shared", "-fPIC", "-o", out, source], capture_output=True).returncode == 0: yield out
