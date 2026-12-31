@@ -21,6 +21,12 @@ priv const STACK: u64 = 1 << 40
 priv fn port_of(addr: u64, index: u64) -> Port { Port { addr, index, field: .None } }
 priv fn Port.is_on_stack(p: Port) -> bool { p.index >= STACK / 2 && p.index < STACK * 2 }
 
+/// A field can follow the address of its base. A shifted stack word
+/// can instead reappear with a different index and a zero field offset.
+priv fn port_family(port: Port) -> (u64, u64) {
+    (port.addr, if port.is_on_stack() { STACK } else { port.index })
+}
+
 /// The word that is `offset` bytes after where `p` points to. On the stack, every word has one name only.
 priv fn word_at(p: Port, offset: i64) -> Port {
     if p.is_on_stack() { Port { index: p.index.wrapping_add(offset.to_u64()), field: .Some(0), ..p } } else { Port { field: .Some(offset), ..p } }
@@ -242,9 +248,11 @@ priv fn Prototypes.note_end(mut p: Prototypes, port: Port, size: u64) -> bool {
 
 /// Hands on how far functions look: to what callers pass, also with a distance to add, to memory and to results, but not
 /// from memory, which can have the address of something else at other times.
-priv fn Prototypes.spread_ends(mut p: Prototypes, links: Links) {
+priv fn Prototypes.spread_ends(mut p: Prototypes, links: Links, parts: PortParts = PortParts {}) {
     // Functions that call each other with a distance added can come back to a port thousands of times. So each port gets a number first.
     let ports = p.ends.keys()
+    if parts.hits != 0 { ports.retain { port => !retained_port(parts, port) } }
+    let supplied = ports.len()
     let number: Map<Port, u64> = Map.new()
     for i in 0..ports.len() { number.insert(ports[i], i) }
     let ends = [p.ends.get_cloned(port) ?? 0 for port in ports]
@@ -276,10 +284,12 @@ priv fn Prototypes.spread_ends(mut p: Prototypes, links: Links) {
             work.push(to)
         }
     }
-    for port in p.ends.keys() { if number.get_cloned(port) is .Some(k) { let _ = p.note_end(port, ends[k]) } }
+    for i in 0..supplied { let _ = p.note_end(ports[i], ends[i]) }
     for k in new { let _ = p.note_end(ports[k], ends[k]) }
     // A function that finds things can return others elsewhere.
-    links.back.for_each { here, result => let _ = p.note_end(result, p.ends.get_cloned(here) ?? 0) }
+    links.back.for_each { here, result =>
+        if !retained_port(parts, here) { let _ = p.note_end(result, p.ends.get_cloned(here) ?? 0) }
+    }
 }
 
 /// Whether the words that `port` points to lead to text, as far as anything shows where they lead to.
@@ -574,8 +584,9 @@ priv fn is_only_compared(f: ir.Func, users: Vec<Vec<u32>>, load: u32) -> bool {
 }
 
 /// Has constants count where nothing else shows what a port points to. They cannot be wider than what does.
-priv fn Prototypes.add_weak(mut p: Prototypes) {
+priv fn Prototypes.add_weak(mut p: Prototypes, parts: PortParts = PortParts {}) {
     for port in p.weak.keys() {
+        if retained_port(parts, port) { continue }
         let fact = p.weak.get_cloned(port) ?? .Opaque
         let bits = p.known.get_cloned(port) ?? .Opaque
         let known: u8 = match bits { .Opaque => 0, .Field(bits) => bits, .Element(t) => t.of_bits, _ => continue }
@@ -1031,55 +1042,118 @@ priv fn find_facts(mut p: Prototypes, mut w: lift.World, mut cache: FactCache) -
     if cache.enabled { watch.listen(mut source.narrow, false) }
     p.narrow = move source.narrow
     if remember && !groups.is_empty() {
-        let all = lift.fingerprint(transfers.view_of())
-        if prior_ports(w, seeds.view_of(), cache.ports.bytes, all, groups) is .Some(answer) {
-            install_ports(mut p, move answer)
-            cache.ports.reused = 1
-            // Even an edge that carried nothing upwards can supply an
-            // argument downwards. Meet the current caller votes in order.
-            p.current_arguments(w, groups, mut links)
-        } else {
-            watch.listen(mut w, true)
-            for group in groups { for fact in group { p.heed(w, fact, mut links) } }
-            let looks = watch.Looks.new()
-            looks.add(w)
-            watch.listen(mut w, false)
-            p.propagate(links)
-            cache.ports.computed = 1
-            cache.ports.bytes = save_ports(p, w, looks.known(), seeds.view_of(), all, groups)
-            cache.ports.changed = true
-        }
+        solve_ports(mut p, mut w, groups, seeds.view_of(), transfers.view_of(), mut links, mut cache.ports)
     } else {
-        p.propagate(links)
+        uncached_votes(mut p, w, groups, mut links)
         if cache.enabled {
             if count != 0 { cache.ports.computed = 1 }
             if !cache.ports.bytes.is_empty() { cache.ports.bytes.clear(); cache.ports.changed = true }
         }
     }
-    p.hand_down(links)
-    links.truths.for_each { port, holds => if holds && !p.known.contains(port) && !p.fixed.contains(port.addr) && w.sees_callers(port.addr) { let _ = p.truths.insert(port) } }
+    finish_votes(mut p, w, links)
     reads
 }
 
-/// Propagate actual uses first. A caller's choice of object does not
-/// become evidence that every other caller passes an object like it.
-priv fn Prototypes.propagate(mut p: Prototypes, links: Links) {
+/// word_at sums an incoming field offset and the index of a stack address.
+/// All implicit edges stay inside the destination family when the two
+/// operands are in these ranges. Outside them use the unsplit worklist.
+priv fn separable(shown: Shown) -> bool {
+    let slack = STACK / 4
+    match shown {
+        .Up(_, to) if to.is_on_stack() && to.field.is_none() => to.index >= STACK / 2 + slack && to.index < STACK * 2 - slack
+        .Goes(a, b) => local_field(a) && local_field(b)
+        .Up(_, port) | .Back(_, port) | .Used(port, _) | .Weak(port, _) | .Named(port, _) | .Number(port, _)
+        | .Placed(port) | .Supplied(port, _) => local_field(port)
+        _ => true
+    }
+}
+
+priv fn local_field(port: Port) -> bool {
+    let distance = port.field ?? 0
+    let margin = (STACK / 4).to_i64()
+    -margin <= distance && distance <= margin
+}
+
+/// The current component graph is needed only if the whole-stream proof
+/// fails. Library lookups are observed again, not copied from the old run.
+priv fn solve_ports(mut p: Prototypes, mut w: lift.World, groups: Vec<Vec<Shown>>, seeds: [u8], transfers: [u8], mut links: Links, mut reuse: Reuse) {
+    let all = lift.fingerprint(transfers)
+    let (old, same) = open_ports(w, seeds, reuse.bytes, all, groups) ?? (PortAnswer {}, false)
+    if same {
+        reuse.reused = old.components.len()
+        install_ports(mut p, move old)
+        p.current_arguments(w, groups, mut links)
+        return
+    }
+    watch.listen(mut w, true)
+    let separate = true
+    for group in groups {
+        for fact in group {
+            if !separable(fact) { separate = false }
+            p.heed(w, fact, mut links)
+        }
+    }
+    let looks = watch.Looks.new()
+    looks.add(w)
+    watch.listen(mut w, false)
+    // Numeric seeds have one global order. Replay their additions at the
+    // original seed before removing any rejected pointer, then take the
+    // *actual* worklist as input to the pointer proof.
+    exclude_followed(mut p)
+    let parts = if separate { number_parts(p, links, old.components) } else { PortParts {} }
+    let runs = number_runs(mut p, links, parts, old, separate)
+    p.spread_ends(links, parts)
+    if parts.hits != 0 {
+        for (port, end) in old.ends { if retained_port(parts, port) { p.ends.insert(port, end) } }
+    }
+    p.seed_pointers(links)
+    let components = pointer_parts(mut parts, p, mut reuse)
+    p.spread_pointers(links, parts)
+    // No value from the previous answer is visible to a dirty component.
+    // From here on only lookups, not iteration order across components,
+    // are observable. The order of offsets at each port still matters.
+    if parts.hits != 0 {
+        for (port, value) in old.known { if retained_port(parts, port) { p.known.insert(port, value) } }
+        for (port, list) in move old.fields { if retained_port(parts, port) { p.fields.insert(port, list) } }
+        for port in old.refused { if retained_port(parts, port) { p.refused.insert(port) } }
+    }
+    reuse.bytes = save_ports(p, w, looks.known(), seeds, all, groups, move components, move runs)
+    reuse.changed = true
+}
+
+priv fn uncached_votes(mut p: Prototypes, w: lift.World, groups: Vec<Vec<Shown>>, mut links: Links) {
+    for group in groups { for fact in group { p.heed(w, fact, mut links) } }
     p.spread_numbers(links)
     p.spread_ends(links)
+    p.seed_pointers(links)
+    p.spread_pointers(links, PortParts {})
+}
+
+priv fn finish_votes(mut p: Prototypes, w: lift.World, links: Links) {
+    p.hand_down(links)
+    links.truths.for_each { port, holds => if holds && !p.known.contains(port) && !p.fixed.contains(port.addr) && w.sees_callers(port.addr) { let _ = p.truths.insert(port) } }
+}
+/// Propagate actual uses first. A caller's choice of object does not
+/// become evidence that every other caller passes an object like it.
+priv fn Prototypes.seed_pointers(mut p: Prototypes, links: Links) {
     for (port, fact) in links.named { let _ = p.observe(port, fact) }
     // At least it is an address if somebody passes that of a structure.
     links.facts.for_each { port, fact => if fact is .Some(value) { let _ = p.observe(port, if value is .Named(_) { .Opaque } else { value }) } }
     for port in links.placed.items_view() { if links.facts.get_cloned(port) != .Some(.None) { let _ = p.observe(port, .Opaque) } }
-    p.spread(links.up, links.back, false)
-    p.add_weak()
-    p.spread(links.up, links.back, true)
+}
+
+priv fn Prototypes.spread_pointers(mut p: Prototypes, links: Links, parts: PortParts) {
+    p.spread(links.up, links.back, false, parts)
+    p.add_weak(parts)
+    p.spread(links.up, links.back, true, parts)
 }
 
 /// Hands facts on along `links`. What a caller finds out about a result only goes `back` to the function if it is no
 /// structure: those that find memory return the same for all of them. What memory shows about a word that comes from
 /// there, or goes there, only counts `through_memory`. That fills gaps, but not where there are numbers at times.
-priv fn Prototypes.spread(mut p: Prototypes, links: Map<Port, Vec<Port>>, back: Map<Port, Port>, through_memory: bool) {
+priv fn Prototypes.spread(mut p: Prototypes, links: Map<Port, Vec<Port>>, back: Map<Port, Port>, through_memory: bool, parts: PortParts = PortParts {}) {
     let work = p.known.keys()
+    if parts.hits != 0 { work.retain { from => !retained_port(parts, from) } }
     // Only evidence from before this pass outranks memory. Meet all facts that fill the same gap.
     let filled: Set<Port> = Set.new()
     let reached: Vec<Port> = []
