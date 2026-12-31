@@ -2,6 +2,7 @@
 
     python3 ci/regressions.py base BASE_DIRECTORY OUTPUT
     python3 ci/regressions.py lint BASE_DIRECTORY
+    python3 ci/regressions.py tests
     python3 ci/regressions.py roundtrip OLD_TOOL NEW_TOOL SOURCE... [ROUNDTRIP_OPTIONS]
 """
 import collections
@@ -55,6 +56,45 @@ def compare_lint(base, head):
     return any(severity == "warning" for severity, *_ in added)
 
 
+def check_tests(report):
+    """Account for every picked case, not just a successful compiler exit."""
+    choices = report["choices"]
+    cached = eligible = 0
+    for test in choices:
+        observed = test["observation"]
+        if not observed or observed["stop"] != "Complete" or not test["cases"] or observed["ran"] != test["cases"]:
+            sys.exit(f"{test['name']}: incomplete test result")
+        reusable = test["tier"] in ("Pure", "TargetPure", "Sandboxed") and not test["process"] and not test["fibers"]
+        eligible += reusable
+        if test["cached"]:
+            if not reusable:
+                sys.exit(f"{test['name']}: reused a verdict that requires execution")
+            cached += 1
+    if (report["listing"] or report["scope"] != "Workspace" or not choices
+            or report["picked"] != len(choices) or report["passed"] != len(choices)
+            or report["cached"] != cached or report["executed"] != len(choices) - cached
+            or report["failed"] or report["refused"] or report["skipped"] or report["omitted"]):
+        sys.exit("Incomplete or inconsistent Blood test totals")
+    print(f"ok picked={len(choices)} executed={report['executed']} passed={report['passed']} cached={cached} eligible={eligible}")
+
+
+def run_tests():
+    done = blood(".", "test", "--json", stdout=subprocess.PIPE)
+    try:
+        report = json.loads(done.stdout)
+    except json.JSONDecodeError as error:
+        sys.exit(f"blood test exited {done.returncode} without a JSON report: {error}")
+    if done.returncode or not report.get("ok") or report["exit_code"]:
+        for choice in report.get("choices", []):
+            result = choice["observation"]
+            if result and result["stop"] != "Complete":
+                print(f"{choice['name']}: {result['stop']}\n{result['detail']}\n{result['rerun']}", file=sys.stderr)
+        for item in report.get("refusals", []) + report.get("diagnostics", []):
+            print(item, file=sys.stderr)
+        sys.exit(done.returncode or 1)
+    check_tests(report)
+
+
 def roundtrip(tool, args):
     runner = pathlib.Path(__file__).resolve().parents[1] / "tools" / "roundtrip.py"
     with tempfile.TemporaryDirectory() as work:
@@ -85,6 +125,9 @@ def compare_roundtrip(base, head, *args):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["tests"]:
+        run_tests()
+        sys.exit(0)
     if sys.argv[1:2] == ["base"] and len(sys.argv) == 4:
         base, output = sys.argv[2:]
         blood(base, "toolchain", "install", pin(base), check=True)
