@@ -425,23 +425,87 @@ priv fn compatible_fields(r: dwarf.Record, uses: Vec<Access>) -> bool {
     true
 }
 
+priv struct ShapeInput {
+    stamp: Option<lift.Fingerprint> = .None
+    reader: Option<bind.Reader> = .None
+    own: Option<Shapes> = .None
+    update: InputUpdate
+}
+
 /// A saved contribution is what this body alone showed before any ports
 /// were connected. Its indices serve only to construct it, not to join it.
-impl BodyInput<RecordContext, (Shapes, InputUpdate)> for RecordReads {
+impl BodyInput<RecordContext, ShapeInput> for RecordReads {
     fn address(input: RecordReads) -> u64 { input.addr }
-    fn collect(input: RecordReads, w: lift.World, context: RecordContext, enabled: bool, prior: Option<view Vec<u8>>) -> Option<(Shapes, InputUpdate)> {
+    fn collect(input: RecordReads, w: lift.World, context: RecordContext, enabled: bool, prior: Option<view Vec<u8>>) -> Option<ShapeInput> {
         let given: buf<u8> = std.buf.new()
         if enabled { bind.Pack.pack(input, mut given) }
         if prior is .Some(raw) {
-            return previous_input<Shapes, RecordContext>(w, context, input.addr, .Shapes, raw.view_of(), given.view_of())
+            let (reader, local) = input_reader(w, context, input.addr, .Shapes, raw.view_of(), given.view_of())?
+            let stamp = lift.fingerprint(raw.view_of()[reader.at..])
+            return .Some(ShapeInput { stamp: .Some(stamp), reader: .Some(reader), update: if local { .Body } else { .None } })
         }
         let own = Shapes { indices: Map.new(), groups: [] }
         if w.finished.get_view(input.addr) is .Some(done) { own.observe(w, input, done, context) }
-        if !enabled { return .Some((move own, .None)) }
+        if !enabled { return .Some(ShapeInput { own: .Some(move own), update: .None }) }
+        // Filtering distributes over the ordered concatenation in join.
+        // Do it while listening: even a negative numeric veto on a tentative
+        // tie must invalidate this owner's contribution when it changes.
+        eligible_edges(mut own, context.numbers)
         own.indices = Map.new()
-        let saved = save_input(w, context, input.addr, .Shapes, own, given.view_of())
-        .Some((move own, .Write(input.addr, move saved)))
+        let (saved, at) = pack_input(w, context, input.addr, .Shapes, own, given.view_of())
+        let stamp: Option<lift.Fingerprint> = if saved.is_empty() { .None } else { .Some(lift.fingerprint(saved.view_of()[at..])) }
+        .Some(ShapeInput { own: .Some(move own), stamp, update: .Write(input.addr, move saved) })
     }
+}
+
+/// A checked header does not authorize a graph hit. Hash the complete
+/// remaining payload in owner order, including empty shapes and streams.
+/// Keep only cursors for the unopened rows, not a copy of the local graph.
+priv struct ShapeBatch {
+    rows: Vec<Option<(u64, bind.Reader, bool)>> = []
+    fresh: Vec<Option<Shapes>> = []
+    proof: buf<u8> = std.buf.new()
+    complete: bool
+}
+
+priv fn opened_shape(prior: Map<u64, Vec<u8>>, reads: Vec<RecordReads>, entry: Option<(u64, bind.Reader, bool)>) -> Option<Shapes> {
+    let (i, cursor, _) = entry?
+    let raw = prior.get_view(reads[i].addr)?.view_of()
+    let own: Shapes = bind.Pack.unpack(raw, mut cursor) catch { std.Malformed { .. } => return .None }
+    if (try bind.finished(raw, cursor)).is_err() { return .None }
+    .Some(move own)
+}
+
+priv fn ShapeBatch.join(mut batch: ShapeBatch, mut shapes: Shapes, mut w: lift.World, reads: Vec<RecordReads>, context: RecordContext, mut cache: FactCache) needs { std.tasks.Tasks } {
+    let fresh: u64 = 0
+    for part in 0..(batch.rows.len() + 1023) / 1024 {
+        let prior: view Map<u64, Vec<u8>> = cache.previous_shapes
+        let some = batch.rows.view_of()[part * 1024..std.num.min((part + 1) * 1024, batch.rows.len())]
+        let opened = std.tasks.par_map_dynamic(some, 8, { entry => opened_shape(prior, reads, entry) })
+        for k in 0..opened.len() {
+            let .Some((i, _, local)) = some[k] else {
+                if std.mem.take(mut batch.fresh[fresh]) is .Some(own) { shapes.join(move own) }
+                fresh += 1
+                continue
+            }
+            if std.mem.take(mut opened[k]) is .Some(own) {
+                if local { cache.body_reused += 1 }
+                shapes.join(move own)
+                continue
+            }
+            // A truncated payload can have a completely valid header.
+            // Recollect this owner without publishing the damaged digest.
+            batch.complete = false
+            let retry = input_batch<RecordReads, RecordContext, ShapeInput>(mut w, reads.view_of()[i..i + 1], context, true, Map.new())
+            for one in move retry {
+                let .Some(row) = move one else { continue }
+                if move row.update is .Write(pc, raw) { cache.changed_shapes.push((pc, move raw)) }
+                if move row.own is .Some(own) { shapes.join(move own) }
+            }
+        }
+    }
+    batch.rows.clear()
+    batch.fresh.clear()
 }
 
 /// Only roots that can supply a record, and only ports assigned to those
@@ -477,13 +541,13 @@ priv fn apply_records(mut w: lift.World, move plan: RecordPlan) {
     for (key, slot) in plan.ports { if ids[slot] != 0 { w.record_at.insert(key, ids[slot]) } }
 }
 
-priv fn solve_records(mut w: lift.World, move shapes: Shapes, numbers: watch.Set<Port>, mut cache: FactCache) {
+priv fn finish_records(mut w: lift.World, move shapes: Shapes, numbers: watch.Set<Port>, mut cache: FactCache, move prior: Option<RecordSolution>, inputs: RecordInputs) {
     if !cache.enabled {
         shapes.connect(numbers)
         apply_records(mut w, fitted_records(mut shapes))
         return
     }
-    eligible_edges(mut shapes, numbers)
+    if inputs.stamp.is_none() { eligible_edges(mut shapes, numbers) }
     let untied = shapes.extents.is_empty() && shapes.certain.is_empty() && shapes.likely.is_empty() && shapes.through.is_empty() && shapes.fields.is_empty()
     if shapes.groups.is_empty() || (untied && (shapes.passed.is_empty() || !shapes.groups.any { g => shapes.passed.contains(g.port) })) {
         // A witness without observations cannot create a layout. Without
@@ -496,7 +560,7 @@ priv fn solve_records(mut w: lift.World, move shapes: Shapes, numbers: watch.Set
         if !cache.records.bytes.is_empty() { cache.records.bytes.clear(); cache.records.changed = true }
         return
     }
-    let plan = solve_components(move shapes, mut cache.records)
+    let plan = solve_components(move shapes, mut cache.records, move prior, inputs)
     apply_records(mut w, move plan)
 }
 
@@ -511,23 +575,59 @@ pub fn share_records(mut w: lift.World, mut numbers: watch.Set<Port>, reads: Vec
         watch.start(mut context, w.room())
         watch.listen(mut context, true)
     }
+    let inputs = RecordInputs {}
+    let prior: Option<RecordSolution> = if cache.enabled { saved_records(cache.records, mut inputs) } else { .None }
+    let defer_join = inputs.stamp.is_some() && !cache.previous_shapes.is_empty()
+    let batch = ShapeBatch { complete: cache.enabled }
+    let local: u64 = 0
+    let checked: u64 = 0
     for part in 0..(reads.len() + 1023) / 1024 {
         let some = reads.view_of()[part * 1024..std.num.min((part + 1) * 1024, reads.len())]
-        let found = input_batch<RecordReads, RecordContext, (Shapes, InputUpdate)>(mut w, some, context, cache.enabled, cache.previous_shapes)
+        let found = input_batch<RecordReads, RecordContext, ShapeInput>(mut w, some, context, cache.enabled, cache.previous_shapes)
+        let i: u64 = 0
         for one in move found {
-            let .Some((own, saved)) = move one else { continue }
-            if saved is .Body { cache.body_reused += 1 }
-            if move saved is .Write(pc, raw) { cache.changed_shapes.push((pc, move raw)) }
-            shapes.join(move own)
+            let pc = some[i].addr
+            i += 1
+            let .Some(row) = move one else { batch.complete = false; continue }
+            let body = row.update is .Body
+            if body { local += 1 }
+            if move row.update is .Write(addr, raw) { cache.changed_shapes.push((addr, move raw)) }
+            if batch.complete && row.stamp is .Some(stamp) { bind.Pack.pack((pc, stamp), mut batch.proof) }
+            else { batch.complete = false }
+            if move row.own is .Some(own) {
+                checked += 1
+                if !defer_join && cache.previous_shapes.is_empty() { shapes.join(move own); continue }
+                batch.fresh.push(.Some(move own))
+                batch.rows.push(.None)
+            } else if row.reader is .Some(reader) { batch.rows.push(.Some((part * 1024 + i - 1, reader, body))) }
+        }
+        if !defer_join || !batch.complete || batch.fresh.len() >= 1024 {
+            defer_join = false
+            batch.join(mut shapes, mut w, reads, context, mut cache)
         }
     }
+    let stamp: Option<lift.Fingerprint> = if batch.complete { .Some(lift.fingerprint(batch.proof.view_of())) } else { .None }
+    let hit = defer_join && stamp == inputs.stamp
+    if !hit { batch.join(mut shapes, mut w, reads, context, mut cache) }
     if cache.enabled { watch.listen(mut context, false) }
     let RecordContext { numbers: restored, pools } = move context
     numbers = move restored
+    let ready: Option<RecordSolution> = if hit { std.mem.take(mut prior) } else { .None }
+    if move ready is .Some(saved) {
+        cache.body_reused += local
+        cache.records.reused += saved.proofs.len()
+        cache.records.checked += checked
+        cache.records.reused_inputs += reads.len() - checked
+        apply_records(mut w, move saved.plan)
+    } else {
+        if cache.enabled { cache.records.checked += reads.len() }
+        inputs.stamp = if batch.complete { stamp } else { .None }
+        inputs.streams = std.mem.take(mut shapes.streams)
+        finish_records(mut w, move shapes, numbers, mut cache, move prior, inputs)
+    }
     // Stream slots are independent of the port graph. Fit them against
     // the records installed by this run, even when the port plan is reused.
-    let observations = std.mem.take(mut shapes.streams)
-    solve_records(mut w, move shapes, numbers, mut cache)
+    let observations = move inputs.streams
     share_count_results(mut w, numbers, cache.inputs, pools)
     let streams: Map<u64, u64> = Map.new()
     let next = std.u64.MAX

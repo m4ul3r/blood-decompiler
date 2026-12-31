@@ -26,14 +26,27 @@ priv struct BitReads { own: Vec<(Port, u64)> = [], links: Vec<(Port, Port, u64)>
 @derive(Copy)
 priv struct OpenArgs { pc: u64 }
 
-impl BodyInput<Prototypes, (BitReads, InputUpdate)> for OpenArgs {
+/// A retained row has passed its watched reads, but not yet been unpacked.
+/// Its cursor includes the decoder budget already spent on the header.
+priv struct WidthInput {
+    prior: Option<(bind.Reader, bool)> = .None
+    votes: BitReads = BitReads {}
+    raw: Vec<u8> = []
+    at: u64 = 0
+}
+
+impl BodyInput<Prototypes, WidthInput> for OpenArgs {
     fn address(input: OpenArgs) -> u64 { input.pc }
-    fn collect(input: OpenArgs, w: lift.World, p: Prototypes, enabled: bool, prior: Option<view Vec<u8>>) -> Option<(BitReads, InputUpdate)> {
+    fn collect(input: OpenArgs, w: lift.World, p: Prototypes, enabled: bool, prior: Option<view Vec<u8>>) -> Option<WidthInput> {
         let addr = input.pc
         if prior is .Some(raw) {
-            return previous_input<BitReads, Prototypes>(w, p, addr, .Bits, raw.view_of(), [])
+            let header = input_reader(w, p, addr, .Bits, raw.view_of(), [])?
+            return .Some(WidthInput { prior: .Some(header) })
         }
-        let done = w.finished.get_view(addr)?
+        let .Some(done) = w.finished.get_view(addr) else {
+            if enabled { let _ = collected_looks(w, p) }
+            return .None
+        }
         let out = BitReads {}
         let lifted: view lift.Lifted = done.lifted
         let f: view ir.Func = lifted.f
@@ -66,9 +79,94 @@ impl BodyInput<Prototypes, (BitReads, InputUpdate)> for OpenArgs {
             let Some(own) = source(w, lifted, addr, i.to_u32()) else { continue }
             out.own.push((own, bits[i]))
         }
-        let saved: InputUpdate = if enabled { .Write(addr, save_input(w, p, addr, .Bits, out, [])) } else { .None }
-        .Some((move out, move saved))
+        if !enabled { return .Some(WidthInput { votes: move out }) }
+        let (raw, at) = pack_input(w, p, addr, .Bits, out, [])
+        .Some(WidthInput { votes: move out, raw, at })
     }
+}
+
+/// Hash the ordered, complete payloads, not the body identities or read
+/// logs that authorized them. A new observation can give the same masks.
+/// Frame even empty owners: no two rows can trade bytes across a boundary.
+priv fn width_key(owners: [OpenArgs], mut reads: Vec<Option<WidthInput>>, mut cache: FactCache) -> Option<(lift.Fingerprint, u64)> {
+    let valid = !owners.is_empty()
+    let local: u64 = 0
+    let hash = std.hash.Blake3.new()
+    let header = [0u8; 16]
+    for i in 0..owners.len() {
+        let pc = owners[i].pc
+        let .Some(row) = reads[i].take() else { valid = false; continue }
+        let at = row.at
+        if row.prior is .Some((reader, body)) {
+            at = reader.at
+            if body { local += 1 }
+        } else {
+            cache.bits.insert(pc, std.mem.take(mut row.raw))
+            cache.revised.insert(pc)
+        }
+        reads[i] = .Some(move row)
+        if !valid { continue }
+        let .Some(raw) = cache.bits.get_view(pc) else { valid = false; continue }
+        let payload = raw.view_of()[at..]
+        if payload.is_empty() { valid = false; continue }
+        std.bytes.store_u64_le_slice(mut header, 0, pc)
+        std.bytes.store_u64_le_slice(mut header, 8, payload.len())
+        hash.update(header)
+        hash.update(payload)
+    }
+    if !valid { return .None }
+    let digest = hash.finish()
+    .Some((lift.Fingerprint { a: std.bytes.load_u64_le(digest, 0), b: std.bytes.load_u64_le(digest, 8) }, local))
+}
+
+priv fn width_votes(raw: [u8], cursor: bind.Reader) -> Option<BitReads> {
+    let reader = cursor
+    let votes: BitReads = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => return .None }
+    if (try bind.finished(raw, reader)).is_err() { return .None }
+    .Some(move votes)
+}
+
+/// An ordinary nonempty component packet ends in an unsigned varint
+/// (patch length or final mask), never 0xff. A marked trailer lets the
+/// fast path skip all journals and a miss truncate back to the weak proof.
+priv fn width_boundary(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n < 5 || bytes[n - 1] != 0xff { return n }
+    let end = std.bytes.load_u32_le(bytes, n - 5).to_u64()
+    if end < n - 5 { end } else { 0 }
+}
+
+@derive(bind.Pack)
+priv struct WidthResult { groups: u64, inputs: u64, candidates: Vec<Port> }
+
+priv fn width_result(bytes: [u8], start: u64, key: lift.Fingerprint) -> Option<WidthResult> {
+    if start == 0 || start == bytes.len() { return .None }
+    let raw = bytes[start..bytes.len() - 5]
+    let reader = (try bind.reader(raw)).ok()?
+    let prior: lift.Fingerprint = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => return .None }
+    if prior != key { return .None }
+    let answer: WidthResult = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => return .None }
+    let end = reader.at
+    let seal: lift.Fingerprint = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => return .None }
+    if (try bind.finished(raw, reader)).is_err() || seal != lift.fingerprint(raw[..end]) || answer.groups == 0 || answer.inputs == 0 { return .None }
+    .Some(move answer)
+}
+
+priv fn save_width_result(mut cache: Reuse, key: lift.Fingerprint, move answer: WidthResult) {
+    let start = cache.bytes.len()
+    let limit = std.num.min(cache.limit, bind.MAX_PACK_BYTES)
+    bind.Pack.pack(key, mut cache.bytes.items)
+    bind.Pack.pack(answer, mut cache.bytes.items)
+    let seal = lift.fingerprint(cache.bytes.view_of()[start..])
+    bind.Pack.pack(seal, mut cache.bytes.items)
+    if cache.bytes.len() + 5 > limit { cache.bytes.truncate(start); return }
+    cache.bytes.items.push_le(start, 4)
+    cache.bytes.push(0xff)
+    cache.changed = true
+}
+
+priv fn Prototypes.mark_short(mut p: Prototypes, port: Port) {
+    if p.is_open(port.addr, port.index) { let _ = p.short.insert(port) }
 }
 
 /// Works out which bits of each parameter anything needs, where passing it on only counts for as much as the other
@@ -78,23 +176,75 @@ pub fn Prototypes.find_short(mut p: Prototypes, mut w: lift.World, mut cache: Fa
         if cache.enabled { discard_widths(mut cache.widths) }
         return
     }
-    let needs: Map<Port, u64> = Map.new()
-    let graph = WidthGraph {}
+    let before = cache.widths.reused + cache.widths.computed
     let owners = [OpenArgs { pc } for pc in w.finished.keys_view() if w.metadata(pc) is .Some(done) && p.has_open_parameter(w.convention, pc, done.signature)]
     if cache.enabled { watch.listen(mut p, true) }
-    let reads = input_batch<OpenArgs, Prototypes, (BitReads, InputUpdate)>(mut w, owners, p, cache.enabled, cache.bits)
+    let reads = input_batch<OpenArgs, Prototypes, WidthInput>(mut w, owners, p, cache.enabled, cache.bits)
     if cache.enabled { watch.listen(mut p, false) }
+    let key: Option<(lift.Fingerprint, u64)> = if cache.enabled { width_key(owners, mut reads, mut cache) } else { .None }
+    let limit = std.num.min(cache.widths.limit, bind.MAX_PACK_BYTES)
+    let start = width_boundary(cache.widths.bytes)
+    if key is .Some((stamp, local)) && cache.widths.bytes.len() <= limit && width_result(cache.widths.bytes, start, stamp) is .Some(hit) {
+        cache.body_reused += local
+        cache.widths.reused += hit.groups
+        cache.widths.reused_inputs += hit.inputs
+        for port in hit.candidates { p.mark_short(port) }
+        return
+    }
+    let needs: Map<Port, u64> = Map.new()
+    let graph = WidthGraph {}
     let complete = true
-    for item in move reads {
-        let .Some((votes, saved)) = move item else { complete = false; continue }
-        if saved is .Body { cache.body_reused += 1 }
-        if move saved is .Write(pc, raw) { cache.bits.insert(pc, move raw); cache.revised.insert(pc) }
+    let inputs: u64 = 0
+    for i in 0..reads.len() {
+        let .Some(row) = reads[i].take() else { complete = false; continue }
+        let pc = owners[i].pc
+        if row.prior is .Some((reader, local)) {
+            if cache.bits.get_view(pc) is .Some(raw) && width_votes(raw.view_of(), reader) is .Some(votes) {
+                row.votes = move votes
+                if local { cache.body_reused += 1 }
+            } else {
+                // Malformed after a valid header. Recollect just this owner;
+                // do not certify the answer with the discarded payload.
+                key = .None
+                watch.listen(mut p, true)
+                let fresh = input_batch<OpenArgs, Prototypes, WidthInput>(mut w, [owners[i]], p, true, Map.new())
+                watch.listen(mut p, false)
+                let .Some(replacement) = fresh[0].take() else { complete = false; continue }
+                cache.bits.insert(pc, std.mem.take(mut replacement.raw))
+                cache.revised.insert(pc)
+                row = move replacement
+            }
+        }
+        let votes = move row.votes
+        if !votes.own.is_empty() || !votes.links.is_empty() { inputs += 1 }
         for (own, used) in votes.own { let all = (needs.get_cloned(own) ?? 0) | used; needs.insert(own, all) }
         for (to, own, mask) in votes.links { graph.link(to, own, mask) }
     }
+    if cache.enabled {
+        cache.widths.checked += inputs
+        if start != cache.widths.bytes.len() { cache.widths.bytes.truncate(start); cache.widths.changed = true }
+    }
     if cache.enabled && !complete { discard_widths(mut cache.widths) }
     graph.solve(mut needs, cache.enabled && complete, mut cache.widths)
-    needs.for_each { port, bits => if bits != 0 && bits <= LOW_HALF && p.is_open(port.addr, port.index) { let _ = p.short.insert(port) } }
+    // Save the low, nonzero masks before today's exclusions. Another
+    // parameter can keep this owner open while this port changes roles.
+    let candidates: Vec<Port> = []
+    let save = key.is_some() && !cache.widths.bytes.is_empty()
+    let room = limit - std.num.min(limit, cache.widths.bytes.len())
+    needs.for_each { port, bits =>
+        if bits == 0 || bits > LOW_HALF { return }
+        p.mark_short(port)
+        if save {
+            // Two unsigned integers and an absent field tag need at
+            // least three bytes. The actual packed size decides below.
+            if candidates.len() >= room / 3 { save = false }
+            else { candidates.push(port) }
+        }
+    }
+    if save && key is .Some((stamp, _)) {
+        let groups = cache.widths.reused + cache.widths.computed - before
+        save_width_result(mut cache.widths, stamp, WidthResult { groups, inputs, candidates })
+    }
 }
 
 priv fn discard_widths(mut cache: Reuse) {
