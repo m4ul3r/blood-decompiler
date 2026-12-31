@@ -910,7 +910,119 @@ priv fn Builder.push_loop(mut b: Builder, index: u32, move body: Vec<Tree>, mut 
         if yes.len() == 3 { out.push(std.mem.replace(mut yes[1], Tree.Break)) }
         return
     }
+    if b.push_stepped(index, mut made, mut out) { return }
     out.push(.Loop { check: .Forever, cond: ir.NONE, index, guard: .None, init: [], step: [], body: made })
+}
+
+/// Writes `while (1) { ...; if (i == 9) break; i++; }` as a loop that steps before it tests, if that is all the same after it. Compilers
+/// compare what they have before they change it, and the source has it the other way round.
+priv fn Builder.push_stepped(mut b: Builder, index: u32, mut made: Vec<Tree>, mut out: Vec<Tree>) -> bool {
+    if b.f.is_plain || b.f.keeps_order || b.flow.loops[index].latches.len() != 1 { return false }
+    let at = made.len()
+    while at > 0 && b.is_step(made[at - 1]) { at -= 1 }
+    if at == 0 || at == made.len() { return false }
+    let .If { cond, yes, no } = made[at - 1] else { return false }
+    let is_last = yes.len() == 1 && (yes[0] is .Break || (yes[0] is .Return(_) && !breaks(made)))
+    if !is_last || !no.is_empty() || continues(made) { return false }
+    let result: Option<u32> = if yes[0] is .Return(id) { .Some(id) } else { .None }
+    let changed: Vec<u32> = []
+    for k in at..made.len() { if made[k] is .Assign { to, .. } { changed.push(to) } }
+    if (result is .Some(id) && changed.any { x => b.assigned_reads(id, x) }) || b.needs_after(index, changed) { return false }
+    let stay = b.opposite(cond)
+    let start = b.enters_when(index, stay)
+    let .Some(top) = if start.is_some() { start } else { b.after_steps(index, stay, changed) } else { return false }
+    let _ = try made.remove(at - 1)
+    if start.is_some() {
+        // What the test asks about is the step of a `for`, if the others do without it.
+        for k in at - 1..made.len() {
+            let .Assign { to, .. } = made[k] else { break }
+            if !b.reads_variable(top, to) { continue }
+            if k + 1 < made.len() && !(made[k + 1..].any { t => b.has_to_do(t, to) }) && (try made.remove(k)).ok() is .Some(t) { made.push(t) }
+            break
+        }
+        b.push_test_first(top, index, std.mem.take(mut made), mut out)
+    } else {
+        out.push(.Loop { check: .After, cond: top, index, guard: .None, init: [], step: [], body: std.mem.take(mut made) })
+    }
+    if result is .Some(id) { out.push(.Return(id)) }
+    true
+}
+
+/// Whether `t` only calculates the next value of a variable, so that it does no harm once more.
+priv fn Builder.is_step(b: Builder, t: Tree) -> bool {
+    let .Assign { value, .. } = t else { return false }
+    let n = b.f.node(value)
+    (n.op.is_pure() || n.is_fixed() || n.op == .Phi) && !touches_memory(b.f, b.plan, value) && !(b.f.parts_of(value).any { a => b.f.may_trap(a) })
+}
+
+/// The condition `id` after the steps that `changed` those variables, or `.None` if it needs an old value that they do not show.
+priv fn Builder.after_steps(mut b: Builder, index: u32, id: u32, changed: Vec<u32>) -> Option<u32> {
+    let header = b.flow.loops[index].header
+    let with: Map<u32, u32> = Map.new()
+    for (phi, next) in b.f.incoming(b.flow.loops[index].latches[0], header) {
+        let node = b.f.phis[phi].node
+        if !b.plan.live[node] || !changed.contains(b.plan.variable[node]) { continue }
+        with.insert(next, node)
+        if b.one_step_back(node, next) is .Some(old) { with.insert(node, old) }
+    }
+    let new = b.replaced(id, changed, mut with)?
+    let sizes: Map<u32, u64> = Map.new()
+    let most = b.text_size(id, mut sizes)
+    if b.text_size(new, mut Map.new()) > most { return .None }
+    .Some(new)
+}
+
+/// What the variable of `node`, which becomes `next` each time, was the last time: `i - 1` for `i + 1`.
+priv fn Builder.one_step_back(mut b: Builder, node: u32, next: u32) -> Option<u32> {
+    let n = b.f.node(next)
+    if n.op != .Add || b.f.resolve(n.a) != node || b.f.as_const(n.b) is .None { return .None }
+    .Some(b.f.bin(.Sub, n.bits, node, n.b))
+}
+
+/// `id` with values replaced that have one of the variables `changed`. Everything else in it stays as it is.
+priv fn Builder.replaced(mut b: Builder, id: u32, changed: Vec<u32>, mut with: Map<u32, u32>) -> Option<u32> {
+    let at = b.f.resolve(id)
+    if with.get_cloned(at) is .Some(new) { return .Some(new) }
+    if !(changed.any { x => b.reads_variable(at, x) }) { return .Some(at) }
+    let n = b.f.nodes[at]
+    if b.plan.is_named(at) || !n.op.is_pure() { return .None }
+    let parts: [u32; 3] = [n.a, n.b, n.c]
+    for k in 0..3u64 { if parts[k] != ir.NONE { parts[k] = b.replaced(parts[k], changed, mut with)? } }
+    let new = b.f.rebuild(ir.Node { a: parts[0], b: parts[1], c: parts[2], ..n })
+    with.insert(at, new)
+    .Some(new)
+}
+
+/// Whether anything after loop `index` can read one of the variables `xs` as the loop leaves them.
+priv fn Builder.needs_after(b: Builder, index: u32, xs: Vec<u32>) -> bool {
+    let after: Set<u32> = Set.new()
+    let work: Vec<u32> = []
+    let values: Vec<u32> = []
+    for block in b.flow.order {
+        if !b.flow.has(index.to_u64(), block) { continue }
+        for to in b.f.blocks[block].end.targets() {
+            if b.flow.has(index.to_u64(), to) { continue }
+            for (_, arg) in b.f.incoming(block, to) { values.push(arg) }
+            work.push(to)
+        }
+    }
+    while (try work.pop()).ok() is .Some(block) {
+        // Getting there again is one more edge, which counts with where it starts.
+        if b.flow.has(index.to_u64(), block) || !after.insert(block) { continue }
+        values.append_move(roots_of(b.f, block))
+        for to in b.f.blocks[block].end.targets() { work.push(to) }
+    }
+    let seen: Set<u32> = Set.new()
+    while (try values.pop()).ok() is .Some(id) {
+        let at = b.f.resolve(id)
+        if at == ir.NONE || !seen.insert(at) { continue }
+        if b.plan.is_named(at) {
+            if xs.contains(b.plan.variable[at]) { return true }
+            if !(b.plan.place.get_cloned(at) is .Some(block) && after.contains(block)) { continue }
+        }
+        if b.f.nodes[at].op != .Phi { values.append_move(b.f.operands(at)) }
+    }
+    false
 }
 
 /// Calls with multiple results and stores need the full statement printer, not a C assignment.
@@ -1062,8 +1174,16 @@ priv fn Builder.enters_when(mut b: Builder, index: u32, cond: u32) -> Option<u32
         // The value for the next round has to be one that the variable will really hold.
         at_top.insert(next, node)
         for (other, first) in firsts { if other == phi { at_entry.insert(next, first) } }
+        // The test can also ask about what the round has started with.
+        let .Some(old) = b.one_step_back(node, next) else { continue }
+        at_top.insert(node, old)
+        for (other, first) in firsts { if other == phi { at_entry.insert(node, b.f.bin(.Sub, b.f.nodes[node].bits, first, b.f.node(next).b)) } }
     }
     let known = b.made_of(cond, index, at_top)
+    for (_, next) in b.f.incoming(latch, header) {
+        let node = b.f.node(next).a
+        if node != ir.NONE && at_top.get_cloned(b.f.resolve(node)) is .Some(old) && known.contains(old) { known.insert(b.f.resolve(node)) }
+    }
     let Some(top) = b.substitute(index, cond, mut at_top) else { return .None }
     // Building it again can take a value apart that has a variable. The loop may have changed what that was computed from.
     let needed = b.made_of(top, ir.NONE, Map.new())

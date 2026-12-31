@@ -86,3 +86,22 @@ int powers(unsigned b, unsigned e) { unsigned r = 1; for (e &= 31; e; e >>= 1) {
 int common_divisor(unsigned a, unsigned b) { while (b) { unsigned t = a % b; a = b; b = t; } return a; }
 //@ i32 looks_twice i32* i32
 int looks_twice(int *p, int x) { int v = x; for (int i = 0; i < 3; i++) for (int j = 0; j < 16; j++) v = v * 3 + p[j]; if (x > 5 || p[v & 15] == p[1]) return x; return -v; }
+// Compilers have these test what they had before the last step, or set a value before the test that may replace it.
+//@ void fill_down i32* i32 i32
+void fill_down(int *p, int a, int b) { a &= 15; b &= 15; for (int i = b; i >= a; i--) p[i] = p[i] * 3 + i; }
+//@ i32 fill_down_to i32* i32 i32
+int fill_down_to(int *p, int a, int b) { int i; a &= 15; b &= 15; for (i = b; i >= a; i--) p[i] = p[i] * 3 + i; return i; }
+//@ void walks_two u8* u8*
+void walks_two(uint8_t *v, uint8_t *a) { for (int i = 0; i < 5; i++) { v[0] = a[0] & 3; v[1] = a[3]; v += 4; a += 4; } v[0] = 1; }
+//@ i32 last_before i32* i32
+int last_before(int *p, int x) { int i = 1; do { p[i] ^= x; i++; } while (i < 15 && (p[i] & 7)); return i * 3 + p[i - 1]; }
+//@ i32 leaves_in_between i32* i32
+int leaves_in_between(int *p, int n) { int i = 0, s = 0; n &= 15; while (1) { s = s * 3 + p[i]; if (i == n) break; i++; s ^= i; } return s - i; }
+//@ i32 sets_first i32* i32
+int sets_first(int *p, int s) { int n = 0; if (s & 1) { n = p[0] + 7; p[1] = s; } p[2] = n; return n * p[3]; }
+//@ i32 sets_two_first i32* i32
+int sets_two_first(int *p, int s) { int n = 3, m = s; if (s & 6) { m = p[0]; p[1] = n; n = m + p[4]; } p[2] = n; return m * p[3]; }
+//@ i32 sets_in_a_row i32* i32
+int sets_in_a_row(int *p, int s) { int n; if ((s & 3) == 1) { n = p[0]; p[1] = 9; } else if ((s & 3) == 2) { n = p[4]; p[5] = 8; } else n = 0; p[2] = n; return n * p[3]; }
+//@ i64 equal_or_one i64 i64
+int64_t equal_or_one(int64_t x, int64_t y) { return (x == 0 ? x : 1) + (y == 5 ? y + 2 : x) + (x == y + 124) + (x + y == x); }
