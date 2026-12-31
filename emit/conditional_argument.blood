@@ -1,0 +1,235 @@
+/// Keep a guarded call in the one argument that consumes its result.
+namespace emit
+
+/// Copies of a tail can have more uses in the finished tree than in SSA.
+/// Count what will actually be printed, stopping at names. Two visits are
+/// enough to disqualify a shared expression, including its operands.
+priv struct GuardUses {
+    reads: Vec<u8>
+    writes: Vec<u8>
+    expressions: Vec<u8>
+    tests: Map<(u32, u32), u8>
+    work: Vec<u32> = []
+}
+
+priv fn GuardUses.read(mut g: GuardUses, v: u32) { g.reads[v] = g.reads[v].saturating_add(1) }
+priv fn GuardUses.write(mut g: GuardUses, v: u32) { g.writes[v] = g.writes[v].saturating_add(1) }
+
+priv fn GuardUses.use_value(mut g: GuardUses, f: ir.Func, p: Plan, raw: u32) {
+    if raw == ir.NONE { return }
+    let id = f.resolve(raw)
+    if p.is_named(id) { g.read(p.variable[id]) } else { g.work.push(id) }
+}
+
+priv fn GuardUses.statements(mut g: GuardUses, f: ir.Func, p: Plan, list: Vec<Tree>) {
+    for t in list {
+        match t {
+            .Assign { to, value } => {
+                g.write(to)
+                if p.is_named(value) && p.variable[value] == to && !(f.nodes[value].op is .Phi | .Input) { g.work.push(value) }
+                else { g.use_value(f, p, value) }
+            }
+            .Move { to, from } => { g.write(to); g.read(from) }
+            .Second { to, value } => { g.write(to); g.work.push(value) }
+            .Store { addr, value } => { g.use_value(f, p, addr); g.use_value(f, p, value) }
+            .Eval(id) | .NoReturn(id) => g.work.push(id)
+            .Return(id) | .Unresolved(id) => g.use_value(f, p, id)
+            .If { cond, yes, no } => { g.use_value(f, p, cond); g.statements(f, p, yes); g.statements(f, p, no) }
+            .Loop { cond, init, step, body, guard, .. } => {
+                if guard is .Some((to, value)) { g.write(to); g.work.push(value) }
+                g.use_value(f, p, cond)
+                g.statements(f, p, init)
+                g.statements(f, p, step)
+                g.statements(f, p, body)
+            }
+            .Switch { value, arms } => { g.use_value(f, p, value); for a in arms { g.statements(f, p, a.body) } }
+            _ => ()
+        }
+    }
+}
+
+/// Swapping operands or inverting the predicate does not make a new test.
+priv fn guard_key(f: ir.Func, n: ir.Node) -> (u32, u32) {
+    let a = f.resolve(n.a)
+    let b = f.resolve(n.b)
+    if a < b { (a, b) } else { (b, a) }
+}
+
+priv fn guard_uses(f: ir.Func, p: Plan, list: Vec<Tree>) -> GuardUses {
+    let g = GuardUses { reads: Vec.filled(p.variables.len(), 0), writes: Vec.filled(p.variables.len(), 0), expressions: Vec.filled(f.nodes.len(), 0), tests: Map.new() }
+    g.statements(f, p, list)
+    while (try g.work.pop()).ok() is .Some(id) {
+        if g.expressions[id] == 2 { continue }
+        g.expressions[id] += 1
+        let n = f.nodes[id]
+        if n.op == .Eq || n.op == .Ne {
+            let pair = guard_key(f, n)
+            g.tests.insert(pair, (g.tests.get_cloned(pair) ?? 0).saturating_add(1))
+        }
+        if n.op is .Call | .CallExtra | .Phi {
+            for a in f.operands(id) { g.use_value(f, p, a) }
+        } else {
+            for a in [n.a, n.b, n.c] { g.use_value(f, p, a) }
+        }
+    }
+    g
+}
+
+/// One call and one literal, assigned on opposite sides of a join. Plain
+/// code can already have a fresh Select from Builder.push_if.
+@derive(Copy)
+priv struct GuardedValue { to: u32, cond: u32, yes: u32, no: u32, choice: u32 }
+
+priv fn guarded_value(p: Printer, t: Tree) -> Option<GuardedValue> {
+    match t {
+        .Assign { to, value } if value.to_u64() >= p.plan.named.len() => {
+            let n = p.f.nodes[value]
+            if n.op != .Select { return .None }
+            .Some(GuardedValue { to, cond: n.a, yes: n.b, no: n.c, choice: value })
+        }
+        .If { cond, yes, no } if yes.len() == 1 && no.len() == 1 => {
+            let .Assign { to, value: a } = yes[0] else { return .None }
+            let .Assign { to: other, value: b } = no[0] else { return .None }
+            if to != other { return .None }
+            .Some(GuardedValue { to, cond, yes: a, no: b, choice: ir.NONE })
+        }
+        _ => .None
+    }
+}
+
+/// Do not move even a quiet call beside a possible device read, a step
+/// hidden in an argument, or a variable that shares a name with the join.
+priv fn stable_argument(p: Printer, raw: u32, to: u32) -> bool {
+    let id = p.f.resolve(raw)
+    if p.f.nodes[id].is_fixed() { return true }
+    if p.f.nodes[id].op != .Input || !p.plan.is_named(id) { return false }
+    let v = p.plan.variable[id]
+    v != to && p.plan.variables[v].members.len() == 1
+}
+
+/// The adjacent statement must evaluate the consuming call once and
+/// unconditionally. A cast or arithmetic with a constant can surround it.
+priv fn consuming_call(p: Printer, item: Tree) -> Option<u32> {
+    let raw = match item {
+        .Eval(id) => id
+        .Return(id) if id != ir.NONE && !p.plan.is_named(id) => id
+        .Assign { to, value } if !p.plan.is_named(value) || p.plan.variable[value] == to => value
+        _ => return .None
+    }
+    let at = p.f.resolve(raw)
+    loop {
+        let n = p.f.nodes[at]
+        match n.op {
+            .Call => return .Some(at)
+            .Trunc | .Sext | .Zext => ()
+            .Add | .Sub | .And | .Or | .Xor if p.f.as_const(n.b).is_some() => ()
+            _ => return .None
+        }
+        at = p.f.resolve(n.a)
+        if p.plan.is_named(at) { return .None }
+    }
+}
+
+priv fn ordinary_call(p: Printer, w: lift.World, id: u32) -> Option<u64> {
+    let n = p.f.nodes[id]
+    if n.op != .Call || n.a != ir.NONE || p.plan.extras.contains(id) { return .None }
+    let call: view ir.Call = p.f.calls[n.imm]
+    let .Direct(to) = call.callee else { return .None }
+    if call.guard != ir.NONE || call.returns_twice || !call.floats.is_empty() || !call.extra.is_empty() || w.aggregates.contains(to) { return .None }
+    if w.signature(to) is .Some(s) && (s.place != 0 || s.open || s.format != 0 || s.pair || s.params.len() != call.args.len()) { return .None }
+    .Some(to)
+}
+
+/// Verify the original two definitions as well as their printed use. A
+/// spill may stand for the phi only when the slot is private and has just
+/// those two stores. In particular, a named call used as an arm of a
+/// Select has already run and must not be evaluated again.
+priv fn guarded_position(p: Printer, w: lift.World, uses: GuardUses, g: GuardedValue, inner: u32, outer: u32) -> Option<u64> {
+    let t = p.types[g.to]
+    if !t.is_integer() || t.bits < 32 || t.bits > p.f.word || p.f.node(g.yes).bits != t.bits || p.f.node(g.no).bits != t.bits { return .None }
+    if uses.reads[g.to] != 1 || uses.writes[g.to] != (if g.choice == ir.NONE { 2 } else { 1 }) { return .None }
+    if uses.expressions[inner] != 1 || uses.expressions[outer] != 1 { return .None }
+    if p.plan.is_named(inner) && (g.choice != ir.NONE || p.plan.variable[inner] != g.to) { return .None }
+    let cond = p.f.node(g.cond)
+    if (cond.op != .Eq && cond.op != .Ne) || p.plan.is_named(g.cond) ||
+        uses.tests.get_cloned(guard_key(p.f, cond)) != .Some(1) { return .None }
+    if !stable_argument(p, cond.a, g.to) || !stable_argument(p, cond.b, g.to) { return .None }
+    let _ = ordinary_call(p, w, inner)?
+    let target = ordinary_call(p, w, outer)?
+    // Select casts both arms to the argument hint when they disagree.
+    // The consumer below must give it exactly the old temporary's type.
+    let result = p.guessed_result(w, inner)
+    if !result.is_integer() || result.bits != t.bits || p.own_type(inner).sort == .Float { return .None }
+    for arg in p.f.calls[p.f.nodes[inner].imm].args { if !stable_argument(p, arg, g.to) { return .None } }
+    let args: view Vec<u32> = p.f.calls[p.f.nodes[outer].imm].args
+    let found = Option<u64>.None
+    for k in 0..args.len() {
+        let id = p.f.resolve(args[k])
+        if !p.plan.is_named(id) || p.plan.variable[id] != g.to {
+            if !stable_argument(p, id, g.to) { return .None }
+            continue
+        }
+        let n = p.f.nodes[id]
+        if found.is_some() || n.bits != t.bits || p.plan.steps.contains(id) { return .None }
+        let join = if p.plan.reads_local.contains(id) { local_at(p.f, n.a) } else { id }
+        if join == ir.NONE || p.f.given.contains(join) || p.f.nodes[join].op != .Phi { return .None }
+        let inputs: view Vec<u32> = p.f.phis[p.f.nodes[join].imm].args
+        if inputs.len() != 2 || !inputs.contains(g.yes) || !inputs.contains(g.no) { return .None }
+        for member in p.plan.variables[g.to].members { if member != join && member != id && member != inner { return .None } }
+        let expected = if w.signature(target) is .Some(s) { p.hints.parameter(target, k, k, p.f.word, type_of_kind(s.params[k], p.f.word)) } else { int_type(n.bits) }
+        if expected != t { return .None }
+        found = .Some(k)
+    }
+    found
+}
+
+priv fn join_argument(mut p: Printer, w: lift.World, uses: GuardUses, first: Tree, next: Tree) -> bool {
+    let .Some(g) = guarded_value(p, first) else { return false }
+    let inner = if p.f.as_const(g.yes).is_some() { g.no } else if p.f.as_const(g.no).is_some() { g.yes } else { return false }
+    if p.f.nodes[inner].op != .Call { return false }
+    let .Some(outer) = consuming_call(p, next) else { return false }
+    let .Some(k) = guarded_position(p, w, uses, g, inner, outer) else { return false }
+    let value = if g.choice != ir.NONE { g.choice } else {
+        p.f.fresh(ir.Node { op: .Select, bits: p.types[g.to].bits, a: g.cond, b: g.yes, c: g.no, imm: 0 })
+    }
+    p.plan.named[inner] = false
+    p.f.calls[p.f.nodes[outer].imm].args[k] = value
+    true
+}
+
+priv fn join_arguments(mut p: Printer, w: lift.World, uses: GuardUses, mut list: Vec<Tree>) {
+    let kept: u64 = 0
+    for i in 0..list.len() {
+        if i + 1 < list.len() && join_argument(mut p, w, uses, list[i], list[i + 1]) { continue }
+        if list[i] is .If | .Loop | .Switch {
+            list[i] = match std.mem.replace(mut list[i], Tree.Break) {
+                .If { cond, yes, no } => {
+                    join_arguments(mut p, w, uses, mut yes)
+                    join_arguments(mut p, w, uses, mut no)
+                    .If { cond, yes, no }
+                }
+                .Loop { check, cond, index, guard, init, step, body } => {
+                    join_arguments(mut p, w, uses, mut body)
+                    .Loop { check, cond, index, guard, init, step, body }
+                }
+                .Switch { value, arms } => {
+                    for arm in mut arms { join_arguments(mut p, w, uses, mut arm.body) }
+                    .Switch { value, arms }
+                }
+                other => other
+            }
+        }
+        if kept != i { list[kept] = std.mem.replace(mut list[i], Tree.Break) }
+        kept += 1
+    }
+    list.truncate(kept)
+}
+
+priv fn guarded_arguments(mut p: Printer, w: lift.World, mut list: Vec<Tree>) {
+    if p.f.calls.len() < 2 || !(p.f.phis.any { phi =>
+        phi.args.len() == 2 && (phi.args.any { a => p.f.node(a).op == .Call })
+            && (phi.args.any { a => p.f.as_const(a).is_some() })
+    }) { return }
+    let uses = guard_uses(p.f, p.plan, list)
+    join_arguments(mut p, w, uses, mut list)
+}
