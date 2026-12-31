@@ -689,6 +689,46 @@ priv fn World.finish_calls(mut w: World, functions: Vec<elf.Function>, lift_runt
     }
 }
 
+/// Reconcile fixed stack copies for output only, after the last lift.
+/// Publishing a wider signature during learning would cause a later,
+/// shorter call to load words that its caller never pushed.
+pub fn World.reconcile_copies(mut w: World) {
+    if w.convention.style != .Cdecl { return }
+    let counts: Map<u64, (u64, u64)> = Map.new()
+    for addr in w.finished.keys_view() {
+        let .Some(done) = w.metadata(addr) else { continue }
+        let scratch = Option<ir.Func>.None
+        let f = w.code(done, mut scratch)
+        for call in f.calls {
+            let .Direct(to) = call.callee else { continue }
+            let .Some(s) = w.found.get_view(to) else { continue }
+            if s.open || s.format != 0 || s.registers != 0 || s.place != 0 || !s.extra.is_empty() ||
+                w.declared.contains(to) || w.locations.contains(to) || w.is_partial(to) || w.is_foreign(to) { continue }
+            // Count parameters, not integer operands or stack words.
+            let n = call.certain + call.certain_floats
+            let (low, high) = counts.get_cloned(to) ?? (n, n)
+            counts.insert(to, (std.num.min(low, n), std.num.max(high, n)))
+        }
+    }
+    for to in counts.keys_view() {
+        let .Some((low, high)) = counts.get_cloned(to) else { continue }
+        let .Some(s) = w.found.get_view(to) else { continue }
+        if high <= s.params.len() || low < s.params.len() { continue }
+        let output = s.to_owned()
+        while output.params.len() < low { output.params.push(.Int) }
+        output.open = high != low
+        w.found.insert(to, output.clone())
+        w.materialize(to)
+        if w.finished.remove(to) is .Some(done) {
+            done.signature = move output
+            if high != low {
+                done.lifted.problems.push(diagnostic.at(.Arguments, to, "calls copy different numbers of stack words; only their common prefix is fixed"))
+            }
+            w.finished.insert(to, move done)
+        }
+    }
+}
+
 /// The same for a caller that does not have to know when something goes wrong.
 pub fn World.finish_all(mut w: World, functions: Vec<elf.Function>) needs { std.tasks.Tasks } { provide { Unwatched } { w.finish_all_watched(functions, true) } }
 
@@ -978,6 +1018,11 @@ pub fn World.note_results(w: World, addr: u64, lifted: Lifted, mut notes: Vec<No
     }
 }
 
+priv fn World.is_relay(w: World, from: u64, to: u64) -> bool {
+    w.image.machine == .Arm64 && w.mode == .Readable && !w.scheduler.subjects.is_empty()
+        && w.scheduler.witnesses.contains(from) && w.scheduler.subjects.contains(to)
+}
+
 /// Notes which functions the one at `addr` ends with, if a caller that nobody knows could look for a word there. This has
 /// to come before `World.finish`, which leaves only the result.
 priv fn World.note_passed(w: World, addr: u64, f: ir.Func, mut notes: Vec<Note>) {
@@ -992,7 +1037,7 @@ priv fn World.note_passed(w: World, addr: u64, f: ir.Func, mut notes: Vec<Note>)
         match n.op {
             .Phi => for a in f.phis[n.imm].args { work.push(a) }
             .Select => { work.push(n.b); work.push(n.c) }
-            .Call => if f.calls[n.imm].callee is .Direct(to) && !w.passed_results.contains(to) { notes.push(.Passed(to)) }
+            .Call => if f.calls[n.imm].callee is .Direct(to) && (!w.passed_results.contains(to) || w.is_relay(addr, to)) { notes.push(.Passed(to)) }
             _ => ()
         }
     }
@@ -1197,6 +1242,49 @@ priv fn World.pass_use(mut w: World, addr: u64, is_sure: bool) {
     for other in others { if !(w.metadata(other) is .Some(last) && last.hands_on.has_own_number) { w.heed(addr, .Used { to: other, is_real: true, is_sure }) } }
 }
 
+/// A spill that nobody reloads does not establish a high result. Require
+/// adjacent full words stored through the reader's incoming pointer.
+priv fn publishes_pair(f: ir.Func, to: u64) -> bool {
+    let live = f.reachable()
+    for k in 0..f.blocks.len() {
+        if !live[k] { continue }
+        let stmts: view Vec<ir.Stmt> = f.blocks[k].stmts
+        for i in 1..stmts.len() {
+            let .Store { addr: a, value: low } = stmts[i - 1] else { continue }
+            let .Store { addr: b, value: high } = stmts[i] else { continue }
+            let x = f.node(low)
+            let y = f.node(high)
+            if x.op != .Call || x.bits != 64 || f.calls[x.imm].callee != .Direct(to) || y.op != .CallExtra ||
+                y.bits != 64 || ir.extra_of(y) != .High || y.call_index() != x.imm { continue }
+            let first = f.place(a, 64)
+            let next = f.place(b, 64)
+            if first.base is .Value(base) && f.nodes[base].op == .Input && first.base == next.base &&
+                first.offset.wrapping_add(8) == next.offset { return true }
+        }
+    }
+    false
+}
+
+/// A sampled caller is not a new root. Keep only an unequivocal use in
+/// a returning body, never just an argument or a return.
+pub fn World.heed_reader(mut w: World, move report: Report, targets: Vec<u64>, high: bool) -> bool {
+    let .Done(finding) = move report.outcome else { return false }
+    if !finding.returns || finding.done.lifted.is_open { return false }
+    let used = false
+    for n in finding.notes {
+        if high {
+            if n is .Pair { to, is_real: true } && targets.contains(to) && publishes_pair(finding.done.lifted.f, to) {
+                w.heed(report.addr, n)
+                return true
+            }
+        } else if n is .Used { to, is_real: true, is_sure: true } && targets.contains(to) && !w.wants_word(to) {
+            w.heed(report.addr, n)
+            used = true
+        }
+    }
+    used
+}
+
 /// Takes note of what one function shows about another, and has the other one analyzed again if that
 /// changes something for it.
 priv fn World.heed(mut w: World, from: u64, note: Note) {
@@ -1253,7 +1341,10 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
             w.mark_stale(to)
         }
         .Wide(to) => if w.wide_results.insert(to) && w.found.get_view(to) is .Some(s) && s.result == .Int { w.mark_stale(to) }
-        .Passed(to) => if w.passed_results.insert(to) && w.found.get_view(to) is .Some(s) && (s.result == .Void || s.result.is_float()) { w.mark_stale(to) }
+        .Passed(to) => {
+            if w.is_relay(from, to) { w.scheduler.relays.insert((from, to)) }
+            if w.passed_results.insert(to) && w.found.get_view(to) is .Some(s) && (s.result == .Void || s.result.is_float()) { w.mark_stale(to) }
+        }
         .Used { to, is_real, is_sure } => {
             if is_real && w.word_results.insert(to) && w.stack_results.contains(to) { w.mark_stale(to) }
             if is_sure { w.note_import_use(to, true, .Void) }
@@ -2575,6 +2666,28 @@ priv fn World.ends_elsewhere(w: World, f: ir.Func, b: u64) -> Option<u64> {
     if count > 0 && f.blocks[b].stmts[count - 1] is .Call(id) && f.calls[f.node(id).imm].callee is .Direct(to) && cfg.never_returns(w.image, w.stops, to) { .Some(to) } else { .None }
 }
 
+/// A direct tail to a leaf that calculates a scalar has no other use
+/// for it. A load alone might just be a volatile read.
+priv fn jumps_to_scalar(w: World, call: ir.Call, to: u64) -> bool {
+    if w.image.machine != .Arm64 || w.mode != .Readable || w.is_partial(to) { return false }
+    let .Some(i) = cfg.word_at(w.image, call.addr) else { return false }
+    if i.flow() != .Jump(to) { return false }
+    let .Some(last) = w.metadata(to) else { return false }
+    if !last.lifted.leaves.has(FIRST_WORD) || last.lifted.survey.is_partial || last.lifted.is_open ||
+        !last.lifted.callees.is_empty() || last.signature.result.bits() != 32 || last.signature.result.is_float() || last.signature.pair { return false }
+    w.with_code(last, { body =>
+        // Before printing there is an empty entry in front of the machine block.
+        if body.blocks.len() != 2 || !(body.blocks[0].end is .Jump(1)) || !body.blocks[0].stmts.is_empty() { return false }
+        let .Return { value, .. } = body.blocks[1].end else { return false }
+        if value == ir.NONE { return false }
+        let n = body.nodes[body.bare(value)]
+        if n.op == .Const { return body.blocks[1].stmts.is_empty() }
+        if !is_calculation(n.op) && n.op != .Shr && n.op != .Sar { return false }
+        for s in body.blocks[1].stmts { if !(s is .Load(_)) { return false } }
+        true
+    })
+}
+
 /// A call's word is still there on different ways to a return, or a calculation has carried it across a branch.
 /// A single comparison of a load before a failure jump can just be a check, with no result at all.
 priv fn World.keeps_call_word(w: World, f: ir.Func) -> bool {
@@ -2586,10 +2699,14 @@ priv fn World.keeps_call_word(w: World, f: ir.Func) -> bool {
         if value == ir.NONE { continue }
         let word = f.bare(value)
         let n = f.nodes[word]
-        if n.op != .Call || b.stmts.contains(.Call(word)) { continue }
+        if n.op != .Call { continue }
         let .Direct(to) = f.calls[n.imm].callee else { continue }
         let .Some(s) = w.signature(to) else { continue }
         if s.result == .Void || s.result.is_float() || s.pair || cfg.never_returns(w.image, w.stops, to) { continue }
+        if b.stmts.contains(.Call(word)) {
+            if jumps_to_scalar(w, f.calls[n.imm], to) { return true }
+            continue
+        }
         if b.preds.len() > 1 || w.only_calculates(to) { return true }
     }
     false
@@ -2863,7 +2980,9 @@ pub fn World.describe(w: World, lifted: Lifted, result: abi.Kind) -> abi.Signatu
         let has_locals = false
         for i in 0..lifted.f.nodes.len() { if live[i] && lifted.f.nodes[i].op == .Frame && lifted.f.nodes[i].imm.to_i64() < 0 { has_locals = true } }
         if hands_out(lifted.f, live, if has_locals { std.num.max(c.stack_start, 1) } else { c.stack_start }) {
-            let given = std.num.max(w.words.get_cloned(lifted.f.blocks[0].addr) ?? 0, 1)
+            let given = w.words.get_cloned(lifted.f.blocks[0].addr) ?? 0
+            // A saved SP alone does not imply even one incoming word.
+            if given == 0 && on_stack == 0 && !(c.stack_varargs && !has_locals && arm64_saved_context(w, lifted.f)) { given = 1 }
             if given > on_stack && given < MOST_ON_STACK { on_stack = given }
         }
     }

@@ -1,0 +1,259 @@
+/// A record solution is a plan, not a snapshot of the debug records or of
+/// record_at. Keep one ordered plan even when there are many disjoint proofs.
+namespace emit
+
+@derive(bind.Pack)
+priv struct RecordSolution {
+    graph: lift.Fingerprint
+    plan: RecordPlan
+    proofs: Vec<((u64, u64), lift.Fingerprint)>
+}
+
+priv fn saved_records(bytes: [u8]) -> Option<RecordSolution> {
+    if bytes.is_empty() { return .None }
+    let reader = (try bind.reader(bytes)).ok()?
+    let saved: RecordSolution = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+    let end = reader.at
+    let check: lift.Fingerprint = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+    if (try bind.finished(bytes, reader)).is_err() || check != lift.fingerprint(bytes[..end]) { return .None }
+    for (_, slot) in saved.plan.ports { if slot >= saved.plan.choices.len() { return .None } }
+    .Some(move saved)
+}
+
+/// Each part ends at a byte boundary in the ordinary whole-graph proof.
+/// Index the endpoints while packing. Only a miss needs to partition it.
+@derive(Copy)
+priv struct RecordPart { a: u64, b: u64, end: u64 }
+
+priv struct RecordEvidence {
+    ports: Map<(u64, u64), bool>
+    parts: Vec<RecordPart>
+    raw: buf<u8> = std.buf.new()
+}
+
+/// Attach the observations to each port's first mention, even if it is
+/// created only during fitting. First mention is local to one component.
+priv fn RecordEvidence.part(mut evidence: RecordEvidence, shapes: Shapes, before: u64, a: u64, b: u64) {
+    let keys = evidence.ports.keys_view()
+    for i in before..keys.len() {
+        bind.Pack.pack(shapes.passed.contains(keys[i]), mut evidence.raw)
+        bind.Pack.pack(shapes.unsure.contains(keys[i]), mut evidence.raw)
+        // A factory can return an allocation without accessing it itself.
+        if keys[i].1 == HERE { bind.Pack.pack(shapes.extents.get_cloned(keys[i].0), mut evidence.raw) }
+    }
+    evidence.parts.push(RecordPart { a, b, end: evidence.raw.len() })
+}
+
+priv fn RecordEvidence.edges(mut evidence: RecordEvidence, shapes: Shapes, kind: u8, edges: Vec<((u64, u64), (u64, u64))>) {
+    for (left, right) in edges {
+        let before = evidence.ports.len()
+        let a = evidence.ports.ensure_default(left)
+        let b = evidence.ports.ensure_default(right)
+        evidence.raw.push(kind)
+        bind.Pack.pack((left, right), mut evidence.raw)
+        evidence.part(shapes, before, a, b)
+    }
+}
+
+priv fn record_graph(shapes: Shapes, fields: Vec<(u64, u64)>) -> RecordEvidence {
+    let edges = shapes.certain.len() + shapes.likely.len() + shapes.through.len() + shapes.fields.len()
+    let evidence = RecordEvidence { ports: Map.with_capacity(shapes.groups.len()), parts: Vec.with_capacity(edges + shapes.groups.len()) }
+    evidence.edges(shapes, 0, shapes.certain)
+    evidence.edges(shapes, 1, shapes.likely)
+    evidence.edges(shapes, 2, shapes.through)
+    // Equal offsets can communicate only through joined owners. A field
+    // therefore belongs with its owner even without an explicit through edge.
+    for field in fields {
+        let .Some(place) = shapes.fields.get_cloned(field) else { continue }
+        let before = evidence.ports.len()
+        let a = evidence.ports.ensure_default(field)
+        let b = evidence.ports.ensure_default(place.0)
+        evidence.raw.push(3)
+        bind.Pack.pack((field, place), mut evidence.raw)
+        evidence.part(shapes, before, a, b)
+    }
+    for group in shapes.groups {
+        // A declaration, a caller or an allocation bound can justify a
+        // layout even when the port is outside all relations.
+        let before = evidence.ports.len()
+        let bounded = group.port.1 == HERE && shapes.extents.contains(group.port.0)
+        let a = if !group.conflict && (bounded || group.source != 0 || shapes.passed.contains(group.port)) {
+            evidence.ports.ensure_default(group.port)
+        } else {
+            let .Some(index) = evidence.ports.index_of_opt(group.port) else { continue }
+            index
+        }
+        // Joined groups are singletons. Parent and weight are implicit;
+        // is_passed follows from the port, including field ports.
+        evidence.raw.push(4)
+        bind.Pack.pack((group.port, group.source, group.conflict), mut evidence.raw)
+        bind.Pack.pack(group.uses, mut evidence.raw)
+        bind.Pack.pack(group.more, mut evidence.raw)
+        evidence.part(shapes, before, a, a)
+    }
+    evidence
+}
+
+/// Rebuild weak components before attempting any fits. The fitted roots
+/// alone cannot explain a cut, an exclusion or a failed tentative join.
+priv fn partition_records(move evidence: RecordEvidence, previous: Vec<((u64, u64), lift.Fingerprint)>) -> (Map<(u64, u64), bool>, Vec<((u64, u64), lift.Fingerprint)>, u64) {
+    let parents = [i for i in 0..evidence.ports.len()]
+    for part in evidence.parts {
+        if part.a == part.b { continue }
+        let a = component_root(mut parents, part.a)
+        let b = component_root(mut parents, part.b)
+        parents[b] = a
+    }
+    for i in 0..parents.len() { let root = component_root(mut parents, i); parents[i] = root }
+    // Thread the ordered spans for each component through the now-unused
+    // second endpoint. One scratch buffer suffices even for many small groups.
+    let heads = Vec.filled<u64>(parents.len(), std.u64.MAX)
+    let cursor = evidence.parts.len()
+    while cursor > 0 {
+        cursor -= 1
+        let root = parents[evidence.parts[cursor].a]
+        evidence.parts[cursor].b = heads[root]
+        heads[root] = cursor
+    }
+    let old: Map<(u64, u64), lift.Fingerprint> = Map.with_capacity(previous.len())
+    for (key, stamp) in previous { old.insert(key, stamp) }
+    let proofs: Vec<((u64, u64), lift.Fingerprint)> = []
+    let raw: Vec<u8> = []
+    let reused: u64 = 0
+    for root in 0..heads.len() {
+        if heads[root] == std.u64.MAX { continue }
+        raw.clear()
+        let i = heads[root]
+        while i != std.u64.MAX {
+            let start = if i == 0 { 0 } else { evidence.parts[i - 1].end }
+            raw.push_bytes(evidence.raw.view_of()[start..evidence.parts[i].end])
+            i = evidence.parts[i].b
+        }
+        let stamp = lift.fingerprint(raw.view_of())
+        let key = evidence.ports.keys_view()[root]
+        proofs.push((key, stamp))
+        if old.get_cloned(key) == .Some(stamp) {
+            let flags = evidence.ports.values_view_mut()
+            flags[root] = true
+            reused += 1
+        }
+    }
+    let keep = evidence.ports.values_view_mut()
+    for i in 0..parents.len() { keep[i] = keep[parents[i]] }
+    (move evidence.ports, move proofs, reused)
+}
+
+/// Shadows the calls to Shapes.index in ways, bind and connect_fields.
+/// An absent base first mentioned only as an owner cannot be a field itself
+/// or contribute a layout. Likewise a key first created by passed alone.
+priv fn late_ports(mut order: Map<(u64, u64), u64>, edges: Vec<((u64, u64), (u64, u64))>) {
+    for (left, right) in edges {
+        if left == right { continue }
+        let _ = order.ensure_default(left)
+        let _ = order.ensure_default(right)
+    }
+}
+
+priv fn dirty_records(mut shapes: Shapes, mut fields: Vec<(u64, u64)>, keep: Map<(u64, u64), bool>) -> Map<(u64, u64), u64> {
+    let order = std.mem.take(mut shapes.indices)
+    late_ports(mut order, shapes.certain)
+    late_ports(mut order, shapes.likely)
+    for (left, right) in shapes.certain { if left == right { let _ = order.ensure_default(left) } }
+    late_ports(mut order, shapes.through)
+    for key in fields { let _ = order.ensure_default(key) }
+    shapes.certain.retain { edge => keep.get_cloned(edge.0) == .Some(false) }
+    shapes.likely.retain { edge => keep.get_cloned(edge.0) == .Some(false) }
+    shapes.through.retain { edge => keep.get_cloned(edge.0) == .Some(false) }
+    fields.retain { key => keep.get_cloned(key) == .Some(false) }
+    shapes.passed.retain { key => keep.get_cloned(key) == .Some(false) }
+    shapes.groups.retain { group => keep.get_cloned(group.port) == .Some(false) }
+    shapes.indices.reserve(shapes.groups.len())
+    for i in 0..shapes.groups.len() {
+        shapes.groups[i].parent = i
+        shapes.indices.insert(shapes.groups[i].port, i)
+    }
+    order
+}
+
+priv struct RecordMerge {
+    choices: Vec<Option<RecordChoice>> = []
+    slots: Vec<u64>
+    ports: Vec<u64>
+}
+
+priv fn RecordMerge.scatter(mut merged: RecordMerge, move plan: RecordPlan, keep: Map<(u64, u64), bool>, order: Map<(u64, u64), u64>, hit: bool) {
+    let roots = Vec.with_capacity<u64>(plan.choices.len())
+    for (key, choice) in move plan.choices {
+        let i = if hit && keep.get_cloned(key) != .Some(true) { std.u64.MAX } else { order.index_of_opt(key) ?? std.u64.MAX }
+        roots.push(i)
+        if i == std.u64.MAX { continue }
+        merged.slots[i] = merged.choices.len()
+        merged.choices.push(.Some(move choice))
+    }
+    for (key, slot) in plan.ports {
+        if roots[slot] != std.u64.MAX && order.index_of_opt(key) is .Some(i) { merged.ports[i] = roots[slot] }
+    }
+}
+
+/// The two orders need not agree. Scatter both by original key, then number
+/// choices in today's root order and visit assignments in today's port order.
+priv fn merge_records(move old: RecordPlan, move fresh: RecordPlan, keep: Map<(u64, u64), bool>, order: Map<(u64, u64), u64>) -> RecordPlan {
+    let merged = RecordMerge { slots: Vec.filled(order.len(), std.u64.MAX), ports: Vec.filled(order.len(), std.u64.MAX) }
+    merged.scatter(move old, keep, order, true)
+    merged.scatter(move fresh, keep, order, false)
+    let out = RecordPlan {}
+    let keys = order.keys_view()
+    for i in 0..keys.len() {
+        let slot = merged.slots[i]
+        if slot == std.u64.MAX { continue }
+        if std.mem.take(mut merged.choices[slot]) is .Some(choice) {
+            merged.slots[i] = out.choices.len()
+            out.choices.push((keys[i], move choice))
+        }
+    }
+    for i in 0..keys.len() {
+        if merged.ports[i] != std.u64.MAX { out.ports.push((keys[i], merged.slots[merged.ports[i]])) }
+    }
+    out
+}
+
+priv fn solve_components(move shapes: Shapes, mut cache: Reuse) -> RecordPlan {
+    // A saved field map is decoded in key order, not discovery order.
+    // Only the order used by the fitter is a dependency.
+    let fields = ordered_fields(shapes)
+    let evidence = record_graph(shapes, fields)
+    let graph = lift.fingerprint(evidence.raw.view_of())
+    let prior = saved_records(cache.bytes.view_of())
+    let old = RecordPlan {}
+    let previous: Vec<((u64, u64), lift.Fingerprint)> = []
+    if move prior is .Some(saved) {
+        if saved.graph == graph {
+            cache.reused += saved.proofs.len()
+            return move saved.plan
+        }
+        old = move saved.plan
+        previous = move saved.proofs
+    }
+    cache.bytes = []
+    let (keep, proofs, reused) = partition_records(move evidence, previous)
+    cache.reused += reused
+    cache.computed += proofs.len() - reused
+    order_relations(mut shapes)
+    let plan = RecordPlan {}
+    let order = if reused == 0 { Map.new() } else { dirty_records(mut shapes, mut fields, keep) }
+    if reused < proofs.len() {
+        connect_ordered(mut shapes, fields)
+        plan = fitted_records(mut shapes)
+    }
+    if reused != 0 {
+        plan = merge_records(move old, move plan, keep, order)
+    }
+    let saved = RecordSolution { graph, plan: move plan, proofs: move proofs }
+    let raw: Vec<u8> = []
+    bind.Pack.pack(saved, mut raw.items)
+    let check = lift.fingerprint(raw.view_of())
+    bind.Pack.pack(check, mut raw.items)
+    cache.bytes = if raw.len() > bind.MAX_PACK_BYTES { [] } else { move raw }
+    cache.changed = true
+    move saved.plan
+}

@@ -7,10 +7,11 @@ priv const RETURN_PORT: u64 = std.u64.MAX
 /// From here on, a number stands for what a field of the thing in some port leads to. See `field_port`.
 priv const FIELDS: u64 = 1 << 32
 
-priv fn is_field(key: (u64, u64)) -> bool { key.1 >= FIELDS && key.1 != RETURN_PORT }
+priv fn is_field(key: (u64, u64)) -> bool { key.1 >= FIELDS && key.1 < HERE }
 
 /// What is loaded from the word at `distance` in the thing that `key` leads to. A field of a field has none.
 pub fn field_port(key: (u64, u64), distance: i64) -> Option<(u64, u64)> {
+    if key.1 == HERE { return .None }
     let at = if key.1 == RETURN_PORT { 0 } else { key.1 + 1 }
     if at >= FIELDS >> 16 || distance < 0 || distance > 65535 { return .None }
     .Some((key.0, FIELDS + (at << 16) + distance.to_u64()))
@@ -18,11 +19,15 @@ pub fn field_port(key: (u64, u64), distance: i64) -> Option<(u64, u64)> {
 
 /// The name of the record that the group of port `key` leads to.
 priv fn record_label(key: (u64, u64)) -> str {
+    if key.1 == HERE { return "record_at_${elf.hex(key.0)}" }
     if key.1 == RETURN_PORT { return "shared_${elf.hex(key.0)}_0" }
     if key.1 < FIELDS { return "shared_${elf.hex(key.0)}_${key.1 + 1}" }
     let field = key.1 - FIELDS
     "shared_${elf.hex(key.0)}_${field >> 16}_${elf.hex(field & 0xffff)}"
 }
+
+/// The layout for one pool allocation, not for the function it called.
+pub fn allocation_record(w: lift.World, site: u64) -> Option<u64> { w.record_at.get_cloned((site, HERE)) }
 
 @derive(bind.Pack)
 pub struct Shape {
@@ -55,6 +60,8 @@ pub struct Shapes {
     pub through: Vec<((u64, u64), (u64, u64))> = []
     /// Fixed accesses through full-width reloads of the same imported stream variable, by its address.
     priv streams: Map<u64, Vec<Access>> = Map.new()
+    /// Bounds on individual allocations. Zero means the extent is unknown.
+    priv extents: Map<u64, u64> = Map.new()
     pub groups: Vec<Shape>
 }
 
@@ -146,42 +153,42 @@ priv fn entry_port(w: lift.World, pc: u64, slots: Vec<lift.Slot>, variable: u64)
     input_port(w.convention_of(pc), slots, variable)
 }
 
-priv fn direct_port(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, id: u32) -> Option<(u64, u64)> {
+priv fn direct_port(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, id: u32, pools: watch.Map<u64, PoolSize>) -> Option<(u64, u64)> {
     if id == ir.NONE { return .None }
     let n = f.node(id)
     if n.bits != f.word { return .None }
-    match n.op {
-        .Input => .Some((f.blocks[0].addr, entry_port(w, f.blocks[0].addr, slots, n.imm)?))
-        .Call => {
-            let .Direct(to) = f.calls[n.imm].callee else { return .None }
-            let s = w.found.get_view(to)?
-            if w.aggregates.contains(to) || s.pair || s.place != 0 || s.result.is_float() || w.convention.bits(s.result) != f.word { return .None }
-            // An opaque allocation can hold a different record at every call site.
-            if s.result == .Text || (s.result == .Pointer && !w.declared.contains(to)) { return .None }
-            .Some((to, RETURN_PORT))
-        }
-        _ => .None
-    }
+    if n.op == .Input { return .Some((f.blocks[0].addr, entry_port(w, f.blocks[0].addr, slots, n.imm)?)) }
+    let result = f.node(pool_word(f, id))
+    if result.op != .Call { return .None }
+    let call: view ir.Call = f.calls[result.imm]
+    let .Direct(to) = call.callee else { return .None }
+    if pools.contains(to) { return .Some((call.addr, HERE)) }
+    if n.op != .Call { return .None }
+    let s = w.found.get_view(to)?
+    if w.aggregates.contains(to) || s.pair || s.place != 0 || s.result.is_float() || w.convention.bits(s.result) != f.word { return .None }
+    // An opaque allocation can hold a different record at every call site.
+    if s.result == .Text || (s.result == .Pointer && !w.declared.contains(to)) { return .None }
+    .Some((to, RETURN_PORT))
 }
 
 /// The ports of all live values that have one.
-priv fn direct_ports(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, live: Vec<bool>) -> Map<u32, (u64, u64)> {
+priv fn direct_ports(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, live: Vec<bool>, pools: watch.Map<u64, PoolSize>) -> Map<u32, (u64, u64)> {
     let out: Map<u32, (u64, u64)> = Map.new()
     for i in 0..f.nodes.len() {
         let id = i.to_u32()
-        if !live[i] || f.forward[i] != id || (f.nodes[i].op != .Input && f.nodes[i].op != .Call) { continue }
-        if direct_port(w, f, slots, id) is .Some(key) { out.insert(id, key) }
+        if !live[i] || f.forward[i] != id || (f.nodes[i].op != .Input && f.nodes[i].op != .Call && f.nodes[i].op != .Trunc) { continue }
+        if direct_port(w, f, slots, id, pools) is .Some(key) { out.insert(id, key) }
     }
     out
 }
 
 /// Permit a null alternative and a linked-list backedge, but not a choice of unrelated
 /// parameters. Never unify a phi's alternatives just because they share a register.
-priv fn origin(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, raw: u32) -> Option<(u64, u64)> {
+priv fn origin(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, raw: u32, pools: watch.Map<u64, PoolSize>) -> Option<(u64, u64)> {
     if raw == ir.NONE { return .None }
     let id = f.resolve(raw)
     let n = f.nodes[id]
-    if n.op != .Phi && n.op != .Select { return direct_port(w, f, slots, id) }
+    if n.op != .Phi && n.op != .Select { return direct_port(w, f, slots, id, pools) }
     let key = Option<(u64, u64)>.None
     for a in f.operands(id) {
         if n.op == .Select && a == f.resolve(n.a) { continue }
@@ -191,7 +198,7 @@ priv fn origin(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, raw: u32) -> Op
             let at = f.node(arg.a)
             if f.resolve(arg.a) == id || (at.op == .Add && f.resolve(at.a) == id && f.as_const(at.b).is_some()) { continue }
         }
-        let next = direct_port(w, f, slots, a)?
+        let next = direct_port(w, f, slots, a, pools)?
         if key is .Some(old) && old != next { return .None }
         key = .Some(next)
     }
@@ -199,10 +206,10 @@ priv fn origin(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, raw: u32) -> Op
 }
 
 /// The same for all that is like `raw` as well.
-priv fn port_like(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, alike: Alike, raw: u32) -> Option<(u64, u64)> {
+priv fn port_like(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, alike: Alike, raw: u32, pools: watch.Map<u64, PoolSize>) -> Option<(u64, u64)> {
     if raw == ir.NONE { return .None }
     let port = alike.ports.get_cloned(alike.root(f.resolve(raw)))
-    if port.is_some() { port } else { origin(w, f, slots, raw) }
+    if port.is_some() { port } else { origin(w, f, slots, raw, pools) }
 }
 
 /// The base and the distance of the address `addr`, if that is a fixed one.
@@ -215,19 +222,19 @@ priv fn fixed_place(f: ir.Func, addr: u32) -> Option<(u32, i64)> {
 }
 
 /// The port that stands for the word at `addr`, and what it is a field of.
-pub fn field_at(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, addr: u32) -> Option<((u64, u64), (u64, u64), i64)> {
+priv fn field_at(w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, addr: u32, pools: watch.Map<u64, PoolSize>) -> Option<((u64, u64), (u64, u64), i64)> {
     let (base, distance) = fixed_place(f, addr)?
-    let key = origin(w, f, slots, base)?
+    let key = origin(w, f, slots, base, pools)?
     .Some((field_port(key, distance)?, key, distance))
 }
 
-priv fn Shapes.access(mut shapes: Shapes, w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, alike: Alike, loaded: Map<u32, (u64, u64)>, addr: u32, bits: u8, sort: Sort, value: u32) {
+priv fn Shapes.access(mut shapes: Shapes, w: lift.World, f: ir.Func, slots: Vec<lift.Slot>, alike: Alike, loaded: Map<u32, (u64, u64)>, addr: u32, bits: u8, sort: Sort, value: u32, pools: watch.Map<u64, PoolSize>) {
     if device_base(w, f, addr).is_some() { return }
     let .Some((base, offset)) = fixed_place(f, addr) else {
         // An unscaled sum does not tell us which input is the index.
         let n = f.node(addr)
         for side in [n.a, n.b] {
-            let from = origin(w, f, slots, side)
+            let from = origin(w, f, slots, side, pools)
             if from.is_none() && side != ir.NONE { from = loaded.get_cloned(f.resolve(side)) }
             if from is .Some(key) { let root = shapes.port(key); shapes.groups[root].conflict = true }
         }
@@ -236,9 +243,9 @@ priv fn Shapes.access(mut shapes: Shapes, w: lift.World, f: ir.Func, slots: Vec<
     if f.nodes[base].op == .Load && stream_slot(w, f, base) is .Some(slot) {
         shapes.streams.push_entry(slot, Access { offset, scale: 0, bits, sort })
     }
-    let own = origin(w, f, slots, base)
+    let own = origin(w, f, slots, base, pools)
     if own.is_none() { own = loaded.get_cloned(base) }
-    let .Some(key) = if own.is_some() { own } else { port_like(w, f, slots, alike, base) } else { return }
+    let .Some(key) = if own.is_some() { own } else { port_like(w, f, slots, alike, base, pools) } else { return }
     let root = shapes.port(key)
     let is_link = bits == f.word && alike.root(f.resolve(value)) == alike.root(base)
     let access = Access { offset, scale: 0, bits, sort, seems_link: is_link && own.is_some(), recursive: is_link && own.is_none(), leads: bits == f.word && alike.is_followed[f.resolve(value)] }
@@ -256,9 +263,17 @@ priv fn Shapes.seed(mut shapes: Shapes, key: (u64, u64), t: dwarf.Type) {
 /// Numbers are settled after the first pass over the functions. Keep the live mask and the sorts
 /// of live loads and atomics in node order, not the lists of all their users.
 @derive(bind.Pack)
-priv struct RecordReads { addr: u64, live: Vec<bool>, reads: Vec<(u32, Sort)> }
+priv struct RecordReads { addr: u64, live: Vec<bool>, reads: Vec<(u32, Sort)>, pool: Option<PoolReturn> }
 
-pub fn Shapes.observe(mut shapes: Shapes, w: lift.World, input: RecordReads, done: lift.Finished, numbers: watch.Set<Port>) {
+@derive(watch.Facts)
+priv struct RecordContext {
+    numbers: watch.Set<Port>
+    pools: watch.Map<u64, PoolSize> = watch.Map.new()
+}
+
+pub fn Shapes.observe(mut shapes: Shapes, w: lift.World, input: RecordReads, done: lift.Finished, context: RecordContext) {
+    let numbers: view watch.Set<Port> = context.numbers
+    let pools: view watch.Map<u64, PoolSize> = context.pools
     let pc = input.addr
     // Aggregate lanes are values, not pointers to their enclosing record. For a projected
     // function only scalar pointer positions are eligible to join another function's group.
@@ -291,7 +306,7 @@ pub fn Shapes.observe(mut shapes: Shapes, w: lift.World, input: RecordReads, don
         shapes.seed((pc, RETURN_PORT), source.result)
     }
     let live: view Vec<bool> = input.live
-    let alike = find_alike(f, live, direct_ports(w, f, slots, live))
+    let alike = find_alike(f, live, direct_ports(w, f, slots, live, pools))
     let fields = counted_fields(w, f, live.view_of())
     // What is loaded from fields, as far as the function does anything with that but look whether it is null.
     let loaded: Map<u32, (u64, u64)> = Map.new()
@@ -299,7 +314,7 @@ pub fn Shapes.observe(mut shapes: Shapes, w: lift.World, input: RecordReads, don
         let i = id.to_u64()
         if f.nodes[i].op != .Load || f.nodes[i].bits != f.word || alike.ports.contains(alike.root(id)) { continue }
         if device_base(w, f, f.nodes[i].a).is_some() { continue }
-        let .Some((field, key, distance)) = field_at(w, f, slots, f.nodes[i].a) else { continue }
+        let .Some((field, key, distance)) = field_at(w, f, slots, f.nodes[i].a, pools) else { continue }
         if numbers.contains(port_of(key.0, key.1)) || numbers.contains(word_at(port_of(key.0, key.1), distance)) { continue }
         loaded.insert(id, field)
         shapes.fields.insert(field, (key, distance))
@@ -307,12 +322,14 @@ pub fn Shapes.observe(mut shapes: Shapes, w: lift.World, input: RecordReads, don
     for i in 0..f.nodes.len() {
         let id = i.to_u32()
         if !live[i] || f.forward[i] != id || (f.nodes[i].op != .Input && f.nodes[i].op != .Call) { continue }
-        if direct_port(w, f, slots, id) is .Some(key) && alike.ports.get_cloned(alike.root(id)) is .Some(first) && first != key { shapes.likely.push((first, key)) }
+        if direct_port(w, f, slots, id, pools) is .Some(key) && key.1 != HERE
+            && alike.ports.get_cloned(alike.root(id)) is .Some(first) && first != key && first.1 != HERE { shapes.likely.push((first, key)) }
     }
     for call in f.calls {
         if call.node == ir.NONE || !live[call.node] { continue }
         let .Direct(to) = call.callee else { continue }
         let .Some(sig) = w.found.get_view(to) else { continue }
+        if pools.get_cloned(to) is .Some(size) { shapes.limit(call.addr, pool_extent(size, w, f, to, call) ?? 0) }
         let ordinal: u64 = 0
         for pos in 0..sig.params.len() {
             let kind = sig.params[pos]
@@ -323,11 +340,11 @@ pub fn Shapes.observe(mut shapes: Shapes, w: lift.World, input: RecordReads, don
             ordinal += 1
             if kind == .Text || w.convention.bits(kind) != f.word || (at < 64 && (sig.ignored >> at) & 1 != 0) { continue }
             if numbers.contains(port_of(to, at)) { continue }
-            let own = origin(w, f, slots, value)
-            if value != ir.NONE && !f.is_const(value, 0) && !(own is .Some(from) && !numbers.contains(port_of(from.0, from.1))) { let _ = shapes.unsure.insert((to, at)) }
-            if own is .Some(from) {
+            let own = origin(w, f, slots, value, pools)
+            if value != ir.NONE && !f.is_const(value, 0) && !(own is .Some(from) && from.1 != HERE && !numbers.contains(port_of(from.0, from.1))) { let _ = shapes.unsure.insert((to, at)) }
+            if own is .Some(from) && from.1 != HERE {
                 if !numbers.contains(port_of(from.0, from.1)) { shapes.certain.push((from, (to, at))) }
-            } else if port_like(w, f, slots, alike, value) is .Some(from) {
+            } else if port_like(w, f, slots, alike, value, pools) is .Some(from) && from.1 != HERE {
                 if !numbers.contains(port_of(from.0, from.1)) { shapes.likely.push((from, (to, at))) }
             } else if value != ir.NONE && may_lead(f, f.resolve(value)) {
                 let _ = shapes.passed.insert((to, at))
@@ -336,36 +353,44 @@ pub fn Shapes.observe(mut shapes: Shapes, w: lift.World, input: RecordReads, don
         }
     }
     let returned = Option<(u64, u64)>.None
-    let compatible = !done.signature.pair && done.signature.place == 0 && !done.signature.result.is_float() && w.convention.bits(done.signature.result) == f.word
+    let compatible = !done.signature.pair && done.signature.place == 0 && !done.signature.result.is_float() && w.convention.bits(done.signature.result) == f.word && !pools.contains(pc)
     for b in f.blocks {
         for s in b.stmts {
             if s is .Store { addr, value } {
                 let bits = f.node(value).bits
                 let sort: Sort = if f.node(value).makes_number() { .Float } else if bits == f.word && !fields.is_empty() && field_place(f, addr) is .Some(key) { fields.get_cloned(key) ?? .Void } else { .Void }
-                shapes.access(w, f, slots, alike, loaded, addr, bits, sort, value)
+                shapes.access(w, f, slots, alike, loaded, addr, bits, sort, value, pools)
             }
         }
         if compatible && b.end is .Return { value, .. } && value != ir.NONE && !f.is_const(value, 0) {
-            let .Some(key) = origin(w, f, slots, value) else {
+            let .Some(key) = origin(w, f, slots, value, pools) else {
                 compatible = false
-                if port_like(w, f, slots, alike, value) is .Some(from) { shapes.likely.push((from, (pc, RETURN_PORT))) }
+                if port_like(w, f, slots, alike, value, pools) is .Some(from) && from.1 != HERE { shapes.likely.push((from, (pc, RETURN_PORT))) }
                 continue
             }
             if returned is .Some(prev) && prev != key { compatible = false }
             returned = .Some(key)
         }
     }
-    if compatible && returned is .Some(key) { shapes.certain.push((key, (pc, RETURN_PORT))) }
+    // A constructor that always returns the same sized allocation still
+    // has a regular result type. A relay of a variable allocation does not.
+    if compatible && returned is .Some(key) && (key.1 != HERE || (shapes.extents.get_cloned(key.0) ?? 0) > 0) {
+        shapes.certain.push((key, (pc, RETURN_PORT)))
+    }
     for (id, sort) in input.reads {
         let n = f.nodes[id]
         if n.op == .Load {
             let role = if sort != .Float && !fields.is_empty() && word_field(f, id) is .Some(key) { fields.get_cloned(key) ?? sort } else { sort }
-            shapes.access(w, f, slots, alike, loaded, n.a, n.bits, role, id)
+            shapes.access(w, f, slots, alike, loaded, n.a, n.bits, role, id, pools)
         } else {
             let call: view ir.Call = f.calls[n.imm]
-            shapes.access(w, f, slots, alike, loaded, call.args[0], call.atomic_bits, sort, id)
+            shapes.access(w, f, slots, alike, loaded, call.args[0], call.atomic_bits, sort, id, pools)
         }
     }
+}
+
+priv fn Shapes.limit(mut shapes: Shapes, site: u64, size: u64) {
+    shapes.extents.insert(site, std.num.min(shapes.extents.get_cloned(site) ?? size, size))
 }
 
 /// Adds what `Shapes.observe` has for another function. It connects no ports, so each group of `more` still is a single one.
@@ -381,6 +406,7 @@ priv fn Shapes.join(mut shapes: Shapes, move more: Shapes) {
     }
     more.fields.for_each { field, place => shapes.fields.insert(field, place) }
     more.streams.for_each { slot, uses => for a in uses { shapes.streams.push_entry(slot, a) } }
+    more.extents.for_each { site, size => shapes.limit(site, size) }
     for key in more.passed.items_view() { let _ = shapes.passed.insert(key) }
     for key in more.unsure.items_view() { let _ = shapes.unsure.insert(key) }
     shapes.likely.append_copy(more.likely)
@@ -401,19 +427,19 @@ priv fn compatible_fields(r: dwarf.Record, uses: Vec<Access>) -> bool {
 
 /// A saved contribution is what this body alone showed before any ports
 /// were connected. Its indices serve only to construct it, not to join it.
-impl BodyInput<watch.Set<Port>, (Shapes, InputUpdate)> for RecordReads {
+impl BodyInput<RecordContext, (Shapes, InputUpdate)> for RecordReads {
     fn address(input: RecordReads) -> u64 { input.addr }
-    fn collect(input: RecordReads, w: lift.World, numbers: watch.Set<Port>, enabled: bool, prior: Option<view Vec<u8>>) -> Option<(Shapes, InputUpdate)> {
+    fn collect(input: RecordReads, w: lift.World, context: RecordContext, enabled: bool, prior: Option<view Vec<u8>>) -> Option<(Shapes, InputUpdate)> {
         let given: buf<u8> = std.buf.new()
         if enabled { bind.Pack.pack(input, mut given) }
         if prior is .Some(raw) {
-            return previous_input<Shapes, watch.Set<Port>>(w, numbers, input.addr, .Shapes, raw.view_of(), given.view_of())
+            return previous_input<Shapes, RecordContext>(w, context, input.addr, .Shapes, raw.view_of(), given.view_of())
         }
         let own = Shapes { indices: Map.new(), groups: [] }
-        if w.finished.get_view(input.addr) is .Some(done) { own.observe(w, input, done, numbers) }
+        if w.finished.get_view(input.addr) is .Some(done) { own.observe(w, input, done, context) }
         if !enabled { return .Some((move own, .None)) }
         own.indices = Map.new()
-        let saved = save_input(w, numbers, input.addr, .Shapes, own, given.view_of())
+        let saved = save_input(w, context, input.addr, .Shapes, own, given.view_of())
         .Some((move own, .Write(input.addr, move saved)))
     }
 }
@@ -422,21 +448,22 @@ impl BodyInput<watch.Set<Port>, (Shapes, InputUpdate)> for RecordReads {
 /// roots. A declaration is a claim to check in today's debug information;
 /// an inferred layout has no ID until it is applied to today's world.
 @derive(bind.Pack)
-priv enum RecordChoice { Declared(u64, Vec<Access>), Inferred(dwarf.Record) }
+priv enum RecordChoice { Declared(u64, Vec<Access>, Option<u64>), Inferred(dwarf.Record) }
 
 @derive(bind.Pack)
 priv struct RecordPlan {
-    choices: Vec<RecordChoice> = []
+    /// The root's original key can differ from the canonical label port.
+    choices: Vec<((u64, u64), RecordChoice)> = []
     ports: Vec<((u64, u64), u64)> = []
 }
 
 priv fn apply_records(mut w: lift.World, move plan: RecordPlan) {
     let ids = Vec.with_capacity<u64>(plan.choices.len())
     let next = std.u64.MAX
-    for choice in move plan.choices {
+    for (_, choice) in move plan.choices {
         match move choice {
-            .Declared(id, uses) => {
-                let fits = w.debug.records.get_view(id) is .Some(r) && compatible_fields(r, uses)
+            .Declared(id, uses, limit) => {
+                let fits = w.debug.records.get_view(id) is .Some(r) && r.size <= (limit ?? std.u64.MAX) && compatible_fields(r, uses)
                 ids.push(if fits { id } else { 0 })
             }
             .Inferred(r) => {
@@ -450,61 +477,6 @@ priv fn apply_records(mut w: lift.World, move plan: RecordPlan) {
     for (key, slot) in plan.ports { if ids[slot] != 0 { w.record_at.insert(key, ids[slot]) } }
 }
 
-priv fn record_edges(edges: Vec<((u64, u64), (u64, u64))>, mut active: Set<(u64, u64)>, mut raw: buf<u8>) {
-    bind.Pack.pack(edges, mut raw)
-    for (a, b) in edges {
-        let _ = active.insert(a)
-        let _ = active.insert(b)
-    }
-}
-
-/// A port not mentioned in any relation cannot join another one. Its
-/// position among the other groups is immaterial unless it can itself
-/// supply a declaration or get the second witness from `passed`.
-priv fn record_graph(shapes: Shapes) -> lift.Fingerprint {
-    let raw: buf<u8> = std.buf.new()
-    let active = Set.with_capacity<(u64, u64)>(shapes.groups.len())
-    record_edges(shapes.certain, mut active, mut raw)
-    record_edges(shapes.likely, mut active, mut raw)
-    record_edges(shapes.through, mut active, mut raw)
-    bind.Pack.pack(shapes.fields.len(), mut raw)
-    shapes.fields.for_each { field, place =>
-        bind.Pack.pack(field, mut raw)
-        bind.Pack.pack(place, mut raw)
-        let _ = active.insert(field)
-        let _ = active.insert(place.0)
-    }
-    // Edges can mention ports with no local group at all. Include both
-    // positive and negative answers even for those late-created ports.
-    for key in active.items_view() {
-        bind.Pack.pack(shapes.passed.contains(key), mut raw)
-        bind.Pack.pack(shapes.unsure.contains(key), mut raw)
-    }
-    for group in shapes.groups {
-        if !active.contains(group.port) && (group.conflict || (group.source == 0 && !shapes.passed.contains(group.port))) { continue }
-        // Joined groups are singletons. Parent and weight are implicit,
-        // and `is_passed` follows from the port, including field ports.
-        bind.Pack.pack(group.port, mut raw)
-        bind.Pack.pack(group.source, mut raw)
-        bind.Pack.pack(group.conflict, mut raw)
-        bind.Pack.pack(group.uses, mut raw)
-        bind.Pack.pack(group.more, mut raw)
-    }
-    lift.fingerprint(raw.view_of())
-}
-
-priv fn saved_records(bytes: [u8], graph: lift.Fingerprint) -> Option<RecordPlan> {
-    let reader = (try bind.reader(bytes)).ok()?
-    let prior: lift.Fingerprint = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
-    if prior != graph { return .None }
-    let plan: RecordPlan = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
-    if (try bind.finished(bytes, reader)).is_err() { return .None }
-    for (_, slot) in plan.ports { if slot >= plan.choices.len() { return .None } }
-    .Some(move plan)
-}
-
-/// One unit is the connection and fitting of one nonempty graph, even if
-/// every proposed layout clashes. No solved record is an input to it.
 priv fn solve_records(mut w: lift.World, move shapes: Shapes, numbers: watch.Set<Port>, mut cache: FactCache) {
     if !cache.enabled {
         shapes.connect(numbers)
@@ -512,7 +484,7 @@ priv fn solve_records(mut w: lift.World, move shapes: Shapes, numbers: watch.Set
         return
     }
     eligible_edges(mut shapes, numbers)
-    let untied = shapes.certain.is_empty() && shapes.likely.is_empty() && shapes.through.is_empty() && shapes.fields.is_empty()
+    let untied = shapes.extents.is_empty() && shapes.certain.is_empty() && shapes.likely.is_empty() && shapes.through.is_empty() && shapes.fields.is_empty()
     if shapes.groups.is_empty() || (untied && (shapes.passed.is_empty() || !shapes.groups.any { g => shapes.passed.contains(g.port) })) {
         // A witness without observations cannot create a layout. Without
         // ties or matching witnesses only a declared singleton can survive.
@@ -524,35 +496,24 @@ priv fn solve_records(mut w: lift.World, move shapes: Shapes, numbers: watch.Set
         if !cache.records.bytes.is_empty() { cache.records.bytes.clear(); cache.records.changed = true }
         return
     }
-    let graph = record_graph(shapes)
-    if saved_records(cache.records.bytes.view_of(), graph) is .Some(plan) {
-        cache.records.reused += 1
-        apply_records(mut w, move plan)
-        return
-    }
-    connect_eligible(mut shapes)
-    let plan = fitted_records(mut shapes)
-    let raw: buf<u8> = std.buf.new()
-    bind.Pack.pack(graph, mut raw)
-    bind.Pack.pack(plan, mut raw)
-    cache.records.bytes = if raw.len() > bind.MAX_PACK_BYTES { [] } else { bind.derive.vec_from_buf(move raw) }
-    cache.records.changed = true
-    cache.records.computed += 1
+    let plan = solve_components(move shapes, mut cache.records)
     apply_records(mut w, move plan)
 }
 
 /// Finds the records that functions pass each other, before anything takes the functions out of `finished`. What else
 /// is known about pointers is in `prototypes`, which also knows the places for `numbers`: those lead to no record.
-/// Returns the observed record for each stream slot. These are not ports: a reload after a call is a new value.
-pub fn share_records(mut w: lift.World, mut numbers: watch.Set<Port>, reads: Vec<RecordReads>, mut cache: FactCache) -> Map<u64, u64> needs { std.tasks.Tasks } {
+/// Return pool sizes by function and observed stream layouts by slot. Neither
+/// implies a shared return port: each allocation or stream reload is a new value.
+pub fn share_records(mut w: lift.World, mut numbers: watch.Set<Port>, reads: Vec<RecordReads>, mut cache: FactCache) -> (watch.Map<u64, PoolSize>, Map<u64, u64>) needs { std.tasks.Tasks } {
     let shapes = Shapes { indices: Map.new(), groups: [] }
+    let context = RecordContext { numbers: std.mem.replace(mut numbers, watch.Set.new()), pools: pool_returns(w, reads) }
     if cache.enabled {
-        watch.start(mut numbers, w.room())
-        watch.listen(mut numbers, true)
+        watch.start(mut context, w.room())
+        watch.listen(mut context, true)
     }
     for part in 0..(reads.len() + 1023) / 1024 {
         let some = reads.view_of()[part * 1024..std.num.min((part + 1) * 1024, reads.len())]
-        let found = input_batch<RecordReads, watch.Set<Port>, (Shapes, InputUpdate)>(mut w, some, numbers, cache.enabled, cache.previous_shapes)
+        let found = input_batch<RecordReads, RecordContext, (Shapes, InputUpdate)>(mut w, some, context, cache.enabled, cache.previous_shapes)
         for one in move found {
             let .Some((own, saved)) = move one else { continue }
             if saved is .Body { cache.body_reused += 1 }
@@ -560,12 +521,14 @@ pub fn share_records(mut w: lift.World, mut numbers: watch.Set<Port>, reads: Vec
             shapes.join(move own)
         }
     }
-    if cache.enabled { watch.listen(mut numbers, false) }
+    if cache.enabled { watch.listen(mut context, false) }
+    let RecordContext { numbers: restored, pools } = move context
+    numbers = move restored
     // Stream slots are independent of the port graph. Fit them against
     // the records installed by this run, even when the port plan is reused.
     let observations = std.mem.take(mut shapes.streams)
     solve_records(mut w, move shapes, numbers, mut cache)
-    share_count_results(mut w, numbers, cache.inputs)
+    share_count_results(mut w, numbers, cache.inputs, pools)
     let streams: Map<u64, u64> = Map.new()
     let next = std.u64.MAX
     let slots = observations.keys()
@@ -593,19 +556,22 @@ pub fn share_records(mut w: lift.World, mut numbers: watch.Set<Port>, reads: Vec
         w.debug.records.insert(next, r)
         next -= 1
     }
-    streams
+    (move pools, move streams)
 }
 
 /// A compacted plan may have different node indices than the lifted function. Match ports
 /// again by the ABI location, never by the variable number from another function.
-priv fn shared_variables(w: lift.World, f: ir.Func, plan: Plan, slots: Vec<lift.Slot>, mut layouts: Map<u64, RecordLayout>, types: Vec<Type>) {
+priv fn shared_variables(w: lift.World, f: ir.Func, plan: Plan, slots: Vec<lift.Slot>, mut layouts: Map<u64, RecordLayout>, types: Vec<Type>, pools: watch.Map<u64, PoolSize>) {
     if w.record_at.is_empty() { return }
     for v in 0..plan.variables.len() {
         if plan.variables[v].bits != f.word || types[v].sort == .Float { continue }
         let record: u64 = 0
         for id in plan.variables[v].members {
             if plan.variable[id] != v.to_u32() { continue }
-            let .Some(key) = direct_port(w, f, slots, id) else { continue }
+            let .Some(key) = direct_port(w, f, slots, id, pools) else { continue }
+            // Unlike a shared formal, a site does not type every value of
+            // a reused variable. It needs agreement of the local uses.
+            if key.1 == HERE { record = 0; break }
             let .Some(known) = w.record_at.get_cloned(key) else { record = 0; break }
             if record != 0 && record != known { record = 0; break }
             record = known

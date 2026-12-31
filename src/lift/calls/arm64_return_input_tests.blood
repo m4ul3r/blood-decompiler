@@ -1,0 +1,216 @@
+namespace lift
+
+priv fn payload_image(words: [u32], starts: [u64], mode: OutputMode) -> World fails { elf.Unsupported } {
+    let code = std.bytes.Bytes.new()
+    for word in words { code.push_u32_le(word) }
+    code_only(.Arm64, code.view_of(), starts, mode)?
+}
+
+priv fn returned_pair(f: ir.Func) -> Option<ir.Node> {
+    for b in f.blocks {
+        if b.end is .Return { value, .. } && value != ir.NONE && f.node(value).op == .Pair { return .Some(f.node(value)) }
+    }
+    .None
+}
+
+test "ARM64 a double used only in x1 survives either selector order and caller-only queries" {
+    // 1000: fmov x1,d0; mov w0,#19; ret. Two tails set different bits in d0.
+    // 1024: save frame; ldr x0,[x0,#16]; ucvtf d0,x0; bl 1000; restore; ret.
+    let words = [0x9e66_0001u32, 0x5280_0260, 0xd65f_03c0,
+        0xd2ef_fe00, 0x9e67_0000, 0x17ff_fffb, 0xd2ef_ff00, 0x9e67_0000, 0x17ff_fff8,
+        0xa9bf_7bfd, 0xf940_0800, 0x9e63_0000, 0x97ff_fff4, 0xa8c1_7bfd, 0xd65f_03c0]
+    let starts: Vec<u64> = [0x1000, 0x100c, 0x1018, 0x1024]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for caller in starts[1..] {
+            let orders: Vec<Vec<u64>> = [[caller], [caller, 0x1000], [0x1000, caller]]
+            for order in orders {
+                // IR removes each selected body before learning the next one.
+                for sequential in [false, true] {
+                    if sequential && order.len() == 1 { continue }
+                    let w = payload_image(words, starts, .Readable)?
+                    if !sequential { w.learn(order) }
+                    for pc in order {
+                        if sequential { w.learn([pc]) }
+                        let .Some((body, s)) = w.take_finished(pc) else { assert false; return }
+                        let f: view ir.Func = body.f
+                        let .Some(pair) = returned_pair(f) else { assert false; return }
+                        assert s.pair && s.result == .Long
+                        if pc == 0x1000 {
+                            assert s.params == [abi.Kind.Double] && f.is_const(pair.a, 19)
+                            assert f.node(pair.b).op == .Input && f.node(pair.b).imm == XMM_LOW.to_u64()
+                            continue
+                        }
+                        assert f.calls.len() == 1 && f.calls[0].floats.len() == 1
+                        let high = f.node(pair.b)
+                        assert f.node(pair.a).op == .Call && high.op == .CallExtra && ir.extra_of(high) == .High && high.call_index() == 0
+                        let arg = f.calls[0].floats[0]
+                        if pc == 0x1024 {
+                            let n = f.node(arg)
+                            assert n.op == .IntToFloat && n.bits == 64 && n.imm == 1 && f.node(n.a).op == .Load
+                        } else {
+                            assert s.params.is_empty() && f.is_const(arg, if pc == 0x100c { 0x7ff0_0000_0000_0000 } else { 0x7ff8_0000_0000_0000 })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "ARM64 arithmetic on just the tag is not a second result but an outside unit reader can use both" {
+    // fmov x1,d0; mov x0,#19; ret. No reader in the image calls the wrapper.
+    // save frame; bl 1000; add x0,x0,#61; restore; ret.
+    let words = [0x9e66_0001u32, 0xd280_0260, 0xd65f_03c0,
+        0xa9bf_7bfd, 0x97ff_fffc, 0x9100_f400, 0xa8c1_7bfd, 0xd65f_03c0]
+    let starts: Vec<u64> = [0x1000, 0x100c]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for mode in [OutputMode.Readable, .Fragments, .Unit] {
+            let orders: Vec<Vec<u64>> = [[0x100c], [0x1000, 0x100c], [0x100c, 0x1000]]
+            for order in orders {
+                let w = payload_image(words, starts, mode)?
+                w.learn(order)
+                assert w.signature(0x1000) is .Some(s) && s.pair && s.params == [abi.Kind.Double]
+                let .Some((body, s)) = w.take_finished(0x100c) else { assert false; return }
+                let f: view ir.Func = body.f
+                assert s.params == [abi.Kind.Double] && s.result == .Long && s.pair == mode.is_exact()
+                assert f.calls[0].floats.len() == 1
+                let input = f.node(f.calls[0].floats[0])
+                assert input.op == .Input && input.imm == XMM_LOW.to_u64()
+                if mode.is_exact() {
+                    let .Some(pair) = returned_pair(f) else { assert false; return }
+                    let high = f.node(pair.b)
+                    assert f.node(pair.a).op == .Add && high.op == .CallExtra && ir.extra_of(high) == .High && high.call_index() == 0
+                } else {
+                    assert f.blocks.any { b => b.end is .Return { value, .. } && value != ir.NONE && f.node(value).op == .Add }
+                }
+            }
+            // A named IR query can have printed the producer already.
+            let w = payload_image(words, starts, mode)?
+            w.learn([0x1000])
+            let .Some((_, maker)) = w.take_finished(0x1000) else { assert false; return }
+            assert maker.pair && maker.params == [abi.Kind.Double]
+            w.learn([0x100c])
+            let .Some((_, caller)) = w.take_finished(0x100c) else { assert false; return }
+            assert caller.params == [abi.Kind.Double] && caller.result == .Long && caller.pair == mode.is_exact()
+        }
+    }
+}
+
+test "ARM64 a double used for a store need not be a second word, but a real reader can take it" {
+    // fmov x1,d0; str d0,[x0]; mov x0,#19; ret. The caller returns
+    // x0 + 7 or x0 + x1. Its use of x1, not the store, distinguishes them.
+    let words = [0x9e66_0001u32, 0xfd00_0000, 0xd280_0260, 0xd65f_03c0,
+        0xa9bf_7bfd, 0x97ff_fffb, 0x9100_1c00, 0xa8c1_7bfd, 0xd65f_03c0]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for both in [false, true] {
+            if both { words[6] = 0x8b01_0000 }
+            let w = payload_image(words, [0x1000, 0x1010], .Readable)?
+            w.learn([0x1010])
+            assert w.signature(0x1000) is .Some(s) && s.pair == both && s.params.contains(.Double)
+            assert w.signature(0x1010) is .Some(s) && !s.pair && s.params.contains(.Double)
+        }
+    }
+}
+
+test "ARM64 a double on one arm cannot make comparison scratch on another arm a second word" {
+    // 1000: produce a pair. 1010: fmov x1,d0; cmp x1,#17; cset w0,hi; ret.
+    // 1020: choose a call and join. 1040: call the join and subtract 15 from x0.
+    // Another caller spills both registers after the comparison but overwrites x1's slot.
+    let words = [0x5280_04a0u32, 0x9e66_0001, 0xd65f_03c0, 0xd503_201f,
+        0x9e66_0001, 0xf100_443f, 0x1a9f_97e0, 0xd65f_03c0,
+        0xa9bf_7bfd, 0x9100_03fd, 0xb400_0060, 0x97ff_fff5, 0x1400_0002, 0x97ff_fff7, 0xa8c1_7bfd, 0xd65f_03c0,
+        0xa9bf_7bfd, 0x97ff_fff7, 0xd100_3c00, 0xa8c1_7bfd, 0xd65f_03c0,
+        0xa9be_7bfd, 0x97ff_ffee, 0xa901_07e0, 0xf900_0fff, 0xf940_0be0, 0xa8c2_7bfd, 0xd65f_03c0]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for mode in [OutputMode.Readable, .Fragments] {
+            let w = payload_image(words, [0x1000, 0x1010, 0x1020, 0x1040, 0x1054], mode)?
+            w.learn([0x1040])
+            assert w.signature(0x1000) is .Some(s) && s.pair && s.params == [abi.Kind.Double]
+            for pc in [0x1010u64, 0x1020, 0x1040] { assert w.signature(pc) is .Some(s) && !s.pair && s.result != .Void }
+        }
+    }
+}
+
+test "ARM64 a reader can take the payload beside a replaced tag" {
+    // The same tag arithmetic as above, now with a reader of both words:
+    // save frame; bl 100c; orr x0,x0,x1; restore; ret.
+    let words = [0x9e66_0001u32, 0xd280_0260, 0xd65f_03c0,
+        0xa9bf_7bfd, 0x97ff_fffc, 0x9100_f400, 0xa8c1_7bfd, 0xd65f_03c0,
+        0xa9bf_7bfd, 0x97ff_fffa, 0xaa01_0000, 0xa8c1_7bfd, 0xd65f_03c0]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for backwards in [false, true] {
+            let w = arm64_returns(words, [0x1000, 0x100c, 0x1020], backwards)
+            for pc in [0x1000u64, 0x100c] { assert w.signature(pc) is .Some(s) && s.pair && s.params == [abi.Kind.Double] }
+            assert w.signature(0x1020) is .Some(s) && !s.pair
+        }
+    }
+}
+
+test "ARM64 a join can return two complete calls with independently prepared payloads" {
+    // Both arms return a distinct tag alongside d0. The wrapper converts
+    // an unsigned word from memory or supplies a constant before calling.
+    let words = [0x9e66_0001u32, 0xd280_0260, 0xd65f_03c0, 0xd503_201f,
+        0x5280_04a0, 0x9e66_0001, 0xd65f_03c0, 0xd503_201f,
+        0xa9bf_7bfd, 0xb400_00a0, 0xf940_0800, 0x9e63_0000, 0x97ff_fff4, 0x1400_0004,
+        0xd2ef_fe00, 0x9e67_0000, 0x97ff_fff4, 0xa8c1_7bfd, 0xd65f_03c0]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w = payload_image(words, [0x1000, 0x1010, 0x1020], .Readable)?
+        w.learn([0x1020])
+        let .Some((body, s)) = w.take_finished(0x1020) else { assert false; return }
+        assert s.pair && s.result == .Long
+        let f: view ir.Func = body.f
+        let .Some(pair) = returned_pair(f) else { assert false; return }
+        let pairs = f.together(pair.a, pair.b, true)
+        assert pairs.len() == 2
+        for (low, high) in pairs {
+            let a = f.nodes[low]
+            let b = f.nodes[high]
+            assert a.op == .Call && b.op == .CallExtra && ir.extra_of(b) == .High && b.call_index() == a.imm
+        }
+        assert f.calls.any { c => c.floats.len() == 1 && f.node(c.floats[0]).op == .IntToFloat }
+        assert f.calls.any { c => c.floats.len() == 1 && f.is_const(c.floats[0], 0x7ff0_0000_0000_0000) }
+    }
+}
+
+test "an ARM64 join retains both complete pairs when its own caller only forwards them" {
+    // Two independent makers: fmov x1,d0; mov w0,#7 or #9; ret; nop.
+    // save frame; cbz x0,other; ldr x0,[x0,#16]; ucvtf d0,x0; bl first;
+    // b done; other: bl second; done: restore; ret. The last entry jumps to the join.
+    let words = [0x9e66_0001u32, 0x5280_00e0, 0xd65f_03c0, 0xd503_201f,
+        0x9e66_0001, 0x5280_0120, 0xd65f_03c0, 0xd503_201f,
+        0xa9bf_7bfd, 0xb400_00a0, 0xf940_0800, 0x9e63_0000, 0x97ff_fff4, 0x1400_0002,
+        0x97ff_fff6, 0xa8c1_7bfd, 0xd65f_03c0, 0x17ff_fff7]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for backwards in [false, true] {
+            let w = arm64_returns(words, [0x1000, 0x1010, 0x1020, 0x1044], backwards)
+            let .Some((body, s)) = w.take_finished(0x1020) else { assert false; return }
+            let f: view ir.Func = body.f
+            let .Some(pair) = returned_pair(f) else { assert false; return }
+            assert s.pair && f.together(pair.a, pair.b, true).len() == 2
+            for (low, high) in f.together(pair.a, pair.b, true) {
+                assert f.nodes[low].op == .Call && f.nodes[high].op == .CallExtra && f.nodes[high].call_index() == f.nodes[low].imm
+            }
+        }
+    }
+}
+
+test "a named ARM64 join needs an independent reader for a pointer used to initialize an object" {
+    // First maker: fmov x1,d0; mov x0,#4; ret. Other: mov x1,x0; mov x0,#64; str xzr,[x1]; ret.
+    // Join: save; cbz x2,other; ucvtf d0,x0; bl first; b done; other: bl second; done: restore; ret.
+    // Reader: save; mov x19,x2; bl second; stp x0,x1,[x19]; restore; ret.
+    let words = [0x9e66_0001u32, 0xd280_0080, 0xd65f_03c0, 0xd503_201f,
+        0xaa00_03e1, 0xd280_0800, 0xf900_003f, 0xd65f_03c0,
+        0xa9bf_7bfd, 0xb400_0082, 0x9e63_0000, 0x97ff_fff5, 0x1400_0002, 0x97ff_fff7, 0xa8c1_7bfd, 0xd65f_03c0,
+        0xa9be_7bf3, 0xaa02_03f3, 0x97ff_fff2, 0xa900_0660, 0xa8c2_7bf3, 0xd65f_03c0]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // A stack spill, two copies of the tag and a narrow store are not witnesses.
+        for (store, both) in [(0xa900_0660u32, true), (0xa901_07e0, false), (0xa900_0260, false), (0x2900_0660, false)] {
+            words[19] = store
+            let w = payload_image(words, [0x1000, 0x1010, 0x1020, 0x1040], .Readable)?
+            w.learn([0x1020])
+            let .Some((body, s)) = w.take_finished(0x1020) else { assert false; return }
+            assert w.found.get(0x1010)?.pair == both && !w.found.contains(0x1040)
+            assert s.pair == both && s.result != .Void && returned_pair(body.f).is_some() == both
+        }
+    }
+}
