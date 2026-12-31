@@ -39,7 +39,7 @@ pub struct Trail {
     /// It wrote the register, and only calls of functions that neither change it nor look at it came after that. See
     /// `World.ignores_first`.
     pub is_ahead: bool = false
-    /// A doubleword load or a stack pop wrote this register along with the low word.
+    /// Loaded with the low word, or restored to its incoming value by a grouped stack pop.
     pub loaded_together: bool = false
     /// It wrote the register if a condition held, and then goes on to this block.
     pub only_to: u32 = ir.NONE
@@ -58,9 +58,32 @@ pub fn Trail.look(mut t: Trail) {
 /// Stands for a register in `Lifter.origin`: the value was extended to 64 bits with its sign.
 priv const EXTENDED: u32 = SLOTS
 
+/// A partial flag write can preserve the source of a later branch. Sign and parity
+/// have the same lifetime; carry, overflow and zero can each change independently.
+priv const FROM_CARRY: u8 = 1
+priv const FROM_ZERO: u8 = 2
+priv const FROM_OVERFLOW: u8 = 4
+priv const FROM_SIGN: u8 = 8
+priv const ALL_FLAGS: u8 = 15
+
+priv fn branch_flags(cc: u8) -> u8 {
+    match cc & 14 {
+        0 => FROM_OVERFLOW
+        2 => FROM_CARRY
+        4 => FROM_ZERO
+        6 => FROM_CARRY | FROM_ZERO
+        8 | 10 => FROM_SIGN
+        12 => FROM_SIGN | FROM_OVERFLOW
+        _ => FROM_SIGN | FROM_OVERFLOW | FROM_ZERO
+    }
+}
+
 /// Comes before an instruction is lifted.
 pub fn Lifter.begin_instruction(mut l: Lifter) {
     l.sets_flags = false
+    l.read_words = 0
+    l.read_flags = 0
+    l.flag_updates = ALL_FLAGS
     l.written = [false; 6]
     l.looked_at = [ir.NONE; 4]
     l.names_operands = [true; 2]
@@ -406,29 +429,159 @@ pub fn Lifter.float_lead(l: Lifter) -> i64 {
 }
 
 /// What the current block has done with the general registers so far.
-pub fn Lifter.touched_until(l: Lifter, call: u64) -> Touches {
+pub fn Lifter.touched_until(l: Lifter, call: u64, tested: u32 = 0) -> Touches {
     let fresh: u32 = 0
-    for r in 0..FLAGS { if l.unread[r] { fresh |= 1u32 << r } }
-    Touches { block: l.block, call, any: l.touches, fresh }
+    let written: u32 = 0
+    let first = l.block.to_u64() * l.width
+    for r in 0..FLAGS {
+        let bit = 1u32 << r
+        if l.written_here & bit == 0 { continue }
+        // An unmodelled result still belongs in a contiguous argument
+        // list. By itself it does not establish a new word across a gap.
+        let value = l.defs[first + r.to_u64()]
+        if l.f.nodes[l.f.bare(value)].op is .Undef | .Unknown { continue }
+        written |= bit
+        if l.unread[r] { fresh |= bit }
+    }
+    let changed = if l.has_called { std.u32.MAX } else { l.written_here }
+    Touches { block: l.block, call, any: l.touches, fresh, changed, written, tested }
 }
 
 /// Every register holds something else now that no instruction has put there, or the callee has seen it.
 pub fn Lifter.forget_touched(mut l: Lifter) {
     l.unread = ALL_READ
+    l.has_called = true
     l.touches = std.u32.MAX
+    l.written_here = 0
+    l.flag_sources[l.block] = FlagSources { incoming: [0; 4] }
+    l.read_words = 0
 }
 
-/// Fills in `ir.Call.made` once every block is known.
-pub fn Lifter.note_made(mut l: Lifter) {
+/// An ordinary read consumes freshness, not the value. A branch can still test the
+/// same word after a copy, even when the copy and the test are in different blocks.
+@derive(Copy)
+priv struct Reaching {
+    fresh: u32 = 0
+    written: u32 = 0
+    tested: u32 = 0
+    tested_inputs: u32 = 0
+    flags: [u32; 4] = [0; 4]
+    /// The comparison preceded a write. These sources can only become
+    /// evidence through a dependent update, not a write on another path.
+    pending: [u32; 4] = [0; 4]
+}
+
+/// A transfer consumes the target, not an argument. A guard on either of
+/// two prepared copies can cover both. An incoming address counts as an
+/// earlier argument only if a separate register fills the row past it.
+priv fn guarded_targets(l: Lifter, t: Touches, written: u32, fresh: u32, tested: u32, inputs: u32) -> u32 {
+    let call: view ir.Call = l.f.calls[t.call]
+    let .Pointer(target) = call.callee else { return tested }
+    let words: view Vec<u32> = if call.held_words.is_empty() { call.args } else { call.held_words }
+    let address = l.f.resolve(target)
+    let copies: u32 = 0
+    let forwarded: u32 = 0
+    let bridged = false
+    for k in 0..std.num.min(l.convention.int_count, words.len()) {
+        let bit = 1u32 << l.convention.ints[k]
+        if l.f.resolve(words[k]) != address { continue }
+        if written & bit == 0 {
+            if is_untouched(l.convention, l.f, address, k) { forwarded = bit }
+            continue
+        }
+        copies |= bit
+        if forwarded != 0 {
+            let previous = 1u32 << l.convention.ints[k - 1]
+            // The intervening write counts even if it copies the same address.
+            if (fresh | tested) & previous != 0 { bridged = true }
+        }
+    }
+    // Do not decide at the transfer register. A higher argument can
+    // have supplied that copy and consequently no longer look fresh.
+    let guarded = copies & tested != 0
+    if (guarded && copies & (copies - 1) != 0) || (bridged && (guarded || inputs & forwarded != 0)) {
+        return tested | copies
+    }
+    tested & ~(1u32 << t.through)
+}
+
+/// Fills in `ir.Call.made` and `tested_words` once every block is known.
+pub fn Lifter.note_made(mut l: Lifter, w: World) {
     if l.before_calls.is_empty() { return }
-    let starts: Vec<u32> = Vec.filled(l.f.blocks.len(), 0)
+    let starts = Vec.filled(l.f.blocks.len(), Reaching {})
     let work: Vec<u32> = [b.to_u32() for b in 0..l.f.blocks.len()]
     while (try work.pop()).ok() is .Some(b) {
-        let left = (starts[b] & ~l.ends[b].any) | l.ends[b].fresh
-        for to in l.f.blocks[b].end.targets() { if left & ~starts[to] != 0 { starts[to] |= left; work.push(to) } }
+        let t = l.ends[b]
+        let start = starts[b]
+        let written = (start.written & ~t.changed) | t.written
+        // A jump can separate a comparison from its consumer. Carry only
+        // still-current words, and only along paths that supplied the flags.
+        let sources = l.flag_sources[b]
+        let flags = sources.words
+        let pending = [0u32; 4]
+        let checked = t.tested
+        let inputs = t.tested & ~written
+        for part in 0..4u32 {
+            let bit = 1u8 << part.to_u8()
+            pending[part] = flags[part] & ~written
+            flags[part] &= written
+            let incoming = sources.incoming[part]
+            while incoming != 0 {
+                let from = incoming.trailing_zeros().to_u32()
+                let waiting = start.pending[from] & ~sources.replaced
+                flags[part] |= (start.flags[from] & ~sources.replaced) | (waiting & t.written)
+                pending[part] |= waiting & ~t.changed
+                incoming &= incoming - 1
+            }
+            if t.tests_flags & bit != 0 {
+                checked |= flags[part]
+                inputs |= pending[part]
+            }
+        }
+        l.ends[b].tested = checked
+        let fresh = (start.fresh & ~t.any) | (t.fresh & ~checked)
+        let tested = (start.tested & ~t.changed) | (written & checked)
+        let tested_inputs = (start.tested_inputs & ~t.changed) | inputs
+        for to in l.f.blocks[b].end.targets() {
+            let old = starts[to]
+            let more = false
+            for part in 0..4u32 {
+                if flags[part] & ~old.flags[part] == 0 && pending[part] & ~old.pending[part] == 0 { continue }
+                starts[to].flags[part] |= flags[part]
+                starts[to].pending[part] |= pending[part]
+                more = true
+            }
+            if more || fresh & ~old.fresh != 0 || written & ~old.written != 0 || tested & ~old.tested != 0 || tested_inputs & ~old.tested_inputs != 0 {
+                starts[to].fresh |= fresh
+                starts[to].written |= written
+                starts[to].tested |= tested
+                starts[to].tested_inputs |= tested_inputs
+                work.push(to)
+            }
+        }
     }
     for t in l.before_calls {
-        let fresh = (starts[t.block] & ~t.any) | t.fresh
-        for k in 0..l.convention.int_count { if (fresh >> l.convention.ints[k]) & 1 != 0 { l.f.calls[t.call].made |= 1u64 << k } }
+        let start = starts[t.block]
+        let fresh = (start.fresh & ~t.any) | t.fresh
+        let tested = start.tested & ~t.changed
+        // A flag-setting result can still look fresh if a jump separates it
+        // from the branch. Apply the same exclusion to both kinds of evidence,
+        // never to a replacement made on the arm itself.
+        let (context, controls) = if tested != 0 { plain_arm_controls(w, l, t, starts) ?? (0u64, 0u32) } else { (0u64, 0u32) }
+        let tentative = controls != 0 && (!l.f.calls[t.call].floats.is_empty() || !l.f.calls[context].floats.is_empty())
+        if !tentative { fresh &= ~controls; tested &= ~controls }
+        let inputs = start.tested_inputs & ~t.changed
+        if t.through < FLAGS && (tested | inputs) != 0 {
+            let written = (start.written & ~t.changed) | t.written
+            tested = guarded_targets(l, t, written & ~controls, fresh, tested, inputs)
+        }
+        let slots: u64 = 0
+        for k in 0..l.convention.int_count {
+            let mask = 1u32 << l.convention.ints[k]
+            if controls & mask != 0 { slots |= 1u64 << k }
+            if fresh & mask != 0 { l.f.calls[t.call].made |= 1u64 << k }
+            if tested & mask != 0 { l.f.calls[t.call].tested_words |= 1u64 << k }
+        }
+        if tentative && slots != 0 { l.callback_controls.push(CallbackControls { plain: t.call, context, slots }) }
     }
 }

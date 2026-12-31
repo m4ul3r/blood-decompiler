@@ -643,9 +643,44 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - A call through a variable takes at least what the function takes whose address is in there at the start, or in the first
   entry of the table (`World.starts_with`). Another one can come later and take more, so a function that only jumps there
   (`is_only_jump`) has a note if a register is left. If nothing is in there, or only a function that never returns, such a
-  function hands on all it gets, up to the first register that some caller leaves with nothing. `unit` always does that,
-  and also at a call of a function of another file without a prototype, if there is no other call. Reading has a note for
-  the latter, again only where the function does nothing else: in libssl, 15 of those 28 calls did lose an argument, but
+  function hands on all it gets, up to the first register that some caller leaves with nothing. Where numbers have registers
+  of their own, `unit` also keeps possible words at other calls through pointers, even behind an argument that a caller
+  changed. It waits for the limits from the whole chain of callers (`World.possible_words`). A known pair
+  or a 64-bit integer result on ARM32 can supply its high word without a move, even if a shorter path
+  clobbers it before the same call. This also applies when the paths meet at the callback itself.
+  A unit assigns `UNDEFINED` on the missing path rather than reading an uninitialized local.
+  Registers inherited from program startup can only hold three words and no floating-point numbers;
+  `main` can still prepare more arguments itself. Only after discovery has settled the function bounds
+  can a conditional jump back to the entry be told from a tail call. A backedge in the function's
+  own cold part is still local. A direct call or jump from another function rules out the startup
+  bound and a forced `int` for the first argument, even when a named unit omits the caller.
+  A word supplied through a wrapper survives a shorter call on another path, even behind a changed
+  argument or a register loaded with the callback address. This includes writes before a branch.
+  A flag can be preserved, replaced or computed from an earlier flag across a jump. After an
+  increment a carry test still sees the preceding comparison, even when an incoming operand
+  is first updated after a jump. A test alone does not show that a word was prepared.
+  Testing one copy of a target can guard all prepared copies, even those after the transfer
+  register. An incoming address can also be an argument when a separate register fills the
+  row up to the copy, even with that same address. On the payload-only arm of a word-only
+  callback, the selector and repeated bounds on the cursor do not establish more arguments.
+  An independently guarded register still counts, even if it holds the same value as the
+  cursor. A first double can still be for the callback when the code stores it as well.
+  Neither untouched nor clobbered earlier registers establish that a later scratch store
+  is an argument. An input restored across a call can follow the resulting argument prefix
+  even when read in the callback block, but cannot by itself fill an earlier gap.
+  A register clobbered on the short path limits guesses, but cannot cancel a write for a
+  different callback. In `unit` the short call has `UNDEFINED` where
+  startup or a previous call supplied nothing. Every copy of one such input still has the same value.
+  Reading follows untouched words through wrappers after inference, including wrappers
+  lifted again before a caller was discovered. An omission note cannot change a signature.
+  A named query also looks through short wrappers, following the argument
+  registers left in place even when the wrapper changes others. Short forward paths can rejoin
+  before or at the transfer. A return supplies nothing on that path; a call in a shared suffix
+  kills the earlier writes on all paths through it.
+  A saved copy of the callback address does not show that the argument register still holds it after
+  another call. `unit` also hands on words at a call of a function of another file without a prototype, if there is no
+  other call. Reading has a note for the latter, again only where the function does nothing else: in libssl, 15 of
+  those 28 calls did lose an argument, but
   only 2 of 199 others. Counting what a caller has set in another block as an argument was tried, too, and cost 93 clean
   functions. It may only do so once everything has settled without it (`World.open_jumps`): before all callers are known,
   that would be all registers, the callers would hand them on as well, and functions that call each other in a circle
@@ -955,6 +990,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   parts of a `_Complex long double`, real part in `st(0)`. Only System V on x86-64 returns anything like that, so
   elsewhere a second value still loses the stack. If something was there before the call, it can still be there, so
   then nothing shows what the call left.
+- One or two results in `st(0)` and `st(1)` don't occupy `xmm0` or `xmm1`. A caller can keep using a vector
+  register across such a call if the callee's body shows that it leaves that register alone.
 - How many values a function returns there is up to its own code. What a caller seems to need is a guess
   (`World.stack_results`): it only counts if every return just passes on what a call left (`World.passed_on`), or if the
   stack is lost, and never against a caller that calculates with `rax` or `xmm0`. For imports, that is the same.
@@ -1065,6 +1102,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   register that nobody set, so results lose their upper half and calls their arguments. Registers that it names as its
   result, or that hold its answer (`x86.answers`), get the same with the width of the operand. All that it only may change
   gets `Undef`: a call for a hypervisor or an instruction that nobody knows would pass every register on to the next call.
+  An unknown result stays in a contiguous list, but is not evidence for extending it across a missing word.
   In `fragments`, the comment behind `UNDEFINED` says which instruction it was (`Node.made_by`). What it reads from a
   variable is in `ir.Func.consumed` and counts as used until the last `compact` before the text: otherwise parameters and
   results that only such an instruction gets would be missing, or narrower than what it gets. An analysis that goes
@@ -1261,9 +1299,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the lower half alone wants a `float`, also if the upper one stays where the next call may look.
 - `xor eax,eax` before the return can be `return 0`, but compilers also clear the registers that were in use if they are
   asked to (`-fzero-call-used-regs=used`). Next to a number that a call left, nothing in the function tells the two apart.
-  Next to a value that is there for nothing but the return, a jump to a function that never returns says nothing about
-  the result. Otherwise, it is a way out like any other (`World.candidate`). It also shows that the other
-  one has that result as well, as far as C is concerned: `return luaL_error(...)` next to `return 0` (`World.dead_returns`).
+  In `unit`, a proven non-returning tail call ends that path without contributing result registers. Reading does
+  the same for a word that a call supplies across a branch if it comes from a calculation or reaches a shared
+  return (`World.keeps_call_word`). A lone comparison of a loaded word can just be a check. Otherwise a jump
+  beside a dedicated result can still show the C return type of the callee: `return luaL_error(...)` next to
+  `return 0` (`World.dead_returns`).
+- On 32-bit ARM a call can supply a new low word while the high word is the incoming `r1`. With no caller to
+  distinguish this from a scalar result, `unit` preserves both. An explicit, separate restore of `r1` for the
+  return also shows the reader the upper half; leaving it untouched or popping it with the saved link
+  does not. The latter can just undo the push that aligned the stack for the call.
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `lift/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
@@ -1315,6 +1359,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   link of the other: loaded from a field that leads to the same type again, or stored there. A variable for two
   parameters does not count, because compilers merge the ends of unrelated paths. What only that connects may never
   cost a record: it is left out where the fields do not fit together (`Shapes.connect`).
+- Compatible loads of the same imported standard stream share one observed view, not one value. A call can change
+  the stream. Only a versioned GNU stream on Linux gives the buffer pointers their library names; the view is
+  still not a complete `FILE`. If different streams disagree, each slot keeps its own compatible
+  view. A local name or a pair of matching offsets does not establish the type. Generated
+  tags avoid source names in both named and whole listings, including `structs`. Opaque declarations
+  and enum names share that namespace even when there is no record definition to print.
 - A wrong record is worse than none. So a function that shows only one place of what it gets connects nothing, but takes
   the record of what it gets if that is one: it may free anything, or look at a mark that all kinds of things have. If
   it also gets what has no port, like the address of a variable, it can be for a counter, and takes none. A

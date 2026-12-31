@@ -409,7 +409,11 @@ priv fn Lifter.plain_insn(mut l: Lifter, w: World, i: x86.Insn, name: str) {
 
 /// The condition of a conditional jump, as a one-bit value.
 priv fn Lifter.branch_condition(mut l: Lifter, w: World, i: x86.Insn, cc: u8) -> u32 {
-    if cc < 16 { let flags = l.read(FLAGS); return l.f.condition(cc, flags) }
+    if cc < 16 {
+        let flags = l.read(FLAGS)
+        l.read_flags = branch_flags(cc)
+        return l.f.condition(cc, flags)
+    }
     let reg = x86.Reg { class: .Gpr, num: x86.RCX, size: i.addr_size }
     let width = reg.size * 8
     let counter = l.reg(reg)
@@ -422,6 +426,7 @@ priv fn Lifter.branch_condition(mut l: Lifter, w: World, i: x86.Insn, cc: u8) ->
     let name: view str = w.tables.name(i.name)
     if name == "loop" { return more }
     let flags = l.read(FLAGS)
+    l.read_flags = FROM_ZERO
     let equal = l.f.condition(if name == "loope" { 4 } else { 5 }, flags)
     l.f.bin(.LogicalAnd, 1, more, equal)
 }
@@ -523,6 +528,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         l.f.lift_block(block)
         l.unread = ALL_READ
         l.touches = 0
+        l.written_here = 0
         l.comes_with_flags = [false; 6]
         l.has_place = false
         l.pushed.clear()
@@ -563,6 +569,8 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
             .Mips32 => l.mips_block(w, b.mips_code() ?? [], b.exit)
         }
         let untouched = if !w.mode.is_exact() { l.untouched_numbers() } else { 0u32 }
+        l.read_words = 0
+        l.read_flags = 0
         let end = l.end_of(w, g, n, j)
         if end is .Return || end is .Unknown(_) { 
             let link = match w.image.machine { .Arm64 => l.read_in(block, 30), .Arm32 => l.read_in(block, arm32.LR.to_u32()), _ => ir.NONE }
@@ -576,7 +584,9 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         }
         l.f.blocks[block].end = end
         l.origins[block] = l.origin
-        l.ends[block] = l.touched_until(0)
+        let tested = if l.f.blocks[block].end is .Branch { l.read_words } else { 0u32 }
+        l.ends[block] = l.touched_until(0, tested)
+        if l.f.blocks[block].end is .Branch { l.ends[block].tests_flags = l.read_flags }
         l.ends[block].untouched_numbers = untouched
         if !w.mode.is_exact() && (l.f.blocks[block].end is .Branch | .Jump(_)) {
             for k in 0..l.convention.float_count {
@@ -591,7 +601,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
     l.f.lift_block(ir.NONE)
     for (unset, value) in l.stand_ins.clone() { l.f.replace(unset, value) }
     l.decide_scans(w)
-    l.note_made()
+    l.note_made(w)
     l
 }
 
@@ -1101,6 +1111,10 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let targets: Vec<u32> = []
         for b in l.jump_values.keys() { if l.jump_values.get_cloned(b) is .Some(id) { targets.push(id) } }
         for (at, _) in l.f.overwritten { targets.push(at) }
+        // Later arguments of a callback can still become live after a join.
+        if w.mode.is_exact() {
+            for call in l.f.calls { if call.callee is .Pointer(_) { for word in call.held_words { targets.push(word) } } }
+        }
         l.f.drop_unused_bits(targets)
         let changed = w.resolve_jumps(l, g, mut j)
         if w.find_copied(l, mut j) { changed = true }
@@ -1117,9 +1131,10 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         if !changed && !l.returns.is_empty() && l.settle_returns(w, g, mut j) { changed = true }
         if changed && round < MOST_ROUNDS_OF_JUMPS { continue }
         l.forget_at_extra_cases(w, g, j, slots)
+        w.stop_tails(mut l.f)
         // On ARM64, nothing may be left of the stores that save the registers for numbers.
         let before_list = if rest is .Some(v) && v.vectors != NOWHERE { v.floats } else { numbers_before_list(w.convention, l.f) }
-        let trimmed = trim_guesses(w, mut l.f, w.shown_parameters(f.addr), before_list, w.pairs.contains(f.addr), g, l.number_writes)
+        let trimmed = trim_guesses(w, mut l.f, w.shown_parameters(f.addr), before_list, w.pairs.contains(f.addr), g, l.number_writes, l.callback_controls)
         if w.convention.style == .Aapcs64 { note_stack_parts(mut l) }
         let branches = l.branch_numbers(w)
         if w.convention.style != .Aapcs32 { narrow_float_results(mut l.f) }
@@ -1203,10 +1218,10 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
                 problems.push(diagnostic.at(.Arguments, l.f.calls[0].addr, "the jump to `${w.label(to)}` can pass incoming stack arguments unchanged, although it sets a register"))
             }
         }
-        for (at, k, is_known) in trimmed.unseen {
-            let why = if is_known { "it has what the first function in this place takes, and another one can come later" } else { "nothing shows what the callee takes" }
-            let stack = if may_forward { "; incoming stack arguments may also pass through unchanged" } else { "" }
-            problems.push(diagnostic.at(.Arguments, at, "the call at 0x${elf.hex(at)} may pass more: $why, and parameter ${k + 1} of this function is still in its register$stack"))
+        for (at, k, is_known) in trimmed.unseen { problems.push(missing_word(at, k, is_known, may_forward)) }
+        for (at, high) in trimmed.unseen_callback {
+            let why = if high { "a high word left by a previous call can reach it" } else { "a later argument register is set on a path to it" }
+            problems.push(diagnostic.at(.Arguments, at, "the call at 0x${elf.hex(at)} may pass more: $why"))
         }
         if may_forward && l.lost_arguments.is_empty() && l.f.calls[0].callee is .Direct(to) && w.signature(to).is_some() {
             let at = l.f.calls[0].addr
