@@ -1,0 +1,193 @@
+/// On Darwin the format beside an incoming argument list can be the result of
+/// a second, bounded formatting operation. Prove the two handoffs separately.
+namespace lift
+
+priv fn format_input(f: ir.Func, id: u32, register: u64) -> bool {
+    let n = f.node(id)
+    n.op == .Input && n.imm == register && n.bits == 64
+}
+
+priv fn format_call(c: ir.Call, n: u64) -> bool {
+    c.args.len() == n && c.certain == n && c.extra.is_empty() && c.floats.is_empty() && c.on_stack.is_empty() && !c.returns_twice
+}
+
+/// Ignore only the empty entry block in front of the first instruction.
+priv fn format_entry(f: ir.Func) -> Option<u32> {
+    if !f.blocks[0].stmts.is_empty() { return .None }
+    let .Jump(b) = f.blocks[0].end else { return .None }
+    if f.blocks[b].preds.len() != 1 { return .None }
+    .Some(b)
+}
+
+@derive(Copy)
+priv struct Composition { builder: u64, template: u64, capacity: u64 }
+
+/// The two original calls keep their order when va_start is appended.
+/// Read the constants from the first call instead of copying them into
+/// the variadic description of every function.
+priv fn composition_of(f: ir.Func) -> Option<Composition> {
+    let build = f.calls.get_view(0)?
+    let .Direct(builder) = build.callee else { return .None }
+    if build.node == ir.NONE || !format_call(build, 4) || !format_input(f, build.args[3], 0) { return .None }
+    .Some(Composition { builder, template: f.as_fixed(build.args[2])?, capacity: f.as_const(build.args[1])? })
+}
+
+priv fn composed_list(w: World, f: ir.Func, slots: Vec<Slot>) -> Option<Composition> {
+    if f.calls.len() != 2 || !f.asms.is_empty() { return .None }
+    let build: view ir.Call = f.calls[0]
+    let read: view ir.Call = f.calls[1]
+    let proof = composition_of(f)?
+    let .Direct(reader) = read.callee else { return .None }
+    if !format_call(read, 2) || frame_offset(f, read.args[1]) != .Some(0) { return .None }
+    let base = frame_offset(f, build.args[0])?
+    let capacity = proof.capacity
+    if base >= 0 || base < -MOST_FRAME.to_i64() || capacity == 0 || capacity > (-base).to_u64() || frame_offset(f, read.args[0]) != .Some(base) { return .None }
+    let end = base + capacity.to_i64()
+    for slot in slots { if slot.offset < end && slot.offset > base - slot.size.to_i64() { return .None } }
+    // Nothing else can see the buffer or the list. In particular the second
+    // call cannot use an address into the buffer or follow a possible clobber.
+    let block: view ir.Block = f.blocks[format_entry(f)?]
+    let count = block.stmts.len()
+    if count < 2 || block.stmts[count - 2] != .Call(build.node) || block.stmts[count - 1] != .Call(read.node) { return .None }
+    for stmt in block.stmts[..count - 2] {
+        let .Store { addr, value } = stmt else { return .None }
+        let off = frame_offset(f, addr)?
+        if !f.is_const(value, 0) || off < base || off > end - (f.node(value).bits / 8).to_i64() { return .None }
+    }
+    match block.end {
+        .Return { .. } | .Stop => ()
+        .Jump(b) if f.blocks[b].stmts.is_empty() && f.blocks[b].end is .Jump(back) && b == back => ()
+        _ => return .None
+    }
+    let text = literal_format(w, proof.template)?
+    if !text.ends_with("%s") || text[..text.len() - 2].contains("%") || text.len() - 2 >= capacity { return .None }
+    let made = w.metadata(proof.builder)?
+    let consumed = w.metadata(reader)?
+    if w.is_partial(proof.builder) || w.is_partial(reader) || made.lifted.survey.is_partial || consumed.lifted.survey.is_partial { return .None }
+    let s: view abi.Signature = made.signature
+    if !s.open || s.params.len() != 3 || !s.forwards_rest || s.scans || s.is_mixed || s.composes_format || s.fixed_format.is_some() { return .None }
+    if consumed.signature.open || consumed.signature.params.len() != 2 || !prints_text(consumed.signature) { return .None }
+    let printer = w.with_code(made, { g => w.bounded_printer(g) })?
+    if !w.with_code(consumed, { g => w.reads_composition(g, .Some(printer), 0) }) { return .None }
+    .Some(proof)
+}
+
+priv fn prints_text(s: abi.Signature) -> bool {
+    s.reads_format == .Prints || s.reads_format == .Unsure
+}
+
+/// Both inputs must reach the same formatter used by the builder. A second
+/// destination must itself be a format reader receiving the unchanged pair.
+priv fn World.reads_composition(w: World, f: ir.Func, printer: Option<u64>, first: u64) -> bool {
+    let found = false
+    let live = f.live()
+    let users = f.users(live)
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if !live[i] || f.forward[i] != i.to_u32() || n.op != .Input || n.imm < first || n.imm > first + 1 { continue }
+        for u in users[i] {
+            if u == ir.NONE { return false }
+            let use = f.nodes[u]
+            if use.op.is_comparison() { continue }
+            if use.op != .Call { return false }
+            let call: view ir.Call = f.calls[use.imm]
+            let .Direct(to) = call.callee else { return false }
+            if !call.extra.is_empty() || !call.floats.is_empty() || call.certain != call.args.len() { return false }
+            let pair = false
+            for k in 0..call.args.len() {
+                if f.resolve(call.args[k]) != i.to_u32() { continue }
+                if pair || k < n.imm - first { return false }
+                let at = k - (n.imm - first)
+                if at + 1 >= call.args.len() || !format_input(f, call.args[at], first) || !format_input(f, call.args[at + 1], first + 1) { return false }
+                if printer == .Some(to) {
+                    if at != 0 || call.args.len() < 4 || f.as_fixed(call.args[2]).is_none() || (frame_offset(f, call.args[3]) ?? 0) >= 0 { return false }
+                    found = true
+                } else if n.imm == first {
+                    let .Some(s) = w.found.get_view(to) else { return false }
+                    if s.open || !prints_text(s) || at + 1 >= w.convention.int_count { return false }
+                    if printer.is_none() { found = true }
+                    else {
+                        // A duplicate destination must forward the pair, not
+                        // use either pointer as scratch on the way there.
+                        let .Some(done) = w.metadata(to) else { return false }
+                        if done.lifted.survey.is_partial || !w.with_code(done, { g => w.reads_composition(g, .None, at) }) { return false }
+                    }
+                }
+                pair = true
+            }
+            if !pair { return false }
+        }
+    }
+    found
+}
+
+/// Recognize a builder that hands its own format and list to a formatter,
+/// with a byte sink and a private {position, remaining} record. Only a nonempty
+/// remainder permits the terminating store through the updated position.
+priv fn World.bounded_printer(w: World, f: ir.Func) -> Option<u64> {
+    if f.calls.len() != 1 { return .None }
+    let call: view ir.Call = f.calls[0]
+    let .Direct(to) = call.callee else { return .None }
+    if call.args.len() < 4 || call.args.len() > w.convention.int_count || !format_call(call, call.args.len()) ||
+        !format_input(f, call.args[0], 2) || frame_offset(f, call.args[1]) != .Some(0) { return .None }
+    for arg in call.args[4..] { if f.as_const(arg).is_none() { return .None } }
+    let callback = f.as_fixed(call.args[2])?
+    let record = frame_offset(f, call.args[3])?
+    if record > -16 || record < -MOST_FRAME.to_i64() || record % 8 != 0 { return .None }
+    let b: view ir.Block = f.blocks[format_entry(f)?]
+    if b.stmts.len() != 4 || b.stmts[2] != .Call(call.node) { return .None }
+    for i in 0..2u64 {
+        let .Store { addr, value } = b.stmts[i] else { return .None }
+        if frame_offset(f, addr) != .Some(record + i.to_i64() * 8) || !format_input(f, value, i) { return .None }
+    }
+    let .Load(size) = b.stmts[3] else { return .None }
+    if f.node(size).bits != 64 || frame_offset(f, f.node(size).a) != .Some(record + 8) { return .None }
+    let .Branch { cond, yes, no } = b.end else { return .None }
+    let branch = f.node(cond)
+    if branch.op != .Eq || f.resolve(branch.a) != size || !f.is_const(branch.b, 0) { return .None }
+    let write: view ir.Block = f.blocks[no]
+    if !f.blocks[yes].stmts.is_empty() || !(f.blocks[yes].end is .Return { .. }) || !(write.end is .Jump(next) && next == yes) || write.stmts.len() != 2 { return .None }
+    let .Load(pos) = write.stmts[0] else { return .None }
+    let .Store { addr, value } = write.stmts[1] else { return .None }
+    if f.node(pos).bits != 64 || frame_offset(f, f.node(pos).a) != .Some(record) || f.resolve(addr) != pos || f.node(value).bits != 8 || !f.is_const(value, 0) { return .None }
+    if !w.byte_sink(callback) { return .None }
+    .Some(to)
+}
+
+/// The callback need not have a direct caller. Look only at a small closed
+/// leaf, without guessing its effects from an address or its prototype.
+priv fn World.byte_sink(w: World, pc: u64) -> bool {
+    let .Some(body) = w.image.function_at(pc) else { return false }
+    if body.addr != pc || body.size > 256 { return false }
+    let hints = Jumps.new()
+    let graph = w.graph(body, hints)
+    let survey = w.survey(graph)
+    if survey.is_partial || survey.is_open || !survey.callees.is_empty() { return false }
+    let leaf = translate(w, graph, [], Outgoing.new(), hints, survey)
+    leaf.settle(w)
+    let f: view ir.Func = leaf.f
+    let .Some(first) = format_entry(f) else { return false }
+    let b: view ir.Block = f.blocks[first]
+    if b.stmts.len() != 1 { return false }
+    let .Load(size) = b.stmts[0] else { return false }
+    if f.node(size).op != .Load { return false }
+    let (record, offset) = f.apart(f.node(size).a)
+    if f.node(size).bits != 64 || offset != 8 || !format_input(f, record, 1) { return false }
+    let .Branch { cond, yes, no } = b.end else { return false }
+    let branch = f.node(cond)
+    if branch.op != .Ult || f.resolve(branch.a) != size || !f.is_const(branch.b, 2) { return false }
+    let write: view ir.Block = f.blocks[no]
+    if !f.blocks[yes].stmts.is_empty() || !(f.blocks[yes].end is .Return { .. }) || !(write.end is .Jump(next) && next == yes) { return false }
+    let stores: view Vec<ir.Stmt> = write.stmts
+    if stores.len() != 5 { return false }
+    let .Load(pos) = stores[0] else { return false }
+    let .Store { addr, value } = stores[1] else { return false }
+    if f.node(pos).bits != 64 || f.resolve(f.node(pos).a) != record || f.resolve(addr) != record || f.apart(value) != (pos, 1) { return false }
+    let .Store { addr: dest, value: ch } = stores[2] else { return false }
+    let byte = f.node(ch)
+    let source = if byte.op == .Trunc { f.node(byte.a) } else { byte }
+    if f.resolve(dest) != pos || byte.bits != 8 || source.op != .Input || source.imm != 0 { return false }
+    let .Load(left) = stores[3] else { return false }
+    let .Store { addr: count, value: rest } = stores[4] else { return false }
+    f.node(left).bits == 64 && f.apart(f.node(left).a) == (record, 8) && f.apart(count) == (record, 8) && f.apart(rest) == (left, -1)
+}
