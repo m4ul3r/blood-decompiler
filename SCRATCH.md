@@ -1232,14 +1232,24 @@ proves correct behavior. For timing and peak memory, run one input per process.
   only count for these handlers (`Scheduler.entered`) and for each other (`World.has_a_say`), because the same
   ways lead to any other function, and nobody has asked who gets to those. `World.find_callers` is as it is
   without a table. The step comes after the other questions of `World.learn_using`, which pick a few callers
-  among the functions that are not analyzed: it leaves none, and `World.ask_about_seconds` would have all
-  callers of a function analyzed again and heard, not the four smallest. It does not touch `asked`, so the
-  number of questions that this one may ask stays as it was. All functions are analyzed then, so a witness
+  among the functions that are not analyzed: it leaves none, and its witnesses answer nothing else, so a
+  question after it would find nobody. No input is known where an earlier place changes any text, and no test
+  has that. It does not touch `asked`, so the number of questions that `World.ask_about_seconds` may ask
+  stays as it was. A handler that a chosen function already enters is not asked about: it has a caller, so it
+  gets what any function gets if somebody asks for it and for some of its callers, with or without a table,
+  and can have fewer parameters than in the whole file, with the usual note. All functions are analyzed after
+  the step, so a witness
   that this step adds knows what it was called with, and does not take the registers that it only hands on
   for leftovers (`World.has_unseen_callers`); a witness that was there before stays as it was for the
   function that it was looked at for. The handler has the parameters and the calls that the whole file
   has for it; types of variables and of other functions can still differ, as for any function that is asked
-  for alone. Two things still get from these witnesses to other functions, and no input shows either: what one
+  for alone, and what it returns can be wider where only another function's callers show how wide that is:
+  the witnesses say nothing about a function that the handler calls. The witnesses are forgotten when the
+  learning is done, but not what they told each other. So if the same `World` learns again, a function among
+  them that somebody asks for then has the registers that the others showed it to get, where a new `World`
+  has a note. `bloodcomp ir FILE h1 h2` learns once for each function it names (`src/project/ssa`), and has
+  the rest of the file analyzed again for each one that is still such a handler.
+  Two things still get from these witnesses to other functions, and no input shows either: what one
   of them writes to a slot of the linker's table counts for everybody (so `World.slots_in_doubt` says nothing
   on this path), and a witness that `World.find_callers` found is analyzed again when one that it calls turns
   out to have a signature. That costs about what the whole file costs, and nothing for a selection without
