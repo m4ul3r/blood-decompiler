@@ -1,0 +1,118 @@
+/// Keep the three optional propagation packets separate from the undo log.
+/// Their own input proofs still have to match, including after a restore or
+/// fork. Only physical persistence is shared between the three solvers.
+namespace project
+
+priv const PROPAGATION: u64 = 14 << 52
+priv const PACKET_STRIDE: u64 = 1 << 20
+priv const PIECE: u64 = 16 * 1024
+
+priv struct Packet {
+    first: u64
+    pages: Vec<Vec<u8>> = []
+    stored: Vec<u64> = []
+}
+
+/// The manifest fixes both membership and every stored byte. Reject holes
+/// and impossible lengths before using the solver's own packet checks.
+priv fn prior_solutions(mut ix: IndexStore, mut cache: emit.FactCache, prior: bool, limit: u64) -> Vec<Packet> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let packets = [Packet { first: PROPAGATION + i * PACKET_STRIDE } for i in 0..3]
+    if !prior { return packets }
+    let ids = ids_about(ix, PROPAGATION >> 52)
+    if ids.len() > 3 * (1 + limit / (PIECE / 2)) { fail bsqlite.Error.Corrupt }
+    if ids.is_empty() { return packets }
+    // These are adjacent high keys. Walk the range once, comparing every
+    // id and frame against the manifest before opening the current page.
+    let end = PROPAGATION + 3 * PACKET_STRIDE
+    let st = ix.db.prepare("SELECT id,body FROM groups WHERE id>=$PROPAGATION AND id<$end ORDER BY id")?
+    defer finish_rows(move st, mut ix.db)?
+    for id in ids {
+        let i = (id - PROPAGATION) / PACKET_STRIDE
+        if i >= packets.len() || id != packets[i].first + packets[i].pages.len() { fail bsqlite.Error.Corrupt }
+        if st.step(mut ix.db)? != .Row || st.column(0)?.as_i64() != .Some(id.to_i64()) { fail bsqlite.Error.Corrupt }
+        let .Some(body) = st.column(1)?.as_blob() else { fail bsqlite.Error.Corrupt }
+        if body.len() > PIECE * 2 + 5 || ix.rows.get_cloned(id) != .Some(std.hash.xxh64(body, 0)) { fail bsqlite.Error.Corrupt }
+        let page = open_frame(body, 2 * PIECE)?
+        if page.is_empty() || page.len() > 2 * PIECE { fail bsqlite.Error.Corrupt }
+        packets[i].stored.push(body.len())
+        packets[i].pages.push(move page)
+    }
+    if st.step(mut ix.db)? == .Row { fail bsqlite.Error.Corrupt }
+    cache.ports.bytes = assembled(packets[0], limit)?
+    cache.records.bytes = assembled(packets[1], limit)?
+    cache.widths.bytes = assembled(packets[2], limit)?
+    move packets
+}
+
+priv fn assembled(packet: Packet, limit: u64) -> Vec<u8> fails { bsqlite.Error } {
+    let size: u64 = 0
+    for page in packet.pages { size += page.len() }
+    if size > limit { fail bsqlite.Error.Corrupt }
+    let raw = Vec.with_capacity<u8>(size)
+    for page in packet.pages { raw.push_bytes(page.view_of()) }
+    move raw
+}
+
+/// A length change near the start need not shift the entire tail on disk.
+/// Try to end this page where the next old one starts. An anchor is only
+/// a cut hint; even a duplicate or accidental match cannot prove equality.
+/// Bound both the search and the number of pages on repetitive data.
+priv fn next_cut(old: Packet, k: u64, data: [u8], at: u64, boundary: u64) -> u64 {
+    let left = data.len() - at
+    if left <= PIECE / 2 { return data.len() }
+    if k + 1 < old.pages.len() {
+        let next = old.pages[k + 1].view_of()
+        let prefix = next[..std.num.min(next.len(), 128)]
+        let end = std.num.min(data.len(), at + 2 * PIECE)
+        let want = at + old.pages[k].len()
+        if want >= at + PIECE / 2 && want + prefix.len() <= end && std.bytes.eq(data[want..want + prefix.len()], prefix) { return want }
+        let cut = std.bytes.find(data, at + PIECE / 2, end, prefix)
+        if cut != end { return cut }
+        // A duplicate anchor can move a cut in the wrong direction. Fall
+        // back to the old absolute boundary, not to a page after that cut.
+        return std.num.clamp(boundary, at + PIECE / 2, end)
+    }
+    std.num.min(data.len(), at + PIECE)
+}
+
+/// The caller publishes this high range last. A missing or oversized
+/// solution retires all its old pages, including any former tail.
+priv fn queue_solution(mut rows: Vec<(u64, Vec<u8>)>, packet: Packet, solution: emit.Reuse, mut run: IndexRun) {
+    if !solution.changed {
+        run.kept_pages += packet.pages.len()
+        for size in packet.stored { run.kept_bytes += size }
+        return
+    }
+    let data = solution.bytes.view_of()
+    let at: u64 = 0
+    let k: u64 = 0
+    let boundary: u64 = 0
+    if data.len() <= solution.limit {
+        while at < data.len() {
+            if k < packet.pages.len() {
+                let page = packet.pages[k].view_of()
+                boundary += page.len()
+                let end = at + page.len()
+                if (end == data.len() || page.len() >= PIECE / 2) && end <= data.len() && std.bytes.eq(data[at..end], page) {
+                    run.kept_pages += 1
+                    run.kept_bytes += packet.stored[k]
+                    at = end
+                    k += 1
+                    continue
+                }
+            }
+            let end = next_cut(packet, k, data, at, boundary)
+            let body = frame(data[at..end].to_vec())
+            run.written_pages += 1
+            run.written_bytes += body.len()
+            rows.push((packet.first + k, move body))
+            at = end
+            k += 1
+        }
+    }
+    while k < packet.pages.len() {
+        rows.push((packet.first + k, []))
+        run.removed_pages += 1
+        k += 1
+    }
+}

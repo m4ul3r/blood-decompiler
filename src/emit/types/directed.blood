@@ -7,6 +7,37 @@ namespace emit
 /// still handles them, and is sufficient if the optional index cannot fit.
 priv const LEAST_DIRECTED: u64 = 64
 
+/// The fingerprints from local collection cover the ordered Up, Goes and
+/// Within edges. Use the transfer content to start windows, so adding an
+/// owner need not shift every subsequent window. The low bits choose cuts
+/// only. Reuse always checks a fingerprint over the entire ordered window.
+priv struct TransferInputs {
+    raw: Vec<u8> = []
+    windows: Vec<TransferWindow> = []
+    voters: u64 = 0
+}
+
+@derive(Copy)
+priv struct TransferWindow {
+    first: u64
+    last: u64
+    start: u64
+    end: u64
+    voters: u64 = 0
+}
+
+priv fn note_transfers(mut t: TransferInputs, group: u64, stamp: lift.Fingerprint) {
+    if t.windows.is_empty() || stamp.a & 15 == 0 || t.windows[t.windows.len() - 1].voters >= 32 {
+        t.windows.push(TransferWindow { first: group, last: group, start: t.raw.len(), end: t.raw.len() })
+    }
+    bind.Pack.pack(stamp, mut t.raw.items)
+    let k = t.windows.len() - 1
+    t.windows[k].last = group
+    t.windows[k].end = t.raw.len()
+    t.windows[k].voters += 1
+    t.voters += 1
+}
+
 /// Each stream contains one self-delimiting row per delivery or local
 /// input, recipient first. Lengths let us compare unchanged tails without
 /// decoding them after an insertion or withdrawal. The outer checksum
@@ -117,13 +148,16 @@ priv fn Deliveries.compare(d: Deliveries, mut c: Cone, parts: PortParts, old: [u
     changed_rows(mut c, parts, before[at..x], after[at..y], left.view_of()[first..a], right[first..b])
 }
 
-priv fn Deliveries.finish(mut d: Deliveries, mut c: Cone, parts: PortParts, old: [u8]) {
+priv fn Deliveries.check_old(mut d: Deliveries, mut c: Cone, parts: PortParts, old: [u8]) {
     if d.data.len() + d.next.len() > d.limit { d.reader = .None; return }
     if d.reader is .Some(saved) {
         let r = saved
         let valid = d.compare(mut c, parts, old, mut r)
         d.reader = if valid { .Some(r) } else { .None }
     }
+}
+
+priv fn Deliveries.flush(mut d: Deliveries) {
     bind.Pack.pack(d.data.len(), mut d.next.items)
     d.next.push_bytes(d.data.view_of())
     d.data.clear()
@@ -132,6 +166,96 @@ priv fn Deliveries.finish(mut d: Deliveries, mut c: Cone, parts: PortParts, old:
     d.next.push_bytes(d.data.view_of())
     d.data.clear()
     d.lengths.clear()
+}
+
+priv fn Deliveries.finish(mut d: Deliveries, mut c: Cone, parts: PortParts, old: [u8]) {
+    if d.data.len() + d.next.len() > d.limit { return }
+    d.check_old(mut c, parts, old)
+    d.flush()
+}
+
+/// The delivery log starts with one key and one pair of byte streams per
+/// window. Compare Up edges in producer order: projecting it onto any one
+/// source gives exactly its outgoing list in Links.up. Back, which replaces
+/// rather than appends an edge, must still use the current resolved map.
+priv fn Deliveries.keys(mut d: Deliveries, old: [u8]) -> Vec<lift.Fingerprint> {
+    let .Some(saved) = d.reader else { return [] }
+    let r = saved
+    let keys: Vec<lift.Fingerprint> = bind.Pack.unpack(old, mut r) catch { std.Malformed { .. } => { d.reader = .None; return [] } }
+    d.reader = .Some(r)
+    keys
+}
+
+/// Reuse the two spans verbatim, without decoding the lengths of individual
+/// edges or serializing this producer range again. The enclosing answer
+/// binds both the directory and these bytes to the old solved state.
+priv fn Deliveries.retain(mut d: Deliveries, old: [u8]) -> bool {
+    let .Some(saved) = d.reader else { return false }
+    let r = saved
+    for _ in 0..2 {
+        let n: u64 = bind.Pack.unpack(old, mut r) catch { std.Malformed { .. } => return false }
+        if n > old.len() - r.at { return false }
+        r.at += n
+    }
+    d.next.push_bytes(old[saved.at..r.at])
+    d.reader = .Some(r)
+    true
+}
+
+priv fn Deliveries.collect_window(mut d: Deliveries, groups: Vec<Vec<Shown>>, w: TransferWindow) {
+    for at in w.first..=w.last {
+        for vote in groups[at] {
+            if vote is .Up(from, to) { d.add(to, wire_port(from)) }
+        }
+    }
+}
+
+priv fn Deliveries.up(mut d: Deliveries, mut c: Cone, parts: PortParts, old: [u8], groups: Vec<Vec<Shown>>, t: TransferInputs, mut reuse: Reuse) {
+    let prior = d.keys(old)
+    let keys = [lift.fingerprint(t.raw.view_of()[w.start..w.end]) for w in t.windows]
+    bind.Pack.pack(keys, mut d.next.items)
+    // Match only an ordered subsequence. One insertion and a later deletion
+    // leave the intervening windows reusable. A duplicate may cost us a
+    // match but can never let one old window stand in for two new ones.
+    let positions: Map<(u64, u64), u64> = Map.new()
+    let i: u64 = 0 // next old window
+    let j: u64 = 0 // next current window
+    for k in 0..=keys.len() {
+        let stop = prior.len()
+        if k < keys.len() {
+            let key = keys[k]
+            if i < prior.len() && key == prior[i] { stop = i }
+            else {
+                if i == prior.len() { continue }
+                if positions.is_empty() {
+                    for at in i..prior.len() { positions.insert((prior[at].a, prior[at].b), at) }
+                }
+                let .Some(at) = positions.get_cloned((key.a, key.b)) else { continue }
+                if at < i { continue }
+                stop = at
+            }
+        }
+        // Compare each gap separately. A contribution moved across a kept
+        // window has to be withdrawn on one side and added on the other.
+        while i < stop || j < k {
+            if d.next.len() + d.data.len() > d.limit { return }
+            if j < k { d.collect_window(groups, t.windows[j]) }
+            if i < stop { d.check_old(mut c, parts, old); i += 1 }
+            else if d.reader.is_some() && !changed_rows(mut c, parts, [], d.data.view_of(), [], d.lengths.view_of()) { d.reader = .None }
+            if j < k { d.flush(); j += 1 }
+        }
+        if k == keys.len() || d.next.len() > d.limit { return }
+        if d.retain(old) {
+            reuse.reused_inputs += t.windows[k].voters
+            reuse.checked -= t.windows[k].voters
+        } else {
+            d.reader = .None
+            d.collect_window(groups, t.windows[k])
+            d.flush()
+        }
+        i += 1
+        j += 1
+    }
 }
 
 /// A pair of incidence lists over the same edges. Duplicates and a change
@@ -199,7 +323,48 @@ priv fn Cone.walk(mut c: Cone) {
     }
 }
 
-priv fn directed_ports(mut parts: PortParts, links: Links, p: Prototypes, bytes: [u8], mut reuse: Reuse) -> Vec<u8> {
+/// Numbers, mixed ports and extents are already in the sealed answer.
+/// Once the initial votes have been formed the pointer passes only look
+/// these up, and never modify them. Compare membership, not iteration order;
+/// a second packed copy of these same inputs would be redundant.
+priv fn Cone.invalidate(mut c: Cone, parts: PortParts, port: Port) {
+    let i = c.slot(parts, port)
+    if i != ir.NONE { c.nodes[i].dirty = true }
+}
+
+priv fn Cone.exclusions(mut c: Cone, parts: PortParts, prior: [Port], now: [Port]) {
+    let i: u64 = 0
+    let a = prior.len()
+    let b = now.len()
+    while i < a && i < b && prior[i] == now[i] { i += 1 }
+    while i < a && i < b && prior[a - 1] == now[b - 1] { a -= 1; b -= 1 }
+    if i == a && i == b { return }
+    let missing = Set.with_capacity<Port>(a - i)
+    for port in prior[i..a] { missing.insert(port) }
+    for port in now[i..b] { if !missing.remove(port) { c.invalidate(parts, port) } }
+    for port in missing.items_view() { c.invalidate(parts, port) }
+}
+
+priv fn Cone.limits(mut c: Cone, parts: PortParts, prior: Vec<(Port, u64)>, now: watch.Map<Port, u64>) {
+    // Index only entries that are no longer aligned. A changed size at
+    // an unchanged position is a change to that port alone.
+    let keys = now.keys_view()
+    let missing: Map<Port, u64> = Map.new()
+    for i in 0..prior.len() {
+        let (port, size) = prior[i]
+        if i >= keys.len() || keys[i] != port { missing.insert(port, size) }
+    }
+    let i: u64 = 0
+    now.for_each { port, size =>
+        if i < prior.len() && prior[i].0 == port {
+            if prior[i].1 != size { c.invalidate(parts, port) }
+        } else if missing.remove(port) != .Some(size) { c.invalidate(parts, port) }
+        i += 1
+    }
+    for port in missing.keys_view() { c.invalidate(parts, port) }
+}
+
+priv fn directed_ports(mut parts: PortParts, links: Links, p: Prototypes, groups: Vec<Vec<Shown>>, transfers: TransferInputs, old: PortAnswer, bytes: [u8], mut reuse: Reuse) -> Vec<u8> {
     if parts.index.len() < LEAST_DIRECTED { return [] }
     let ids = parts.index.values_view()
     let sizes = Vec.filled<u64>(parts.parts.len(), 0)
@@ -225,8 +390,7 @@ priv fn directed_ports(mut parts: PortParts, links: Links, p: Prototypes, bytes:
     }
     // Include even currently solitary ports: a newly attached family
     // must not inherit the old local vote of a former singleton.
-    links.up.for_each { from, targets => for to in targets { d.add(to, wire_port(from)) } }
-    d.finish(mut c, parts, bytes)
+    d.up(mut c, parts, bytes, groups, transfers, mut reuse)
     links.back.for_each { from, to => d.add(to, wire_port(from)) }
     d.finish(mut c, parts, bytes)
     p.known.for_each { port, fact => d.add(port, fact) }
@@ -237,14 +401,11 @@ priv fn directed_ports(mut parts: PortParts, links: Links, p: Prototypes, bytes:
     d.finish(mut c, parts, bytes)
     for port in p.refused.items_view() { d.add(port, true) }
     d.finish(mut c, parts, bytes)
-    for port in p.numbers.items_view() { d.add(port, true) }
-    d.finish(mut c, parts, bytes)
-    for port in p.mixed.items_view() { d.add(port, true) }
-    d.finish(mut c, parts, bytes)
-    p.ends.for_each { port, size => d.add(port, size) }
-    d.finish(mut c, parts, bytes)
     if d.next.len() + d.data.len() > d.limit { return [] }
     if d.reader is .Some(r) && (try bind.finished(bytes, r)).is_ok() {
+        c.exclusions(parts, old.numbers.view_of(), p.numbers.items_view())
+        c.exclusions(parts, old.mixed.view_of(), p.mixed.items_view())
+        c.limits(parts, old.ends, p.ends)
         if c.nodes.any({ node => node.dirty }) {
             links.up.for_each { from, targets => for to in targets { c.edge(parts, from, to) } }
             links.back.for_each { from, to => c.edge(parts, from, to) }
