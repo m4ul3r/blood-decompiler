@@ -121,7 +121,40 @@ priv fn WidthGraph.link(mut graph: WidthGraph, from: Port, to: Port, mask: u64) 
 /// (initial worklist source, destination, settled bits), local to this group.
 /// The source lets unrelated groups interleave exactly as on a cold run.
 @derive(bind.Pack)
-priv struct WidthAnswer { stamp: lift.Fingerprint, patch: Vec<(u64, u64, u64)> = [] }
+priv struct WidthAnswer { stamp: lift.Fingerprint, history: Vec<u8> = [], patch: Vec<(u64, u64, u64)> = [] }
+
+/// A visit consumes the bits available *then*, not the settled mask. Its
+/// successful deliveries are a slice of hits, in outgoing edge order.
+/// The low bit of the destination marks its first change. A delivery to
+/// a source also queues a visit, even if that port was already queued.
+@derive(Copy, bind.Pack)
+priv struct WidthVisit { from: u32, used: u64, end: u32 }
+
+@derive(bind.Pack)
+priv struct WidthTrace { pops: Vec<WidthVisit> = [], hits: Vec<(u32, u32)> = [] }
+
+/// Same wire order as WidthGraph.inputs. Only decoded on a large miss.
+@derive(bind.Pack)
+priv struct WidthRow { port: Port, own: u64, links: Vec<(u64, u64)> }
+
+priv const WIDTH_TRACE_MIN: u64 = 16
+
+/// The normal proof still independently covers the patch. Bind the
+/// optional history to that patch too, so it can be discarded separately.
+priv fn width_history(history: [u8], patch: Vec<(u64, u64, u64)>, mut proof: buf<u8>) -> Option<(Vec<WidthRow>, WidthTrace)> {
+    let r = (try bind.reader(history)).ok()?
+    let rows: Vec<WidthRow> = bind.Pack.unpack(history, mut r) catch { std.Malformed { .. } => return .None }
+    let trace: WidthTrace = bind.Pack.unpack(history, mut r) catch { std.Malformed { .. } => return .None }
+    let end = r.at
+    let stamp: lift.Fingerprint = bind.Pack.unpack(history, mut r) catch { std.Malformed { .. } => return .None }
+    if (try bind.finished(history, r)).is_err() { return .None }
+    proof.truncate(0)
+    proof.reserve(end)
+    proof.copy_from_slice(0, history, 0, end)
+    bind.Pack.pack(patch, mut proof)
+    if lift.fingerprint(proof.view_of()) != stamp { return .None }
+    .Some((move rows, move trace))
+}
 
 priv fn width_answers(raw: [u8]) -> Map<Port, (u64, WidthAnswer)> {
     if raw.is_empty() { return Map.new() }
@@ -142,12 +175,216 @@ priv struct WidthRun {
     stamp: Option<lift.Fingerprint> = .None
     patch: Vec<(u64, u64, u64)> = []
     next: u64 = 0
+    history: Vec<u8> = []
+    journal: u64 = std.u64.MAX
 }
-priv struct WidthPlan { run: Vec<u64> = [], slot: Vec<u64> = [], runs: Vec<WidthRun> = [], unchanged: bool = false }
+priv struct WidthPlan {
+    run: Vec<u64> = []
+    slot: Vec<u64> = []
+    runs: Vec<WidthRun> = []
+    journals: Vec<WidthJournal> = []
+    unchanged: bool = false
+}
+
+priv struct WidthJournal {
+    limit: u64
+    trace: WidthTrace = WidthTrace {}
+    prior: WidthTrace = WidthTrace {}
+    settled: Vec<u64> = []
+    dirty: Vec<bool> = []
+    boundary: Vec<bool> = []
+    work: Vec<(u64, u64)> = []
+    next: u64 = 0
+    hit: u64 = 0
+}
+
+/// Match the ordered source and sink lists, not global numbers. A changed
+/// delivery invalidates its old AND new destination. Close over current
+/// successors: an old edge missing on that walk already dirtied its target.
+/// Thus no dirty port can ever deliver to a retained port. This also cuts
+/// off an entire cycle when it loses its last external witness.
+priv fn WidthJournal.project(mut log: WidthJournal, graph: WidthGraph, members: [u64], slot: [u64], own: [u64], answer: WidthAnswer, mut proof: buf<u8>) {
+    let .Some((rows, trace)) = width_history(answer.history, answer.patch, mut proof) else { return }
+    let n = members.len()
+    if rows.len() != n || answer.patch.len() > n { return }
+    let links = graph.links.values_view()
+    let dirty = Vec.filled(n, false)
+    let offsets = Vec.filled(n, std.u64.MAX)
+    let positions: Vec<u32> = []
+    let heads = Vec.filled(n, ir.NONE)
+    let sources: u64 = 0
+    for k in 0..n {
+        let i = members[k]
+        let before = rows[k].links.view_of()
+        let after = links[i].view_of()
+        if rows[k].port != graph.links.keys_view()[i] || before.is_empty() != after.is_empty() { return }
+        if !after.is_empty() { sources += 1 }
+        if rows[k].own != own[i] { dirty[k] = true }
+        let same = before.len() == after.len()
+        if same {
+            for e in 0..before.len() {
+                if before[e] != (slot[after[e].0], after[e].1) { same = false; break }
+            }
+            if same { continue }
+        }
+        // Match occurrences by recipient, not absolute position. Edits at
+        // both ends of a fanout must not dirty all the siblings in between.
+        // Keep only an ordered subsequence; an inversion costs a rescan.
+        let next = Vec.filled(after.len(), ir.NONE)
+        for step in 0..after.len() {
+            let e = after.len() - 1 - step
+            let to = slot[after[e].0]
+            next[e] = heads[to]
+            heads[to] = e.to_u32()
+        }
+        offsets[k] = positions.len()
+        let low: u64 = 0
+        for (to, mask) in before {
+            if to >= n { return }
+            let e = heads[to]
+            positions.push(e)
+            if e == ir.NONE { dirty[to] = true; continue }
+            heads[to] = next[e]
+            if e.to_u64() < low || after[e].1 != mask { dirty[to] = true }
+            else if !dirty[to] { low = e.to_u64() + 1 }
+        }
+        for (j, _) in after {
+            let to = slot[j]
+            if heads[to] != ir.NONE { dirty[to] = true; heads[to] = ir.NONE }
+        }
+    }
+    let work = [k for k in 0..n if dirty[k]]
+    if work.is_empty() { return }
+    while (try work.pop()).ok() is .Some(k) {
+        for (j, mask) in links[members[k]] {
+            if mask == 0 { continue }
+            let to = slot[j]
+            if !dirty[to] { dirty[to] = true; work.push(to) }
+        }
+    }
+    let boundary = Vec.filled(n, false)
+    for k in 0..sources {
+        if dirty[k] { continue }
+        for (j, mask) in links[members[k]] {
+            if mask != 0 && dirty[slot[j]] { boundary[k] = true; break }
+        }
+    }
+    // Compact the trace to the clean projection. Check offsets, targets
+    // and the number of visits before using it to drive the worklist.
+    let hit: u64 = 0
+    let kept: u64 = 0
+    let pops: u64 = 0
+    let skip = false
+    let pending: u64 = 0
+    for k in 0..sources { if !dirty[k] && own[members[k]] != 0 { pending += 1 } }
+    for i in 0..trace.pops.len() {
+        let visit = trace.pops[i]
+        let k = visit.from.to_u64()
+        let end = visit.end.to_u64()
+        if k >= sources || end < hit || end > trace.hits.len() { return }
+        if dirty[k] { hit = end; continue }
+        if pending == 0 { return }
+        pending -= 1
+        if !boundary[k] { skip = true }
+        while hit < end {
+            let (edge, dest) = trace.hits[hit]
+            hit += 1
+            let old = rows[k].links.len()
+            if edge.to_u64() >= old || rows[k].links[edge].0 != dest.to_u64() / 2 { return }
+            let to = dest.to_u64() / 2
+            if dirty[to] { continue }
+            let offset = if offsets[k] == std.u64.MAX { edge } else { positions[offsets[k] + edge.to_u64()] }
+            trace.hits[kept] = (offset, dest)
+            kept += 1
+            if to < sources { pending += 1 }
+        }
+        trace.pops[pops] = WidthVisit { end: kept.to_u32(), ..visit }
+        pops += 1
+    }
+    if !skip || hit != trace.hits.len() || pending != 0 { return }
+    trace.pops.truncate(pops)
+    trace.hits.truncate(kept)
+    let settled = Vec.filled(n, 0u64)
+    for (_, k, value) in answer.patch {
+        if k >= n { return }
+        settled[k] = value
+    }
+    log.prior = move trace
+    log.settled = move settled
+    log.dirty = move dirty
+    log.boundary = move boundary
+}
+
+/// In a partial run, projecting the LIFO worklist onto clean ports gives
+/// exactly the old sequence of clean visits. Only queue dirty work. Its
+/// marker is the number of clean visits below it on the stack. This keeps
+/// siblings interleaved even when a masked path stops or starts pushing.
+priv fn WidthJournal.solve(mut log: WidthJournal, graph: WidthGraph, mut run: WidthRun, slot: [u64], own: [u64], mut bits: Vec<u64>,
+    start: u64, mut changed: Vec<u64>, mut cache: Reuse) {
+    let links = graph.links.values_view()
+    let partial = !log.dirty.is_empty()
+    let pending: u64 = 0
+    if partial && !log.dirty[slot[start]] { pending = 1 } else { log.work.push((start, 0)) }
+    while pending != 0 || !log.work.is_empty() {
+        let clean = log.work.is_empty() || log.work[log.work.len() - 1].1 < pending
+        let from: u64 = 0
+        let used: u64 = 0
+        let end: u64 = 0
+        if clean {
+            pending -= 1
+            let visit = log.prior.pops[log.next]
+            log.next += 1
+            from = run.members[visit.from]
+            used = visit.used
+            end = visit.end.to_u64()
+        } else {
+            let .Some((i, _)) = (try log.work.pop()).ok() else { break }
+            from = i
+            used = bits[from]
+        }
+        let replay = clean && !log.boundary[slot[from]]
+        if replay { cache.retained += 1 } else if partial { cache.visited += 1 }
+        // A retained scan reads only its successful deliveries. At the
+        // frontier merge those to clean targets with fresh dirty transfers.
+        let count = if replay { end - log.hit } else { links[from].len() }
+        for e in 0..count {
+            let edge = if replay { log.prior.hits[log.hit].0.to_u64() } else { e }
+            let recorded = log.hit < end && log.prior.hits[log.hit].0.to_u64() == edge
+            let dest = if recorded { log.prior.hits[log.hit].1.to_u64() } else { 0 }
+            if recorded { log.hit += 1 }
+            let to = if replay { run.members[dest / 2] } else { links[from][edge].0 }
+            let k = slot[to]
+            let first = false
+            if clean && !log.dirty[k] {
+                if !recorded { continue }
+                first = dest % 2 == 1
+                if first { bits[to] = log.settled[k] }
+                if !links[to].is_empty() { pending += 1 }
+            } else {
+                let was = bits[to]
+                let now = was | (used & links[from][edge].1)
+                if now == was { continue }
+                first = was == own[to]
+                bits[to] = now
+                if !links[to].is_empty() { log.work.push((to, pending)) }
+            }
+            if first {
+                changed.push(to)
+                run.patch.push((slot[start], k, 0))
+            }
+            if log.trace.hits.len() < log.limit { log.trace.hits.push((edge.to_u32(), (k * 2 + if first { 1 } else { 0 }).to_u32())) }
+            else { log.limit = 0 }
+        }
+        if clean { log.hit = end }
+        if log.trace.pops.len() < log.limit {
+            log.trace.pops.push(WidthVisit { from: slot[from].to_u32(), used, end: log.trace.hits.len().to_u32() })
+        } else { log.limit = 0 }
+    }
+}
 
 /// Bind the saved patch itself, including its length, to this component's
 /// complete directed input. No global indices survive unrelated edits.
-priv fn WidthGraph.stamp(graph: WidthGraph, members: [u64], slot: [u64], own: [u64], patch: Vec<(u64, u64, u64)>, mut raw: buf<u8>) -> lift.Fingerprint {
+priv fn WidthGraph.inputs(graph: WidthGraph, members: [u64], slot: [u64], own: [u64], mut raw: buf<u8>) {
     let ports = graph.links.keys_view()
     let links = graph.links.values_view()
     raw.truncate(0)
@@ -156,6 +393,10 @@ priv fn WidthGraph.stamp(graph: WidthGraph, members: [u64], slot: [u64], own: [u
         bind.Pack.pack((ports[i], own[i], links[i].len()), mut raw)
         for (j, mask) in links[i] { bind.Pack.pack((slot[j], mask), mut raw) }
     }
+}
+
+priv fn WidthGraph.stamp(graph: WidthGraph, members: [u64], slot: [u64], own: [u64], patch: Vec<(u64, u64, u64)>, mut raw: buf<u8>) -> lift.Fingerprint {
+    graph.inputs(members, slot, own, mut raw)
     bind.Pack.pack(patch, mut raw)
     lift.fingerprint(raw.view_of())
 }
@@ -199,37 +440,70 @@ priv fn WidthGraph.plan(graph: WidthGraph, bits: [u64], mut cache: Reuse) -> Wid
             plan.run[members[k]] = plan.runs.len()
             plan.slot[members[k]] = k
         }
-        let prior = previous.remove(ports[members[0]])
-        if move prior is .Some((at, answer)) && answer.patch.len() <= members.len()
-            && answer.patch.all({ step => step.0 < members.len() && step.1 < members.len() })
-            && answer.stamp == graph.stamp(members, plan.slot, bits, answer.patch, mut raw) {
-            if at != plan.runs.len() { ordered = false }
-            cache.reused += 1
-            plan.runs.push(WidthRun { members, stamp: .Some(answer.stamp), patch: move answer.patch })
-        } else {
-            ordered = false
-            cache.computed += 1
-            plan.runs.push(WidthRun { members })
+        let missed: Option<WidthAnswer> = .None
+        if previous.remove(ports[members[0]]) is .Some((at, answer)) {
+            if answer.patch.len() <= members.len() && answer.patch.all({ step => step.0 < members.len() && step.1 < members.len() })
+                && answer.stamp == graph.stamp(members, plan.slot, bits, answer.patch, mut raw) {
+                if at != plan.runs.len() { ordered = false }
+                cache.reused += 1
+                plan.runs.push(WidthRun { members, stamp: .Some(answer.stamp), history: move answer.history, patch: move answer.patch })
+                continue
+            }
+            missed = .Some(move answer)
         }
+        ordered = false
+        cache.computed += 1
+        let journal = std.u64.MAX
+        if members.len() >= WIDTH_TRACE_MIN {
+            // At most three recorded visits and deliveries per edge on
+            // average. A busier solve still supplies the usual weak proof.
+            let log = WidthJournal { limit: edges * 3 }
+            if move missed is .Some(answer) && !answer.history.is_empty() { log.project(graph, members, plan.slot, bits, answer, mut raw) }
+            journal = plan.journals.len()
+            plan.journals.push(move log)
+        }
+        plan.runs.push(WidthRun { members, journal })
     }
     plan.unchanged = ordered && count != 0 && count == plan.runs.len()
     plan
 }
 
 priv fn WidthPlan.save(move plan: WidthPlan, graph: WidthGraph, own: [u64], bits: [u64], mut cache: Reuse) {
-    if plan.unchanged { return }
+    let limit = std.num.min(bind.MAX_PACK_BYTES, cache.limit)
+    if plan.unchanged && cache.bytes.len() <= limit { return }
+    // Reserve the weak packet first (at most ten bytes per integer).
+    // A busy worklist may forfeit its journal, never another group's proof.
+    let weak = 10 + plan.runs.len() * 80
+    for run in plan.runs { weak += run.patch.len() * 30 }
+    let room = limit - std.num.min(limit, weak)
     let raw: Vec<u8> = []
     let proof: buf<u8> = std.buf.new()
     if !plan.runs.is_empty() { bind.Pack.pack(plan.runs.len(), mut raw.items) }
     for run in move plan.runs {
         let stamp = if run.stamp is .Some(saved) { saved } else {
             for step in mut run.patch { step.2 = bits[run.members[step.1]] }
-            graph.stamp(run.members, plan.slot, own, run.patch, mut proof)
+            graph.inputs(run.members, plan.slot, own, mut proof)
+            let size = proof.len()
+            bind.Pack.pack(run.patch, mut proof)
+            let result = lift.fingerprint(proof.view_of())
+            if run.journal != std.u64.MAX && plan.journals[run.journal].limit != 0 && size < room {
+                proof.truncate(size)
+                bind.Pack.pack(plan.journals[run.journal].trace, mut proof)
+                let end = proof.len()
+                bind.Pack.pack(run.patch, mut proof)
+                let seal = lift.fingerprint(proof.view_of())
+                proof.truncate(end)
+                bind.Pack.pack(seal, mut proof)
+                if proof.len() <= room { run.history = proof.view_of().to_vec() }
+            }
+            result
         }
+        if run.history.len() > room { run.history = [] }
+        room -= run.history.len()
         bind.Pack.pack(graph.links.keys_view()[run.members[0]], mut raw.items)
-        bind.Pack.pack(WidthAnswer { stamp, patch: move run.patch }, mut raw.items)
+        bind.Pack.pack(WidthAnswer { stamp, history: move run.history, patch: move run.patch }, mut raw.items)
     }
-    if raw.len() > bind.MAX_PACK_BYTES { raw = [] }
+    if raw.len() > limit { raw = [] }
     if raw != cache.bytes {
         cache.bytes = move raw
         cache.changed = true
@@ -261,6 +535,11 @@ priv fn WidthGraph.solve(graph: WidthGraph, mut needs: Map<Port, u64>, enabled: 
             plan.runs[group].next = at
             continue
         }
+        if group != std.u64.MAX && plan.runs[group].journal != std.u64.MAX {
+            let log = plan.runs[group].journal
+            plan.journals[log].solve(graph, mut plan.runs[group], plan.slot, own, mut bits, start, mut changed, mut cache)
+            continue
+        }
         work.push(start)
         while (try work.pop()).ok() is .Some(from) {
             let used = bits[from]
@@ -279,6 +558,72 @@ priv fn WidthGraph.solve(graph: WidthGraph, mut needs: Map<Port, u64>, enabled: 
     }
     for i in changed { needs.insert(ports[i], bits[i]) }
     if enabled { WidthPlan.save(move plan, graph, own, bits, mut cache) }
+}
+
+test "directed width replay withdraws cyclic demand and merges masked branches in cold visit order" {
+    let root = port_of(1, 0)
+    let a = port_of(2, 0)
+    let b = port_of(3, 0)
+    let leaf = port_of(4, 0)
+    let other = port_of(5, 0)
+    let left = port_of(10, 0)
+    let right = port_of(30, 0)
+    let high: u64 = 1 << 48
+    let prior: Vec<u8> = []
+    for step in 0..13 {
+        let g = WidthGraph {}
+        if step == 7 { g.link(root, a, 2) }
+        g.link(root, left, 3)
+        g.link(root, a, if step == 3 { 0 } else { 1 })
+        g.link(root, right, 3)
+        if step == 7 { g.link(root, a, 1) }
+        g.link(a, b, std.u64.MAX)
+        g.link(b, a, std.u64.MAX)
+        g.link(b, leaf, std.u64.MAX)
+        for i in 0..9 {
+            g.link(port_of(10 + i, 0), port_of(11 + i, 0), std.u64.MAX)
+            g.link(port_of(30 + i, 0), port_of(31 + i, 0), std.u64.MAX)
+        }
+        // Alternative paths and a later activation of the root.
+        g.link(other, root, 2)
+        g.link(left, leaf, 2)
+        if step == 4 || step == 5 { g.link(right, a, 2) }
+        let needs: Map<Port, u64> = Map.new()
+        needs.insert(root, 1)
+        needs.insert(other, 2)
+        if step == 1 || step == 5 || (step >= 9 && step < 12) { needs.insert(a, high) }
+        let cold = needs.clone()
+        if step == 9 {
+            // This still decodes as a weak answer. The changed input
+            // requires an intact journal before we can use any part of it.
+            let prior_answers = width_answers(prior)
+            let .Some((_, old)) = prior_answers.remove(root) else { assert false; return }
+            let last = old.history.len() - 1
+            old.history[last] = old.history[last] ^ 1
+            prior.clear()
+            let damaged: Vec<(Port, WidthAnswer)> = [(root, move old)]
+            bind.Pack.pack(damaged, mut prior.items)
+        }
+        let ignored = Reuse {}
+        g.solve(mut cold, false, mut ignored)
+        let limit = if step == 10 { prior.len() - 1 } else { bind.MAX_PACK_BYTES }
+        let widths = Reuse { bytes: move prior, limit }
+        g.solve(mut needs, true, mut widths)
+        assert needs.keys_view().to_vec() == cold.keys_view().to_vec()
+        assert needs.values_view().to_vec() == cold.values_view().to_vec()
+        assert needs.contains(b) == (step != 3)
+        if step == 2 || step == 6 { assert needs.get_cloned(leaf) == .Some(3) }
+        if step > 0 && step <= 8 {
+            assert widths.computed == 1 && widths.reused == 0
+            assert widths.retained >= 16 && widths.visited > 0
+        } else {
+            assert widths.retained == 0 && widths.visited == 0
+            if step == 9 || step == 12 { assert widths.computed == 1 }
+            if step == 10 { assert widths.reused == 1 && widths.changed && widths.bytes.len() <= limit }
+            if step == 11 { assert widths.reused == 1 && !widths.changed }
+        }
+        prior = move widths.bytes
+    }
 }
 
 test "a cycle loses its last width witness without disturbing a separate chain" {
