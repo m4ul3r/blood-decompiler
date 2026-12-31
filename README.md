@@ -28,8 +28,14 @@ This is one Blood package rooted at `src/`. Start at [main.blood](src/main.blood
 
 ## Tests
 
-Run `blood check` and `blood test`. Unit tests sit beside the code in `*_tests.blood` files.
-[Command-level tests](src/integration/) exercise the CLI across subsystems.
+Run `blood check` and `blood test` for the full package. Unit tests sit beside the code in `*_tests.blood` files.
+
+`blood test src/main.blood` alone can miss [CLI integration tests](src/integration/) that exercise the CLI through test helpers. To include them in a targeted run, use:
+
+```sh
+blood test src/main.blood src/integration/
+```
+
 [Native fixtures](tests/fixtures/) are inputs to the [round-trip runner](tools/roundtrip.py), which compiles and executes both the original and the decompiled code. Use only trusted fixtures.
 
 See the [working notes](SCRATCH.md) for saved projects, the [detailed layout](SCRATCH.md#layout) and [additional checks](SCRATCH.md#checks).
