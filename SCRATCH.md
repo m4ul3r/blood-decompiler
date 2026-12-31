@@ -1076,6 +1076,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   functions that call each other in circles would convince each other. Storing one lane of a repeated
   constant explains the write even if the store now shows only the smaller constant. For reading, this
   does not leave a `double` result unless a caller needs it or a separate write reaches a return.
+  Widening lanes and then shifting out their high bits can discard all the gaps between byte loads.
+  At a loop callback, a packed integer value already read on the incoming edge and clobbered by
+  the callback itself does not by itself show that the callback needs a row of vector arguments.
 - Units for i386 begin with a pragma for the arithmetic of SSE, whatever the original used. What the x87 unit calculated is
   written as `long double`, and all other numbers have the precision of their type. With its defaults, `gcc -m32` would
   calculate those with 64 bits, and the last bits would differ. Clang ignores the pragma and needs `-msse2`.
@@ -1361,6 +1364,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   distinguish this from a scalar result, `unit` preserves both. An explicit, separate restore of `r1` for the
   return also shows the reader the upper half; leaving it untouched or popping it with the saved link
   does not. The latter can just undo the push that aligned the stack for the call.
+- On ARM64 a function can use its first argument only to return it. Where its caller discards that
+  result, leaving `x0` unchanged after a void call is not evidence that the earlier call returns a word.
+  For reading, keep the argument position but not that spurious use. A fresh write, a real earlier
+  result, a read in the callee or a caller that uses the return still counts.
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `src/lift/inference/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
@@ -1475,6 +1482,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   when the builder preserves the bytes and there is room for the terminator. An unrolled reader can
   also take a first group unconditionally, then take more groups according to a named argument.
   For reading, the count can explain why no group follows the first. It cannot erase an actual store.
+  At the first call in a fresh frame, a linker-declared string with no conversions can agree with
+  an untouched first stack word and a direct, unchanged format handoff. This says what the caller
+  supplied, not that the bytes are immutable. It does not apply in `unit`, after another call or
+  when a tail call can reuse the incoming stack.
 - Elsewhere, words on the stack while registers for integers are free belong to a `long double` or to a structure that is too large
   for registers. Such a structure has any number of words: an odd last one is passed along with a zero, and what
   `rep movs` copied there counts in pieces of any size (`Lifter.guess_arguments`).
