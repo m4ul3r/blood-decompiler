@@ -101,6 +101,10 @@ or computed across all rounds and how many bodies needed new type inputs. `roots
 not lifted functions. It shows how many came from unchanged groups, how many needed individual checks and
 whether the scheduler could reuse the order of waits. The surveys and reports reused in groups are part
 of the study count, not extra work. If it restored the previous analysis instead, it says so.
+`cached IR` counts reused study reports whose graphs were left packed. `opened` counts graphs installed
+for subsequent use. Temporary reads by parallel tasks are counted separately and can include the same
+graph more than once. `retired packed` counts final graphs skipped at printing, not intermediate reports
+that a later round replaced.
 An annotation or checkpoint can advance the revision without making the index stale.
 
 Examples of edits (use addresses and types appropriate to the selected image):
@@ -217,13 +221,21 @@ by a quarter of the study budget for one run.
 On a long chain of invalidations it keeps track of which callees still hold a caller back. A new call can
 change that order. The final pass checks every selected function on entry and after learning new callees;
 between rounds it rechecks unresolved functions and looks for changes to the contracts the others used.
+A checked study can supply its contract without reconstructing its SSA graph. The same full-body
+fingerprint applies either way. When a task needs a callee's graph it can open it privately; between
+waves a pass can open just the graphs it needs. Even a graph left packed is removed at its original
+place in the print batch, so later lookups see the same callees as in a fresh analysis.
 Each function's index rows likewise keep a record of the lookups made while describing and printing it.
 The type pass saves each body's own observations, including strings, tables and the uses of call results,
 with the body and the other inputs it read. It combines them in the current order, never starting with an old
 inferred type. A removed caller can thus withdraw the only evidence for a shared type. When two records
 don't fit, the retry leaves unrelated groups alone. Caller evidence is formatted only for descriptions
 that have to be made again.
-Demands on fixed text storage are saved separately, because they also depend on the current readers after those
+The index keeps observations about calls, memory effects, return bits and frame arguments under the
+complete body identity. Record accesses, argument masks and stack reach have additional read logs:
+new information about a different function can change them. The current callers, field connections,
+widths and extents are worked out anew. A missing observation needs the graph again.
+Demands on fixed text storage have their own proof, because they also depend on the current readers after those
 observations have been combined. A retained caller can need new text demands even when its own bytes are unchanged.
 A patch runs discovery on the patched image. The analysis watches the file pages it reads, including reads outside
 the function, and the names, extents and callers it looks up. A boundary or a name with special meaning, such as
@@ -1585,7 +1597,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   note, if the function saves a register right below it (`word_before` in `tests/by_value.c`).
 - On 32-bit machines, `table[k - 1000]` without any test of `k` counts in a unit from what is 4,000 bytes in front of the table. If
   that is another variable, there is no note.
-- A project refresh can reuse admission decisions and the wait order, but still needs to validate studies
-  and apply their results in order. Type propagation and parts of record inference still run across functions.
+- A project refresh can skip decoding the IR of unchanged studies, but still reads the study packs,
+  validates inputs and applies results in order. Type and record propagation still cross functions.
+  ARM32 aggregate inference reads the calls and register pairs of every final body.
   An edit can have a wide effect: a prototype for `lua_gettop` can change a field in a record shared
   by most of Lua, requiring hundreds of new descriptions.

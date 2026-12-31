@@ -2,7 +2,7 @@
 /// of a register than the source language promises, so never change the lift.
 namespace emit
 
-@derive(Copy)
+@derive(Copy, bind.Pack)
 pub struct NarrowResult {
     pub bits: u8
     /// A masked integer or an ambiguous partial write needs a matching reader.
@@ -74,53 +74,120 @@ priv fn narrow_candidate(f: ir.Func, is_x86: bool) -> Option<NarrowResult> {
     .Some(NarrowResult { bits: width, needs_reader: true })
 }
 
-/// `return other()` alone doesn't mean the caller read every bit. Transfer
-/// demand across such edges, keeping full width at unknown entry points.
-priv fn forwarders(w: lift.World) -> Map<u64, Vec<u64>> {
-    let edges: Map<u64, Vec<u64>> = Map.new()
-    w.finished.for_each { addr, done =>
-        if !w.has_callers(addr) || done.signature.pair || done.signature.place != 0 || !type_of_kind(done.signature.result, w.convention.word).is_integer() { return }
-        let f: view ir.Func = done.lifted.f
-        if f.calls.is_empty() { return }
-        for block in f.blocks {
-            let .Return { value, .. } = block.end else { continue }
-            if f.forwarded_call(value) is .Some(to) { edges.push_entry(addr, to) }
-        }
+/// Only observations local to the finished graph. In particular, the same
+/// wrapper can gain or lose its last known caller without changing its IR.
+@derive(bind.Pack)
+pub struct BodyInputs {
+    frame_args: Vec<(u64, u64)>
+    returns_call: Option<(u32, u64)>
+    candidate: Option<NarrowResult>
+    forwarded: Vec<u64>
+    full: Vec<(u64, u64)>
+    local: Vec<(u64, u64)>
+}
+
+priv fn return_candidate(w: lift.World, f: ir.Func) -> Option<NarrowResult> {
+    narrow_candidate(f, w.image.machine == .X86 || w.image.machine == .I386)
+}
+
+priv fn forwarded_targets(f: ir.Func) -> Vec<u64> {
+    let targets: Vec<u64> = []
+    if f.calls.is_empty() { return targets }
+    for block in f.blocks {
+        let .Return { value, .. } = block.end else { continue }
+        if f.forwarded_call(value) is .Some(to) { targets.push(to) }
     }
-    edges
+    targets
+}
+
+/// On the uncached path, demand is only needed if the body calls a current
+/// candidate or forwarder. A reusable observation must include any target.
+priv fn call_demands(f: ir.Func, include_forwarded: bool, wanted: |u64| -> bool, record: |u64, u64| -> ()) {
+    let bits: Vec<u64> = []
+    for call in f.calls {
+        let .Direct(to) = call.callee else { continue }
+        if call.node == ir.NONE || !wanted(to) { continue }
+        if bits.is_empty() { bits = ir.demanded(f, [], include_forwarded) }
+        let used = bits[f.resolve(call.node)]
+        if used != 0 { record(to, used) }
+    }
+}
+
+pub fn body_inputs(w: lift.World, done: lift.Finished) -> BodyInputs {
+    let f: view ir.Func = done.lifted.f
+    let candidate = return_candidate(w, f)
+    let forwarded = forwarded_targets(f)
+    let full: Vec<(u64, u64)> = []
+    let local: Vec<(u64, u64)> = []
+    call_demands(f, true, { _ => true }, { to, used => full.push((to, used)) })
+    if !forwarded.is_empty() {
+        call_demands(f, false, { _ => true }, { to, used => local.push((to, used)) })
+    }
+    BodyInputs { candidate, forwarded, full, local, frame_args: frame_arguments(f), returns_call: returned_call(f) }
+}
+
+pub fn narrow_results(w: lift.World) -> Map<u64, Type> { narrow_using(w, .None) }
+
+/// `facts` has a validated entry for every current body. Its iteration order
+/// is immaterial: decisions always follow the current finished order.
+priv fn narrow_from(w: lift.World, facts: Map<u64, BodyInputs>) -> Map<u64, Type> {
+    narrow_using(w, .Some(facts))
+}
+
+priv fn add_demand(mut uses: Map<u64, u64>, to: u64, used: u64) {
+    let all = (uses.get_cloned(to) ?? 0) | used
+    uses.insert(to, all)
 }
 
 /// Local uses include stores and passed-on arguments. A cycle of wrappers
 /// cannot invent a reader; propagate only bits actually observed somewhere.
-pub fn narrow_results(w: lift.World) -> Map<u64, Type> {
+priv fn narrow_using(w: lift.World, facts: Option<view Map<u64, BodyInputs>>) -> Map<u64, Type> {
     let choices: Map<u64, NarrowResult> = Map.new()
-    w.finished.for_each { addr, done =>
+    w.each_metadata { addr, done =>
         let s: view abi.Signature = done.signature
-        if !s.pair && s.place == 0 && s.real == .Void && !s.four && type_of_kind(s.result, w.convention.word).is_integer() && narrow_candidate(done.lifted.f, w.image.machine == .X86 || w.image.machine == .I386) is .Some(r) && r.bits < s.result.bits() && w.label(addr) != "main" {
-            choices.insert(addr, r)
-        }
+        if s.pair || s.place != 0 || s.real != .Void || s.four || !type_of_kind(s.result, w.convention.word).is_integer() { return }
+        let candidate = if facts is .Some(saved) {
+            let .Some(inputs) = saved.get_view(addr) else { return }
+            inputs.candidate
+        } else { return_candidate(w, done.lifted.f) }
+        if candidate is .Some(r) && r.bits < s.result.bits() && w.label(addr) != "main" { choices.insert(addr, r) }
     }
     let out: Map<u64, Type> = Map.new()
     if choices.len() == 0 { return out }
-    let edges = forwarders(w)
+    // Only known callers pass on demand rather than reading the whole
+    // result. Index their targets in the saved inputs or in the fresh lists.
+    let edges: Map<u64, u64> = Map.new()
+    let fresh: Vec<Vec<u64>> = []
+    w.each_metadata { addr, done =>
+        if !w.has_callers(addr) || done.signature.pair || done.signature.place != 0 || !type_of_kind(done.signature.result, w.convention.word).is_integer() { return }
+        if facts is .Some(saved) {
+            let .Some(at) = saved.index_of_opt(addr) else { return }
+            if !saved.values_view()[at].forwarded.is_empty() { edges.insert(addr, at) }
+        } else {
+            let targets = forwarded_targets(done.lifted.f)
+            if !targets.is_empty() {
+                edges.insert(addr, fresh.len())
+                fresh.push(move targets)
+            }
+        }
+    }
     let uses: Map<u64, u64> = Map.new()
-    w.finished.for_each { addr, done =>
-        let f: view ir.Func = done.lifted.f
-        let wanted: Vec<u64> = []
-        for call in f.calls {
-            let .Direct(to) = call.callee else { continue }
-            if call.node == ir.NONE || (!choices.contains(to) && !edges.contains(to)) { continue }
-            if wanted.len() == 0 { wanted = ir.demanded(f, [], !edges.contains(addr)) }
-            let used = wanted[f.resolve(call.node)]
-            if used == 0 { continue }
-            let all = (uses.get_cloned(to) ?? 0) | used
-            uses.insert(to, all)
+    w.each_metadata { addr, done =>
+        if facts is .Some(saved) {
+            let .Some(inputs) = saved.get_view(addr) else { return }
+            let demands: view Vec<(u64, u64)> = if edges.contains(addr) { inputs.local } else { inputs.full }
+            for (to, used) in demands {
+                if choices.contains(to) || edges.contains(to) { add_demand(mut uses, to, used) }
+            }
+        } else if !done.lifted.f.calls.is_empty() {
+            call_demands(done.lifted.f, !edges.contains(addr), { to => choices.contains(to) || edges.contains(to) }, { to, used => add_demand(mut uses, to, used) })
         }
     }
     let work = [addr for addr in edges.keys_view() if uses.contains(addr)]
     while (try work.pop()).ok() is .Some(addr) {
         let bits = uses.get_cloned(addr) ?? 0
-        let .Some(targets) = edges.get_view(addr) else { continue }
+        let .Some(at) = edges.get_cloned(addr) else { continue }
+        let targets: view Vec<u64> = if facts is .Some(saved) { saved.values_view()[at].forwarded } else { fresh[at] }
         for to in targets.view_of() {
             let was = uses.get_cloned(to) ?? 0
             if (was | bits) == was { continue }
