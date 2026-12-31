@@ -11,6 +11,9 @@ pub struct Finished {
     /// A retained frame owns the compact IR past the lifetime of its pack.
     /// Until it is opened, only the metadata in `lifted` may be used.
     priv encoded: Vec<u8> = []
+    /// Live direct calls and their unchanged incoming words. Replay needs
+    /// these edges, not a previous caller's conclusions about them.
+    priv forwarded_words: Vec<(u64, u64)> = []
     pub signature: abi.Signature
     pub basis: Basis
     /// Incoming precision at the time of the lift, also checked when
@@ -94,8 +97,8 @@ priv enum Note {
     Words { to: u64, count: u64 }
     /// The same if it is no jump, and also if there is none.
     CalledWith { to: u64, count: u64 }
-    /// It has something in the first `count` argument registers.
-    Given { to: u64, count: u64 }
+    /// It has something in the first `count` argument registers. See `World.prepared_words` for the mask.
+    Given { to: u64, count: u64, prepared: u64 }
     /// It has something in these registers outside of the convention, a bit for each.
     Handed { to: u64, registers: u32 }
     /// The same for the registers for numbers.
@@ -334,6 +337,16 @@ priv fn World.finalize(w: World, addr: u64, move lifted: Lifted, keep_result: bo
     Finished { lifted, signature, pair_offer, basis: w.basis(addr, is_doubtful), singles: supplied_singles(w, addr), place_callees, undecided, hands_on: handed_results(lifted.f), reads_first: w.reads_first(lifted.f), needs_number: w.needs_number(lifted) }
 }
 
+/// Keep the forwarding edges of live calls with the compacted result.
+/// Learning can resume after a final lift, even with the graph packed.
+priv fn Finished.compact(mut done: Finished, mode: OutputMode) {
+    done.lifted.f.compact()
+    if mode.is_exact() { return }
+    for c in done.lifted.f.calls {
+        if c.node != ir.NONE && c.kept_words != 0 && c.callee is .Direct(to) { done.forwarded_words.push((to, c.kept_words)) }
+    }
+}
+
 /// Lifts `f` with everything that is known by now, and with the result that callers have been told about.
 pub fn World.lift_once_more(w: World, f: elf.Function) -> (Jumps, Result<Finished, Vec<u64>>) {
     let j = w.jumps.get_cloned(f.addr) ?? Jumps.new()
@@ -343,7 +356,7 @@ pub fn World.lift_once_more(w: World, f: elf.Function) -> (Jumps, Result<Finishe
             let lifted = done
             w.settle_registers(mut lifted)
             let last = w.finalize(f.addr, move lifted, true)
-            last.lifted.f.compact()
+            last.compact(w.mode)
             (j, .Ok(last))
         }
     }
@@ -739,7 +752,7 @@ pub fn World.study(w: World, addr: u64, cache_body: bool = false) -> Report {
     for (to, passed) in done.lifted.passed_flags { notes.push(.Flags { to, passed }) }
     w.note_written(done.lifted.f, mut notes)
     let takes_flags = takes_flags(done.lifted.f)
-    done.lifted.f.compact()
+    done.compact(w.mode)
     // The direct list belongs to the survey, not to the finished body. Once
     // separated, the body that apply publishes no longer needs to change.
     let direct = std.mem.take(mut done.lifted.survey.callees)
@@ -1288,10 +1301,15 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
             // What this shows has changed for those that jump there. See `Lifter.hidden_words`.
             if w.scheduler.jumpers.get_view(to) is .Some(others) { for other in others.view_of() { w.mark_stale(other) } }
         }
-        .Given { to, count } => {
-            if count <= (w.given.get_cloned(to) ?? 0) { return }
-            w.given.insert(to, count)
-            if w.starved.contains(to) || (w.mode.is_exact() && count > 1 && w.finished.get_view(to) is .Some(last) && !last.signature.pair && w.changes_part(last.lifted.f)) { w.mark_stale(to) }
+        .Given { to, count, prepared } => {
+            let longer = count > (w.given.get_cloned(to) ?? 0)
+            let previous = w.prepared_words.get_cloned(to) ?? 0
+            let fresh = prepared & ~previous != 0
+            if !longer && !fresh { return }
+            if longer { w.given.insert(to, count) }
+            if fresh { w.prepared_words.insert(to, previous | prepared) }
+            if (longer || w.mode.is_exact()) && (w.starved.contains(to) || (w.mode.is_exact() && fresh && w.scheduler.running.contains(to)))
+                || (longer && w.mode.is_exact() && count > 1 && w.finished.get_view(to) is .Some(last) && !last.signature.pair && w.changes_part(last.lifted.f)) { w.mark_stale(to) }
         }
         .Handed { to, registers } => {
             let known = w.handed.get_cloned(to) ?? 0
@@ -1918,8 +1936,8 @@ priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec
     let is_called = w.scheduler.witnesses.contains(addr) && w.may_be_called(addr)
     let f: view ir.Func = lifted.f
     let supplied = w.given.get_cloned(addr) ?? 0
-    let own = supplied
-    if lifted.used > own { own = lifted.used }
+    let incoming = w.prepared_words.get_cloned(addr) ?? 0
+    let own = std.num.max(supplied, lifted.used)
     let live = f.live()
     let users = f.users(live)
     let numbers_used = number_uses(f, live)
@@ -1936,6 +1954,8 @@ priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec
     let is_starved_of_numbers = lifted.drops_numbers
     let held: Map<u64, (Held, Held, Held)> = Map.new()
     for c in f.calls {
+        // Even a target loaded locally can stand before an incoming word.
+        if w.mode.is_exact() && c.callee is .Pointer(_) && c.target_word != ir.NONE && c.kept_words != 0 { is_starved = true }
         let .Direct(to) = c.callee else { continue }
         if c.words > 0 { notes.push(.Words { to, count: c.words }) }
         if c.has_words is .Some(_) { notes.push(.CalledWith { to, count: c.words }) }
@@ -1963,12 +1983,11 @@ priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec
             // What a witness was called with itself is only known if nothing in the file calls it.
             if n.op == .Call || n.op == .CallExtra || (n.op == .Input && is_called) { notes.push(.Left { to, count: k }); break }
         }
-        if shown > 0 { notes.push(.Given { to, count: shown }) }
         let passed_floats = std.num.min(c.passed_floats, named)
         if passed_floats > own_numbers { is_starved_of_numbers = true }
         let passed: u64 = 0
         // Nobody shows what a function without known callers is given, as in `trim_guesses`.
-        let is_likely = w.mode.is_exact() && passed_floats > own_numbers && !w.has_callers(addr) && uses_number_of(f, numbers_used, c.node)
+        let is_likely = w.mode.is_exact() && passed_floats > own_numbers && !w.has_callers(addr) && uses_number_of(f, numbers_used, c.node) && !w.is_main(addr)
         while passed < (if is_likely { passed_floats } else { std.num.min(passed_floats, own_numbers) }) && is_only_for(f, users, numbers_given.get_cloned(XMM_LOW.to_u64() + passed) ?? ir.NONE, c.node) { passed += 1 }
         let numbers = std.num.max(c.written_floats, passed)
         // The result of the last call is for this one if nothing else uses it.
@@ -1989,13 +2008,35 @@ priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec
             whole = ir.mask(present.to_u8()).to_u32() & ~c.small_floats
         }
         if numbers > 0 || whole != 0 { notes.push(.GivenNumbers { to, count: numbers, whole, singles: c.single_floats }) }
-        if !c.held_words.is_empty() {
-            let words = w.held_in(f, c.held_words, true)
-            let numbers = w.held_in(f, c.held_numbers, false)
+        // Unlike `written`, the evidence for a particular callback slot
+        // includes predecessor writes. It is not a longer direct prototype.
+        let prepared = (c.made | c.tested_words) & ~c.keeps
+        if w.mode.is_exact() && !c.held_words.is_empty() {
+            let (words, placed) = w.held_in(f, c.held_words, true, prepared)
+            prepared = placed | (words.own & incoming)
+            if words.own & ~incoming != 0 { is_starved = true }
+            for k in shown..words.count {
+                if (words.own >> k) & 1 == 0 { continue }
+                if k >= supplied { is_starved = true; break }
+                shown = k + 1
+            }
+            let (numbers, _) = w.held_in(f, c.held_numbers, false)
             let certain = w.certain_in(f, users, numbers_used, c, numbers)
             if held.get_cloned(to) is .Some((a, b, d)) { words = words.both(a); numbers = numbers.both(b); certain = certain.both(d) }
             held.insert(to, (words, numbers, certain))
+        } else if !w.mode.is_exact() && hands_on_held(w.convention) {
+            // Propagate these after inference. A diagnostic must not turn a register
+            // pushed for alignment into a stack argument by requesting another lift.
+            prepared &= ~c.kept_words
+            let values = words_for_notes(c)
+            let high = w.convention.high.to_u64()
+            if !values.is_empty() && w.convention.int_index(high) is .Some(k) && contents(w, f, values[k], high, true).high {
+                prepared |= 1u64 << k
+            }
+        } else {
+            prepared = 0
         }
+        if shown > 0 || prepared != 0 { notes.push(.Given { to, count: shown, prepared }) }
         // An import has no body to study. Remember what its callers actually pass,
         // not the untouched halves left in all the other argument registers.
         if w.convention.extended == 128 && c.certain_floats > 0 && lifted.imports.contains(to) {
@@ -2532,6 +2573,42 @@ pub fn World.may_report(w: World, f: ir.Func, c: ir.Call) -> bool {
 priv fn World.ends_elsewhere(w: World, f: ir.Func, b: u64) -> Option<u64> {
     let count = f.blocks[b].stmts.len()
     if count > 0 && f.blocks[b].stmts[count - 1] is .Call(id) && f.calls[f.node(id).imm].callee is .Direct(to) && cfg.never_returns(w.image, w.stops, to) { .Some(to) } else { .None }
+}
+
+/// A call's word is still there on different ways to a return, or a calculation has carried it across a branch.
+/// A single comparison of a load before a failure jump can just be a check, with no result at all.
+priv fn World.keeps_call_word(w: World, f: ir.Func) -> bool {
+    let reachable = f.reachable()
+    for k in 0..f.blocks.len() {
+        let b: view ir.Block = f.blocks[k]
+        if !reachable[k] || b.preds.is_empty() { continue }
+        let .Return { value, .. } = b.end else { continue }
+        if value == ir.NONE { continue }
+        let word = f.bare(value)
+        let n = f.nodes[word]
+        if n.op != .Call || b.stmts.contains(.Call(word)) { continue }
+        let .Direct(to) = f.calls[n.imm].callee else { continue }
+        let .Some(s) = w.signature(to) else { continue }
+        if s.result == .Void || s.result.is_float() || s.pair || cfg.never_returns(w.image, w.stops, to) { continue }
+        if b.preds.len() > 1 || w.only_calculates(to) { return true }
+    }
+    false
+}
+
+/// A proven terminal call has effects but no outgoing result registers. In a unit this always wins.
+/// For reading, keep the source-level `return error(...)` convention of `dead_returns` unless
+/// doing so could erase a word carried to a normal return or give its type to the failing call.
+pub fn World.stop_tails(w: World, mut f: ir.Func) {
+    if f.calls.is_empty() { return }
+    let stop = w.mode.is_exact()
+    for b in 0..f.blocks.len() {
+        if !(f.blocks[b].end is .Return) || w.ends_elsewhere(f, b).is_none() { continue }
+        if !stop {
+            if !w.keeps_call_word(f) { return }
+            stop = true
+        }
+        f.blocks[b].end = .Stop
+    }
 }
 
 /// The returns of `f` that are jumps to a function that never returns, and that function. What it would return shows nothing

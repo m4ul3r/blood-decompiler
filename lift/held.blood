@@ -48,10 +48,12 @@ pub fn Holdings.limit(h: Holdings, callers: watch.Map<u64, Vec<u64>>, addr: u64,
 ///
 /// What a caller has only been given itself counts as far as its own callers have it. Functions that call each other in a circle
 /// are no reason for more, nor for less: whoever calls them from outside decides.
-pub fn Holdings.update(mut h: Holdings, callers: watch.Map<u64, Vec<u64>>, opened: watch.Set<u64>, most: u64) -> Vec<u64> {
+/// `entry` bounds inherited registers at startup, not arguments made by the program itself.
+pub fn Holdings.update(mut h: Holdings, callers: watch.Map<u64, Vec<u64>>, opened: watch.Set<u64>, most: u64, entry: Option<(u64, u64)> = .None) -> Vec<u64> {
     let limits: Map<u64, u64> = Map.new()
     let called = h.by_callee.keys()
     for to in called { limits.insert(to, most) }
+    if entry is .Some((addr, count)) && !callers.contains(addr) { limits.insert(addr, count) }
     loop {
         let is_done = true
         for to in called {
@@ -88,8 +90,8 @@ priv fn Holdings.from_callers(h: Holdings, callers: watch.Map<u64, Vec<u64>>, ad
     for from in known.view_of() {
         let .Some(held) = by_caller.get_cloned(from) else { return 0 }
         count = std.num.min(count, held.count)
-        if held.own == 0 || (!callers.contains(from) && !h.is_certain) { continue }
-        let given = if callers.contains(from) { limits.get_cloned(from) ?? 0 } else { 0 }
+        if held.own == 0 { continue }
+        let given = limits.get_cloned(from) ?? (if h.is_certain || callers.contains(from) { 0 } else { most })
         for k in given..count { if (held.own >> k) & 1 != 0 { count = k; break } }
     }
     count
@@ -115,29 +117,75 @@ priv fn Holdings.put_by_callers(h: Holdings) -> Map<u64, u64> {
     out
 }
 
-/// In how many of the registers for words or for numbers, whose contents are `values` at some call, there is something on every way,
-/// not just what a call left there.
-pub fn World.held_in(w: World, f: ir.Func, values: Vec<u32>, are_words: bool) -> Held {
+/// A prototyped integer return on ARM32 is one 64-bit call, not two result
+/// nodes. Its upper half is just as much a write to r1 as a known pair's.
+priv fn upper_integer(w: World, f: ir.Func, n: ir.Node) -> bool {
+    if w.convention.style != .Aapcs32 || !f.is_const(n.b, 32) { return false }
+    let whole = f.node(n.a)
+    whole.op == .Call && whole.bits == 64 && f.calls[whole.imm].callee is .Direct(to)
+        && w.signature(to) is .Some(s) && (s.result is .Long | .Ulong)
+}
+
+/// The prefix bound needs a value on every path. A single path supplying a
+/// high result suffices to keep that word for a callback on that path.
+@derive(Copy)
+priv struct Contents {
+    present: bool = true
+    own: bool = false
+    high: bool = false
+    /// At least one path supplies a value other than an incoming or returned word.
+    other: bool = false
+}
+
+priv fn contents(w: World, f: ir.Func, value: u32, register: u64, are_words: bool) -> Contents {
+    let out = Contents {}
+    let work: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    let at = f.bare(value)
+    loop {
+        let n = f.nodes[at]
+        match n.op {
+            .Phi => if seen.insert(at) { for a in f.phis[n.imm].args { work.push(a) } }
+            .Undef => out.present = false
+            .CallExtra if are_words && is_second_word(n) => {
+                if w.returns_pair(f, n) { out.high = true }
+                else {
+                    out.present = false
+                    // For reading, an independent high write only warrants an omission note.
+                    if !w.mode.is_exact() && f.calls[n.call_index()].callee is .Direct(source)
+                        && !w.declared.contains(source) && !w.late_pairs.contains(source)
+                        && w.metadata(source) is .Some(last) && last.lifted.leaves.has(SECOND_WORD) { out.high = true }
+                }
+            }
+            .CallExtra if !w.is_float_result(f, n) => out.present = false
+            .Shr if are_words && upper_integer(w, f, n) => out.high = true
+            .Input if n.imm == register => out.own = true
+            _ => out.other = true
+        }
+        let .Some(next) = (try work.pop()).ok() else { break }
+        at = f.bare(next)
+    }
+    out
+}
+
+/// Only the common prefix is available for guesses. Track incoming words
+/// and writes reaching the call separately, even past a gap on another path.
+/// A returned pair supplies its high word without an explicit write.
+pub fn World.held_in(w: World, f: ir.Func, values: Vec<u32>, are_words: bool, written: u64 = 0) -> (Held, u64) {
     let held = Held { count: 0, own: 0 }
+    let prepared: u64 = 0
     for k in 0..values.len() {
         let register = if are_words { w.convention.ints[k] } else { XMM_LOW + k.to_u32() }
-        let work: Vec<u32> = [values[k]]
-        let seen: Set<u32> = Set.new()
-        while (try work.pop()).ok() is .Some(raw) {
-            let at = f.bare(raw)
-            if !seen.insert(at) { continue }
-            let n = f.nodes[at]
-            match n.op {
-                .Phi => for a in f.phis[n.imm].args { work.push(a) }
-                .Undef => return held
-                .CallExtra if !w.is_float_result(f, n) => return held
-                .Input if n.imm == register.to_u64() => held.own |= 1 << k
-                _ => ()
-            }
+        let here = contents(w, f, values[k], register.to_u64(), are_words)
+        if here.high || (here.other && (written >> k) & 1 != 0) { prepared |= 1 << k }
+        if here.own { held.own |= 1 << k }
+        if !here.present || held.count != k {
+            if !are_words { break }
+            continue
         }
-        held.count = k + 1
+        held.count += 1
     }
-    held
+    (held, prepared)
 }
 
 /// Whether the function itself has put `value` in `register` on every way there: a call has not just left it, and it is not still what

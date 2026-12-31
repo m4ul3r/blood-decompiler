@@ -94,3 +94,26 @@ KEEP i64 after_fail(i64 a, i64 b) {
     if (a == 0x2345678 && b == a) fail(a);
     return (a ^ b) + 9;
 }
+
+// The failure path can be a tail jump. The normal paths keep the result even though they test it.
+volatile int32_t never_set;
+KEEP int32_t gives_up(int32_t code) { for (;;) { if (never_set == code) abort(); } }
+KEEP int32_t third(int32_t a) { return a / 3; }
+//@ i32 checked_third i32
+KEEP int32_t checked_third(int32_t a) {
+    int32_t r = third(a);
+    if (r < 0 && never_set) return gives_up(a);
+    return r;
+}
+
+//@only arm32
+#ifdef __arm__
+// Unlike checked_third, this caller really needs the original upper half in r1.
+KEEP uint64_t give_up_pair(int32_t code) { return gives_up(code); }
+//@ u64 checked_half u64
+KEEP uint64_t checked_half(uint64_t a) {
+    int32_t r = third((int32_t)a);
+    if (r < 0 && never_set) return give_up_pair((int32_t)a);
+    return (a & (UINT64_MAX << 32)) | (uint32_t)r;
+}
+#endif
