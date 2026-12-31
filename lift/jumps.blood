@@ -10,6 +10,8 @@ pub struct Jumps {
     pub pointer_tails: Set<u64>
     /// Jumps that go to one of several known addresses, rather than through a table.
     pub label_jumps: Set<u64>
+    /// Proofs that depend on the stores in every newly discovered arm.
+    priv frame_jumps: Set<u64> = Set.new()
     /// The index of the first entry that was read from each jump's table.
     pub first_cases: Map<u64, u64>
     /// How often each jump table was read differently than before.
@@ -734,6 +736,92 @@ priv fn World.labels_of(w: World, f: ir.Func, target: u32, entry: u64) -> Vec<u6
     }
     out.sort()
     out
+}
+
+/// Only accept a masked word index relative to a single, fixed frame offset.
+priv fn ir.Func.frame_fetch(f: ir.Func, id: u32) -> Option<ir.Place> {
+    let n = f.node(id)
+    if n.op != .Load || n.bits != f.word { return .None }
+    let addr = f.node(n.a)
+    if addr.op != .Add || addr.bits != f.word { return .None }
+    let base = f.node(addr.a)
+    let step = f.node(addr.b)
+    if step.op == .Frame { base = f.node(addr.b); step = f.node(addr.a) }
+    let bytes = f.word.to_u64() / 8
+    if base.op != .Frame || step.op != .Mul || !f.is_const(step.b, bytes) { return .None }
+    // The masked index only adds to the base. Incoming stack arguments
+    // cannot select locals, but an oversized mask starting in locals can.
+    if base.imm.to_i64() >= 0 { return .None }
+    let key = f.node(step.a)
+    if key.op == .Zext { key = f.node(key.a) }
+    if key.op != .And { return .None }
+    let mask = f.as_const(key.b)?
+    if mask < 1 || mask > 255 || (mask + 1) & mask != 0 { return .None }
+    .Some(ir.Place { base: .Frame, offset: base.imm.to_i64(), size: (mask + 1) * bytes })
+}
+
+priv fn ir.Func.may_fetch_labels(f: ir.Func, target: u32) -> bool {
+    let n = f.node(target)
+    if n.op != .Phi { return f.frame_fetch(target).is_some() }
+    for arg in f.phis[n.imm].args { if f.frame_fetch(arg).is_some() { return true } }
+    false
+}
+
+/// A shared branch can receive a different fetch on each incoming edge.
+/// Keep the actual fetched address as the switch value. Require a single
+/// unconditional definition of each slot before any such fetch.
+priv fn World.frame_labels(w: World, f: ir.Func, g: cfg.Graph, spans: Vec<Span>, target: u32) -> Vec<u64> {
+    let n = f.node(target)
+    let first = if n.op == .Phi && !f.phis[n.imm].args.is_empty() { f.phis[n.imm].args[0] } else { target }
+    let .Some(row) = f.frame_fetch(first) else { return [] }
+    if !row.is_below() || row.offset % w.convention.bytes().to_i64() != 0 { return [] }
+    let fetches: Set<u32> = Set.new()
+    if n.op == .Phi {
+        for arg in f.phis[n.imm].args {
+            if f.frame_fetch(arg) != .Some(row) { return [] }
+            fetches.insert(f.resolve(arg))
+        }
+    } else { fetches.insert(target) }
+    let .Jump(entry) = f.blocks[0].end else { return [] }
+    if f.blocks[entry].preds.len() != 1 || f.blocks[entry].preds[0] != 0 { return [] }
+    if !f.consumed.is_empty() || !f.overwritten.is_empty() { return [] }
+    let width = w.convention.bytes()
+    let missing = row.size / width
+    let slots: Vec<u64> = Vec.filled(missing, NO_CODE)
+    for b in 0..f.blocks.len() {
+        for stmt in f.blocks[b].stmts {
+            match stmt {
+                .Asm(_) | .Call(_) => return []
+                .Load(id) => if fetches.remove(f.resolve(id)) && b == entry.to_u64() && missing != 0 { return [] }
+                .Store { addr, value } => {
+                    let v = f.node(value)
+                    let dest = f.place(addr, v.bits)
+                    if dest.base != .Frame { return [] }
+                    if f.overlap(dest, row) == .Apart { continue }
+                    if b != entry.to_u64() || v.bits != f.word || dest.offset % width.to_i64() != 0 { return [] }
+                    if dest.offset < row.offset || dest.offset >= row.offset + row.size.to_i64() { return [] }
+                    let slot = (dest.offset - row.offset).to_u64() / width
+                    if slots[slot] != NO_CODE { return [] }
+                    let label = match v.op {
+                        .Load if f.node(v.a).op == .Address => w.read_only(f.node(v.a).imm, f.word) ?? NO_CODE
+                        // A non-relocated word can already have folded to a constant.
+                        .Address | .Const => v.imm
+                        _ => return []
+                    }
+                    if label == NO_CODE || label == g.entry || !same_function(w, g.entry, label) || !w.starts_insn(label) || splits_insn(g, spans, label) { return [] }
+                    slots[slot] = label
+                    missing -= 1
+                }
+            }
+        }
+    }
+    if missing != 0 || !fetches.is_empty() { return [] }
+    slots.sort()
+    let labels: Vec<u64> = []
+    for label in slots {
+        if labels.is_empty() || labels[labels.len() - 1] != label { labels.push(label) }
+    }
+    if labels.len() < 2 { [] } else { labels }
 }
 
 /// Stands for the target of a case that cannot occur.
@@ -2183,6 +2271,18 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
         let first_case = Option<u64>.None
         let short = false
         let labels = false
+        if j.frame_jumps.contains(jump) {
+            if !known.is_empty() && w.frame_labels(f, g, spans, target) == known { continue }
+            // Losing the edge can hide a conflicting store. Never retry
+            // this jump with the smaller graph or retain a guessed table.
+            j.frame_jumps.remove(jump)
+            j.hints.tables.remove(jump)
+            j.use_single(jump, .None, false, false)
+            j.lost_jumps.insert(jump)
+            learned = true
+            is_misled = true
+            continue
+        }
         if several.get_view(b) is .Some(found) && w.read_several(f, g, spans, from, all, found.0, found.1, known, mut j) is .Some(is_new) {
             if is_new {
                 learned = true
@@ -2249,6 +2349,10 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
             if w.image.is_code(to) && w.image.function_at(to) is .Some(owner) && owner.addr != to { targets.push(to) }
         } else {
             targets = w.labels_of(f, target, g.entry)
+            if targets.is_empty() && known.is_empty() && !several.contains(b) {
+                targets = w.frame_labels(f, g, spans, target)
+                if !targets.is_empty() { j.frame_jumps.insert(jump) }
+            }
             labels = !targets.is_empty()
         }
         if targets.len() > 0 || known.len() > 0 {
@@ -2283,6 +2387,9 @@ pub fn World.resolve_jumps(w: World, l: Lifter, g: cfg.Graph, mut j: Jumps) -> b
             continue
         } else if several.get_view(b) is .Some(found) && w.holds_labels(g, found.0) {
             // Another way has no table that was found. A call would go to the labels as if they were functions.
+            continue
+        } else if f.may_fetch_labels(target) {
+            // A failed proof of a local dispatch is not proof of a tail call.
             continue
         } else if at_entry_depth(f, g, w, b) {
             if from.code is .Arm32(xs) && !xs.is_empty() && xs[xs.len() - 1].class == .TableBranch { continue }
