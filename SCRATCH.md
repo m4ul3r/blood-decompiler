@@ -658,17 +658,19 @@ proves correct behavior. For timing and peak memory, run one input per process.
   is first updated after a jump. A test alone does not show that a word was prepared.
   Testing one copy of a target can guard all prepared copies, even those after the transfer
   register. An incoming address can also be an argument when a separate register fills the
-  row up to the copy, even with that same address. On the payload-only arm of a word-only callback, the selector and repeated
-  bounds on the cursor do not establish more arguments. An independently guarded register
-  still counts, even if it holds the same value as the cursor. A first double can still be
-  for the callback when the code stores it as well. Beyond a clobbered slot, wait for number
-  selection to distinguish a later double from a scratch store. An input restored across a
-  call can follow the resulting argument prefix, but cannot by itself fill an earlier gap.
+  row up to the copy, even with that same address. On the payload-only arm of a word-only
+  callback, the selector and repeated bounds on the cursor do not establish more arguments.
+  An independently guarded register still counts, even if it holds the same value as the
+  cursor. A first double can still be for the callback when the code stores it as well.
+  Neither untouched nor clobbered earlier registers establish that a later scratch store
+  is an argument. An input restored across a call can follow the resulting argument prefix
+  even when read in the callback block, but cannot by itself fill an earlier gap.
   A register clobbered on the short path limits guesses, but cannot cancel a write for a
   different callback. In `unit` the short call has `UNDEFINED` where
   startup or a previous call supplied nothing. Every copy of one such input still has the same value.
-  Reading follows untouched words through wrappers after inference, so that an omission note cannot
-  change a signature. A named query also looks through short wrappers, following the argument
+  Reading follows untouched words through wrappers after inference, including wrappers
+  lifted again before a caller was discovered. An omission note cannot change a signature.
+  A named query also looks through short wrappers, following the argument
   registers left in place even when the wrapper changes others. Short forward paths can rejoin
   before or at the transfer. A return supplies nothing on that path; a call in a shared suffix
   kills the earlier writes on all paths through it.
