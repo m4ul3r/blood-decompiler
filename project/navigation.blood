@@ -1,0 +1,132 @@
+/// A walk is local to one query. Many functions share both code and target
+/// pages. Read each group once, keeping other owners' contributions packed
+/// until their turn, and discard the ones already followed.
+namespace project
+
+priv struct Navigation {
+    loaded: Set<u64> = Set.new()
+    pending: Vec<u64> = []
+    packed: Map<(u64, u64), Vec<u8>> = Map.new()
+    names: Map<u64, str> = Map.new()
+}
+
+priv fn Navigation.request(mut n: Navigation, topic: u64, page: u64) {
+    let id = group_id(topic, page)
+    if n.loaded.insert(id) { n.pending.push(id) }
+}
+
+priv fn Navigation.fetch(mut n: Navigation, mut ix: IndexStore) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if n.pending.is_empty() { return }
+    let rows = read_pages(mut ix, n.pending)?
+    for k in 0..rows.len() {
+        let id = n.pending[k]
+        let topic = id >> 52
+        let last: Option<u64> = .None
+        for one in move open_group(rows[k])? {
+            if last is .Some(prev) && one.owner <= prev { fail bsqlite.Error.Corrupt }
+            last = .Some(one.owner)
+            if topic != REFS && group_id(topic, page_of(one.owner)) != id { fail bsqlite.Error.Corrupt }
+            if topic == FUNCTIONS {
+                let f: IndexedFunction = unpack_record(one.bytes)?
+                n.names.insert(one.owner, move f.name)
+            } else { n.packed.insert((id, one.owner), move one.bytes) }
+        }
+    }
+    n.pending.clear()
+}
+
+/// The graph lists exactly the target pages on which this owner has a
+/// posting. An absent posting on any of those pages is not an empty answer.
+priv fn Navigation.outgoing(mut n: Navigation, mut ix: IndexStore, owner: u64, calls: bool) -> Vec<IndexRef> needs { std.sys.Fs } fails { bsqlite.Error } {
+    n.request(GRAPHS, page_of(owner))
+    n.fetch(mut ix)?
+    let .Some(bytes) = n.packed.remove((group_id(GRAPHS, page_of(owner)), owner)) else { fail bsqlite.Error.Corrupt }
+    let code: IndexedCode = unpack_record(bytes)?
+    let pages = undo_steps(code.pages)
+    for k in 0..pages.len() {
+        if pages[k] > page_of(std.u64.MAX) || (k > 0 && pages[k] <= pages[k - 1]) { fail bsqlite.Error.Corrupt }
+        n.request(REFS, pages[k])
+    }
+    n.fetch(mut ix)?
+    let edges: Vec<IndexRef> = []
+    for page in pages {
+        let .Some(posting) = n.packed.remove((group_id(REFS, page), owner)) else { fail bsqlite.Error.Corrupt }
+        let before = edges.len()
+        for (place, kind, distance) in ref_places(owner, posting)? {
+            if calls && !is_call_ref(REF_KINDS[kind]) { continue }
+            edges.push(IndexRef { site: owner.wrapping_add(distance.to_u64()), kind, target: page << 12 | place.to_u64() })
+        }
+        if edges.len() != before { n.request(FUNCTIONS, page) }
+    }
+    n.fetch(mut ix)?
+    edges.sort_by { a, b =>
+        if a.site != b.site { a.site.cmp(b.site) }
+        else if a.kind != b.kind { a.kind.cmp(b.kind) }
+        else { a.target.cmp(b.target) }
+    }
+    edges
+}
+
+priv fn Navigation.address(n: Navigation, addr: u64, chosen: Map<u64, (str, str)>, mut out: std.bytes.Bytes) {
+    out.push_str("0x${elf.hex(addr)}")
+    if n.names.get_view(addr) is .Some(name) {
+        out.push_byte(' ')
+        if chosen.get_view(addr) is .Some(pair) { out.push_str(pair.0) } else { out.push_str(name) }
+    }
+    out.push_byte('\n')
+}
+
+priv fn Navigation.show(n: Navigation, edges: [IndexRef], chosen: Map<u64, (str, str)>, mut out: std.bytes.Bytes) {
+    for edge in edges {
+        out.push_str("at 0x${elf.hex(edge.site)} ${REF_KINDS[edge.kind]} -> ")
+        n.address(edge.target, chosen, mut out)
+    }
+}
+
+priv fn read_outgoing(mut ix: IndexStore, owner: u64, calls: bool, edits: [Edit], mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = Navigation {}
+    let edges = n.outgoing(mut ix, owner, calls)?
+    n.show(edges, chosen_names(edits), mut out)
+}
+
+/// Breadth first, breaking ties by the first differing (site, kind, target).
+/// An unindexed address can end a path, but never supplies another hop.
+priv fn Navigation.path(mut n: Navigation, mut ix: IndexStore, source: u64, target: u64) -> Option<Vec<IndexRef>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if source == target { return .Some([]) }
+    let queue: Vec<u64> = [source]
+    let previous: Map<u64, (u64, IndexRef)> = Map.new()
+    let at: u64 = 0
+    while at < queue.len() {
+        let owner = queue[at]
+        at += 1
+        for edge in n.outgoing(mut ix, owner, true)? {
+            if edge.target == target {
+                let path = [edge].to_vec()
+                let here = owner
+                while previous.get_cloned(here) is .Some(step) { path.push(step.1); here = step.0 }
+                path.reverse()
+                return .Some(path)
+            }
+            if edge.target == source || previous.contains(edge.target) || !n.names.contains(edge.target) { continue }
+            previous.insert(edge.target, (owner, edge))
+            queue.push(edge.target)
+        }
+    }
+    .None
+}
+
+priv fn read_call_path(mut ix: IndexStore, source: u64, target: u64, edits: [Edit], mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = Navigation {}
+    n.request(FUNCTIONS, page_of(source))
+    n.fetch(mut ix)?
+    if !n.names.contains(source) { fail bsqlite.Error.Corrupt }
+    let .Some(edges) = n.path(mut ix, source, target)? else {
+        out.push_str("no known call path from 0x${elf.hex(source)} to 0x${elf.hex(target)}\n")
+        return
+    }
+    let chosen = chosen_names(edits)
+    let unit = if edges.len() == 1 { "hop" } else { "hops" }
+    out.push_str("call path: ${edges.len()} $unit\n")
+    n.address(source, chosen, mut out)
+    n.show(edges, chosen, mut out)
+}

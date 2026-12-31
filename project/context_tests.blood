@@ -1,0 +1,288 @@
+namespace project
+
+/// A change to one declaration crosses a gap in the dependency graph.
+/// Compare both directions of that change, including the reverse lookup.
+priv fn check_indirect_edit(im: elf.Image, at: u64, before: str, after: str, slot: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, driver.Exit, std.Malformed } {
+    let ix = empty_index()?
+    defer close_index(move ix)
+    let original = ""
+    let scope = std.hash.blake3(im.bytes)
+    for generation in 1..=3i64 {
+        let changed = generation == 2
+        let edits = [Edit { kind: "signature", addr: at, key: "", value: if changed { after.clone() } else { before.clone() } }]
+        let w = lift.World.new(im.another())
+        w.reserve(emit.reserved_names())
+        apply_project_debug(mut w, edits)?
+        ix.run = fill_index(mut ix, move w, edits, .Some(scope), generation == 1)?
+        let out = std.bytes.Bytes.new()
+        query_index(mut ix, driver.options(["why", "project", "0x1000"])?, ProjectState {}, mut out)?
+        let why = out.to_str()?
+        if generation == 1 { original = why.clone() }
+        if generation == 3 { assert why == original }
+        if slot {
+            assert why.contains("lift assumes this linker slot is not overwritten") == !changed
+            out.clear()
+            read_refs(mut ix, 0x4018, false, mut out)?
+            assert out.to_str()?.contains("block-read -> 0x4018") == !changed
+        } else {
+            assert why.contains("rdi: int32_t") == changed
+            assert why.contains("entry-use") == changed
+        }
+        // A global recheck should not mean a rewrite of a disconnected control.
+        assert indexed_function(mut ix, im.functions[im.functions.len() - 1].addr)? is .Some(control) && control.generation == 1
+    }
+}
+
+test "a slot address formed by addition escapes when a call gains an argument and becomes private again on undo" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } {
+        // reader: mov rax,[0x4008]; mov eax,[rax]; ret. expose: lea rdi,[0x4000]; add rdi,8; call receive; ret.
+        // receive: ret. control: lea eax,[rdi+3]; ret. Only the reader addresses 0x4008 directly.
+        let code = b"\x48\x8b\x05\x01\x30\0\0\x8b\x00\xc3\x48\x8d\x3d\xef\x2f\0\0\x48\x83\xc7\x08\xe8\x01\0\0\0\xc3\xc3\x8d\x47\x03\xc3"
+        let im = elf.with_table(.X86, code, [0x1000, 0x100a, 0x101b, 0x101c])
+        check_indirect_edit(im, 0x101b, "void receive(void)", "void receive(void *p)", true)?
+    }
+}
+
+test "a changed parameter reaches its caller through two independently studied split ranges" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } {
+        // Three wrappers, each call next; ret. target: lea eax,[rdi+1]; ret. control: lea eax,[rdi+7]; ret.
+        let code = b"\xe8\x01\0\0\0\xc3\xe8\x01\0\0\0\xc3\xe8\x01\0\0\0\xc3\x8d\x47\x01\xc3\x8d\x47\x07\xc3"
+        let im = elf.image_to_search(.X86, code, [0x1000, 0x1006, 0x100c, 0x1012, 0x1016], [], false)
+        im.functions[1].is_part = true
+        im.functions[2].is_part = true
+        check_indirect_edit(im, 0x1012, "int target(void)", "int target(int x)", false)?
+    }
+}
+
+test "a selective refresh cannot move a callee into the caller's print batch and add a return diagnostic" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } {
+        // A plain wrapper spills edi and reloads it before a call at its very end.
+        // The next batch holds the callee, after emit.BATCH_SIZE unrelated one-byte returns.
+        let code = b"\x55\x48\x89\xe5\x48\x83\xec\x10\x89\x7d\xfc\x8b\x45\xfc\x89\xc7\xe8".to_vec()
+        code.push_u32_le(emit.BATCH_SIZE.to_u32())
+        let starts: Vec<u64> = [0x1000]
+        for _ in 0..emit.BATCH_SIZE { starts.push(0x1000 + code.len()); code.push(0xc3) }
+        let callee = 0x1000 + code.len()
+        starts.push(callee)
+        code.push_bytes(b"\x8d\x47\x01\xc3")
+        let im = elf.image_to_search(.X86, code, starts, [], false)
+        im.functions[0].size = 21
+        im.functions[0].estimated = false
+        let ix = empty_index()?
+        defer close_index(move ix)
+        let refreshed = ""
+        for generation in 1..=3i64 {
+            let edits: Vec<Edit> = []
+            if generation != 1 { edits.push(Edit { kind: "signature", addr: callee, key: "", value: "int increment(int x)" }) }
+            let w = lift.World.new(im.another())
+            apply_project_debug(mut w, edits)?
+            ix.run = fill_index(mut ix, move w, edits, .Some(std.hash.blake3(im.bytes)), generation != 2)?
+            let out = std.bytes.Bytes.new()
+            query_index(mut ix, driver.options(["why", "project", "0x1000"])?, ProjectState {}, mut out)?
+            let why = out.to_str()?
+            assert why.contains("comes back, and what the code does then is not known")
+            if generation == 2 { refreshed = move why }
+            else if generation == 3 { assert why == refreshed }
+        }
+        // A real change in the list can move the callee into this batch. Its body is no longer visible during a plain relift.
+        // Reversing the change must bring back the other diagnostic, even though nothing changed in the wrapper.
+        for apart in [false, true] {
+            let edits = [Edit { kind: "signature", addr: callee, value: "int increment(int x)" }]
+            let fresh = empty_index()?
+            defer close_index(move fresh)
+            im.functions[1].is_part = !apart
+            im.functions[2].is_part = !apart
+            let warm = lift.World.new(im.another())
+            let cold = lift.World.new(im.another())
+            apply_project_debug(mut warm, edits)?
+            apply_project_debug(mut cold, edits)?
+            ix.run = fill_index(mut ix, move warm, edits, .Some(std.hash.blake3(im.bytes)), false)?
+            fresh.run = fill_index(mut fresh, move cold, edits, .None, true)?
+            let q = driver.options(["why", "project", "0x1000"])?
+            let a = std.bytes.Bytes.new()
+            let b = std.bytes.Bytes.new()
+            query_index(mut ix, q, ProjectState {}, mut a)?
+            query_index(mut fresh, q, ProjectState {}, mut b)?
+            assert std.bytes.eq(a, b) && (a.to_str()? == refreshed) == apart
+        }
+    }
+}
+
+test "a name reaches whoever shows it, a type whoever has it, and nobody else" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } {
+        // caller: call leaf; add eax,1; ret. leaf: mov eax,[rdi+4]; ret. control: lea eax,[rdi+7]; ret.
+        let code = b"\xe8\x04\0\0\0\x83\xc0\x01\xc3\x8b\x47\x04\xc3\x8d\x47\x07\xc3"
+        let name = named(0x1009, "second_of")
+        let second = a_struct("pair", "int first; int second;")
+        let other = a_struct("pair", "int first; int other;")
+        let takes = Edit { kind: "signature", addr: 0x1009, value: "int leaf(struct pair *p)" }
+        let steps: Vec<Vec<Edit>> = [[], [name.clone()], [name.clone(), second.clone()], [name.clone(), second.clone(), takes.clone()],
+            [name.clone(), other.clone(), takes.clone()], [other.clone(), takes.clone()], []]
+        let ix = empty_index()?
+        defer close_index(move ix)
+        let answers: Vec<str> = []
+        for k in 0..steps.len() {
+            let texts: Vec<str> = []
+            // The same edits in an index of their own have to give the same.
+            for alone in [false, true] {
+                let im = elf.image_to_search(.X86, code, [0x1000, 0x1009, 0x100d], [], false)
+                apply_project_facts(mut im, steps[k])?
+                let w = lift.World.new(move im)
+                w.reserve(emit.reserved_names())
+                apply_project_debug(mut w, steps[k])?
+                let scope = std.hash.blake3(code)
+                let state = ProjectState { edits: steps[k].clone() }
+                let text = std.bytes.Bytes.new()
+                if alone {
+                    let fresh = empty_index()?
+                    defer close_index(move fresh)
+                    let _ = fill_index(mut fresh, move w, steps[k], .Some(scope), true)?
+                    for at in ["0x1000", "0x1009", "0x100d"] { query_index(mut fresh, driver.options(["why", "project", at.clone()])?, state, mut text)? }
+                } else {
+                    let run = fill_index(mut ix, move w, steps[k], .Some(scope), k == 0)?
+                    assert k == 0 || run.base == ix.run.base
+                    ix.run = run
+                    for at in ["0x1000", "0x1009", "0x100d"] { query_index(mut ix, driver.options(["why", "project", at.clone()])?, state, mut text)? }
+                    // Both the name from the file and the one that somebody chose lead there.
+                    for name in ["sub_1009", if k > 0 && k < 5 { "second_of" } else { "sub_1009" }] { assert query_target(mut ix, name, steps[k])? == 0x1009 }
+                }
+                texts.push(text.to_str()?.clone())
+            }
+            assert texts[0] == texts[1]
+            assert texts[0].contains("0x1009 second_of") == (k > 0 && k < 5)
+            answers.push(texts[0].clone())
+            let made = [(indexed_function(mut ix, at)? ?? (fail bsqlite.Error.Corrupt)).generation for at in [0x1000u64, 0x1009, 0x100d]]
+            assert made[2] == 1
+            // The type alone says nothing, and neither does another field that nobody reads.
+            assert made[1] == [1i64, 2, 2, 4, 5, 6, 7][k]
+        }
+        assert answers[0] == answers[6]
+    }
+}
+
+test "a clone made for one caller does not get the prototype of its source with another name" {
+    provide { std.sys.Stdio.Capture } {
+        // add eax,1; ret. The source takes something else, too.
+        let word = dwarf.Type { kind: .Int, size: 4, name: "int", record: 0 }
+        for (clone, chosen) in [(false, "better"), (true, "better"), (true, "main")] {
+            let info = dwarf.Info {}
+            info.functions.insert(0x1000, dwarf.Function { name: "f", result: word.clone(), params: [dwarf.Param { name: "a", type_: word.clone() }, dwarf.Param { name: "b", type_: word.clone() }], variadic: false })
+            let im = elf.image_to_search(.X86, b"\x8d\x47\x01\xc3", [0x1000], [], false)
+            im.functions[0].name = if clone { "f.isra.0" } else { "f" }
+            let edits = [named(0x1000, chosen)]
+            let _ = assign_roles(mut im, edits)
+            let w = lift.World.new(move im)
+            w.use_debug(.Some(info))
+            apply_project_debug(mut w, edits)?
+            assert w.debug.functions.contains(0x1000) == !clone && w.declared.contains(0x1000) == !clone && w.label(0x1000) == chosen
+        }
+    }
+}
+
+test "a name means what somebody calls that, then what still has it in the file, and only then what had it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } { provide { std.sys.Stdio.Capture } {
+        // Three times: lea eax,[rdi+1]; ret. The first two are static functions of the same name. The third has the name of an import.
+        let code = Vec.filled(0, 0u8)
+        for _ in 0..3u64 { code.push_bytes(b"\x8d\x47\x01\xc3") }
+        let symbols: Vec<elf.Symbol> = []
+        for (at, name) in [(0x1000u64, "same"), (0x1004, "same"), (0x1008, "puts")] { symbols.push(elf.Symbol { name: name.clone(), addr: at, size: 4, kind: .Function, is_exported: false }) }
+        code.push_bytes(b"\x8d\x47\x01\xc3\xeb\xfa\x8d\x47\x01\xc3")
+        // The last function is also there for others, so the image calls it through a stub.
+        for (at, name, kind, is_exported) in [(0x100au64, "inside", elf.SymbolKind.Other, false), (0x100c, "shared", .Function, true), (0x1010, "shared", .Import, false)] {
+            symbols.push(elf.Symbol { name: name.clone(), addr: at, size: 0, kind, is_exported })
+        }
+        // Another one has a private name first, which is also that of an import.
+        for (name, is_exported) in [("free", false), ("open", true)] { symbols.push(elf.Symbol { name: name.clone(), addr: 0x1012, size: 4, kind: .Function, is_exported }) }
+        let part = elf.Segment { addr: 0x1000, size: 22, file_size: 22, offset: 0, writable: false, executable: true }
+        let image = elf.foreign_image(.Elf, .X86, code, 0x1000, false, [part], [], symbols, [])?
+        for name in ["puts", "free"] { image.relocations.externs.push(elf.Extern { name: name.clone(), is_function: true, is_weak: false, resolver: 0, like: 0 }) }
+        let import = image.relocations.extern_address(0)
+        let other = image.relocations.extern_address(1)
+        // What these lead to. Without a rename, two have the first name.
+        let names = ["same", "puts", "main", "other", "shared", "free"]
+        let cases: Vec<(Vec<Edit>, [u64; 6])> = [
+            ([], [0, 0x1008, 0, 0, 0x100c, 0x1012]),
+            ([named(0x1000, "other")], [0x1004, 0x1008, 0, 0x1000, 0x100c, 0x1012]),
+            ([named(0x1004, "other")], [0x1000, 0x1008, 0, 0x1004, 0x100c, 0x1012]),
+            ([named(0x1000, "other"), named(0x1004, "main")], [0, 0x1008, 0x1004, 0x1000, 0x100c, 0x1012]),
+            ([named(0x1008, "other")], [0, import, 0, 0x1008, 0x100c, 0x1012]),
+            ([named(0x1000, "puts"), named(0x1008, "main")], [0x1004, 0x1000, 0x1008, 0, 0x100c, 0x1012]),
+            ([named(0x100c, "other")], [0, 0x1008, 0, 0x100c, 0x100c, 0x1012]),
+            ([named(0x100c, "main")], [0, 0x1008, 0x100c, 0, 0x100c, 0x1012]),
+            ([named(0x1012, "main")], [0, 0x1008, 0x1012, 0, 0x100c, other]),
+        ]
+        assert image.function_at(0x1012) is .Some(last) && last.name == "free"
+        // A place in a function does not stand for the function.
+        assert address_called(image, [], "inside") == .Some(0x100a) && address_called(image, [], "inside", true) is .None
+        for (edits, expected) in cases {
+            let im = image.another()
+            for k in 0..names.len() {
+                let name: view str = names[k]
+                // Commands without an index take the first of two. Imports have no code, and here no place that an edit could be about.
+                if expected[k] == import || expected[k] == other { assert address_called(im, edits, name) is .None }
+                else if expected[k] != 0 { assert address_called(im, edits, name, true) == .Some(expected[k]) }
+            }
+            apply_project_facts(mut im, edits)?
+            let former = assign_roles(mut im, edits)
+            let ix = empty_index()?
+            defer close_index(move ix)
+            let w = lift.World.new(im)
+            apply_project_debug(mut w, edits)?
+            let _ = fill_index(mut ix, move w, edits, .None, true, former)?
+            for k in 0..names.len() {
+                let name: view str = names[k]
+                let found = (try query_target(mut ix, name, edits)).ok()
+                assert found == if expected[k] == 0 { Option<u64>.None } else { .Some(expected[k]) }
+            }
+        }
+    } }
+}
+
+test "a chosen name comes before the one of a new boundary, which has it until somebody takes it" {
+    // Twice: lea eax,[rdi+1]; ret.
+    let im = elf.image_to_search(.X86, b"\x8d\x47\x01\xc3\x8d\x47\x01\xc3", [0x1000], [], false)
+    let split = Edit { kind: "boundary", addr: 0x1004, value: "4" }
+    assert address_called(im, [split.clone()], "sub_1004") == .Some(0x1004)
+    assert address_called(im, [split.clone(), named(0x1004, "next")], "sub_1004") == .Some(0x1004)
+    assert address_called(im, [split.clone(), named(0x1004, "next"), named(0x1000, "sub_1004")], "sub_1004") == .Some(0x1000)
+}
+
+test "the former name of a stub still leads there, although the import has it, too" {
+    let code = b"\xff\x25\0\0\0\0\x8d\x47\x01\xc3".to_vec()
+    let part = elf.Segment { addr: 0x1000, size: 10, file_size: 10, offset: 0, writable: false, executable: true }
+    for has_stub in [false, true] {
+        let symbols: Vec<elf.Symbol> = [elf.Symbol { name: "read", addr: 0x1006, size: 4, kind: .Function, is_exported: false }]
+        if has_stub { symbols.push(elf.Symbol { name: "read", addr: 0x1000, size: 6, kind: .Import, is_exported: false }) }
+        let im = elf.foreign_image(.Elf, .X86, code.clone(), 0x1000, false, [part], [], symbols, [])?
+        im.relocations.externs.push(elf.Extern { name: "read", is_function: true, is_weak: false, resolver: 0, like: 0 })
+        // The function has another name now, and so has the stub if there is one.
+        assert address_called(im, [named(0x1006, "own")], "read") == if has_stub { Option<u64>.Some(0x1000) } else { .None }
+        assert address_called(im, [named(0x1000, "stub"), named(0x1006, "own")], "read").is_some() == has_stub
+    }
+}
+
+test "a name that debug information gives does not hide that only the file has the other one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } {
+        let word = dwarf.Type { kind: .Int, size: 4, name: "int", record: 0 }
+        let ix = empty_index()?
+        defer close_index(move ix)
+        // The image has the same names each time, but the second time somebody chose one.
+        let states: Vec<Vec<Edit>> = [[], [named(0x1000, "_Probe")], []]
+        for edits in states {
+            let im = elf.image_to_search(.X86, b"\x8d\x47\x01\xc3", [0x1000], [], false)
+            let former = assign_roles(mut im, edits)
+            let w = lift.World.new(move im)
+            let info = dwarf.Info {}
+            info.functions.insert(0x1000, dwarf.Function { name: "_Probe", result: word.clone(), params: [dwarf.Param { name: "x", type_: word.clone() }], variadic: false })
+            w.use_debug(.Some(info))
+            apply_project_debug(mut w, edits)?
+            assert w.image.functions[0].name == "_Probe"
+            provide { std.sys.Stdio.Capture } {
+                ix.run = fill_index(mut ix, move w, edits, .Some([0; 32]), false, former)?
+                assert query_target(mut ix, "_Probe", edits)? == 0x1000
+                let found: Option<u64> = try query_target(mut ix, "sub_1000", edits)
+                assert found.is_some() == !edits.is_empty()
+            }
+        }
+    }
+}

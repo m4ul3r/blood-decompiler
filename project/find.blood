@@ -1,0 +1,124 @@
+/// Whole-index reports. Read a few groups per statement and keep only matches.
+namespace project
+
+priv const REPORT_BATCH: u64 = 16
+
+/// Keep each result on one line, even for names from the input file.
+priv fn report_string(mut out: std.bytes.Bytes, text: str) {
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+}
+
+/// Positions in the active set, so neither report has to copy the chosen names.
+priv fn rename_positions(edits: [Edit]) -> Map<u64, u64> {
+    let chosen: Map<u64, u64> = Map.new()
+    for i in 0..edits.len() { if edits[i].kind == "rename" { chosen.insert(edits[i].addr, i) } }
+    chosen
+}
+
+priv fn matches_edit(e: Edit, text: str) -> bool {
+    if !(is_annotation(e.kind) || e.kind == "rename" || e.kind == "variable" || e.kind == "signature" || e.kind == "type") { return false }
+    (try std.text.find_fold_from(e.value, text, 0)).is_ok() || (try std.text.find_fold_from(e.key, text, 0)).is_ok()
+}
+
+priv fn report_edit(e: Edit, mut out: std.bytes.Bytes) {
+    if e.kind == "type" { out.push_str("- type ") } else { out.push_str("0x${elf.hex(e.addr)} ${e.kind} ") }
+    if !e.key.is_empty() { report_string(mut out, e.key); out.push_byte(' ') }
+    report_string(mut out, e.value)
+    out.push_byte('\n')
+}
+
+priv fn search_index(mut ix: IndexStore, text: str, state: ProjectState, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chosen = rename_positions(state.edits)
+    let names: Vec<(u64, str, u8)> = []
+    let ids = ids_about(ix, NAMES)
+    let start: u64 = 0
+    while start < ids.len() {
+        let end = std.num.min(start + REPORT_BATCH, ids.len())
+        for body in move read_pages(mut ix, ids.view_of()[start..end])? {
+            for one in move open_group(body)? {
+                let (name, tier): (str, u8) = unpack_record(one.bytes)?
+                if tier > FORMER || name.is_empty() { fail bsqlite.Error.Corrupt }
+                if (try std.text.find_fold_from(name, text, 0)).is_err() { continue }
+                if chosen.get_cloned(one.owner) is .Some(i) {
+                    // A name with a role, such as main, can be in the index as well as the edit.
+                    if state.edits[i].value == name { continue }
+                    tier = FORMER
+                }
+                names.push((one.owner, name, tier))
+            }
+        }
+        start = end
+    }
+    // A function and its symbol can have the same spelling. Keep the first tier at each address.
+    names.sort()
+    names.dedup_by { a, b => a.0 == b.0 && a.1 == b.1 }
+    let edits = [i for i in 0..state.edits.len() if matches_edit(state.edits[i], text)]
+    edits.sort_by { i, j =>
+        let a: view Edit = state.edits[i]
+        let b: view Edit = state.edits[j]
+        if (a.kind == "type") != (b.kind == "type") { if a.kind == "type" { .Greater } else { .Less } }
+        else if a.addr != b.addr { a.addr.cmp(b.addr) }
+        else { history_order(a, b) }
+    }
+    let at: u64 = 0
+    for (addr, name, tier) in move names {
+        while at < edits.len() {
+            let e: view Edit = state.edits[edits[at]]
+            if e.kind == "type" || e.addr >= addr { break }
+            report_edit(e, mut out)
+            at += 1
+        }
+        let kind = match tier { FUNCTION => "function", SYMBOL => "symbol", IMPORT => "import", _ => "former" }
+        out.push_str("0x${elf.hex(addr)} $kind ")
+        report_string(mut out, name)
+        out.push_byte('\n')
+    }
+    for i in at..edits.len() { report_edit(state.edits[edits[i]], mut out) }
+}
+
+priv fn index_issues(mut ix: IndexStore, category: str, state: ProjectState, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let before = out.len()
+    errdefer out.truncate(before)
+    let chosen = rename_positions(state.edits)
+    let ids = ids_about(ix, EVIDENCE)
+    let start: u64 = 0
+    while start < ids.len() {
+        let end = std.num.min(start + REPORT_BATCH, ids.len())
+        // Pages and their owners are in address order. index_evidence already orders problems by site, code and detail.
+        let wanted: Vec<(u64, Vec<(u64, str, str)>)> = []
+        for body in move read_pages(mut ix, ids.view_of()[start..end])? {
+            for one in move open_group(body)? {
+                let facts: IndexedEvidence = unpack_record(one.bytes)?
+                if !category.is_empty() { facts.problems.retain { p => p.1 == category } }
+                if !facts.problems.is_empty() { wanted.push((one.owner, move facts.problems)) }
+            }
+        }
+        start = end
+        if wanted.is_empty() { continue }
+        // Only look up names on pages that supplied a match, once per page rather than once per owner.
+        let pages = [group_id(FUNCTIONS, page_of(w.0)) for w in wanted]
+        pages.dedup()
+        let at: u64 = 0
+        for body in move read_pages(mut ix, pages)? {
+            for one in move open_group(body)? {
+                if at == wanted.len() || wanted[at].0 != one.owner { continue }
+                let f: IndexedFunction = unpack_record(one.bytes)?
+                let name: view str = if chosen.get_cloned(one.owner) is .Some(i) { state.edits[i].value } else { f.name }
+                for (site, code, detail) in wanted[at].1 {
+                    // The category is the only unquoted field that comes from a record.
+                    if code.is_empty() { fail bsqlite.Error.Corrupt }
+                    for k in 0..code.len() {
+                        if code.byte(k) != '_' && !std.text.is_ascii_alnum(code.byte(k)) { fail bsqlite.Error.Corrupt }
+                    }
+                    out.push_str("0x${elf.hex(one.owner)} ")
+                    report_string(mut out, name)
+                    out.push_str(" ! 0x${elf.hex(site)} $code: ")
+                    report_string(mut out, detail)
+                    out.push_byte('\n')
+                }
+                at += 1
+            }
+        }
+        if at != wanted.len() { fail bsqlite.Error.Corrupt }
+    }
+}
