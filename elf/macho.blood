@@ -3,9 +3,25 @@
 namespace elf
 
 priv const MH_BUNDLE: u32 = 8
+priv const MH_KEXT_BUNDLE: u32 = 11
+priv const MH_FILESET: u32 = 12
 priv const LC_FUNCTION_STARTS: u32 = 0x26
 priv const LC_ENCRYPTION_INFO_64: u32 = 0x2c
 priv const S_SYMBOL_STUBS: u32 = 8
+
+/// A fileset shares one file-offset space. Only the header and the load commands
+/// move to the member's offset. Even its symbol strings may be shared.
+@derive(Copy)
+priv struct MachSlice { offset: u64, size: u64 }
+
+priv struct MachImage {
+    segments: Vec<Segment> = []
+    set_early: Vec<(u64, u64)> = []
+    sections: Vec<Section> = []
+    symbols: Vec<Symbol> = []
+    imports: Vec<Import> = []
+    entry: u64 = 0
+}
 
 /// Prefer x86-64, then ARM64, independent of the host and the order in the fat table.
 priv fn mach_file(bytes: [u8]) -> binfmt.Mach64File fails { Unsupported } {
@@ -29,13 +45,20 @@ priv fn mach_file(bytes: [u8]) -> binfmt.Mach64File fails { Unsupported } {
         fail Unsupported { reason: "expected a little-endian 64-bit Mach-O with valid load commands" }
     }
     if cpu != 0 && file.header.cputype != cpu { fail Unsupported { reason: "Mach-O slice disagrees with its universal header" } }
+    file
+}
+
+priv fn mach_linked(file: binfmt.Mach64File) fails { Unsupported } {
     let kind = file.header.filetype
     // Until it is linked, calls and addresses in the code lead nowhere.
     if kind == binfmt.MH_OBJECT { fail Unsupported { reason: "relocatable object files are not supported, link it first" } }
-    if kind != binfmt.MH_EXECUTE && kind != binfmt.MH_DYLIB && kind != MH_BUNDLE {
-        fail Unsupported { reason: "expected a Mach-O executable, library or bundle" }
+    if kind == MH_KEXT_BUNDLE {
+        if (file.dysymtab is .Some(d) && (d.nextrel != 0 || d.nlocrel != 0)) || file.sections.any({ s => s.nreloc != 0 }) {
+            fail Unsupported { reason: "Mach-O kernel extension still needs relocation" }
+        }
+    } else if kind != binfmt.MH_EXECUTE && kind != binfmt.MH_DYLIB && kind != MH_BUNDLE {
+        fail Unsupported { reason: "expected a linked Mach-O executable, library or bundle" }
     }
-    file
 }
 
 priv fn mach_section_name(move name: str, kind: u32) -> str {
@@ -49,14 +72,15 @@ priv fn mach_section_name(move name: str, kind: u32) -> str {
     name
 }
 
-priv fn mach_map(file: binfmt.Mach64File, mut segments: Vec<Segment>, mut sections: Vec<Section>) fails { Unsupported } {
+priv fn mach_map(file: binfmt.Mach64File, slice: MachSlice, mut segments: Vec<Segment>, mut sections: Vec<Section>, mut set_early: Vec<(u64, u64)>) fails { Unsupported } {
+    let kernel = file.header.filetype == binfmt.MH_EXECUTE && binfmt.segment_by_name(file, "__KLD") is .Some(loader) && loader.initprot & 4 != 0
     for seg in file.segments {
         let group = seg.name()
         if group == "__PAGEZERO" {
             if seg.nsects != 0 || seg.filesize != 0 { fail Unsupported { reason: "invalid Mach-O page zero segment" } }
             continue
         }
-        if seg.fileoff > file.slice_size || seg.filesize > file.slice_size - seg.fileoff || seg.vmsize > std.u64.MAX - seg.vmaddr {
+        if seg.fileoff > slice.size || seg.filesize > slice.size - seg.fileoff || seg.vmsize > std.u64.MAX - seg.vmaddr {
             fail Unsupported { reason: "Mach-O segment outside the slice or address space" }
         }
         let mapped = group != "__DWARF"
@@ -73,12 +97,12 @@ priv fn mach_map(file: binfmt.Mach64File, mut segments: Vec<Segment>, mut sectio
             // S_ZEROFILL, S_GB_ZEROFILL and S_THREAD_LOCAL_ZEROFILL.
             let in_file = kind != 1 && kind != 12 && kind != 18
             let off = s.offset.to_u64()
-            if s.size > std.u64.MAX - s.addr || (in_file && (off > file.slice_size || s.size > file.slice_size - off)) {
+            if s.size > std.u64.MAX - s.addr || (in_file && (off > slice.size || s.size > slice.size - off)) {
                 fail Unsupported { reason: "Mach-O section outside the slice or address space" }
             }
             let code = !debug && in_file && (s.executable() || (s.flags & 0x400) != 0 || kind == S_SYMBOL_STUBS || name == "__text")
             let holds_variables = !code && !debug && s.size != 0 && !mach_indirect(kind) && name != "__unwind_info" && name != "__compact_unwind" && is_for_variables(name)
-            let offset = if in_file { file.slice_offset + off } else { 0u64 }
+            let offset = if in_file { slice.offset + off } else { 0u64 }
             if s.size != 0 && !debug && mapped {
                 if s.addr < seg.vmaddr || s.addr + s.size > seg.vmaddr + seg.vmsize {
                     fail Unsupported { reason: "Mach-O section outside its segment" }
@@ -91,12 +115,18 @@ priv fn mach_map(file: binfmt.Mach64File, mut segments: Vec<Segment>, mut sectio
                     // File alignment padding after the last stored section isn't BSS data.
                     file_size = std.num.min(file_size, delta)
                 }
+                // The kernel initializes globals here before locking the segment.
+                // Folding their file values can erase a branch and all its calls.
+                // __TEXT,__const and the linker's pointer tables are different.
+                if kernel && !writable && !code && group == "__DATA_CONST" && name == "__const" {
+                    set_early.push((s.addr, s.addr + s.size))
+                }
             }
             sections.push(Section { name, addr: s.addr, size: s.size, offset, executable: code, in_file, holds_variables })
         }
         if mapped {
             if file_end > file_size || file_size > seg.vmsize { fail Unsupported { reason: "inconsistent Mach-O file-backed segment range" } }
-            segments.push(Segment { addr: seg.vmaddr, size: seg.vmsize, offset: file.slice_offset + seg.fileoff, file_size, writable, executable })
+            segments.push(Segment { addr: seg.vmaddr, size: seg.vmsize, offset: slice.offset + seg.fileoff, file_size, writable, executable })
         }
     }
 }
@@ -114,9 +144,22 @@ priv fn mach_code(sections: Vec<Section>, segments: Vec<Segment>, addr: u64) -> 
     false
 }
 
+/// A linker can enumerate code in section order even when the next section was
+/// placed below the last one. Accept an unsigned backwards delta only at that
+/// boundary, never an arbitrary wrap into a valid-looking address.
+priv fn mach_next_section(sections: Vec<Section>, from: u64, to: u64) -> bool {
+    let seen = false
+    for s in sections {
+        if !s.executable || !s.in_file || s.size == 0 || s.name.starts_with(".plt") { continue }
+        if seen { return s.addr == to }
+        seen = from >= s.addr && from - s.addr < s.size
+    }
+    false
+}
+
 /// LC_MAIN is a file offset. LC_FUNCTION_STARTS uses cumulative address deltas
 /// from the start of __TEXT, which includes the Mach header, not from __text.
-priv fn mach_starts(bytes: [u8], file: binfmt.Mach64File, segments: Vec<Segment>, sections: Vec<Section>, mut symbols: Vec<Symbol>) -> u64 fails { Unsupported } {
+priv fn mach_starts(bytes: [u8], file: binfmt.Mach64File, slice: MachSlice, segments: Vec<Segment>, sections: Vec<Section>, mut symbols: Vec<Symbol>) -> u64 fails { Unsupported } {
     let .Some(commands) = binfmt.load_commands(file) else { fail Unsupported { reason: "invalid Mach-O load command range" } }
     let cursor = commands.cursor()
     let starts: Option<(u64, u64)> = .None
@@ -125,8 +168,8 @@ priv fn mach_starts(bytes: [u8], file: binfmt.Mach64File, segments: Vec<Segment>
             if starts is .Some || cmd.size < 16 { fail Unsupported { reason: "invalid Mach-O LC_FUNCTION_STARTS" } }
             let at = std.bytes.load_u32_le(bytes, cmd.at + binfmt.LINKEDIT_DATA_DATAOFF_OFF).to_u64()
             let size = std.bytes.load_u32_le(bytes, cmd.at + binfmt.LINKEDIT_DATA_DATASIZE_OFF).to_u64()
-            if at > file.slice_size || size > file.slice_size - at { fail Unsupported { reason: "Mach-O function starts outside the slice" } }
-            starts = .Some((file.slice_offset + at, size))
+            if at > slice.size || size > slice.size - at { fail Unsupported { reason: "Mach-O function starts outside the slice" } }
+            starts = .Some((slice.offset + at, size))
         } else if cmd.cmd == LC_ENCRYPTION_INFO_64 {
             if cmd.size < 24 || std.bytes.load_u32_le(bytes, cmd.at + 16) != 0 { fail Unsupported { reason: "invalid or encrypted Mach-O image" } }
         }
@@ -142,8 +185,11 @@ priv fn mach_starts(bytes: [u8], file: binfmt.Mach64File, segments: Vec<Segment>
         while !data.at_end() {
             let .Some(delta) = binfmt.read_uleb128(mut data) else { fail Unsupported { reason: "invalid Mach-O function start delta" } }
             if delta == 0 { break }
-            if delta > std.u64.MAX - addr { fail Unsupported { reason: "Mach-O function start address overflow" } }
-            addr += delta
+            let next = addr.wrapping_add(delta)
+            if next < addr && (addr == text.vmaddr || delta >> 63 == 0 || !mach_next_section(sections, addr, next)) {
+                fail Unsupported { reason: "Mach-O function start address overflow" }
+            }
+            addr = next
             if !known.contains(addr) && mach_code(sections, segments, addr) {
                 symbols.push(Symbol { name: "sub_${hex(addr)}", addr, size: 0, kind: .Function, is_exported: false })
                 known.insert(addr)
@@ -151,8 +197,8 @@ priv fn mach_starts(bytes: [u8], file: binfmt.Mach64File, segments: Vec<Segment>
         }
     }
     let .Some(off) = file.entryoff else { return 0 }
-    if off < file.slice_size {
-        let at = file.slice_offset + off
+    if off < slice.size {
+        let at = slice.offset + off
         for seg in segments {
             if !seg.executable || at < seg.offset || at - seg.offset >= seg.file_size { continue }
             let addr = seg.addr + (at - seg.offset)
@@ -164,6 +210,21 @@ priv fn mach_starts(bytes: [u8], file: binfmt.Mach64File, segments: Vec<Segment>
     fail Unsupported { reason: "Mach-O LC_MAIN does not point into file-backed code" }
 }
 
+/// Keep section ordinals and symbol indices local until all references have
+/// been resolved. A fileset can contain hundreds of independent nlist tables.
+priv fn mach_image(bytes: [u8], file: binfmt.Mach64File, slice: MachSlice) -> MachImage fails { Unsupported } {
+    mach_linked(file)?
+    let im = MachImage {}
+    mach_map(file, slice, mut im.segments, mut im.sections, mut im.set_early)?
+    if im.segments.is_empty() { fail Unsupported { reason: "Mach-O has no mapped segments" } }
+    mach_symbols(bytes, file, slice, im.sections, mut im.symbols, mut im.imports)?
+    im.entry = mach_starts(bytes, file, slice, im.segments, im.sections, mut im.symbols)?
+    if file.header.cputype == binfmt.CPU_TYPE_ARM64 {
+        mach_classify_data(bytes, mut im.sections, im.entry, mut im.symbols)
+    }
+    im
+}
+
 /// Loads a thin or universal little-endian x86-64 or ARM64 Mach-O.
 pub fn parse_macho(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     let file = mach_file(bytes)?
@@ -171,13 +232,10 @@ pub fn parse_macho(move bytes: Vec<u8>) -> Image fails { Unsupported } {
     let machine: Machine = if cpu == binfmt.CPU_TYPE_X86_64 { .X86 } else if cpu == binfmt.CPU_TYPE_ARM64 { .Arm64 } else {
         fail Unsupported { reason: "only x86-64 and ARM64 Mach-O are supported" }
     }
-    let segments: Vec<Segment> = []
-    let sections: Vec<Section> = []
-    mach_map(file, mut segments, mut sections)?
-    if segments.is_empty() { fail Unsupported { reason: "Mach-O has no mapped segments" } }
-    let symbols: Vec<Symbol> = []
-    let imports: Vec<Import> = []
-    mach_symbols(bytes, file, sections, mut symbols, mut imports)?
-    let entry = mach_starts(bytes, file, segments, sections, mut symbols)?
-    foreign_image(.MachO, machine, move bytes, entry, file.header.filetype == binfmt.MH_EXECUTE, move segments, move sections, move symbols, move imports)?
+    let slice = MachSlice { offset: file.slice_offset, size: file.slice_size }
+    let im = if file.header.filetype == MH_FILESET { mach_fileset(bytes, file, slice)? } else { mach_image(bytes, file, slice)? }
+    let image = foreign_image(.MachO, machine, move bytes, im.entry, file.header.filetype == binfmt.MH_EXECUTE,
+                              move im.segments, move im.sections, move im.symbols, move im.imports)?
+    image.set_early = move im.set_early
+    image
 }

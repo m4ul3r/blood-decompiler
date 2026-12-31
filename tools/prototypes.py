@@ -173,6 +173,11 @@ I386_ONLY = {"__divdi3": "l l l", "__moddi3": "l l l", "__udivdi3": "z z z", "__
              "__popcountdi2": "i z", "__clzdi2": "i z", "__ctzdi2": "i z", "__ffsdi2": "i l", "_Znwj": "p u", "_Znaj": "p u", "_ZdlPvj": "v p u", "_ZdaPvj": "v p u",
              "_ZnwjRKSt9nothrow_t": "p u p", "_ZnajRKSt9nothrow_t": "p u p", "__cxa_type_match": "i p p i p"}
 
+# The Darwin system libraries, not declared by the build machine's headers.
+# libsyscall's panic accepts extra words but does not interpret the string as a format.
+DARWIN_ONLY = {"__assert_rtn": "v s s i s", "__error": "p", "errc": "v i i F", "verrc": "v i i s p",
+               "warnc": "v i F", "vwarnc": "v i s p", "panic": "v s ~", "humanize_number": "i p z q s i i"}
+
 # The same as `CLASSIFY` without the C++ library, which few systems have for other machines.
 CLASSIFY_NARROW = r"""
 #include <type_traits>
@@ -372,6 +377,7 @@ def main():
         out.write(table(found) + "\n\"#\n")
         write_pointees(out, {n: p for n, p in pointees.items() if n in found}, c_names(includes, sizes), sizes)
         write_narrow(out, other, i386)
+        out.write(f'\npriv const LIBRARY_DARWIN: str = r#"\n{table(DARWIN_ONLY)}\n"#\n')
     print(f"{len(found)} functions, {len(other)} of their own for 32-bit ARM, {len(i386)} for i386")
 
 

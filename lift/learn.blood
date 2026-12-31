@@ -35,7 +35,13 @@ priv enum PairOffer { None, Own, Needs(Vec<u64>) }
 /// Whose results a function does something with, and whether it returns a number that it has made or loaded itself. See
 /// `handed_results`.
 @derive(bind.Pack)
-priv struct HandedResults { words: Vec<u64>, numbers: Vec<u64>, has_own_number: bool }
+priv struct HandedResults {
+    words: Vec<u64>
+    numbers: Vec<u64>
+    has_own_number: bool
+    /// A choice between unmodified direct results and fixed status codes.
+    has_status: bool = false
+}
 
 /// What callers have shown about a function, as far as lifting it depends on that.
 @derive(Copy, Eq, bind.Pack)
@@ -174,8 +180,13 @@ priv fn World.basis(w: World, addr: u64, is_doubtful: bool) -> Basis {
     Basis { words: w.words.get_cloned(addr) ?? 0, shown: if is_doubtful { w.shown_parameters(addr) } else { 0 }, is_pair: w.pairs.contains(addr), extended: w.wanted_on_stack(addr), is_four: w.fours.contains(addr), handed: w.handed.get_cloned(addr) ?? 0, flags: w.flags_for(addr) }
 }
 
+/// A caller supplying v0 can make an otherwise untouched return legitimate.
+priv fn World.asks_for_vector(w: World, addr: u64) -> bool {
+    w.whole_vectors.contains(addr) || (w.convention.style == .Aapcs64 && w.numbers_used(addr) > 1)
+}
+
 priv fn World.demand(w: World, addr: u64) -> Demand {
-    Demand { has_callers: w.has_callers(addr), is_used: w.shows_word(addr), may_be_used: w.possible_results.contains(addr), is_passed: w.passed_results.contains(addr), is_wide: w.wide_results.contains(addr), is_pair: w.pairs.contains(addr), is_four: w.fours.contains(addr), is_whole: w.whole_vectors.contains(addr), gets_second: w.mode.is_exact() && w.gets_second(addr), gets_number: w.whole_vectors.contains(addr) && (w.given_numbers.get_cloned(addr) ?? 0) > 0, numbers: w.number_uses.get_cloned(addr) ?? 0, float: w.float_results.get_cloned(addr), extended: w.wanted_on_stack(addr), is_unwanted: w.unwanted.contains(addr) }
+    Demand { has_callers: w.has_callers(addr), is_used: w.shows_word(addr), may_be_used: w.possible_results.contains(addr), is_passed: w.passed_results.contains(addr), is_wide: w.wide_results.contains(addr), is_pair: w.pairs.contains(addr), is_four: w.fours.contains(addr), is_whole: w.whole_vectors.contains(addr), gets_second: w.mode.is_exact() && w.gets_second(addr), gets_number: w.asks_for_vector(addr) && (w.given_numbers.get_cloned(addr) ?? 0) > 0, numbers: w.numbers_used(addr), float: w.float_results.get_cloned(addr), extended: w.wanted_on_stack(addr), is_unwanted: w.unwanted.contains(addr) }
 }
 
 /// How many numbers callers use of what the function at `addr` leaves in vector registers, if that is more than one.
@@ -225,17 +236,33 @@ priv fn handed_results(f: ir.Func) -> HandedResults {
         }
     }
     seen.clear()
+    // An arithmetic expression that mentions a call is not a handoff of
+    // its status. A different arm can widen the join to a full register.
+    let plain = true
+    let fixed = false
     while (try work.pop()).ok() is .Some(raw) {
-        if raw == ir.NONE { continue }
+        if raw == ir.NONE { plain = false; continue }
         let at = f.resolve(raw)
         if !seen.insert(at) { continue }
         let n = f.nodes[at]
         match n.op {
-            .Call => if f.calls[n.imm].callee is .Direct(to) && !out.words.contains(to) { out.words.push(to) }
-            .CallExtra | .Load => ()
-            _ => for part in f.operands(at) { work.push(part) }
+            .Call => if f.calls[n.imm].callee is .Direct(to) {
+                if !out.words.contains(to) { out.words.push(to) }
+            } else { plain = false }
+            .CallExtra | .Load => plain = false
+            .Const => {
+                if n.imm > 0xffff_ffff { plain = false }
+                if n.imm != 0 { fixed = true }
+            }
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Trunc | .Zext => {
+                if n.bits < 32 || f.node(n.a).bits < 32 { plain = false }
+                work.push(n.a)
+            }
+            _ => { plain = false; for part in f.operands(at) { work.push(part) } }
         }
     }
+    out.has_status = plain && fixed && !out.words.is_empty()
     out
 }
 
@@ -288,12 +315,19 @@ priv fn World.finalize(w: World, addr: u64, move lifted: Lifted, keep_result: bo
     signature.place_unbounded = unbounded
     if unbounded { lifted.problems.push(diagnostic.at(.Stack, lifted.f.blocks[0].addr, UNBOUNDED_PLACE.clone())) }
     // It may pass on what it does not look at. A caller can stay doubtful
-    // after its callees settle. Keep an O32 alignment hole when every
+    // after its callees settle. Keep a register hole only when every
     // outbound argument is now accounted for, not guessed.
     if is_doubtful && signature.ignored != 0 {
-        let hole = w.convention.is_o32() && !signature.open && signature.ignored == 2 && signature.params.len() == w.convention.int_count
-        if !hole || (for call in lifted.f.calls {
-            if call.callee is .Direct(to) && !w.is_partial(to) && w.signature(to) is .Some(s) && !s.open && s.format == 0 { continue }
+        let o32 = w.convention.is_o32() && !signature.open && signature.ignored == 2 && signature.params.len() == w.convention.int_count
+        let arm64 = waits_for_writes(w, signature) && !lifted.dropped
+        if !(o32 || arm64) || (for call in lifted.f.calls {
+            if arm64 && call.callee is .Helper(_) { continue }
+            if call.callee is .Direct(to) && !w.is_partial(to) && w.signature(to) is .Some(s) {
+                if !s.open && s.format == 0 { continue }
+                // A known Darwin forwarder takes its entire unnamed list
+                // from the stack, never from an unused register position.
+                if arm64 && w.convention.stack_varargs && s.forwards_rest && call.certain >= s.params.len() { continue }
+            }
             break true
         } else { false }) { signature.ignored = 0 }
     }
@@ -684,8 +718,12 @@ pub fn World.study(w: World, addr: u64, cache_body: bool = false) -> Report {
     if lifted.puts_number { w.note_put_back(lifted.f, mut notes) }
     if lifted.puts_second { w.note_put_back(lifted.f, mut notes, true) }
     let leftover = if w.convention.float_count > 0 && !w.convention.is_narrow() { Option.Some(w.leftover(lifted)) } else { Option<Leftover>.None }
+    // AAPCS64 aggregates are followed by note_results below. A whole v0
+    // leaves no room in the signature for the other vectors it came with.
+    let before_numbers = notes.len()
     w.note_passed_numbers(addr, lifted.f, mut notes)
     let done = w.finalize(addr, move lifted, false)
+    if w.convention.style == .Aapcs64 && done.signature.result != .Quad { notes.truncate(before_numbers) }
     w.note_results(addr, done.lifted, mut notes)
     if !w.mode.is_exact() && done.signature.result != .Void && !done.signature.result.is_float() {
         for to in w.dead_returns(done.lifted.f).values() { if w.image.function_at(to) is .Some(_) { notes.push(.Used { to, is_real: true, is_sure: true }) } }
@@ -751,6 +789,10 @@ pub fn World.apply(mut w: World, addr: u64, move found: Finding, at: u64) {
     w.kept.insert(addr, lifted.kept.clone())
     // What an earlier analysis said about the results that it returns does not hold any more.
     for to in lifted.callees {
+        // A different caller may already have handed on the result before
+        // this one showed an independent status alongside it.
+        if w.image.machine == .Arm64 && !w.mode.is_exact() && to != addr && w.passed_results.contains(to)
+            && returns_status_of(done, to) != (w.metadata(addr) is .Some(old) && returns_status_of(old, to)) { w.mark_stale(to) }
         if !(w.returned_whole.get_view(to) is .Some(known) && known.contains(addr)) || (for n in notes { if n is .Both(other) && other == to { break true } } else { false }) { continue }
         let known = w.returned_whole.remove(to) ?? Set.new()
         known.remove(addr)
@@ -1166,7 +1208,7 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
         .Used { to, is_real, is_sure } => {
             if is_real && w.word_results.insert(to) && w.stack_results.contains(to) { w.mark_stale(to) }
             if is_sure { w.note_import_use(to, true, .Void) }
-            let is_import = w.image.extern_at(to) is .Some(_) && w.signature(to) is .None
+            let is_import = calls_outside(w, to) && w.signature(to) is .None
             // With both xmm0 and xmm1 in use, a return that only passes on rax is no evidence for a third result.
             // The caller may have been lifted before we knew about the two numbers.
             if is_import && !is_real && w.convention.style == .SystemV && w.imports.get_view(to) is .Some(s) && s.result == .Double && s.pair {
@@ -1218,7 +1260,7 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
             w.mark_stale(to)
         }
         .WideNumber { to, k } => if w.wide_numbers.insert((to, k)) {
-            if w.image.extern_at(to).is_some() { w.tell_importers(to) } else { w.mark_stale(to) }
+            if calls_outside(w, to) { w.tell_importers(to) } else { w.mark_stale(to) }
         }
         .GivenNumbers { to, count, whole, singles } => {
             let known = w.given_numbers.get_cloned(to) ?? 0
@@ -1231,7 +1273,7 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
             if singles != 0 { w.single_numbers.insert(to, known_singles | singles) }
             let after = (known_singles | singles) & ~(known_whole | whole)
             let changed = count > known || w.convention.style == .Aapcs32
-            if before != after || (changed && (w.starved_numbers.contains(to) || w.whole_vectors.contains(to))) { w.mark_stale(to) }
+            if before != after || (changed && (w.starved_numbers.contains(to) || w.asks_for_vector(to))) { w.mark_stale(to) }
         }
         .Held { to, words, numbers, certain } => {
             w.held_words.insert(to, from, words)
@@ -1599,13 +1641,22 @@ priv fn World.note_passed_numbers(w: World, addr: u64, f: ir.Func, mut notes: Ve
     let own = w.numbers_used(addr)
     if own < 2 { return }
     for b in f.blocks {
-        let .Return { rest, .. } = b.end else { continue }
+        let .Return { float, rest, .. } = b.end else { continue }
         let r = f.rest_of(rest)
         let all = [r.second, r.third, r.fourth]
         for k in 1..std.num.min(own, 4) {
             if all[k - 1] == ir.NONE { continue }
             let n = f.nodes[f.bare(all[k - 1])]
             if n.op != .CallExtra || ir.extra_of(n).number() != .Some(k) { continue }
+            // A call can leave v1 behind even when the function returns
+            // something else. Require both halves of v0 from that same call.
+            if w.convention.style == .Aapcs64 {
+                if float == ir.NONE || r.upper == ir.NONE { continue }
+                let low = f.node(float)
+                if low.op != .FloatWord || !f.is_other_half(float, r.upper) { continue }
+                let whole = f.node(low.a)
+                if whole.op != .CallExtra || whole.call_index() != n.call_index() { continue }
+            }
             if f.calls[n.call_index()].callee is .Direct(to) && !(w.is_foreign(to) && w.signature(to) is .None) { notes.push(.Numbers { to, count: k + 1 }) }
         }
     }
@@ -1821,7 +1872,8 @@ priv fn World.open_limits(w: World, lifted: Lifted) -> Vec<u64> {
 priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec<Note>) -> (bool, bool) {
     let is_called = w.scheduler.witnesses.contains(addr) && w.may_be_called(addr)
     let f: view ir.Func = lifted.f
-    let own = w.given.get_cloned(addr) ?? 0
+    let supplied = w.given.get_cloned(addr) ?? 0
+    let own = supplied
     if lifted.used > own { own = lifted.used }
     let live = f.live()
     let users = f.users(live)
@@ -1846,6 +1898,19 @@ priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec
         let shown = if c.passed_on < own { c.passed_on } else { own }
         if c.passed_on > own { is_starved = true }
         if c.written > shown { shown = c.written }
+        // A callback deferred until its callers are known can still get a
+        // suffix after a replaced argument. Use only the caller's supply.
+        // Elsewhere this can pass unrelated live registers to opaque calls,
+        // so only the text to run errs on the side of passing them too.
+        if w.convention.style == .Aapcs64 && c.written > 0 && c.written < c.registers.len() &&
+            (w.mode.is_exact() || w.held_back.contains(to)) {
+            let limit = std.num.min(supplied, w.limits.get_cloned(addr) ?? w.convention.int_count)
+            for k in c.written..c.registers.len() {
+                if !is_untouched(w.convention, f, c.registers[k], k) { break }
+                if k >= limit { is_starved = true; break }
+                shown = std.num.max(shown, k + 1)
+            }
+        }
         let set = w.limit_at(lifted, c, false, mut [])
         if set < c.registers.len() { notes.push(.Limit { to, count: set }) }
         for k in c.written..c.registers.len() {
@@ -1862,7 +1927,10 @@ priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec
         while passed < (if is_likely { passed_floats } else { std.num.min(passed_floats, own_numbers) }) && is_only_for(f, users, numbers_given.get_cloned(XMM_LOW.to_u64() + passed) ?? ir.NONE, c.node) { passed += 1 }
         let numbers = std.num.max(c.written_floats, passed)
         // The result of the last call is for this one if nothing else uses it.
-        if numbers == 0 && c.left_float != ir.NONE && users[f.resolve(c.left_float)].is_empty() { numbers = 1 }
+        if numbers == 0 && c.left_float != ir.NONE {
+            let id = f.resolve(c.left_float)
+            if users[id].is_empty() || (f.nodes[id].bits == 128 && is_left_for(f, users, id, c.node)) { numbers = 1 }
+        }
         let whole: u32 = 0
         if w.convention.style == .Aapcs32 {
             for k in 0..numbers {
@@ -1944,7 +2012,7 @@ priv fn World.tell_importers(mut w: World, to: u64) {
 /// most machines a result is one or the other. Whoever only hands it on cannot tell which, and says a word: that is worth
 /// nothing against somebody who calculates with a number.
 priv fn World.note_import_use(mut w: World, to: u64, has_word: bool, kind: abi.Kind) {
-    if w.image.extern_at(to) is .None || w.signature(to) is .Some(_) { return }
+    if !calls_outside(w, to) || w.signature(to) is .Some(_) { return }
     let was = w.is_number_import(to)
     let was_word = w.is_word_import(to)
     let (word, number) = w.import_uses.get_cloned(to) ?? (false, .Void)
@@ -2632,7 +2700,7 @@ pub fn World.describe(w: World, lifted: Lifted, result: abi.Kind) -> abi.Signatu
     let widths = input_widths(lifted.f)
     for v in lifted.unmodelled.items_view() { if !widths.contains(v) { widths.insert(v, if v < XMM_LOW.to_u64() { c.word } else { 64 }) } }
     let s = abi.Signature { result, params: [], format: 0, scans: false, open: false, beyond: false, ignored: 0, registers, pair: false, place: 0 }
-    if !w.mode.is_exact() { s.reads_format = w.reads_format(lifted.slots, lifted.f) }
+    if !w.mode.is_exact() || c.stack_varargs { s.reads_format = w.reads_format(lifted.slots, lifted.f) }
     s.list = w.passes_list(lifted.slots, lifted.f)
     if lifted.variadic is .Some(v) {
         s.open = true
@@ -2648,7 +2716,7 @@ pub fn World.describe(w: World, lifted: Lifted, result: abi.Kind) -> abi.Signatu
         for _ in 0..v.on_stack { s.params.push(c.word_kind()) }
         s.ignored |= unread_words(c, lifted, widths, v.on_stack).0
         for k in 0..v.floats { s.params.push(if whole.contains(k) { .Quad } else if widths.get_cloned(XMM_LOW.to_u64() + k) == .Some(32) { .Float } else { .Double }) }
-        if !w.mode.is_exact() { w.note_forwarder(lifted.slots, lifted.f, v, mut s) }
+        if !w.mode.is_exact() || c.stack_varargs { w.note_forwarder(lifted.slots, lifted.f, v, mut s) }
         if (lifted.reads_list || v.selects_words) && !s.forwards_rest {
             let (last, on_stack) = used_words(c, lifted, widths)
             let used = if on_stack > 0 { c.int_count + on_stack } else { last }
@@ -2707,6 +2775,14 @@ pub fn World.describe(w: World, lifted: Lifted, result: abi.Kind) -> abi.Signatu
     }
     let (unread, halves) = unread_words(c, lifted, widths, on_stack)
     if on_stack > 0 { last = c.int_count + on_stack; s.ignored = unread_registers(c, widths) | unread }
+    // An unused position before a real register argument is still an ABI
+    // slot. It need not read a previous call's incidental x0 or x1. An
+    // incomplete graph or a possible handoff cannot establish the gap.
+    if c.style == .Aapcs64 && !w.mode.is_exact() && on_stack == 0 && last > 1 &&
+        !lifted.is_open && !lifted.survey.is_open && !lifted.survey.is_partial &&
+        !lifted.dropped && !lifted.switches_stack && lifted.unmodelled.is_empty() && !w.is_partial(lifted.f.blocks[0].addr) {
+        s.ignored = unread_registers(c, widths) & ((1u64 << last) - 1)
+    }
     if c.style == .Windows {
         for k in 0..c.float_count { if widths.contains(XMM_LOW.to_u64() + k) && k >= last { last = k + 1 } }
         for k in 0..last { s.params.push(windows_kind(c, widths, k)) }
