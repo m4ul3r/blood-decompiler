@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import tempfile
 
-SOURCE = pathlib.Path(__file__).resolve().parent.parent / "emit" / "unit.blood"
+SOURCE = pathlib.Path(__file__).resolve().parent.parent / "src" / "emit" / "unit" / "unit.blood"
 # GNU triple, ELF class, machine number, extra compiler options.
 TARGETS = {
     "x86": ("x86_64-linux-gnu", 2, 62, []),

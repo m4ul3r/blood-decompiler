@@ -18,8 +18,8 @@ class Climb(unittest.TestCase):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
-        self.source = self.root / "tests" / "sample.c"
-        self.source.parent.mkdir()
+        self.source = self.root / "tests" / "fixtures" / "sample.c"
+        self.source.parent.mkdir(parents=True)
         self.source.write_text("""//@ i32 answer i32
 #ifndef STEP
 #define STEP 1
@@ -144,7 +144,7 @@ EOF
                 self.assertTrue(any("more WRONG" in reason for reason in failures))
 
     def prepare_cli(self):
-        # Give the CLI its own one-file tests/ tree.
+        # Give the CLI its own one-file tests/fixtures/ tree.
         (self.root / "tools").mkdir()
         for script in ("climb.py", "roundtrip.py", "check_types.py", "forget_registers.c"):
             (self.root / "tools" / script).symlink_to(Path(climb.__file__).parent / script)
