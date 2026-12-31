@@ -117,6 +117,11 @@ has transfers and evidence for a number, access extent or pointer. A record comp
 candidate relations, even rejected ones, or an independent declaration or caller-witnessed object.
 Width components count nontrivial seeded forwarding groups. A whole answer reused without further
 work credits its saved components; direct local facts and unsplit fallbacks are not separate hits.
+`directed` counts work inside changed components, not additional whole hits. For pointers it counts
+families (a port and its fields, or the stack of a function). A visit includes a supporting source
+needed again. For records it counts non-self relations when a certain fit survived. For widths it
+counts outgoing lists skipped or scanned, including repeat visits. A solve without a usable inner
+proof gets no credit in this line.
 `reports` counts accepted findings, including retries. Even an unchanged caller contract can supply
 new local evidence. The last four counts are surveys, bodies, reverse edges and caller contributions
 that did not need replacing or registering again.
@@ -261,16 +266,23 @@ edge need not invalidate a worklist that never used it. Otherwise the current tr
 parts of the graph can be checked separately. Fields stay with their bases and displaced words of one
 stack stay together. The order of conflicting evidence matters: removing a number can change the order
 in which pointers from a different group are considered. Caller agreement is always checked again.
+Inside a large group, compare incoming transfers and the votes left after removing numbers. A lost
+edge changes its former recipient. Follow changes to their consumers, then replay their current
+sources too: a pointer can reach a result before a later structure vote shuts off that path. A
+sibling that can send nothing into this worklist can keep its answer.
 Record components include possible joins and the owners of fields, not just the joins that succeeded.
-Adding or losing a bridge invalidates both sides. The current declarations, layout numbering and
-assignment order apply even to reused layouts. Caller evidence is formatted only for descriptions
-that have to be made again.
+Adding or losing a bridge invalidates the enclosing proof on both sides. Certain joins and their cuts
+can survive a change to tentative or field relations, never the reverse. The current declarations,
+layout numbering and assignment order apply even to reused layouts. Caller evidence is formatted
+only for descriptions that have to be made again.
 The index keeps observations about calls, memory effects, return bits and frame arguments under the
 complete body identity. Record accesses, argument masks and stack reach have additional read logs:
 new information about a different function can change them. Argument widths can reuse independent
 connected groups. Changes to a group, including lost callers and split cycles, start from today's local
-masks, never the last answer. The three optional solutions each get at most the image size before
-compression, bounded between 128 KiB and 4 MiB. Missing solutions cost a solve, not another lift.
+masks, never the last answer. With the same ordered members, an unaffected source can replay its
+successful deliveries between fresh visits. The three optional solutions each get at most the image
+size before framing, bounded between 128 KiB and 4 MiB. When space is tight, keep the enclosing
+proof first. Missing solutions cost a solve, not another lift.
 Demands on fixed text storage have their own proof, because they also depend on the current readers after those
 observations have been combined. A retained caller can need new text demands even when its own bytes are unchanged.
 A patch runs discovery on the patched image. The analysis watches the file pages it reads, including reads outside
@@ -1696,8 +1708,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that is another variable, there is no note.
 - A project refresh still reads and authenticates the eligible study packs, even those it never
   decompresses. Each refresh reconstructs the current world and checks ordered results and local inputs.
-  On a miss the current transfers still have to be grouped and checked. A large connected component can
-  require a fresh solve, as can stack displacements too large to bound the effect of a field shift.
+  On a miss the current transfers still have to be grouped and checked. Numeric and extent propagation
+  can still span a whole changed group. A broad fanout, a converging cycle, a width group that changed
+  members or an oversized proof can cost a fresh solve. So can stack displacements too large to bound
+  the effect of a field shift.
   Caller agreement, stack reach and text demands can cross the program.
   ARM32 aggregate inference reads the calls and register pairs of every final body.
   An edit can have a wide effect: a prototype for `lua_gettop` can change a field in a record shared
