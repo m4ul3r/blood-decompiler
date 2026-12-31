@@ -972,6 +972,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   for one that never returns ends each of its callers at the call, without a note. A function that takes the stack
   pointer from memory elsewhere on every way out does not return to its caller either (`Lifter.switches_stack`), as
   `longjmp`, unless it keeps the place of its own stack, as a switch between threads does, or takes its way back along.
+  Functions that call or jump to each other wherever they would return do not come back either, since each of them
+  only could after another one did. No analysis of one of them shows that while each still waits for the others, so
+  `World.close_circles` takes the largest such set once nothing else changes (`WayBack.Through`), and has its members
+  and their callers analyzed again. A member with a return of its own, or with a way that the code does not show, keeps
+  all that need it returning. A jump to a function that never returns is no return: a preserved register that only
+  changes on that way gets no note (`Lifter.changes_preserved`).
 - One word on the stack, right where the stack pointer is, only counts as padding if a `push` put it there. After a `mov`, it
   is an argument if all registers are in use for the call. If not, there is a note, since Clang stores a parameter that
   nothing needs in the same place at `-O0`, with the same code.
@@ -1205,9 +1211,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   functions are, the place looks like the start of the next one, so what counts is which piece has the call. One thing can
   still go wrong, with a note too many: the place calls a function that never returns, and that one is analyzed first
   because it leads back.
-- Of SVE and SME, ARM64 decodes what works on general registers alone (`arm64.Class.Scalable`: `cntd`,
-  `rdvl`, `addvl`, `smstart`, `smstop`, `ldr` and `str` of `za`), because code without vectors has those
-  too, as the unwinder in libgcc. They have no model, so each prints as `UNMODELLED` where it is.
+- Of SVE and SME, ARM64 decodes what code needs that computes with no vector (`arm64.Class.Scalable`: `cntd`,
+  `rdvl`, `addvl`, `smstart`, `smstop`, and `ldr` and `str` of a row of `za` or of a whole `z`, `p` or `zt0`
+  register), because code without vectors has those too, as the unwinder in libgcc or a kernel that saves what a
+  thread has. They have no model, so each prints as `UNMODELLED` where it is. Nothing says how long such a register
+  is, so a store below its base can be anywhere under that (`arm64.Insn.whole_offset`).
 - C cannot switch stacks. Where Cortex-M code copies an incoming pointer to `sp` and then reloads all of
   `r4` to `r11` from another one, `src/lift/arm32/context` has the new registers written to `cortex_m_sp`,
   `cortex_m_lr` and `cortex_m_r[0..12]`, and leaves the C frame alone. Any other such move of `sp` keeps
@@ -1414,7 +1422,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - An ARM64 receiver with a call that nobody knows can still ignore a middle argument word, if every
   first call on the way from its entry gets a new value there and nothing reads the old one, not even
   for a copy (`replaced_middle_words`). For reading, a caller's word that only an earlier direct call
-  left there is then 0 (`unprepared_clobber`). A word that reaches such a call unchanged stays, also if
+  left there is then 0 (`unprepared_clobber`): on each way it comes from a call that is analyzed as a
+  whole and does not keep the register. A word that reaches such a call unchanged stays, also if
   the receiver writes over it later.
 - An ARM64 exception handler can keep a preserved register in `ELR` instead of on the stack. `msr` and
   `mrs` of the same `ELR` in one block, with only integer work between them, give back all 64 bits, so
