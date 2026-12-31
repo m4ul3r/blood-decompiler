@@ -112,8 +112,11 @@ private graph reads can inflate the same bytes more than once. Uncompressed memb
 `row checks` counts functions checked together and individual proof pages fetched when a group could not
 be reused. The same page can be requested in two print batches. `body-only inputs` counts individual
 observations proved by body identity and their direct arguments without replaying a table log.
-`propagation` counts the pointer and number pass, the shared record graph and nontrivial components
-of argument widths. It counts solves, not the number of functions affected or the time saved.
+`propagation` counts components reused and computed, not functions or time saved. A pointer component
+has transfers and evidence for a number, access extent or pointer. A record component includes all
+candidate relations, even rejected ones, or an independent declaration or caller-witnessed object.
+Width components count nontrivial seeded forwarding groups. A whole answer reused without further
+work credits its saved components; direct local facts and unsplit fallbacks are not separate hits.
 `reports` counts accepted findings, including retries. Even an unchanged caller contract can supply
 new local evidence. The last four counts are surveys, bodies, reverse edges and caller contributions
 that did not need replacing or registering again.
@@ -253,12 +256,15 @@ addresses, edits, caller evidence, lookups before printing and lookups during pr
 check leaves the individual proof pages on disk. An order-sensitive print still needs its own proof.
 Within a failed window the index checks each row, rather than printing every neighbor again.
 The type pass saves each body's own observations, including strings, tables and the uses of call results,
-with the body and the other inputs it read. It can reuse a pointer and number solution when the ordered
-evidence and the library lookups agree. A forwarding edge that carried nothing can change without
-invalidating the pass, but the agreement of callers is checked again. A shared layout needs the same
-contributing fields, ties and witnesses. Declarations and the allocation of record numbers are current.
-When two records don't fit, the retry leaves unrelated groups alone. Caller evidence is formatted only
-for descriptions that have to be made again.
+with the body and the other inputs it read. It first checks the whole answer. Even a changed forwarding
+edge need not invalidate a worklist that never used it. Otherwise the current transfers decide which
+parts of the graph can be checked separately. Fields stay with their bases and displaced words of one
+stack stay together. The order of conflicting evidence matters: removing a number can change the order
+in which pointers from a different group are considered. Caller agreement is always checked again.
+Record components include possible joins and the owners of fields, not just the joins that succeeded.
+Adding or losing a bridge invalidates both sides. The current declarations, layout numbering and
+assignment order apply even to reused layouts. Caller evidence is formatted only for descriptions
+that have to be made again.
 The index keeps observations about calls, memory effects, return bits and frame arguments under the
 complete body identity. Record accesses, argument masks and stack reach have additional read logs:
 new information about a different function can change them. Argument widths can reuse independent
@@ -1692,8 +1698,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that is another variable, there is no note.
 - A project refresh still reads and authenticates the eligible study packs, even those it never
   decompresses. Each refresh reconstructs the current world and checks ordered results and local inputs.
-  A change to active pointer evidence or to the contributing record graph still needs a whole solve of
-  that phase. Caller agreement, stack reach and text demands can cross the program.
+  On a miss the current transfers still have to be grouped and checked. A large connected component can
+  require a fresh solve, as can stack displacements too large to bound the effect of a field shift.
+  Caller agreement, stack reach and text demands can cross the program.
   ARM32 aggregate inference reads the calls and register pairs of every final body.
   An edit can have a wide effect: a prototype for `lua_gettop` can change a field in a record shared
   by most of Lua, requiring hundreds of new descriptions.
