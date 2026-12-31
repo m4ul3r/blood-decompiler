@@ -21,7 +21,11 @@ pub struct StackObject {
 pub fn address_type(word: u8, t: Type) -> Type { pointer_to(word, if t.is_text() { .Text } else { t.sort }, t.bits) }
 
 /// A global variable, as the program uses it. `size` is 0 if the file does not say.
-pub struct Global { pub addr: u64, pub name: str, pub sort: Sort, pub bits: u8, pub is_array: bool, pub size: u64 }
+pub struct Global {
+    pub addr: u64, pub name: str, pub sort: Sort, pub bits: u8, pub is_array: bool, pub size: u64
+    /// Only a pointer to this storage was seen. A direct access in any function takes precedence.
+    pub address_only: bool = false
+}
 
 priv struct Touch { at: i64, bits: u8, sort: Sort, starts: bool, scale: u64 }
 
@@ -348,6 +352,8 @@ pub fn variable_at(w: lift.World, addr: u64) -> (u64, u64) {
 
 /// Takes in another use of the same variable. Uses that do not agree make it an array of bytes.
 pub fn Global.absorb(mut g: Global, other: Global) {
+    if other.address_only { return }
+    if g.address_only { g = other.clone(); return }
     if other.is_array { g.is_array = true }
     if other.bits == g.bits {
         if g.sort == .Void || (other.sort != .Void && g.sort != .Float) { g.sort = other.sort }
@@ -367,20 +373,94 @@ pub fn absorb_globals(mut into: Map<u64, Global>, from: Map<u64, Global>) {
     }
 }
 
+/// The declaration of a shared address needs stronger evidence than a
+/// preview at one use. A short interior suffix needs narrow consumers
+/// on both sides of the choice. A terminating zero can pair with a string.
+priv enum TextStorage { Unknown, Empty, Characters }
+
+priv fn text_storage(w: lift.World, hints: Prototypes, at: u64, use: TextUse, paired: bool = false) -> TextStorage {
+    if use.widths > 1 || hints.tables.contains(at) || w.image.is_code(at)
+        || w.image.object_at(at).is_some() || w.image.extern_start(at).is_some() { return .Unknown }
+    if w.clear_text_at(at).is_some() { return .Characters }
+    let .Some(text) = w.text_at(at) else { return .Unknown }
+    if text.is_empty() { return .Empty }
+    if use.widths == 1 && (paired || !use.keeps_storage) { .Characters } else { .Unknown }
+}
+
+priv fn character_array(f: ir.Func, w: lift.World, hints: Prototypes, id: u32, users: [u32]) -> bool {
+    let at = f.nodes[id].imm
+    let use = text_use_of(hints, at)
+    if !use.keeps_storage || use.widths > 1 { return false }
+    let callee: Option<u64> = .None
+    for u in users {
+        if u == ir.NONE { continue }
+        let n = f.nodes[u]
+        if n.op == .Call {
+            // Repeating the same call doesn't give independent evidence.
+            let .Direct(to) = f.calls[n.imm].callee else { continue }
+            if callee.is_none() { callee = .Some(to) }
+            else if callee != .Some(to) && text_storage(w, hints, at, use) is .Characters { return true }
+            continue
+        }
+        let (a, b) = if n.op == .Select { (n.b, n.c) }
+            else if n.op == .Phi && f.phis[n.imm].args.len() == 2 { (f.phis[n.imm].args[0], f.phis[n.imm].args[1]) }
+            else { continue }
+        let other = f.resolve(if f.resolve(a) == id { b } else { a })
+        if other == ir.NONE { continue }
+        if f.nodes[other].op == .Address {
+            let address = f.nodes[other].imm
+            let peer_use = text_use_of(hints, address)
+            let paired = use.widths == 1 && peer_use.widths == 1
+            let own = text_storage(w, hints, at, use, paired)
+            if own is .Unknown { continue }
+            let peer = text_storage(w, hints, address, peer_use, paired)
+            if peer is .Characters || peer is .Empty && own is .Characters { return true }
+        } else if (n.op == .Phi || use.widths == 1 && comes_as_text(f, w, hints, other))
+            && text_storage(w, hints, at, use) is .Characters { return true }
+    }
+    false
+}
+
+/// A pointer returned into a global and immediately read back as a call
+/// argument is a handle, not an integer just because the store is word sized.
+priv fn saved_handle(f: ir.Func, plan: Plan, w: lift.World, hints: Prototypes, users: Vec<Vec<u32>>, block: ir.Block, i: u64, addr: u32, value: u32) -> bool {
+    if f.nodes[addr].op != .Address || f.nodes[value].op != .Call || i + 1 >= block.stmts.len() || plan.is_named(value) { return false }
+    if users[addr].len() != 2 || w.image.extern_start(f.nodes[addr].imm).is_some() { return false }
+    let .Load(raw) = block.stmts[i + 1] else { return false }
+    let id = f.resolve(raw)
+    let load = f.nodes[id]
+    if load.op != .Load || load.bits != f.word || f.resolve(load.a) != addr || users[id].len() != 1 { return false }
+    let next = users[id][0]
+    next != ir.NONE && f.nodes[next].op == .Call && f.calls[f.nodes[next].imm].args.any({ a => f.resolve(a) == id })
+        && returns_pointer(f, w, hints, value)
+}
+
 /// The global variables `f` reads and writes at fixed addresses, by where they start.
-pub fn find_globals(f: ir.Func, plan: Plan, w: lift.World, bases: Bases) -> Map<u64, Global> {
+pub fn find_globals(f: ir.Func, plan: Plan, w: lift.World, bases: Bases, hints: Prototypes) -> Map<u64, Global> {
     let out: Map<u64, Global> = Map.new()
     let users = f.users(plan.live)
     let uses: Vec<(u32, u8, Sort)> = []
     for i in 0..plan.live.len() {
         let id = i.to_u32()
-        if plan.live[i] && f.resolve(id) == id && f.nodes[i].op == .Load { uses.push((f.resolve(f.nodes[i].a), f.nodes[i].bits, sort_of_value(f, plan, users, id))) }
+        if !plan.live[i] || f.resolve(id) != id { continue }
+        let n = f.nodes[i]
+        if n.op == .Load { uses.push((f.resolve(n.a), n.bits, sort_of_value(f, plan, users, id))) }
+        if w.mode == .Fragments && n.op == .Address && character_array(f, w, hints, id, users[id].view_of()) {
+            out.insert(n.imm, Global { addr: n.imm, name: data_name(w, n.imm), sort: .Int, bits: 8, is_array: true, size: 0, address_only: true })
+        }
     }
     let reachable = f.reachable()
     for b in 0..f.blocks.len() {
         if !reachable[b] { continue }
-        for s in f.blocks[b].stmts {
-            if s is .Store { addr, value } { let v = f.resolve(value); uses.push((f.resolve(addr), f.nodes[v].bits, if plan.floating[v] { Sort.Float } else { Sort.Void })) }
+        let block: view ir.Block = f.blocks[b]
+        for i in 0..block.stmts.len() {
+            let .Store { addr, value } = block.stmts[i] else { continue }
+            let a = f.resolve(addr)
+            let v = f.resolve(value)
+            let sort = if plan.floating[v] { Sort.Float }
+                else if w.mode == .Fragments && saved_handle(f, plan, w, hints, users, block, i, a, v) { Sort.Pointer }
+                else { Sort.Void }
+            uses.push((a, f.nodes[v].bits, sort))
         }
     }
     for (addr, bits, sort) in uses {
