@@ -1,0 +1,331 @@
+/// A bump allocator's result belongs to this call, not to its return port.
+/// Prove the cursor update from the finished graph, before sharing any types.
+namespace emit
+
+@derive(Copy, Eq, bind.Pack)
+priv struct PoolInput { port: u64, bits: u8 }
+
+@derive(Copy, Eq, bind.Pack)
+priv struct PoolSize {
+    input: PoolInput
+    /// The width and mask of the arithmetic, before any widening.
+    bits: u8
+    padding: u64 = 0
+}
+
+@derive(bind.Pack)
+priv enum PoolReturn { Bump(PoolSize), Relay { to: u64, inputs: Vec<Option<PoolInput>> } }
+
+priv fn pool_input(w: lift.World, pc: u64, f: ir.Func, slots: Vec<lift.Slot>, raw: u32) -> Option<PoolInput> {
+    let id = f.resolve(raw)
+    if id == ir.NONE { return .None }
+    let bits = f.node(id).bits
+    loop {
+        let n = f.node(id)
+        bits = std.num.min(bits, n.bits)
+        if n.op == .Input && bits > 0 && bits <= f.word { return .Some(PoolInput { port: entry_port(w, pc, slots, n.imm)?, bits }) }
+        if n.op != .Zext && n.op != .Trunc { return .None }
+        id = f.resolve(n.a)
+    }
+}
+
+/// A byte count, possibly rounded to a power of two. The pool capacity is
+/// not a bound on one result, nor is an arbitrary stride a byte count.
+priv fn pool_step(w: lift.World, pc: u64, f: ir.Func, slots: Vec<lift.Slot>, raw: u32) -> Option<PoolSize> {
+    let id = f.resolve(raw)
+    while f.node(id).op == .Zext { id = f.resolve(f.node(id).a) }
+    let n = f.node(id)
+    if n.op != .And { return .Some(PoolSize { input: pool_input(w, pc, f, slots, id)?, bits: n.bits }) }
+    let sum = f.node(n.a)
+    if sum.op != .Add || sum.bits != n.bits { return .None }
+    let padding = f.as_const(sum.b)?
+    let mask = ir.mask(n.bits)
+    if padding >= mask || (padding + 1).popcount() != 1 || !f.is_const(n.b, mask ^ padding) { return .None }
+    .Some(PoolSize { input: pool_input(w, pc, f, slots, sum.a)?, bits: n.bits, padding })
+}
+
+priv fn pool_argument(w: lift.World, to: u64, port: u64) -> Option<u64> {
+    if w.convention.style != .Windows { return .Some(port) }
+    let s = w.signature(to)?
+    if port >= s.params.len() || s.params[port].is_float() { return .None }
+    let k: u64 = 0
+    for i in 0..port { if !s.params[i].is_float() { k += 1 } }
+    .Some(k)
+}
+
+priv fn pool_extent(size: PoolSize, w: lift.World, f: ir.Func, to: u64, call: ir.Call) -> Option<u64> {
+    let id = call.args.get_cloned(pool_argument(w, to, size.input.port)?)?
+    if id == ir.NONE || f.node(id).bits < size.input.bits { return .None }
+    let bytes = f.as_const(id)? & ir.mask(size.input.bits)
+    if bytes > ir.mask(size.bits) - size.padding { return .None }
+    .Some((bytes + size.padding) & ~size.padding)
+}
+
+/// Some i386 functions leave the same pointer in both result registers, and
+/// some callers explicitly take just the first word. Do not change the ABI.
+priv fn pool_word(f: ir.Func, raw: u32) -> u32 {
+    let id = f.resolve(raw)
+    if id == ir.NONE { return id }
+    let n = f.node(id)
+    if f.word == 32 {
+        if n.op == .Pair && f.resolve(n.a) == f.resolve(n.b) { return f.resolve(n.a) }
+        if n.op == .Trunc && n.bits == f.word && f.node(n.a).op == .Call { return f.resolve(n.a) }
+    }
+    id
+}
+
+/// Only an actual, trusted import can give its destination back unchanged.
+priv fn pool_copy(w: lift.World, call: ir.Call) -> bool {
+    if call.args.len() != 3 { return false }
+    let .Direct(to) = call.callee else { return false }
+    if !(w.library_name(to) is .Some(name) && (name == "memcpy" || name == "memmove")) { return false }
+    let .Some(external) = w.image.extern_at(to) else { return false }
+    external.is_function && external.like == 0 && w.table_signature(to) is .Some(s) && s.result == .Pointer
+}
+
+priv fn pool_choice(f: ir.Func, raw: u32, mut left: u64) -> Option<u32> {
+    let id = pool_word(f, raw)
+    while id != ir.NONE && f.node(id).op == .Select {
+        if left == 0 { return .None }
+        left -= 1
+        let n = f.node(id)
+        if f.is_const(n.b, 0) { id = pool_word(f, n.c) }
+        else if f.is_const(n.c, 0) { id = pool_word(f, n.b) }
+        else { break }
+    }
+    if id == ir.NONE { .None } else { .Some(id) }
+}
+
+/// Several returns may forward the same value, or explicitly return null.
+/// A choice of different allocations or unrelated pointers says nothing.
+priv fn pool_leaf(w: lift.World, f: ir.Func) -> Option<u32> {
+    let work: Vec<u32> = []
+    let leaf = ir.NONE
+    let seen: Set<u32> = Set.new()
+    for b in f.blocks {
+        if b.end is .Return { value, .. } { work.push(value) }
+        else if b.end is .Unknown(_) { return .None }
+    }
+    while (try work.pop()).ok() is .Some(raw) {
+        let id = pool_word(f, raw)
+        if id == ir.NONE { return .None }
+        let n = f.node(id)
+        if f.is_const(id, 0) { continue }
+        if n.op == .Phi || n.op == .Select {
+            if !seen.insert(id) { continue }
+            if n.op == .Phi { work.append_copy(f.phis[n.imm].args) }
+            else { work.push(n.b); work.push(n.c) }
+            continue
+        }
+        if n.op == .Call && pool_copy(w, f.calls[n.imm]) {
+            if seen.insert(id) { work.push(f.calls[n.imm].args[0]) }
+            continue
+        }
+        if (n.op != .Add && n.op != .Call) || (leaf != ir.NONE && leaf != id) { return .None }
+        leaf = id
+    }
+    if leaf == ir.NONE { .None } else { .Some(leaf) }
+}
+
+@derive(Copy)
+priv struct PoolCursor { owner: u32, old: u32, offset: i64, bits: u8 }
+
+priv fn on_edge(f: ir.Func, id: u32, block: u32, k: u64) -> u32 {
+    if id == ir.NONE { return id }
+    let n = f.node(id)
+    if n.op == .Phi && f.phis[n.imm].block == block { f.resolve(f.phis[n.imm].args[k]) } else { id }
+}
+
+/// For a refill, check the cursor load against the owner on the same edge,
+/// not against the other owner's matching field number.
+priv fn cursor_offset(f: ir.Func, old: u32, owner: u32, bits: u8) -> Option<i64> {
+    let work: Vec<(u32, u32)> = [(old, owner)]
+    let seen: Map<u32, u32> = Map.new()
+    let offset = Option<i64>.None
+    while (try work.pop()).ok() is .Some((read, base)) {
+        if read == ir.NONE || base == ir.NONE { return .None }
+        let n = f.node(read)
+        if n.bits != bits { return .None }
+        if n.op == .Phi {
+            if seen.get_cloned(read) is .Some(before) {
+                if before != base { return .None }
+                continue
+            }
+            seen.insert(read, base)
+            let p: view ir.Phi = f.phis[n.imm]
+            for k in 0..p.args.len() { work.push((f.resolve(p.args[k]), on_edge(f, base, p.block, k))) }
+            continue
+        }
+        if n.op != .Load { return .None }
+        let (from, at) = field_bias(f, n.a)
+        if from != base || (offset is .Some(known) && known != at) { return .None }
+        offset = .Some(at)
+    }
+    offset
+}
+
+priv fn pool_place(f: ir.Func, addr: u32, bits: u8) -> ir.Place {
+    let (base, offset) = field_bias(f, addr)
+    let place = f.place(base, bits)
+    ir.Place { offset: offset.wrapping_add(place.offset), ..place }
+}
+
+priv fn pool_cursor(f: ir.Func, base: u32, index: u32) -> Option<PoolCursor> {
+    let start = f.node(base)
+    if start.op != .Load || start.bits != f.word { return .None }
+    let (owner, at) = field_bias(f, start.a)
+    let old = f.resolve(if f.node(index).op == .Zext { f.node(index).a } else { index })
+    let bits = f.node(old).bits
+    if bits < 8 || bits > f.word || bits % 8 != 0 { return .None }
+    let offset = cursor_offset(f, old, owner, bits)?
+    let first = ir.Place { base: .Value(owner), offset: at, size: f.word.to_u64() / 8 }
+    let cursor = ir.Place { base: .Value(owner), offset, size: bits.to_u64() / 8 }
+    if f.overlap(first, cursor) != .Apart { return .None }
+    .Some(PoolCursor { owner, old, offset, bits })
+}
+
+@derive(Copy, Eq, Hash)
+priv struct PoolPath { block: u32, result: u32, owner: u32, old: u32, advanced: bool }
+
+@derive(Copy)
+priv struct PoolProof { step: Option<PoolSize> = .None, copied: Option<PoolInput> = .None }
+
+/// All paths to a non-null return must reach the same kind of advance,
+/// without a later write to those bytes. Before the advance, follow the
+/// matched cursor back to its load. A full final store determines these
+/// bytes regardless of earlier stores (including publication on refill).
+/// For a relay, find the call instead, allowing a matching copy into it.
+priv fn pool_paths(w: lift.World, pc: u64, f: ir.Func, slots: Vec<lift.Slot>, leaf: u32, cursor: Option<PoolCursor>) -> Option<PoolProof> {
+    let order = postorder(f)
+    let rank: Vec<u32> = Vec.filled(f.blocks.len(), ir.NONE)
+    let work: Vec<PoolPath> = []
+    let owner = if cursor is .Some(c) { c.owner } else { ir.NONE }
+    let old = if cursor is .Some(c) { c.old } else { ir.NONE }
+    for i in 0..order.len() {
+        let block = order[i]
+        rank[block] = i.to_u32()
+        if f.blocks[block].end is .Return { value, .. } && !f.is_const(value, 0) {
+            work.push(PoolPath { block, result: value, owner, old, advanced: false })
+        }
+    }
+    let seen: Set<PoolPath> = Set.new()
+    let proof = PoolProof {}
+    let proved = false
+    // Do not pursue arbitrarily many combinations of joined cursor and
+    // return values through the same blocks.
+    let left = 4 * (f.nodes.len() + f.blocks.len())
+    while (try work.pop()).ok() is .Some(state) {
+        let path = state
+        path.result = pool_choice(f, path.result, mut left)?
+        if f.is_const(path.result, 0) || !seen.insert(path) { continue }
+        let b: view ir.Block = f.blocks[path.block]
+        let place = if cursor is .Some(c) {
+            let root = f.place(path.owner, c.bits)
+            ir.Place { offset: root.offset.wrapping_add(c.offset), ..root }
+        } else { ir.Place { base: .Fixed, offset: 0, size: 0 } }
+        let done = for i in 0..b.stmts.len() {
+            if left == 0 { return .None }
+            left -= 1
+            match b.stmts[b.stmts.len() - 1 - i] {
+                .Asm(_) => return .None
+                .Load(id) => if f.resolve(id) == path.old {
+                    if !path.advanced { return .None }
+                    break true
+                }
+                .Call(id) => {
+                    let call: view ir.Call = f.calls[f.node(id).imm]
+                    if cursor.is_none() && f.resolve(id) == leaf { break true }
+                    if call.returns_twice { return .None }
+                    if call.is_quiet { continue }
+                    if cursor.is_some() || !pool_copy(w, call) || pool_word(f, call.args[0]) != leaf { return .None }
+                    let count = pool_input(w, pc, f, slots, call.args[2])?
+                    if proof.copied is .Some(before) && before != count { return .None }
+                    proof.copied = .Some(count)
+                }
+                .Store { addr, value } => {
+                    let c = cursor?
+                    if path.advanced { continue }
+                    let n = f.node(value)
+                    let overlap = f.overlap(place, pool_place(f, addr, n.bits))
+                    if overlap == .Apart { continue }
+                    if overlap != .Same || n.bits != c.bits || field_bias(f, addr) != (path.owner, c.offset) || n.op != .Add { return .None }
+                    let raw = if f.resolve(n.a) == path.old { n.b } else if f.resolve(n.b) == path.old { n.a } else { return .None }
+                    let step = pool_step(w, pc, f, slots, raw)?
+                    if proof.step is .Some(before) && before != step { return .None }
+                    proof.step = .Some(step)
+                    path.advanced = true
+                }
+            }
+        } else { false }
+        if done { proved = true; continue }
+        if path.block == 0 { return .None }
+        for k in 0..b.preds.len() {
+            let p = b.preds[k]
+            if rank[p] == ir.NONE { continue }
+            let result = on_edge(f, path.result, path.block, k)
+            if f.is_const(result, 0) { continue }
+            if left == 0 || rank[p] <= rank[path.block] { return .None }
+            left -= 1
+            work.push(PoolPath { block: p, result, owner: on_edge(f, path.owner, path.block, k), old: on_edge(f, path.old, path.block, k), advanced: path.advanced })
+        }
+    }
+    if proved { .Some(proof) } else { .None }
+}
+
+priv fn pool_bump(w: lift.World, pc: u64, f: ir.Func, slots: Vec<lift.Slot>, n: ir.Node) -> Option<PoolSize> {
+    if n.op != .Add || n.bits != f.word { return .None }
+    for (base, index) in [(n.a, n.b), (n.b, n.a)] {
+        let .Some(cursor) = pool_cursor(f, base, index) else { continue }
+        if pool_paths(w, pc, f, slots, ir.NONE, .Some(cursor)) is .Some(proof) && proof.step is .Some(step) { return .Some(step) }
+    }
+    .None
+}
+
+priv fn pool_return(w: lift.World, pc: u64, lifted: lift.Lifted) -> Option<PoolReturn> {
+    let f: view ir.Func = lifted.f
+    let n = f.node(pool_leaf(w, f)?)
+    if n.op == .Add { return .Some(.Bump(pool_bump(w, pc, f, lifted.slots, n)?)) }
+    if n.op == .Call {
+        let c: view ir.Call = f.calls[n.imm]
+        let .Direct(to) = c.callee else { return .None }
+        if to == pc || !w.found.contains(to) { return .None }
+        let inputs = [pool_input(w, pc, f, lifted.slots, arg) for arg in c.args]
+        if !(inputs.any { input => input.is_some() }) { return .None }
+        let proof = pool_paths(w, pc, f, lifted.slots, f.resolve(c.node), .None)?
+        if proof.copied is .Some(count) { for i in 0..inputs.len() { if inputs[i] != .Some(count) { inputs[i] = .None } } }
+        if (inputs.any { input => input.is_some() }) { return .Some(.Relay { to, inputs }) }
+    }
+    .None
+}
+
+/// Compute the current solution from local observations. Each forwarding
+/// edge is visited once, and a cycle cannot supply a new allocation proof.
+priv fn pool_returns(w: lift.World, reads: Vec<RecordReads>) -> watch.Map<u64, PoolSize> {
+    let pools: watch.Map<u64, PoolSize> = watch.Map.new()
+    let relays: Map<u64, Vec<u64>> = Map.new()
+    let work: Vec<u64> = []
+    for i in 0..reads.len() {
+        let input: view RecordReads = reads[i]
+        let .Some(pool) = input.pool else { continue }
+        if w.declared.contains(input.addr) || w.aggregates.contains(input.addr) { continue }
+        let .Some(s) = w.found.get_view(input.addr) else { continue }
+        if s.place != 0 || s.real != .Void || s.result.is_float() || w.convention.bits(s.result) < w.convention.word { continue }
+        if pool is .Bump(size) { pools.insert(input.addr, size); work.push(input.addr) }
+        else if pool is .Relay { to, .. } { relays.push_entry(to, i) }
+    }
+    while (try work.pop()).ok() is .Some(to) {
+        let .Some(next) = relays.get_view(to) else { continue }
+        let .Some(size) = pools.get_cloned(to) else { continue }
+        let .Some(k) = pool_argument(w, to, size.input.port) else { continue }
+        for i in next.view_of() {
+            let entry: view RecordReads = reads[i]
+            let .Some(.Relay { inputs, .. }) = entry.pool else { continue }
+            let .Some(.Some(arg)) = inputs.get_cloned(k) else { continue }
+            // Forwarding may discard bits that the allocator itself never reads.
+            if arg.bits < size.input.bits { continue }
+            pools.insert(entry.addr, PoolSize { input: PoolInput { port: arg.port, bits: size.input.bits }, ..size })
+            work.push(entry.addr)
+        }
+    }
+    pools
+}
