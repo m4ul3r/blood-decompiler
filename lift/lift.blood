@@ -23,6 +23,8 @@ pub struct Lifted {
     /// Registers that always hold on return what they held on entry. None if some of the function's code was not
     /// lifted or has no model, which can write any of them and return: see `lifted_whole`.
     pub kept: Vec<u32>
+    /// Synthetic tails retained as negative result evidence until the shape is known.
+    pub terminal_tails: Vec<u32> = []
     /// See `abi.Signature.clobbered`. Not proving a register kept is not evidence of a change.
     pub clobbered: u64 = 0
     /// See `Lifter.float_lead`.
@@ -202,6 +204,27 @@ priv fn kept_registers(l: Lifter) -> Vec<u32> {
     // Without instructions for the upper halves, only one that writes the lower half can clear them.
     for r in 0..l.convention.vectors {
         if (l.lost_upper >> r) & 1 == 0 && out.contains(XMM_LOW + r) && out.contains(XMM_HIGH + r) { out.push(YMM_LOW + r); out.push(YMM_HIGH + r) }
+    }
+    out
+}
+
+/// Some ARM64 instructions have no expression but a definite destination.
+/// This is not a complete model. Only keep scratch words that the survey
+/// never saw written and that still have their input on every normal exit.
+priv fn kept_scratch(l: Lifter) -> Vec<u32> {
+    if l.register_asms.is_empty() || l.exits.is_empty() || l.switches_stack() { return [] }
+    for b in l.f.blocks {
+        if b.end is .Unknown(_) { return [] }
+        if b.end is .Stop { continue }
+        for s in b.stmts { if s is .Asm(k) && !l.register_asms.contains(k) { return [] } }
+    }
+    let out: Vec<u32> = []
+    for r in 2..LINK_ARM64 {
+        if l.convention.is_preserved(r.to_u64()) || (l.survey.written >> r) & 1 != 0 { continue }
+        if (l.exits.all { values =>
+            let n = l.f.node(values[r])
+            n.op == .Input && n.imm == r.to_u64()
+        }) { out.push(r) }
     }
     out
 }
@@ -557,7 +580,13 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
             }
             .I386 => {
                 let code = b.x86_code() ?? []
-                for k in 0..body { l.i386_insn(w, code[k]) }
+                for k in 0..body {
+                    if code[k].operands[0] is .Target(_) && w.tables.name(code[k].name) == "call" {
+                        l.copied_words = copied_arguments(w.tables, code, k)
+                        l.i386_insn(w, code[k])
+                        l.copied_words = 0
+                    } else { l.i386_insn(w, code[k]) }
+                }
                 if body < last { l.find_placed(w, code[body]) }
             }
             .Arm64 => if b.code is .Arm64(xs) { arm64_body(mut l, w, xs[..body]) }
@@ -680,7 +709,7 @@ priv fn Lifter.end_of(mut l: Lifter, w: World, g: cfg.Graph, n: u32, j: Jumps) -
         }
         .Tail(to) => {
             let _ = l.call_to(w, b.last_addr(), .Direct(w.image.target_of(to)), true)
-            if w.image.machine == .Mips32 && cfg.never_returns(w.image, w.stops, to) { .Stop } else { l.return_end() }
+            if w.image.machine == .Mips32 && cfg.never_returns(w.image, w.stops, to) { .Stop } else { l.return_end(b.ends_in_trap) }
         }
         .Indirect => {
             if j.returns.contains(b.last_addr()) { return l.return_end() }
@@ -811,11 +840,12 @@ priv fn Lifter.number_left(mut l: Lifter, k: u32) -> u32 {
     if l.returns_singles { l.s(k) } else { l.d(k) }
 }
 
-priv fn Lifter.return_end(mut l: Lifter) -> ir.End {
+priv fn Lifter.return_end(mut l: Lifter, terminal: bool = false) -> ir.End {
     if l.wipes_result() { l.wiped = true }
     let trails = l.trails[l.block]
     l.ignore_wiped(mut trails)
-    l.record_exit()
+    // A cold trap cannot contribute to the caller's surviving register state.
+    if !terminal { l.record_exit() }
     l.leave_control()
     let value = l.read(l.convention.result)
     let has_numbers = !l.convention.is_narrow() || l.convention.float_count > 0
@@ -1306,8 +1336,10 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         }
         for at in l.lost_stack { problems.push(diagnostic.at(.Stack, at, "the stack pointer moves in a way that was not understood at 0x${elf.hex(at)}")) }
         let adjacent_defaults: Vec<(u64, u32, u64)> = []
+        let terminal_tails: Vec<u32> = []
         for k in 0..g.blocks.len() {
             let b: view cfg.Block = g.blocks[k]
+            if b.ends_in_trap { terminal_tails.push(k.to_u32() + 1) }
             if b.count() == 0 { continue }
             let pc = b.last_addr()
             match b.exit {
@@ -1344,7 +1376,12 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let resumes = l.switches_stack(true) && l.resumes(g)
         // The record supplies the registers that callers rely on, too, as it did when it was filled.
         if resumes { clobbered = 0 }
-        if !is_whole || resumes { survey.is_partial = true; kept.clear() }
+        if !is_whole || resumes {
+            if !resumes && !changed && !runs_on && !survey.is_partial && !survey.is_open {
+                kept = kept_scratch(l)
+            } else { kept.clear() }
+            survey.is_partial = true
+        }
         for k in 0..g.blocks.len() {
             if l.f.blocks[k + 1].end is .Unknown(_) {
                 problems.push(diagnostic.at(.UnresolvedJump, g.blocks[k].last_addr(), "the jump at the end of block 0x${elf.hex(g.blocks[k].start)} has unknown targets"))
@@ -1407,7 +1444,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let spares_x0 = w.mode == .Fragments && w.image.machine == .Arm64 && is_whole && survey.written & 1 == 0 &&
             survey.written & 0xfe != 0 && l.f.calls.is_empty() && l.spares_x0()
         let done = Lifted {
-            adjacent_defaults, cut_inputs: l.cut_inputs, high_evidence, writes_pair,
+            adjacent_defaults, terminal_tails, cut_inputs: l.cut_inputs, high_evidence, writes_pair,
             f: l.f, unmodelled, slots, kept, float_lead,
             leaves: result_registers(leaves), may_leave: result_registers(l.leaves(.Maybe, true).0),
             puts_number: direct[FIRST_NUMBER], puts_second: direct[FIRST_NUMBER + 1] && l.convention.style == .SystemV, puts_word: l.puts_word(), ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, whole_results, table_entries, popped, saves: l.saves, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, rounds_address: l.rounds_address, flagged, moved, variadic, before_list, reads_list, is_addressed, problems,

@@ -511,6 +511,10 @@ priv fn ir.Func.is_extra_of(f: ir.Func, id: u32, call: u64, extra: ir.Extra) -> 
 priv fn World.has_second(w: World, lifted: Lifted, kind: abi.Kind) -> bool {
     if kind.is_float() { return false }
     let entry = lifted.f.blocks[0].addr
+    // A caller that merely forwards the joined result can leave even
+    // the low word undecided. Check the intact pairs before dropping it.
+    if !w.mode.is_exact() && w.convention.style == .Aapcs64 && lifted.f.calls.len() >= 2 &&
+        !lifted.is_open && !lifted.survey.is_partial && w.joins_payloads(lifted.f) { return true }
     let is_shared = w.own_convention(lifted).int_index(w.convention.result.to_u64()) is .Some(_)
     // The first word can be an argument that already is in the right register.
     if kind == .Void && !(if w.convention.is_narrow() { w.candidate(lifted, .Int).own != .Void } else { w.mode.is_exact() && is_shared && lifted.leaves.has(SECOND_WORD) }) { return false }
@@ -528,7 +532,90 @@ priv fn World.has_second(w: World, lifted: Lifted, kind: abi.Kind) -> bool {
     if w.returns_pairs_in_memory() { return false }
     // Callers that do not want it say nothing about those outside of the file.
     if w.mode.is_exact() && (lifted.leaves.has(SECOND_WORD) || (w.hands_on_second(lifted) && !w.candidate(lifted, .High).is_lost) || ((is_alone || w.gets_second(entry)) && w.changes_part(lifted.f))) { return true }
+    if !w.mode.is_exact() && w.convention.style == .Aapcs64 && lifted.leaves.has(FIRST_WORD) &&
+        lifted.leaves.has(SECOND_WORD) && lifted.f.returns_double_bits() { return true }
     w.loses_second(lifted)
+}
+
+/// AAPCS64 can return a tag in x0 and the bits of its double argument in x1.
+/// Dropping x1 before inferring parameters would erase that argument even at
+/// calls that prepare it. A comparison, store or other use already explains it.
+priv fn ir.Func.returns_double_bits(f: ir.Func) -> bool {
+    if !f.consumed.is_empty() { return false }
+    let input = ir.NONE
+    for b in f.blocks {
+        let .Return { high, .. } = b.end else { continue }
+        if high == ir.NONE || !f.is_first_number(high) || f.node(high).bits != 64 { return false }
+        input = f.resolve(high)
+    }
+    input != ir.NONE && !f.needed(true, false, false)[input]
+}
+
+/// Passing a double is not enough: the producer must actually return
+/// the bits of that input as the high word on every normal exit.
+priv fn World.carries_double(w: World, f: ir.Func, call: ir.Call) -> bool {
+    if call.floats.len() != 1 || f.node(call.floats[0]).bits != 64 { return false }
+    let .Direct(to) = call.callee else { return false }
+    let .Some(last) = w.metadata(to) else { return false }
+    if !last.signature.pair || last.signature.result.is_float() || !last.lifted.leaves.has(SECOND_WORD) { return false }
+    w.with_code(last, { body =>
+        let seen = false
+        for b in body.blocks {
+            let .Return { value, .. } = b.end else { continue }
+            if value == ir.NONE { return false }
+            let pair = body.node(value)
+            if pair.op != .Pair || !body.is_first_number(pair.b) || body.node(pair.b).bits != 64 { return false }
+            seen = true
+        }
+        seen
+    })
+}
+
+/// After a named query has settled, a scalar phi can still be a
+/// projection of two constructors. Look for readers of the other arms
+/// and of intact word pairs they take. This is a question, not evidence.
+priv fn payload_questions(w: World, f: ir.Func) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if f.calls.len() < 2 { return out }
+    for b in f.blocks {
+        let .Return { value, .. } = b.end else { continue }
+        if value == ir.NONE || f.node(value).op != .Phi { continue }
+        let arms: view Vec<u32> = f.phis[f.node(value).imm].args
+        if !(arms.any { v => v != ir.NONE && f.node(v).op == .Call && w.carries_double(f, f.calls[f.node(v).imm]) }) { continue }
+        for v in arms {
+            if v == ir.NONE || f.node(v).op != .Call { continue }
+            let call: view ir.Call = f.calls[f.node(v).imm]
+            let .Direct(to) = call.callee else { continue }
+            out.push(to)
+            if call.args.len() < 2 { continue }
+            let low = f.node(call.args[0])
+            if low.op == .Call && f.is_extra_of(call.args[1], low.imm, .High) && f.calls[low.imm].callee is .Direct(source) {
+                out.push(source)
+            }
+        }
+    }
+    out
+}
+
+/// A caller may only pass the result on. At a shared return require
+/// independent two-word results on every arm, matched by call occurrence.
+/// One double-producing arm alone cannot explain another call's x1.
+priv fn World.joins_payloads(w: World, f: ir.Func) -> bool {
+    let joined = false
+    for b in f.blocks {
+        let .Return { value, high, .. } = b.end else { continue }
+        if value == ir.NONE || high == ir.NONE || f.node(value).op != .Phi || f.node(high).op != .Phi { return false }
+        let both = f.together(value, high, true)
+        if both.len() < 2 { return false }
+        for (low, upper) in both {
+            let n = f.nodes[upper]
+            if !is_second_word(n) || f.nodes[low].op != .Call || f.nodes[low].imm != n.call_index() { return false }
+            let call: view ir.Call = f.calls[n.call_index()]
+            if !(call.callee is .Direct(to) && to != f.blocks[0].addr && !w.is_partial(to)) || !w.returns_pair(f, n) { return false }
+            if !joined && w.carries_double(f, call) { joined = true }
+        }
+    }
+    joined
 }
 
 /// Whether C code for another program cannot return two words in registers: on 64-bit Windows, a structure of that size comes back
@@ -1669,6 +1756,9 @@ priv fn World.note_vectors_taken(w: World, mut lifted: Lifted) {
 /// Every register reaches a return with something in it, so this has to come before asking which
 /// registers matter.
 pub fn World.finish(w: World, mut lifted: Lifted, shape: Shape) -> abi.Signature {
+    // The tail call still performs the cold block's stores, but its apparent
+    // return was only evidence against inferring a result on the other arm.
+    for block in std.mem.take(mut lifted.terminal_tails) { lifted.f.blocks[block].end = .Stop }
     let kind = shape.kind
     w.note_upper(mut lifted, shape)
     let four = shape.pair && !kind.is_float() && w.has_four(lifted)
@@ -2001,6 +2091,21 @@ priv fn World.leaves_pair(w: World, lifted: Lifted) -> bool {
         return w.convention.style == .O32Big && lifted.f.returns_with_carry()
     }
     for v in high.values { if lifted.flagged.contains(v) { return false } }
+    // An untouched x1 beside a calculation on the tag does not show that
+    // this caller too returns the payload. An actual reader still counts,
+    // and a unit has to preserve the word for readers outside the image.
+    if !w.mode.is_exact() && w.convention.style == .Aapcs64 && (high.values.any { v => is_second_word(lifted.f.nodes[v]) }) {
+        let f: view ir.Func = lifted.f
+        for b in f.blocks {
+            let .Return { value, high, .. } = b.end else { continue }
+            for (first, second) in f.together(value, high, true) {
+                let n = f.nodes[second]
+                if !is_second_word(n) { continue }
+                let call: view ir.Call = f.calls[n.call_index()]
+                if f.resolve(call.node) != first && w.carries_double(f, call) { return false }
+            }
+        }
+    }
     true
 }
 
