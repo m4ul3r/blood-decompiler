@@ -29,6 +29,9 @@ fewer functions are clean. Losing comparisons, turning a match into a partial re
 of verified clean functions also fails. A function that is only no longer clean because it has a note now is no
 loss. The rule of check_types.py is a gate as well: more numbers became pointers than the other way round.
 
+For the built-in tests, --shard INDEX COUNT with --base and --json writes unscored measurements for
+one zero-based slice. Use --merge-shards FILE... instead of TOOL to check the complete set together.
+
 --metrics also prints lines `METRIC name=value`: clean, wrong, dropped_results, extra_results,
 parameters_off (functions with another number of parameters), gotos, notes, unmodelled, undefined_inputs
 (all four as the output has them), functions (those with a signature to compare), seconds (user time of the tool) and
@@ -552,6 +555,11 @@ def changes(new, base):
     return {key: sorted(names) for key, names in changed.items()}
 
 
+def timing_candidates(new, base):
+    return [label for label, run in new.items() if run["status"] == 0 == base[label]["status"]
+            and run["seconds"] > max(3 * base[label]["seconds"], base[label]["seconds"] + 1)]
+
+
 def gates(new, base, changed, retime):
     """Why the new tool may not replace the base, if it may not."""
     said = []
@@ -566,9 +574,8 @@ def gates(new, base, changed, retime):
     failed = sorted(label for label, run in new.items() if run["status"] != 0 and base[label]["status"] == 0)
     if failed:
         said.append(f"{len(failed)} more files fail ({', '.join(failed[:6])})")
-    slow = [label for label, run in new.items() if run["status"] == 0 == base[label]["status"] and run["seconds"] > max(3 * base[label]["seconds"], base[label]["seconds"] + 1)]
     # Once more, one after the other, before anything is blamed on the tool.
-    slow = sorted(label for label in slow if (lambda old, now: now > max(3 * old, old + 1))(*retime(label)))
+    slow = sorted(label for label in timing_candidates(new, base) if (lambda old, now: now > max(3 * old, old + 1))(*retime(label)))
     if slow:
         said.append(f"{len(slow)} files take more than three times as long ({', '.join(slow[:6])})")
     before, after = totals(base), totals(new)
@@ -591,9 +598,36 @@ def gates(new, base, changed, retime):
     return said
 
 
+def merge_shards(files):
+    """Every worker must have scheduled the same corpus and measured its entire slice exactly once."""
+    plan, seen, measured, timings = None, set(), {}, {}
+    for path in files:
+        with open(path) as source:
+            part = json.load(source)
+        index, count = part["shard"]
+        if count != len(files) or not 0 <= index < count or index in seen:
+            sys.exit(f"{path}: missing or duplicate metrics shard")
+        seen.add(index)
+        if plan is None:
+            plan = part["plan"]
+            if len(plan) < count or len(set(plan)) != len(plan):
+                sys.exit(f"{path}: empty shard or duplicate program in metrics plan")
+        if part["plan"] != plan or part["measured"].keys() != set(plan[index::count]):
+            sys.exit(f"{path}: metrics programs do not match the shard plan")
+        measured.update(part["measured"])
+        timings.update(part["timings"])
+    new, base = ({label: measured[label][side] for label in plan} for side in (0, 1))
+    if timings.keys() != set(timing_candidates(new, base)):
+        sys.exit("incomplete timing rechecks")
+    return new, base, timings
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("tool")
+    parser.add_argument("tool", nargs="?")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--shard", nargs=2, type=int, metavar=("INDEX", "COUNT"), help="write one slice of paired measurements to --json")
+    mode.add_argument("--merge-shards", nargs="+", metavar="FILE", help="score all slices of a comparison together")
     parser.add_argument("--base", metavar="OLD", help="an older binary to compare with; decides the exit status")
     parser.add_argument("--programs", action="append", default=[], metavar="DIR", help="a directory with pairs NAME and NAME.dbg, or one NAME")
     parser.add_argument("--tests", action="store_true", help="also tests/fixtures/*.c, when there are --programs")
@@ -605,6 +639,17 @@ def main():
     parser.add_argument("--jobs", type=int, default=len(os.sched_getaffinity(0)), metavar="N")
     parser.add_argument("--keep", metavar="DIR", help="a directory for what is built from tests/fixtures/*.c")
     options = parser.parse_args()
+    if options.merge_shards:
+        if options.tool or options.base or options.programs or options.tests or options.graphs or options.sources or options.keep:
+            parser.error("--merge-shards takes reports instead of tools and inputs")
+        new, base, timings = merge_shards(options.merge_shards)
+        return report(options, new, base, [], timings.__getitem__)
+    if not options.tool:
+        parser.error("expected TOOL or --merge-shards")
+    if options.shard:
+        index, count = options.shard
+        if not 0 <= index < count or not options.base or not options.json or options.programs or options.metrics:
+            parser.error("--shard requires 0 <= INDEX < COUNT, --base and --json; use --metrics when merging")
     if options.graphs:
         try:
             import decbench.metrics.ged, decbench.utils.cfg  # noqa: F401
@@ -634,15 +679,39 @@ def main():
                 own.sort(key=lambda p: len(p["specs"]), reverse=True)
                 programs += own
             if not programs:
-                sys.exit("no programs: a directory for --programs has pairs NAME and NAME.dbg, and tests/fixtures/*.c need gcc or clang")
+                sys.exit("no programs: a directory for --programs has pairs NAME and NAME.dbg, and tests/*.c need gcc or clang")
+            if options.shard:
+                if missing:
+                    sys.exit("missing builds for metrics: " + ", ".join(missing))
+                if count > len(programs):
+                    sys.exit("more shards than programs")
+                # Deal out the longest builds first, keeping both measurements on one machine.
+                plan = [p["label"] for p in programs]
+                programs = programs[index::count]
             for p in programs:
                 p.update(tools=tools, sources=sources, graphs=options.graphs)
             measured = dict(pool.map(measure, programs))
-        new = {label: measured[label][0] for label in paths}
-        base = {label: measured[label][1] for label in paths} if options.base else None
-        changed = changes(new, base) if base else {}
-        failures = [f"{label} fails: {run['status']} {run['error']}" for label, run in sorted(new.items()) if run["status"] != 0] if not base else gates(
-            new, base, changed, lambda label: [min(run_tool(tool, paths[label])[3] for _ in range(2)) for tool in reversed(tools)])
+
+        def retime(label):
+            return [min(run_tool(tool, paths[label])[3] for _ in range(2)) for tool in reversed(tools)]
+
+        order = measured if options.shard else paths
+        new = {label: measured[label][0] for label in order}
+        base = {label: measured[label][1] for label in order} if options.base else None
+        if options.shard:
+            # Retime with the original library still on disk, after the worker pool stops.
+            timings = {label: retime(label) for label in timing_candidates(new, base)}
+            with open(options.json, "w") as out:
+                json.dump(dict(shard=options.shard, plan=plan, measured=measured, timings=timings), out)
+            print(f"Measured {len(measured)} of {len(plan)} programs; gates run on the combined measurements")
+            return
+        report(options, new, base, missing, retime)
+
+
+def report(options, new, base, missing, retime):
+    changed = changes(new, base) if base else {}
+    failures = [f"{label} fails: {run['status']} {run['error']}" for label, run in sorted(new.items()) if run["status"] != 0] if not base else gates(
+        new, base, changed, retime)
     total, before = totals(new), totals(base) if base else None
     total.update({key: len(names) for key, names in changed.items()})
 

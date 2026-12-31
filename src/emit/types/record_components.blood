@@ -7,6 +7,7 @@ priv struct RecordSolution {
     graph: lift.Fingerprint
     plan: RecordPlan
     proofs: Vec<((u64, u64), lift.Fingerprint)>
+    fits: Vec<CertainFit> = []
 }
 
 priv fn saved_records(bytes: [u8]) -> Option<RecordSolution> {
@@ -18,6 +19,50 @@ priv fn saved_records(bytes: [u8]) -> Option<RecordSolution> {
     if (try bind.finished(bytes, reader)).is_err() || check != lift.fingerprint(bytes[..end]) { return .None }
     for (_, slot) in saved.plan.ports { if slot >= saved.plan.choices.len() { return .None } }
     .Some(move saved)
+}
+
+/// A checkpoint ends *before* tentative ties, fields, through edges and
+/// witness weights. Leave the payload packed on whole and weak hits.
+@derive(bind.Pack)
+priv struct CertainFit {
+    key: (u64, u64)
+    stamp: lift.Fingerprint
+    bytes: Vec<u8>
+}
+
+priv struct CertainReplay {
+    prior: Map<(u64, u64), CertainFit> = Map.new()
+    next: Vec<CertainFit> = []
+    skipped: Vec<((u64, u64), u64)> = []
+    limit: u64 = 0
+    used: u64 = 0
+}
+
+priv fn save_fit(mut replay: CertainReplay, move fit: CertainFit) {
+    if fit.bytes.len() > replay.limit - replay.used { return }
+    replay.used += fit.bytes.len()
+    replay.next.push(move fit)
+}
+
+/// Inner hits count candidate relations, not inferred roots. Only charge the
+/// other relations of a weak component if we skipped a fit inside that component.
+priv struct RecordWork {
+    roots: Vec<u64> = []
+    relations: Vec<u64> = []
+}
+
+priv fn RecordWork.count(mut work: RecordWork, ports: Map<(u64, u64), bool>, skipped: Vec<((u64, u64), u64)>, mut cache: Reuse) {
+    let total: u64 = 0
+    let retained: u64 = 0
+    for (key, count) in skipped {
+        let .Some(i) = ports.index_of_opt(key) else { continue }
+        let root = work.roots[i]
+        total += work.relations[root]
+        work.relations[root] = 0
+        retained += count
+    }
+    cache.retained += retained
+    cache.visited += total - retained
 }
 
 /// Each part ends at a byte boundary in the ordinary whole-graph proof.
@@ -96,7 +141,7 @@ priv fn record_graph(shapes: Shapes, fields: Vec<(u64, u64)>) -> RecordEvidence 
 
 /// Rebuild weak components before attempting any fits. The fitted roots
 /// alone cannot explain a cut, an exclusion or a failed tentative join.
-priv fn partition_records(move evidence: RecordEvidence, previous: Vec<((u64, u64), lift.Fingerprint)>) -> (Map<(u64, u64), bool>, Vec<((u64, u64), lift.Fingerprint)>, u64) {
+priv fn partition_records(move evidence: RecordEvidence, previous: Vec<((u64, u64), lift.Fingerprint)>, mut work: RecordWork, track: bool) -> (Map<(u64, u64), bool>, Vec<((u64, u64), lift.Fingerprint)>, u64) {
     let parents = [i for i in 0..evidence.ports.len()]
     for part in evidence.parts {
         if part.a == part.b { continue }
@@ -105,6 +150,10 @@ priv fn partition_records(move evidence: RecordEvidence, previous: Vec<((u64, u6
         parents[b] = a
     }
     for i in 0..parents.len() { let root = component_root(mut parents, i); parents[i] = root }
+    if track {
+        work.relations = Vec.filled(parents.len(), 0)
+        for part in evidence.parts { if part.a != part.b { work.relations[parents[part.a]] += 1 } }
+    }
     // Thread the ordered spans for each component through the now-unused
     // second endpoint. One scratch buffer suffices even for many small groups.
     let heads = Vec.filled<u64>(parents.len(), std.u64.MAX)
@@ -140,6 +189,7 @@ priv fn partition_records(move evidence: RecordEvidence, previous: Vec<((u64, u6
     }
     let keep = evidence.ports.values_view_mut()
     for i in 0..parents.len() { keep[i] = keep[parents[i]] }
+    if track { work.roots = move parents }
     (move evidence.ports, move proofs, reused)
 }
 
@@ -226,6 +276,7 @@ priv fn solve_components(move shapes: Shapes, mut cache: Reuse) -> RecordPlan {
     let prior = saved_records(cache.bytes.view_of())
     let old = RecordPlan {}
     let previous: Vec<((u64, u64), lift.Fingerprint)> = []
+    let fits: Vec<CertainFit> = []
     if move prior is .Some(saved) {
         if saved.graph == graph {
             cache.reused += saved.proofs.len()
@@ -233,27 +284,46 @@ priv fn solve_components(move shapes: Shapes, mut cache: Reuse) -> RecordPlan {
         }
         old = move saved.plan
         previous = move saved.proofs
+        fits = move saved.fits
     }
     cache.bytes = []
-    let (keep, proofs, reused) = partition_records(move evidence, previous)
+    let work = RecordWork {}
+    let (keep, proofs, reused) = partition_records(move evidence, previous, mut work, !fits.is_empty())
     cache.reused += reused
     cache.computed += proofs.len() - reused
     order_relations(mut shapes)
     let plan = RecordPlan {}
     let order = if reused == 0 { Map.new() } else { dirty_records(mut shapes, mut fields, keep) }
+    let replay = CertainReplay { limit: std.num.min(cache.limit, bind.MAX_PACK_BYTES) }
+    for fit in move fits {
+        match keep.get_cloned(fit.key) {
+            .Some(true) => save_fit(mut replay, move fit)
+            .Some(false) => replay.prior.insert(fit.key, move fit)
+            .None => ()
+        }
+    }
     if reused < proofs.len() {
-        connect_ordered(mut shapes, fields)
+        connect_cached(mut shapes, fields, mut replay)
+        work.count(keep, replay.skipped, mut cache)
         plan = fitted_records(mut shapes)
     }
     if reused != 0 {
         plan = merge_records(move old, move plan, keep, order)
     }
-    let saved = RecordSolution { graph, plan: move plan, proofs: move proofs }
+    let saved = RecordSolution { graph, plan: move plan, proofs: move proofs, fits: move replay.next }
     let raw: Vec<u8> = []
     bind.Pack.pack(saved, mut raw.items)
+    // Optional fits must not evict an otherwise cacheable whole/weak plan.
     let check = lift.fingerprint(raw.view_of())
     bind.Pack.pack(check, mut raw.items)
-    cache.bytes = if raw.len() > bind.MAX_PACK_BYTES { [] } else { move raw }
+    if raw.len() > replay.limit && !saved.fits.is_empty() {
+        saved.fits.clear()
+        raw.clear()
+        bind.Pack.pack(saved, mut raw.items)
+        let fallback = lift.fingerprint(raw.view_of())
+        bind.Pack.pack(fallback, mut raw.items)
+    }
+    cache.bytes = if raw.len() > replay.limit { [] } else { move raw }
     cache.changed = true
     move saved.plan
 }
