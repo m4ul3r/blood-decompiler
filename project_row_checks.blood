@@ -1,0 +1,160 @@
+/// Check one run of neighboring functions before fetching their individual
+/// row proofs. The two sets of reads belong to different snapshots: describe
+/// sees this print batch's bodies; the printer has already taken them.
+namespace bloodcomp
+
+@derive(bind.Pack)
+priv struct RowCheck {
+    owners: Vec<u64>
+    first: emit.Basis
+    last: emit.Basis
+    incomplete: u64
+}
+
+/// Stay within the print batch. Restart at address boundaries too, so adding
+/// an entry does not move every subsequent window by one.
+@derive(Copy)
+priv struct Window { start: u64, end: u64 }
+
+priv fn windows(batch: [elf.Function]) -> Vec<Window> {
+    let out: Vec<Window> = []
+    let start: u64 = 0
+    while start < batch.len() {
+        let end = start + 1
+        while end < batch.len() && end - start < 32 && batch[start].addr >> 15 == batch[end].addr >> 15 { end += 1 }
+        out.push(Window { start, end })
+        start = end
+    }
+    out
+}
+
+priv fn check_page(pc: u64) -> u64 { pc >> 16 }
+
+priv fn checks_in(body: [u8]) -> Vec<RowCheck> fails { bsqlite.Error } {
+    let checks: Vec<RowCheck> = []
+    read_members(body, { pc, bytes =>
+        let check: RowCheck = unpack_record(bytes)?
+        if check.owners.is_empty() || check.owners[0] != pc || check.incomplete > check.owners.len() { fail bsqlite.Error.Corrupt }
+        if !check.first.looks.valid(true) || !check.last.looks.valid(true) || watch.depends_on_order(check.last.looks) { fail bsqlite.Error.Corrupt }
+        checks.push(move check)
+    })?
+    checks
+}
+
+priv fn prior_checks(mut ix: IndexStore) -> Map<u64, RowCheck> needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let out: Map<u64, RowCheck> = Map.new()
+    let bodies = ix.read(ix.ids_about(CHECKS))?
+    for some in move std.tasks.par_map_dynamic(bodies.view_of(), 1, { body => try checks_in(body) }) {
+        let entries = move some?
+        for check in move entries { let addr = check.owners[0]; out.insert(addr, move check) }
+    }
+    out
+}
+
+/// Include the witnesses supplied outside watched tables, in order. Both
+/// vectors in each Given are length-prefixed, including when they are empty.
+priv fn window_stamp(w: lift.World, hints: emit.Prototypes, reads: watch.Log, given: [Given]) -> lift.Fingerprint {
+    let facts = watch.grouped(w, reads)
+    facts.add(hints, reads)
+    let extra: buf<u8> = std.buf.new()
+    for item in given { pack_given(item, mut extra) }
+    facts.push(extra.view_of())
+    lift.fingerprint(facts.bytes())
+}
+
+priv fn RowCheck.holds(c: RowCheck, w: lift.World, hints: emit.Prototypes, batch: [elf.Function], given: [Given]) -> bool {
+    if batch.len() != c.owners.len() { return false }
+    for k in 0..batch.len() { if batch[k].addr != c.owners[k] { return false } }
+    window_stamp(w, hints, c.first.looks, given) == c.first.seen && window_stamp(w, hints, c.last.looks, []) == c.last.seen
+}
+
+/// Only windows that failed their combined check ask for individual bases.
+/// Even there, a changed input to one row need not invalidate any neighbor.
+priv struct Selection {
+    gaps: Vec<Window>
+    previous: Map<u64, RowBasis>
+    wanted: Vec<bool>
+    positions: Vec<u64>
+    places: Vec<u64>
+}
+
+priv fn select_rows(mut ix: IndexStore, mut checks: Map<u64, RowCheck>, w: lift.World, hints: emit.Prototypes, batch: [elf.Function], given: [Given],
+    is_new: bool, changed_order: bool, mut run: IndexRun) -> Selection needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let spans = windows(batch)
+    let fast = if is_new { Vec.filled(spans.len(), false) } else {
+        std.tasks.par_map_dynamic(spans.view_of(), 1, { s =>
+            checks.get_view(batch[s.start].addr) is .Some(c) && c.holds(w, hints, batch[s.start..s.end], given[s.start..s.end])
+        })
+    }
+    let pages: Vec<u64> = []
+    let gaps: Vec<Window> = []
+    let individual: Vec<u64> = []
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if fast[i] {
+            if checks.remove(batch[s.start].addr) is .Some(c) { run.incomplete += c.incomplete }
+            run.rows_grouped += s.end - s.start
+            continue
+        }
+        gaps.push(s)
+        for k in s.start..s.end {
+            individual.push(k)
+            if !is_new { pages.push(group_id(BASES, page_of(batch[k].addr))) }
+        }
+    }
+    pages.sort()
+    pages.dedup()
+    run.bases_read += pages.count { id => ix.rows.contains(id) }
+    let previous = if pages.is_empty() { Map.new() } else { prior_bases(mut ix, pages)? }
+    let need = if is_new { Vec.filled(individual.len(), true) } else {
+        std.tasks.par_map_dynamic(individual.view_of(), 8, { k =>
+            !(previous.get_view(batch[k].addr) is .Some(b) && row_holds(b, w, hints, given[k], changed_order))
+        })
+    }
+    let wanted = Vec.filled(batch.len(), false)
+    let positions = Vec.filled(batch.len(), 0u64)
+    let places: Vec<u64> = []
+    for i in 0..individual.len() {
+        let k = individual[i]
+        if need[i] { wanted[k] = true; positions[k] = places.len(); places.push(k) }
+        else if previous.get_view(batch[k].addr) is .Some(b) && b.is_incomplete { run.incomplete += 1 }
+    }
+    Selection { gaps, previous, wanted, positions, places }
+}
+
+priv fn early_check(s: Window, pick: Selection, batch: [elf.Function], given: [Given], pending: Vec<(Projection, Option<emit.Basis>)>,
+    w: lift.World, hints: emit.Prototypes) -> Option<emit.Basis> {
+    if s.end - s.start < 4 { return .None }
+    let g = watch.Group.new()
+    for k in s.start..s.end {
+        if pick.wanted[k] {
+            let .Some(b) = pending[pick.positions[k]].1 else { return .None }
+            if !g.add(b.looks) { return .None }
+        } else if !g.add(pick.previous.get_view(batch[k].addr)?.described.looks) { return .None }
+    }
+    let looks = watch.Group.compact(move g)
+    let seen = window_stamp(w, hints, looks, given[s.start..s.end])
+    .Some(emit.Basis { looks, seen })
+}
+
+/// Only non-consuming lookups may be checked on either side of print_all.
+/// Leave an order-sensitive print to the exact individual test in RowBasis.
+priv fn late_check(s: Window, pick: Selection, batch: [elf.Function], packing: Vec<Packing>, w: lift.World, hints: emit.Prototypes) -> Option<(emit.Basis, u64)> {
+    let g = watch.Group.new()
+    let incomplete: u64 = 0
+    for k in s.start..s.end {
+        if pick.wanted[k] {
+            let .Pending { basis, .. } = packing[pick.positions[k]] else { return .None }
+            let .Some(b) = basis else { return .None }
+            if watch.depends_on_order(b.printed.looks) || !g.add(b.printed.looks) { return .None }
+            if b.is_incomplete { incomplete += 1 }
+        } else {
+            let b = pick.previous.get_view(batch[k].addr)?
+            if watch.depends_on_order(b.printed.looks) || !g.add(b.printed.looks) { return .None }
+            if b.is_incomplete { incomplete += 1 }
+        }
+    }
+    let looks = watch.Group.compact(move g)
+    let seen = window_stamp(w, hints, looks, [])
+    .Some((emit.Basis { looks, seen }, incomplete))
+}

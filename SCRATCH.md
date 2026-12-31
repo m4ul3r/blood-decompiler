@@ -105,6 +105,10 @@ of the study count, not extra work. If it restored the previous analysis instead
 for subsequent use. Temporary reads by parallel tasks are counted separately and can include the same
 graph more than once. `retired packed` counts final graphs skipped at printing, not intermediate reports
 that a later round replaced.
+`study packs` counts the packs selected for the current loader assumptions, before inspecting their contents.
+`row checks` counts functions checked together and individual proof pages fetched when a group could not
+be reused. The same page can be requested in two print batches. `body-only inputs` counts individual
+observations proved by body identity and their direct arguments without replaying a table log.
 An annotation or checkpoint can advance the revision without making the index stale.
 
 Examples of edits (use addresses and types appropriate to the selected image):
@@ -214,6 +218,9 @@ makes, including missing entries (`watch/`).
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
 undo. The scheduler still applies all results in the usual order, and an old result never counts as something that is known.
+The directory lets a run skip packs for a different mapping or debug source. It is not evidence for a
+hit: each selected pack must still match the program and the loader. A group can replay its combined
+read list without unpacking the individual lists. A changed input sends it back to those lists.
 In a wave, unchanged groups can skip the individual jobs. A group names the exact studies from checked
 packs, in order. All the lookups of its members must still match in this wave. A mismatch, a lost read
 log or a removed pack sends the work back to individual checks. The optional scheduling data is bounded
@@ -226,6 +233,10 @@ fingerprint applies either way. When a task needs a callee's graph it can open i
 waves a pass can open just the graphs it needs. Even a graph left packed is removed at its original
 place in the print batch, so later lookups see the same callees as in a fresh analysis.
 Each function's index rows likewise keep a record of the lookups made while describing and printing it.
+Small windows of neighboring functions also have a joint check. The check includes the ordered entry
+addresses, edits, caller evidence, lookups before printing and lookups during printing. A successful
+check leaves the individual proof pages on disk. An order-sensitive print still needs its own proof.
+Within a failed window the index checks each row, rather than printing every neighbor again.
 The type pass saves each body's own observations, including strings, tables and the uses of call results,
 with the body and the other inputs it read. It combines them in the current order, never starting with an old
 inferred type. A removed caller can thus withdraw the only evidence for a shared type. When two records
@@ -1600,8 +1611,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   note, if the function saves a register right below it (`word_before` in `tests/by_value.c`).
 - On 32-bit machines, `table[k - 1000]` without any test of `k` counts in a unit from what is 4,000 bytes in front of the table. If
   that is another variable, there is no note.
-- A project refresh can skip decoding the IR of unchanged studies, but still reads the study packs,
-  validates inputs and applies results in order. Type and record propagation still cross functions.
+- A project refresh can skip unrelated proof pages and individual read logs. It still inflates the
+  eligible study packs, applies results in order and combines the retained inputs for all current bodies.
+  Type and record propagation still cross functions.
   ARM32 aggregate inference reads the calls and register pairs of every final body.
   An edit can have a wide effect: a prototype for `lua_gettop` can change a field in a record shared
   by most of Lua, requiring hundreds of new descriptions.

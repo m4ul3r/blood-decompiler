@@ -3,7 +3,7 @@
 /// lifting or printing cannot expose its half-written generation to a reader.
 namespace bloodcomp
 
-priv const INDEX_VERSION: i64 = 10
+priv const INDEX_VERSION: i64 = 11
 
 priv fn index_mode(im: elf.Image, addr: u64) -> str {
     match im.machine {
@@ -127,9 +127,9 @@ priv fn prior_stamps(mut ix: IndexStore, entries: [u64]) -> Map<u64, Vec<u8>> ne
 @derive(bind.Pack)
 priv struct RowBasis { described: emit.Basis, printed: emit.Basis, is_incomplete: bool }
 
-priv fn prior_bases(mut ix: IndexStore) -> Map<u64, RowBasis> needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+priv fn prior_bases(mut ix: IndexStore, pages: [u64]) -> Map<u64, RowBasis> needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
     let out: Map<u64, RowBasis> = Map.new()
-    let bodies = ix.read(ix.ids_about(BASES))?
+    let bodies = ix.read(pages)?
     for group in move std.tasks.par_map_dynamic(bodies.view_of(), 4, { body => try bases_in(body) }) {
         let bases = move group?
         for (owner, basis) in move bases { out.insert(owner, basis) }
@@ -139,7 +139,7 @@ priv fn prior_bases(mut ix: IndexStore) -> Map<u64, RowBasis> needs { std.sys.Fs
 
 priv fn bases_in(body: [u8]) -> Vec<(u64, RowBasis)> fails { bsqlite.Error } {
     let out: Vec<(u64, RowBasis)> = []
-    for one in open_group(body)? { out.push((one.owner, unpack_record<RowBasis>(one.bytes)?)) }
+    read_members(body, { pc, bytes => out.push((pc, unpack_record<RowBasis>(bytes)?)) })?
     out
 }
 
@@ -147,16 +147,24 @@ priv fn bases_in(body: [u8]) -> Vec<(u64, RowBasis)> fails { bsqlite.Error } {
 /// callers have.
 priv struct Given { edits: Vec<Edit> = [], calls: Vec<CallObservation> = [] }
 
+priv fn pack_given(g: Given, mut raw: buf<u8>) {
+    bind.Pack.pack(g.edits.len(), mut raw)
+    for e in g.edits {
+        bind.Pack.pack(e.kind, mut raw)
+        bind.Pack.pack(e.key, mut raw)
+        bind.Pack.pack(e.value, mut raw)
+    }
+    bind.Pack.pack(g.calls, mut raw)
+}
+
 priv fn Given.bytes(g: Given) -> Vec<u8> {
     let raw: buf<u8> = std.buf.new()
-    bind.Pack.pack(g.edits.len(), mut raw)
-    for e in g.edits { bind.Pack.pack((e.kind.clone(), e.key.clone(), e.value.clone()), mut raw) }
-    bind.Pack.pack(g.calls, mut raw)
+    pack_given(g, mut raw)
     bind.derive.vec_from_buf(move raw)
 }
 
 /// Whether the rows with this basis would come out the same again.
-priv fn RowBasis.holds(b: RowBasis, w: lift.World, hints: emit.Prototypes, given: Given, changed_order: bool) -> bool {
+priv fn row_holds(b: RowBasis, w: lift.World, hints: emit.Prototypes, given: Given, changed_order: bool) -> bool {
     // Printing can relift a caller and see a callee only if it still belongs to a later batch.
     if changed_order && watch.depends_on_order(b.printed.looks) { return false }
     hints.seen_at(w, b.described.looks, given.bytes()) == b.described.seen && hints.seen_at(w, b.printed.looks, []) == b.printed.seen
@@ -226,6 +234,8 @@ priv fn fill_index(mut ix: IndexStore, move w: lift.World, edits: [Edit], scope:
     if reset || ix.run.generation == 0 { ix.forget(0)? }
     if scope is .Some(key) {
         let (studies, ids) = prior_studies(mut ix, mut w, key)?
+        run.packs_selected = studies.used.len()
+        run.packs_total = ids.len()
         studies.defer_ir = true
         read_schedule(mut ix, mut studies)?
         w.learn_indexed(roots, mut studies)
@@ -279,25 +289,25 @@ priv fn fill_index(mut ix: IndexStore, move w: lift.World, edits: [Edit], scope:
         }
     }
     if !run.base.is_empty() { watch.listen(mut w, true); watch.listen(mut hints, true) }
-    let bases = if is_new { Map.new() } else { prior_bases(mut ix)? }
+    let checks = if is_new { Map.new() } else { prior_checks(mut ix)? }
     // Describe each function before print_all takes its body.
     for part in 0..(functions.len() + PART - 1) / PART {
         let end = std.num.min((part + 1) * PART, functions.len())
         let start = part * PART
         let batch = functions.view_of()[start..end]
-        let all = [k for k in 0..batch.len()]
-        let wanted: Vec<bool> = if is_new { Vec.filled(batch.len(), true) } else {
-            std.tasks.par_map_dynamic(all.view_of(), 8, { k => !(bases.get_view(batch[k].addr) is .Some(basis) && basis.holds(w, hints, given[start + k], changed_order)) })
-        }
-        for k in all { if !wanted[k] && bases.get_view(batch[k].addr) is .Some(basis) && basis.is_incomplete { run.incomplete += 1 } }
-        let places = [k for k in all if wanted[k]]
+        let extra = given.view_of()[start..end]
+        let pick = select_rows(mut ix, mut checks, w, hints, batch, extra, is_new, changed_order, mut run)?
+        let places: view Vec<u64> = pick.places
         if !places.is_empty() && w.finished.deferred != 0 {
             watch.listen(mut w, false)
             w.materialize_many([batch[k].addr for k in places])
             watch.listen(mut w, true)
         }
         let pending = std.tasks.par_map_dynamic(places.view_of(), 1, { k => describe(w, hints, batch[k], given[start + k]) })
-        let outputs = print_all(mut w, batch, mut hints, emit.RecordSelection.all(), wanted)
+        let early = if run.base.is_empty() { [] } else {
+            std.tasks.par_map_dynamic(pick.gaps.view_of(), 1, { s => early_check(s, pick, batch, extra, pending, w, hints) })
+        }
+        let outputs = print_all(mut w, batch, mut hints, emit.RecordSelection.all(), pick.wanted)
         let previous = if is_new { Map.new() } else { prior_stamps(mut ix, [batch[k].addr for k in places])? }
         // print_all keeps input order, omitting entries without a body.
         let i: u64 = 0
@@ -321,6 +331,20 @@ priv fn fill_index(mut ix: IndexStore, move w: lift.World, edits: [Edit], scope:
             i += 1
         }
         if j != outputs.len() { fail bsqlite.Error.Corrupt }
+        if !early.is_empty() {
+            let late = std.tasks.par_map_dynamic(pick.gaps.view_of(), 1, { s => late_check(s, pick, batch, packing, w, hints) })
+            let n: u64 = 0
+            for first in move early {
+                let slot = n
+                n += 1
+                let .Some(before) = move first else { continue }
+                let .Some((last, incomplete)) = std.mem.take(mut late[slot]) else { continue }
+                let s = pick.gaps[slot]
+                let owners = [batch[k].addr for k in s.start..s.end]
+                let pc = owners[0]
+                say(mut groups.checks, check_page(pc), pc, wire(RowCheck { owners, first: before, last, incomplete }))
+            }
+        }
         std.tasks.par_for_chunks_mut(mut packing, 4, { _, mut some => for one in mut some { one.pack(w.image, batch) } })
         let all: Vec<Packed> = Vec.with_capacity(packing.len())
         for one in move packing { if one is .Packed(packed) { all.push(move packed) } else { fail bsqlite.Error.Corrupt } }
@@ -330,6 +354,9 @@ priv fn fill_index(mut ix: IndexStore, move w: lift.World, edits: [Edit], scope:
             if !one.basis.is_empty() { say(mut groups.bases, page_of(one.addr), one.addr, one.basis) }
         }
     }
+    // Successful windows were removed above. Drop all other old proofs,
+    // including those whose first function is no longer an entry.
+    for pc in checks.keys_view() { groups.checks.gone.insert(pc); groups.checks.pages.insert(check_page(pc)) }
     finish_groups(mut groups, mut ix)?
     if move schedule is .Some((plan, limit)) { write_schedule(mut ix, move plan, limit)? }
     run.deferred = w.finished.deferred
