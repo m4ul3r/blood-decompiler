@@ -1226,19 +1226,27 @@ proves correct behavior. For timing and peak memory, run one input per process.
   code hands on or leaves. Code gets to such a handler without a mention of its address: it runs into it from
   the function before, or loads what the slot holds and goes there, and it can make the address of the slot in
   any way (a word, `mov.w` with a displacement, `movw`, a word in other data). Only lifting a function shows
-  that. So if somebody asks for single functions and one of them may be such a handler (all of the above but
-  the caller), `World.find_callers` returns every other function of the file as a caller, and they are analyzed
-  as witnesses. The handler then has the parameters and the calls that the whole file has for it; types of
-  variables and of other functions can still differ, as for any function that is asked for alone. One case is
-  still different: a witness that something in the file calls takes the registers that it only hands on for
-  leftovers (`.Left` in `World.note_arguments`), although its callers are analyzed here, too. A handler that
-  does nothing but jump through a pointer then hands on fewer registers than in the whole file, with the usual
-  note, if the function that leads to it has a caller of its own. That costs
-  about what the whole file costs (betaflight for an STM32F405, 4185 functions: 0.64 s instead of 0.10 s; a
-  function that is no such handler takes 0.10 s as before). Nothing watches a run for single functions, so a
-  function that ends the program while it is analyzed ends such a query, too, where the whole file leaves it
-  out with a notice. FreeRTOS compares the slots for SVC and PendSV with its handlers, so the address of those
-  two is elsewhere, too, and they stay as they were. The table adds no functions.
+  that. So if somebody asks for single functions and one of them is still such a handler when the first
+  learning has settled, `World.ask_who_enters` has every function that is not analyzed yet looked at, the rare
+  paths of functions among them, as limited witnesses of their own kind (`Scheduler.entry_witnesses`): they
+  only count for these handlers (`Scheduler.entered`) and for each other (`World.has_a_say`), because the same
+  ways lead to any other function, and nobody has asked who gets to those. `World.find_callers` is as it is
+  without a table. The step comes after the other questions of `World.learn_using`, which pick a few callers
+  among the functions that are not analyzed: it leaves none, and `World.ask_about_seconds` would have all
+  callers of a function analyzed again and heard, not the four smallest. It does not touch `asked`, so the
+  number of questions that this one may ask stays as it was. All functions are analyzed then, so a witness
+  that this step adds knows what it was called with, and does not take the registers that it only hands on
+  for leftovers (`World.has_unseen_callers`); a witness that was there before stays as it was for the
+  function that it was looked at for. The handler has the parameters and the calls that the whole file
+  has for it; types of variables and of other functions can still differ, as for any function that is asked
+  for alone. Two things still get from these witnesses to other functions, and no input shows either: what one
+  of them writes to a slot of the linker's table counts for everybody (so `World.slots_in_doubt` says nothing
+  on this path), and a witness that `World.find_callers` found is analyzed again when one that it calls turns
+  out to have a signature. That costs about what the whole file costs, and nothing for a selection without
+  such a handler. Nothing watches a run for single functions, so a function that ends the program while it is
+  analyzed ends such a query, too, where the whole file leaves it out with a notice. FreeRTOS compares the
+  slots for SVC and PendSV with its handlers, so the address of those two is elsewhere, too, and they stay as
+  they were. The table adds no functions.
 - AAPCS32 has all arguments without a name in one array, so `src/lift/calls/register_save` recognizes a variadic function
   by where that is and not by its prologue: the function saves the other registers right below the arguments
   on the stack, and takes the address of the first one. A structure that arrives in registers and on the
