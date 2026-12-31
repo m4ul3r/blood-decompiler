@@ -1139,9 +1139,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
 - What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
   drop the argument, and nothing there would say so. System calls are left out: how many arguments they have depends on the
-  number, so callers of functions such as `munmap` in a static program still drop them. On ARM64 the register that `sys`
-  or `msr nzcv` hands to the system counts as read, like the two sources of `crc32` (`ir.Func.consumed`), so it is a
-  parameter, and a result that goes there is used.
+  number, so callers of functions such as `munmap` in a static program still drop them. On ARM64 the general registers
+  that such an instruction reads are in `arm64.Insn.read`, whole or by half, for every class that can come without a
+  model: what it stores or hands over, and the address that it works at. `Lifter.arm64_unmodelled` counts them as read
+  (`ir.Func.consumed`), so each is a parameter of that width, and a result that goes there is used. A new class without
+  a model needs a row there. `sp` is never among them.
 - `lwl` and `lwr`, or `swl` and `swr`, are one word at any address. The second can be anywhere later in the block if
   nothing in between uses the register or changes memory (`mips_partner`). `unit` reads and writes four bytes there,
   because a C compiler takes the address of a word for a multiple of four. Output for reading shows the word.
@@ -1190,7 +1192,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   variable is in `ir.Func.consumed` and counts as used until the last `compact` before the text: otherwise parameters and
   results that only such an instruction gets would be missing, or narrower than what it gets. An analysis that goes
   through statements for the uses of a value has to look there as well. `x86.reads_first` has the instructions that read
-  what they write. If such an instruction reads an address on the stack, its result can be that address, so what it leads
+  what they write. The registers that it names count in the same way (`Lifter.note_registers`): every register operand
+  that it does not only write (`x86.reads_operand`), and base and index of an address, unless that counts from the stack
+  pointer. An argument on the stack that nothing else in the function looks at has no variable, so a load of it stands
+  for the read. If such an instruction reads an address on the stack, its result can be that address, so what it leads
   to stays in memory (`Lifter.let_out`).
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `src/cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
@@ -1608,10 +1613,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   calculations in order with a call that sets the direction of rounding, like `fesetround`, and there is no note.
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
   `cpy`/`set`, `crc32`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
-  middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes. A register that an instruction without
-  a model reads is only a parameter for `sys`, `msr nzcv` and the ones with two sources such as `crc32`: after
-  `stg x0, [x1]` or `setp` callers drop the argument, as they do on x86 after `ptwrite rdi`, with nothing but the
-  instruction itself to say so.
+  middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
+- What an instruction without a model reads from a vector or floating-point register counts only on MIPS, so after
+  `fjcvtzs`, `fcmla` or `gf2p8mulb` the function has no parameter for it and callers drop the argument, with nothing
+  but the instruction itself to say so. The same goes for what an x86 instruction reads without naming it (`wrmsr`,
+  the mask of `xsave`), for an argument on the stack that is not 1, 2, 4 or 8 bytes long (`fbld`), and for every
+  register on 32-bit ARM (`crc32w`, `vld1`, `vdup`), which has no table of what is read.
 - 32-bit ARM: no model for NEON, `crc32` and the instructions for AES and SHA.
 - x86 has no model for these, either:
   - vectors: SM3, SM4, GFNI, AVX-VNNI in all variants, AVX-IFMA, AVX-NE-CONVERT and `maskmovdqu`.
