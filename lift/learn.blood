@@ -690,10 +690,12 @@ pub fn World.study(w: World, addr: u64, cache_body: bool = false) -> Report {
     if lifted.puts_number { w.note_put_back(lifted.f, mut notes) }
     if lifted.puts_second { w.note_put_back(lifted.f, mut notes, true) }
     let leftover = if w.convention.float_count > 0 && !w.convention.is_narrow() { Option.Some(w.leftover(lifted)) } else { Option<Leftover>.None }
-    // AAPCS64 has a single result. Only the numbers that survive the choice of
-    // result can show what a callee returned; note_results follows those below.
-    if w.convention.style != .Aapcs64 { w.note_passed_numbers(addr, lifted.f, mut notes) }
+    // AAPCS64 aggregates are followed by note_results below. A whole v0
+    // leaves no room in the signature for the other vectors it came with.
+    let before_numbers = notes.len()
+    w.note_passed_numbers(addr, lifted.f, mut notes)
     let done = w.finalize(addr, move lifted, false)
+    if w.convention.style == .Aapcs64 && done.signature.result != .Quad { notes.truncate(before_numbers) }
     w.note_results(addr, done.lifted, mut notes)
     if !w.mode.is_exact() && done.signature.result != .Void && !done.signature.result.is_float() {
         for to in w.dead_returns(done.lifted.f).values() { if w.image.function_at(to) is .Some(_) { notes.push(.Used { to, is_real: true, is_sure: true }) } }
@@ -1607,13 +1609,22 @@ priv fn World.note_passed_numbers(w: World, addr: u64, f: ir.Func, mut notes: Ve
     let own = w.numbers_used(addr)
     if own < 2 { return }
     for b in f.blocks {
-        let .Return { rest, .. } = b.end else { continue }
+        let .Return { float, rest, .. } = b.end else { continue }
         let r = f.rest_of(rest)
         let all = [r.second, r.third, r.fourth]
         for k in 1..std.num.min(own, 4) {
             if all[k - 1] == ir.NONE { continue }
             let n = f.nodes[f.bare(all[k - 1])]
             if n.op != .CallExtra || ir.extra_of(n).number() != .Some(k) { continue }
+            // A call can leave v1 behind even when the function returns
+            // something else. Require both halves of v0 from that same call.
+            if w.convention.style == .Aapcs64 {
+                if float == ir.NONE || r.upper == ir.NONE { continue }
+                let low = f.node(float)
+                if low.op != .FloatWord || !f.is_other_half(float, r.upper) { continue }
+                let whole = f.node(low.a)
+                if whole.op != .CallExtra || whole.call_index() != n.call_index() { continue }
+            }
             if f.calls[n.call_index()].callee is .Direct(to) && !(w.is_foreign(to) && w.signature(to) is .None) { notes.push(.Numbers { to, count: k + 1 }) }
         }
     }
@@ -1829,7 +1840,8 @@ priv fn World.open_limits(w: World, lifted: Lifted) -> Vec<u64> {
 priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec<Note>) -> (bool, bool) {
     let is_called = w.scheduler.witnesses.contains(addr) && w.may_be_called(addr)
     let f: view ir.Func = lifted.f
-    let own = w.given.get_cloned(addr) ?? 0
+    let supplied = w.given.get_cloned(addr) ?? 0
+    let own = supplied
     if lifted.used > own { own = lifted.used }
     let live = f.live()
     let users = f.users(live)
@@ -1854,6 +1866,19 @@ priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec
         let shown = if c.passed_on < own { c.passed_on } else { own }
         if c.passed_on > own { is_starved = true }
         if c.written > shown { shown = c.written }
+        // A callback deferred until its callers are known can still get a
+        // suffix after a replaced argument. Use only the caller's supply.
+        // Elsewhere this can pass unrelated live registers to opaque calls,
+        // so only the text to run errs on the side of passing them too.
+        if w.convention.style == .Aapcs64 && c.written > 0 && c.written < c.registers.len() &&
+            (w.mode.is_exact() || w.held_back.contains(to)) {
+            let limit = std.num.min(supplied, w.limits.get_cloned(addr) ?? w.convention.int_count)
+            for k in c.written..c.registers.len() {
+                if !is_untouched(w.convention, f, c.registers[k], k) { break }
+                if k >= limit { is_starved = true; break }
+                shown = std.num.max(shown, k + 1)
+            }
+        }
         let set = w.limit_at(lifted, c, false, mut [])
         if set < c.registers.len() { notes.push(.Limit { to, count: set }) }
         for k in c.written..c.registers.len() {
@@ -1870,7 +1895,10 @@ priv fn World.note_arguments(w: World, addr: u64, lifted: Lifted, mut notes: Vec
         while passed < (if is_likely { passed_floats } else { std.num.min(passed_floats, own_numbers) }) && is_only_for(f, users, numbers_given.get_cloned(XMM_LOW.to_u64() + passed) ?? ir.NONE, c.node) { passed += 1 }
         let numbers = std.num.max(c.written_floats, passed)
         // The result of the last call is for this one if nothing else uses it.
-        if numbers == 0 && c.left_float != ir.NONE && users[f.resolve(c.left_float)].is_empty() { numbers = 1 }
+        if numbers == 0 && c.left_float != ir.NONE {
+            let id = f.resolve(c.left_float)
+            if users[id].is_empty() || (f.nodes[id].bits == 128 && is_left_for(f, users, id, c.node)) { numbers = 1 }
+        }
         let whole: u32 = 0
         if w.convention.style == .Aapcs32 {
             for k in 0..numbers {
@@ -2640,7 +2668,7 @@ pub fn World.describe(w: World, lifted: Lifted, result: abi.Kind) -> abi.Signatu
     let widths = input_widths(lifted.f)
     for v in lifted.unmodelled.items_view() { if !widths.contains(v) { widths.insert(v, if v < XMM_LOW.to_u64() { c.word } else { 64 }) } }
     let s = abi.Signature { result, params: [], format: 0, scans: false, open: false, beyond: false, ignored: 0, registers, pair: false, place: 0 }
-    if !w.mode.is_exact() { s.reads_format = w.reads_format(lifted.slots, lifted.f) }
+    if !w.mode.is_exact() || c.stack_varargs { s.reads_format = w.reads_format(lifted.slots, lifted.f) }
     s.list = w.passes_list(lifted.slots, lifted.f)
     if lifted.variadic is .Some(v) {
         s.open = true

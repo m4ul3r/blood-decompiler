@@ -185,3 +185,184 @@ test "Darwin ARM64 a direct list call beyond the image uses the outgoing word, n
         assert arg.bits == 32 && arg.op == .Add && f.as_const(arg.b) == .Some(7)
     }
 }
+
+/// Three local functions without names. The last reads a word for '%'. The middle
+/// function can give it the list directly or pass its address through another helper.
+priv fn local_list(setup: [u32], text: str, mode: lift.OutputMode, by_ref: bool = false, sign: u32 = 37, fixed: bool = false, after: [u32] = []) -> lift.World needs { std.tasks.Tasks } {
+    let code = std.bytes.Bytes.new()
+    // sub sp,sp,#48; stp x29,x30,[sp,#32]; ...; bl wrapper
+    for word in [0xd100_c3ffu32, 0xa902_7bfd] { code.push_u32_le(word) }
+    for word in setup { code.push_u32_le(word) }
+    code.push_u32_le(0x9400_0000 + ((0x40 - code.len()) / 4).to_u32())
+    for word in after { code.push_u32_le(word) }
+    for word in [0xa942_7bfdu32, 0x9100_c3ff, 0xd65f_03c0] { code.push_u32_le(word) }
+    while code.len() < 0x40 { code.push_byte(0) }
+    // stp x29,x30,[sp,#-32]!; add x1,sp,#32
+    code.push_u32_le(0xa9be_7bfd)
+    code.push_u32_le(0x9100_83e1)
+    if by_ref {
+        // str x1,[sp,#16]; add x1,sp,#16
+        code.push_u32_le(0xf900_0be1)
+        code.push_u32_le(0x9100_43e1)
+    } else if fixed {
+        // A separate, named stack operand is not a list.
+        code.push_u32_le(0xf940_0422) // ldr x2,[x1,#8]
+    }
+    let to = if by_ref { 0x70u64 } else { 0x80u64 }
+    code.push_u32_le(0x9400_0000 + ((to - code.len()) / 4).to_u32())
+    code.push_u32_le(0xa8c2_7bfd)
+    code.push_u32_le(0xd65f_03c0)
+    let starts = [0x1000u64, 0x1040].to_vec()
+    if !after.is_empty() {
+        starts.push(0x1060)
+        while code.len() < 0x60 { code.push_byte(0) }
+        code.push_u32_le(0xf940_03e0) // ldr x0,[sp]
+        code.push_u32_le(0xd65f_03c0)
+    }
+    if by_ref {
+        starts.push(0x1070)
+        while code.len() < 0x70 { code.push_byte(0) }
+        code.push_u32_le(0xf940_0021) // ldr x1,[x1]
+        code.push_u32_le(0x1400_0003) // b reader
+    }
+    starts.push(0x1080)
+    while code.len() < 0x80 { code.push_byte(0) }
+    // ldrb w8,[x0]; cmp w8,#sign; b.ne empty; ldr w0,[x1]; ret; empty: mov w0,#0; ret
+    for word in [0x3940_0008u32, 0x7100_011f + (sign << 10), 0x5400_0061, 0xb940_0020,
+        0xd65f_03c0, if fixed { 0xaa02_03e0 } else { 0x5280_0000 }, 0xd65f_03c0] { code.push_u32_le(word) }
+    while code.len() < 0xa0 { code.push_byte(0) }
+    code.push_str(text)
+    code.push_byte(0)
+    learned_format(.MachO, .Arm64, code.view_of(), starts.view_of(), 0x10a0, starts.view_of(), mode)
+}
+
+test "Darwin ARM64 a local format reader receives the incoming cursor directly or by reference" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for mode in [lift.OutputMode.Readable, .Fragments, .Unit] {
+            for by_ref in [false, true] {
+                // str x0,[sp]; mov x0,#0x10a0
+                let w = local_list([0xf900_03e0, 0xd282_1400], "%d", mode, by_ref)
+                let sig = w.found.get(0x1040)?
+                assert sig.open && sig.forwards_rest && sig.params.len() == 1
+                let .Some((lifted, s)) = w.take_finished(0x1000) else { assert false; return }
+                let f: view ir.Func = lifted.f
+                let call: view ir.Call = f.calls[0]
+                assert s.params.len() == 1 && call.args.len() == 2 && call.words == 1
+                assert f.node(call.args[1]).bits == 32 && f.node(f.bare(call.args[1])).op == .Input && f.node(f.bare(call.args[1])).imm == 0
+                assert !(lifted.problems.any { p => p.category == .Arguments })
+            }
+        }
+    }
+}
+
+test "Darwin ARM64 a format held across a loop still determines the width of a stacked word" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Save x19,x20; mov x19,#0x10a0; mov x20,x0; again: str x20,[sp];
+        // mov x0,x19; bl wrapper; subs x20,x20,#1; b.ne again; restore x19,x20.
+        for mode in [lift.OutputMode.Readable, .Fragments, .Unit] {
+            let w = local_list([0xa901_53f3, 0xd282_1413, 0xaa00_03f4, 0xf900_03f4, 0xaa13_03e0],
+                "%d", mode, false, 37, false, [0xf100_0694, 0x54ff_ff81, 0xa941_53f3])
+            let .Some((lifted, _)) = w.take_finished(0x1000) else { assert false; return }
+            let f: view ir.Func = lifted.f
+            let c: view ir.Call = f.calls[0]
+            assert c.args.len() == 2 && f.node(c.args[1]).bits == 32
+            assert f.node(f.bare(c.args[1])).op == .Phi
+        }
+    }
+}
+
+test "Darwin ARM64 a later fixed argument reusing part of a slot does not hide an earlier list" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // str x0,[sp]; mov x0,#0x10a0; bl wrapper; strb w0,[sp]; bl 1060.
+        let w = local_list([0xf900_03e0, 0xd282_1400], "%lld", .Readable, false, 37, false, [0x3900_03e0, 0x9400_0012])
+        let .Some((lifted, _)) = w.take_finished(0x1000) else { assert false; return }
+        let f: view ir.Func = lifted.f
+        assert f.calls[0].args.len() == 2 && f.calls[1].args.len() == 9
+        let word = f.node(f.calls[0].args[1])
+        assert word.op == .Input && word.imm == 0 && word.bits == 64
+        assert !(lifted.problems.any { p => p.category == .Arguments && p.addr == f.calls[0].addr })
+        // A real load after the call can instead mean a saved local.
+        let other = local_list([0xf900_03e0, 0xd282_1400], "%lld", .Readable, false, 37, false, [0xf940_03e0])
+        let .Some((saved, _)) = other.take_finished(0x1000) else { assert false; return }
+        assert saved.problems.any { p => p.category == .Arguments && p.addr == saved.f.calls[0].addr }
+    }
+}
+
+test "Darwin ARM64 a later stack store does not fill every register of an earlier call" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // mov x0,#7; bl 1200; mov x0,#0x10a0; bl wrapper; mov x8,#4; str x8,[sp]; bl 1060.
+        let w = local_list([0xd280_00e0, 0x9400_007d, 0xd282_1400], "plain", .Readable, false, 37, false,
+            [0xd280_0088, 0xf900_03e8, 0x9400_0010])
+        let .Some((lifted, s)) = w.take_finished(0x1000) else { assert false; return }
+        let f: view ir.Func = lifted.f
+        assert s.params.is_empty() && f.calls[0].args.len() == 1 && f.is_const(f.calls[0].args[0], 7)
+        assert f.calls[1].args.len() == 1
+        assert f.calls[2].args.len() == 9 && f.is_const(f.calls[2].args[8], 4)
+    }
+}
+
+test "Darwin ARM64 a local literal can resolve an empty list but cannot invent a word across a gap" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (text, setup, passed, missing) in [
+            ("plain %%", [0xd282_1400u32].to_vec(), 0u64, false),
+            ("%s", [0xd282_1400u32].to_vec(), 0, true),
+            ("%s", [0xb900_03e0u32, 0xd282_1400].to_vec(), 1, true), // str w0,[sp] is not a pointer
+            ("%s %s %s", [0xf900_03e0u32, 0xf900_0be1, 0xd282_1400].to_vec(), 1, true),
+            ("%?", [0xd282_1400u32].to_vec(), 0, true),
+            ("", [0xd503_201fu32].to_vec(), 0, true),
+        ] {
+            let w = local_list(setup.view_of(), text, .Readable)
+            let .Some((lifted, _)) = w.take_finished(0x1000) else { assert false; return }
+            let call: view ir.Call = lifted.f.calls[0]
+            assert call.args.len() == 1 + passed && call.words == passed
+            assert (lifted.problems.any { p => p.category == .Arguments && p.addr == call.addr }) == missing
+        }
+    }
+}
+
+test "Darwin ARM64 a local format never cuts off an extra outgoing operand" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for mode in [lift.OutputMode.Readable, .Unit] {
+            for text in ["plain", "%d"] {
+                // stp x0,x1,[sp]; mov x0,#0x10a0
+                let w = local_list([0xa900_07e0, 0xd282_1400], text, mode)
+                let .Some((lifted, s)) = w.take_finished(0x1000) else { assert false; return }
+                let f: view ir.Func = lifted.f
+                let call: view ir.Call = f.calls[0]
+                assert s.params.len() == 2 && call.args.len() == 3 && call.words == 2
+                for i in 0..2u64 {
+                    let n = f.node(call.args[1 + i])
+                    assert n.bits == 64 && n.op == .Input && n.imm == i
+                }
+            }
+        }
+    }
+}
+
+test "Darwin ARM64 a nonformat reader or a separate stack field cannot establish a short variadic prefix" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (sign, fixed) in [(33u32, false), (37, true)] {
+            let w = local_list([0xd282_1400], "message", .Readable, false, sign, fixed)
+            let sig = w.found.get(0x1040)?
+            assert sig.params.len() >= 8 && !sig.forwards_rest
+            let .Some((lifted, _)) = w.take_finished(0x1000) else { assert false; return }
+            assert lifted.problems.any { p => p.category == .Arguments && p.addr == lifted.f.calls[0].addr }
+        }
+    }
+}
+
+test "Darwin ARM64 a local format loop advances from the first incoming stack word" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // mov x9,sp; mov w1,#0; loop: ldrb w8,[x0],#1; cmp w8,#37; b.ne end;
+        // ldr w8,[x9],#8; add w1,w1,w8; b loop; end: mov w0,w1; ret
+        for sign in [37u32, 36] {
+            let code = std.bytes.Bytes.new()
+            for word in [0x9100_03e9u32, 0x5280_0001, 0x3840_1408, 0x7100_011f + (sign << 10), 0x5400_0081,
+                0xb840_8528, 0x0b08_0021, 0x17ff_fffb, 0x2a01_03e0, 0xd65f_03c0] { code.push_u32_le(word) }
+            let w = learned_format(.MachO, .Arm64, code.view_of(), [0x1000], 0x1028, [0x1000], .Readable)
+            let sig = w.found.get(0x1000)?
+            assert sig.open && sig.beyond
+            assert sig.params.len() == if sign == 37 { 1 } else { 8 }
+        }
+    }
+}

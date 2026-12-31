@@ -174,24 +174,40 @@ priv fn find_variadic(w: World, slots: Vec<Slot>, f: ir.Func, words: u64) -> Opt
     let c = w.convention
     if c.is_in_a_row() { return find_variadic_in_a_row(w, slots, f, words) }
     if c.stack_varargs {
-        let (at, _) = open_end(c, f, c.stack_start)?
+        let (at, way) = open_end(c, f, c.stack_start)?
         let on_stack = c.stack_index(at)?
         // There is no register save area on Darwin. When the callee passes the entry stack pointer
         // straight on as a list, only registers used by the function itself can have names.
         let ints = c.int_count
         let floats: u64 = 0
         let area = NOWHERE
-        if w.hands_list(f, at) || f.calls.any({ call => w.may_hand_list(f, call, at) }) {
-            area = EMPTY
+        let known = w.hands_list(f, at) || f.calls.any({ call => w.may_hand_list(f, call, at) })
+        if known || on_stack == 0 {
+            if known { area = EMPTY }
             if on_stack == 0 { ints = 0 }
             let needed = f.needed(true, false, false)
+            let fixed = false
             for i in 0..f.nodes.len() {
                 let n = f.nodes[i]
-                if !needed[i] || n.op != .Input || f.forward[i] != i.to_u32() { continue }
+                if !needed[i] || f.forward[i] != i.to_u32() { continue }
+                if n.op == .Frame && n.imm.to_i64() > at { fixed = true }
+                if n.op == .Load && frame_offset(f, n.a) is .Some(offset) && offset >= at { fixed = true }
+                if n.op != .Input { continue }
+                if n.imm >= SLOTS.to_u64() && n.imm - SLOTS.to_u64() < slots.len() && slots[n.imm - SLOTS.to_u64()].offset >= at { fixed = true }
                 if c.int_index(n.imm) is .Some(k) { ints = std.num.max(ints, k + 1) }
                 for base in [XMM_LOW.to_u64(), XMM_HIGH.to_u64()] {
                     if n.imm >= base && n.imm < base + c.float_count { floats = std.num.max(floats, n.imm - base + 1) }
                 }
+            }
+            // A local reader need not lead to a library declaration. Require the incoming format
+            // beside the start of the list, or an advancing cursor in a reader here. A fixed load
+            // at the same address could instead be part of a by-value argument. Unlike a known
+            // list, keep `beyond`: a caller still has to account for the words, even an empty list.
+            if !known && (fixed || ints == 0 || ints >= c.int_count || floats == c.float_count ||
+                f.blocks.any({ b => b.stmts.any { s => s is .Store { addr, .. } && f.is_frame(addr, at) } }) ||
+                (!w.forwards_stack_format(f, ints) && !(way == .GoesOn && reads_stack_list(c, f, needed)))) {
+                ints = c.int_count
+                floats = named_numbers(c, f)
             }
             if ints == 0 && floats == 0 { return .None }
         } else {
@@ -1195,12 +1211,74 @@ priv fn place_of_argument(c: abi.Convention, slots: Vec<Slot>, f: ir.Func, id: u
     .Some(c.int_count + c.stack_index(slots[n.imm - SLOTS.to_u64()].offset)?)
 }
 
+/// A list can go to a helper by reference. Only accept a local pointer initialized in this
+/// block, with no intervening call, assembly or potentially overlapping store.
+priv fn saved_list(f: ir.Func, call: ir.Call, arg: u32) -> bool {
+    let .Some(slot) = frame_offset(f, arg) else { return false }
+    if slot >= 0 || slot % 8 != 0 { return false }
+    for b in f.blocks {
+        let saved = false
+        for s in b.stmts {
+            match s {
+                .Call(id) => { if id == call.node { return saved }; saved = false }
+                .Asm(_) => saved = false
+                .Store { addr, value } => {
+                    let .Some(at) = frame_offset(f, addr) else { saved = false; continue }
+                    if at < slot + 8 && at + (f.node(value).bits / 8).to_i64() > slot {
+                        saved = at == slot && f.is_frame(value, 0)
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+/// On Darwin the list can be in the middle of a call, before callbacks and flags.
+/// The destination's code must show that it reads formats, not just accepts a pointer.
+priv fn World.forwards_stack_format(w: World, f: ir.Func, named: u64) -> bool {
+    for call in f.calls {
+        let .Direct(to) = call.callee else { continue }
+        let .Some(s) = w.found.get_view(to) else { continue }
+        if s.open || s.reads_format == .Nothing { continue }
+        for k in 1..std.num.min(call.certain, call.args.len()) {
+            let n = f.node(call.args[k - 1])
+            if n.op != .Input || w.convention.int_index(n.imm) != .Some(named - 1) { continue }
+            if f.is_frame(call.args[k], 0) || saved_list(f, call, call.args[k]) { return true }
+        }
+    }
+    false
+}
+
+/// A local reader can also consume the list itself. Look for a loop that reads a promoted
+/// value and advances by a whole slot, not just an escape or an indexed stack access.
+priv fn reads_stack_list(c: abi.Convention, f: ir.Func, live: Vec<bool>) -> bool {
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if !live[i] || n.op != .Load || (n.bits != 32 && n.bits != c.word) { continue }
+        let cursor = f.node(n.a)
+        if cursor.op != .Phi { continue }
+        let phi: view ir.Phi = f.phis[cursor.imm]
+        if phi.args.len() != 2 { continue }
+        for k in 0..2u64 {
+            if !f.is_frame(phi.args[k], c.stack_start) { continue }
+            let step = f.node(phi.args[1 - k])
+            if step.op == .Add && f.resolve(step.a) == phi.node && f.as_const(step.b) == .Some(c.bytes()) { return looks_for(f, PERCENT) }
+        }
+    }
+    false
+}
+
 /// Note a function that hands on its last named argument, and right after it the list of all that follow, to a formatter.
 ///
 /// Where all arguments are in a row, such a list is the address of the first one in it.
 pub fn World.note_forwarder(w: World, slots: Vec<Slot>, f: ir.Func, v: Variadic, mut s: abi.Signature) {
     let c = w.convention
     if !c.has_list_pointer() { return }
+    // A separate fixed stack parameter or a full register bank did not establish
+    // that the remaining address was the start of a list rather than an object.
+    if c.stack_varargs && v.area == NOWHERE && v.ints == c.int_count { return }
     let named = v.ints + v.on_stack
     if named == 0 { return }
     let start = if c.stack_varargs { c.stack_start + (v.on_stack * c.bytes()).to_i64() } else { c.row_start() + (named * c.bytes()).to_i64() }
@@ -1211,7 +1289,8 @@ pub fn World.note_forwarder(w: World, slots: Vec<Slot>, f: ir.Func, v: Variadic,
         let reader: abi.Reader = if mingw { .Prints } else { w.takes_format(to) }
         if reader == .Nothing { continue }
         for k in 1..call.args.len() {
-            if !f.is_frame(call.args[k], start) { continue }
+            if !f.is_frame(call.args[k], start) && !(c.stack_varargs && start == 0 && k < call.certain &&
+                w.found.contains(to) && saved_list(f, call, call.args[k])) { continue }
             let format = call.args[k - 1]
             if place_of_argument(c, slots, f, format) != .Some(named - 1) {
                 // MinGW's specialized printf wrappers can pass a constant instead of reading the format again.
@@ -1291,7 +1370,13 @@ pub fn World.reads_format(w: World, slots: Vec<Slot>, f: ir.Func) -> abi.Reader 
         let .Direct(to) = call.callee else { continue }
         let reader = w.takes_format(to)
         if reader == .Nothing { continue }
-        for k in 1..call.args.len() { if place_of_argument(c, slots, f, call.args[k - 1]) is .Some(text) && place_of_argument(c, slots, f, call.args[k]) == .Some(text + 1) { return reader } }
+        for k in 1..call.args.len() {
+            let .Some(text) = place_of_argument(c, slots, f, call.args[k - 1]) else { continue }
+            let list = f.node(call.args[k])
+            // A helper receiving a pointer to the cursor first loads the list it passes on.
+            let arg = if c.stack_varargs && list.op == .Load && list.bits == c.word { list.a } else { call.args[k] }
+            if place_of_argument(c, slots, f, arg) == .Some(text + 1) { return reader }
+        }
     }
     if looks_for(f, PERCENT) { w.way_of_reading(f) } else { .Nothing }
 }
@@ -1470,14 +1555,28 @@ priv fn format_at(s: abi.Signature, f: ir.Func, call: ir.Call) -> Option<u64> {
     if f.as_fixed(call.args[index - 1]) is .Some(at) { .Some(at) } else { call.format }
 }
 
-/// Declared library formats are authoritative. For unnamed forwarders only
-/// use a read-only literal with actual conversions, never an arbitrary tag.
+/// Declared library formats are authoritative. For an inferred Darwin format the caller
+/// also checks the stack stores; if they disagreed, keep their original order and widths.
 pub fn World.format_kinds(w: World, s: abi.Signature, f: ir.Func, call: ir.Call) -> Option<Vec<abi.Kind>> {
+    if w.convention.stack_varargs && s.forwards_rest && !call.on_stack.is_empty() { return .None }
+    parsed_format(w, s, f, call)
+}
+
+/// A literal that only became known after a join can still cause another
+/// lift. That lift checks the stores before replacing any guessed operands.
+priv fn parsed_format(w: World, s: abi.Signature, f: ir.Func, call: ir.Call) -> Option<Vec<abi.Kind>> {
     let text = w.text_at(format_at(s, f, call)?)?
+    if w.convention.stack_varargs && s.forwards_rest && s.is_mixed && call.scans.is_none() {
+        // Even if we cannot tell a printer from a scanner, both take nothing for plain text or `%%`.
+        if !text.contains("%") { return .Some([]) }
+        if s.format_slots(w.convention, text, false, call.long_double)?.is_empty() &&
+            s.format_slots(w.convention, text, true, call.long_double)?.is_empty() { return .Some([]) }
+        return .None
+    }
     // Programs have many printers of their own and hardly a scanner, so it prints if neither the function nor the call says otherwise.
     let scans = if s.is_mixed { call.scans? } else if s.is_unsure { call.scans ?? false } else { s.scans }
     let kinds = s.format_slots(w.convention, text, scans, call.long_double)?
-    if s.format == 0 && kinds.is_empty() { return .None }
+    if s.format == 0 && kinds.is_empty() && !(w.convention.stack_varargs && s.forwards_rest) { return .None }
     .Some(kinds)
 }
 
