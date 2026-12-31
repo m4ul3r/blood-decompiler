@@ -19,11 +19,16 @@ pub struct FactCache {
     pub previous_shapes: Map<u64, Vec<u8>> = Map.new()
     pub changed_shapes: Vec<(u64, Vec<u8>)> = []
     pub reused: u64 = 0
+    /// Successful singleton checks across the local passes using this cache.
+    pub body_reused: u64 = 0
 }
 
-priv fn note_facts(mut cache: FactCache, addr: u64, move saved: Option<Vec<u8>>) {
+priv enum InputUpdate { None, Body, Write(u64, Vec<u8>) }
+
+priv fn note_facts(mut cache: FactCache, move saved: InputUpdate) {
     if !cache.enabled { return }
-    if move saved is .Some(bytes) { cache.changed.push((addr, move bytes)) }
+    if saved is .Body { cache.body_reused += 1 }
+    if move saved is .Write(addr, bytes) { cache.changed.push((addr, move bytes)) }
     else { cache.reused += 1 }
 }
 
@@ -37,13 +42,44 @@ priv fn collection_stamp<D: watch.Facts>(w: lift.World, other: D, looks: watch.L
     lift.fingerprint(told.bytes())
 }
 
-priv fn previous_input<T: bind.Pack, D: watch.Facts>(w: lift.World, other: D, bytes: [u8], given: [u8]) -> Option<T> {
+/// Votes and text carry their address in the result, shapes in the supplied
+/// RecordReads. A bit mask or reach needs its owner here, including the port.
+@derive(Copy, Eq, bind.Pack)
+priv enum InputKind { Votes, Text, Shapes, Bits, Reach(u64) }
+
+priv fn shape_stamp(body: watch.BodyPrint, given: [u8]) -> lift.Fingerprint {
+    let raw: buf<u8> = std.buf.new()
+    bind.Pack.pack(body, mut raw)
+    raw.reserve(given.len())
+    raw.copy_from_slice(raw.len(), given, 0, given.len())
+    lift.fingerprint(raw.view_of())
+}
+
+priv fn previous_input<T: bind.Pack, D: watch.Facts>(w: lift.World, other: D, pc: u64, kind: InputKind, bytes: [u8], given: [u8]) -> Option<(T, InputUpdate)> {
     let reader = (try bind.reader(bytes)).ok()?
-    let basis: Basis = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
-    if collection_stamp(w, other, basis.looks, given) != basis.seen { return .None }
+    let pass: InputKind = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+    if pass != kind { return .None }
+    if kind is .Bits || kind is .Reach(_) {
+        let owner: u64 = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+        if owner != pc { return .None }
+    }
+    let local: bool = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+    if local {
+        let mark = w.body_key(pc)?
+        if given.is_empty() {
+            let seen: watch.BodyPrint = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+            if mark != seen { return .None }
+        } else {
+            let seen: lift.Fingerprint = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+            if shape_stamp(mark, given) != seen { return .None }
+        }
+    } else {
+        let basis: Basis = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+        if !basis.looks.valid(false) || collection_stamp(w, other, basis.looks, given) != basis.seen { return .None }
+    }
     let facts: T = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
     if (try bind.finished(bytes, reader)).is_err() { return .None }
-    .Some(move facts)
+    .Some((move facts, if local { InputUpdate.Body } else { .None }))
 }
 
 /// Always drain both lanes, even for a lost log or a missing body.
@@ -54,11 +90,24 @@ priv fn collected_looks<D: watch.Facts>(w: lift.World, other: D) -> Option<watch
     reads.known()
 }
 
-priv fn save_input<T: bind.Pack, D: watch.Facts>(w: lift.World, other: D, facts: T, given: [u8]) -> Vec<u8> {
+priv fn save_input<T: bind.Pack, D: watch.Facts>(w: lift.World, other: D, pc: u64, kind: InputKind, facts: T, given: [u8]) -> Vec<u8> {
+    // Take the key while listening, before draining either lane. A known log
+    // then includes this exact lookup even if the collection itself changes.
+    let key = w.body_key(pc)
     let .Some(looks) = collected_looks(w, other) else { return [] }
-    let seen = collection_stamp(w, other, looks, given)
+    let .Some(mark) = key else { return [] }
+    let local = looks.only_body(pc)
     let raw: buf<u8> = std.buf.new()
-    bind.Pack.pack(Basis { looks, seen }, mut raw)
+    bind.Pack.pack(kind, mut raw)
+    if kind is .Bits || kind is .Reach(_) { bind.Pack.pack(pc, mut raw) }
+    bind.Pack.pack(local, mut raw)
+    if local {
+        if given.is_empty() { bind.Pack.pack(mark, mut raw) }
+        else { bind.Pack.pack(shape_stamp(mark, given), mut raw) }
+    } else {
+        let seen = collection_stamp(w, other, looks, given)
+        bind.Pack.pack(Basis { looks, seen }, mut raw)
+    }
     bind.Pack.pack(facts, mut raw)
     if raw.len() > bind.MAX_PACK_BYTES { return [] }
     bind.derive.vec_from_buf(move raw)
@@ -97,24 +146,24 @@ priv fn input_batch<I: std.Shareable + BodyInput<D, T>, D: std.Shareable, T: std
     found
 }
 
-priv fn collect_batch(mut w: lift.World, inputs: Collector, some: [u64], cache: FactCache) -> Vec<Option<(LocalFacts, Option<Vec<u8>>)>> needs { std.tasks.Tasks } {
+priv fn collect_batch(mut w: lift.World, inputs: Collector, some: [u64], cache: FactCache) -> Vec<Option<(LocalFacts, InputUpdate)>> needs { std.tasks.Tasks } {
     input_batch(mut w, some, inputs, cache.enabled, cache.previous)
 }
 
-impl BodyInput<Collector, (LocalFacts, Option<Vec<u8>>)> for u64 {
+impl BodyInput<Collector, (LocalFacts, InputUpdate)> for u64 {
     fn address(pc: u64) -> u64 { pc }
-    fn collect(pc: u64, w: lift.World, inputs: Collector, enabled: bool, prior: Option<view Vec<u8>>) -> Option<(LocalFacts, Option<Vec<u8>>)> {
+    fn collect(pc: u64, w: lift.World, inputs: Collector, enabled: bool, prior: Option<view Vec<u8>>) -> Option<(LocalFacts, InputUpdate)> {
         if prior is .Some(raw) {
-            let facts = previous_input<LocalFacts, watch.Map<u64, Type>>(w, inputs.narrow, raw.view_of(), [])?
+            let (facts, saved) = previous_input<LocalFacts, watch.Map<u64, Type>>(w, inputs.narrow, pc, .Votes, raw.view_of(), [])?
             if facts.records.addr != pc { return .None }
-            return .Some((move facts, .None))
+            return .Some((move facts, move saved))
         }
         let .Some(done) = w.finished.get_view(pc) else {
             if enabled { let _ = collected_looks(w, inputs.narrow) }
             return .None
         }
         let facts = local_facts(inputs, w, pc, done.lifted)
-        let saved: Option<Vec<u8>> = if enabled { .Some(save_input(w, inputs.narrow, facts, [])) } else { .None }
+        let saved: InputUpdate = if enabled { .Write(pc, save_input(w, inputs.narrow, pc, .Votes, facts, [])) } else { .None }
         .Some((move facts, move saved))
     }
 }
