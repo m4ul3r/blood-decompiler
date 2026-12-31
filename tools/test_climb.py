@@ -143,11 +143,62 @@ EOF
                 self.assertEqual((new["functions"], new["wrong"], len(changed["new_wrong"])), (0, 1, 1))
                 self.assertTrue(any("more WRONG" in reason for reason in failures))
 
-    def test_cli_keeps_distinct_builds_and_ignores_stale_report(self):
-        # Give the CLI its own one-file tests/ tree, plus two pairs whose last two path components match.
+    def prepare_cli(self):
+        # Give the CLI its own one-file tests/ tree.
         (self.root / "tools").mkdir()
         for script in ("climb.py", "roundtrip.py", "check_types.py", "forget_registers.c"):
             (self.root / "tools" / script).symlink_to(Path(climb.__file__).parent / script)
+
+    def test_shards_score_globally_and_require_every_pair(self):
+        self.prepare_cli()
+        jumps = self.tool("jumps", "goto out; out: return ADD(a1);")
+
+        def one_jump(name, level):
+            return self.script(name, f'case "$3" in *gcc-{level}.so) exec "{jumps}" "$@";; *) exec "{self.good}" "$@";; esac\n')
+
+        # One shard loses a clean function and another gains it. Only the combined score may gate.
+        args = [one_jump("new", "O0"), "--base", one_jump("old", "O1"), "--jobs", "1"]
+        command = 'import climb; climb.OWN = [("x86-64", ["gcc -O0", "gcc -O1", "gcc -O2", "gcc -Os"], [])]; climb.main()'
+
+        def run(*options, status=0):
+            done = subprocess.run([sys.executable, "-c", command, *options], cwd=self.root / "tools", capture_output=True, text=True)
+            self.assertEqual(done.returncode, status, done.stderr + done.stdout)
+            return done.stderr + done.stdout
+
+        full = self.root / "full.json"
+        run(*args, "--json", full)
+        expected = json.loads(full.read_text())
+        self.assertEqual((expected["totals"]["lost_clean"], expected["totals"]["gained_clean"]), (1, 1))
+        files = [self.root / f"{index}.json" for index in range(4)]
+        for index, path in enumerate(files):
+            run(*args, "--shard", str(index), "4", "--json", path)
+        merged = self.root / "merged.json"
+        run("--merge-shards", *reversed(files), "--metrics", "--json", merged)
+        actual = json.loads(merged.read_text())
+        for score in (expected, actual):
+            for side in (score, score["base"]):
+                del side["totals"]["seconds"]
+                for program in side["programs"].values():
+                    del program["seconds"]
+        self.assertEqual(actual, expected)
+        for broken in (files[:-1], [files[0], *files[:-1]]):
+            self.assertIn("missing or duplicate", run("--merge-shards", *broken, status=1))
+        part = json.loads(files[0].read_text())
+        label, pair = part["measured"].popitem()
+        files[0].write_text(json.dumps(part))
+        self.assertIn("do not match", run("--merge-shards", *files, status=1))
+        # A suspected slowdown must have been remeasured on its worker, and can still fail the merge.
+        pair[0]["seconds"], pair[1]["seconds"] = 6, 1
+        part["measured"][label] = pair
+        files[0].write_text(json.dumps(part))
+        self.assertIn("incomplete timing", run("--merge-shards", *files, status=1))
+        part["timings"][label] = [1, 5]
+        files[0].write_text(json.dumps(part))
+        self.assertIn("three times as long", run("--merge-shards", *files, status=1))
+
+    def test_cli_keeps_distinct_builds_and_ignores_stale_report(self):
+        self.prepare_cli()
+        # Two pairs whose last two path components match.
         pairs = []
         for machine in ("a", "b"):
             path = self.root / machine / "bin" / "same"
