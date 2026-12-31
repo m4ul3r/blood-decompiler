@@ -126,43 +126,71 @@ priv fn width_votes(raw: [u8], cursor: bind.Reader) -> Option<BitReads> {
     .Some(move votes)
 }
 
-/// An ordinary nonempty component packet ends in an unsigned varint
-/// (patch length or final mask), never 0xff. A marked trailer lets the
-/// fast path skip all journals and a miss truncate back to the weak proof.
-priv fn width_boundary(bytes: [u8]) -> u64 {
-    let n = bytes.len()
-    if n < 5 || bytes[n - 1] != 0xff { return n }
-    let end = std.bytes.load_u32_le(bytes, n - 5).to_u64()
-    if end < n - 5 { end } else { 0 }
+/// A weak-only packet starts with a nonzero component count. A zero
+/// introduces a result followed by exactly this many component bytes.
+/// Resident callers can pass the entire packet without a separate offset.
+priv fn width_split(bytes: [u8], deferred: u64) -> u64 {
+    if bytes.len() <= 5 || bytes[0] != 0 || bytes.len() > bind.MAX_PACK_BYTES || deferred > bind.MAX_PACK_BYTES - bytes.len() { return 0 }
+    let size = std.bytes.load_u32_le(bytes, 1).to_u64()
+    let total = bytes.len() + deferred
+    if size == 0 || size >= total - 5 || (deferred != 0 && deferred != size) { return 0 }
+    total - size
 }
 
 @derive(bind.Pack)
 priv struct WidthResult { groups: u64, inputs: u64, candidates: Vec<Port> }
 
-priv fn width_result(bytes: [u8], start: u64, key: lift.Fingerprint) -> Option<WidthResult> {
-    if start == 0 || start == bytes.len() { return .None }
-    let raw = bytes[start..bytes.len() - 5]
+priv fn width_result(cache: Reuse, key: lift.Fingerprint, owners: u64, limit: u64) -> Option<WidthResult> {
+    let split = width_split(cache.bytes, cache.deferred)
+    if split == 0 || cache.bytes.len() + cache.deferred > limit { return .None }
+    if (cache.split != 0 || cache.deferred != 0) && cache.split != split { return .None }
+    let raw = cache.bytes.view_of()[..split]
     let reader = (try bind.reader(raw)).ok()?
+    reader.at = 5
+    let _: lift.Fingerprint = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => return .None }
     let prior: lift.Fingerprint = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => return .None }
     if prior != key { return .None }
     let answer: WidthResult = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => return .None }
     let end = reader.at
     let seal: lift.Fingerprint = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => return .None }
-    if (try bind.finished(raw, reader)).is_err() || seal != lift.fingerprint(raw[..end]) || answer.groups == 0 || answer.inputs == 0 { return .None }
+    if (try bind.finished(raw, reader)).is_err() || seal != lift.fingerprint(raw[..end]) { return .None }
+    if answer.groups == 0 || answer.groups > bind.MAX_PACK_BYTES / 256 || answer.inputs == 0 || answer.inputs > owners { return .None }
     .Some(move answer)
 }
 
-priv fn save_width_result(mut cache: Reuse, key: lift.Fingerprint, move answer: WidthResult) {
-    let start = cache.bytes.len()
-    let limit = std.num.min(cache.limit, bind.MAX_PACK_BYTES)
-    bind.Pack.pack(key, mut cache.bytes.items)
-    bind.Pack.pack(answer, mut cache.bytes.items)
-    let seal = lift.fingerprint(cache.bytes.view_of()[start..])
-    bind.Pack.pack(seal, mut cache.bytes.items)
-    if cache.bytes.len() + 5 > limit { cache.bytes.truncate(start); return }
-    cache.bytes.items.push_le(start, 4)
-    cache.bytes.push(0xff)
+/// A damaged result need not lose a sound weak proof. Verify its binding
+/// here; the graph still checks each patch and journal against current reads.
+priv fn width_components(bytes: [u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes[0] != 0 { return .Some(0) }
+    let split = width_split(bytes, 0)
+    if split == 0 { return .None }
+    let raw = bytes[5..split]
+    let reader = (try bind.reader(raw)).ok()?
+    let stamp: lift.Fingerprint = bind.Pack.unpack(raw, mut reader) catch { std.Malformed { .. } => return .None }
+    if stamp != lift.fingerprint(bytes[split..]) { return .None }
+    .Some(split)
+}
+
+priv fn save_width_result(mut cache: Reuse, key: lift.Fingerprint, move answer: WidthResult, room: u64) -> bool {
+    let tail = cache.bytes.view_of()[cache.split..]
+    let raw: Vec<u8> = [0]
+    raw.push_u32_le(tail.len().to_u32())
+    bind.Pack.pack(lift.fingerprint(tail), mut raw.items)
+    bind.Pack.pack(key, mut raw.items)
+    bind.Pack.pack(answer, mut raw.items)
+    let seal = lift.fingerprint(raw)
+    bind.Pack.pack(seal, mut raw.items)
+    if raw.len() > room { return false }
+    let split = raw.len()
+    if split == cache.split {
+        cache.bytes.copy_from_slice(0, raw, 0, split)
+    } else {
+        raw.push_bytes(tail)
+        cache.bytes = move raw
+        cache.split = split
+    }
     cache.changed = true
+    true
 }
 
 priv fn Prototypes.mark_short(mut p: Prototypes, port: Port) {
@@ -171,7 +199,8 @@ priv fn Prototypes.mark_short(mut p: Prototypes, port: Port) {
 
 /// Works out which bits of each parameter anything needs, where passing it on only counts for as much as the other
 /// function needs. Leaves alone what is known to be an address.
-pub fn Prototypes.find_short(mut p: Prototypes, mut w: lift.World, mut cache: FactCache) needs { std.tasks.Tasks } {
+pub fn Prototypes.find_short(mut p: Prototypes, mut w: lift.World, mut cache: FactCache,
+    load: |EvidenceKind, mut Reuse| -> Vec<u8>) needs { std.tasks.Tasks } {
     if p.word != 64 {
         if cache.enabled { discard_widths(mut cache.widths) }
         return
@@ -183,8 +212,7 @@ pub fn Prototypes.find_short(mut p: Prototypes, mut w: lift.World, mut cache: Fa
     if cache.enabled { watch.listen(mut p, false) }
     let key: Option<(lift.Fingerprint, u64)> = if cache.enabled { width_key(owners, mut reads, mut cache) } else { .None }
     let limit = std.num.min(cache.widths.limit, bind.MAX_PACK_BYTES)
-    let start = width_boundary(cache.widths.bytes)
-    if key is .Some((stamp, local)) && cache.widths.bytes.len() <= limit && width_result(cache.widths.bytes, start, stamp) is .Some(hit) {
+    if key is .Some((stamp, local)) && width_result(cache.widths, stamp, owners.len(), limit) is .Some(hit) {
         cache.body_reused += local
         cache.widths.reused += hit.groups
         cache.widths.reused_inputs += hit.inputs
@@ -222,15 +250,21 @@ pub fn Prototypes.find_short(mut p: Prototypes, mut w: lift.World, mut cache: Fa
     }
     if cache.enabled {
         cache.widths.checked += inputs
-        if start != cache.widths.bytes.len() { cache.widths.bytes.truncate(start); cache.widths.changed = true }
+        if !complete || !graph.cacheable() || cache.widths.bytes.is_empty() { discard_widths(mut cache.widths) }
+        else {
+            let bytes = load(.Widths, mut cache.widths)
+            let split = width_components(bytes)
+            if split != .Some(0) { cache.widths.changed = true }
+            cache.widths.split = split ?? 0
+            if split.is_some() { cache.widths.bytes = move bytes }
+        }
     }
-    if cache.enabled && !complete { discard_widths(mut cache.widths) }
     graph.solve(mut needs, cache.enabled && complete, mut cache.widths)
     // Save the low, nonzero masks before today's exclusions. Another
     // parameter can keep this owner open while this port changes roles.
     let candidates: Vec<Port> = []
     let save = key.is_some() && !cache.widths.bytes.is_empty()
-    let room = limit - std.num.min(limit, cache.widths.bytes.len())
+    let room = if save { limit - (cache.widths.bytes.len() - cache.widths.split) } else { 0 }
     needs.for_each { port, bits =>
         if bits == 0 || bits > LOW_HALF { return }
         p.mark_short(port)
@@ -243,12 +277,18 @@ pub fn Prototypes.find_short(mut p: Prototypes, mut w: lift.World, mut cache: Fa
     }
     if save && key is .Some((stamp, _)) {
         let groups = cache.widths.reused + cache.widths.computed - before
-        save_width_result(mut cache.widths, stamp, WidthResult { groups, inputs, candidates })
+        if save_width_result(mut cache.widths, stamp, WidthResult { groups, inputs, candidates }, room) { return }
+    }
+    if cache.enabled && cache.widths.split != 0 {
+        cache.widths.bytes.consume(cache.widths.split)
+        cache.widths.split = 0
     }
 }
 
 priv fn discard_widths(mut cache: Reuse) {
-    if !cache.bytes.is_empty() { cache.bytes = []; cache.changed = true }
+    if !cache.bytes.is_empty() || cache.deferred != 0 { cache.bytes = []; cache.changed = true }
+    cache.split = 0
+    cache.deferred = 0
 }
 
 /// Index only ports on edges. Local-only masks are already final. Sources
@@ -551,14 +591,16 @@ priv fn WidthGraph.stamp(graph: WidthGraph, members: [u64], slot: [u64], own: [u
     lift.fingerprint(raw.view_of())
 }
 
+/// Bound the extra scratch space as well as the packet. At most two
+/// members per edge; a lone transfer costs less than a proof.
+priv fn WidthGraph.cacheable(graph: WidthGraph) -> bool { graph.edges >= 2 && graph.edges <= bind.MAX_PACK_BYTES / 128 }
+
 /// Rebuild weak components from *current* edges. A split, merge or lost
 /// witness changes the proof of every affected component, including both
 /// sides of a deleted bridge. Never use old widths to seed a changed group.
 priv fn WidthGraph.plan(graph: WidthGraph, bits: [u64], mut cache: Reuse) -> WidthPlan {
     let plan = WidthPlan {}
-    // Bound the extra scratch space as well as the packet. At most two
-    // members per edge; a lone transfer costs less than a proof.
-    if graph.edges < 2 || graph.edges > bind.MAX_PACK_BYTES / 128 { return plan }
+    if !graph.cacheable() { return plan }
     let ports = graph.links.keys_view()
     let links = graph.links.values_view()
     let parents = [i for i in 0..ports.len()]
@@ -571,7 +613,7 @@ priv fn WidthGraph.plan(graph: WidthGraph, bits: [u64], mut cache: Reuse) -> Wid
     for i in 0..ports.len() { if links[i].is_empty() { groups.push_entry(component_root(mut parents, i), i) } }
     plan.run = Vec.filled(ports.len(), std.u64.MAX)
     plan.slot = Vec.filled(ports.len(), 0)
-    let previous = width_answers(cache.bytes)
+    let previous = width_answers(cache.bytes.view_of()[cache.split..])
     let raw: buf<u8> = std.buf.new()
     let count = previous.len()
     let ordered = true
@@ -620,7 +662,7 @@ priv fn WidthGraph.plan(graph: WidthGraph, bits: [u64], mut cache: Reuse) -> Wid
 
 priv fn WidthPlan.save(move plan: WidthPlan, graph: WidthGraph, own: [u64], bits: [u64], mut cache: Reuse) {
     let limit = std.num.min(bind.MAX_PACK_BYTES, cache.limit)
-    if plan.unchanged && cache.bytes.len() <= limit { return }
+    if plan.unchanged && cache.bytes.len() - cache.split <= limit { return }
     // Reserve the weak packet first (at most ten bytes per integer).
     // A busy worklist may forfeit its journal, never another group's proof.
     let weak = 10 + plan.runs.len() * 80
@@ -656,6 +698,7 @@ priv fn WidthPlan.save(move plan: WidthPlan, graph: WidthGraph, own: [u64], bits
     if raw.len() > limit { raw = [] }
     if raw != cache.bytes {
         cache.bytes = move raw
+        cache.split = 0
         cache.changed = true
     }
 }
