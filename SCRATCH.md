@@ -122,6 +122,12 @@ families (a port and its fields, or the stack of a function). A visit includes a
 needed again. For records it counts non-self relations when a certain fit survived. For widths it
 counts outgoing lists skipped or scanned, including repeat visits. A solve without a usable inner
 proof gets no credit in this line.
+`propagation inputs` counts transfer producers, record contributors and width owners whose
+contributions were covered by a matching proof or needed inspection. The local reads that authorize
+a contribution still have to match. An owner can contribute to several passes.
+`propagation pages` counts the private solution pages kept, written or removed. The byte counts are
+stored payload lengths, not filesystem traffic or total index size. Restoring a previous analysis
+uses neither of these paths.
 `reports` counts accepted findings, including retries. Even an unchanged caller contract can supply
 new local evidence. The last four counts are surveys, bodies, reverse edges and caller contributions
 that did not need replacing or registering again.
@@ -283,6 +289,13 @@ masks, never the last answer. With the same ordered members, an unaffected sourc
 successful deliveries between fresh visits. The three optional solutions each get at most the image
 size before framing, bounded between 128 KiB and 4 MiB. When space is tight, keep the enclosing
 proof first. Missing solutions cost a solve, not another lift.
+A change to one body need not rebuild the evidence for all the others. Consecutive producers with
+the same ordered transfers keep their pointer delivery lists. A removed producer still counts against
+its old recipients. An unchanged sequence of record or width observations can skip joining the
+observations again. Allocation sizes, declarations and parameter exclusions still apply to the result.
+Each solution is kept in pages. A short insertion can move a page boundary without forcing the rest
+of the solution to be rewritten. Only an exact byte match keeps a page; a shorter answer also removes
+any old tail. The pages and the answers they support are published together.
 Demands on fixed text storage have their own proof, because they also depend on the current readers after those
 observations have been combined. A retained caller can need new text demands even when its own bytes are unchanged.
 A patch runs discovery on the patched image. The analysis watches the file pages it reads, including reads outside
@@ -1720,8 +1733,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that is another variable, there is no note.
 - A project refresh still reads and authenticates the eligible study packs, even those it never
   decompresses. Each refresh reconstructs the current world and checks ordered results and local inputs.
-  On a miss the current transfers still have to be grouped and checked. Numeric and extent propagation
-  can still span a whole changed group. A broad fanout, a converging cycle, a width group that changed
+  A forward refresh still opens and verifies the saved solution pages. Changed record or width
+  contributions can require rejoining the observations. Numeric and extent propagation can still span
+  a whole changed group. A broad fanout, a converging cycle, a width group that changed
   members or an oversized proof can cost a fresh solve. So can stack displacements too large to bound
   the effect of a field shift.
   Caller agreement, stack reach and text demands can cross the program.
