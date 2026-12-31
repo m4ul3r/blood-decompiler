@@ -223,6 +223,8 @@ with the body and the other inputs it read. It combines them in the current orde
 inferred type. A removed caller can thus withdraw the only evidence for a shared type. When two records
 don't fit, the retry leaves unrelated groups alone. Caller evidence is formatted only for descriptions
 that have to be made again.
+Demands on fixed text storage are saved separately, because they also depend on the current readers after those
+observations have been combined. A retained caller can need new text demands even when its own bytes are unchanged.
 A patch runs discovery on the patched image. The analysis watches the file pages it reads, including reads outside
 the function, and the names, extents and callers it looks up. A boundary or a name with special meaning, such as
 `main`, can change the list of functions or how they are called without discarding independent analyses. An edit
@@ -522,8 +524,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   When a call passes two distinct fixed addresses in the same text, up to and including its terminating zero,
   the caller keeps both addresses. A callee can walk from one to the other. An argument that a library function
   reads only as a string can still be a literal: the linker can share the ends of independent strings.
-  Not seen yet: a start chosen by `?:`, a range passed in a structure, one byte at a fixed place behind the text,
-  and the size that a call names (`memcpy(x, "A", 160)`).
+  A known wide-string reader keeps the address and can show a comment in the target's code units. Reads that go
+  through initialized pointers, cross a terminator, or expose storage can rule out a replacement without proving
+  any encoding. A guess at wide text for an otherwise untyped escaping address is marked as possible.
 - An argument of one letter or none is a literal only if the callee reads a text there: a library function or a format says
   so, or a function of the file hands it to one of these, or gets a longer text in another call (`emit/texts`). That
   function must not do anything else with the address: no store, no return, no index, no loop over the bytes, no
