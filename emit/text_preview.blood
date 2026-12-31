@@ -10,6 +10,147 @@ priv fn fits_narrow(use: TextUse, w: lift.World, at: u64, text: str) -> bool {
     end >= at && size <= end - at
 }
 
+/// Sorted, disjoint byte intervals. Adjacent accesses do not prove that
+/// either one crosses their shared boundary.
+priv struct TextSpans {
+    spans: Vec<(u64, u64)> = []
+    reads: watch.Reads = watch.Reads.new()
+}
+
+priv fn merged_text_spans(move spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    spans.sort()
+    let kept: u64 = 0
+    for i in 0..spans.len() {
+        let span = spans[i]
+        if kept > 0 && span.0 < spans[kept - 1].1 { spans[kept - 1].1 = std.num.max(spans[kept - 1].1, span.1) }
+        else { spans[kept] = span; kept += 1 }
+    }
+    spans.truncate(kept)
+    move spans
+}
+
+priv fn TextSpans.crosses(s: TextSpans, end: u64) -> bool {
+    s.reads.at(end)
+    crosses(s.spans, end)
+}
+
+priv fn crosses(spans: Vec<(u64, u64)>, end: u64) -> bool {
+    let low: u64 = 0
+    let high = spans.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if spans[middle].0 < end { low = middle + 1 } else { high = middle }
+    }
+    low > 0 && end < spans[low - 1].1
+}
+
+impl watch.Facts for TextSpans {
+    fn prepare(mut s: TextSpans, room: watch.Room) { s.reads.start(room) }
+    fn listen(mut s: TextSpans, on: bool) { s.reads.listen(on) }
+    fn collect(s: TextSpans, mut out: watch.Looks) { s.reads.collect(mut out) }
+    fn tell(s: TextSpans, looks: watch.Log, mut out: watch.Told) {
+        out.answer(looks, { end, mut raw =>
+            if end is .Some(at) { bind.Pack.pack(crosses(s.spans, at), mut raw) }
+            else { bind.Pack.pack(s.spans, mut raw) }
+        })
+    }
+}
+
+priv const MOST_TEXT_SCAN: u64 = 4096
+
+/// A data section can share an executable load segment. Use the section
+/// classification, and keep both ends of the evidence in file-backed data.
+priv fn text_floor(im: elf.Image, seg: elf.Segment, at: u64) -> Option<u64> {
+    if im.is_code(at) || at - seg.addr >= seg.file_size { return .None }
+    let floor = seg.addr
+    let found = im.sections.is_empty()
+    for s in im.sections {
+        if at < s.addr || at - s.addr >= s.size { continue }
+        if s.executable || !s.in_file || !s.holds_variables { return .None }
+        floor = std.num.max(floor, s.addr)
+        found = true
+    }
+    if found { .Some(floor) } else { .None }
+}
+
+/// Look behind a short suffix for a whole run, but not behind this object or section.
+priv fn suffix_start(im: elf.Image, floor: u64, at: u64, end: u64) -> Option<u64> {
+    let low = std.num.max(floor, end.saturating_sub(MOST_TEXT_SCAN))
+    let before = im.prefix(low, at - low)?
+    if before.len() != at - low { return .None }
+    let first = at
+    while first > low && before[first - low - 1] != 0 { first -= 1 }
+    if first == at || (first == low && first != floor) || end - first < 3 { .None } else { .Some(first) }
+}
+
+priv fn is_file_text(w: lift.World, first: u64, end: u64, bytes: [u8]) -> bool {
+    for byte in bytes { if byte <= 127 && !is_text(byte.to_u64()) { return false } }
+    if (try std.bytes.validate_utf8(bytes)).is_err() { return false }
+    let im: view elf.Image = w.image
+    let r: view elf.Relocations = im.relocations
+    // A relocation can start before the text and still overwrite part of it.
+    for at in first.saturating_sub(w.convention.bytes() - 1)..end {
+        if r.pointers.contains(at) || r.bound.contains(at) || r.threads.contains(at) || r.other_changes.contains(at) || r.in_code.contains(at) { return false }
+        if at >= first && r.copied_at(at).is_some() { return false }
+    }
+    for (lo, hi) in im.set_early { if lo < end && first < hi { return false } }
+    true
+}
+
+/// `bytes` has already been validated, so a cut can retreat to its leading byte.
+priv fn text_boundary(bytes: [u8], cut: u64) -> u64 {
+    let at = cut
+    while (bytes[at] & 0xc0) == 0x80 { at -= 1 }
+    at
+}
+
+priv fn text_note(bytes: [u8], initial: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(if initial { " /* initial: " } else { " /* " })
+    if bytes.len() > MOST_TEXT {
+        push_quote(mut out, bytes[..text_boundary(bytes, MOST_TEXT - 12)], true)
+        out.push_str(" ... ")
+        push_quote(mut out, bytes[text_boundary(bytes, bytes.len() - 12)..], true)
+        out.push_str(", ${bytes.len()} bytes")
+    } else { push_quote(mut out, bytes, true) }
+    out.push_str(" */")
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Show what the retained address points to, without changing the expression or
+/// claiming that a writable object still has its initializer at runtime.
+priv fn address_text_note(mut p: Printer, w: lift.World, at: u64, start: u64, size: u64, use: TextUse) -> Option<str> {
+    if use.widths > 1 { return .None }
+    let im: view elf.Image = w.image
+    let seg = im.segment_at(at)?
+    if seg.writable && (at != start || p.initializers.contains(at)) { return .None }
+    let floor = std.num.max(text_floor(im, seg, at)?, if size == 0 { 0u64 } else { start })
+    let limit = std.num.min(object_bytes_end(im, at), seg.addr + seg.file_size)
+    if limit <= at { return .None }
+    let scan = if seg.writable { MOST_TEXT_SCAN } else { 3u64 }
+    let bytes = im.prefix(at, std.num.min(limit - at, scan), true)?
+    let len = bytes.len() - 1
+    if bytes[len] != 0 || (size != 0 && at - start + bytes.len() != size) { return .None }
+    if p.text_size is .Some(need) && need != ANYWHERE && need > bytes.len() { return .None }
+    let end = at + bytes.len()
+    if p.hints.text_spans.crosses(end) { return .None }
+    let first = at
+    if seg.writable {
+        // In an unnamed object, a short run can be part of an integer.
+        if len < (if size == 0 { w.convention.bytes() } else { 3u64 }) { return .None }
+        if size == 0 && at > floor && (im.prefix(at - 1, 1)?[0] != 0 || im.object_at(at - 1).is_some()) { return .None }
+    } else {
+        if len != 0 && (bytes[0] & 0xc0) == 0x80 { return .None }
+        first = suffix_start(im, floor, at, end)?
+        if end > object_bytes_end(im, first) || text_use_of(p.hints, first).widths > 1
+            || p.tables.contains(first) || p.hints.tables.contains(first) { return .None }
+    }
+    let run = if first == at { bytes } else { im.prefix(first, end - first)? }
+    if run.len() != end - first || !is_file_text(w, first, end, run[..run.len() - 1]) { return .None }
+    if seg.writable { p.initializers.insert(at) }
+    .Some(text_note(bytes[..len], seg.writable))
+}
+
 /// A unit of wide text cannot be a relocated address, even when both happen to have the same width.
 priv fn wide_unit(w: lift.World, at: u64, width: u64) -> Option<u64> {
     if overlaps_marked(w.image, at, w.convention.bytes()) { return .None }
