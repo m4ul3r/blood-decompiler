@@ -1,0 +1,164 @@
+/// Stack addresses saved as part of an ARM64 machine context.
+namespace lift
+
+/// Selecting SP_EL0 after writing it in this block. A pair can be popped from
+/// the old stack in between, even into the register used for the write.
+priv fn selects_written_stack(code: [arm64.Insn], k: u64) -> bool {
+    if code[k].word != 0xd500_40bf || k == 0 { return false } // msr spsel,#0
+    let prev = code[k - 1]
+    let pop = prev.word & 0xffc0_03e0 == 0xa8c0_03e0 // ldp xD,xA,[sp],#offset
+    let back = if pop { 2u64 } else { 1u64 }
+    k >= back && code[k - back].word & 0xffff_ffe0 == 0xd518_4100 // msr sp_el0,xN
+}
+
+/// The saved SP must be the only escape of an incoming stack address.
+/// Keep the usual inference for another store, a cursor, a join or a call.
+/// Direct loads still count as fixed inputs in World.describe.
+priv fn arm64_saved_context(w: World, f: ir.Func) -> bool {
+    if f.blocks.len() > 64 || f.nodes.len() > 4096 { return false }
+    let saved = ir.NONE
+    for b in 0..f.blocks.len() {
+        for k in 0..f.blocks[b].stmts.len() {
+            let .Store { addr, value } = f.blocks[b].stmts[k] else { continue }
+            if frame_offset(f, value) != .Some(0) { continue }
+            if saved != ir.NONE { return false }
+            if f.node(addr).op == .Frame {
+                if !exception_record(w.image, f, b, k, f.node(addr).imm.to_i64()) { return false }
+            } else if !saved_bank(f, f.blocks[b], k, addr) || !changes_stack(w.image, f.blocks[b].addr) { return false }
+            saved = f.resolve(addr)
+        }
+    }
+    if saved == ir.NONE { return false }
+    let live = f.live()
+    let users = f.users(live)
+    let escapes: u64 = 0
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if live[i] && n.op == .Load && f.resolve(n.a) == saved { return false }
+        if !live[i] || n.op != .Frame || n.imm.to_i64() < 0 { continue }
+        for u in users[i] {
+            if u == ir.NONE { escapes += 1 }
+            else if f.nodes[u].op != .Load && !f.nodes[u].op.is_comparison() { return false }
+        }
+    }
+    escapes == 1
+}
+
+/// A complete run of x19 through the frame pointer and link, immediately
+/// followed in the same object by SP. A status byte may follow the bank.
+priv fn saved_bank(f: ir.Func, block: ir.Block, k: u64, addr: u32) -> bool {
+    let (base, offset) = f.apart(addr)
+    if offset != 12 * 8 || !f.is_foreign(base) || k < 12 { return false }
+    let end = k
+    if block.stmts[k - 1] is .Store { addr: last, value } && f.apart(last) == (base, offset + 8) && f.node(value).bits == 8 { end -= 1 }
+    if end < 12 { return false }
+    for j in 0..12u64 {
+        let .Store { addr: place, value } = block.stmts[end - 12 + j] else { return false }
+        let n = f.node(value)
+        if n.op != .Input || n.bits != 64 || n.imm != 19 + j || f.apart(place) != (base, j.to_i64() * 8) { return false }
+    }
+    true
+}
+
+/// Follow a short fall-through sequence from the saving block. Accept only
+/// forward skips that rejoin before the switch (a trap may end one arm).
+/// The replacement must come from a fresh load, not a copy of the old SP.
+priv fn changes_stack(image: elf.Image, start: u64) -> bool {
+    let .Some(body) = image.function_at(start) else { return false }
+    let through = start
+    let copy = 31u8
+    let saved = false
+    let loaded: u32 = 0
+    for k in 0..96u64 {
+        let pc = start.wrapping_add(k * 4)
+        if pc < start || pc - body.addr >= body.size || !image.is_code(pc) { return false }
+        let .Some(i) = cfg.word_at(image, pc) else { return false }
+        match i.flow() {
+            .Next => ()
+            .Branch { to, .. } if to > pc => through = std.num.max(through, to)
+            .Stop if pc < through && i.class == .Exception => continue
+            _ => return false
+        }
+        if copy != 31 && i.word & 0xffff_fc00 == 0xf900_3000 && i.rd() == copy && i.rn() != 31 {
+            saved = true // str xN,[xBase,#96], after mov xN,sp
+        }
+        copy = 31
+        if i.class == .AddSubImmediate && i.copied() is .Some(from) {
+            if i.rd() == 31 { return pc >= through && (loaded >> from.to_u32()) & 1 != 0 }
+            if from == 31 && pc >= through { copy = i.rd() }
+        }
+        // Pointer authentication checks the loaded address in place.
+        if i.class == .OneSource && i.bits(16, 5) == 1 { continue }
+        // Reloading the saved slot itself is not a switch. At the same
+        // displacement, require a newly loaded context pointer as well.
+        let fresh = i.bits(10, 12) != 12 || (loaded >> i.rn().to_u32()) & 1 != 0
+        loaded &= ~i.written()
+        if saved && fresh && pc >= through && i.word & 0xffc0_0000 == 0xf940_0000 && i.rn() != 31 && i.rd() != 31 {
+            loaded |= 1u32 << i.rd().to_u32()
+        }
+    }
+    false
+}
+
+/// An exception entry can split the save between two functions. The first
+/// stores four words and SP in its local frame. The tail target must fill
+/// the entire intervening register bank through x30 in that very record.
+priv fn exception_record(image: elf.Image, f: ir.Func, b: u64, k: u64, sp: i64) -> bool {
+    if k < 4 || sp > -8 || sp < -MOST_FRAME.to_i64() { return false }
+    let first = sp - 31 * 8
+    for j in 0..4u64 {
+        let .Store { addr, value } = f.blocks[b].stmts[k - 4 + j] else { return false }
+        if frame_offset(f, addr) != .Some(first + j.to_i64() * 8) || f.node(value).bits != 64 { return false }
+        let n = f.node(value)
+        if n.op != .Load && !(n.op == .Input && n.imm == j) && !(n.op == .Phi && f.phis[n.imm].variable.to_u64() == j) { return false }
+    }
+    let block = b
+    let at = k + 1
+    for _ in 0..8 {
+        for s in f.blocks[block].stmts[at..] {
+            if s is .Store { addr, value } {
+                let .Some(place) = frame_offset(f, addr) else { return false }
+                if place < sp + 8 && place > first - (f.node(value).bits / 8).to_i64() { return false }
+            }
+            let .Call(id) = s else { continue }
+            let call: view ir.Call = f.calls[f.node(id).imm]
+            if call.callee is .Helper(_) { continue }
+            let .Direct(to) = call.callee else { return false }
+            if call.args.is_empty() || f.node(call.args[0]).op != .Frame { return false }
+            let base = f.node(call.args[0]).imm.to_i64()
+            if base > first || base < -MOST_FRAME.to_i64() { return false }
+            let .Some(branch) = cfg.word_at(image, call.addr) else { return false }
+            return branch.flow() == .Jump(to) && completes_bank(image, to, first - base)
+        }
+        block = match f.blocks[block].end {
+            .Jump(next) => next.to_u64()
+            .Branch { yes, no, .. } if f.blocks[no].end is .Stop => yes.to_u64()
+            .Branch { yes, no, .. } if f.blocks[yes].end is .Stop => no.to_u64()
+            _ => return false
+        }
+        if f.blocks[block].preds.len() != 1 { return false }
+        at = 0
+    }
+    false
+}
+
+priv fn completes_bank(image: elf.Image, to: u64, header: i64) -> bool {
+    let .Some(target) = image.function_at(to) else { return false }
+    if target.addr != to || to > std.u64.MAX - 60 { return false }
+    let pc = to
+    for pair in 2..16u64 {
+        let r = pair * 2
+        let .Some(i) = cfg.word_at(image, pc) else { return false }
+        if pc == to && i.word == 0xdac1_03e1 { // pacia x1,sp
+            pc += 4
+            let .Some(next) = cfg.word_at(image, pc) else { return false }
+            i = next
+        }
+        if pc - to + 4 > target.size || !image.is_code(pc) || i.rn() != 0 || i.rd().to_u64() != r { return false }
+        let offset = header + r.to_i64() * 8
+        if r == 30 { return i.word & 0xffc0_0000 == 0xf900_0000 && i.bits(10, 12).to_i64() * 8 == offset }
+        if i.word & 0xffc0_0000 != 0xa900_0000 || i.ra().to_u64() != r + 1 || i.signed_bits(15, 7) * 8 != offset { return false }
+        pc += 4
+    }
+    false
+}
