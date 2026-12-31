@@ -65,7 +65,8 @@ priv fn mentions_arm64(im: elf.Image, start: u64, code: [u8], mut out: Vec<(u64,
     }
 }
 
-priv fn mentions_thumb(im: elf.Image, start: u64, code: [u8], mut out: Vec<(u64, u64)>) {
+/// With `tables`, a `movw` and `movt` that make an address in one of them count as well, where they are.
+priv fn mentions_thumb(im: elf.Image, start: u64, code: [u8], mut out: Vec<(u64, u64)>, tables: [(u64, u64)] = []) {
     // What the last `movw` put into each register.
     let low: [u64; 16] = [0; 16]
     let at: u64 = 0
@@ -84,10 +85,14 @@ priv fn mentions_thumb(im: elf.Image, start: u64, code: [u8], mut out: Vec<(u64,
         } else if second & 0x8000 == 0 && first & 0xFB70 == 0xF240 {
             let value = ((first & 15) << 12 | (first >> 10 & 1) << 11 | (second >> 12 & 7) << 8 | (second & 0xFF)).to_u64()
             let rd = (second >> 8 & 15).to_u64()
-            if first & 0x80 == 0 { low[rd] = value } else if low[rd] & 1 == 1 { mention(im, (value << 16) + low[rd] - 1, OUTSIDE, mut out) }
+            if first & 0x80 == 0 { low[rd] = value }
+            else if is_inside(tables, (value << 16) + low[rd]) { out.push(((value << 16) + low[rd], here)) }
+            else if low[rd] & 1 == 1 { mention(im, (value << 16) + low[rd] - 1, OUTSIDE, mut out) }
         }
     }
 }
+
+priv fn is_inside(ranges: [(u64, u64)], addr: u64) -> bool { ranges.any { r => addr >= r.0 && addr < r.1 } }
 
 /// Whether `World.find_mentions` reads everything that can have the address of a function. On 32-bit machines, code that
 /// can be anywhere adds up addresses in more ways than this knows, and it does not know A32 code or MIPS at all.
@@ -158,10 +163,24 @@ pub fn World.is_only_in_slots(w: World, addr: u64) -> bool {
 /// reads no result, so what such a handler only finds in a register is no parameter, and what it leaves is no result.
 /// A caller shows otherwise, whatever leads there: a call, a jump, code that runs into the function, or an address that
 /// the code loads from the table itself. `World.add_caller` has the function analyzed again when the first one turns up.
-/// C says what `main` takes and returns.
+/// If somebody asks for a few functions only, `World.find_callers` has those analyzed along with them that can get to
+/// a handler in a way which leaves no mention of its address. Text that has to run like the original keeps every
+/// register that the code leaves or hands on. C says what `main` takes and returns.
 pub fn World.is_vectored(w: World, addr: u64) -> bool {
-    if w.image.vectors.is_empty() || w.has_callers(addr) || w.declared.contains(addr) || !w.is_only_in_slots(addr) { return false }
+    if w.image.vectors.is_empty() || w.mode.is_exact() { return false }
+    if w.has_callers(addr) || w.declared.contains(addr) || !w.is_only_in_slots(addr) { return false }
     w.image.function_at(addr) is .Some(f) && f.addr == addr && f.name != "main"
+}
+
+/// Whether what `f` leaves in the register for a result is for nobody, because only the processor enters it. A value
+/// that it has loaded from memory for nothing else stays a result all the same: without one, the text would not read
+/// that memory any more, and reading from a device can do something.
+pub fn World.returns_for_nobody(w: World, f: ir.Func) -> bool {
+    if !w.is_vectored(f.blocks[0].addr) { return false }
+    let kept = f.needed(false, false, false)
+    let returned = f.needed(true, false, false)
+    for i in 0..f.nodes.len() { if returned[i] && !kept[i] && f.nodes[i].op == .Load { return false } }
+    true
 }
 
 pub fn World.find_mentions(mut w: World) {
@@ -175,6 +194,62 @@ pub fn World.find_callers(mut w: World, targets: Vec<u64>) -> Vec<u64> {
     if w.mentions.is_empty() { w.find_mentions() }
     let (out, seen) = w.callers_of(targets)
     w.scheduler.subjects = watch.Set.from(seen)
+    let more = w.unmentioned_ways(targets)
+    if more.is_empty() { return out }
+    for from in more { if !out.contains(from) { out.push(from) } }
+    out.sort()
+    out
+}
+
+/// The last function that starts at `addr` or before it.
+priv fn World.function_before(w: World, addr: u64) -> Option<view elf.Function> {
+    let low: u64 = 0
+    let high = w.image.functions.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if w.image.functions[middle].addr <= addr { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { .None } else { .Some(w.image.functions[low - 1]) }
+}
+
+/// The functions that can get to one of `targets` without a mention of its address, if `World.is_vectored` would
+/// take that one for a handler which only the processor enters. A run for the whole image finds them when it lifts
+/// them. There are two ways: the code before a handler runs into it, or a function loads what a slot of the vector
+/// table holds and goes there. The first shows in the graph of the function before. For the second, the code has the
+/// address of a place in the table as a number, in a word that it loads or in a `movw` with its `movt`, and a call or
+/// jump through a register.
+priv fn World.unmentioned_ways(w: World, targets: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if w.mode.is_exact() || w.image.vectors.is_empty() { return out }
+    let handlers = [to for to in targets if w.is_only_in_slots(to)]
+    if handlers.is_empty() { return out }
+    for to in handlers {
+        if to == 0 { continue }
+        let .Some(f) = w.function_before(to - 1) else { continue }
+        let before = f.addr
+        if !out.contains(before) && w.survey_at(before).callees.contains(to) { out.push(before) }
+    }
+    let tables: [(u64, u64)] = w.image.vector_tables
+    let places: Vec<(u64, u64)> = []
+    for (from, end) in w.image.code {
+        let .Some(there) = w.image.bytes_at(from) else { continue }
+        let code = there[..std.num.min(end - from, there.len())]
+        mentions_thumb(w.image, from, code, mut places, tables)
+        let at = (4 - from % 4) % 4
+        while at + 4 <= code.len() {
+            if is_inside(tables, w.image.word32(code, at).to_u64()) { places.push((0, from + at)) }
+            at += 4
+        }
+    }
+    let seen: Set<u64> = Set.new()
+    for (to, site) in places {
+        // `mentions_thumb` has the branches to functions, too.
+        if to != 0 && !is_inside(tables, to) { continue }
+        let .Some(f) = w.function_before(site) else { continue }
+        let reader = f.addr
+        if !seen.insert(reader) || out.contains(reader) || targets.contains(reader) { continue }
+        if w.survey_at(reader).is_open { out.push(reader) }
+    }
     out
 }
 

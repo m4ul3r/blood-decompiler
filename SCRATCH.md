@@ -1204,23 +1204,32 @@ proves correct behavior. For timing and peak memory, run one input per process.
   or if callers set the register and nothing else explains the room. While calls are guessed, something
   undefined stands for the rest (`Lifter.reserve`). Loads still find the register.
 - A Cortex-M processor enters the handlers of exceptions and interrupts through its vector table, with no
-  arguments and for no result. `src/image/elf/vectors` reads the table at the start of a section, whatever that
-  is called, and up to its end, or at the start of a segment where no section begins: a word for the stack that
-  is neither code nor in memory which is only read (it can be odd, the processor drops the lowest bits), the
-  reset handler, and then words that are zero or an odd address of code, at least 16 in all, with the slots for
-  NMI and HardFault filled and zero in 8, 9, 10 and 13, which ARM keeps for later. So the tables of ChibiOS and
-  NuttX, which have a handler there, are not read. Nothing is declared from the table. Inference asks
-  `World.is_vectored` where it decides: each place with the address is a slot, no other function has a `b` or
-  `bl` there, the function is not `main`, and no caller is known at that moment, whatever leads there (a call, a
-  jump, code that runs into it, an address that code loads from the table). Then the result is void, also if a
-  value or what a call left is still in `r0`, and a register that the code only hands on is no parameter
-  (`shown_parameters` is 0), so a call through a pointer passes nothing that nobody set. What the code really
-  reads, in a register or in what the processor pushed, stays a parameter as for any other function, in every
-  mode. The first caller that turns up has the function analyzed again (`World.add_caller`); if that caller sets
-  and uses nothing, fewer guessed parameters can remain than without the table, with the usual note. Asking
-  for single functions only knows the callers that `find_callers` finds. FreeRTOS compares the slots for SVC
-  and PendSV with its handlers, so the address of those two is elsewhere, too, and they stay as they were. The
-  table adds no functions.
+  arguments and for no result. `src/image/elf/vectors` reads the table at the start of a section that is in the
+  file, whatever it is called, and up to its end, or at the start of a segment where no such section begins: a
+  word for the stack that is neither code nor in memory which is only read (it can be odd, the processor drops
+  the two lowest bits, but something has to be left), the reset handler, and then words that are zero or an odd
+  address of code, at least 16 in all, with the slots for NMI and HardFault filled and zero in 8, 9, 10 and 13,
+  which ARM keeps for later. So the tables of ChibiOS and NuttX, which have a handler there, are not read. Slot 7
+  can hold anything, as the checksum that tools for NXP processors write. `Image.vectors` has what the slots lead
+  to, without the one for a supervisor call: code sets registers for that on purpose. `Image.vector_tables` says
+  where the tables are. Nothing is declared from them. Text to read asks `World.is_vectored` where inference
+  decides: each place with the address is a slot, no other function has a `b` or `bl` there, nothing declares the
+  function, it is not `main`, and no caller is known at that moment, whatever leads there (a call, a jump, code
+  that runs into it, an address that code loads from the table). Then a register that the code only hands on is
+  no parameter (`shown_parameters` is 0), so a call through a pointer passes nothing that nobody set, and the
+  result is void, also if a value or what a call left is still in `r0`. It stays a result if it is the only use
+  of something that the function loaded from memory (`World.returns_for_nobody`): reading from a device can do
+  something, and without a result the text would not read it. What the code really reads, in a register or in
+  what the processor pushed, stays a parameter as for any other function. The first caller that turns up has the
+  function analyzed again (`World.add_caller`); if that caller sets and uses nothing, fewer guessed parameters
+  can remain than without the table, with the usual note. A unit never asks: it keeps every register that the
+  code hands on or leaves. Somebody who asks for single functions gets what the whole file has for them,
+  because `World.find_callers` adds the two kinds of callers that leave no mention of the address
+  (`unmentioned_ways`): the function before, if its graph runs into the handler, and each function that has an
+  address inside a vector table as a number (a word that it loads, or `movw` with `movt`) and goes somewhere
+  through a register. An address of the table that code adds up from a number outside of it is not found that
+  way. FreeRTOS compares the slots for SVC and PendSV with its handlers, so the address of those two is
+  elsewhere, too, and they stay as they were. The table adds no functions.
 - AAPCS32 has all arguments without a name in one array, so `src/lift/calls/register_save` recognizes a variadic function
   by where that is and not by its prologue: the function saves the other registers right below the arguments
   on the stack, and takes the address of the first one. A structure that arrives in registers and on the
