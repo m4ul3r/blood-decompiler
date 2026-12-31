@@ -264,6 +264,9 @@ declarations before the first definition can be written.
 
 The reader accepts linked ELF on x86-64, i386, ARM64, ARM32 (ARM and Thumb) and MIPS32
 (both byte orders), PE32/PE32+ and Mach-O, including supported slices of universal files.
+Linked Mach-O kernel extensions can be opened separately. A kernel collection (`MH_FILESET`)
+opens as one address space with the sections and names of its members. Use addresses when
+several members define the same name. Extensions that still need relocation are refused.
 ELF files need no section headers (`elf/outline`).
 Use `signatures` and `structs` with a function name to see what was recovered for that
 function. `structs` without a name also lists unreferenced source records. Fixed accesses

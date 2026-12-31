@@ -96,3 +96,99 @@ test "a call passes no numbers to a function that never saves them for its list,
         }
     }
 }
+
+priv fn arm64_returns(words: [u32], starts: Vec<u64>, backwards: bool = false) -> World needs { std.tasks.Tasks } {
+    let code = std.bytes.Bytes.new()
+    for word in words { code.push_u32_le(word) }
+    let image = elf.image_to_search(.Arm64, code.view_of(), starts, [], false)
+    image.format = .MachO
+    image.passes_floats = true
+    let w = World.new(move image)
+    if backwards { let order = starts.clone(); order.reverse(); w.learn(order) } else { w.learn(starts) }
+    w
+}
+
+test "ARM64 a read of d1 does not turn an untouched register into a chain of floating results" {
+    // 1000: cbz x1,done; br x2; done: ret. 100c: cbz x1,done; b 1000; done: ret.
+    // 1018: save frame; nop or ldp d0,d1,[x0]; bl 100c; fadd d0,d0,d1; restore frame; ret.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let starts: Vec<u64> = [0x1000, 0x100c, 0x1018]
+        let code = [0xb400_0041u32, 0xd61f_0040, 0xd65f_03c0, 0xb400_0041, 0x17ff_fffc, 0xd65f_03c0,
+            0xa9bf_7bfd, 0xd503_201f, 0x97ff_fffb, 0x1e61_2800, 0xa8c1_7bfd, 0xd65f_03c0]
+        let w = arm64_returns(code, starts)
+        // The consumer really uses both registers. Keep that conflict at the call.
+        assert w.numbers_used(0x100c) == 2
+        assert w.numbers_used(0x1000) == 0
+        for at in [0x1000u64, 0x100c] { assert !has_numbers(w, at) && !w.found.get(at)?.result.is_float() }
+        let .Some((caller, _)) = w.take_finished(0x1018) else { assert false; return }
+        let f: view ir.Func = caller.f
+        let live = f.live()
+        assert (for i in 0..live.len() { if live[i] && f.nodes[i].op == .CallExtra && ir.extra_of(f.nodes[i]) == .SecondFloat { break true } } else { false })
+        // With real incoming numbers, the untouched path returns those inputs.
+        code[7] = 0x6d40_0400
+        let given = arm64_returns(code, starts)
+        for at in [0x1000u64, 0x100c] { assert given.found.get(at)?.number_count() == 2 }
+    }
+}
+
+test "ARM64 a stored input on one arm is not a vector result of a call on another" {
+    // 1000: cbz x0,done; br x2; done: ret.
+    // 100c: save frame; cbnz x0,store; bl 1000; b done; store: str q0,[x0]; done: restore frame; ret.
+    let code = [0xb400_0040u32, 0xd61f_0040, 0xd65f_03c0, 0xa9bf_7bfd, 0xb500_0060, 0x97ff_fffb, 0x1400_0002, 0x3d80_0000, 0xa8c1_7bfd, 0xd65f_03c0]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w = arm64_returns(code, [0x1000, 0x100c])
+        assert w.found.get(0x100c)?.params.contains(.Quad)
+        assert !w.found.get(0x100c)?.result.is_float()
+        assert !w.whole_vectors.contains(0x1000)
+        assert !has_numbers(w, 0x1000)
+    }
+}
+
+test "ARM64 a reader can still take two words, two doubles or one full vector through a jump" {
+    // 1000: load the result from [x0]; ret. 1008: b 1000.
+    // 100c: save frame; bl 1008; consume both parts; restore frame; ret.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (load, read, count) in [
+            (0xa940_0400u32, 0x8b01_0000u32, 0u32), // ldp x0,x1; add x0,x0,x1
+            (0x6d40_0400, 0x1e61_2800, 2), // ldp d0,d1; fadd d0,d0,d1
+            (0x3dc0_0000, 0x3d80_0020, 1), // ldr q0; str q0,[x1]
+        ] {
+            let code = [load, 0xd65f_03c0, 0x17ff_fffe, 0xa9bf_7bfd, 0x97ff_fffe, read, 0xa8c1_7bfd, 0xd65f_03c0]
+            for backwards in [false, true] {
+                let w = arm64_returns(code, [0x1000, 0x1008, 0x100c], backwards)
+                for at in [0x1000u64, 0x1008] {
+                    let s = w.found.get(at)?
+                    assert s.number_count() == count && s.pair == (count != 1)
+                    assert s.result == (if count == 1 { abi.Kind.Quad } else if count == 2 { .Double } else { .Long })
+                }
+            }
+        }
+    }
+}
+
+test "ARM64 a direct call beyond the image keeps prepared arguments and the results actually read" {
+    // Save x19 and lr; mov x19,x0; mov w0,7; bl 2000; read the result; restore; ret.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (read, kind, pair) in [
+            (0x8b01_0000u32, abi.Kind.Long, true), // add x0,x0,x1
+            (0x1e61_2800, .Double, true), // fadd d0,d0,d1
+            (0x3d80_0260, .Quad, false), // str q0,[x19]
+        ] {
+            let code = [0xa9bf_7bf3u32, 0xaa00_03f3, 0x5280_00e0, 0x9400_03fd, read, 0xa8c1_7bf3, 0xd65f_03c0]
+            let w = arm64_returns(code, [0x1000])
+            assert w.result_at(0x2000) is .Some(s) && s.kind == kind && s.pair == pair
+            let .Some((caller, _)) = w.take_finished(0x1000) else { assert false; return }
+            let f: view ir.Func = caller.f
+            assert f.calls[0].args.len() == 1 && f.is_const(f.calls[0].args[0], 7)
+        }
+        // The same word reader with a mapped function at 101c: ldp x0,x1,[x1]; ret.
+        // Its use of the untouched second input must reach the caller.
+        let code = [0xa9bf_7bf3u32, 0xaa00_03f3, 0x5280_00e0, 0x9400_0004, 0x8b01_0000, 0xa8c1_7bf3, 0xd65f_03c0, 0xa940_0420, 0xd65f_03c0]
+        let w = arm64_returns(code, [0x1000, 0x101c])
+        assert w.found.get(0x101c)?.pair
+        let .Some((caller, s)) = w.take_finished(0x1000) else { assert false; return }
+        assert s.params.len() == 2
+        let arg = caller.f.node(caller.f.calls[0].args[1])
+        assert arg.op == .Input && arg.imm == 1
+    }
+}
