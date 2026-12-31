@@ -340,25 +340,32 @@ priv fn Printer.statements(mut p: Printer, w: lift.World, move list: Vec<Tree>, 
 
 /// A single row of tests can compute a truth value. Keep separate exits
 /// for mixed conditions and lists of case values of the same operand.
-priv fn Printer.one_predicate(p: Printer, cond: u32) -> bool {
+priv fn Printer.one_predicate(p: Printer, cond: u32, inverted: bool) -> bool {
     let op = p.f.node(cond).op
     if op != .LogicalAnd && op != .LogicalOr { return false }
     let work: Vec<u32> = [cond]
     let key = ir.NONE
     let cases = true
+    // Keep a row of global failure flags as a direct exit rather than
+    // negating the whole disjunction to express success.
+    let vetoes = inverted && op == .LogicalOr
     while (try work.pop()).ok() is .Some(id) {
         let n = p.f.node(id)
         if n.op == .LogicalAnd || n.op == .LogicalOr {
             if n.op != op || p.plan.is_named(id) { return false }
             work.push(p.f.resolve(n.a))
             work.push(p.f.resolve(n.b))
-        } else if cases {
+        } else {
+            if vetoes {
+                vetoes = n.op == .Ne && p.f.is_const(n.b, 0) && p.f.node(n.a).op == .Load && p.f.as_fixed(p.f.node(n.a).a).is_some()
+            }
+            if !cases { continue }
             if (n.op != .Eq && n.op != .Ne) || p.f.as_const(n.b).is_none() { cases = false }
             else if key == ir.NONE { key = n.a }
             else if !p.plan.same_value(p.f, key, n.a) { cases = false }
         }
     }
-    !cases
+    !cases && !vetoes
 }
 
 /// `Builder.edge` can turn a returned phi into two returns before `push_if`
@@ -376,12 +383,57 @@ priv fn Printer.return_predicate(mut p: Printer, mut list: Vec<Tree>) {
     for i in 0..at {
         match list[i] { .Assign | .Eval(_) | .Store => (), _ => return }
     }
-    if !p.one_predicate(cond) || p.f.calls.any({ call => call.returns_twice }) { return }
+    if !p.one_predicate(cond, a == 0) || p.f.calls.any({ call => call.returns_twice }) { return }
     // Negate the complete test in place. Rebuilding its operands after
     // planning could reuse a later name or lose a guarded read.
     let value = if a == 1 { cond } else { p.f.fresh(ir.Node { op: .LogicalNot, bits: 1, a: cond, b: ir.NONE, c: ir.NONE, imm: 0 }) }
     list.truncate(at)
     list.push(.Return(value))
+}
+
+/// A conditional move can fill in a missing string parameter before a
+/// call. Keep that assignment next to the call, using the retained object
+/// itself. The incoming value must be dead apart from the test and choice.
+priv fn Printer.text_defaults(mut p: Printer, params: Vec<u64>, mut tree: Vec<Tree>) {
+    if p.mode != .Fragments || p.f.calls.is_empty() || !(p.f.blocks[0].end is .Return)
+        || p.f.calls.any({ call => call.returns_twice }) { return }
+    let users: Vec<Vec<u32>> = []
+    let i = tree.len()
+    while i > 0 {
+        i -= 1
+        let id = match tree[i] {
+            .Assign { to, value } if !p.is_copy(to, value) => value
+            .Eval(value) => value
+            .Return(value) if value != ir.NONE && !p.plan.is_named(value) => value
+            _ => continue
+        }
+        let node = p.f.node(id)
+        if node.op != .Call { continue }
+        let k = node.imm
+        if p.f.calls[k].guard != ir.NONE || !(p.f.calls[k].callee is .Direct(_)) { continue }
+        for arg in 0..p.f.calls[k].args.len() {
+            let choice = p.f.resolve(p.f.calls[k].args[arg])
+            let n = p.f.nodes[choice]
+            if n.op != .Select || n.bits != p.f.word || p.plan.is_named(choice) { continue }
+            let cond = p.f.resolve(n.a)
+            let check = p.f.nodes[cond]
+            if check.op != .Eq || !p.f.is_const(check.b, 0) || p.plan.is_named(cond) { continue }
+            let input = p.f.resolve(n.c)
+            let fallback = p.f.resolve(n.b)
+            if p.f.resolve(check.a) != input || p.f.nodes[input].op != .Input || !p.plan.is_named(input)
+                || p.f.nodes[fallback].op != .Address || p.plan.is_named(fallback) { continue }
+            let v = p.plan.variable[input]
+            if !params.contains(v.to_u64()) || !p.types[v].is_text() || p.plan.variables[v].members.len() != 1
+                || !(p.globals.get_view(p.f.nodes[fallback].imm) is .Some(g) && g.address_only) { continue }
+            // An extra user of any of the three can still need the original
+            // null, including in a sibling argument of this very call.
+            if users.is_empty() { users = p.f.users(p.f.live()) }
+            if users[input].len() != 2 || users[cond].len() != 1 || users[choice].len() != 1 { continue }
+            let guard = Tree.If { cond, yes: [.Assign { to: v, value: fallback }], no: [] }
+            let _ = try tree.insert(i, move guard)
+            p.f.calls[k].args[arg] = input
+        }
+    }
 }
 
 /// Writes a statement that has no others in it.
@@ -747,7 +799,7 @@ pub fn prepare(w: lift.World, move fun: elf.Function, move lifted: lift.Lifted, 
     let plan = Plan.new(lifted.f, flow, roles, w.image.machine == .Arm32 && !w.mode.is_exact(), transport_reads(lifted.f, folded))
     note_mixed_results(w, lifted, signature, mut plan)
     let bases = find_bases(w, lifted.f, plan)
-    let globals = find_globals(lifted.f, plan, w, bases)
+    let globals = find_globals(lifted.f, plan, w, bases, hints)
     let (types, layouts) = infer_types(lifted, plan, w, hints, fun.addr, fields)
     let params = parameter_variables(w, fun.addr, lifted, plan, signature)
     // Callers go by the kind, whatever the function does with the bits.
@@ -1106,6 +1158,7 @@ pub fn print(w: lift.World, move ready: Prepared, known: Map<u64, Global>, hints
         f: made.f, plan: made.plan, types, names: [], used: [], pointed_at: Set.new(), guards: Set.new(), place: signature.place, is_variadic: signature.open, from_end: false, takes_registers: signature.open && !signature.beyond, convention, alignment, is_masked, rest_from, last_named: last_named(convention, signature), objects, is_split, outside, sides, floor, frame_end, stack_words, meets_arguments, globals: known, bases, externs: Map.new(), data: Map.new(), helpers: Set.new(), problems, wholes: [], quads: quads_of(signature), places: lift.number_places(convention, signature.params).0, uses_rest: false, starts: [], tables, text_size: .None,
         spellings,
     }
+    if !mode.is_exact() { guarded_arguments(mut p, w, mut tree) }
     if uses_threads {
         // The variables of a program lie at fixed distances from the thread pointer.
         if w.image.is_program { p.helpers.insert("threads") } else { p.note(.IncompleteAnalysis, fun.addr, "it was not found which thread-local variable this uses") }
@@ -1379,6 +1432,9 @@ priv fn print_function(move p: Printer, w: lift.World, move name: str, move tree
         p.note(.Arguments, pc, "the compiler removed unused parameters from this internal call; see `signatures` for the source prototype")
     }
     if aggregate is .Some(agg) { params = p.aggregate_parameters(w, agg, slots, mut is_param) }
+    if !p.is_main && !p.is_variadic && s.place == 0 && aggregate.is_none() && !w.debug.functions.contains(pc) {
+        p.text_defaults(vars, mut tree)
+    }
     let assigned: Vec<bool> = Vec.filled(p.names.len(), false)
     find_assigned(tree, mut assigned)
     let hidden: u64 = if s.has_place_first(p.convention) { 1 } else { 0 }

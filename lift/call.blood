@@ -1154,18 +1154,49 @@ priv fn Lifter.stacked_format(mut l: Lifter, w: World, sp: u32, call: ir.Call) -
     for k in 0..c.float_count { if l.unread[XMM_LOW.to_u64() + k] { return .None } }
     let literal = l.f.as_fixed(l.read_in(l.block, c.ints[call.written - 1]))?
     let kinds = c.format_arguments(w.text_at(literal)?, false)?
-    if kinds.is_empty() || !l.has_stack_list(call.addr, start, kinds) || l.stored_word(call.addr, start, kinds.len()) == .Some(true) { return .None }
+    if kinds.is_empty() || !l.has_stack_list(call, start, kinds) || l.stored_word(call.addr, start, kinds.len()) == .Some(true) { return .None }
     .Some(kinds)
 }
 
+/// An indexed access elsewhere can leave part of the outgoing row in
+/// memory. A known formatter can still use it if the last statements
+/// supply exactly those whole words. Do not reclassify the slots: the
+/// stores and any aliases must remain visible to the rest of the function.
+priv fn Lifter.stored_list_tail(l: Lifter, call: ir.Call, start: i64, first: u64, end: u64) -> bool {
+    let f: view ir.Func = l.f
+    let stmts: view Vec<ir.Stmt> = f.blocks[l.block].stmts
+    let count = end - first
+    let above = start + end.to_i64() * 8
+    if above > 0 || start % 8 != 0 || stmts.len() < count || l.stored_word(call.addr, start, end).is_some() { return false }
+    // A named buffer must not alias the list itself.
+    for arg in call.args {
+        if frame_offset(f, arg) is .Some(at) { if at < above { return false } }
+        else if f.may_be_on_stack(arg) { return false }
+    }
+    let seen: Set<i64> = Set.new()
+    for i in stmts.len() - count..stmts.len() {
+        let .Store { addr, value } = stmts[i] else { return false }
+        let .Some(at) = frame_offset(f, addr) else { return false }
+        if at < start + first.to_i64() * 8 || at >= above || at % 8 != 0 || !seen.insert(at) { return false }
+        if l.outgoing.stored.get_cloned((call.addr, at)) != .Some(false) ||
+            l.outgoing.written.get_cloned((call.addr, at)) != .Some(8) || l.outgoing.reads.contains(at) { return false }
+        let n = f.node(value)
+        if n.bits != 64 || l.is_unset(value) || is_kept(l.convention, n) || is_return_address(l.convention, n) ||
+            f.may_be_on_stack(value) { return false }
+    }
+    true
+}
+
 /// The stores must cover every slot of an inferred format, after any named spills.
-priv fn Lifter.has_stack_list(l: Lifter, addr: u64, start: i64, kinds: Vec<abi.Kind>) -> bool {
+priv fn Lifter.has_stack_list(l: Lifter, call: ir.Call, start: i64, kinds: Vec<abi.Kind>, forwarded: bool = false) -> bool {
     let c = l.convention
-    if l.stack_used + kinds.len() > MOST_ON_STACK { return false }
+    let end = l.stack_used + kinds.len()
+    if end > MOST_ON_STACK { return false }
     for i in 0..kinds.len() {
         let k = l.stack_used + i
-        if l.stored_word(addr, start, k) != .Some(true) { return false }
-        let .Some(size) = l.outgoing_size(addr, l.block, start + (k * c.bytes()).to_i64()) else { return false }
+        let .Some(certain) = l.stored_word(call.addr, start, k) else { return false }
+        if !certain { return forwarded && l.stored_list_tail(call, start, k, end) }
+        let .Some(size) = l.outgoing_size(call.addr, l.block, start + (k * c.bytes()).to_i64()) else { return false }
         if size != 8 && !(size == 4 && c.bits(kinds[i]) == 32) { return false }
     }
     true
@@ -3193,6 +3224,57 @@ pub fn number_uses(f: ir.Func, live: Vec<bool>) -> Vec<bool> {
     out
 }
 
+/// Walk back from a direct call, in argument order. A register push can
+/// save a register or reserve space. Neither it nor an older stack write
+/// proves a suffix. A literal may precede a copied argument, as in (1, x).
+priv fn copied_arguments(t: x86.Tables, code: [x86.Insn], at: u64) -> u64 {
+    let count: u64 = 0
+    let copied: u64 = 0
+    let k = at
+    while k > 0 && count < MOST_ON_STACK {
+        k -= 1
+        let i = code[k]
+        let name: view str = t.name(i.name)
+        if name == "mov" && i386_whole(i.operands[0]) is .Some(r) && r != x86.RSP { continue }
+        if name != "push" || i.size != 4 { break }
+        count += 1
+        match i.operands[0] {
+            .Mem(_) => copied = count
+            .Imm => ()
+            _ => break
+        }
+    }
+    if copied == 0 { return 0 }
+    // In outer(inner(x), y), y may already have been pushed. Count
+    // only words released before another push or call; alignment space
+    // can bound a copy but never supplies one.
+    let released: u64 = 0
+    for j in at + 1..code.len() {
+        let i = code[j]
+        let name: view str = t.name(i.name)
+        if name == "call" || name == "popf" || name == "popa" { break }
+        // A load followed by an esp adjustment can restore a saved
+        // value just like a pop. Require the remaining copies to stay
+        // untouched, even when cleanup happens in several steps.
+        if name != "lea" && name != "nop" {
+            for operand in i.operands {
+                if operand is .Mem(m) && m.base == x86.RSP &&
+                    (m.index != x86.NO_REG || (m.disp < (copied * 4 - released).to_i64() &&
+                    m.disp > -m.size.to_i64())) { return 0 }
+            }
+        }
+        // A pop can restore a live value. Only count a discard into
+        // scratch ecx at return; even edx can carry a high result.
+        if name == "pop" && (i386_whole(i.operands[0]) != .Some(x86.RCX) ||
+            j + 1 >= code.len() || t.name(code[j + 1].name) != "ret") { break }
+        let .Some(delta) = stack_change_i386(t, i) else { break }
+        if delta < 0 { break }
+        released += delta.to_u64()
+        if released >= copied * 4 { return copied }
+    }
+    0
+}
+
 /// Lifts a call. `tail` is true for a jump, where the return address is already on the stack.
 pub fn Lifter.call(mut l: Lifter, w: World, i: x86.Insn, tail: bool) -> u32 {
     let callee = l.callee_of(w, i)
@@ -3462,6 +3544,13 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
             if is_word && l.ignores_word(s, in_registers, k) && l.is_leftover(addr, sp) { call.args.push(l.f.constant(c.bits(kind), 0)); l.stack_used += 1; continue }
             l.argument(kind, sp, mut call, index >= s.params.len())
         }
+        // A fixed inferred signature describes reads, not every transfer.
+        // Never use another site's maximum to supply missing operands here.
+        if l.copied_words > l.stack_used && !tail && !is_partial && !is_open && s.registers == 0 &&
+            s.place == 0 && s.extra.is_empty() && callee is .Direct(to) && w.found.contains(to) &&
+            !w.declared.contains(to) && !w.locations.contains(to) && !w.is_foreign(to) {
+            while l.stack_used < l.copied_words { l.argument(.Int, sp, mut call) }
+        }
         call.certain = call.args.len()
         call.certain_floats = call.floats.len()
         if s.format > 0 || s.forwards_rest { l.tell_format(w, s, sp, mut call) }
@@ -3472,7 +3561,7 @@ priv fn Lifter.make_call(mut l: Lifter, w: World, addr: u64, target: ir.Callee, 
             // The first lift discovers stores. Loading guessed operands then would make
             // the stores look like locals and hide gaps in the next lift.
             if l.outgoing.is_found && l.place_of(sp) is .Some(start) {
-                missing = !l.has_stack_list(addr, start, kinds)
+                missing = !l.has_stack_list(call, start, kinds, true)
                 let end = l.stack_used + kinds.len()
                 // More words than expected: keep the actual operands rather than the guess.
                 if missing || l.stored_word(addr, start, end) == .Some(true) { format = .None }
