@@ -9,6 +9,18 @@ namespace lift
 /// only ever added, so this is for results that keep changing around a cycle of calls.
 priv const MOST_ROUNDS: u64 = 8
 
+/// Accepted findings only. A report with an unchanged caller contract
+/// still publishes its local observations and can invalidate other jobs.
+@derive(Copy, bind.Pack)
+pub struct ApplyCounts {
+    pub ordinary: u64 = 0
+    pub incremental: u64 = 0
+    pub reused_surveys: u64 = 0
+    pub reused_bodies: u64 = 0
+    pub reused_edges: u64 = 0
+    pub reused_notes: u64 = 0
+}
+
 /// The dependency graph, query scope and pending work persist between calls to `learn`.
 /// The wait list for a single exploration does not.
 @derive(watch.Facts)
@@ -57,7 +69,14 @@ pub struct Scheduler {
     /// The snapshot each finished body used. This is a scheduling dependency,
     /// not a property of the code a caller, collector or printer observes.
     priv finished_at: watch.Map<u64, u64> = watch.Map.new()
+    /// Only during a learning pass started with no finished bodies, before
+    /// any restricted witnesses. Every installed body then came through
+    /// apply, with all its reverse edges registered. Final lifts need not.
+    @watch.Facts(fixed) priv registered_only: bool = false
+    @watch.Facts(fixed) priv applied: ApplyCounts = ApplyCounts {}
 }
+
+pub fn World.applied(w: World) -> ApplyCounts { w.scheduler.applied }
 
 pub fn World.has_callers(w: World, addr: u64) -> bool { w.scheduler.callers.contains(addr) }
 
@@ -404,6 +423,56 @@ pub fn World.learn(mut w: World, starts: Vec<u64>) needs { std.tasks.Tasks } { w
 /// program. See `World.is_partial` for what follows from that.
 pub fn World.learn_from(mut w: World, starts: Vec<u64>, callers: Vec<u64>) needs { std.tasks.Tasks } { provide { Unwatched } { w.learn_watched(starts, callers) } }
 
+/// Discovery scans estimated ranges before all the starts are known. Use the
+/// final owner of each transfer. An out-of-line backedge is private only
+/// if no other function can also enter the code leading to it.
+priv fn World.has_reentry(w: World, entry: u64) -> bool {
+    let parts: Set<u64> = Set.new()
+    for (site, dest) in w.image.transfers {
+        if w.code_behind(w.image.target_of(dest)) != entry { continue }
+        let .Some(from) = w.image.function_at(site) else { return true }
+        if from.addr == entry { continue }
+        if !from.is_part { return true }
+        parts.insert(site)
+    }
+    if parts.is_empty() { return false }
+    let .Some(f) = w.image.function_at(entry) else { return true }
+    let g = w.graph_of(f)
+    let work: Vec<u64> = []
+    for k in 0..g.blocks.len() {
+        let b: view cfg.Block = g.blocks[k]
+        if (b.exit is .Jump(to) && to == entry) || (b.exit is .Branch { taken, .. } && taken == entry) {
+            if parts.remove(b.last_addr()) { work.push(k) }
+        }
+    }
+    if !parts.is_empty() { return true }
+
+    // A shared path can cross several parts. The other graph can also
+    // enter in the middle of a block that this graph never had to split.
+    let before = g.predecessors()
+    let seen: Set<u64> = Set.new()
+    let local: Set<u64> = Set.new()
+    let path: Set<u64> = Set.new()
+    while (try work.pop()).ok() is .Some(k) {
+        if !seen.insert(k) { continue }
+        let b: view cfg.Block = g.blocks[k]
+        if b.exit is .Jump(_) || b.exit is .Branch { .. } { local.insert(b.last_addr()) }
+        match b.code {
+            .X86(xs) => for i in xs { path.insert(i.addr) }
+            .Arm64(xs) => for i in xs { path.insert(i.addr) }
+            .Arm32(xs) => for i in xs { path.insert(i.addr) }
+            .Mips(xs) => for i in xs { path.insert(i.addr) }
+            .Empty => ()
+        }
+        if b.start != entry { for p in before[k] { work.push(p) } }
+    }
+    for (site, dest) in w.image.transfers {
+        let to = w.code_behind(w.image.target_of(dest))
+        if to != entry && path.contains(to) && !local.contains(site) { return true }
+    }
+    false
+}
+
 /// The same for a caller that has to know when something goes wrong.
 pub fn World.learn_watched(mut w: World, starts: Vec<u64>, callers: Vec<u64>) needs { std.tasks.Tasks, Progress } {
     let cold = StudyCache {}
@@ -431,7 +500,14 @@ pub fn World.learn_indexed(mut w: World, starts: Vec<u64>, mut studies: StudyCac
 }
 
 priv fn World.learn_using(mut w: World, starts: Vec<u64>, callers: Vec<u64>, mut studies: StudyCache) needs { std.tasks.Tasks, Progress } {
+    w.scheduler.registered_only = w.finished.is_empty() && w.surveys.is_empty() && w.scheduler.order.is_empty() && w.scheduler.limited_witnesses.is_empty()
+    defer { w.scheduler.registered_only = false }
     if w.mentions.is_empty() { w.find_mentions() }
+    // A named unit follows callees, not callers. Unlike taking main's address
+    // for the C library, a direct transfer can supply non-startup arguments.
+    if w.mode.is_exact() && !w.image.transfers.is_empty() && w.program_main() is .Some(main) {
+        w.calls_main = w.has_reentry(main)
+    }
     if w.asks_about_seconds() { for addr in starts { w.scheduler.in_question.insert(addr); w.scheduler.asked.insert(addr) } }
     w.learn_first(starts, callers, mut studies)
     w.settle(mut studies)
@@ -452,10 +528,30 @@ priv fn World.learn_using(mut w: World, starts: Vec<u64>, callers: Vec<u64>, mut
         w.settle(mut studies)
     }
     while w.open_places() { w.settle(mut studies) }
+    if !w.mode.is_exact() { w.forward_for_notes() }
     // These are a few of many callers. What types they have for something would count as if all agreed.
     let limited = w.scheduler.limited_witnesses.items()
     w.scheduler.limited_witnesses.clear()
     for addr in limited { if w.scheduler.witnesses.contains(addr) { w.finished.remove(addr); w.surveys.remove(addr); w.found.remove(addr) } }
+}
+
+/// Follow known writes through unchanged registers without changing any signature.
+/// A cycle cannot add a bit until a caller has supplied it.
+priv fn World.forward_for_notes(mut w: World) {
+    let work = w.prepared_words.keys()
+    while (try work.pop()).ok() is .Some(from) {
+        // Borrow only the metadata table; the worklist updates prepared_words.
+        let .Some(done) = w.finished.items.get_view(from) else { continue }
+        let incoming = w.prepared_words.get_cloned(from) ?? 0
+        for (to, kept) in done.forwarded_words {
+            let passed = kept & incoming
+            if passed == 0 || !w.has_a_say(from, to) { continue }
+            let old = w.prepared_words.get_cloned(to) ?? 0
+            if passed & ~old == 0 { continue }
+            w.prepared_words.insert(to, old | passed)
+            work.push(to)
+        }
+    }
 }
 
 /// Whether this is a query where only callers can tell that a function returns two words. On i386, the code itself does, and
@@ -525,6 +621,7 @@ priv fn World.ask_about_seconds(mut w: World) -> bool needs { std.tasks.Tasks, P
 }
 
 priv fn World.ask_callers(mut w: World, callers: Vec<u64>) needs { std.tasks.Tasks, Progress } {
+    w.scheduler.registered_only = false
     w.scheduler.is_asking = true
     let cold = StudyCache {}
     w.learn_first([], callers, mut cold)
@@ -540,8 +637,9 @@ priv fn World.open_jumps(mut w: World) -> bool {
     let numbers: Vec<u64> = []
     let certain: Vec<u64> = []
     if w.mode.is_exact() && hands_on_held(w.convention) {
-        new = w.held_words.update(w.scheduler.callers, w.opened, w.convention.int_count)
-        numbers = w.held_numbers.update(w.scheduler.callers, w.opened_numbers, w.convention.float_count)
+        let main = w.program_main()
+        new = w.held_words.update(w.scheduler.callers, w.opened, w.convention.int_count, main.map { move addr => (addr, FOR_MAIN) })
+        numbers = w.held_numbers.update(w.scheduler.callers, w.opened_numbers, w.convention.float_count, main.map { move addr => (addr, 0u64) })
         for addr in w.held_back_numbers.items_view() {
             if !w.opened_numbers.contains(addr) && w.held_numbers.limit(w.scheduler.callers, addr, w.convention.float_count) > (w.given_numbers.get_cloned(addr) ?? 0) { numbers.push(addr) }
         }

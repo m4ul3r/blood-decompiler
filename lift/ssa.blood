@@ -299,9 +299,9 @@ pub struct Lifter {
     pub untouched: Map<u64, Vec<u32>>
     /// What this block pushed where the stack pointer has no fixed offset, with the address of each.
     pub pushed: Vec<(u32, u32)>
-    /// i386: this block has called something, and where registers from the start went on the stack since. Code that asks for its own
-    /// address keeps the compiler from joining what moves the stack pointer before and after that, so each place comes with how
-    /// often that has happened.
+    /// Whether this block has called something. On i386 also remember where registers from the start
+    /// went on the stack since. Asking for the function's own address keeps the compiler from joining
+    /// stack moves across that point, so each place records how often that happened.
     pub has_called: bool = false
     pub put: Map<i64, u32> = Map.new()
     /// Which register each of those was.
@@ -328,8 +328,19 @@ pub struct Lifter {
     /// The general registers that this block has read or written so far, a bit for each, and what `Lifter.note_made` needs of
     /// each block and each call.
     pub touches: u32 = 0
+    /// General registers this block has written since the last call.
+    pub written_here: u32 = 0
+    /// Words read by this instruction, and those tested or produced by the instruction that
+    /// set the current flags. Reading a word twice does not change what the branch tests.
+    pub read_words: u32 = 0
+    /// How each block's outgoing flags depend on local words and incoming flags.
+    pub flag_sources: Vec<FlagSources>
+    pub flag_updates: u8 = ALL_FLAGS
+    pub read_flags: u8 = 0
     pub ends: Vec<Touches>
     pub before_calls: Vec<Touches> = []
+    /// Word-only patterns awaiting the number arguments of both calls, in call order.
+    pub callback_controls: Vec<CallbackControls> = []
     /// Which of those the instruction that is being lifted has written.
     pub written: [bool; 6] = [false; 6]
     /// The same for the one that has set the flags as they are now, as long as nothing has looked at those.
@@ -381,6 +392,46 @@ pub struct Lifter {
     pub whole_results: Set<u32> = Set.new()
 }
 
+/// One row per flag group. An instruction may both read and replace a flag:
+/// CMC depends on incoming carry, whereas CLC does not. Keep those links
+/// until the predecessor words are known.
+@derive(Copy)
+pub struct FlagSources {
+    pub words: [u32; 4] = [0; 4]
+    pub incoming: [u8; 4] = [FROM_CARRY, FROM_ZERO, FROM_OVERFLOW, FROM_SIGN]
+    /// Incoming words replaced independently of their old values.
+    pub replaced: u32 = 0
+}
+
+priv fn FlagSources.set(mut s: FlagSources, updates: u8, reads: u8, words: u32) {
+    let inputs = words
+    let incoming: u8 = 0
+    if reads != 0 {
+        for part in 0..4u32 {
+            if reads & (1u8 << part.to_u8()) == 0 { continue }
+            inputs |= s.words[part]
+            incoming |= s.incoming[part]
+        }
+    }
+    for part in 0..4u32 {
+        if updates & (1u8 << part.to_u8()) == 0 { continue }
+        s.words[part] = inputs
+        s.incoming[part] = incoming
+    }
+}
+
+priv fn FlagSources.put_word(mut s: FlagSources, bit: u32, updates: u8, reads: u32) {
+    // INC after CMP leaves carry testing the old operand. A subsequent
+    // copy can consume freshness, but the updated word still depends on
+    // the comparison operand. An unrelated replacement breaks that link.
+    let related = updates != 0 && reads & bit != 0
+    if !related { s.replaced |= bit }
+    for part in 0..4u32 {
+        if updates & (1u8 << part.to_u8()) != 0 { s.words[part] |= bit }
+        else if !related { s.words[part] &= ~bit }
+    }
+}
+
 /// What happens to the general registers in `block`, or in its part before `call`: which of them it reads or writes, and
 /// which it writes without reading them again.
 @derive(Copy)
@@ -389,6 +440,15 @@ pub struct Touches {
     pub call: u64
     pub any: u32
     pub fresh: u32
+    /// A write or call replaces the previous value. Only modelled writes supply a new one.
+    pub changed: u32 = 0
+    pub written: u32 = 0
+    /// Words tested by the outgoing branch, directly or through flags.
+    /// A tested input needs a reaching write from a predecessor.
+    pub tested: u32 = 0
+    pub tests_flags: u8 = 0
+    /// The physical register used as the indirect target, not other copies of its value.
+    pub through: u32 = ir.NONE
     /// For the text to read: numbers written before a branch and not read since,
     /// and registers not yet read or written on the way to a call or return.
     pub fresh_numbers: u32 = 0
@@ -447,6 +507,7 @@ pub fn Lifter.new(move blocks: Vec<ir.Block>, move slots: Vec<Slot>, move frames
         f, block: 0, slots, slot_at, width, defs: Vec.filled(count * width, ir.NONE), sealed: Vec.filled(count, false),
         waiting, frames, convention, exits: [], unread: ALL_READ, has_place: false, part: 0, deepest: 0, alignment: 16, rounds_address: false, lost_upper: 0, sets_flags: false, flagged: Set.new(), guard: (ir.NONE, false), written_if: [(ir.NONE, false); 6], target: ir.NONE, flag_needs: Map.new(), taken: Taken.none(false), halves: 0, moved: Set.new(), private: Set.new(), registers: RegisterStack.unused(), height: 0, sets_control: false, assumed: [], popped: Set.new(), own_words: 0, exclusives: Map.new(), notes: [], sets_rounding: false, hands_over: false, left: [], stack_used: 0, fixed: (0, 0), jump_values: Map.new(), outgoing: Outgoing.new(), arrays: [], lost_stack: [], compared_tops: [], grown: [], open_tops: [], tops: [], held_over: Map.new(), reads_itself: true, filled: [], unsized_copies: [], copies: [], lost_arguments: [], pushed: [], rooms: Set.new(), copied: Set.new(), survey: Survey.new(), untouched: Map.new(), last_result: Vec.filled(count, Wrote.Neither),
         trails: Vec.filled(count, [UNTOUCHED; 6]), ends: Vec.filled(count, Touches { block: 0, call: 0, any: 0, fresh: 0 }), origins: Vec.filled(count, [ir.NONE; 2]),
+        flag_sources: Vec.filled(count, FlagSources {}),
     }
 }
 
@@ -478,9 +539,15 @@ pub fn Lifter.rename(mut l: Lifter, from: u32, to: u32) {
 pub fn Lifter.read(mut l: Lifter, variable: u32) -> u32 {
     let block = l.block
     if variable == l.convention.high && l.unread[variable] { let value = l.read_in(block, variable); l.flagged.insert(value) }
+    if variable < FLAGS {
+        let bit = 1u32 << variable
+        l.read_words |= bit
+        l.touches |= bit
+    } else if variable == FLAGS {
+        l.read_flags = ALL_FLAGS
+        if l.sets_both { l.tests_result = true }
+    }
     if variable < X87 { l.unread[variable] = false }
-    if variable < FLAGS { l.touches |= 1u32 << variable }
-    if variable == FLAGS && l.sets_both { l.tests_result = true }
     if l.reads_itself && l.held_over.len() > 0 { l.find_again(variable) }
     l.note_access(variable, .Read)
     let value = l.read_in(block, variable)
@@ -535,10 +602,20 @@ pub fn Lifter.write(mut l: Lifter, variable: u32, given: u32) {
     let value = if l.guard.0 == ir.NONE { given } else { l.guarded(variable, given) }
     if variable < X87 { l.unread[variable] = true }
     if l.held_over.len() > 0 && l.convention.int_index(variable.to_u64()) is .Some(_) { l.held_over.insert((l.block, variable), []) }
-    if variable < FLAGS { l.cleared &= ~(1u32 << variable); l.targets &= ~(1u32 << variable); l.touches |= 1u32 << variable }
+    if variable < FLAGS {
+        let bit = 1u32 << variable
+        l.cleared &= ~bit
+        l.targets &= ~bit
+        l.touches |= bit
+        l.written_here |= bit
+        l.flag_sources[l.block].put_word(bit, if l.sets_flags { l.flag_updates } else { 0 }, l.read_words)
+    }
     if l.convention.result_place == .Some(variable) { l.has_place = true; l.place_stores = .None }
     if variable == l.convention.result { l.last_result[l.block] = .Int; l.sets_both = l.sets_flags; l.tests_result = false }
-    if variable == FLAGS { l.sets_both = false }
+    if variable == FLAGS {
+        l.sets_both = false
+        l.flag_sources[l.block].set(l.flag_updates, l.read_flags, l.read_words)
+    }
     if variable == l.convention.high && l.sets_flags { l.flagged.insert(value) }
     let before = l.origin
     l.note_access(variable, .Write)

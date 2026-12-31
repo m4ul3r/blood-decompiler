@@ -4,7 +4,7 @@ namespace emit
 
 pub enum RecordLayout { Source(u64), Observed(dwarf.Record) }
 
-/// Reserve source spellings before any named function is printed. A
+/// Reserve source spellings before printing any functions, including streamed batches. A
 /// generated tag may also be the name of an unrelated source structure.
 pub struct RecordSelection {
     pub selected: bool = false
@@ -13,17 +13,22 @@ pub struct RecordSelection {
 
 pub fn RecordSelection.all() -> RecordSelection { RecordSelection {} }
 
-priv fn RecordSelection.reserve(mut s: RecordSelection, name: str) {
-    if name.starts_with("shared_") || name.starts_with("record_") { let _ = s.reserved.insert(name.clone()) }
+priv fn RecordSelection.reserve(mut s: RecordSelection, name: str, start: u64 = 0) {
+    let tag: view str = name[start..]
+    if !tag.starts_with("shared_") && !tag.starts_with("record_") { return }
+    let end = start
+    while end < name.len() && name.byte(end) != ' ' && name.byte(end) != '[' { end += 1 }
+    let _ = s.reserved.insert(name[start..end].clone())
 }
 
-/// A pointer can mention a tag whose definition is in another file.
+/// C has one tag namespace. An opaque CodeView pointer and a DWARF enum
+/// can both name a tag without a record ID. Array bounds follow it directly.
 priv fn RecordSelection.reserve_declaration(mut s: RecordSelection, t: dwarf.Type) {
-    if t.indirect == 0 { return }
-    let .Some(at) = (try t.name.find("struct ")).ok() else { return }
-    let start = at + 7
-    let end = t.name.find_from(" ", start) ?? t.name.len()
-    s.reserve(t.name[start..end].clone())
+    if t.record != 0 || !t.name.contains("_") { return }
+    let start = if (try t.name.find("struct ")).ok() is .Some(at) { at + 7 }
+        else if (try t.name.find("enum ")).ok() is .Some(at) { at + 5 }
+        else { return }
+    s.reserve(t.name, start)
 }
 
 /// Generated names end in a number. Extra underscores therefore cannot
@@ -38,19 +43,23 @@ priv fn RecordSelection.distinguish(s: RecordSelection, mut r: dwarf.Record) {
     r.name = tag
 }
 
-pub fn named_selection(mut info: dwarf.Info) -> RecordSelection {
-    let s = RecordSelection { selected: true }
+/// Only a named decompilation selects fields, but all listings must distinguish source and inferred tags.
+pub fn record_selection(mut info: dwarf.Info, selected: bool) -> RecordSelection {
+    let s = RecordSelection { selected }
     info.records.for_each { _, r =>
         if r.inferred { return }
         s.reserve(r.name)
         for f in r.fields { s.reserve_declaration(f.type_) }
     }
-    info.functions.for_each { _, f =>
-        s.reserve_declaration(f.result)
-        for p in f.params { s.reserve_declaration(p.type_) }
-    }
+    info.functions.for_each { _, f => s.reserve_function(f) }
+    info.declarations.for_each { _, f => s.reserve_function(f) }
     if !s.reserved.is_empty() { info.records.for_each_mut { _, mut r => if r.inferred { s.distinguish(mut r) } } }
     s
+}
+
+priv fn RecordSelection.reserve_function(mut s: RecordSelection, f: dwarf.Function) {
+    s.reserve_declaration(f.result)
+    for p in f.params { s.reserve_declaration(p.type_) }
 }
 
 priv fn distinguish_locals(s: RecordSelection, mut layouts: Map<u64, RecordLayout>) {
@@ -559,12 +568,91 @@ priv fn has_fields(r: dwarf.Record, accesses: Vec<Access>) -> bool {
     true
 }
 
+/// Only a load of the imported object itself identifies a standard stream. Neither a local with
+/// the same name nor another pointer used with the same library function gives that identity.
+priv fn stream_slot(w: lift.World, f: ir.Func, id: u32) -> Option<u64> {
+    let n = f.nodes[id]
+    if n.op != .Load || n.bits != f.word { return .None }
+    let at = f.as_fixed(n.a)?
+    let name = w.name_of(at)?
+    if known_data(name, f.word)? != pointer_to_structure(f.word, abi.FILE) || w.image.relocations.version_conflicts.contains(name) { return .None }
+    if w.image.extern_at(at) is .Some(e) && !e.is_function { return .Some(at) }
+    if w.image.relocations.copied_at(at) == .Some(at) && w.image.object_at(at) is .Some(s) && s.addr == at && s.size == w.convention.bytes() { return .Some(at) }
+    .None
+}
+
+/// Distinct standard streams have a common type only when the image identifies their libc ABI.
+priv fn gnu_stream(w: lift.World, slot: u64) -> bool {
+    w.image.format == .Elf && w.image.is_linux && w.image.relocations.versions.get_view(slot) is .Some(binding)
+        && w.name_of(slot) is .Some(name) && binding.0 == name && binding.1.starts_with("GLIBC_2.")
+}
+
+/// Only describe the bytes actually seen. The GNU FILE prefix starts with flags and padding,
+/// then eleven character pointers. Another libc need not put any of them in the same place.
+priv fn stream_record(w: lift.World, slot: u64, mut uses: Vec<Access>, common: bool) -> Option<dwarf.Record> {
+    let gnu = gnu_stream(w, slot)
+    let tag = if gnu && common { "shared_stream_0" } else { "shared_${w.name_of(slot)?}_${elf.hex(slot)}" }
+    let r = record_from(mut uses, move tag, false)?
+    if gnu {
+        let pointers: [str; 11] = ["_IO_read_ptr", "_IO_read_end", "_IO_read_base", "_IO_write_base", "_IO_write_ptr", "_IO_write_end",
+            "_IO_buf_base", "_IO_buf_end", "_IO_save_base", "_IO_backup_base", "_IO_save_end"]
+        let bytes = w.convention.bytes()
+        for field in mut r.fields {
+            let index = field.offset / bytes
+            if index == 0 || index > pointers.len() { continue }
+            if field.offset % bytes != 0 || field.type_.size != bytes || field.type_.kind == .Float { return .None }
+            field.name = pointers[index - 1].clone()
+            field.type_.kind = .Pointer
+            field.type_.name = "char *"
+        }
+    }
+    .Some(r)
+}
+
+/// A variable can name several loads or a phi of them. All its live definitions must agree;
+/// the accesses must still fit after preparing the function for printing.
+priv fn stream_layout(f: ir.Func, plan: Plan, v: u64, streams: watch.Map<u64, u64>, mut origins: Origins) -> Option<u64> {
+    let record = Option<u64>.None
+    for id in plan.variables[v].members {
+        if !plan.live[id] || plan.variable[id].to_u64() != v { continue }
+        let op = f.nodes[id].op
+        if op != .Load && op != .Phi && op != .Select { return .None }
+        find_origins(f, id, mut origins)
+        if origins.ids.is_empty() { return .None }
+        for from in origins.ids {
+            let n = f.nodes[from]
+            if n.op != .Load || n.bits != f.word { return .None }
+            let next = streams.get_cloned(f.as_fixed(n.a)?)?
+            if record is .Some(old) && old != next { return .None }
+            record = .Some(next)
+        }
+    }
+    record
+}
+
+priv fn stream_layouts(w: lift.World, f: ir.Func, plan: Plan, inf: Inference, streams: watch.Map<u64, u64>, mut types: Vec<Type>) -> Map<u64, RecordLayout> {
+    let out: Map<u64, RecordLayout> = Map.new()
+    if streams.is_empty() { return out }
+    let file = pointer_to_structure(f.word, abi.FILE)
+    let origins = Origins {}
+    for v in 0..types.len() {
+        let e: view Evidence = inf.evidence[v]
+        if e.accesses.is_empty() || e.clashes || e.text || types[v].sort != .Pointer || (types[v].of == .Named && types[v] != file) { continue }
+        if e.accesses.any({ a => a.moves || a.is_link || a.recursive }) { continue }
+        let .Some(id) = stream_layout(f, plan, v, streams, mut origins) else { continue }
+        if w.debug.records.get_view(id) is .Some(r) && has_fields(r, e.accesses) {
+            types[v] = file
+            out.insert(v, .Source(id))
+        }
+    }
+    out
+}
+
 /// The records that variables point to, by variable. `returned` are the pointers that calls return without a variable.
 /// `left_out` gets the variables that lead to a record which `fragments` does not show.
-pub fn Inference.records(mut inf: Inference, w: lift.World, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, returned: Set<u32>, move groups: Vec<Vec<u64>>, alike: Alike, slots: Vec<lift.Slot>, mut left_out: Set<u64>) -> Map<u64, RecordLayout> {
-    let out: Map<u64, RecordLayout> = Map.new()
+pub fn Inference.records(mut inf: Inference, w: lift.World, f: ir.Func, plan: Plan, users: Vec<Vec<u32>>, types: Vec<Type>, returned: Set<u32>, move groups: Vec<Vec<u64>>, alike: Alike, slots: Vec<lift.Slot>, mut left_out: Set<u64>, mut out: Map<u64, RecordLayout>) {
     for v in 0..types.len() {
-        if types[v].sort != .Pointer || inf.evidence[v].text || inf.evidence[v].accesses.is_empty() { continue }
+        if types[v].sort != .Pointer || inf.evidence[v].text || inf.evidence[v].accesses.is_empty() || out.contains(v) { continue }
         for a in mut inf.evidence[v].accesses {
             if a.sort == .Void && a.bits == f.word && is_address(f, plan, users, types, returned, a.value) { a.sort = .Pointer }
         }
@@ -596,7 +684,6 @@ pub fn Inference.records(mut inf: Inference, w: lift.World, f: ir.Func, plan: Pl
             for v in groups[g] { let _ = left_out.insert(v) }
         }
     }
-    out
 }
 
 /// An aggregate or an array member is not interchangeable with a scalar load of the same size.
