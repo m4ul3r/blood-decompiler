@@ -22,6 +22,8 @@ priv fn program_of(machine: elf.Machine, functions: Vec<Vec<u8>>, has_start: boo
         while code.len() % 32 != 0 { code.push(0x90) }
     }
     let last = 0x1000 + code.len() - 32
+    // An import stub is an instruction address, even when it follows the last function.
+    for imp in imports { while 0x1000 + code.len() <= imp.stub { code.push(0) } }
     let seg = elf.Segment { addr: 0x1000, size: code.len(), file_size: code.len(), offset: 0, writable: false, executable: true }
     let text = elf.Section { name: ".text", addr: 0x1000, size: code.len(), offset: 0, executable: true, in_file: true, holds_variables: false }
     let data = elf.Section { name: ".data", addr: VARIABLE, size: 16, offset: 0, executable: false, in_file: false, holds_variables: true }
@@ -68,6 +70,1176 @@ test "a function that only jumps through a variable hands on all it gets if noth
         let w = program_of(.X86, [pushes, VIA_VARIABLE.to_vec()], false)?
         w.learn([0x1000, 0x1020])
         assert notes(mut w, 0x1000) == 1
+    }
+}
+
+test "a callback keeps incoming words through several calls and past a changed argument" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // call next; add rax,rax; ret, with and without inc rsi before the call.
+        let through = b"\xe8\x1b\x00\x00\x00\x48\x01\xc0\xc3"
+        let changed = b"\x48\xff\xc6\xe8\x18\x00\x00\x00\x48\x01\xc0\xc3"
+        // push rbx; mov rbx,[rdi+8]; call [rdi]; add rax,rbx; pop rbx; ret. Or just jmp [rdi].
+        let reads = b"\x53\x48\x8b\x5f\x08\xff\x17\x48\x01\xd8\x5b\xc3"
+        for callback in [reads.to_vec(), b"\xff\x27".to_vec()] {
+            for (middle, shown) in [(through.to_vec(), 1u64), (changed.to_vec(), 2)] {
+                for mode in [OutputMode.Unit, .Readable, .Fragments] {
+                    let w = program_of(.X86, [through.to_vec(), middle.clone(), callback.clone()], false, .Elf, mode)?
+                    w.learn([0x1000, 0x1020, 0x1040])
+                    let expected = if mode.is_exact() { 6 } else { shown }
+                    for addr in [0x1000u64, 0x1020, 0x1040] {
+                        let .Some((lifted, s)) = w.take_finished(addr) else { assert false; return }
+                        assert s.params.len() == expected && lifted.f.calls.len() == 1
+                        let c: view ir.Call = lifted.f.calls[0]
+                        assert c.args.len() == expected
+                        if mode.is_exact() { assert lifted.f.node(c.args[2]).imm == 2 && lifted.f.node(c.args[2]).op == .Input }
+                        if addr == 0x1040 { assert (lifted.problems.any { p => p.category == .Arguments && p.addr == c.addr && p.detail.contains("may pass more") }) == !mode.is_exact() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a callback receives the high word of a returned pair but not a scalar call's scratch register" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // sub rsp,8; call 1040; mov rdi,rax; mov esi,23; call 1020; add rsp,8; add rax,1; ret
+        let caller = b"\x48\x83\xec\x08\xe8\x37\x00\x00\x00\x48\x89\xc7\xbe\x17\x00\x00\x00\xe8\x0a\x00\x00\x00\x48\x83\xc4\x08\x48\x83\xc0\x01\xc3"
+        // lea rax,[rdi+3]; lea rdx,[rdi+rdi*2+13]; ret. Or mov rdx,[rdi]; mov rax,[rdx]; ret.
+        let pair = b"\x48\x8d\x47\x03\x48\x8d\x54\x7f\x0d\xc3"
+        let scalar = b"\x48\x8b\x17\x48\x8b\x02\xc3"
+        for (body, wide) in [(pair.to_vec(), true), (scalar.to_vec(), false)] {
+            let w = program_of(.X86, [caller.to_vec(), VIA_VARIABLE.to_vec(), body.clone()], false, .Elf, .Unit)?
+            w.learn([0x1000, 0x1020, 0x1040])
+            assert w.signature(0x1040) is .Some(s) && s.pair == wide
+            let .Some((top, _)) = w.take_finished(0x1000) else { assert false; return }
+            let .Some((relay, _)) = w.take_finished(0x1020) else { assert false; return }
+            let args: view Vec<u32> = top.f.calls[1].args
+            let passed: view Vec<u32> = relay.f.calls[0].args
+            if !wide { assert args.len() == 2 && passed.len() == 2; continue }
+            assert args.len() >= 3 && passed.len() >= 3
+            let high = top.f.node(args[2])
+            assert high.op == .CallExtra && high.call_index() == 0 && ir.extra_of(high) == .High
+            assert relay.f.node(passed[2]).op == .Input && relay.f.node(passed[2]).imm == 2
+        }
+    }
+}
+
+test "a short caller clobbering rdx does not hide a returned pair at the same callback" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // call 1040; mov rdi,rax; mov rsi,[rax+8]; call 1020; add rax,1; ret
+        let long = b"\xe8\x3b\0\0\0\x48\x89\xc7\x48\x8b\x70\x08\xe8\x0f\0\0\0\x48\x83\xc0\x01\xc3"
+        // 1040: lea rax,[rdi+3]; lea rdx,[rdi+rdi*2+13]; ret. Or a scalar clobbering rdx.
+        let pair = b"\x48\x8d\x47\x03\x48\x8d\x54\x7f\x0d\xc3"
+        let scalar = b"\x48\x8b\x17\x48\x8b\x02\xc3"
+        // 1060: call 1080; mov edi,11; mov esi,7; call 1020; ret. 1080 is always scalar.
+        let short = b"\xe8\x1b\0\0\0\xbf\x0b\0\0\0\xbe\x07\0\0\0\xe8\xac\xff\xff\xff\xc3"
+        // 1020: jmp [hook], or call rsi; ret, where the target precedes the high word.
+        for (relay, variable) in [(VIA_VARIABLE.to_vec(), true), (b"\xff\xd6\xc3".to_vec(), false)] {
+            for (body, wide) in [(pair.to_vec(), true), (scalar.to_vec(), false)] {
+                if variable {
+                    let reading = program_of(.X86, [long.to_vec(), relay.clone(), body.clone(), short.to_vec(), scalar.to_vec()], false)?
+                    reading.learn([0x1060, 0x1000])
+                    let .Some((dispatch, s)) = reading.take_finished(0x1020) else { assert false; return }
+                    assert s.params.len() == 2
+                    assert (dispatch.problems.any { p => p.category == .Arguments && p.detail.contains("may pass more") }) == wide
+                }
+                let w = program_of(.X86, [long.to_vec(), relay.clone(), body.clone(), short.to_vec(), scalar.to_vec()], false, .Elf, .Unit)?
+                w.learn([0x1060])
+                w.learn([0x1000])
+                let functions = w.image.functions.clone()
+                w.finish_all(functions)
+                let .Some((top, _)) = w.take_finished(0x1000) else { assert false; return }
+                let .Some((dispatch, _)) = w.take_finished(0x1020) else { assert false; return }
+                let args: view Vec<u32> = top.f.calls[1].args
+                let passed: view Vec<u32> = dispatch.f.calls[0].args
+                if !wide { assert args.len() <= 2 && passed.len() <= 2; continue }
+                assert args.len() == 3 && passed.len() == 3
+                let high = top.f.node(args[2])
+                assert high.op == .CallExtra && high.call_index() == 0 && ir.extra_of(high) == .High
+                let input = dispatch.f.node(passed[2])
+                assert input.op == .Input && input.imm == 2
+            }
+        }
+    }
+}
+
+test "a returned pair on one path reaches a callback after the paths join" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // test edi,edi; je short; call 1040; jmp join; short: call getpid
+        // join: mov rdi,rax; mov rsi,[rip+0x1fe6]; call 1020; ret
+        let entry = b"\x85\xff\x74\x07\xe8\x37\0\0\0\xeb\x05\xe8\x4c\0\0\0\x48\x89\xc7\x48\x8b\x35\xe6\x1f\0\0\xe8\x01\0\0\0\xc3"
+        // lea rax,[rdi+3]; lea rdx,[rdi+rdi*2+13]; ret. Or a scalar using rdx as scratch.
+        let pair = b"\x48\x8d\x47\x03\x48\x8d\x54\x7f\x0d\xc3"
+        let scalar = b"\x48\x8b\x17\x48\x8b\x02\xc3"
+        let imports: Vec<elf.Import> = [elf.Import { name: "getpid", slot: 0, stub: 0x105c }]
+        // call rsi; ret, or call [rip+0x1fe2]; ret.
+        for relay in [b"\xff\xd6\xc3".to_vec(), b"\xff\x15\xe2\x1f\0\0\xc3".to_vec()] {
+            for (body, wide) in [(pair.to_vec(), true), (scalar.to_vec(), false)] {
+                let w = program_of(.X86, [entry.to_vec(), relay.clone(), body.clone()], false, .Elf, .Unit, imports)?
+                w.learn([0x1000])
+                let functions = w.image.functions.clone()
+                w.finish_all(functions)
+                let .Some((top, _)) = w.take_finished(0x1000) else { assert false; return }
+                let .Some((via, _)) = w.take_finished(0x1020) else { assert false; return }
+                let f: view ir.Func = top.f
+                let args: view Vec<u32> = f.calls[2].args
+                let passed: view Vec<u32> = via.f.calls[0].args
+                if !wide { assert args.len() <= 2 && passed.len() <= 2; continue }
+                assert args.len() == 3 && passed.len() == 3
+                let high = f.node(args[2])
+                assert high.op == .Phi && f.phis[high.imm].args.any { v => is_second_word(f.node(v)) }
+                assert f.phis[high.imm].args.any { v => f.node(v).op == .Undef }
+                assert via.f.node(passed[2]).op == .Input && via.f.node(passed[2]).imm == 2
+            }
+        }
+    }
+}
+
+test "an ARM32 callback receives the high half of a prototyped long long but not a scalar" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // push {r4,lr}; mov r4,r1; bl atoll; mov r0,r4; bl relay; add r0,r0,3; pop {r4,pc}
+        let parse = b"\x10\x40\x2d\xe9\x01\x40\xa0\xe1\x12\0\0\xeb\x04\0\xa0\xe1\x02\0\0\xeb\x03\0\x80\xe2\x10\x80\xbd\xe8"
+        // relay: push {r4,lr}; blx r0; add r0,r0,1; pop {r4,pc}
+        let relay = b"\x10\x40\x2d\xe9\x30\xff\x2f\xe1\x01\0\x80\xe2\x10\x80\xbd\xe8"
+        // push {r4,lr}; mov r4,r0; bl getpid; mov r0,r4; bl relay; pop {r4,pc}
+        let brief = b"\x10\x40\x2d\xe9\0\x40\xa0\xe1\x03\0\0\xeb\x04\0\xa0\xe1\xf2\xff\xff\xeb\x10\x80\xbd\xe8"
+        for (name, wide) in [("atoll", true), ("atoi", false)] {
+            let imports: Vec<elf.Import> = [elf.Import { name: name.clone(), slot: 0, stub: 0x1058 }, elf.Import { name: "getpid", slot: 0, stub: 0x105c }]
+            for mode in [OutputMode.Unit, .Readable, .Fragments] {
+                let w = program_of(.Arm32, [parse.to_vec(), relay.to_vec(), brief.to_vec()], false, .Elf, mode, imports)?
+                w.learn([0x1040, 0x1000])
+                let functions = w.image.functions.clone()
+                w.finish_all(functions)
+                let .Some((top, _)) = w.take_finished(0x1000) else { assert false; return }
+                let .Some((via, s)) = w.take_finished(0x1020) else { assert false; return }
+                let passed: view Vec<u32> = via.f.calls[0].args
+                if !mode.is_exact() {
+                    assert s.params.len() == 1 && passed.is_empty()
+                    assert (via.problems.any { p => p.category == .Arguments && p.detail.contains("may pass more") }) == wide
+                    continue
+                }
+                let args: view Vec<u32> = top.f.calls[1].args
+                if !wide { assert args.len() == 1 && passed.is_empty(); continue }
+                assert args.len() == 2 && passed.len() == 2
+                let high = top.f.node(top.f.bare(args[1]))
+                assert high.op == .Shr && top.f.is_const(high.b, 32) && top.f.node(high.a).op == .Call
+                assert via.f.node(passed[1]).op == .Input && via.f.node(passed[1]).imm == 1
+                let .Some((short, _)) = w.take_finished(0x1040) else { assert false; return }
+                assert short.f.node(short.f.calls[1].args[1]).op == .Undef
+            }
+        }
+    }
+}
+
+test "a loaded callback target does not hide a later word supplied by the caller" {
+    // Put 79 in the third word and jump to 1020. The wrapper loads its
+    // callback from the first word into the second, calls it and adds one.
+    let x = b"\xba\x4f\0\0\0\xeb\x19"
+    let through = b"\x48\x83\xec\x08\x48\x8b\x37\xff\xd6\x48\x83\xc4\x08\x48\x83\xc0\x01\xc3"
+    let a = b"\xe2\x09\x80\x52\x07\0\0\x14"
+    let saved = b"\xfd\x7b\xbf\xa9\x01\0\x40\xf9\x20\0\x3f\xd6\0\x04\0\x91\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6"
+    let arm = b"\x4f\x20\xa0\xe3\x05\0\0\xea"
+    let push = b"\x10\x40\x2d\xe9\0\x10\x90\xe5\x31\xff\x2f\xe1\x01\0\x80\xe2\x10\x80\xbd\xe8"
+    // The same setup before a null guard, in a predecessor of the transfer.
+    // mov edx,79; test rdi,rdi; je skip; jmp 1020 (or call 1020; ret); skip: mov eax,7; ret.
+    let guarded = b"\xba\x4f\0\0\0\x48\x85\xff\x74\x02\xeb\x14\xb8\x07\0\0\0\xc3"
+    let called = b"\xba\x4f\0\0\0\x48\x85\xff\x74\x06\xe8\x11\0\0\0\xc3\xb8\x07\0\0\0\xc3"
+    // mov w2,79; cbz x0,skip; b 1020. Or mov r2,79; cmp r0,0; beq skip; b 1020.
+    let checked = b"\xe2\x09\x80\x52\x40\0\0\xb4\x06\0\0\x14\xe0\0\x80\xd2\xc0\x03\x5f\xd6"
+    let compared = b"\x4f\x20\xa0\xe3\0\0\x50\xe3\0\0\0\x0a\x03\0\0\xea\x07\0\xa0\xe3\x1e\xff\x2f\xe1"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, caller, relay) in [
+            (elf.Machine.X86, x.to_vec(), through.to_vec()),
+            (.Arm64, a.to_vec(), saved.to_vec()),
+            (.Arm32, arm.to_vec(), push.to_vec()),
+            (.X86, guarded.to_vec(), through.to_vec()),
+            (.X86, called.to_vec(), through.to_vec()),
+            (.Arm64, checked.to_vec(), saved.to_vec()),
+            (.Arm32, compared.to_vec(), push.to_vec()),
+        ] {
+            for mode in [OutputMode.Unit, .Readable, .Fragments] {
+                let w = program_of(machine, [caller.clone(), relay.clone()], false, .Elf, mode)?
+                w.learn([0x1000])
+                let .Some((wrapper, s)) = w.take_finished(0x1020) else { assert false; return }
+                let call: view ir.Call = wrapper.f.calls[0]
+                let .Pointer(target) = call.callee else { assert false; return }
+                if !mode.is_exact() {
+                    assert s.params.len() == 1 && call.args.len() == 1
+                    assert wrapper.problems.any { p => p.addr == call.addr && p.detail.contains("possible parameter 3") }
+                    continue
+                }
+                assert s.params.len() == 3 && call.args.len() == 3
+                assert wrapper.f.resolve(call.args[1]) == wrapper.f.resolve(target)
+                assert wrapper.f.node(call.args[2]).op == .Input && wrapper.f.node(call.args[2]).imm == 2
+                let .Some((top, _)) = w.take_finished(0x1000) else { assert false; return }
+                assert top.f.is_const(top.f.calls[0].args[2], 79)
+            }
+        }
+        // Compute and test the third word in the caller itself. The second
+        // word supplies the increment's input, not the callback address.
+        // lea edx,[rsi+1]; test edx,edx; je skip; jmp 1020; skip: mov eax,7; ret.
+        // ARM64: add w2,w1,1; cbz w2,skip. ARM32: add r2,r1,1; cmp r2,0; beq skip.
+        for (machine, caller, relay) in [
+            (elf.Machine.X86, b"\x8d\x56\x01\x85\xd2\x74\x02\xeb\x17\xb8\x07\0\0\0\xc3".to_vec(), through.to_vec()),
+            (.Arm64, b"\x22\x04\0\x11\x42\0\0\x34\x06\0\0\x14\xe0\0\x80\xd2\xc0\x03\x5f\xd6".to_vec(), saved.to_vec()),
+            (.Arm32, b"\x01\x20\x81\xe2\0\0\x52\xe3\0\0\0\x0a\x03\0\0\xea\x07\0\xa0\xe3\x1e\xff\x2f\xe1".to_vec(), push.to_vec()),
+        ] {
+            for mode in [OutputMode.Unit, .Readable, .Fragments] {
+                let w = program_of(machine, [caller.clone(), relay.clone()], false, .Elf, mode)?
+                w.learn([0x1000])
+                let .Some((wrapper, s)) = w.take_finished(0x1020) else { assert false; return }
+                if !mode.is_exact() {
+                    assert s.params.len() == 1 && wrapper.problems.any { p => p.detail.contains("possible parameter 3") }
+                    continue
+                }
+                assert wrapper.f.calls[0].args.len() == 3 && wrapper.f.node(wrapper.f.calls[0].args[2]).imm == 2
+                let .Some((top, _)) = w.take_finished(0x1000) else { assert false; return }
+                let word = top.f.node(top.f.bare(top.f.calls[0].args[2]))
+                assert word.op == .Add && top.f.is_const(word.b, 1)
+            }
+        }
+        // No third word, or one clobbered before the target is loaded:
+        // push rbx; mov rbx,rdi; call getpid; mov rdi,rbx; mov rsi,[rdi]; call rsi; pop rbx; ret.
+        let clobber = b"\x53\x48\x89\xfb\xe8\x13\0\0\0\x48\x89\xdf\x48\x8b\x37\xff\xd6\x5b\xc3"
+        for (caller, relay) in [(b"\xeb\x1e".to_vec(), through.to_vec()), (x.to_vec(), clobber.to_vec())] {
+            for mode in [OutputMode.Unit, .Readable, .Fragments] {
+                let w = program_of(.X86, [caller.clone(), relay.clone()], false, .Elf, mode, [elf.Import { name: "getpid", slot: 0, stub: 0x103c }])?
+                w.learn([0x1000])
+                let .Some((wrapper, _)) = w.take_finished(0x1020) else { assert false; return }
+                let call: view ir.Call = wrapper.f.calls[wrapper.f.calls.len() - 1]
+                assert call.args.len() == 1
+                assert !(wrapper.problems.any { p => p.addr == call.addr && p.detail.contains("may pass more") })
+            }
+        }
+    }
+}
+
+test "a later core argument can follow the indirect target itself" {
+    // mov ecx,79; call rdx; ret. On ARM: save the link, set the last
+    // argument register to 79, call through x0/r0 and return.
+    let x = b"\xb9\x4f\0\0\0\xff\xd2\xc3"
+    let a = b"\xfd\x7b\xbf\xa9\xe7\x09\x80\x52\0\0\x3f\xd6\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6"
+    let arm = b"\x10\x40\x2d\xe9\x4f\x30\xa0\xe3\x30\xff\x2f\xe1\x10\x80\xbd\xe8"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, code, through, last) in [
+            (elf.Machine.X86, x.to_vec(), 2u64, 3u64),
+            (.Arm64, a.to_vec(), 0, 7),
+            (.Arm32, arm.to_vec(), 0, 3),
+        ] {
+            let w = program_of(machine, [code.clone()], false, .Elf, .Unit)?
+            w.learn([0x1000])
+            let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+            let call: view ir.Call = entry.f.calls[0]
+            let .Pointer(target) = call.callee else { assert false; return }
+            assert call.args.len() == last + 1 && entry.f.is_const(call.args[last], 79)
+            assert entry.f.resolve(call.args[through]) == entry.f.resolve(target)
+        }
+    }
+}
+
+test "a later argument can be a copy of a tested value or of the callback itself" {
+    // mov rcx,rdi or mov rcx,rsi; test edi,edi; je next; nop; next: call rsi; ret.
+    // Without the copy, reading rsi as a target is not a fresh write.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (setup, word) in [(b"\x48\x89\xf9".to_vec(), 0u64), (b"\x48\x89\xf1".to_vec(), 1), ([], 2)] {
+            let code = setup.clone()
+            for b in b"\x85\xff\x74\x01\x90\xff\xd6\xc3" { code.push(b) }
+            let w = program_of(.X86, [move code], false, .Elf, .Unit)?
+            w.learn([0x1000])
+            let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+            let args: view Vec<u32> = entry.f.calls[0].args
+            if setup.is_empty() { assert args.len() == 1; continue }
+            assert args.len() == 4 && entry.f.resolve(args[3]) == entry.f.resolve(args[word])
+        }
+    }
+}
+
+test "a branch can test a computed fourth callback word without consuming it" {
+    // ecx = esi + 1; je zero; sub rsp,8; mov edx,17; mov rsi,[rdi]; call rsi;
+    // add rsp,8; add rax,1; ret. zero: mov eax,7; ret. Likewise adds w3,w1,1 on ARM64.
+    let x = b"\x89\xf1\x83\xc1\x01\x74\x17\x48\x83\xec\x08\xba\x11\0\0\0\x48\x8b\x37\xff\xd6\x48\x83\xc4\x08\x48\x83\xc0\x01\xc3\xb8\x07\0\0\0\xc3"
+    let a = b"\x23\x04\0\x31\0\x01\0\x54\xfd\x7b\xbf\xa9\x22\x02\x80\x52\x01\0\x40\xf9\x20\0\x3f\xd6\0\x04\0\x91\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6\xe0\0\x80\xd2\xc0\x03\x5f\xd6"
+    // Separate comparison: lea ecx,[rsi+1]; test ecx,ecx; je zero.
+    // On ARM64: add w3,w1,1; cbz w3,zero or cmp w3,0; b.eq zero.
+    let test_word = b"\x8d\x4e\x01\x85\xc9\x74\x17".to_vec()
+    for b in x[7..] { test_word.push(b) }
+    let cbz = b"\x23\x04\0\x11\x03\x01\0\x34".to_vec()
+    let cmp = b"\x23\x04\0\x11\x7f\0\0\x71\0\x01\0\x54".to_vec()
+    for b in a[8..] { cbz.push(b); cmp.push(b) }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, code) in [
+            (elf.Machine.X86, x.to_vec()), (.Arm64, a.to_vec()),
+            (.X86, test_word), (.Arm64, cbz), (.Arm64, cmp),
+        ] {
+            let w = program_of(machine, [code.clone()], false, .Elf, .Unit)?
+            w.learn([0x1000])
+            let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+            let args: view Vec<u32> = entry.f.calls[0].args
+            assert args.len() == 4 && entry.f.is_const(args[2], 17)
+            let last = entry.f.node(entry.f.bare(args[3]))
+            assert last.op == .Add && entry.f.is_const(last.b, 1)
+            assert entry.f.blocks.any { b => b.end is .Return { value, .. } && value != ir.NONE && entry.f.is_const(value, 7) }
+        }
+    }
+}
+
+test "copying a computed argument before testing it leaves both words at the callback" {
+    // lea ecx,[rsi+1]; mov edx,ecx; test ecx,ecx; je zero; sub rsp,8; mov rsi,[rdi];
+    // call rsi; add rsp,8; ret. On ARM: add w3,w1,1; mov w2,w3; cbz w3,zero (A32: cmp; beq).
+    let x = b"\x8d\x4e\x01\x89\xca\x85\xc9\x74\x0e\x48\x83\xec\x08\x48\x8b\x37\xff\xd6\x48\x83\xc4\x08\xc3\xb8\x07\0\0\0\xc3"
+    // Also split the copy and the test with test rdi,rdi; je zero.
+    let split = b"\x8d\x4e\x01\x89\xca\x48\x85\xff\x74\x12".to_vec()
+    for b in x[5..] { split.push(b) }
+    let a = b"\x23\x04\0\x11\xe2\x03\x03\x2a\xc3\0\0\x34\xfd\x7b\xbf\xa9\x01\0\x40\xf9\x20\0\x3f\xd6\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6\xe0\0\x80\xd2\xc0\x03\x5f\xd6"
+    let arm = b"\x01\x30\x81\xe2\x03\x20\xa0\xe1\0\0\x53\xe3\x03\0\0\x0a\x10\x40\x2d\xe9\0\x10\x90\xe5\x31\xff\x2f\xe1\x10\x80\xbd\xe8\x07\0\xa0\xe3\x1e\xff\x2f\xe1"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, code) in [(elf.Machine.X86, x.to_vec()), (.X86, split), (.Arm64, a.to_vec()), (.Arm32, arm.to_vec())] {
+            let w = program_of(machine, [code.clone()], false, .Elf, .Unit)?
+            w.learn([0x1000])
+            let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+            let f: view ir.Func = entry.f
+            let args: view Vec<u32> = f.calls[0].args
+            assert args.len() == 4 && f.resolve(args[2]) == f.resolve(args[3])
+            let sum = f.node(f.bare(args[3]))
+            assert sum.op == .Add && f.is_const(sum.b, 1)
+        }
+    }
+}
+
+test "the comparison guarding a copied callback word can precede a jump to the branch" {
+    // lea ecx,[rsi+1]; mov edx,ecx; test ecx,ecx; jmp check; zero: mov eax,7; ret;
+    // check: je zero; sub rsp,8; mov rsi,[rdi]; call rsi; add rsp,8; ret.
+    let x = b"\x8d\x4e\x01\x89\xca\x85\xc9\xeb\x06\xb8\x07\0\0\0\xc3\x74\xf8\x48\x83\xec\x08\x48\x8b\x37\xff\xd6\x48\x83\xc4\x08\xc3"
+    // ARM: add w3,w1,1; mov w2,w3; cmp w3,0; b check; zero: return 7;
+    // check: b.eq zero; save link; load target from x0 into x1; blr x1; restore link; ret.
+    let a = b"\x23\x04\0\x11\xe2\x03\x03\x2a\x7f\0\0\x71\x03\0\0\x14\xe0\0\x80\xd2\xc0\x03\x5f\xd6\xc0\xff\xff\x54\xfd\x7b\xbf\xa9\x01\0\x40\xf9\x20\0\x3f\xd6\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6"
+    let arm = b"\x01\x30\x81\xe2\x03\x20\xa0\xe1\0\0\x53\xe3\x01\0\0\xea\x07\0\xa0\xe3\x1e\xff\x2f\xe1\xfc\xff\xff\x0a\x10\x40\x2d\xe9\0\x10\x90\xe5\x31\xff\x2f\xe1\x10\x80\xbd\xe8"
+    // At check, test rdi,rdi instead. These flags have nothing to do with ecx.
+    let changed = x[..15].to_vec()
+    for b in b"\x48\x85\xff\x74\xf5" { changed.push(b) }
+    for b in x[17..] { changed.push(b) }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, code, count) in [(elf.Machine.X86, x.to_vec(), 4u64), (.Arm64, a.to_vec(), 4), (.Arm32, arm.to_vec(), 4), (.X86, changed, 3)] {
+            let w = program_of(machine, [code.clone()], false, .Elf, .Unit)?
+            w.learn([0x1000])
+            let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+            let args: view Vec<u32> = entry.f.calls[0].args
+            assert args.len() == count
+            if count == 4 { assert entry.f.resolve(args[2]) == entry.f.resolve(args[3]) }
+        }
+    }
+}
+
+test "a clobber on just one path does not hide a tested word beyond the join" {
+    // push rbx; mov rbx,rdi; test esi,esi; je join; call getpid; join: mov ecx,[rbx+8];
+    // test ecx,ecx; je zero; mov edi,1; mov esi,2; call [rbx]; pop rbx; ret; zero: return 7.
+    let code = b"\x53\x48\x89\xfb\x85\xf6\x74\x05\xe8\x53\0\0\0\x8b\x4b\x08\x85\xc9\x74\x0e\xbf\x01\0\0\0\xbe\x02\0\0\0\xff\x13\x5b\xc3\xb8\x07\0\0\0\x5b\xc3"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for mode in [OutputMode.Unit, .Readable, .Fragments] {
+            let w = program_of(.X86, [code.to_vec()], false, .Elf, mode, [elf.Import { name: "getpid", slot: 0, stub: 0x1060 }])?
+            w.learn([0x1000])
+            let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+            let f: view ir.Func = entry.f
+            let call: view ir.Call = f.calls[1]
+            if !mode.is_exact() {
+                assert call.args.len() == 2 && entry.problems.any { p => p.addr == call.addr && p.detail.contains("later argument register") }
+                continue
+            }
+            assert call.args.len() == 4
+            let third = f.node(call.args[2])
+            assert third.op == .Phi && f.phis[third.imm].args.any { id => f.node(id).op == .Undef }
+            assert f.phis[third.imm].args.any { id => f.node(id).op == .Input && f.node(id).imm == 2 }
+            let last = f.bare(call.args[3])
+            assert f.nodes[last].op == .Load && f.place_of(last).offset == 8
+        }
+    }
+}
+
+test "testing a copy of a saved callback address does not consume the copy as a target" {
+    // Save rdi in rbx; call getpid; mov rcx,rbx; test rcx,rcx; je zero; call rbx; restore; ret.
+    // Compare with changing only the transfer to call rcx. ARM uses x19/r4 and x3/r3.
+    let x = b"\x53\x48\x89\xfb\xe8\x57\0\0\0\x48\x89\xd9\x48\x85\xc9\x74\x04\xff\xd3\x5b\xc3\xb8\x07\0\0\0\x5b\xc3"
+    let a = b"\xf3\x7b\xbf\xa9\xf3\x03\0\xaa\x16\0\0\x94\xe3\x03\x13\xaa\x83\0\0\xb4\x60\x02\x3f\xd6\xf3\x7b\xc1\xa8\xc0\x03\x5f\xd6\xe0\0\x80\xd2\xf3\x7b\xc1\xa8\xc0\x03\x5f\xd6"
+    let arm = b"\x10\x40\x2d\xe9\0\x40\xa0\xe1\x14\0\0\xeb\x04\x30\xa0\xe1\0\0\x53\xe3\x01\0\0\x0a\x34\xff\x2f\xe1\x10\x80\xbd\xe8\x07\0\xa0\xe3\x10\x80\xbd\xe8"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, raw, at, byte) in [(elf.Machine.X86, x.to_vec(), 18u64, 0xd1u8), (.Arm64, a.to_vec(), 21, 0), (.Arm32, arm.to_vec(), 24, 0x33)] {
+            for copy in [true, false] {
+                let code = raw.clone()
+                if !copy { code[at] = byte }
+                let w = program_of(machine, [move code], false, .Elf, .Unit, [elf.Import { name: "getpid", slot: 0, stub: 0x1060 }])?
+                w.learn([0x1000])
+                let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+                let call: view ir.Call = entry.f.calls[1]
+                let .Pointer(target) = call.callee else { assert false; return }
+                if !copy { assert call.args.len() <= 1; continue }
+                assert call.args.len() == 4 && entry.f.resolve(call.args[3]) == entry.f.resolve(target)
+                assert entry.f.node(call.args[2]).op == .Undef
+            }
+        }
+    }
+}
+
+test "either copy of a tested target can supply the fourth argument" {
+    // push rbx; mov rsi,[rdi]; mov rcx,rsi; test rcx,rcx; je done; mov edx,17;
+    // call rcx (or rsi); done: pop rbx; ret. ARM: load x1/r1, copy to x3/r3,
+    // guard either register, set x2/r2 to 17 and call through either register.
+    let x = b"\x53\x48\x8b\x37\x48\x89\xf1\x48\x85\xc9\x74\x07\xba\x11\0\0\0\xff\xd1\x5b\xc3"
+    let a = b"\x01\0\x40\xf9\xe3\x03\x01\xaa\xc3\0\0\xb4\xfd\x7b\xbf\xa9\x22\x02\x80\x52\x60\0\x3f\xd6\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6\xe0\0\x80\xd2\xc0\x03\x5f\xd6"
+    let arm = b"\0\x10\x90\xe5\x01\x30\xa0\xe1\0\0\x53\xe3\x03\0\0\x0a\x10\x40\x2d\xe9\x11\x20\xa0\xe3\x33\xff\x2f\xe1\x10\x80\xbd\xe8\x07\0\xa0\xe3\x1e\xff\x2f\xe1"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, raw, at, other, guard, test_byte) in [
+            (elf.Machine.X86, x.to_vec(), 18u64, 0xd6u8, 9u64, 0xf6u8),
+            (.Arm64, a.to_vec(), 20, 0x20, 8, 0xc1), (.Arm32, arm.to_vec(), 24, 0x31, 10, 0x51),
+        ] {
+            for (first, test_first) in [(false, false), (true, false), (false, true), (true, true)] {
+                let code = raw.clone()
+                if first { code[at] = other }
+                if test_first { code[guard] = test_byte }
+                let w = program_of(machine, [move code], false, .Elf, .Unit)?
+                w.learn([0x1000])
+                let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+                let f: view ir.Func = entry.f
+                let c: view ir.Call = f.calls[0]
+                let .Pointer(target) = c.callee else { assert false; return }
+                assert c.args.len() == 4 && f.is_const(c.args[2], 17)
+                assert f.resolve(c.args[1]) == f.resolve(target) && f.resolve(c.args[3]) == f.resolve(target)
+            }
+        }
+        // getpid; restore rdi; mov rcx,[rdi]; test rcx,rcx; je done; mov edx,17; call rcx.
+        // No second copy: a real third word does not establish a fourth.
+        let only = b"\x53\x48\x89\xfb\xe8\x57\0\0\0\x48\x89\xdf\x48\x8b\x0f\x48\x85\xc9\x74\x07\xba\x11\0\0\0\xff\xd1\x5b\xc3"
+        let w = program_of(.X86, [only.to_vec()], false, .Elf, .Unit, [elf.Import { name: "getpid", slot: 0, stub: 0x1060 }])?
+        w.learn([0x1000])
+        let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+        let args: view Vec<u32> = entry.f.calls[1].args
+        assert args.len() == 3 && entry.f.node(args[1]).op == .Undef && entry.f.is_const(args[2], 17)
+    }
+}
+
+test "a third word makes the forwarded address before it an argument as well as a target" {
+    // push rbx; mov rcx,rsi; test rcx,rcx; je done; mov edx,17; call rcx; done: pop rbx; ret.
+    // ARM: copy x1/r1 to x3/r3, guard either one, set w2/r2 and call through the copy.
+    let x = b"\x53\x48\x89\xf1\x48\x85\xc9\x74\x07\xba\x11\0\0\0\xff\xd1\x5b\xc3"
+    let a = b"\xe3\x03\x01\xaa\xc3\0\0\xb4\xfd\x7b\xbf\xa9\x22\x02\x80\x52\x60\0\x3f\xd6\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6\xe0\0\x80\xd2\xc0\x03\x5f\xd6"
+    let arm = b"\x01\x30\xa0\xe1\0\0\x53\xe3\x03\0\0\x0a\x10\x40\x2d\xe9\x11\x20\xa0\xe3\x33\xff\x2f\xe1\x10\x80\xbd\xe8\x07\0\xa0\xe3\x1e\xff\x2f\xe1"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, raw, guard, source) in [
+            (elf.Machine.X86, x.to_vec(), 6u64, 0xf6u8),
+            (.Arm64, a.to_vec(), 4, 0xc1), (.Arm32, arm.to_vec(), 6, 0x51),
+        ] {
+            for original in [false, true] {
+                let code = raw.clone()
+                if original { code[guard] = source }
+                let w = program_of(machine, [move code], false, .Elf, .Unit)?
+                w.learn([0x1000])
+                let .Some((entry, s)) = w.take_finished(0x1000) else { assert false; return }
+                let f: view ir.Func = entry.f
+                let c: view ir.Call = f.calls[0]
+                let .Pointer(target) = c.callee else { assert false; return }
+                assert s.params.len() == 2 && c.args.len() == 4 && f.is_const(c.args[2], 17)
+                assert f.resolve(c.args[1]) == f.resolve(target) && f.resolve(c.args[3]) == f.resolve(target)
+            }
+        }
+        // Without the intervening setup the transfer cannot manufacture a third input.
+        let short = b"\x53\x48\x89\xf1\x48\x85\xc9\x74\x02\xff\xd1\x5b\xc3"
+        let w = program_of(.X86, [short.to_vec()], false, .Elf, .Unit)?
+        w.learn([0x1000])
+        let .Some((entry, s)) = w.take_finished(0x1000) else { assert false; return }
+        assert s.params.len() == 2 && entry.f.calls[0].args.len() == 1
+    }
+}
+
+test "a fresh third copy of the incoming address still fills the slot before the transfer" {
+    // mov rcx,rsi; test rsi,rsi; je done; mov rdx,rsi; call rcx.
+    // ARM: guard x1/r1, copy it to x2/r2 and call through x3/r3.
+    let x = b"\x53\x48\x89\xf1\x48\x85\xf6\x74\x05\x48\x89\xf2\xff\xd1\x5b\xc3"
+    let a = b"\xe3\x03\x01\xaa\xc1\0\0\xb4\xfd\x7b\xbf\xa9\xe2\x03\x01\xaa\x60\0\x3f\xd6\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6\xe0\0\x80\xd2\xc0\x03\x5f\xd6"
+    let arm = b"\x01\x30\xa0\xe1\0\0\x51\xe3\x03\0\0\x0a\x10\x40\x2d\xe9\x01\x20\xa0\xe1\x33\xff\x2f\xe1\x10\x80\xbd\xe8\x07\0\xa0\xe3\x1e\xff\x2f\xe1"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, raw, guard, copy) in [
+            (elf.Machine.X86, x.to_vec(), 6u64, 0xc9u8),
+            (.Arm64, a.to_vec(), 4, 0xc3), (.Arm32, arm.to_vec(), 6, 0x53),
+        ] {
+            for original in [true, false] {
+                let code = raw.clone()
+                if !original { code[guard] = copy }
+                let w = program_of(machine, [move code], false, .Elf, .Unit)?
+                w.learn([0x1000])
+                let .Some((entry, s)) = w.take_finished(0x1000) else { assert false; return }
+                let f: view ir.Func = entry.f
+                let c: view ir.Call = f.calls[0]
+                let .Pointer(target) = c.callee else { assert false; return }
+                assert s.params.len() == 2 && c.args.len() == 4
+                for k in 1..4 { assert f.resolve(c.args[k]) == f.resolve(target) }
+            }
+        }
+    }
+}
+
+test "a forwarded target in the fourth slot does not hide its fifth-slot source" {
+    // push rbx; mov r8,rsi; mov rcx,r8; test rcx,rcx; je done;
+    // mov edx,17; call rcx or r8; done: pop rbx; ret.
+    let start = b"\x53\x49\x89\xf0\x4c\x89\xc1\x48\x85\xc9\x74"
+    // ARM64: mov x4,x1; mov x3,x4; cbz x3,zero; save link; mov w2,17;
+    // blr x3 or x4; restore; ret; zero: mov x0,7; ret.
+    let arm = b"\xe4\x03\x01\xaa\xe3\x03\x04\xaa\xc3\0\0\xb4\xfd\x7b\xbf\xa9\x22\x02\x80\x52\x60\0\x3f\xd6\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6\xe0\0\x80\xd2\xc0\x03\x5f\xd6"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for last in [false, true] {
+            let x = start.to_vec()
+            x.push(if last { 8 } else { 7 })
+            for b in b"\xba\x11\0\0\0" { x.push(b) }
+            if last { x.push(0x41) }
+            x.push(0xff)
+            x.push(if last { 0xd0 } else { 0xd1 })
+            x.push(0x5b)
+            x.push(0xc3)
+            let a = arm.to_vec()
+            if last { a[20] = 0x80 }
+            for (machine, code) in [(elf.Machine.X86, x), (.Arm64, a)] {
+                let w = program_of(machine, [code.clone()], false, .Elf, .Unit)?
+                w.learn([0x1000])
+                let .Some((entry, s)) = w.take_finished(0x1000) else { assert false; return }
+                let f: view ir.Func = entry.f
+                let c: view ir.Call = f.calls[0]
+                let .Pointer(target) = c.callee else { assert false; return }
+                assert s.params.len() == 2 && c.args.len() == 5 && f.is_const(c.args[2], 17)
+                for k in [1u64, 3, 4] { assert f.resolve(c.args[k]) == f.resolve(target) }
+            }
+        }
+    }
+}
+
+test "an untouched incoming target is not a second prepared argument copy" {
+    // push rbx; mov rcx,rdi; test rcx,rcx; je done; call rcx; done: pop rbx; ret.
+    // Likewise x3 = x0 or r3 = r0; skip the call if null.
+    let x = b"\x53\x48\x89\xf9\x48\x85\xc9\x74\x02\xff\xd1\x5b\xc3"
+    let a = b"\xe3\x03\0\xaa\x83\0\0\xb4\xfd\x7b\xbf\xa9\x60\0\x3f\xd6\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6"
+    // At the shared ARM32 return, mov r1,0 to rule out a forwarded high result.
+    let arm = b"\0\x30\xa0\xe1\0\0\x53\xe3\x02\0\0\x0a\x10\x40\x2d\xe9\x33\xff\x2f\xe1\x10\x40\xbd\xe8\0\x10\xa0\xe3\x1e\xff\x2f\xe1"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, code) in [(elf.Machine.X86, x.to_vec()), (.Arm64, a.to_vec()), (.Arm32, arm.to_vec())] {
+            for mode in [OutputMode.Unit, .Readable, .Fragments] {
+                let w = program_of(machine, [code.clone()], false, .Elf, mode)?
+                w.learn([0x1000])
+                let .Some((entry, s)) = w.take_finished(0x1000) else { assert false; return }
+                assert s.params.len() == 1 && entry.f.calls[0].args.is_empty()
+                assert !(entry.problems.any { p => p.detail.contains("later argument register") })
+            }
+        }
+    }
+}
+
+test "a possible ARM32 high return word does not supply arguments to a copied target" {
+    // cmp r0,0; beq done; push {r4,lr}; blx r0; pop {r4,lr}; done: bx lr.
+    // Compare with mov r3,r0; cmp r3,0; ... blx r3. On the skip path r1
+    // survives for the return, not for the callback.
+    let direct = b"\0\0\x50\xe3\x02\0\0\x0a\x10\x40\x2d\xe9\x30\xff\x2f\xe1\x10\x40\xbd\xe8\x1e\xff\x2f\xe1"
+    let copy = b"\0\x30\xa0\xe1\0\0\x53\xe3\x02\0\0\x0a\x10\x40\x2d\xe9\x33\xff\x2f\xe1\x10\x40\xbd\xe8\x1e\xff\x2f\xe1"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for code in [direct.to_vec(), copy.to_vec()] {
+            for mode in [OutputMode.Unit, .Readable, .Fragments] {
+                let w = program_of(.Arm32, [code.clone()], false, .Elf, mode)?
+                w.learn([0x1000])
+                let .Some((entry, s)) = w.take_finished(0x1000) else { assert false; return }
+                assert entry.f.calls[0].args.is_empty()
+                assert s.params.len() == (if mode.is_exact() { 2 } else { 1 })
+                assert s.result.bits() == 32 && s.pair == mode.is_exact()
+            }
+        }
+    }
+}
+
+test "a carry guard retains a copied update of its operand but not an unrelated replacement" {
+    // lea ecx,[rsi+1]; cmp ecx,5; inc/dec ecx (or mov ecx,79); mov edx,ecx;
+    // jb zero; sub rsp,8; mov rsi,[rdi]; call rsi; add rsp,8; ret; zero: return 7.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (op, live) in [(b"\xff\xc1".to_vec(), true), (b"\xff\xc9".to_vec(), true), (b"\xb9\x4f\0\0\0".to_vec(), false)] {
+            for split in 0..3 {
+                let code = b"\x8d\x4e\x01\x83\xf9\x05".to_vec()
+                if split == 1 { for b in b"\xeb\x01\x90" { code.push(b) } }
+                code.append_copy(op)
+                if split == 2 { for b in b"\xeb\x01\x90" { code.push(b) } }
+                for b in b"\x89\xca\x72\x0e\x48\x83\xec\x08\x48\x8b\x37\xff\xd6\x48\x83\xc4\x08\xc3\xb8\x07\0\0\0\xc3" { code.push(b) }
+                let w = program_of(.X86, [move code], false, .Elf, .Unit)?
+                w.learn([0x1000])
+                let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+                let f: view ir.Func = entry.f
+                let args: view Vec<u32> = f.calls[0].args
+                assert args.len() == (if live { 4 } else { 3 })
+                if live { assert f.resolve(args[2]) == f.resolve(args[3]) }
+                else { assert f.is_const(args[2], 79) }
+            }
+        }
+    }
+}
+
+test "a comparison of an incoming word can guard a dependent update after a jump" {
+    // cmp ecx,5; jmp update; nop; update: inc/dec ecx; mov edx,ecx; jb zero;
+    // sub rsp,8; mov rsi,[rdi]; call rsi; add rsp,8; ret; zero: return 7.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (op, live) in [
+            (b"\xff\xc1".to_vec(), true), (b"\xff\xc9".to_vec(), true),
+            (b"\xb9\x4f\0\0\0".to_vec(), false), ([], false), // replacement or no update
+        ] {
+            for split in [false, true] {
+                let code = b"\x83\xf9\x05".to_vec()
+                if split { for b in b"\xeb\x01\x90" { code.push(b) } }
+                code.append_copy(op)
+                for b in b"\x89\xca\x72\x0e\x48\x83\xec\x08\x48\x8b\x37\xff\xd6\x48\x83\xc4\x08\xc3\xb8\x07\0\0\0\xc3" { code.push(b) }
+                let w = program_of(.X86, [move code], false, .Elf, .Unit)?
+                w.learn([0x1000])
+                let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+                let f: view ir.Func = entry.f
+                let args: view Vec<u32> = f.calls[0].args
+                assert args.len() == (if live { 4 } else { 3 })
+                if live { assert f.resolve(args[2]) == f.resolve(args[3]) && f.node(f.bare(args[3])).op != .Input }
+            }
+        }
+    }
+}
+
+test "a callback guard reads the flags that survive a partial update" {
+    // lea ecx,[rsi+1]; mov edx,ecx; cmp ecx,5; inc or dec edx; jb/je/jbe zero;
+    // sub rsp,8; mov rsi,[rdi]; call rsi; add rsp,8; ret; zero: mov eax,7; ret.
+    // Split on either side of the partial write with jmp next; nop; next:.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (op, branch, counts) in [
+            (b"\xff\xc2".to_vec(), 0x72u8, true), (b"\xff\xca".to_vec(), 0x73, true),
+            (b"\xff\xc2".to_vec(), 0x76, true), (b"\xff\xca".to_vec(), 0x74, false),
+            (b"\x83\xc2\x01".to_vec(), 0x72, false), // add edx,1 replaces carry too.
+            (b"\xf8".to_vec(), 0x74, true), // clc preserves zero.
+            (b"\xf5".to_vec(), 0x73, true), // cmc; jae uses the preceding comparison's carry.
+            (b"\x83\xfe\x07\xf5".to_vec(), 0x73, false), // cmp esi,7; cmc replaces that dependency.
+            // mov ah,[rdi+8]; sahf. Only overflow still uses the comparison.
+            (b"\x8a\x67\x08\x9e".to_vec(), 0x70, true), (b"\x8a\x67\x08\x9e".to_vec(), 0x72, false),
+        ] {
+            for split in 0..3 {
+                let code = b"\x8d\x4e\x01\x89\xca\x83\xf9\x05".to_vec()
+                if split == 1 { for b in b"\xeb\x01\x90" { code.push(b) } }
+                code.append_copy(op)
+                if split == 2 { for b in b"\xeb\x01\x90" { code.push(b) } }
+                code.push(branch)
+                for b in b"\x0e\x48\x83\xec\x08\x48\x8b\x37\xff\xd6\x48\x83\xc4\x08\xc3\xb8\x07\0\0\0\xc3" { code.push(b) }
+                let w = program_of(.X86, [move code], false, .Elf, .Unit)?
+                w.learn([0x1000])
+                let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+                let args: view Vec<u32> = entry.f.calls[0].args
+                assert args.len() == (if counts { 4 } else { 3 })
+                if counts {
+                    let sum = entry.f.node(entry.f.bare(args[3]))
+                    assert sum.op == .Add && entry.f.is_const(sum.b, 1)
+                }
+            }
+        }
+    }
+}
+
+test "a guarded write after a clobber reaches a callback in a saved register" {
+    // push rbx; mov rbx,rdi; call getpid; lea ecx,[rax+1]; test ecx,ecx; je done; call rbx; done: pop rbx; ret.
+    // ARM: save the target in x19/r4; bl getpid; add w3,w0,1; cbz w3,done (A32: cmp; beq); call the saved target.
+    let x = b"\x53\x48\x89\xfb\xe8\x37\0\0\0\x8d\x48\x01\x85\xc9\x74\x02\xff\xd3\x5b\xc3"
+    let a = b"\xf3\x7b\xbf\xa9\xf3\x03\0\xaa\x0e\0\0\x94\x03\x04\0\x11\x43\0\0\x34\x60\x02\x3f\xd6\xf3\x7b\xc1\xa8\xc0\x03\x5f\xd6"
+    let arm = b"\x10\x40\x2d\xe9\0\x40\xa0\xe1\x0c\0\0\xeb\x01\x30\x80\xe2\0\0\x53\xe3\0\0\0\x0a\x34\xff\x2f\xe1\x10\x80\xbd\xe8"
+    let imports: Vec<elf.Import> = [elf.Import { name: "getpid", slot: 0, stub: 0x1040 }]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, code) in [(elf.Machine.X86, x.to_vec()), (.Arm64, a.to_vec()), (.Arm32, arm.to_vec())] {
+            for mode in [OutputMode.Unit, .Readable, .Fragments] {
+                let w = program_of(machine, [code.clone()], false, .Elf, mode, imports)?
+                w.learn([0x1000])
+                let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+                let f: view ir.Func = entry.f
+                assert f.calls.len() == 2 && f.calls[1].callee is .Pointer(_)
+                let call: view ir.Call = f.calls[1]
+                if !mode.is_exact() {
+                    assert call.args.len() < 4 && entry.problems.any { p => p.addr == call.addr && p.detail.contains("later argument register") }
+                    continue
+                }
+                assert call.args.len() == 4 && f.node(call.args[2]).op == .Undef
+                let sum = f.node(f.bare(call.args[3]))
+                assert sum.op == .Add && f.is_const(sum.b, 1)
+            }
+        }
+        // lea and test before getpid instead: the intervening call kills the tested word.
+        let earlier = b"\x53\x48\x89\xfb\x8d\x4e\x01\x85\xc9\x74\x07\xe8\x30\0\0\0\xff\xd3\x5b\xc3"
+        let w = program_of(.X86, [earlier.to_vec()], false, .Elf, .Unit, imports)?
+        w.learn([0x1000])
+        let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+        assert entry.f.calls.len() == 2 && entry.f.calls[1].args.is_empty()
+    }
+}
+
+test "testing an incoming word does not prepare a new callback argument" {
+    // test ecx,ecx; je zero; mov edx,17; mov rsi,[rdi]; call rsi; ret; zero: xor eax,eax; ret.
+    let code = b"\x85\xc9\x74\x0b\xba\x11\0\0\0\x48\x8b\x37\xff\xd6\xc3\x31\xc0\xc3"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w = program_of(.X86, [code.to_vec()], false, .Elf, .Unit)?
+        w.learn([0x1000])
+        let .Some((entry, _)) = w.take_finished(0x1000) else { assert false; return }
+        let args: view Vec<u32> = entry.f.calls[0].args
+        assert args.len() == 3 && entry.f.is_const(args[2], 17)
+    }
+}
+
+test "a callback write survives a gap but not a later clobber" {
+    // push rbx; mov rbx,rdi; call getpid; mov ecx,79; call rbx; pop rbx; ret.
+    // Or put the write before getpid, which need not preserve any arguments.
+    let later = b"\x53\x48\x89\xfb\xe8\x13\0\0\0\xb9\x4f\0\0\0\xff\xd3\x5b\xc3"
+    let earlier = b"\x53\x48\x89\xfb\xb9\x4f\0\0\0\xe8\x0e\0\0\0\xff\xd3\x5b\xc3"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (code, made) in [(later.to_vec(), true), (earlier.to_vec(), false)] {
+            let w = program_of(.X86, [code.clone()], false, .Elf, .Unit, [elf.Import { name: "getpid", slot: 0, stub: 0x101c }])?
+            w.learn([0x1000])
+            let .Some((entry, s)) = w.take_finished(0x1000) else { assert false; return }
+            let args: view Vec<u32> = entry.f.calls[1].args
+            assert s.params.len() == 1
+            if !made { assert args.is_empty(); continue }
+            assert args.len() == 4 && entry.f.is_const(args[3], 79)
+            for k in 0..3 { assert entry.f.node(args[k]).op == .Undef }
+        }
+    }
+}
+
+test "the startup arguments of main bound a callback through two wrappers, not a fourth word made for it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // call next; add eax,2; ret. One caller also sets ecx to 7 before calling.
+        let forwards = b"\xe8\x1b\x00\x00\x00\x83\xc0\x02\xc3"
+        let fourth = b"\xb9\x07\x00\x00\x00\xe8\x16\x00\x00\x00\x83\xc0\x02\xc3"
+        // call [rip+0x1fba]; inc eax; ret
+        let callback = b"\xff\x15\xba\x1f\x00\x00\xff\xc0\xc3"
+        for (program, sets, words) in [(true, false, 3u64), (true, true, 4), (false, false, 6)] {
+            let entry = if sets { fourth.to_vec() } else { forwards.to_vec() }
+            let w = program_of(.X86, [entry, forwards.to_vec(), callback.to_vec()], false, .Elf, .Unit)?
+            w.image.is_program = program
+            w.image.functions[0].name = "main"
+            w.learn([0x1000, 0x1020, 0x1040])
+            assert count(w, 0x1000) == (if program { 3 } else { 6 })
+            assert count(w, 0x1020) == words && count(w, 0x1040) == words
+            let .Some((top, _)) = w.take_finished(0x1000) else { assert false; return }
+            if sets { assert top.f.is_const(top.f.calls[0].args[3], 7) }
+            let .Some((inner, _)) = w.take_finished(0x1040) else { assert false; return }
+            assert inner.f.calls[0].args.len() == words
+        }
+        // call 1020; cvttsd2si eax,xmm0; ret. A floating result does not give main floating arguments.
+        let converts = b"\xe8\x1b\x00\x00\x00\xf2\x0f\x2c\xc0\xc3"
+        // call [rip+0x1fda]; addsd xmm0,xmm0; ret
+        let gets_number = b"\xff\x15\xda\x1f\x00\x00\xf2\x0f\x58\xc0\xc3"
+        let w = program_of(.X86, [converts.to_vec(), gets_number.to_vec()], false, .Elf, .Unit)?
+        w.image.is_program = true
+        w.image.functions[0].name = "main"
+        w.learn([0x1000, 0x1020])
+        assert numbers_of(w, 0x1000) == 0 && numbers_of(w, 0x1020) == 0
+    }
+}
+
+test "copies of a register missing at startup still give a direct callee equal words" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // mov rdx,rcx; call 1020; ret. The callee returns zero for every incoming
+        // value: mov eax,edx; xor eax,ecx; ret. Also copy r8 instead of rcx.
+        for (entry, helper, last) in [
+            (b"\x48\x89\xca\xe8\x18\0\0\0\xc3", b"\x89\xd0\x31\xc8\xc3".to_vec(), 3u64),
+            (b"\x4c\x89\xc2\xe8\x18\0\0\0\xc3", b"\x89\xd0\x44\x31\xc0\xc3".to_vec(), 4),
+        ] {
+            for program in [true, false] {
+                let w = program_of(.X86, [entry.to_vec(), helper.clone()], false, .Elf, .Unit)?
+                w.image.is_program = program
+                w.image.functions[0].name = "main"
+                w.learn([0x1000, 0x1020])
+                let functions = w.image.functions.clone()
+                w.finish_all(functions)
+                let .Some((top, s)) = w.take_finished(0x1000) else { assert false; return }
+                let f: view ir.Func = top.f
+                let args: view Vec<u32> = f.calls[0].args
+                assert f.resolve(args[2]) == f.resolve(args[last])
+                if program { assert s.params.len() <= 3 && f.node(args[last]).op == .Undef }
+                else { assert s.params.len() == last + 1 && f.node(f.bare(args[last])).op == .Input }
+            }
+        }
+    }
+}
+
+test "a named unit keeps the extra word read by main when another function calls or jumps to it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // test edi,edi; js other; mov eax,6; ret; other: lea eax,[rcx+1]; ret
+        let entry = b"\x85\xff\x78\x06\xb8\x06\0\0\0\xc3\x8d\x41\x01\xc3"
+        // At 1020: mov edi,-1; mov ecx,37; call 1000; ret, or jmp 1000.
+        // Taking the startup address (lea rdi,[rip-39]; ret) alone is not a call.
+        for (other, calls) in [
+            (b"\xbf\xff\xff\xff\xff\xb9\x25\0\0\0\xe8\xd1\xff\xff\xff\xc3".to_vec(), true),
+            (b"\xbf\xff\xff\xff\xff\xb9\x25\0\0\0\xeb\xd4".to_vec(), true),
+            (b"\x48\x8d\x3d\xd9\xff\xff\xff\xc3".to_vec(), false),
+        ] {
+            for whole in [false, true] {
+                let w = program_of(.X86, [entry.to_vec(), other.clone()], false, .Elf, .Unit)?
+                w.image.is_program = true
+                w.image.functions[0].name = "main"
+                if calls && !whole { w.image.transfers = [(0x102a, 0x1000)] }
+                w.learn(if whole { [0x1000, 0x1020] } else { [0x1000] })
+                w.image.transfers = []
+                let functions: Vec<elf.Function> = if whole { w.image.functions.clone() } else { [w.image.functions[0].clone()] }
+                w.finish_all(functions)
+                let .Some((top, s)) = w.take_finished(0x1000) else { assert false; return }
+                assert s.params.len() == (if calls { 4 } else { 1 })
+                assert input_widths(top.f).contains(1) == calls
+            }
+        }
+    }
+}
+
+test "a short call from main does not cut off a word forwarded through a different caller" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // cmp edi,1; je short; mov ecx,79; call 1020; ret; short: mov rdi,[rsi]; call 1040; ret
+        let main = b"\x83\xff\x01\x74\x0b\xb9\x4f\0\0\0\xe8\x11\0\0\0\xc3\x48\x8b\x3e\xe8\x28\0\0\0\xc3"
+        // The longer path changes rdi, not rcx: mov rdi,[rsi+8]; call 1040; add eax,2; ret
+        let change = b"\x48\x8b\x7e\x08\xe8\x17\0\0\0\x83\xc0\x02\xc3"
+        // call [rdi]; inc eax; ret, jmp [rdi], or call rdi itself. Only one target needs rcx.
+        for relay in [b"\xff\x17\xff\xc0\xc3".to_vec(), b"\xff\x27".to_vec(), b"\xff\xd7\xff\xc0\xc3".to_vec()] {
+            for fourth in [true, false] {
+                let entry = main.to_vec()
+                if !fourth { entry[5] = 0xba } // mov edx,79 instead
+                let w = program_of(.X86, [entry, change.to_vec(), relay.clone()], false, .Elf, .Unit)?
+                w.image.is_program = true
+                w.image.functions[0].name = "main"
+                w.learn([0x1000, 0x1020, 0x1040])
+                let functions = w.image.functions.clone()
+                w.finish_all(functions)
+                let n = if fourth { 4u64 } else { 3 }
+                let .Some((top, s)) = w.take_finished(0x1000) else { assert false; return }
+                assert s.params.len() == 3 && top.f.calls.len() == 2
+                for c in top.f.calls {
+                    assert c.args.len() == n
+                    if fourth {
+                        if c.callee is .Direct(0x1020) { assert top.f.is_const(c.args[3], 79) }
+                        else { assert top.f.node(c.args[3]).op == .Undef }
+                    }
+                }
+                for addr in [0x1020u64, 0x1040] {
+                    let .Some((lifted, sig)) = w.take_finished(addr) else { assert false; return }
+                    let f: view ir.Func = lifted.f
+                    assert sig.params.len() == n && f.calls[0].args.len() == n
+                    if fourth { let v = f.node(f.calls[0].args[3]); assert v.op == .Input && v.imm == 1 }
+                }
+            }
+        }
+    }
+}
+
+test "a call-clobbered word in one caller does not suppress another caller's callback argument" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 1000: push rbx; mov rbx,rdi; call [rdi+8]; mov rdi,rbx; mov esi,5; mov edx,7;
+        // call 1060; pop rbx; ret. The first call clobbers rcx.
+        let short = b"\x53\x48\x89\xfb\xff\x57\x08\x48\x89\xdf\xbe\x05\0\0\0\xba\x07\0\0\0\xe8\x47\0\0\0\x5b\xc3"
+        // 1020: mov ecx,79; call 1040; ret. 1040: inc rsi; call 1060; add eax,2; ret.
+        let long = b"\xb9\x4f\0\0\0\xe8\x16\0\0\0\xc3"
+        let change = b"\x48\xff\xc6\xe8\x18\0\0\0\x83\xc0\x02\xc3"
+        // 1060: call [rdi]; inc eax; ret, or jmp [rdi], or call rdi; inc eax; ret.
+        for relay in [b"\xff\x17\xff\xc0\xc3".to_vec(), b"\xff\x27".to_vec(), b"\xff\xd7\xff\xc0\xc3".to_vec()] {
+            for fourth in [true, false] {
+                let caller = long.to_vec()
+                if !fourth { caller[0] = 0xba } // mov edx,79: neither caller supplies a fourth word.
+                for mode in [OutputMode.Readable, .Fragments] {
+                    let w = program_of(.X86, [short.to_vec(), caller.clone(), change.to_vec(), relay.clone()], false, .Elf, mode)?
+                    w.learn([0x1020, 0x1000])
+                    let .Some((dispatch, _)) = w.take_finished(0x1060) else { assert false; return }
+                    let call: view ir.Call = dispatch.f.calls[0]
+                    assert call.args.len() <= 3
+                    let warned = dispatch.problems.any { p => p.category == .Arguments && p.addr == call.addr && p.detail.contains("may pass more") }
+                    assert warned == (fourth || call.args.len() < 3)
+                }
+                for late in [false, true] {
+                    let w = program_of(.X86, [short.to_vec(), caller.clone(), change.to_vec(), relay.clone()], false, .Elf, .Unit)?
+                    if late { w.learn([0x1000]); w.learn([0x1020]) } else { w.learn([0x1020, 0x1000]) }
+                    let functions = w.image.functions.clone()
+                    w.finish_all(functions)
+                    let n = if fourth { 4u64 } else { 3 }
+                    let .Some((dispatch, sig)) = w.take_finished(0x1060) else { assert false; return }
+                    assert sig.params.len() == n && dispatch.f.calls[0].args.len() == n
+                    let .Some((brief, _)) = w.take_finished(0x1000) else { assert false; return }
+                    assert brief.f.calls[1].args.len() == n && brief.f.is_const(brief.f.calls[1].args[2], 7)
+                    if !fourth { continue }
+                    assert brief.f.node(brief.f.calls[1].args[3]).op == .Undef
+                    let .Some((top, _)) = w.take_finished(0x1020) else { assert false; return }
+                    assert top.f.is_const(top.f.calls[0].args[3], 79)
+                    let .Some((via, _)) = w.take_finished(0x1040) else { assert false; return }
+                    for f in [via.f, dispatch.f] {
+                        let word = f.node(f.calls[0].args[3])
+                        assert word.op == .Input && word.imm == 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a saved callback target does not mean the first argument survived another call" {
+    // x86-64: mov esi,7; call 1020; ret. At 1020 save rdi in rbx, pass rsi to puts,
+    // then call rbx. Without puts, rdi still contains the target and rsi can be forwarded.
+    let caller = b"\xbe\x07\0\0\0\xe8\x16\0\0\0\xc3"
+    let saved = b"\x53\x48\x89\xfb\x48\x89\xf7\xe8\x10\0\0\0\xff\xd3\x83\xc0\x01\x5b\xc3"
+    let live = b"\x53\x48\x89\xfb\xff\xd3\x83\xc0\x01\x5b\xc3"
+    // A32: mov r1,7; b 1020. push {r4,lr}; mov r4,r0; [mov r0,r1; bl free]; blx r4; pop {r4,pc}
+    let arm = b"\x07\x10\xa0\xe3\x05\0\0\xea"
+    let arm_saved = b"\x10\x40\x2d\xe9\0\x40\xa0\xe1\x01\0\xa0\xe1\x02\0\0\xeb\x34\xff\x2f\xe1\x10\x80\xbd\xe8"
+    let arm_live = b"\x10\x40\x2d\xe9\0\x40\xa0\xe1\x34\xff\x2f\xe1\x10\x80\xbd\xe8"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, entry, clobbered, kept, name) in [
+            (elf.Machine.X86, caller.to_vec(), saved.to_vec(), live.to_vec(), "puts"),
+            (.Arm32, arm.to_vec(), arm_saved.to_vec(), arm_live.to_vec(), "free"),
+        ] {
+            for mode in [OutputMode.Readable, .Fragments] {
+                for (body, warns) in [(clobbered.clone(), false), (kept.clone(), true)] {
+                    let imports: Vec<elf.Import> = [elf.Import { name: name.clone(), slot: 0, stub: 0x103c }]
+                    let w = program_of(machine, [entry.clone(), body.clone()], false, .Elf, mode, imports)?
+                    w.learn([0x1000])
+                    let .Some((wrapper, _)) = w.take_finished(0x1020) else { assert false; return }
+                    assert wrapper.f.calls.len() == (if warns { 1 } else { 2 })
+                    let call: view ir.Call = wrapper.f.calls[wrapper.f.calls.len() - 1]
+                    assert call.callee is .Pointer(_) && call.args.is_empty()
+                    assert (wrapper.problems.any { p => p.addr == call.addr && p.category == .Arguments && p.detail.contains("still in its register") }) == warns
+                }
+            }
+        }
+    }
+}
+
+test "a transparent forwarding chain preserves the warning for a live callback target" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // mov esi,7; call 1020; ret. Or no second input: call 1020; ret.
+        let set = b"\xbe\x07\0\0\0\xe8\x16\0\0\0\xc3"
+        let none = b"\xe8\x1b\0\0\0\xc3"
+        // call next; add eax,2; ret. Last function: call rdi; add eax,1; ret.
+        let hop = b"\xe8\x1b\0\0\0\x83\xc0\x02\xc3"
+        let live = b"\xff\xd7\x83\xc0\x01\xc3"
+        // Save the target across puts, then restore it. The second word was clobbered.
+        let clobber = b"\x53\x48\x89\xfb\xe8\x53\0\0\0\x48\x89\xdf\xe8\x0f\0\0\0\x5b\xc3"
+        let imports: Vec<elf.Import> = [elf.Import { name: "puts", slot: 0, stub: 0x107c }]
+        for mode in [OutputMode.Readable, .Fragments] {
+            for (entry, first, warns) in [(set.to_vec(), hop.to_vec(), true), (none.to_vec(), hop.to_vec(), false), (set.to_vec(), clobber.to_vec(), false)] {
+                let w = program_of(.X86, [entry.clone(), first.clone(), hop.to_vec(), live.to_vec()], false, .Elf, mode, imports)?
+                w.learn([0x1000])
+                let .Some((leaf, s)) = w.take_finished(0x1060) else { assert false; return }
+                assert s.params.len() == 1 && leaf.f.calls[0].args.is_empty()
+                assert (leaf.problems.any { p => p.category == .Arguments && p.addr == 0x1060 && p.detail.contains("possible parameter 1") }) == warns
+            }
+        }
+    }
+}
+
+test "a leaf query keeps evidence for the words a partial wrapper still forwards" {
+    // mov esi,7; jmp 1020. Pass: sub rsp,8; mov rdi,[rdi]; call 1040;
+    // add eax,2; add rsp,8; ret. Dispatch: call rdi; inc eax; ret.
+    let x = b"\xbe\x07\0\0\0\xeb\x19"
+    let pass = b"\x48\x83\xec\x08\x48\x8b\x3f\xe8\x14\0\0\0\x83\xc0\x02\x48\x83\xc4\x08\xc3"
+    let call = b"\xff\xd7\xff\xc0\xc3"
+    // ARM64 and ARM32: save the link, load the target through x0/r0,
+    // pass the caller's second word to dispatch and add two on return.
+    let a = b"\xe1\0\x80\x52\x07\0\0\x14"
+    let via = b"\xf3\x7b\xbf\xa9\0\0\x40\xf9\x06\0\0\x94\0\x08\0\x11\xf3\x7b\xc1\xa8\xc0\x03\x5f\xd6"
+    let blr = b"\xfd\x7b\xbf\xa9\0\0\x3f\xd6\0\x04\0\x11\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6"
+    let arm = b"\x07\x10\xa0\xe3\x05\0\0\xea"
+    let hop = b"\x10\x40\x2d\xe9\0\0\x90\xe5\x04\0\0\xeb\x02\0\x80\xe2\x10\x80\xbd\xe8"
+    let blx = b"\x10\x40\x2d\xe9\x30\xff\x2f\xe1\x01\0\x80\xe2\x10\x80\xbd\xe8"
+    // Also guard the transfer after setting the second word: test rdi,rdi; je done;
+    // jmp 1020; done: ret. ARM64 uses cbz x0,done and ARM32 cmp r0,0; beq done.
+    let guarded = b"\xbe\x07\0\0\0\x48\x85\xff\x74\x02\xeb\x14\xc3"
+    let cbz = b"\xe1\0\x80\x52\x40\0\0\xb4\x06\0\0\x14\xc0\x03\x5f\xd6"
+    let checked = b"\x07\x10\xa0\xe3\0\0\x50\xe3\0\0\0\x0a\x03\0\0\xea\x1e\xff\x2f\xe1"
+    // Invert the guard: jne send; ret; send: jmp 1020. Likewise cbnz x0 and bne.
+    let send = b"\xbe\x07\0\0\0\x48\x85\xff\x75\x01\xc3\xeb\x13"
+    let cbnz = b"\xe1\0\x80\x52\x40\0\0\xb5\xc0\x03\x5f\xd6\x05\0\0\x14"
+    let taken = b"\x07\x10\xa0\xe3\0\0\x50\xe3\0\0\0\x1a\x1e\xff\x2f\xe1\x02\0\0\xea"
+    // A write on just the fallthrough reaches the same jump: test edx,edx;
+    // jne send; mov esi,7; send: jmp 1020. Also an explicit jump to send.
+    let join = b"\x85\xd2\x75\x05\xbe\x07\0\0\0\xeb\x15"
+    let jump_again = b"\x85\xd2\x75\x07\xbe\x07\0\0\0\xeb\0\xeb\x13"
+    let join64 = b"\x42\0\0\x35\xe1\0\x80\x52\x06\0\0\x14"
+    let join32 = b"\0\0\x52\xe3\0\0\0\x1a\x07\x10\xa0\xe3\x03\0\0\xea"
+    // Rejoin one instruction before the jump: send: nop; jmp 1020.
+    let pad = b"\x85\xd2\x75\x05\xbe\x07\0\0\0\x90\xeb\x14"
+    let jump_pad = b"\x85\xd2\x75\x07\xbe\x07\0\0\0\xeb\0\x90\xeb\x12"
+    let pad64 = b"\x42\0\0\x35\xe1\0\x80\x52\x1f\x20\x03\xd5\x05\0\0\x14"
+    let pad32 = b"\0\0\x52\xe3\0\0\0\x1a\x07\x10\xa0\xe3\0\xf0\x20\xe3\x02\0\0\xea"
+    // mov esi,7; test rdi,rdi; jne send; ret; send: nop; jmp 1020
+    let early = b"\xbe\x07\0\0\0\x48\x85\xff\x75\x01\xc3\x90\xeb\x12"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, caller, relay, leaf, jump, site) in [
+            (elf.Machine.X86, x.to_vec(), pass.to_vec(), call.to_vec(), 0x1005u64, 0x1027u64),
+            (.Arm64, a.to_vec(), via.to_vec(), blr.to_vec(), 0x1004, 0x1028),
+            (.Arm32, arm.to_vec(), hop.to_vec(), blx.to_vec(), 0x1004, 0x1028),
+            (.X86, guarded.to_vec(), pass.to_vec(), call.to_vec(), 0x100a, 0x1027),
+            (.Arm64, cbz.to_vec(), via.to_vec(), blr.to_vec(), 0x1008, 0x1028),
+            (.Arm32, checked.to_vec(), hop.to_vec(), blx.to_vec(), 0x100c, 0x1028),
+            (.X86, send.to_vec(), pass.to_vec(), call.to_vec(), 0x100b, 0x1027),
+            (.Arm64, cbnz.to_vec(), via.to_vec(), blr.to_vec(), 0x100c, 0x1028),
+            (.Arm32, taken.to_vec(), hop.to_vec(), blx.to_vec(), 0x1010, 0x1028),
+            (.X86, join.to_vec(), pass.to_vec(), call.to_vec(), 0x1009, 0x1027),
+            (.X86, jump_again.to_vec(), pass.to_vec(), call.to_vec(), 0x100b, 0x1027),
+            (.Arm64, join64.to_vec(), via.to_vec(), blr.to_vec(), 0x1008, 0x1028),
+            (.Arm32, join32.to_vec(), hop.to_vec(), blx.to_vec(), 0x100c, 0x1028),
+            (.X86, pad.to_vec(), pass.to_vec(), call.to_vec(), 0x100a, 0x1027),
+            (.X86, jump_pad.to_vec(), pass.to_vec(), call.to_vec(), 0x100c, 0x1027),
+            (.Arm64, pad64.to_vec(), via.to_vec(), blr.to_vec(), 0x100c, 0x1028),
+            (.Arm32, pad32.to_vec(), hop.to_vec(), blx.to_vec(), 0x1010, 0x1028),
+            (.X86, early.to_vec(), pass.to_vec(), call.to_vec(), 0x100c, 0x1027),
+        ] {
+            for mode in [OutputMode.Readable, .Fragments] {
+                let w = program_of(machine, [caller.clone(), relay.clone(), leaf.clone()], false, .Elf, mode)?
+                w.image.transfers = [(jump, 0x1020), (site, 0x1040)]
+                let callers = w.find_callers([0x1040])
+                w.learn_from([0x1040], callers)
+                let .Some((dispatch, s)) = w.take_finished(0x1040) else { assert false; return }
+                assert s.params.len() == 1 && dispatch.f.calls[0].args.is_empty()
+                assert dispatch.problems.any { p => p.category == .Arguments && p.detail.contains("possible parameter 1") }
+            }
+        }
+    }
+}
+
+test "a leaf query distinguishes a word set after a call from one clobbered by it" {
+    // push rbx; mov rbx,rdi; call getpid; mov rdi,rbx; pop rbx; mov esi,7; jmp 1020.
+    // Or set esi before getpid. The partial wrapper replaces rdi but leaves rsi alone.
+    let after = b"\x53\x48\x89\xfb\xe8\x53\0\0\0\x48\x89\xdf\x5b\xbe\x07\0\0\0\xeb\x0c"
+    let before = b"\x53\x48\x89\xfb\xbe\x07\0\0\0\xe8\x4e\0\0\0\x48\x89\xdf\x5b\xeb\x0c"
+    // Guard the jump after the call in both cases: test rdi,rdi; je done; jmp 1020; done: ret.
+    let live = after[..18].to_vec()
+    let killed = before[..18].to_vec()
+    for b in b"\x48\x85\xff\x74\x02\xeb\x07\xc3" { live.push(b); killed.push(b) }
+    // test edx,edx; jne send; mov esi,7; ret (or save rdi and call getpid);
+    // send: jmp 1020. In neither case does the write reach the transfer.
+    let exits = b"\x85\xd2\x75\x06\xbe\x07\0\0\0\xc3\xeb\x14"
+    let lost = b"\x85\xd2\x75\x12\xbe\x07\0\0\0\x53\x48\x89\xfb\xe8\x4a\0\0\0\x48\x89\xdf\x5b\xeb\x08"
+    // Rejoin before saving rdi: getpid on the shared suffix kills both paths.
+    let shared = lost.to_vec()
+    shared[3] = 5
+    // sub rsp,8; mov rdi,[rdi]; call 1040; add rsp,8; ret. At 1040: call rdi; inc eax; ret.
+    let pass = b"\x48\x83\xec\x08\x48\x8b\x3f\xe8\x14\0\0\0\x48\x83\xc4\x08\xc3"
+    let dispatch = b"\xff\xd7\xff\xc0\xc3"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (caller, supplied, site) in [
+            (after.to_vec(), true, 0x1012u64), (before.to_vec(), false, 0x1012),
+            (live, true, 0x1017), (killed, false, 0x1017), (exits.to_vec(), false, 0x100a), (lost.to_vec(), false, 0x1016),
+            (shared, false, 0x1016),
+        ] {
+            for mode in [OutputMode.Readable, .Fragments] {
+                let w = program_of(.X86, [caller.clone(), pass.to_vec(), dispatch.to_vec()], false, .Elf, mode, [elf.Import { name: "getpid", slot: 0, stub: 0x105c }])?
+                w.image.transfers = [(site, 0x1020), (0x1027, 0x1040)]
+                let callers = w.find_callers([0x1040])
+                w.learn_from([0x1040], callers)
+                let .Some((leaf, s)) = w.take_finished(0x1040) else { assert false; return }
+                assert s.params.len() == 1 && leaf.f.calls[0].args.is_empty()
+                assert (leaf.problems.any { p => p.category == .Arguments && p.detail.contains("possible parameter 1") }) == supplied
+            }
+        }
+    }
+}
+
+test "a leaf-only callback query looks through a landing pad and stack setup" {
+    // mov esi,7; jmp 1020. endbr64; sub rsp,8; call 1040; add eax,2; add rsp,8; ret.
+    // 1040: call rdi; add eax,1; ret.
+    let x = b"\xbe\x07\0\0\0\xeb\x19"
+    let frame = b"\xf3\x0f\x1e\xfa\x48\x83\xec\x08\xe8\x13\0\0\0\x83\xc0\x02\x48\x83\xc4\x08\xc3"
+    let live = b"\xff\xd7\x83\xc0\x01\xc3"
+    // mov w1,7; b 1020. bti c; stp x19,x30,[sp,-16]!; bl 1040; add w0,w0,2; ldp x19,x30,[sp],16; ret.
+    // 1040: stp x29,x30,[sp,-16]!; blr x0; add w0,w0,1; ldp x29,x30,[sp],16; ret.
+    let a = b"\xe1\0\x80\x52\x07\0\0\x14"
+    let saved = b"\x5f\x24\x03\xd5\xf3\x7b\xbf\xa9\x06\0\0\x94\0\x08\0\x11\xf3\x7b\xc1\xa8\xc0\x03\x5f\xd6"
+    let branch = b"\xfd\x7b\xbf\xa9\0\0\x3f\xd6\0\x04\0\x11\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6"
+    // A32: mov r1,7; b 1020. push {r4,lr}; mov r4,r0; bl 1040; add r0,r0,2; pop {r4,pc}.
+    // 1040: push {r4,lr}; blx r0; add r0,r0,1; pop {r4,pc}.
+    let arm = b"\x07\x10\xa0\xe3\x05\0\0\xea"
+    let push = b"\x10\x40\x2d\xe9\0\x40\xa0\xe1\x04\0\0\xeb\x02\0\x80\xe2\x10\x80\xbd\xe8"
+    let through = b"\x10\x40\x2d\xe9\x30\xff\x2f\xe1\x01\0\x80\xe2\x10\x80\xbd\xe8"
+    // Scratch work between the frame and the call: xor eax,eax; mov eax,0;
+    // lea r11,[rdi+4]; test r11,r11. On ARM: mov x9,x0 or eor ip,ip,ip.
+    let clear = b"\xf3\x0f\x1e\xfa\x48\x83\xec\x08\x31\xc0\xe8\x11\0\0\0\x83\xc0\x02\x48\x83\xc4\x08\xc3"
+    let zero = b"\xf3\x0f\x1e\xfa\x48\x83\xec\x08\xb8\0\0\0\0\xe8\x0e\0\0\0\x83\xc0\x02\x48\x83\xc4\x08\xc3"
+    let temp = b"\xf3\x0f\x1e\xfa\x48\x83\xec\x08\x4c\x8d\x5f\x04\x4d\x85\xdb\xe8\x0c\0\0\0\x83\xc0\x02\x48\x83\xc4\x08\xc3"
+    let x9 = b"\x5f\x24\x03\xd5\xf3\x7b\xbf\xa9\xe9\x03\0\xaa\x05\0\0\x94\0\x08\0\x11\xf3\x7b\xc1\xa8\xc0\x03\x5f\xd6"
+    let ip = b"\x10\x40\x2d\xe9\x0c\xc0\x2c\xe0\x04\0\0\xeb\x02\0\x80\xe2\x10\x80\xbd\xe8"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (machine, caller, hop, leaf, site, call) in [
+            (elf.Machine.X86, x.to_vec(), frame.to_vec(), live.to_vec(), 0x1005u64, 0x1028u64),
+            (.X86, x.to_vec(), clear.to_vec(), live.to_vec(), 0x1005, 0x102a),
+            (.X86, x.to_vec(), zero.to_vec(), live.to_vec(), 0x1005, 0x102d),
+            (.X86, x.to_vec(), temp.to_vec(), live.to_vec(), 0x1005, 0x102f),
+            (.Arm64, a.to_vec(), saved.to_vec(), branch.to_vec(), 0x1004, 0x1028),
+            (.Arm64, a.to_vec(), x9.to_vec(), branch.to_vec(), 0x1004, 0x102c),
+            (.Arm32, arm.to_vec(), push.to_vec(), through.to_vec(), 0x1004, 0x1028),
+            (.Arm32, arm.to_vec(), ip.to_vec(), through.to_vec(), 0x1004, 0x1028),
+        ] {
+            for mode in [OutputMode.Readable, .Fragments] {
+                let w = program_of(machine, [caller.clone(), hop.clone(), leaf.clone()], false, .Elf, mode)?
+                w.image.transfers = [(site, 0x1020), (call, 0x1040)]
+                let callers = w.find_callers([0x1040])
+                w.learn_from([0x1040], callers)
+                let .Some((dispatch, s)) = w.take_finished(0x1040) else { assert false; return }
+                assert s.params.len() == 1 && dispatch.f.calls[0].args.is_empty()
+                assert dispatch.problems.any { p => p.category == .Arguments && p.detail.contains("possible parameter 1") }
+            }
+        }
+        // Change xor eax,eax to xor esi,esi. The wrapper supplies a new
+        // second word, so its caller is not evidence of a forwarded one.
+        let changed = clear.to_vec()
+        changed[9] = 0xf6
+        let changed_word = program_of(.X86, [x.to_vec(), move changed, live.to_vec()], false, .Elf, .Readable)?
+        changed_word.image.transfers = [(0x1005, 0x1020), (0x102a, 0x1040)]
+        assert changed_word.find_callers([0x1040]) == [0x1020]
+        // Neither a branch nor an intervening call through a scratch
+        // register is a straight-line prologue, even without a register write.
+        for prefix in [b"\x74\0".to_vec(), b"\xff\xd0".to_vec()] {
+            let interrupted = clear.to_vec()
+            interrupted[8] = prefix[0]
+            interrupted[9] = prefix[1]
+            let blocked = program_of(.X86, [x.to_vec(), move interrupted, live.to_vec()], false, .Elf, .Readable)?
+            blocked.image.transfers = [(0x1005, 0x1020), (0x102a, 0x1040)]
+            assert blocked.find_callers([0x1040]) == [0x1020]
+        }
+        // Saving the target across getpid is not a transparent prologue:
+        // push rbx; mov rbx,rdi; call getpid; mov rdi,rbx; call 1040; pop rbx; ret.
+        let clobber = b"\x53\x48\x89\xfb\xe8\x33\0\0\0\x48\x89\xdf\xe8\x0f\0\0\0\x5b\xc3"
+        let w = program_of(.X86, [x.to_vec(), clobber.to_vec(), live.to_vec()], false, .Elf, .Readable, [elf.Import { name: "getpid", slot: 0, stub: 0x105c }])?
+        w.image.transfers = [(0x1005, 0x1020), (0x102c, 0x1040)]
+        let callers = w.find_callers([0x1040])
+        assert callers == [0x1020]
+        w.learn_from([0x1040], callers)
+        let .Some((dispatch, _)) = w.take_finished(0x1040) else { assert false; return }
+        assert dispatch.f.calls[0].args.is_empty() && !(dispatch.problems.any { p => p.detail.contains("possible parameter 1") })
+    }
+}
+
+test "a direct callee and a recursive callback with a shorter caller do not grow extra words" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // call 1020; add rax,rax; ret. The direct callee adds three inputs or just returns rdi.
+        let through = b"\xe8\x1b\x00\x00\x00\x48\x01\xc0\xc3"
+        let direct = [(ADDS_THREE.to_vec(), 3u64), (b"\x48\x89\xf8\xc3".to_vec(), 1)]
+        for (body, words) in move direct {
+            let w = program_of(.X86, [through.to_vec(), body], false, .Elf, .Unit)?
+            w.learn([0x1000, 0x1020])
+            assert count(w, 0x1000) == words && count(w, 0x1020) == words
+        }
+        // push rbx; mov rbx,rdi; call [rdi+8]; mov rdi,rbx; mov esi,3; call 1020; pop rbx; ret
+        let two = b"\x53\x48\x89\xfb\xff\x57\x08\x48\x89\xdf\xbe\x03\x00\x00\x00\xe8\x0c\x00\x00\x00\x5b\xc3"
+        // test esi,esi; je callback; dec esi; call 1020; inc rax; ret; callback: jmp [rdi]
+        let again = b"\x85\xf6\x74\x0b\xff\xce\xe8\xf5\xff\xff\xff\x48\xff\xc0\xc3\xff\x27"
+        let w = program_of(.X86, [two.to_vec(), again.to_vec()], false, .Elf, .Unit)?
+        w.learn([0x1000, 0x1020])
+        let .Some((lifted, s)) = w.take_finished(0x1020) else { assert false; return }
+        assert s.params.len() == 2 && lifted.f.calls.len() == 2
+        for c in lifted.f.calls { assert c.args.len() == 2 }
+    }
+}
+
+test "a reader is told when no caller sets even the first number for a callback" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // call 1020; addsd xmm0,xmm0; ret. At 1020: call [rip + 0x1fda]; addsd xmm0,xmm0; ret.
+        let top = b"\xe8\x1b\x00\x00\x00\xf2\x0f\x58\xc0\xc3"
+        let inner = b"\xff\x15\xda\x1f\x00\x00\xf2\x0f\x58\xc0\xc3"
+        for mode in [OutputMode.Readable, .Fragments] {
+            let w = program_of(.X86, [top.to_vec(), inner.to_vec()], false, .Elf, mode)?
+            w.learn([0x1000, 0x1020])
+            assert numbers_of(w, 0x1020) == 0
+            let .Some((lifted, _)) = w.take_finished(0x1020) else { assert false; return }
+            assert lifted.problems.any { p => p.addr == 0x1020 && p.category == .Arguments && p.detail.contains("number") }
+        }
     }
 }
 
