@@ -1164,6 +1164,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   register that nobody set, so results lose their upper half and calls their arguments. Registers that it names as its
   result, or that hold its answer (`x86.answers`), get the same with the width of the operand. All that it only may change
   gets `Undef`: a call for a hypervisor or an instruction that nobody knows would pass every register on to the next call.
+  On ARM64, `hvc` and `smc` answer in `x0` to `x3`, so all four are results and none keeps what a call before it left.
+  `x4` to `x17` keep their values, which the convention promises since version 1.1 unless a function answers there
+  too. Such an answer shows what went in.
   An unknown result stays in a contiguous list, but is not evidence for extending it across a missing word.
   In `fragments`, the comment behind `UNDEFINED` says which instruction it was (`Node.made_by`). What it reads from a
   variable is in `ir.Func.consumed` and counts as used until the last `compact` before the text: otherwise parameters and
@@ -1384,10 +1387,32 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `x0` before every call and never reads it, even to make a copy.
 - On Darwin ARM64, `x8` can hold the address of a callback slot for authentication. If the
   target load itself sets that address and the branch uses it, the call need not write a
-  structure there. A separate setup of the same address is different. A stack probe can also
+  structure there. A separate setup of the same address is different. The object can be a join
+  of ordinary arguments and loaded pointers, once every block on the way has all its predecessors
+  (`Lifter.is_object`). A local buffer or the incoming `x8` on one edge keeps the structure. A stack probe can also
   leave an allocation size in `x8`. For reading, require a unique mapping from initializer
   offsets to function starts, a read-only slot and the complete page walk before using its
   special `x9` argument. This does not resolve other pointers or apply to `unit`.
+- An ARM64 dispatcher can return a status of its own on one path and hand on the 32-bit status of a
+  wrapper on another without testing it. For reading, a copy shows that the wrapper returns it: a join
+  in a preserved register, or another call with a new `x0` in the same block before the word goes
+  back (`saves_status`). A bare handoff, another saved value or a 64-bit source shows nothing.
+- An ARM64 receiver with a call that nobody knows can still ignore a middle argument word, if every
+  first call on the way from its entry gets a new value there and nothing reads the old one, not even
+  for a copy (`replaced_middle_words`). For reading, a caller's word that only an earlier direct call
+  left there is then 0 (`unprepared_clobber`). A word that reaches such a call unchanged stays, also if
+  the receiver writes over it later.
+- An ARM64 exception handler can keep a preserved register in `ELR` instead of on the stack. `msr` and
+  `mrs` of the same `ELR` in one block, with only integer work between them, give back all 64 bits, so
+  the register is not changed (`reads_written_elr`). Both system accesses stay in the output.
+- Assembly can list the start of another function inside a leaf that goes on in the first one's frame
+  and jumps back to its ending. `cfg.shared_frame_arm64` keeps both in one graph if the continuation
+  has no prologue or return of its own, the depth of the stack agrees and both ranges are a closed
+  leaf. A return of its own, another depth or a boundary that something else names makes it a tail call.
+- A place on the stack whose offset is a byte from a read-only table ends at the largest of all 256
+  entries plus the widest access (`table_reach`). Only finding variables uses that bound, not the
+  arguments of calls. Vector registers that a leaf saves above it are then only saved. An index
+  that nothing bounds can read them, and they stay parameters.
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `src/lift/inference/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
