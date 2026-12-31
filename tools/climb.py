@@ -679,7 +679,7 @@ def main():
                 own.sort(key=lambda p: len(p["specs"]), reverse=True)
                 programs += own
             if not programs:
-                sys.exit("no programs: a directory for --programs has pairs NAME and NAME.dbg, and tests/*.c need gcc or clang")
+                sys.exit("no programs: a directory for --programs has pairs NAME and NAME.dbg, and tests/fixtures/*.c need gcc or clang")
             if options.shard:
                 if missing:
                     sys.exit("missing builds for metrics: " + ", ".join(missing))
