@@ -334,6 +334,9 @@ position is enough.
 The reader follows unchanged pointers across direct calls and returns. Compatible field
 observations can therefore give a wrapper and its callees one shared record. Passing the
 address of a member, indexing an array or finding overlapping scalar widths is not enough.
+When a pool advances its cursor by the requested size and returns the previous position,
+each allocation can have its own layout. A large request no longer supplies fields to a
+smaller one. A fixed-size constructor can still share a record with its readers.
 On ARM32, a logical parameter can span core registers and the stack or several VFP lanes;
 large structure results can use a hidden destination. Stripped projections are guesses.
 For Cortex-M code that switches to an external stack and restores the saved
@@ -1282,6 +1285,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   goes there as well (`call_can_move` in `emit/plan`). But C may read the rest of the expression before or after the
   call, so nothing else in there can be memory that the call can change. That goes for the calls in its arguments as well, which
   move along with it (`passes_loads`).
+- In `decompile` and `fragments`, a call that supplies one argument on just one path can stay in that arm of `?:`.
+  A second use, a change of argument width or another argument that can read memory keeps the assignments separate.
 - With few cases, or numbers far apart, a compiler turns a `switch` into tests: `==`, `<` to halve what is left, and
   bits of a mask for cases with the same code. `ir/switches` does not know these forms. It follows numbers through all
   tests of one value and sees where they come out, each number next to a constant and one between any two of them. What
