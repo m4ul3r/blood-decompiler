@@ -101,10 +101,13 @@ or computed across all rounds and how many bodies needed new type inputs. `roots
 not lifted functions. It shows how many came from unchanged groups, how many needed individual checks and
 whether the scheduler could reuse the order of waits. The surveys and reports reused in groups are part
 of the study count, not extra work. If it restored the previous analysis instead, it says so.
-`cached IR` counts reused study reports whose graphs were left packed. `opened` counts graphs installed
-for subsequent use. Temporary reads by parallel tasks are counted separately and can include the same
-graph more than once. `retired packed` counts final graphs skipped at printing, not intermediate reports
-that a later round replaced.
+`not saved` appears after the computed studies only if some could not be saved, because the next run would
+not read from their bytes what this one went on with. Those are computed again in every run. The results
+are right, but it is a fault: report it.
+`cached IR` counts reused study reports whose function bodies were left packed: the code, and whatever else
+the brief of a function does not have. `opened` counts bodies unpacked for subsequent use. Temporary reads
+by parallel tasks are counted separately and can include the same body more than once. `retired packed`
+counts final bodies skipped at printing, not intermediate reports that a later round replaced.
 `study packs` counts the packs selected for the current loader assumptions, before inspecting their contents.
 `study decompression` counts successful control and payload inflations and the bytes they produced, not
 compressed file sizes. Logical bytes count the studies in accepted packs before compression. Repeated
@@ -261,9 +264,14 @@ by a quarter of the study budget for one run.
 On a long chain of invalidations it keeps track of which callees still hold a caller back. A new call can
 change that order. The final pass checks every selected function on entry and after learning new callees;
 between rounds it rechecks unresolved functions and looks for changes to the contracts the others used.
-A checked study can supply its contract without reconstructing its SSA graph. The same full-body
-fingerprint applies either way. When a task needs a callee's graph it can open it privately; between
-waves a pass can open just the graphs it needs. Even a graph left packed is removed at its original
+A checked study can supply its contract without reconstructing its SSA graph, and without unpacking most
+of what the analysis found. Each finished function has a brief: the fields that others ask about without
+looking at its code. They are the first bytes of the saved value, so nothing else of it is read. The rest
+stays packed, and so do the jumps of the function, until a pass opens the body or the function is lifted
+again. The same full-body fingerprint applies either way. A study is saved only if its bytes read back as
+what the run goes on with and start with the brief; otherwise the next run studies the function again.
+When a task needs a callee's graph or another field it can read it privately; between waves a pass can
+open just the bodies it needs. Even a body left packed is removed at its original
 place in the print batch, so later lookups see the same callees as in a fresh analysis.
 Each function's index rows likewise keep a record of the lookups made while describing and printing it.
 Small windows of neighboring functions also have a joint check. The check includes the ordered entry
@@ -1819,7 +1827,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that is another variable, there is no note.
 - A project refresh still reads and authenticates the eligible study packs, even those it never
   decompresses. Each refresh reconstructs the current world and checks ordered results and local inputs.
-  It reads what every call passes, and each study's report in full.
+  It reads what every call passes, and of each study's report what the scheduler and `World.apply` take: the
+  brief of the function, its notes and its direct calls. Applying those to the world is repeated in every run.
   A forward refresh still opens the three answer sections. On a miss it can need a whole component
   history, even for a local edit. Changed record or width
   contributions can require rejoining the observations. Numeric and extent propagation can still span
