@@ -85,6 +85,8 @@ priv struct TextFlow {
     needs: Map<u32, TextUse> = Map.new()
     changes: Map<u32, u8> = Map.new()
     work: Vec<u32> = []
+    /// Finite accesses, before a different use can make the storage demand unbounded.
+    accesses: Map<u32, u64> = Map.new()
 }
 
 priv fn TextFlow.need(mut flow: TextFlow, f: ir.Func, raw: u32, use: TextUse) {
@@ -100,6 +102,13 @@ priv fn TextFlow.need(mut flow: TextFlow, f: ir.Func, raw: u32, use: TextUse) {
     }
     flow.needs.insert(id, next)
     flow.work.push(id)
+}
+
+priv fn TextFlow.access(mut flow: TextFlow, f: ir.Func, raw: u32, use: TextUse) {
+    flow.need(f, raw, use)
+    if raw == ir.NONE || use.bytes <= 1 || use.bytes == ANYWHERE { return }
+    let id = f.resolve(raw)
+    if use.bytes > (flow.accesses.get_cloned(id) ?? 0) { flow.accesses.insert(id, use.bytes) }
 }
 
 priv fn TextFlow.follow(mut flow: TextFlow, f: ir.Func) {
@@ -178,9 +187,8 @@ priv enum TableBase { Fixed(u64), Loaded(u32) }
 
 /// A load address can go back to a fixed place or to another loaded pointer. Revisit a node
 /// with disagreeing offsets only once, with an unknown range.
-priv fn table_bases(w: lift.World, f: ir.Func, addr: u32) -> Vec<(TableBase, Option<(u64, u64)>)> {
+priv fn table_bases(w: lift.World, f: ir.Func, addr: u32, width: u64) -> Vec<(TableBase, Option<(u64, u64)>)> {
     let bases: Vec<(TableBase, Option<(u64, u64)>)> = []
-    let width = w.convention.bytes()
     let seen: Map<u32, Option<(u64, u64)>> = Map.new()
     let work: Vec<(u32, Option<(u64, u64)>)> = [(addr, .Some((0, 0)))]
     while (try work.pop()).ok() is .Some((raw, incoming)) {
@@ -212,6 +220,45 @@ priv fn table_bases(w: lift.World, f: ir.Func, addr: u32) -> Vec<(TableBase, Opt
     bases
 }
 
+priv struct AccessSpans {
+    fixed: Vec<(u64, u64)> = []
+    loaded: Map<u32, Vec<(u64, u64)>> = Map.new()
+}
+
+priv fn note_span(mut out: Vec<(u64, u64)>, w: lift.World, at: u64, size: u64) {
+    if w.image.segment_at(at).is_none() { return }
+    let end = std.num.min(at.saturating_add(size), ir.mask(w.convention.word).saturating_add(1))
+    if end > at + 1 { out.push((at, end)) }
+}
+
+/// Keep the actual start of a displaced access, not just the end offset from
+/// its base. A read beginning after a zero does not cross that zero.
+priv fn access_spans(w: lift.World, f: ir.Func, accesses: Map<u32, u64>) -> AccessSpans {
+    let out = AccessSpans {}
+    accesses.for_each { id, size =>
+        let place = f.place(id, 8)
+        let offset = place.offset.to_u64()
+        let mask = ir.mask(f.word)
+        if place.base == .Image || (place.base == .Fixed && w.image.microcontroller) {
+            note_span(mut out.fixed, w, offset & mask, size)
+            return
+        }
+        let .Value(base) = place.base else { return }
+        let op = f.nodes[base].op
+        if !(op == .Phi || op == .Select || op == .Add || op == .Load || op == .Trunc || op == .Zext || op == .Sext) { return }
+        for (from, range) in table_bases(w, f, base, 1) {
+            let .Some((first, last)) = range else { continue }
+            let start = offset.wrapping_add(first)
+            let count = (last - first).saturating_add(size)
+            match from {
+                .Fixed(at) => note_span(mut out.fixed, w, at.wrapping_add(start) & mask, count)
+                .Loaded(load) => out.loaded.push_entry(load, (start, count))
+            }
+        }
+    }
+    out
+}
+
 /// Only a proven, direct table read contributes text evidence. Nested paths carry the
 /// downstream extent and storage veto, not a new claim about the encoding.
 @derive(Copy, Eq, Hash)
@@ -236,14 +283,14 @@ priv fn TableWalk.read(mut walk: TableWalk, w: lift.World, id: u32, at: u64, ran
 
 /// Resolve each relevant load once, then forward each distinct target along the load edges.
 /// A cycle can only revisit existing (load, target, proof) facts and cannot grow offsets.
-priv fn loaded_text_uses(w: lift.World, f: ir.Func, needs: Map<u32, TextUse>, move loads: Vec<u32>, mut out: Map<u64, TextUse>) {
+priv fn loaded_text_uses(w: lift.World, f: ir.Func, needs: Map<u32, TextUse>, move loads: Vec<u32>, mut out: Map<u64, TextUse>, mut spans: AccessSpans) {
     let pending = move loads
     let seen: Set<u32> = Set.new()
     let readers: Map<u32, Vec<(u32, Option<(u64, u64)>)>> = Map.new()
     let walk = TableWalk {}
     while (try pending.pop()).ok() is .Some(id) {
         if !seen.insert(id) { continue }
-        for (base, range) in table_bases(w, f, f.nodes[id].a) {
+        for (base, range) in table_bases(w, f, f.nodes[id].a, w.convention.bytes()) {
             match base {
                 .Fixed(at) => walk.read(w, id, at, range, .Direct)
                 .Loaded(from) => { readers.push_entry(from, (id, range)); pending.push(from) }
@@ -258,6 +305,9 @@ priv fn loaded_text_uses(w: lift.World, f: ir.Func, needs: Map<u32, TextUse>, mo
                 .Unclear => use.unbounded()
             }
             note_text_use(mut out, to, fact)
+        }
+        if path != .Unclear && spans.loaded.get_view(id) is .Some(accesses) {
+            for (offset, size) in accesses { note_span(mut spans.fixed, w, to.wrapping_add(offset) & ir.mask(f.word), size) }
         }
         if readers.get_view(id) is .Some(next) {
             for (reader, range) in next { walk.read(w, reader, to, range, if path == .Unclear { .Unclear } else { .Indirect }) }
@@ -308,8 +358,8 @@ priv fn escaped_slots(w: lift.World, at: u64, slots: Vec<u64>, mut out: Map<u64,
     }
 }
 
-priv fn text_uses_in(w: lift.World, f: ir.Func, readings: watch.Map<Port, Reading>, slots: Vec<u64>) -> Map<u64, TextUse> {
-    let out: Map<u64, TextUse> = Map.new()
+priv fn text_uses_in(w: lift.World, f: ir.Func, readings: watch.Map<Port, Reading>, slots: Vec<u64>) -> TextFacts {
+    let out = TextFacts {}
     if !(for n in f.nodes { if address_in(w, n).is_some() { break true } } else { false }) { return out }
     let live = f.live()
     let users = f.users(live)
@@ -321,13 +371,13 @@ priv fn text_uses_in(w: lift.World, f: ir.Func, readings: watch.Map<Port, Readin
         if !live[i] || f.resolve(id) != id { continue }
         let n = f.nodes[i]
         match n.op {
-            .Load => flow.need(f, n.a, TextUse { bytes: n.bits.to_u64() / 8 })
+            .Load => flow.access(f, n.a, TextUse { bytes: n.bits.to_u64() / 8 })
             .Eq | .Ne | .Ult | .Ule | .Slt | .Sle | .Sub if f.node(n.a).bits == f.word => {
                 if need_of(w, f, n) == .All { flow.need(f, n.a, keep); flow.need(f, n.b, keep) }
             }
             .Call => {
                 let call: view ir.Call = f.calls[n.imm]
-                for k in 0..call.args.len() { flow.need(f, call.args[k], call_text_use(readings, w, f, call, k, users, mut tested)) }
+                for k in 0..call.args.len() { flow.access(f, call.args[k], call_text_use(readings, w, f, call, k, users, mut tested)) }
                 for a in call.extra { flow.need(f, a, keep) }
                 if call.callee is .Pointer(a) { flow.need(f, a, keep) }
                 flow.need(f, n.a, keep)
@@ -340,7 +390,7 @@ priv fn text_uses_in(w: lift.World, f: ir.Func, readings: watch.Map<Port, Readin
         if !reachable[b] { continue }
         for s in f.blocks[b].stmts {
             if s is .Store { addr, value } {
-                flow.need(f, addr, TextUse { bytes: f.node(value).bits.to_u64() / 8, keeps_storage: true })
+                flow.access(f, addr, TextUse { bytes: f.node(value).bits.to_u64() / 8, keeps_storage: true })
                 flow.need(f, value, keep)
             }
         }
@@ -358,19 +408,21 @@ priv fn text_uses_in(w: lift.World, f: ir.Func, readings: watch.Map<Port, Readin
         if address_in(w, n) is .Some(at) {
             // Text may be in a mapped range even without a data section, or in an ARM literal pool.
             if w.image.segment_at(at).is_none() || (w.image.is_code(at) && !(w.image.microcontroller && w.image.mode_at(at) == .Data)) { return }
-            note_text_use(mut out, at, use)
+            note_text_use(mut out.uses, at, use)
             // If code can keep or inspect a pointer table itself, do not replace its initial addresses either.
-            if use.keeps_storage { escaped_slots(w, at, slots, mut out) }
+            if use.keeps_storage { escaped_slots(w, at, slots, mut out.uses) }
         } else if n.op == .Load && n.bits == f.word {
             loads.push(id)
         }
     }
-    if !loads.is_empty() { loaded_text_uses(w, f, flow.needs, move loads, mut out) }
+    let spans = access_spans(w, f, flow.accesses)
+    if !loads.is_empty() { loaded_text_uses(w, f, flow.needs, move loads, mut out.uses, mut spans) }
+    out.spans = move spans.fixed
     out
 }
 
 @derive(bind.Pack)
-priv struct TextFacts { addr: u64, uses: Map<u64, TextUse> }
+priv struct TextFacts { addr: u64 = 0, uses: Map<u64, TextUse> = Map.new(), spans: Vec<(u64, u64)> = [] }
 
 priv struct TextReaders { readings: watch.Map<Port, Reading>, slots: Vec<u64> }
 
@@ -390,7 +442,8 @@ impl BodyInput<TextReaders, (TextFacts, Option<Vec<u8>>)> for TextOwner {
             if enabled { let _ = collected_looks(w, source.readings) }
             return .None
         }
-        let facts = TextFacts { addr: pc, uses: text_uses_in(w, done.lifted.f, source.readings, source.slots) }
+        let facts = text_uses_in(w, done.lifted.f, source.readings, source.slots)
+        facts.addr = pc
         let saved: Option<Vec<u8>> = if enabled { .Some(save_input(w, source.readings, facts, [])) } else { .None }
         .Some((move facts, move saved))
     }
@@ -401,6 +454,7 @@ impl BodyInput<TextReaders, (TextFacts, Option<Vec<u8>>)> for TextOwner {
 priv fn find_text_uses(mut p: Prototypes, mut w: lift.World, mut cache: FactCache) needs { std.tasks.Tasks } {
     let source = TextReaders { readings: std.mem.replace(mut p.texts.readings, watch.Map.new()), slots: text_slots(w) }
     let addrs = [TextOwner { pc } for pc in w.finished.keys_view()]
+    let spans: Vec<(u64, u64)> = []
     if cache.enabled {
         watch.start(mut source.readings, w.room())
         watch.listen(mut source.readings, true)
@@ -409,12 +463,15 @@ priv fn find_text_uses(mut p: Prototypes, mut w: lift.World, mut cache: FactCach
         let some = addrs.view_of()[part * 1024..std.num.min((part + 1) * 1024, addrs.len())]
         let all: Vec<Option<(TextFacts, Option<Vec<u8>>)>> = input_batch(mut w, some, source, cache.enabled, cache.previous)
         for entry in move all {
-            if move entry is .Some((TextFacts { addr, uses }, saved)) {
+            if move entry is .Some((TextFacts { addr, uses, spans: accesses }, saved)) {
                 note_facts(mut cache, addr, move saved)
                 uses.for_each { at, use => p.text_uses.insert(at, (p.text_uses.get_cloned(at) ?? TextUse {}).join(use)) }
+                spans.append_move(move accesses)
             }
         }
     }
     if cache.enabled { watch.listen(mut source.readings, false) }
     p.texts.readings = move source.readings
+    // The prototypes already own the watch lanes, even when there are no spans.
+    p.text_spans.spans = merged_text_spans(move spans)
 }

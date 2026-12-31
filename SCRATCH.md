@@ -539,6 +539,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   A known wide-string reader keeps the address and can show a comment in the target's code units. Reads that go
   through initialized pointers, cross a terminator, or expose storage can rule out a replacement without proving
   any encoding. A guess at wide text for an otherwise untyped escaping address is marked as possible.
+  `decompile` and `fragments` can show a short suffix or the empty string beside its original address.
+  For writable data, `initial:` describes bytes in the file, not the value after a write. A long preview
+  shows both ends and the byte count before the zero, once per address in a function. A known access
+  that crosses that zero rules the preview out, even if the access starts earlier than the text.
 - An argument of one letter or none is a literal only if the callee reads a text there: a library function or a format says
   so, or a function of the file hands it to one of these, or gets a longer text in another call (`emit/texts`). That
   function must not do anything else with the address: no store, no return, no index, no loop over the bytes, no
