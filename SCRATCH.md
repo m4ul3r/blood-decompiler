@@ -1211,9 +1211,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   address of code, at least 16 in all, with the slots for NMI and HardFault filled and zero in 8, 9, 10 and 13,
   which ARM keeps for later. So the tables of ChibiOS and NuttX, which have a handler there, are not read. Slot 7
   can hold anything, as the checksum that tools for NXP processors write. `Image.vectors` has what the slots lead
-  to, without the one for a supervisor call: code sets registers for that on purpose. `Image.vector_tables` says
-  where the tables are. Nothing is declared from them. Text to read asks `World.is_vectored` where inference
-  decides: each place with the address is a slot, no other function has a `b` or `bl` there, nothing declares the
+  to, without the one for a supervisor call: code sets registers for that on purpose. Nothing is declared from
+  them. Text to read asks `World.is_vectored` where inference decides:
+  each place with the address is a slot, no other function has a `b` or `bl` there, nothing declares the
   function, it is not `main`, and no caller is known at that moment, whatever leads there (a call, a jump, code
   that runs into it, an address that code loads from the table). Then a register that the code only hands on is
   no parameter (`shown_parameters` is 0), so a call through a pointer passes nothing that nobody set, and the
@@ -1223,13 +1223,22 @@ proves correct behavior. For timing and peak memory, run one input per process.
   what the processor pushed, stays a parameter as for any other function. The first caller that turns up has the
   function analyzed again (`World.add_caller`); if that caller sets and uses nothing, fewer guessed parameters
   can remain than without the table, with the usual note. A unit never asks: it keeps every register that the
-  code hands on or leaves. Somebody who asks for single functions gets what the whole file has for them,
-  because `World.find_callers` adds the two kinds of callers that leave no mention of the address
-  (`unmentioned_ways`): the function before, if its graph runs into the handler, and each function that has an
-  address inside a vector table as a number (a word that it loads, or `movw` with `movt`) and goes somewhere
-  through a register. An address of the table that code adds up from a number outside of it is not found that
-  way. FreeRTOS compares the slots for SVC and PendSV with its handlers, so the address of those two is
-  elsewhere, too, and they stay as they were. The table adds no functions.
+  code hands on or leaves. Code gets to such a handler without a mention of its address: it runs into it from
+  the function before, or loads what the slot holds and goes there, and it can make the address of the slot in
+  any way (a word, `mov.w` with a displacement, `movw`, a word in other data). Only lifting a function shows
+  that. So if somebody asks for single functions and one of them may be such a handler (all of the above but
+  the caller), `World.find_callers` returns every other function of the file as a caller, and they are analyzed
+  as witnesses. The handler then has the parameters and the calls that the whole file has for it; types of
+  variables and of other functions can still differ, as for any function that is asked for alone. One case is
+  still different: a witness that something in the file calls takes the registers that it only hands on for
+  leftovers (`.Left` in `World.note_arguments`), although its callers are analyzed here, too. A handler that
+  does nothing but jump through a pointer then hands on fewer registers than in the whole file, with the usual
+  note, if the function that leads to it has a caller of its own. That costs
+  about what the whole file costs (betaflight for an STM32F405, 4185 functions: 0.64 s instead of 0.10 s; a
+  function that is no such handler takes 0.10 s as before). Nothing watches a run for single functions, so a
+  function that ends the program while it is analyzed ends such a query, too, where the whole file leaves it
+  out with a notice. FreeRTOS compares the slots for SVC and PendSV with its handlers, so the address of those
+  two is elsewhere, too, and they stay as they were. The table adds no functions.
 - AAPCS32 has all arguments without a name in one array, so `src/lift/calls/register_save` recognizes a variadic function
   by where that is and not by its prologue: the function saves the other registers right below the arguments
   on the stack, and takes the address of the first one. A structure that arrives in registers and on the
