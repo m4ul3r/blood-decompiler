@@ -1380,6 +1380,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   clobber. Keep the explicit word and any independent uses of the original join. If an incomplete
   receiver is already waiting to be analyzed again, recheck its tentative first argument once
   before treating the previous call as a source of that word.
+  A callback can leave the direct receiver's first slot unused too, if the receiver replaces
+  `x0` before every call and never reads it, even to make a copy.
+- On Darwin ARM64, `x8` can hold the address of a callback slot for authentication. If the
+  target load itself sets that address and the branch uses it, the call need not write a
+  structure there. A separate setup of the same address is different. A stack probe can also
+  leave an allocation size in `x8`. For reading, require a unique mapping from initializer
+  offsets to function starts, a read-only slot and the complete page walk before using its
+  special `x9` argument. This does not resolve other pointers or apply to `unit`.
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `src/lift/inference/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
@@ -1494,6 +1502,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   when the builder preserves the bytes and there is room for the terminator. An unrolled reader can
   also take a first group unconditionally, then take more groups according to a named argument.
   For reading, the count can explain why no group follows the first. It cannot erase an actual store.
+  A reader can also advance a saved copy of the entry stack pointer, checking a tag to stop
+  and taking extra words for some tags. In reading modes, that loop distinguishes the stack
+  list from a fixed object. Keep the registers actually used and every word supplied on the
+  stack. An escaped cursor or a fixed incoming load leaves the longer prefix possible.
   At the first call in a fresh frame, a linker-declared string with no conversions can agree with
   an untouched first stack word and a direct, unchanged format handoff. This says what the caller
   supplied, not that the bytes are immutable. A later call on a null-result edge can use the same
