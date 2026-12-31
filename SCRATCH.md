@@ -322,6 +322,9 @@ position is enough.
 The reader follows unchanged pointers across direct calls and returns. Compatible field
 observations can therefore give a wrapper and its callees one shared record. Passing the
 address of a member, indexing an array or finding overlapping scalar widths is not enough.
+When a pool advances its cursor by the requested size and returns the previous position,
+each allocation can have its own layout. A large request no longer supplies fields to a
+smaller one. A fixed-size constructor can still share a record with its readers.
 On ARM32, a logical parameter can span core registers and the stack or several VFP lanes;
 large structure results can use a hidden destination. Stripped projections are guesses.
 For Cortex-M code that switches to an external stack and restores the saved
@@ -403,9 +406,11 @@ tools/arm64_instructions.py > i.c && tools/roundtrip.py --arch arm64 --builds 'g
 tools/rebuild.py target/bloodcomp ROOT/usr/bin/xxd -o /tmp/xxd --root ROOT --run 'xxd /etc/hostname'   # ROOT has the libraries
 ```
 
-Every pull request gets the first of these (`.github/workflows/checks.yml`), without `lint`, which still has
-advice. They run on a machine of our own, in a sandbox that `ci/setup-runner.sh` installs. Never approve a
-workflow run for a fork without reading its changes: it would run on that machine.
+Pull requests run on GitHub-hosted Ubuntu machines (`.github/workflows/checks.yml`). The tested merge
+and its first parent build in parallel with tests and lint. A push to `main` caches the next base binary.
+Only the exact commit and CI image can reuse a binary; Blood can reuse compiler objects across revisions.
+The jobs use the same image from GHCR. A branch in this repository publishes it on the first run after
+`ci/Dockerfile` changes. Forks can use an existing image but cannot publish one.
 
 `roundtrip.py` tells "partial" (the output admits a gap) from "WRONG" (it looks complete and is
 not). Only the second kind is a bug to chase. A gap excuses nothing in the functions that are called: if the
@@ -469,6 +474,11 @@ that was not, a result that the source has is dropped that was not, a file fails
 long, fewer functions are clean, or more numbers became pointers than the other way round (the rule of
 `check_types.py`). `--json FILE` has everything about each function. `CLIMB_BASE`,
 `CLIMB_PROGRAMS`, `CLIMB_SOURCES` and `CLIMB_PYTHON` (one with pyelftools) say the same to `autoresearch.sh`.
+
+CI runs the built-in comparisons in four slices. For each `N` from 0 to 3, run
+`tools/climb.py NEW --base OLD --shard N 4 --json shard-N.json`. Each program stays on one machine
+for both binaries and any timing recheck. `tools/climb.py --merge-shards shard-*.json --metrics` needs
+all four reports and applies the same gates as a single run, not a separate threshold per slice.
 
 The loop:
 

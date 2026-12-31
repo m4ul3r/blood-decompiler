@@ -178,3 +178,141 @@ test "two arrays that share the bits of one size are one, also in one block, and
     let whole = l.f.node(l.f.calls[l.f.node(id).imm].args[0])
     assert whole.op == .And && l.f.is_const(whole.b, 0xfff0)
 }
+
+/// Push the incoming words in reverse order. Each push moves the next
+/// source down by four, so all displacements are identical.
+priv fn copied_caller(mut code: std.bytes.Bytes, count: u8, padding: bool) {
+    if padding { code.push_bytes(b"\x50\x50") }
+    let bytes = count * 4 + if padding { 8 } else { 0 }
+    for _ in 0..count { code.push_bytes(b"\xff\x74\x24"); code.push_byte(bytes) }
+    code.push_byte(0xe8)
+    code.push_u32_le((0x40 - code.len() - 4).to_u32())
+    code.push_bytes(b"\x83\xc4")
+    code.push_byte(bytes)
+    code.push_byte(0xc3)
+    while code.len() % 32 != 0 { code.push_byte(0x90) }
+}
+
+priv fn check_copies(caller: Lifted, count: u64) {
+    let f: view ir.Func = caller.f
+    assert f.calls.len() == 1 && f.calls[0].args.len() == count
+    for k in 0..count {
+        let arg = f.node(f.calls[0].args[k])
+        assert arg.op == .Input && arg.imm >= SLOTS.to_u64()
+        assert caller.slots[arg.imm - SLOTS.to_u64()].offset == (4 * (k + 1)).to_i64()
+    }
+}
+
+test "i386 copied stack words stay local across both IR selector orders" {
+    let code = std.bytes.Bytes.new()
+    copied_caller(mut code, 2, true)
+    copied_caller(mut code, 3, false)
+    code.push_bytes(b"\x8b\x44\x24\x04\xc3")
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for reverse in [false, true] {
+            let roots: Vec<u64> = if reverse { [0x1020, 0x1000] } else { [0x1000, 0x1020] }
+            let w = code_only(.I386, code.view_of(), [0x1000, 0x1020, 0x1040])?
+            for pc in roots {
+                w.learn([pc])
+                let .Some(fun) = w.image.function_at(pc) else { assert false; return }
+                let target = fun.to_owned()
+                w.finish_all([move target])
+                let .Some((caller, s)) = w.take_finished(pc) else { assert false; return }
+                let count: u64 = if pc == 0x1000 { 2 } else { 3 }
+                check_copies(caller, count)
+                assert s.params.len() == count
+            }
+            for mode in [OutputMode.Readable, .Unit] {
+                let grouped = code_only(.I386, code.view_of(), [0x1000, 0x1020, 0x1040], mode)?
+                grouped.learn(roots)
+                let targets = grouped.image.functions.clone()
+                grouped.finish_all(targets)
+                grouped.reconcile_copies()
+                assert grouped.signature(0x1040) is .Some(s) && s.params.len() == 2 && s.open
+                for pc in roots {
+                    let .Some((caller, _)) = grouped.take_finished(pc) else { assert false; return }
+                    check_copies(caller, if pc == 0x1000 { 2 } else { 3 })
+                }
+            }
+        }
+    }
+}
+
+test "i386 copied stack words extend only a witnessed leaf and preserve aggregate lane order" {
+    let code = std.bytes.Bytes.new()
+    copied_caller(mut code, 4, false)
+    copied_caller(mut code, 4, false)
+    code.push_bytes(b"\x8b\x44\x24\x0c\xc3")
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for witnessed in [false, true] {
+            let w = code_only(.I386, code.view_of(), [0x1000, 0x1020, 0x1040])?
+            w.learn(if witnessed { [0x1000, 0x1020, 0x1040] } else { [0x1040] })
+            w.reconcile_copies()
+            let count: u64 = if witnessed { 4 } else { 3 }
+            assert w.signature(0x1040) is .Some(s) && s.params.len() == count && !s.open
+            if witnessed {
+                let .Some((caller, _)) = w.take_finished(0x1000) else { assert false; return }
+                check_copies(caller, 4)
+            }
+        }
+    }
+}
+
+test "i386 copied stack words preserve a second input behind a literal" {
+    // Save ebx; push [esp+12]; push 1; call leaf; add esp,8; pop ebx; ret.
+    // The leaf uses neither word.
+    let code = b"\x53\xff\x74\x24\x0c\x6a\x01\xe8\x05\x00\x00\x00\x83\xc4\x08\x5b\xc3\x31\xc0\xc3"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w = code_only(.I386, code, [0x1000, 0x1011])?
+        w.learn([0x1000])
+        w.reconcile_copies()
+        let .Some((caller, s)) = w.take_finished(0x1000) else { assert false; return }
+        assert s.params.len() == 2 && w.signature(0x1011) is .Some(leaf) && leaf.params.len() == 2
+        let f: view ir.Func = caller.f
+        assert f.calls.len() == 1 && f.calls[0].args.len() == 2
+        assert f.is_const(f.calls[0].args[0], 1)
+        let second = f.node(f.calls[0].args[1])
+        assert second.op == .Input && caller.slots[second.imm - SLOTS.to_u64()].offset == 8
+    }
+}
+
+test "i386 copied stack words for an outer call do not belong to the inner call" {
+    // push y; push x; call inner; add esp,4; push eax; call outer; add esp,8; ret
+    let code = b"\xff\x74\x24\x08\xff\x74\x24\x08\xe8\x0d\x00\x00\x00\x83\xc4\x04\x50\xe8\x09\x00\x00\x00\x83\xc4\x08\xc3\x8b\x44\x24\x04\xc3\x8b\x44\x24\x08\xc3"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w = code_only(.I386, code, [0x1000, 0x101a, 0x101f])?
+        w.learn([0x1000])
+        w.reconcile_copies()
+        let .Some((caller, _)) = w.take_finished(0x1000) else { assert false; return }
+        assert caller.f.calls.len() == 2 && caller.f.calls[0].args.len() == 1 && caller.f.calls[1].args.len() == 2
+        assert w.signature(0x101a) is .Some(s) && s.params.len() == 1
+    }
+}
+
+test "i386 copied stack words reach a separately compiled last-word consumer through a wrapper" {
+    // gcc -m32 -O2 -fcf-protection=none -fno-pic -c, separate translation unit:
+    // int scalar(int a,int b){return b;} int lanes(int a,int b,int c,int d){return d;}
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (count, consumer) in [(2u8, b"\x8b\x44\x24\x08\xc3"), (4u8, b"\x8b\x44\x24\x10\xc3")] {
+            let code = std.bytes.Bytes.new()
+            copied_caller(mut code, count, false)
+            copied_caller(mut code, count, false)
+            code.push_bytes(consumer)
+            // Route the first call through the second wrapper instead of directly to the consumer.
+            let bytes = code.into_vec()
+            bytes[count.to_u64() * 4 + 1] -= 32
+            let w = code_only(.I386, bytes, [0x1000, 0x1020, 0x1040])?
+            w.learn([0x1000, 0x1020, 0x1040])
+            w.reconcile_copies()
+            for pc in [0x1000u64, 0x1020] {
+                let .Some((caller, s)) = w.take_finished(pc) else { assert false; return }
+                assert s.params.len() == count.to_u64()
+                check_copies(caller, count.to_u64())
+            }
+            let .Some((leaf, _)) = w.take_finished(0x1040) else { assert false; return }
+            let .Return { value, .. } = leaf.f.blocks[leaf.f.blocks.len() - 1].end else { assert false; return }
+            let input = leaf.f.node(value)
+            assert input.op == .Input && leaf.slots[input.imm - SLOTS.to_u64()].offset == count.to_i64() * 4
+        }
+    }
+}
