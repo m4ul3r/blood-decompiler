@@ -8,6 +8,9 @@ priv const MOST_ON_STACK: u64 = 512
 @derive(bind.Pack)
 pub struct Finished {
     pub lifted: Lifted
+    /// The compact IR on a deferred cache hit. Only the metadata is in
+    /// `lifted` until the enclosing Bodies table supplies the graph.
+    priv encoded: Vec<u8> = []
     pub signature: abi.Signature
     pub basis: Basis
     /// Incoming precision at the time of the lift, also checked when
@@ -125,6 +128,8 @@ priv fn Note.about(n: Note) -> Option<u64> {
 @derive(bind.Pack)
 priv struct Finding {
     done: Finished
+    direct: Vec<u64>
+    print: Option<watch.BodyPrint>
     returns: bool
     /// It leaves nothing that could be the second word of a result.
     is_single: bool
@@ -189,7 +194,7 @@ priv fn World.shows_unwanted(w: World, addr: u64) -> bool {
     for k in 0..callers.len() {
         let from = callers[k]
         if from == addr { continue }
-        let .Some(last) = w.finished.get_view(from) else { return false }
+        let .Some(last) = w.metadata(from) else { return false }
         let .Some(at) = w.scheduler.finished_at.get_cloned(from) else { return false }
         if at < told || last.hands_on.numbers.contains(addr) { return false }
     }
@@ -236,7 +241,7 @@ priv fn handed_results(f: ir.Func) -> HandedResults {
 
 /// Whether another analysis of the function at `addr` would come out like the last one.
 priv fn World.is_current(w: World, addr: u64) -> bool {
-    let .Some(last) = w.finished.get_view(addr) else { return false }
+    let .Some(last) = w.metadata(addr) else { return false }
     if last.singles != supplied_singles(w, addr) || last.basis != w.basis(addr, w.doubtful.contains(addr)) || w.is_misled(last.lifted) { return false }
     let .Some(at) = w.scheduler.finished_at.get_cloned(addr) else { return false }
     !w.scheduler.changed_since(last.lifted, at)
@@ -484,7 +489,7 @@ priv fn World.supply_pairs(w: World, sources: Vec<u64>) -> bool {
 /// call can leave r1 behind beside a new r0; that is not evidence for the caller.
 priv fn World.widen_pairs(mut w: World) -> bool {
     let work: Vec<u64> = []
-    w.finished.for_each { addr, last => if last.pair_offer is .Own { work.push(addr) } }
+    w.finished.items.for_each { addr, last => if last.pair_offer is .Own { work.push(addr) } }
     if work.is_empty() { return false }
     while (try work.pop()).ok() is .Some(addr) {
         if w.pairs.contains(addr) { continue }
@@ -497,7 +502,7 @@ priv fn World.widen_pairs(mut w: World) -> bool {
         w.scheduler.touch(addr)
         let .Some(callers) = w.direct_callers(addr) else { continue }
         for caller in callers.view_of() {
-            let .Some(last) = w.finished.get_view(caller) else { continue }
+            let .Some(last) = w.metadata(caller) else { continue }
             let .Needs(sources) = last.pair_offer else { continue }
             if sources.contains(addr) && w.supply_pairs(sources) { work.push(caller) }
         }
@@ -536,9 +541,13 @@ pub fn World.finish_indexed(mut w: World, functions: Vec<elf.Function>, lift_run
 
 /// `at` is always from before the whole batch. The relative order of changes
 /// matters to the scheduler, not to those who only inspect a finished body.
-priv fn remember_finished(mut w: World, addr: u64, at: u64, move done: Finished) {
+priv fn remember_finished(mut w: World, addr: u64, at: u64, move done: Finished, print: Option<watch.BodyPrint> = .None) {
     w.scheduler.finished_at.insert(addr, at)
-    w.finished.insert(addr, move done)
+    if !done.encoded.is_empty() {
+        assert print.is_some()
+        w.finished.deferred += 1
+    }
+    w.finished.items.insert_body(addr, move done, print)
 }
 
 /// Validate everything on entry and after learning new callees. Otherwise `previous` holds
@@ -555,7 +564,7 @@ priv fn open_lifts(w: World, functions: [elf.Function], lift_runtime: bool, prev
             if !previous.is_empty() { i += 1 }
             if w.is_current(addr) { continue }
         } else {
-            let .Some(last) = w.finished.get_view(addr) else { continue }
+            let .Some(last) = w.metadata(addr) else { continue }
             if !w.scheduler.changed_since(last.lifted, checked_at) { continue }
         }
         if !w.failed.contains(addr) && (lift_runtime || !w.image.soft_floats.contains(addr)) { open.push(k) }
@@ -571,6 +580,7 @@ priv fn World.finish_calls(mut w: World, functions: Vec<elf.Function>, lift_runt
         if rest.len() == 0 {
             for k in open {
                 let addr = functions[k].addr
+                w.materialize(addr)
                 let .Some(last) = w.finished.remove(addr) else { continue }
                 last.lifted.problems.push(diagnostic.at(.IncompleteAnalysis, addr, "what this and the functions that it calls show about each other did not settle, so arguments of a call can be missing"))
                 w.finished.insert(addr, last)
@@ -630,6 +640,7 @@ pub fn World.finish_all(mut w: World, functions: Vec<elf.Function>) needs { std.
 
 /// The function at `addr` as its last analysis left it, and its signature.
 pub fn World.take_finished(mut w: World, addr: u64) -> Option<(Lifted, abi.Signature)> {
+    if w.finished.deferred != 0 { w.materialize(addr) }
     let Finished { lifted, signature, .. } = move w.finished.consume(addr)?
     note_callback_arity(w, lifted.f, mut lifted.problems)
     .Some((lifted, signature))
@@ -651,7 +662,7 @@ priv fn hungry() -> u64 {
 }
 
 /// Analyzes the function at `addr` with what is known so far.
-pub fn World.study(w: World, addr: u64) -> Report {
+pub fn World.study(w: World, addr: u64, cache_body: bool = false) -> Report {
     if w.provoked is .Some((at, how)) && at == addr && how != "print" { fail_on_purpose(how) }
     let jumps = w.jumps.get_cloned(addr) ?? Jumps.new()
     let f = if w.image.function_at(addr) is .Some(known) { known.to_owned() } else { elf.Function { name: "", addr, size: 0, is_part: false } }
@@ -685,16 +696,17 @@ pub fn World.study(w: World, addr: u64) -> Report {
     w.note_written(done.lifted.f, mut notes)
     let takes_flags = takes_flags(done.lifted.f)
     done.lifted.f.compact()
-    Report { addr, jumps, is_witness: w.scheduler.witnesses.contains(addr), outcome: .Done(Finding { done, returns, is_single, second, leftover, is_starved, is_starved_of_numbers, takes_flags, demand: w.demand(addr), notes }) }
+    // The direct list belongs to the survey, not to the finished body. Once
+    // separated, the body that apply publishes no longer needs to change.
+    let direct = std.mem.take(mut done.lifted.survey.callees)
+    let print = if cache_body { Option.Some(watch.body_print(done)) } else { Option<watch.BodyPrint>.None }
+    Report { addr, jumps, is_witness: w.scheduler.witnesses.contains(addr), outcome: .Done(Finding { done, direct, print, returns, is_single, second, leftover, is_starved, is_starved_of_numbers, takes_flags, demand: w.demand(addr), notes }) }
 }
 
 /// Adds what the analysis of the function at `addr` showed, and marks the functions that this changes
 /// something for.
 pub fn World.apply(mut w: World, addr: u64, move found: Finding, at: u64) {
-    let Finding { done, returns, is_single, second, leftover, is_starved, is_starved_of_numbers, takes_flags, demand, notes } = move found
-    // Only the world needs the direct callee list. Keep this lift's register
-    // observations with its body, just as a final relift does.
-    let direct = std.mem.take(mut done.lifted.survey.callees)
+    let Finding { done, direct, print, returns, is_single, second, leftover, is_starved, is_starved_of_numbers, takes_flags, demand, notes } = move found
     w.surveys.insert(addr, Survey { callees: direct, ..done.lifted.survey })
     let lifted: view Lifted = done.lifted
     for to in lifted.callees { if w.has_a_say(addr, to) { w.add_caller(to, addr) } }
@@ -735,7 +747,7 @@ pub fn World.apply(mut w: World, addr: u64, move found: Finding, at: u64) {
     if w.scheduler.witnesses.contains(addr) && !w.scheduler.partial.contains(addr) { for to in lifted.callees { if to != addr && w.is_partial(to) { w.scheduler.partial.insert(addr); changed = true; break } } }
     if !(w.found.get_view(addr) is .Some(old) && old == done.signature) { changed = true }
     if !(w.kept.get_view(addr) is .Some(old) && old == lifted.kept) { changed = true }
-    if !(w.finished.get_view(addr) is .Some(old) && old.reads_first == done.reads_first && old.needs_number == done.needs_number) { changed = true }
+    if !(w.metadata(addr) is .Some(old) && old.reads_first == done.reads_first && old.needs_number == done.needs_number) { changed = true }
     w.found.insert(addr, done.signature.clone())
     w.kept.insert(addr, lifted.kept.clone())
     // What an earlier analysis said about the results that it returns does not hold any more.
@@ -758,7 +770,7 @@ pub fn World.apply(mut w: World, addr: u64, move found: Finding, at: u64) {
     // that only turned up while this one was lifted.
     if w.demand(addr) != demand || supplied_singles(w, addr) != done.singles || w.is_misled(lifted) || w.scheduler.changed_since(lifted, at) { w.mark_stale(addr) }
     let callees = lifted.callees.clone()
-    remember_finished(mut w, addr, at, move done)
+    remember_finished(mut w, addr, at, move done, print)
     for to in callees { if w.shows_unwanted(to) { w.unwanted.insert(to); w.mark_stale(to) } }
     if changed { w.tell_callers(addr) }
 }
@@ -1055,7 +1067,7 @@ priv fn World.is_given_number(w: World, f: ir.Func, call: ir.Call, value: u32, i
     for k in 0..w.numbers_taken(call) { if f.resolve(call.floats[k]) == value { return true } }
     if !is_local || call.floats.is_empty() || f.resolve(call.floats[0]) != value { return false }
     let .Direct(to) = call.callee else { return false }
-    let .Some(last) = w.finished.get_view(to) else { return false }
+    let .Some(last) = w.metadata(to) else { return false }
     let n = f.nodes[f.bare(value)]
     last.needs_number && !(last.reads_first && n.op == .CallExtra && call.args.len() > 0 && f.bare(call.args[0]) == f.resolve(f.calls[n.call_index()].node))
 }
@@ -1091,8 +1103,8 @@ priv fn World.about_import(w: World, note: Note) -> Option<Note> {
 /// Whoever uses the word that the function at `addr` returns also uses what others have returned to it for that. One that has
 /// made a number has returned that instead.
 priv fn World.pass_use(mut w: World, addr: u64, is_sure: bool) {
-    let others: Vec<u64> = if w.finished.get_view(addr) is .Some(last) { last.hands_on.words.clone() } else { [] }
-    for other in others { if !(w.finished.get_view(other) is .Some(last) && last.hands_on.has_own_number) { w.heed(addr, .Used { to: other, is_real: true, is_sure }) } }
+    let others: Vec<u64> = if w.metadata(addr) is .Some(last) { last.hands_on.words.clone() } else { [] }
+    for other in others { if !(w.metadata(other) is .Some(last) && last.hands_on.has_own_number) { w.heed(addr, .Used { to: other, is_real: true, is_sure }) } }
 }
 
 /// Takes note of what one function shows about another, and has the other one analyzed again if that
@@ -1134,7 +1146,7 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
             if !is_number || w.image.function_at(to) is .None || (w.float_results.get_cloned(to) ?? .Void).bits() >= kind.bits() { return }
             w.float_results.insert(to, kind)
             // It has to say the same about those that it got numbers from.
-            let is_passed_on = w.finished.get_view(to) is .Some(last) && last.hands_on.numbers.len() > 0
+            let is_passed_on = w.metadata(to) is .Some(last) && last.hands_on.numbers.len() > 0
             if is_passed_on || (w.own_signature(to) is .Some(s) && (s.number_count() == 0 || (kind == .Double && (s.result == .Float || s.real == .Float)))) { w.mark_stale(to) }
         }
         .Pair { to, is_real } => {
@@ -1185,7 +1197,7 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
         .Words { to, count } => {
             if count <= (w.words.get_cloned(to) ?? 0) { return }
             w.words.insert(to, count)
-            if w.hands_over.contains(to) || (w.finished.get_view(to) is .Some(last) && last.lifted.is_addressed) { w.mark_stale(to) }
+            if w.hands_over.contains(to) || (w.metadata(to) is .Some(last) && last.lifted.is_addressed) { w.mark_stale(to) }
         }
         .CalledWith { to, count } => {
             if count == 0 { if !w.wordless.insert(to) || !(w.convention.style == .Cdecl || w.called_with.contains(to)) { return } }
@@ -1198,7 +1210,7 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
         .Given { to, count } => {
             if count <= (w.given.get_cloned(to) ?? 0) { return }
             w.given.insert(to, count)
-            if w.starved.contains(to) || (count > 1 && w.finished.get_view(to) is .Some(last) && !last.signature.pair && w.changes_part(last.lifted.f)) { w.mark_stale(to) }
+            if w.starved.contains(to) || (w.mode.is_exact() && count > 1 && w.finished.get_view(to) is .Some(last) && !last.signature.pair && w.changes_part(last.lifted.f)) { w.mark_stale(to) }
         }
         .Handed { to, registers } => {
             let known = w.handed.get_cloned(to) ?? 0
@@ -1242,7 +1254,7 @@ priv fn World.heed(mut w: World, from: u64, note: Note) {
         .OpenSecond { to, is_returned } => { let _ = w.open_seconds.insert((to, from, is_returned)) }
         .Flags { to, passed } => w.heed_flags(to, passed)
         .Written(slot) => if w.written.insert(slot) {
-            for addr in w.finished.keys() { if w.finished.get_view(addr) is .Some(last) && last.lifted.relied_on.contains(slot) { w.mark_stale(addr) } }
+            for addr in w.finished.keys() { if w.metadata(addr) is .Some(last) && last.lifted.relied_on.contains(slot) { w.mark_stale(addr) } }
         }
     }
 }
@@ -1357,7 +1369,7 @@ priv fn World.is_used_here(w: World, f: ir.Func, users: Vec<Vec<u32>>, returned:
 /// into another register for one that nobody knows, this one is meant, too.
 priv fn World.lies_there(w: World, f: ir.Func, call: ir.Call, id: u32) -> bool {
     let to = if call.callee is .Direct(at) { Option.Some(w.stands_for(at)) } else { Option<u64>.None }
-    if to is .Some(at) && w.finished.get_view(at) is .Some(last) { if last.reads_first { return false } }
+    if to is .Some(at) && w.metadata(at) is .Some(last) { if last.reads_first { return false } }
         else if call.written > 0 || (to is .Some(at) && w.signature(at) is .Some(_)) { return false }
     if w.convention.int_index(w.convention.result.to_u64()) != .Some(0) || call.args.is_empty() || f.resolve(call.args[0]) != id { return false }
     for k in 1..call.args.len() { if f.resolve(call.args[k]) == id { return false } }
@@ -1378,7 +1390,7 @@ priv fn World.reads_first(w: World, f: ir.Func) -> bool {
 }
 
 /// Whether the function at `addr` is known to do nothing with what is in the first register for words.
-pub fn World.ignores_first(w: World, addr: u64) -> bool { w.finished.get_view(addr) is .Some(last) && !last.reads_first }
+pub fn World.ignores_first(w: World, addr: u64) -> bool { w.metadata(addr) is .Some(last) && !last.reads_first }
 
 /// Whether the function does something with what it gets in the first register for numbers, whichever way it takes. A caller
 /// leaves out what is only read on another way than its own. Handing it on counts if a known prototype asks for it.
@@ -2131,7 +2143,7 @@ priv fn World.forwards_place(w: World, to: u64, entry: u64) -> bool {
     let work: Vec<u64> = [to]
     while (try work.pop()).ok() is .Some(at) {
         if !seen.insert(at) { continue }
-        let .Some(last) = w.finished.get_view(at) else { continue }
+        let .Some(last) = w.metadata(at) else { continue }
         for next in last.place_callees {
             if next == entry { return true }
             work.push(next)
@@ -2363,9 +2375,11 @@ priv fn World.may_end(w: World, to: u64) -> bool {
         if seen.len() > 64 || cfg.never_returns(w.image, w.stops, at) { return true }
         if w.image.extern_at(w.image.target_of(at)) is .Some(_) { continue }
         let .Some(s) = w.surveys.get_view(at) else { return true }
-        if w.finished.get_view(at) is .Some(done) {
-            let reachable = done.lifted.f.reachable()
-            for b in 0..done.lifted.f.blocks.len() { if reachable[b] && done.lifted.f.blocks[b].end is .Stop { return true } }
+        if w.metadata(at) is .Some(done) {
+            let scratch = Option<ir.Func>.None
+            let f = w.code(done, mut scratch)
+            let reachable = f.reachable()
+            for b in 0..f.blocks.len() { if reachable[b] && f.blocks[b].end is .Stop { return true } }
         }
         for next in s.callees { work.push(next) }
     }
@@ -2375,16 +2389,18 @@ priv fn World.may_end(w: World, to: u64) -> bool {
 /// Whether the code of the function at `to` shows that a call of it comes back, whatever it is given: it and all that it
 /// calls were lifted as a whole, go nowhere that nobody knows, and only call functions of other files that C describes.
 pub fn World.comes_back(w: World, to: u64) -> bool {
-    if w.may_end(to) || !(w.finished.get_view(to) is .Some(first) && w.returns(first.lifted)) { return false }
+    if w.may_end(to) || !(w.metadata(to) is .Some(first) && w.with_code(first, { f => w.returns_in(first.lifted, f) })) { return false }
     let seen: Set<u64> = Set.new()
     let work: Vec<u64> = [to]
     while (try work.pop()).ok() is .Some(at) {
         if !seen.insert(at) { continue }
         if w.image.extern_at(at) is .Some(e) { if w.import_signature(e.name).is_some() { continue }; return false }
-        let .Some(done) = w.finished.get_view(at) else { return false }
+        let .Some(done) = w.metadata(at) else { return false }
         if done.lifted.is_open || done.lifted.switches_stack { return false }
-        for b in done.lifted.f.blocks { if b.end is .Unknown(_) { return false } }
-        for c in done.lifted.f.calls {
+        let scratch = Option<ir.Func>.None
+        let f = w.code(done, mut scratch)
+        for b in f.blocks { if b.end is .Unknown(_) { return false } }
+        for c in f.calls {
             match c.callee { .Direct(next) => work.push(w.image.target_of(next)), .Pointer(_) => return false, .Helper(_) => () }
         }
     }
@@ -2418,15 +2434,17 @@ pub fn World.dead_returns(w: World, f: ir.Func) -> Map<u64, u64> {
 /// Whether the function can come back to its caller. It never does if every way through its code ends: in a call of
 /// something that never returns, in a jump to one, in an instruction that stops, or in a loop without a way out. A jump
 /// that nobody could follow may lead back, and so may code that was not lifted.
-pub fn World.returns(w: World, lifted: Lifted) -> bool {
+pub fn World.returns(w: World, lifted: Lifted) -> bool { w.returns_in(lifted, lifted.f) }
+
+priv fn World.returns_in(w: World, lifted: Lifted, f: ir.Func) -> bool {
     if lifted.is_open || lifted.returns_inside { return true }
     if lifted.switches_stack { return false }
-    let reachable = lifted.f.reachable()
-    for b in 0..lifted.f.blocks.len() {
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
         if reachable[b] {
-            match lifted.f.blocks[b].end {
+            match f.blocks[b].end {
                 .Unknown(_) => return true
-                .Return => if w.ends_elsewhere(lifted.f, b) is .None { return true }
+                .Return => if w.ends_elsewhere(f, b) is .None { return true }
                 _ => ()
             }
         }
@@ -2525,12 +2543,13 @@ pub fn World.whole_inputs(w: World, f: ir.Func, widths: Map<u64, u8>, is_open: b
 /// Whether the function at `to` has a list and takes an argument on the stack from it, whichever way it goes. A call that passes
 /// none there has lost one.
 pub fn World.surely_reads_stack(w: World, to: u64) -> bool {
-    let .Some(last) = w.finished.get_view(to) else { return false }
+    let .Some(last) = w.metadata(to) else { return false }
     let c = w.convention
     let .Some(v) = last.lifted.variadic else { return false }
     if v.area == NOWHERE || c.vector_count.is_none() { return false }
     let from = c.stack_start + (v.on_stack * c.bytes()).to_i64()
-    let f: view ir.Func = last.lifted.f
+    let scratch = Option<ir.Func>.None
+    let f = w.code(last, mut scratch)
     let live = f.live()
     let at: u32 = 0
     for _ in 0..f.blocks.len() {
