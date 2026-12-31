@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Writes abi/syscalls.blood: the name of each Linux system call and how many arguments it takes.
+"""Writes src/abi/syscalls.blood: the name of each Linux system call and how many arguments it takes.
 
-usage: syscalls.py KERNEL_HEADERS > abi/syscalls.blood
+usage: syscalls.py KERNEL_HEADERS > src/abi/syscalls.blood
 
 KERNEL_HEADERS is a directory such as /usr/src/linux-headers-6.8.0-155. This also needs the headers of the
 cross compiler for 32-bit ARM, and those of the C library for i386.

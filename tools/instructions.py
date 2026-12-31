@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes a C file with one function for every vector instruction in x86/tables.blood.
+"""Writes a C file with one function for every vector instruction in src/arch/x86/tables.blood.
 
 usage: instructions.py [--integer [--undefined]] [NAME...] > /tmp/instructions.c
 
@@ -18,7 +18,7 @@ import os
 import re
 import sys
 
-TABLES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "x86", "tables.blood")
+TABLES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "arch", "x86", "tables.blood")
 POINTERS = {1: "byte ptr", 2: "word ptr", 4: "dword ptr", 8: "qword ptr", 16: "xmmword ptr", 32: "ymmword ptr"}
 # These need instructions or privileges that most processors do not have, or do something else entirely.
 # A name that ends with `*` is one of FMA4, which only some old ones have.

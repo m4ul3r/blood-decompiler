@@ -217,8 +217,10 @@ double around(double a) {
                     done = subprocess.run([sys.executable, roundtrip.__file__, "--tool-is-source", "--builds", "gcc -O1,gcc -O1 -march=znver3", "--trials", "2", folder, path],
                                           capture_output=True, text=True)
                     self.assertEqual((done.returncode, expected in done.stderr), (1 if expected else 0, True), done.stderr)
-        for path in (Path(roundtrip.__file__).parent.parent / "tests").glob("*.c"):
-            self.assertEqual(roundtrip.dead_lines(str(path), "x86-64", []), [])
+        fixtures = Path(roundtrip.__file__).parent.parent / "tests" / "fixtures"
+        for path in fixtures.iterdir():
+            if path.suffix == ".c":
+                self.assertEqual(roundtrip.dead_lines(str(path), "x86-64", []), [])
 
     def test_a_long_is_as_wide_as_an_address(self):
         source = """//@ long sums long ulong* i64

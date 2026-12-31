@@ -1063,7 +1063,7 @@ class Twin:
         for line in listed.splitlines():
             word = line.split()
             if len(word) == 8 and word[3] in ("FUNC", "OBJECT", "TLS", "NOTYPE") and word[6].isdigit() and word[7][0] != "$":
-                # The name as `identifier` in lift/world.blood makes it.
+                # The name as `identifier` in src/lift/world.blood makes it.
                 name = re.sub(r"^[0-9]|[^0-9A-Za-z_]", "_", word[7].split("@")[0])
                 self.places[name].add((int(word[1], 16), word[3] == "TLS"))
 
