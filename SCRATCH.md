@@ -112,6 +112,8 @@ private graph reads can inflate the same bytes more than once. Uncompressed memb
 `row checks` counts functions checked together and individual proof pages fetched when a group could not
 be reused. The same page can be requested in two print batches. `body-only inputs` counts individual
 observations proved by body identity and their direct arguments without replaying a table log.
+`pointer votes` counts what functions with unchanged inputs showed about pointers before: the votes that
+a solver had to read again, and those that stayed packed. What a call passes is always read and is in neither.
 `propagation` counts components reused and computed, not functions or time saved. A pointer component
 has transfers and evidence for a number, access extent or pointer. A record component includes all
 candidate relations, even rejected ones, or an independent declaration or caller-witnessed object.
@@ -237,6 +239,8 @@ even if they were not functions before: a new split part can change its callers 
 Each wave sees a single snapshot, even when the results are applied one by one. Changing when a function
 ran does not change what another function reads from its finished body. Maps record the lookups a task
 makes, including missing entries (`src/watch/`).
+Where many tasks look at a large value, each is told its hash, which the map keeps until the value changes
+(`watch.Map.for_large`): signatures, surveys, kept registers and debug records.
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
 undo. Results still take effect in order. An unchanged survey or an already registered edge need not be
@@ -272,6 +276,8 @@ edge need not invalidate a worklist that never used it. Otherwise the current tr
 parts of the graph can be checked separately. Fields stay with their bases and displaced words of one
 stack stay together. The order of conflicting evidence matters: removing a number can change the order
 in which pointers from a different group are considered. Caller agreement is always checked again.
+So a body's votes are saved in two parts. Only what callers pass is read every time. The rest stays packed
+while the whole answer holds, and comes back in the order in which the body showed it once a solver runs.
 Inside a large group, compare incoming transfers and the votes left after removing numbers. A lost
 edge changes its former recipient. Follow changes to their consumers, then replay their current
 sources too: a pointer can reach a result before a later structure vote shuts off that path. A
@@ -1813,6 +1819,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that is another variable, there is no note.
 - A project refresh still reads and authenticates the eligible study packs, even those it never
   decompresses. Each refresh reconstructs the current world and checks ordered results and local inputs.
+  It reads what every call passes, and each study's report in full.
   A forward refresh still opens the three answer sections. On a miss it can need a whole component
   history, even for a local edit. Changed record or width
   contributions can require rejoining the observations. Numeric and extent propagation can still span
