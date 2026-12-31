@@ -570,6 +570,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   A known wide-string reader keeps the address and can show a comment in the target's code units. Reads that go
   through initialized pointers, cross a terminator, or expose storage can rule out a replacement without proving
   any encoding. A guess at wide text for an otherwise untyped escaping address is marked as possible.
+  `decompile` and `fragments` can show a short suffix or the empty string beside its original address.
+  For writable data, `initial:` describes bytes in the file, not the value after a write. A long preview
+  shows both ends and the byte count before the zero, once per address in a function. A known access
+  that crosses that zero rules the preview out, even if the access starts earlier than the text.
 - An argument of one letter or none is a literal only if the callee reads a text there: a library function or a format says
   so, or a function of the file hands it to one of these, or gets a longer text in another call (`emit/texts`). That
   function must not do anything else with the address: no store, no return, no index, no loop over the bytes, no
@@ -880,6 +884,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Outgoing.fresh`). One call that finds nothing at all, also not in the words behind the first one, shows that there are none (`World.wordless`): `_errno` is often called
   between the arguments of another function. What a call only seems to take that way must not count as a use of the place
   (`Lifter.touched`), or the call that it is for loses it.
+- For a fixed i386 library call, `decompile` shows the arguments directly when only the call can see the pushed words.
+  Reads that supplied them keep their original order. A live spill, an address passed on to another reader or a partial
+  access can keep the stack assignments in the listing. `fragments` and `unit` keep the original memory operations.
 - On i386, a word on the stack without a value is padding of a structure if one with a value comes behind it for the same call
   (`Lifter.is_unset_part`). A register that is only pushed to move the stack pointer has no value either: `only_room` has those. A word that
   is not even written still ends the arguments. At `-O0`, a variable that nothing reads can lie behind such a hole, and would become one.
