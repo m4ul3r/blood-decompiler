@@ -1270,6 +1270,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   goes there as well (`call_can_move` in `emit/plan`). But C may read the rest of the expression before or after the
   call, so nothing else in there can be memory that the call can change. That goes for the calls in its arguments as well, which
   move along with it (`passes_loads`).
+- In `decompile` and `fragments`, a call that supplies one argument on just one path can stay in that arm of `?:`.
+  A second use, a change of argument width or another argument that can read memory keeps the assignments separate.
 - With few cases, or numbers far apart, a compiler turns a `switch` into tests: `==`, `<` to halve what is left, and
   bits of a mask for cases with the same code. `ir/switches` does not know these forms. It follows numbers through all
   tests of one value and sees where they come out, each number next to a constant and one between any two of them. What
