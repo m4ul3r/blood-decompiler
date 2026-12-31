@@ -125,9 +125,9 @@ proof gets no credit in this line.
 `propagation inputs` counts transfer producers, record contributors and width owners whose
 contributions were covered by a matching proof or needed inspection. The local reads that authorize
 a contribution still have to match. An owner can contribute to several passes.
-`propagation pages` counts the private solution pages kept, written or removed. The byte counts are
-stored payload lengths, not filesystem traffic or total index size. Restoring a previous analysis
-uses neither of these paths.
+`propagation reads` counts the saved solution pages opened or skipped during forward analysis.
+`propagation pages` counts those kept, written or removed. Both report stored payload lengths, not
+filesystem traffic or total index size. Restoring a previous analysis uses neither path.
 `reports` counts accepted findings, including retries. Even an unchanged caller contract can supply
 new local evidence. The last four counts are surveys, bodies, reverse edges and caller contributions
 that did not need replacing or registering again.
@@ -293,9 +293,14 @@ A change to one body need not rebuild the evidence for all the others. Consecuti
 the same ordered transfers keep their pointer delivery lists. A removed producer still counts against
 its old recipients. An unchanged sequence of record or width observations can skip joining the
 observations again. Allocation sizes, declarations and parameter exclusions still apply to the result.
-Each solution is kept in pages. A short insertion can move a page boundary without forcing the rest
-of the solution to be rewritten. Only an exact byte match keeps a page; a shorter answer also removes
-any old tail. The pages and the answers they support are published together.
+Each solution starts with its checked answer. On a miss, the solver can ask for the component
+history bound to that answer. Large pointer delivery lists have their own slots, so even then a
+matching range of producers can keep its pages without opening them. A changed range needs the
+old recipients as well as the new ones. An untouched range inherits its manifest checksums; a
+page that was read needs an exact byte match to survive. Short insertions can move a page boundary
+without forcing a rewrite of the tail. Unused slots and surplus pages go away in the same transaction
+that publishes the new answers. `status` and restoration check every saved row. A damaged skipped
+page can survive a forward edit until a check or an edit that needs it.
 Demands on fixed text storage have their own proof, because they also depend on the current readers after those
 observations have been combined. A retained caller can need new text demands even when its own bytes are unchanged.
 A patch runs discovery on the patched image. The analysis watches the file pages it reads, including reads outside
@@ -1783,7 +1788,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that is another variable, there is no note.
 - A project refresh still reads and authenticates the eligible study packs, even those it never
   decompresses. Each refresh reconstructs the current world and checks ordered results and local inputs.
-  A forward refresh still opens and verifies the saved solution pages. Changed record or width
+  A forward refresh still opens the three answer sections. On a miss it can need a whole component
+  history, even for a local edit. Changed record or width
   contributions can require rejoining the observations. Numeric and extent propagation can still span
   a whole changed group. A broad fanout, a converging cycle, a width group that changed
   members or an oversized proof can cost a fresh solve. So can stack displacements too large to bound

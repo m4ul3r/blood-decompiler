@@ -174,32 +174,53 @@ priv fn Deliveries.finish(mut d: Deliveries, mut c: Cone, parts: PortParts, old:
     d.flush()
 }
 
-/// The delivery log starts with one key and one pair of byte streams per
-/// window. Compare Up edges in producer order: projecting it onto any one
-/// source gives exactly its outgoing list in Links.up. Back, which replaces
-/// rather than appends an edge, must still use the current resolved map.
-priv fn Deliveries.keys(mut d: Deliveries, old: [u8]) -> Vec<lift.Fingerprint> {
-    let .Some(saved) = d.reader else { return [] }
-    let r = saved
-    let keys: Vec<lift.Fingerprint> = bind.Pack.unpack(old, mut r) catch { std.Malformed { .. } => { d.reader = .None; return [] } }
-    d.reader = .Some(r)
-    keys
+/// A delivery too small or too large for an independent page stays in
+/// the checked history. A reference binds both the length and contents to
+/// the ordered producer key. Only an old gap needs its deliveries again.
+@derive(bind.Pack)
+priv struct DeliveryWindow {
+    key: lift.Fingerprint
+    local: Vec<u8> = []
+    saved: Option<(u64, u64, lift.Fingerprint)> = .None
 }
 
-/// Reuse the two spans verbatim, without decoding the lengths of individual
-/// edges or serializing this producer range again. The enclosing answer
-/// binds both the directory and these bytes to the old solved state.
-priv fn Deliveries.retain(mut d: Deliveries, old: [u8]) -> bool {
-    let .Some(saved) = d.reader else { return false }
+priv fn Deliveries.windows(mut d: Deliveries, old: [u8]) -> Vec<DeliveryWindow> {
+    let .Some(saved) = d.reader else { return [] }
     let r = saved
-    for _ in 0..2 {
-        let n: u64 = bind.Pack.unpack(old, mut r) catch { std.Malformed { .. } => return false }
-        if n > old.len() - r.at { return false }
-        r.at += n
-    }
-    d.next.push_bytes(old[saved.at..r.at])
+    let entries: Vec<DeliveryWindow> = bind.Pack.unpack(old, mut r) catch { std.Malformed { .. } => { d.reader = .None; return [] } }
     d.reader = .Some(r)
-    true
+    move entries
+}
+
+priv fn previous_delivery(mut d: Deliveries, mut c: Cone, parts: PortParts, move window: DeliveryWindow, mut reuse: Reuse, load: |EvidenceKind, mut Reuse| -> Vec<u8>) -> bool {
+    let bytes = move window.local
+    if window.saved is .Some((slot, size, stamp)) {
+        if !bytes.is_empty() || size < LEAST_WINDOW || size > reuse.page_size { return false }
+        bytes = load(.Transfers(slot), mut reuse)
+        if bytes.len() != size || lift.fingerprint(bytes.view_of()) != stamp { return false }
+    }
+    let .Ok(r) = try bind.reader(bytes) else { return false }
+    d.compare(mut c, parts, bytes.view_of(), mut r) && (try bind.finished(bytes, r)).is_ok()
+}
+
+/// Allocate only after all inherited slots are known. A producer that
+/// moved in the sequence need not move on disk. No output is installed
+/// until the old packet has supplied every requested window.
+priv fn store_windows(mut d: Deliveries, mut entries: Vec<DeliveryWindow>, mut reuse: Reuse) {
+    let slot: u64 = 0
+    if reuse.page_size != 0 {
+        for entry in mut entries {
+            let size = entry.local.len()
+            if size < LEAST_WINDOW || size > reuse.page_size { continue }
+            while reuse.windows.contains(slot) { slot += 1 }
+            entry.saved = .Some((slot, size, lift.fingerprint(entry.local.view_of())))
+            reuse.window_bytes += size
+            reuse.windows.insert(slot, std.mem.take(mut entry.local))
+            slot += 1
+        }
+    }
+    bind.Pack.pack(entries, mut d.next.items)
+    d.limit -= std.num.min(d.limit, reuse.window_bytes)
 }
 
 priv fn Deliveries.collect_window(mut d: Deliveries, groups: Vec<Vec<Shown>>, w: TransferWindow) {
@@ -210,10 +231,14 @@ priv fn Deliveries.collect_window(mut d: Deliveries, groups: Vec<Vec<Shown>>, w:
     }
 }
 
-priv fn Deliveries.up(mut d: Deliveries, mut c: Cone, parts: PortParts, old: [u8], groups: Vec<Vec<Shown>>, t: TransferInputs, mut reuse: Reuse) {
-    let prior = d.keys(old)
+/// Compare Up edges in producer order: projecting onto any one source
+/// gives its outgoing list in Links.up. Back replaces rather than appends
+/// and must still use the current resolved map.
+priv fn Deliveries.up(mut d: Deliveries, mut c: Cone, parts: PortParts, old: [u8], groups: Vec<Vec<Shown>>, t: TransferInputs, mut reuse: Reuse, load: |EvidenceKind, mut Reuse| -> Vec<u8>) -> bool {
+    let prior = d.windows(old)
     let keys = [lift.fingerprint(t.raw.view_of()[w.start..w.end]) for w in t.windows]
-    bind.Pack.pack(keys, mut d.next.items)
+    let entries = Vec.with_capacity<DeliveryWindow>(keys.len())
+    let used: u64 = 0
     // Match only an ordered subsequence. One insertion and a later deletion
     // leave the intervening windows reusable. A duplicate may cost us a
     // match but can never let one old window stand in for two new ones.
@@ -224,11 +249,11 @@ priv fn Deliveries.up(mut d: Deliveries, mut c: Cone, parts: PortParts, old: [u8
         let stop = prior.len()
         if k < keys.len() {
             let key = keys[k]
-            if i < prior.len() && key == prior[i] { stop = i }
+            if i < prior.len() && key == prior[i].key { stop = i }
             else {
                 if i == prior.len() { continue }
                 if positions.is_empty() {
-                    for at in i..prior.len() { positions.insert((prior[at].a, prior[at].b), at) }
+                    for at in i..prior.len() { positions.insert((prior[at].key.a, prior[at].key.b), at) }
                 }
                 let .Some(at) = positions.get_cloned((key.a, key.b)) else { continue }
                 if at < i { continue }
@@ -238,24 +263,38 @@ priv fn Deliveries.up(mut d: Deliveries, mut c: Cone, parts: PortParts, old: [u8
         // Compare each gap separately. A contribution moved across a kept
         // window has to be withdrawn on one side and added on the other.
         while i < stop || j < k {
-            if d.next.len() + d.data.len() > d.limit { return }
+            if used > d.limit { return false }
             if j < k { d.collect_window(groups, t.windows[j]) }
-            if i < stop { d.check_old(mut c, parts, old); i += 1 }
-            else if d.reader.is_some() && !changed_rows(mut c, parts, [], d.data.view_of(), [], d.lengths.view_of()) { d.reader = .None }
-            if j < k { d.flush(); j += 1 }
+            if i < stop {
+                let key = prior[i].key
+                let before = std.mem.replace(mut prior[i], DeliveryWindow { key })
+                if d.reader.is_some() && !previous_delivery(mut d, mut c, parts, move before, mut reuse, load) { d.reader = .None }
+                i += 1
+            } else if d.reader.is_some() && !changed_rows(mut c, parts, [], d.data.view_of(), [], d.lengths.view_of()) { d.reader = .None }
+            if j < k {
+                d.flush()
+                used += d.next.len()
+                entries.push(DeliveryWindow { key: keys[j], local: std.mem.take(mut d.next) })
+                j += 1
+            }
         }
-        if k == keys.len() || d.next.len() > d.limit { return }
-        if d.retain(old) {
-            reuse.reused_inputs += t.windows[k].voters
-            reuse.checked -= t.windows[k].voters
-        } else {
-            d.reader = .None
-            d.collect_window(groups, t.windows[k])
-            d.flush()
-        }
+        if k == keys.len() { break }
+        let row = std.mem.replace(mut prior[i], DeliveryWindow { key: keys[k] })
+        if row.saved is .Some((slot, size, _)) {
+            if !row.local.is_empty() || size < LEAST_WINDOW || size > reuse.page_size || reuse.windows.contains(slot) { return false }
+            reuse.windows.insert(slot, [])
+            reuse.window_bytes += size
+            used += size
+        } else { used += row.local.len() }
+        entries.push(move row)
+        reuse.reused_inputs += t.windows[k].voters
+        reuse.checked -= t.windows[k].voters
         i += 1
         j += 1
     }
+    if used > d.limit { return false }
+    store_windows(mut d, mut entries, mut reuse)
+    true
 }
 
 /// A pair of incidence lists over the same edges. Duplicates and a change
@@ -364,7 +403,7 @@ priv fn Cone.limits(mut c: Cone, parts: PortParts, prior: Vec<(Port, u64)>, now:
     for port in missing.keys_view() { c.invalidate(parts, port) }
 }
 
-priv fn directed_ports(mut parts: PortParts, links: Links, p: Prototypes, groups: Vec<Vec<Shown>>, transfers: TransferInputs, old: PortAnswer, bytes: [u8], mut reuse: Reuse) -> Vec<u8> {
+priv fn directed_ports(mut parts: PortParts, links: Links, p: Prototypes, groups: Vec<Vec<Shown>>, transfers: TransferInputs, old: PortAnswer, bytes: [u8], mut reuse: Reuse, load: |EvidenceKind, mut Reuse| -> Vec<u8>) -> Vec<u8> {
     if parts.index.len() < LEAST_DIRECTED { return [] }
     let ids = parts.index.values_view()
     let sizes = Vec.filled<u64>(parts.parts.len(), 0)
@@ -390,7 +429,7 @@ priv fn directed_ports(mut parts: PortParts, links: Links, p: Prototypes, groups
     }
     // Include even currently solitary ports: a newly attached family
     // must not inherit the old local vote of a former singleton.
-    d.up(mut c, parts, bytes, groups, transfers, mut reuse)
+    if !d.up(mut c, parts, bytes, groups, transfers, mut reuse, load) { return [] }
     links.back.for_each { from, to => d.add(to, wire_port(from)) }
     d.finish(mut c, parts, bytes)
     p.known.for_each { port, fact => d.add(port, fact) }
