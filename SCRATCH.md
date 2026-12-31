@@ -397,8 +397,9 @@ tools/arm64_instructions.py > i.c && tools/roundtrip.py --arch arm64 --builds 'g
 tools/rebuild.py target/bloodcomp ROOT/usr/bin/xxd -o /tmp/xxd --root ROOT --run 'xxd /etc/hostname'   # ROOT has the libraries
 ```
 
-Pull requests run on GitHub-hosted Ubuntu machines (`.github/workflows/checks.yml`). The build compares
-lint warnings with the tested merge's first parent and shares both binaries with the parallel checks.
+Pull requests run on GitHub-hosted Ubuntu machines (`.github/workflows/checks.yml`). The tested merge
+and its first parent build in parallel with tests and lint. A push to `main` caches the next base binary.
+Only the exact commit and CI image can reuse a binary; Blood can reuse compiler objects across revisions.
 The jobs use the same image from GHCR. A branch in this repository publishes it on the first run after
 `ci/Dockerfile` changes. Forks can use an existing image but cannot publish one.
 
@@ -464,6 +465,11 @@ that was not, a result that the source has is dropped that was not, a file fails
 long, fewer functions are clean, or more numbers became pointers than the other way round (the rule of
 `check_types.py`). `--json FILE` has everything about each function. `CLIMB_BASE`,
 `CLIMB_PROGRAMS`, `CLIMB_SOURCES` and `CLIMB_PYTHON` (one with pyelftools) say the same to `autoresearch.sh`.
+
+CI runs the built-in comparisons in four slices. For each `N` from 0 to 3, run
+`tools/climb.py NEW --base OLD --shard N 4 --json shard-N.json`. Each program stays on one machine
+for both binaries and any timing recheck. `tools/climb.py --merge-shards shard-*.json --metrics` needs
+all four reports and applies the same gates as a single run, not a separate threshold per slice.
 
 The loop:
 

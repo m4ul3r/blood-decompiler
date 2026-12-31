@@ -1,12 +1,10 @@
 """Compare the pull request with its base, not with a fixed count of known findings.
 
-    python3 ci/regressions.py base BASE_DIRECTORY OUTPUT
     python3 ci/regressions.py lint BASE_DIRECTORY
     python3 ci/regressions.py roundtrip OLD_TOOL NEW_TOOL SOURCE... [ROUNDTRIP_OPTIONS]
 """
 import collections
 import json
-import os
 import pathlib
 import re
 import subprocess
@@ -85,16 +83,11 @@ def compare_roundtrip(base, head, *args):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["base"] and len(sys.argv) == 4:
-        base, output = sys.argv[2:]
-        blood(base, "toolchain", "install", pin(base), check=True)
-        blood(base, "pkg", "fetch", check=True)
-        if compare_lint(base, "."):
-            sys.exit(1)
-        blood(base, "build", "-o", os.path.abspath(output), check=True)
-        sys.exit(0)
     if sys.argv[1:2] == ["lint"] and len(sys.argv) == 3:
-        sys.exit(compare_lint(sys.argv[2], "."))
+        base = sys.argv[2]
+        if pin(base) == pin("."):
+            blood(base, "pkg", "fetch", check=True)
+        sys.exit(compare_lint(base, "."))
     if sys.argv[1:2] == ["roundtrip"] and len(sys.argv) >= 5:
         sys.exit(compare_roundtrip(*sys.argv[2:]))
     sys.exit(__doc__)

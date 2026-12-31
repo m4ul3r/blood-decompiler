@@ -2,7 +2,7 @@
 FROM ubuntu:24.04
 ENV LANG=C.UTF-8
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates curl git python3 python3-pyelftools ripgrep \
+        ca-certificates curl git python3 python3-pyelftools ripgrep zstd \
         gcc g++ clang libc6-dev libc6-dev-i386 lib32gcc-13-dev \
         gcc-aarch64-linux-gnu g++-aarch64-linux-gnu gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
         gcc-mips-linux-gnu gcc-mipsel-linux-gnu libc6-dev-mips-cross libc6-dev-mipsel-cross \
