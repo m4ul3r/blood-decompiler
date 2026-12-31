@@ -1211,25 +1211,63 @@ priv fn place_of_argument(c: abi.Convention, slots: Vec<Slot>, f: ir.Func, id: u
     .Some(c.int_count + c.stack_index(slots[n.imm - SLOTS.to_u64()].offset)?)
 }
 
-/// A list can go to a helper by reference. Only accept a local pointer initialized in this
-/// block, with no intervening call, assembly or potentially overlapping store.
-priv fn saved_list(f: ir.Func, call: ir.Call, arg: u32) -> bool {
-    let .Some(slot) = frame_offset(f, arg) else { return false }
-    if slot >= 0 || slot % 8 != 0 { return false }
-    for b in f.blocks {
-        let saved = false
-        for s in b.stmts {
-            match s {
-                .Call(id) => { if id == call.node { return saved }; saved = false }
-                .Asm(_) => saved = false
-                .Store { addr, value } => {
-                    let .Some(at) = frame_offset(f, addr) else { saved = false; continue }
-                    if at < slot + 8 && at + (f.node(value).bits / 8).to_i64() > slot {
-                        saved = at == slot && f.is_frame(value, 0)
-                    }
+/// Whether the last store to a local slot put the entry cursor there. A call or
+/// unmodelled instruction leaves this unknown, not evidence for a list. Still reject
+/// a contrary store on that path. Only cross a join on the edge selected by its phi.
+priv fn holds_cursor(f: ir.Func, place: u32, from: u64, before: u64, edge: u32 = ir.NONE) -> Option<bool> {
+    let slot = f.place(place, f.word)
+    if !slot.is_below() || slot.offset % slot.size.to_i64() != 0 { return .Some(false) }
+    let (block, end) = (from, before)
+    let hidden = false
+    for step in 0..f.blocks.len() {
+        while end > 0 {
+            end -= 1
+            match f.blocks[block].stmts[end] {
+                .Call(_) | .Asm(_) => hidden = true
+                .Store { addr, value } => match f.overlap(slot, f.place(addr, f.node(value).bits)) {
+                    .Apart => ()
+                    .Same if f.is_frame(value, 0) => return if hidden { .None } else { .Some(true) }
+                    _ => return .Some(false)
                 }
-                _ => ()
+                .Load(_) => ()
             }
+        }
+        if block == 0 { return .Some(false) }
+        if step == 0 && edge != ir.NONE { block = edge.to_u64() }
+        else if f.blocks[block].preds.len() == 1 { block = f.blocks[block].preds[0].to_u64() }
+        else { return .None }
+        end = f.blocks[block].stmts.len()
+    }
+    .None
+}
+
+/// A local cursor can go by reference or be reloaded first. For a reload it is
+/// the store before the load that counts, even if the slot is reused before the call.
+priv fn saved_list(f: ir.Func, call: ir.Call, arg: u32) -> bool {
+    let n = f.node(arg)
+    if n.bits != f.word || (n.op != .Frame && n.op != .Load) { return false }
+    for b in 0..f.blocks.len() {
+        let load = ir.NONE.to_u64()
+        for i in 0..f.blocks[b].stmts.len() {
+            let s = f.blocks[b].stmts[i]
+            if s is .Load(id) && f.resolve(id) == f.resolve(arg) { load = i }
+            if s != .Call(call.node) { continue }
+            if n.op == .Frame { return holds_cursor(f, arg, b, i) == .Some(true) }
+            if load == ir.NONE.to_u64() { return false }
+            let addr = f.node(n.a)
+            if addr.op != .Phi { return holds_cursor(f, n.a, b, load) == .Some(true) }
+            // The format is the same named input on every edge. One path that
+            // supplies the entry cursor beside it shows a list, not its length.
+            let phi: view ir.Phi = f.phis[addr.imm]
+            if phi.block.to_u64() != b || phi.args.len() != f.blocks[b].preds.len() { return false }
+            let found = false
+            for k in 0..phi.args.len() {
+                if holds_cursor(f, phi.args[k], b, load, f.blocks[b].preds[k]) is .Some(saved) {
+                    if !saved { return false }
+                    found = true
+                }
+            }
+            return found
         }
     }
     false
@@ -1547,25 +1585,36 @@ priv fn is_character(f: ir.Func, id: u32) -> bool {
 }
 
 /// Where the text is that says which arguments of `call` follow those with a name.
-priv fn format_at(s: abi.Signature, f: ir.Func, call: ir.Call) -> Option<u64> {
+priv fn format_at(w: World, s: abi.Signature, f: ir.Func, call: ir.Call) -> Option<u64> {
     if s.fixed_format.is_some() { return s.fixed_format }
     let index = s.format.to_u64()
     if index == 0 && s.forwards_rest { for k in s.params { if !k.is_float() { index += 1 } } }
     if index == 0 || index > call.args.len() { return .None }
-    if f.as_fixed(call.args[index - 1]) is .Some(at) { .Some(at) } else { call.format }
+    let id = call.args[index - 1]
+    if f.as_fixed(id) is .Some(at) { return .Some(at) }
+    if call.format.is_some() || !w.convention.stack_varargs || !s.forwards_rest || id == ir.NONE { return call.format }
+    // A shared call can select between several literals. Only the slot
+    // types need to agree: the actual choice stays in the call's argument.
+    let op = f.node(id).op
+    if op != .Phi && op != .Select { return .None }
+    let options = constant_choices(f, id, true)
+    if options.is_empty() { return .None }
+    let first = kinds_at(w, s, call, options[0])?
+    for i in 1..options.len() { if kinds_at(w, s, call, options[i])? != first { return .None } }
+    .Some(options[0])
 }
 
 /// Declared library formats are authoritative. For an inferred Darwin format the caller
 /// also checks the stack stores; if they disagreed, keep their original order and widths.
 pub fn World.format_kinds(w: World, s: abi.Signature, f: ir.Func, call: ir.Call) -> Option<Vec<abi.Kind>> {
     if w.convention.stack_varargs && s.forwards_rest && !call.on_stack.is_empty() { return .None }
-    parsed_format(w, s, f, call)
+    kinds_at(w, s, call, format_at(w, s, f, call)?)
 }
 
 /// A literal that only became known after a join can still cause another
 /// lift. That lift checks the stores before replacing any guessed operands.
-priv fn parsed_format(w: World, s: abi.Signature, f: ir.Func, call: ir.Call) -> Option<Vec<abi.Kind>> {
-    let text = w.text_at(format_at(s, f, call)?)?
+priv fn kinds_at(w: World, s: abi.Signature, call: ir.Call, at: u64) -> Option<Vec<abi.Kind>> {
+    let text = w.text_at(at)?
     if w.convention.stack_varargs && s.forwards_rest && s.is_mixed && call.scans.is_none() {
         // Even if we cannot tell a printer from a scanner, both take nothing for plain text or `%%`.
         if !text.contains("%") { return .Some([]) }
@@ -1588,7 +1637,7 @@ priv fn parsed_format(w: World, s: abi.Signature, f: ir.Func, call: ir.Call) -> 
 pub fn Lifter.tell_format(mut l: Lifter, w: World, s: abi.Signature, sp: u32, mut call: ir.Call) {
     let c = l.convention
     if !c.is_in_a_row() { return }
-    let .Some(at) = format_at(s, l.f, call) else { return }
+    let .Some(at) = format_at(w, s, l.f, call) else { return }
     let .Some(text) = w.text_at(at) else { return }
     let .Some(kinds) = c.format_slots(text, false, .Double) else { if s.is_unsure && abi.format_shows(text) == .Scans { call.scans = .Some(true) }; return }
     // Those that are a `long double` are not the same here.

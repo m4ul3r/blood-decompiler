@@ -1,0 +1,89 @@
+namespace elf
+
+/// A wrapper saves its incoming list, then reloads it on the path that prints.
+/// The reader also takes the address of the slot as scratch, so it stays in memory.
+priv fn reloaded_list(mode: lift.OutputMode, from: [u64], before: [u32] = [], after: [u32] = [], sign: u32 = 37, load: u32 = 0xf940_0be1) -> lift.World needs { std.tasks.Tasks } {
+    let code = std.bytes.Bytes.new()
+    // sub sp,sp,#32; stp x29,x30,[sp,#16]; str x0,[sp]; mov x0,#0x10c0; bl wrapper; restore; ret
+    for word in [0xd100_83ffu32, 0xa901_7bfd, 0xf900_03e0, 0xd282_1800, 0x9400_000c, 0xa941_7bfd, 0x9100_83ff, 0xd65f_03c0] { code.push_u32_le(word) }
+    while code.len() < 0x40 { code.push_byte(0) }
+    // sub sp,sp,#48; stp x29,x30,[sp,#32]; add x8,sp,#48; str x8,[sp,#16]; cbz x0,done
+    for word in [0xd100_c3ffu32, 0xa902_7bfd, 0x9100_c3e8, 0xf900_0be8] { code.push_u32_le(word) }
+    code.push_u32_le(0xb400_0000 + ((4 + before.len() + after.len()) << 5).to_u32())
+    for word in before { code.push_u32_le(word) }
+    code.push_u32_le(load) // normally ldr x1,[sp,#16]
+    for word in after { code.push_u32_le(word) }
+    code.push_u32_le(0x9100_43e2) // add x2,sp,#16
+    code.push_u32_le(0x9400_0000 + ((0x80 - code.len()) / 4).to_u32())
+    for word in [0xa942_7bfdu32, 0x9100_c3ff, 0xd65f_03c0] { code.push_u32_le(word) }
+    while code.len() < 0x80 { code.push_byte(0) }
+    code.push_u32_le(0x1400_0004) // b reader
+    while code.len() < 0x90 { code.push_byte(0) }
+    // str xzr,[x2]; ldrb w8,[x0]; cmp w8,#sign; b.ne empty; ldr w0,[x1]; ret; empty: mov w0,#0; ret
+    for word in [0xf900_005fu32, 0x3940_0008, 0x7100_011f + (sign << 10), 0x5400_0061, 0xb940_0020, 0xd65f_03c0, 0x5280_0000, 0xd65f_03c0] { code.push_u32_le(word) }
+    while code.len() < 0xc0 { code.push_byte(0) }
+    code.push_str("%d")
+    code.push_byte(0)
+    learned_format(.MachO, .Arm64, code.view_of(), [0x1000, 0x1040, 0x1080, 0x1090], 0x10c0, from, mode)
+}
+
+test "Darwin ARM64 a reloaded list reaches a local format reader even when its slot is reused" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for mode in [lift.OutputMode.Readable, .Fragments, .Unit] {
+            for from in [[0x1000u64].to_vec(), [0x1090u64, 0x1080, 0x1040, 0x1000].to_vec()] {
+                // str xzr,[sp,#16] after the load cannot change x1.
+                let w = reloaded_list(mode, from.view_of(), [], [0xf900_0bff])
+                let sig = w.found.get(0x1040)?
+                assert sig.open && sig.beyond && sig.forwards_rest && sig.params.len() == 1
+                let .Some((lifted, s)) = w.take_finished(0x1000) else { assert false; return }
+                let f: view ir.Func = lifted.f
+                let call: view ir.Call = f.calls[0]
+                assert s.params.len() == 1 && call.args.len() == 2 && call.words == 1
+                let arg = f.node(f.bare(call.args[1]))
+                assert f.node(call.args[1]).bits == 32 && arg.op == .Input && arg.imm == 0
+                assert !(lifted.problems.any { p => p.category == .Arguments })
+            }
+        }
+    }
+}
+
+test "Darwin ARM64 a changed saved cursor or a nonformat helper is not list evidence" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (before, sign) in [
+            ([0xb900_17ffu32].to_vec(), 37u32), // str wzr,[sp,#20], overlapping the upper half
+            ([0xf940_0029u32, 0xf900_013f].to_vec(), 37), // ldr x9,[x1]; str xzr,[x9], an unknown store
+            ([0xd503_201fu32].to_vec(), 33), // nop, but the reader checks for '!' instead
+            ([0xf900_0807u32].to_vec(), 37), // str x7,[x0,#16], the eighth register really is used
+        ] {
+            // Restoring the slot after the load does not repair the value already in x1.
+            let w = reloaded_list(.Readable, [0x1000, 0x1040, 0x1080, 0x1090], before.view_of(), [0xf900_0be8], sign)
+            let sig = w.found.get(0x1040)?
+            assert sig.params.len() >= 8 && !sig.forwards_rest
+            let .Some((lifted, _)) = w.take_finished(0x1000) else { assert false; return }
+            let f: view ir.Func = lifted.f
+            let call: view ir.Call = f.calls[0]
+            assert call.args.len() == 9 && call.words == 1
+            let arg = f.node(call.args[8])
+            assert arg.bits == 64 && arg.op == .Input && arg.imm == 0
+        }
+    }
+}
+
+test "Darwin ARM64 the address of a saved list can depend on the incoming edge" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (store, cursor) in [(0xf900_0fe8u32, true), (0xf900_0fffu32, false)] {
+            // add x10,sp,#16; tbz w0,#0,load; str x8 (or xzr),[sp,#24];
+            // dmb ish; add x10,sp,#24; load: ldr x1,[x10].
+            // The first edge supplies a list. The barrier makes the other edge
+            // insufficient by itself, and an explicit different value rules it out.
+            let w = reloaded_list(.Readable, [0x1000], [0x9100_43ea, 0x3600_0080, store, 0xd503_3bbf, 0x9100_63ea], [], 37, 0xf940_0141)
+            let sig = w.found.get(0x1040)?
+            assert sig.forwards_rest == cursor && sig.beyond
+            assert sig.params.len() == if cursor { 1 } else { 8 }
+            let .Some((lifted, _)) = w.take_finished(0x1000) else { assert false; return }
+            let call: view ir.Call = lifted.f.calls[0]
+            assert call.args.len() == sig.params.len() + 1 && call.words == 1
+            assert lifted.f.node(call.args[sig.params.len()]).bits == if cursor { 32 } else { 64 }
+        }
+    }
+}
