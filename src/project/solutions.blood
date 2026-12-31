@@ -1,56 +1,137 @@
-/// Keep the three optional propagation packets separate from the undo log.
-/// Their own input proofs still have to match, including after a restore or
-/// fork. Only physical persistence is shared between the three solvers.
+/// Each propagation answer is checked against current inputs. Its replay
+/// proofs belong to that answer, not to the reversible project generation.
 namespace project
 
 priv const PROPAGATION: u64 = 14 << 52
 priv const PACKET_STRIDE: u64 = 1 << 20
+priv const HISTORY: u64 = PACKET_STRIDE / 2
+priv const WINDOWS: u64 = PROPAGATION + HISTORY + HISTORY / 2
 priv const PIECE: u64 = 16 * 1024
 
+/// The manifest supplies lengths even when no body is requested. Empty
+/// pages means that the section hasn't been read, not that it is absent.
 priv struct Packet {
     first: u64
+    sizes: Vec<(u64, u64)> = []
+    length: u64 = 0
     pages: Vec<Vec<u8>> = []
-    stored: Vec<u64> = []
 }
 
-/// The manifest fixes both membership and every stored byte. Reject holes
-/// and impossible lengths before using the solver's own packet checks.
-priv fn prior_solutions(mut ix: IndexStore, mut cache: emit.FactCache, prior: bool, limit: u64) -> Vec<Packet> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let packets = [Packet { first: PROPAGATION + i * PACKET_STRIDE } for i in 0..3]
-    if !prior { return packets }
+priv struct Solutions {
+    answers: Vec<Packet> = []
+    histories: Vec<Packet> = []
+    windows: Map<u64, Packet> = Map.new()
+}
+
+priv fn add_piece(mut packet: Packet, id: u64, size: (u64, u64)) fails { bsqlite.Error } {
+    if id != packet.first + packet.sizes.len() || size.0 == 0 || size.0 > PIECE * 2 || size.1 < 5 || size.1 > size.0 + 5 { fail bsqlite.Error.Corrupt }
+    if !packet.sizes.is_empty() && packet.sizes[packet.sizes.len() - 1].0 < PIECE / 2 { fail bsqlite.Error.Corrupt }
+    packet.sizes.push(size)
+    packet.length += size.0
+}
+
+/// Check all structural bounds before any page reads. No body is trusted
+/// because of these lengths: fetch each requested range by id and match its
+/// exact manifest checksum, frame and decoded size before use.
+priv fn solution_directory(ix: IndexStore, prior: bool, limit: u64) -> Solutions fails { bsqlite.Error } {
+    let out = Solutions { answers: [Packet { first: PROPAGATION + i * PACKET_STRIDE } for i in 0..3],
+        histories: [Packet { first: PROPAGATION + i * PACKET_STRIDE + HISTORY } for i in 0..3] }
+    if !prior { return out }
     let ids = ids_about(ix, PROPAGATION >> 52)
-    if ids.len() > 3 * (1 + limit / (PIECE / 2)) { fail bsqlite.Error.Corrupt }
-    if ids.is_empty() { return packets }
-    // These are adjacent high keys. Walk the range once, comparing every
-    // id and frame against the manifest before opening the current page.
-    let end = PROPAGATION + 3 * PACKET_STRIDE
-    let st = ix.db.prepare("SELECT id,body FROM groups WHERE id>=$PROPAGATION AND id<$end ORDER BY id")?
+    if ids.len() != ix.run.solution_sizes.len() { fail bsqlite.Error.Corrupt }
+    let external: u64 = 0
+    for k in 0..ids.len() {
+        let id = ids[k]
+        let phase = (id - PROPAGATION) / PACKET_STRIDE
+        if phase >= 3 { fail bsqlite.Error.Corrupt }
+        let size = ix.run.solution_sizes[k]
+        if phase == 0 && id >= WINDOWS {
+            let window = Packet { first: id }
+            add_piece(mut window, id, size)?
+            if size.0 < emit.LEAST_WINDOW || size.0 > 2 * PIECE { fail bsqlite.Error.Corrupt }
+            external += size.0
+            out.windows.insert(id - WINDOWS, move window)
+        } else if id >= out.histories[phase].first {
+            add_piece(mut out.histories[phase], id, size)?
+        } else { add_piece(mut out.answers[phase], id, size)? }
+    }
+    if external != 0 && out.histories[0].length == 0 { fail bsqlite.Error.Corrupt }
+    for i in 0..3 {
+        let main = out.answers[i].length
+        let extra = out.histories[i].length
+        if main == 0 && extra != 0 || main + extra + (if i == 0 { external } else { 0 }) > limit { fail bsqlite.Error.Corrupt }
+    }
+    move out
+}
+
+priv fn account_open(size: (u64, u64), mut run: IndexRun) {
+    run.loaded_pages += 1
+    run.loaded_bytes += size.1
+    run.skipped_pages -= 1
+    run.skipped_bytes -= size.1
+}
+
+priv fn open_packet(mut ix: IndexStore, mut packet: Packet, mut run: IndexRun) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if packet.sizes.is_empty() || !packet.pages.is_empty() { return }
+    let start = packet.first
+    let end = start + packet.sizes.len()
+    let st = ix.db.prepare("SELECT id,body FROM groups WHERE id>=$start AND id<$end ORDER BY id")?
     defer finish_rows(move st, mut ix.db)?
-    for id in ids {
-        let i = (id - PROPAGATION) / PACKET_STRIDE
-        if i >= packets.len() || id != packets[i].first + packets[i].pages.len() { fail bsqlite.Error.Corrupt }
+    for size in packet.sizes {
+        let id = start + packet.pages.len()
         if st.step(mut ix.db)? != .Row || st.column(0)?.as_i64() != .Some(id.to_i64()) { fail bsqlite.Error.Corrupt }
         let .Some(body) = st.column(1)?.as_blob() else { fail bsqlite.Error.Corrupt }
-        if body.len() > PIECE * 2 + 5 || ix.rows.get_cloned(id) != .Some(std.hash.xxh64(body, 0)) { fail bsqlite.Error.Corrupt }
-        let page = open_frame(body, 2 * PIECE)?
-        if page.is_empty() || page.len() > 2 * PIECE { fail bsqlite.Error.Corrupt }
-        packets[i].stored.push(body.len())
-        packets[i].pages.push(move page)
+        if body.len() != size.1 || ix.rows.get_cloned(id) != .Some(std.hash.xxh64(body, 0)) { fail bsqlite.Error.Corrupt }
+        let page = open_frame(body, size.0)?
+        if page.len() != size.0 { fail bsqlite.Error.Corrupt }
+        packet.pages.push(move page)
+        account_open(size, mut run)
     }
     if st.step(mut ix.db)? == .Row { fail bsqlite.Error.Corrupt }
-    cache.ports.bytes = assembled(packets[0], limit)?
-    cache.records.bytes = assembled(packets[1], limit)?
-    cache.widths.bytes = assembled(packets[2], limit)?
-    move packets
 }
 
-priv fn assembled(packet: Packet, limit: u64) -> Vec<u8> fails { bsqlite.Error } {
-    let size: u64 = 0
-    for page in packet.pages { size += page.len() }
-    if size > limit { fail bsqlite.Error.Corrupt }
-    let raw = Vec.with_capacity<u8>(size)
-    for page in packet.pages { raw.push_bytes(page.view_of()) }
-    move raw
+priv fn append_packet(mut bytes: Vec<u8>, packet: Packet) {
+    bytes.reserve(bytes.len() + packet.length)
+    for page in packet.pages { bytes.push_bytes(page.view_of()) }
+}
+
+priv fn open_answer(mut ix: IndexStore, mut sources: Solutions, i: u64, mut reuse: emit.Reuse, mut run: IndexRun) needs { std.sys.Fs } fails { bsqlite.Error } {
+    open_packet(mut ix, mut sources.answers[i], mut run)?
+    append_packet(mut reuse.bytes, sources.answers[i])
+    reuse.deferred = sources.histories[i].length
+    if reuse.deferred != 0 { reuse.split = reuse.bytes.len() }
+}
+
+priv fn prior_solutions(mut ix: IndexStore, mut cache: emit.FactCache, prior: bool, limit: u64, mut run: IndexRun) -> Solutions needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sources = solution_directory(ix, prior, limit)?
+    cache.ports.page_size = 2 * PIECE
+    if !prior { return sources }
+    run.skipped_pages = ix.run.solution_sizes.len()
+    for size in ix.run.solution_sizes { run.skipped_bytes += size.1 }
+    open_answer(mut ix, mut sources, 0, mut cache.ports, mut run)?
+    open_answer(mut ix, mut sources, 1, mut cache.records, mut run)?
+    open_answer(mut ix, mut sources, 2, mut cache.widths, mut run)?
+    move sources
+}
+
+priv fn load_history(mut ix: IndexStore, mut sources: Solutions, kind: emit.EvidenceKind, mut reuse: emit.Reuse, mut run: IndexRun) -> Vec<u8> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let i: u64 = match kind {
+        .Pointers => 0
+        .Records => 1
+        .Widths => 2
+        .Transfers(slot) => {
+            let .Some(k) = sources.windows.index_of_opt(slot) else { fail bsqlite.Error.Corrupt }
+            let entries = sources.windows.values_view_mut()
+            open_packet(mut ix, mut entries[k], mut run)?
+            return entries[k].pages[0].clone()
+        }
+    }
+    if reuse.deferred != 0 {
+        open_packet(mut ix, mut sources.histories[i], mut run)?
+        append_packet(mut reuse.bytes, sources.histories[i])
+        reuse.deferred = 0
+    }
+    std.mem.take(mut reuse.bytes)
 }
 
 /// A length change near the start need not shift the entire tail on disk.
@@ -75,44 +156,109 @@ priv fn next_cut(old: Packet, k: u64, data: [u8], at: u64, boundary: u64) -> u64
     std.num.min(data.len(), at + PIECE)
 }
 
-/// The caller publishes this high range last. A missing or oversized
-/// solution retires all its old pages, including any former tail.
-priv fn queue_solution(mut rows: Vec<(u64, Vec<u8>)>, packet: Packet, solution: emit.Reuse, mut run: IndexRun) {
-    if !solution.changed {
-        run.kept_pages += packet.pages.len()
-        for size in packet.stored { run.kept_bytes += size }
-        return
-    }
-    let data = solution.bytes.view_of()
+priv fn retain_piece(mut run: IndexRun, size: (u64, u64)) {
+    run.solution_sizes.push(size)
+    run.kept_pages += 1
+    run.kept_bytes += size.1
+}
+
+priv fn keep_packet(packet: Packet, mut run: IndexRun) {
+    for size in packet.sizes { retain_piece(mut run, size) }
+}
+
+priv fn replace_piece(mut rows: Vec<(u64, Vec<u8>)>, id: u64, data: [u8], mut run: IndexRun) {
+    let body = frame(data.to_vec())
+    run.solution_sizes.push((data.len(), body.len()))
+    run.written_pages += 1
+    run.written_bytes += body.len()
+    rows.push((id, move body))
+}
+
+/// An unread section can be inherited or discarded without opening it.
+/// A replacement only reuses individual pages after a byte comparison.
+priv fn queue_packet(mut rows: Vec<(u64, Vec<u8>)>, packet: Packet, data: [u8], mut run: IndexRun) {
     let at: u64 = 0
     let k: u64 = 0
     let boundary: u64 = 0
-    if data.len() <= solution.limit {
-        while at < data.len() {
-            if k < packet.pages.len() {
-                let page = packet.pages[k].view_of()
-                boundary += page.len()
-                let end = at + page.len()
-                if (end == data.len() || page.len() >= PIECE / 2) && end <= data.len() && std.bytes.eq(data[at..end], page) {
-                    run.kept_pages += 1
-                    run.kept_bytes += packet.stored[k]
-                    at = end
-                    k += 1
-                    continue
-                }
+    while at < data.len() {
+        if k < packet.pages.len() {
+            let page = packet.pages[k].view_of()
+            boundary += page.len()
+            let end = at + page.len()
+            if (end == data.len() || page.len() >= PIECE / 2) && end <= data.len() && std.bytes.eq(data[at..end], page) {
+                retain_piece(mut run, packet.sizes[k])
+                at = end
+                k += 1
+                continue
             }
-            let end = next_cut(packet, k, data, at, boundary)
-            let body = frame(data[at..end].to_vec())
-            run.written_pages += 1
-            run.written_bytes += body.len()
-            rows.push((packet.first + k, move body))
-            at = end
-            k += 1
         }
+        let end = next_cut(packet, k, data, at, boundary)
+        replace_piece(mut rows, packet.first + k, data[at..end], mut run)
+        at = end
+        k += 1
     }
-    while k < packet.pages.len() {
+    while k < packet.sizes.len() {
         rows.push((packet.first + k, []))
         run.removed_pages += 1
         k += 1
+    }
+}
+
+/// A window with a matched input key keeps its old slot even if other
+/// producers were added ahead of it. Removed slots do not survive a fork.
+priv fn queue_windows(mut rows: Vec<(u64, Vec<u8>)>, sources: Solutions, current: Map<u64, Vec<u8>>, mut run: IndexRun) fails { bsqlite.Error } {
+    let slots = current.keys()
+    slots.sort()
+    for slot in slots {
+        let .Some(data) = current.get_view(slot) else { fail bsqlite.Error.Corrupt }
+        if slot >= HISTORY / 2 || data.len() > 2 * PIECE { fail bsqlite.Error.Corrupt }
+        if sources.windows.get_view(slot) is .Some(packet) {
+            if data.is_empty() || (!packet.pages.is_empty() && packet.pages[0] == data) {
+                keep_packet(packet, mut run)
+                continue
+            }
+        }
+        if data.len() < emit.LEAST_WINDOW { fail bsqlite.Error.Corrupt }
+        replace_piece(mut rows, WINDOWS + slot, data.view_of(), mut run)
+    }
+    for slot in sources.windows.keys_view() {
+        if !current.contains(slot) {
+            rows.push((WINDOWS + slot, []))
+            run.removed_pages += 1
+        }
+    }
+}
+
+/// Register lengths in manifest order, including the pages never fetched.
+/// A changed hot answer can still point to its original checked suffix.
+priv fn queue_solution(mut rows: Vec<(u64, Vec<u8>)>, sources: Solutions, i: u64, solution: emit.Reuse, mut run: IndexRun) fails { bsqlite.Error } {
+    let main: view Packet = sources.answers[i]
+    let detail: view Packet = sources.histories[i]
+    if !solution.changed {
+        keep_packet(main, mut run)
+        keep_packet(detail, mut run)
+        if i == 0 { for window in sources.windows.values_view() { keep_packet(window, mut run) } }
+        return
+    }
+    let start = if solution.split == 0 { solution.bytes.len() } else { solution.split }
+    let inherit = solution.split != 0 && start == solution.bytes.len() && solution.deferred != 0
+    if start > solution.bytes.len() || (inherit && solution.deferred != detail.length) { fail bsqlite.Error.Corrupt }
+    let size = solution.bytes.len() + (if inherit { solution.deferred } else { 0 })
+    if i == 0 {
+        for slot in solution.windows.keys_view() {
+            let .Some(data) = solution.windows.get_view(slot) else { fail bsqlite.Error.Corrupt }
+            if !data.is_empty() { size += data.len() }
+            else if sources.windows.get_view(slot) is .Some(window) { size += window.length }
+            else { fail bsqlite.Error.Corrupt }
+        }
+    }
+    let save = !solution.bytes.is_empty() && size <= solution.limit
+    let data = solution.bytes.view_of()
+    queue_packet(mut rows, main, if save { data[..start] } else { data[..0] }, mut run)
+    if save && inherit { keep_packet(detail, mut run) }
+    else { queue_packet(mut rows, detail, if save { data[start..] } else { data[..0] }, mut run) }
+    if i == 0 {
+        if save { queue_windows(mut rows, sources, solution.windows, mut run)? }
+        else { queue_windows(mut rows, sources, Map.new(), mut run)? }
     }
 }

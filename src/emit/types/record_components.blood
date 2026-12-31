@@ -6,6 +6,14 @@ namespace emit
 priv struct RecordSolution {
     graph: lift.Fingerprint
     plan: RecordPlan
+    components: u64
+    size: u64
+    history: lift.Fingerprint
+    stamp: Option<lift.Fingerprint>
+}
+
+@derive(bind.Pack)
+priv struct RecordHistory {
     proofs: Vec<((u64, u64), lift.Fingerprint)>
     fits: Vec<CertainFit> = []
 }
@@ -19,24 +27,39 @@ priv struct RecordInputs {
 
 priv fn saved_records(cache: Reuse, mut inputs: RecordInputs) -> Option<RecordSolution> {
     let bytes = cache.bytes.view_of()
-    if bytes.is_empty() || bytes.len() > cache.limit { return .None }
+    let limit = std.num.min(cache.limit, bind.MAX_PACK_BYTES)
+    if bytes.is_empty() || bytes.len() > limit || cache.deferred > limit - bytes.len() { return .None }
     let reader = (try bind.reader(bytes)).ok()?
     let saved: RecordSolution = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+    let extra = RecordInputs { stamp: saved.stamp }
+    if saved.stamp.is_some() {
+        extra.streams = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+    }
     let end = reader.at
     let check: lift.Fingerprint = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
-    // With no input proof the graph is immediately followed by its check.
-    // An optional stamp and stream map go *before* that same final check.
-    let extra = RecordInputs {}
-    if reader.at < bytes.len() {
-        extra.stamp = .Some(check)
-        extra.streams = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
-        end = reader.at
-        check = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+    if check != lift.fingerprint(bytes[..end]) || saved.size < 2 || saved.components > saved.size { return .None }
+    if cache.split != 0 && cache.split != reader.at { return .None }
+    if cache.deferred != 0 {
+        if cache.split != bytes.len() || cache.deferred != saved.size { return .None }
+    } else {
+        let tail = bytes[reader.at..]
+        if tail.len() != saved.size || lift.fingerprint(tail) != saved.history { return .None }
     }
-    if (try bind.finished(bytes, reader)).is_err() || check != lift.fingerprint(bytes[..end]) { return .None }
     for (_, slot) in saved.plan.ports { if slot >= saved.plan.choices.len() { return .None } }
     inputs = move extra
     .Some(move saved)
+}
+
+/// Never pair a hot plan with another graph's proofs. Resident packets were
+/// checked above; deferred packets must match the digest in the checked plan.
+priv fn record_history(bytes: [u8], saved: RecordSolution, split: u64, deferred: bool) -> Option<RecordHistory> {
+    if bytes.len() != split + saved.size { return .None }
+    let tail = bytes[split..]
+    if deferred && lift.fingerprint(tail) != saved.history { return .None }
+    let reader = (try bind.reader(tail)).ok()?
+    let history: RecordHistory = bind.Pack.unpack(tail, mut reader) catch { std.Malformed { .. } => return .None }
+    if (try bind.finished(tail, reader)).is_err() || history.proofs.len() != saved.components { return .None }
+    .Some(move history)
 }
 
 /// A checkpoint ends *before* tentative ties, fields, through edges and
@@ -285,36 +308,66 @@ priv fn merge_records(move old: RecordPlan, move fresh: RecordPlan, keep: Map<(u
     out
 }
 
-priv fn save_records(mut cache: Reuse, move saved: RecordSolution, inputs: RecordInputs) -> RecordPlan {
-    let limit = std.num.min(cache.limit, bind.MAX_PACK_BYTES)
+priv fn record_prefix(mut saved: RecordSolution, inputs: RecordInputs, limit: u64) -> Vec<u8> {
+    if saved.size > limit { return [] }
     let raw: Vec<u8> = []
-    let stamp = inputs.stamp
-    bind.Pack.pack(saved, mut raw.items)
+    saved.stamp = inputs.stamp
     loop {
-        let start = raw.len()
-        if stamp is .Some(key) {
-            bind.Pack.pack(key, mut raw.items)
-            bind.Pack.pack(inputs.streams, mut raw.items)
-        }
+        bind.Pack.pack(saved, mut raw.items)
+        if saved.stamp.is_some() { bind.Pack.pack(inputs.streams, mut raw.items) }
         let check = lift.fingerprint(raw.view_of())
         bind.Pack.pack(check, mut raw.items)
-        if raw.len() <= limit {
-            if raw == cache.bytes { return move saved.plan }
-            cache.bytes = move raw
-            break
-        }
+        if raw.len() <= limit - saved.size { return move raw }
         // Never displace a certain fit or the enclosing plan for a shortcut.
-        if stamp.is_some() { stamp = .None; raw.truncate(start); continue }
-        if saved.fits.is_empty() { cache.bytes = []; break }
-        saved.fits.clear()
+        if saved.stamp.is_none() { return [] }
+        saved.stamp = .None
         raw.clear()
-        bind.Pack.pack(saved, mut raw.items)
     }
-    cache.changed = true
-    move saved.plan
 }
 
-priv fn solve_components(move shapes: Shapes, mut cache: Reuse, move prior: Option<RecordSolution>, inputs: RecordInputs) -> RecordPlan {
+/// Stream observations and the owner stamp may change without changing a
+/// single fit. Keep the old suffix and its exact binding in the new prefix.
+priv fn refresh_records(mut cache: Reuse, mut saved: RecordSolution, inputs: RecordInputs) {
+    if inputs.stamp.is_none() || inputs.stamp == saved.stamp { return }
+    let raw = record_prefix(mut saved, inputs, std.num.min(cache.limit, bind.MAX_PACK_BYTES))
+    let split = cache.bytes.len() + cache.deferred - saved.size
+    if raw.is_empty() || raw.view_of() == cache.bytes.view_of()[..split] { return }
+    cache.split = raw.len()
+    raw.push_bytes(cache.bytes.view_of()[split..])
+    cache.bytes = move raw
+    cache.changed = true
+}
+
+priv fn discard_records(mut cache: Reuse) {
+    cache.bytes = []
+    cache.split = 0
+    cache.deferred = 0
+    cache.changed = true
+}
+
+priv fn save_records(mut cache: Reuse, graph: lift.Fingerprint, move plan: RecordPlan, move history: RecordHistory, inputs: RecordInputs) -> RecordPlan {
+    let limit = std.num.min(cache.limit, bind.MAX_PACK_BYTES)
+    let tail: Vec<u8> = []
+    loop {
+        bind.Pack.pack(history, mut tail.items)
+        let saved = RecordSolution { graph, plan: move plan, components: history.proofs.len(), size: tail.len(),
+            history: lift.fingerprint(tail.view_of()), stamp: .None }
+        let raw = record_prefix(mut saved, inputs, limit)
+        if !raw.is_empty() {
+            cache.split = raw.len()
+            raw.push_bytes(tail.view_of())
+            cache.bytes = move raw
+            return move saved.plan
+        }
+        if history.fits.is_empty() { return move saved.plan }
+        history.fits.clear()
+        tail.clear()
+        plan = move saved.plan
+    }
+}
+
+priv fn solve_components(move shapes: Shapes, mut cache: Reuse, move prior: Option<RecordSolution>, inputs: RecordInputs,
+    load: |EvidenceKind, mut Reuse| -> Vec<u8>) -> RecordPlan {
     // A saved field map is decoded in key order, not discovery order.
     // Only the order used by the fitter is a dependency.
     let fields = ordered_fields(shapes)
@@ -325,17 +378,20 @@ priv fn solve_components(move shapes: Shapes, mut cache: Reuse, move prior: Opti
     let fits: Vec<CertainFit> = []
     if move prior is .Some(saved) {
         if saved.graph == graph {
-            cache.reused += saved.proofs.len()
-            // A changed input can be immaterial to the graph but not to
-            // subsequent validation (or to the independent stream consumer).
-            if inputs.stamp.is_some() { return save_records(mut cache, move saved, inputs) }
+            cache.reused += saved.components
+            refresh_records(mut cache, mut saved, inputs)
             return move saved.plan
         }
-        old = move saved.plan
-        previous = move saved.proofs
-        fits = move saved.fits
+        let split = cache.bytes.len() + cache.deferred - saved.size
+        let deferred = cache.deferred != 0
+        let bytes = load(.Records, mut cache)
+        if record_history(bytes.view_of(), saved, split, deferred) is .Some(history) {
+            old = move saved.plan
+            previous = move history.proofs
+            fits = move history.fits
+        }
     }
-    cache.bytes = []
+    discard_records(mut cache)
     let work = RecordWork {}
     let (keep, proofs, reused) = partition_records(move evidence, previous, mut work, !fits.is_empty())
     cache.reused += reused
@@ -359,5 +415,5 @@ priv fn solve_components(move shapes: Shapes, mut cache: Reuse, move prior: Opti
     if reused != 0 {
         plan = merge_records(move old, move plan, keep, order)
     }
-    save_records(mut cache, RecordSolution { graph, plan: move plan, proofs: move proofs, fits: move replay.next }, inputs)
+    save_records(mut cache, graph, move plan, RecordHistory { proofs: move proofs, fits: move replay.next }, inputs)
 }
