@@ -1060,7 +1060,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that place. That it reaches the end shows nothing: on a way without a call, `xmm0` still has what the function was given.
 - On ARM64, a vector register is a number, the lower half of one with 128 bits, or eight bytes. It
   counts as a whole one if a function made both halves or uses both, not if it passes them on:
-  functions that call each other in circles would convince each other.
+  functions that call each other in circles would convince each other. Storing one lane of a repeated
+  constant explains the write even if the store now shows only the smaller constant. For reading, this
+  does not leave a `double` result unless a caller needs it or a separate write reaches a return.
 - Units for i386 begin with a pragma for the arithmetic of SSE, whatever the original used. What the x87 unit calculated is
   written as `long double`, and all other numbers have the precision of their type. With its defaults, `gcc -m32` would
   calculate those with 64 bits, and the last bits would differ. Clang ignores the pragma and needs `-msse2`.
@@ -1455,7 +1457,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   nothing: where paths meet, that is so for every register that nobody touched, and 1,700 functions of SQLite got a `_Float128`.
   Nor does what a call left there, unless its signature is certain and nothing else uses it (`World.is_wide`): `total += x` leaves
   the sum in `q0`, and Lua with `long double` got 300 such parameters.
-- Words on the stack while registers for integers are free belong to a `long double` or to a structure that is too large
+- On Darwin ARM64 a list of variable arguments starts on the stack even with registers free. A wrapper
+  can build a format in a local buffer before passing it on with the list. Only use the original text
+  when the builder preserves the bytes and there is room for the terminator. An unrolled reader can
+  also take a first group unconditionally, then take more groups according to a named argument.
+  For reading, the count can explain why no group follows the first. It cannot erase an actual store.
+- Elsewhere, words on the stack while registers for integers are free belong to a `long double` or to a structure that is too large
   for registers. Such a structure has any number of words: an odd last one is passed along with a zero, and what
   `rep movs` copied there counts in pieces of any size (`Lifter.guess_arguments`).
 - On ARM64, GCC keeps the words for calls at the start of an array of variable size, where the stack pointer is, and

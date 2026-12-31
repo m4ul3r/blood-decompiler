@@ -1,0 +1,199 @@
+/// A printer that recognizes conversions need not copy strings verbatim. For
+/// the two known literals only, propagate constants along a single proved path
+/// and compare each byte reaching the sink. Unknown control or an unaccounted
+/// effect ends the proof. In particular no ordinary number stands for a pointer.
+namespace lift
+
+priv fn literal_format(w: World, at: u64) -> Option<str> {
+    let text = w.text_at(at)?
+    if at > std.u64.MAX - text.len() - 8 { return .None }
+    for (start, end) in w.image.set_early { if start <= at + text.len() && at < end { return .None } }
+    let i: u64 = 0
+    while i <= text.len() {
+        if w.read_only(at + i, 8).is_none() { return .None }
+        i += 8 - (at + i) % 8
+    }
+    .Some(text)
+}
+
+priv fn check_composition(w: World, proof: Composition, text: str) -> bool {
+    let .Some(template) = literal_format(w, proof.template) else { return false }
+    if !template.ends_with("%s") || template.len() - 2 + text.len() >= proof.capacity { return false }
+    // Restrict inference to simple conversions. In particular, no extension
+    // that the ordinary parser skips may justify an empty list here.
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' {
+            i += 1
+            if i == text.len() { return false }
+            match text.byte(i) { 'd' | 'i' | 'u' | 'o' | 'x' | 'X' | 's' | 'c' => (), _ => return false }
+        }
+        i += 1
+    }
+    let .Some(builder) = w.metadata(proof.builder) else { return false }
+    let scratch = Option<ir.Func>.None
+    let g = w.code(builder, mut scratch)
+    if g.calls.len() != 1 { return false }
+    let call: view ir.Call = g.calls[0]
+    let .Direct(to) = call.callee else { return false }
+    let .Some(done) = w.metadata(to) else { return false }
+    if !prints_text(done.signature) || done.lifted.is_open || done.lifted.survey.is_partial || w.is_partial(to) { return false }
+    w.with_code(done, { f =>
+        if f.nodes.len() > 16384 { return false }
+        let live = f.live()
+        // Before accepting an empty row, also follow the printer on the
+        // resulting bytes with no list or other private parameters available.
+        emitted_bytes(f, live, g, call, template, text, false) &&
+            (text.contains("%") || emitted_bytes(f, live, g, call, template, text, true))
+    })
+}
+
+@derive(Copy)
+priv enum FormatValue { Unknown, Integer(u64), Template(u64), List, Text(u64) }
+
+priv fn FormatValue.number(v: FormatValue) -> Option<u64> {
+    if v is .Integer(x) { .Some(x) } else { .None }
+}
+
+/// Per-visit values of loads and phis. The local frame holds only disjoint
+/// whole slots. The two literal pointers can only advance or be tested for null.
+priv struct FormatPath {
+    values: Vec<FormatValue>
+    frame: Map<i64, (u8, FormatValue)> = Map.new()
+    budget: u64 = 65536
+}
+
+priv fn FormatPath.value(mut p: FormatPath, f: ir.Func, raw: u32, depth: u64 = 0) -> FormatValue {
+    if raw == ir.NONE || depth >= 32 || p.budget == 0 { return .Unknown }
+    p.budget -= 1
+    let id = f.resolve(raw)
+    let n = f.nodes[id]
+    match n.op {
+        .Const => return .Integer(n.imm)
+        .Input | .Phi | .Load => return p.values[id]
+        .Select => {
+            let .Some(flag) = p.value(f, n.a, depth + 1).number() else { return .Unknown }
+            return p.value(f, if flag == 0 { n.c } else { n.b }, depth + 1)
+        }
+        .Zext | .Sext | .Trunc | .LogicalNot => {
+            let .Some(x) = p.value(f, n.a, depth + 1).number() else { return .Unknown }
+            if n.op == .LogicalNot { return .Integer(if x == 0 { 1 } else { 0 }) }
+            let v = if n.op == .Sext { ir.signed(x, f.node(n.a).bits).to_u64() } else { x }
+            return .Integer(v & ir.mask(n.bits))
+        }
+        .Add | .Sub | .And | .Or | .Xor | .LogicalAnd | .LogicalOr | .Eq | .Ne | .Slt | .Sle | .Ult | .Ule => ()
+        _ => return .Unknown
+    }
+    let a = p.value(f, n.a, depth + 1)
+    let .Some(y) = p.value(f, n.b, depth + 1).number() else { return .Unknown }
+    if a is .Integer(x) {
+        let op: ir.Op = match n.op { .LogicalAnd => .And, .LogicalOr => .Or, _ => n.op }
+        if ir.fold(op, f.node(n.a).bits, x, y) is .Some(v) { return .Integer(v) }
+    } else if n.op == .Add && n.bits == 64 {
+        if a is .Template(off) { return .Template(off.saturating_add(y)) }
+        if a is .Text(off) { return .Text(off.saturating_add(y)) }
+    } else if (a is .Text(_) || a is .Template(_)) && y == 0 && (n.op == .Eq || n.op == .Ne) {
+        return .Integer(if n.op == .Eq { 0 } else { 1 })
+    }
+    .Unknown
+}
+
+priv fn format_byte(text: str, off: u64) -> Option<FormatValue> {
+    if off > text.len() { return .None }
+    .Some(.Integer(if off == text.len() { 0 } else { text.byte(off).to_u64() }))
+}
+
+priv fn FormatPath.load(mut p: FormatPath, f: ir.Func, n: ir.Node, template: str, text: str, reading: bool) -> Option<FormatValue> {
+    if frame_offset(f, n.a) is .Some(off) {
+        let (bits, value) = p.frame.get_cloned(off)?
+        return if bits == n.bits { .Some(value) } else { .None }
+    }
+    match p.value(f, n.a) {
+        .List if n.bits == 64 => .Some(.Text(0))
+        .Template(off) if reading && n.bits == 8 && off >= template.len() - 2 => format_byte(text, off - (template.len() - 2))
+        .Template(off) if n.bits == 8 => format_byte(template, off)
+        .Text(off) if n.bits == 8 => format_byte(text, off)
+        _ => .None
+    }
+}
+
+priv fn FormatPath.store(mut p: FormatPath, f: ir.Func, addr: u32, value: u32) -> bool {
+    let .Some(off) = frame_offset(f, addr) else { return false }
+    let bits = f.node(value).bits
+    if (bits != 32 && bits != 64) || off >= 0 || off < -MOST_FRAME.to_i64() || off % (bits / 8).to_i64() != 0 { return false }
+    if p.frame.get_cloned(off) is .Some(old) && old.0 != bits { return false }
+    if bits == 64 && p.frame.contains(off + 4) { return false }
+    if off % 8 != 0 && p.frame.get_cloned(off - 4) is .Some(prev) && prev.0 == 64 { return false }
+    let v = p.value(f, value)
+    p.frame.insert(off, (bits, v))
+    true
+}
+
+priv fn emitted_bytes(f: ir.Func, live: Vec<bool>, g: ir.Func, call: ir.Call, template: str, text: str, reading: bool) -> bool {
+    let path = FormatPath { values: Vec.filled(f.nodes.len(), FormatValue.Unknown) }
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if n.op != .Input { continue }
+        if n.imm == 0 && n.bits == 64 { path.values[i] = .Template(0) }
+        else if reading { continue }
+        else if n.imm == 1 && n.bits == 64 { path.values[i] = .List }
+        else if n.imm >= 4 && n.imm < call.args.len() && g.as_const(call.args[n.imm]) is .Some(x) && g.node(call.args[n.imm]).bits >= n.bits {
+            path.values[i] = .Integer(x & ir.mask(n.bits))
+        }
+    }
+    let pending: Vec<(u32, FormatValue)> = []
+    let prefix = template.len() - 2
+    let written: u64 = 0
+    let at: u32 = 0
+    let prev = ir.NONE
+    while path.budget != 0 && at != ir.NONE {
+        path.budget -= 1
+        let b: view ir.Block = f.blocks[at]
+        if f.phis_in.get_view(at) is .Some(phis) {
+            let edge = for i in 0..b.preds.len() { if b.preds[i] == prev { break i } } else { return false }
+            pending.clear()
+            for k in phis {
+                let phi: view ir.Phi = f.phis[k]
+                if f.resolve(phi.node) == phi.node { pending.push((phi.node, path.value(f, phi.args[edge]))) }
+            }
+            for (id, value) in pending { path.values[id] = value }
+        }
+        for s in b.stmts {
+            match s {
+                .Load(id) => {
+                    // A resolved switch can leave an unused jump-table load.
+                    if !live[id] { continue }
+                    let .Some(v) = path.load(f, f.nodes[id], template, text, reading) else { return false }
+                    path.values[id] = v
+                }
+                .Store { addr, value } => if !path.store(f, addr, value) { return false }
+                .Asm(_) => return false
+                .Call(id) => {
+                    let sink: view ir.Call = f.calls[f.node(id).imm]
+                    let .Pointer(fnptr) = sink.callee else { return false }
+                    if !format_input(f, fnptr, 2) || sink.args.len() < 2 || !format_input(f, sink.args[1], 3) { return false }
+                    let .Some(byte) = path.value(f, sink.args[0]).number() else { return false }
+                    if written >= prefix + text.len() { return false }
+                    let expected = if written < prefix { template.byte(written) } else { text.byte(written - prefix) }
+                    if byte & 255 != expected.to_u64() { return false }
+                    written += 1
+                }
+            }
+        }
+        prev = at
+        at = match b.end {
+            .Jump(next) => next
+            .Branch { cond, yes, no } => {
+                let .Some(flag) = path.value(f, cond).number() else { return false }
+                if flag == 0 { no } else { yes }
+            }
+            .Switch { value, cases, default } => {
+                let .Some(which) = path.value(f, value).number() else { return false }
+                for c in cases { if c.value == which { break c.block } } else { default }
+            }
+            .Return { .. } => return written == prefix + text.len()
+            _ => return false
+        }
+    }
+    false
+}
