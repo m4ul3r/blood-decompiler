@@ -1,0 +1,295 @@
+/// How the disposable index stores what it knows. See `Regroup` for which row has what.
+namespace project
+
+/// An open index. `rows` says what each of its rows has to be, so that nothing old, foreign or missing can pass for the truth. That is why
+/// nothing has to wait for the disk either: a power cut can leave any mixture of old, new and empty pages, and what is wrong is noticed when
+/// something needs it.
+priv struct IndexStore {
+    db: bsqlite.Database
+    run: IndexRun = IndexRun {}
+    rows: Map<u64, u64> = Map.new()
+    changes: Changes = Changes {}
+}
+
+/// The first row: the state of the project that the index is for, what all rows depend on, and what is in the others.
+@derive(bind.Pack)
+priv struct IndexRun {
+    context: str = ""
+    revision: i64 = 0
+    generation: i64 = 0
+    base: str = ""
+    count: u64 = 0
+    incomplete: u64 = 0
+    ids: Vec<u64> = []
+    sums: Vec<u8> = []
+    directory: str = ""
+    /// A study counts a request in one of the inference rounds. The type pass
+    /// instead collects one set of observations per finished body.
+    study_hits: u64 = 0
+    study_misses: u64 = 0
+    types_reused: u64 = 0
+    types_collected: u64 = 0
+    previous: str = ""
+    restored: bool = false
+    roots_reused: u64 = 0
+    order_reused: bool = false
+    grouped_surveys: u64 = 0
+    grouped_reports: u64 = 0
+    /// Deferred study reports can be superseded before the final pass.
+    deferred: u64 = 0
+    opened: u64 = 0
+    temporary: u64 = 0
+    retired: u64 = 0
+    rows_grouped: u64 = 0
+    bases_read: u64 = 0
+    packs_selected: u64 = 0
+    packs_total: u64 = 0
+    body_reused: u64 = 0
+}
+
+priv fn close_index(move ix: IndexStore) needs { std.sys.Fs } { bsqlite.Database.close(move ix.db) }
+
+priv fn load_index(mut ix: IndexStore) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let row = ix.db.query("SELECT body FROM groups WHERE id=0")?
+    if row.is_empty() { return }
+    let .Some(body) = row.rows[0].vals[0].as_blob() else { fail bsqlite.Error.Corrupt }
+    if body.len() < 8 || std.hash.xxh64(body[8..], 0) != std.bytes.load_u64_le(body, 0) { fail bsqlite.Error.Corrupt }
+    ix.run = unpack_record(open_frame(body[8..])?)?
+    let steps = std.mem.take(mut ix.run.ids)
+    let sums = std.mem.take(mut ix.run.sums)
+    if sums.len() != 8 * steps.len() { fail bsqlite.Error.Corrupt }
+    ix.rows.reserve(steps.len())
+    let id: u64 = 0
+    for k in 0..steps.len() {
+        if steps[k] == 0 || steps[k] > std.u64.MAX - id { fail bsqlite.Error.Corrupt }
+        id += steps[k]
+        ix.rows.insert(id, std.bytes.load_u64_le(sums, 8 * k))
+    }
+}
+
+/// Has to come last.
+priv fn save_index(mut ix: IndexStore, move run: IndexRun) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids = ix.rows.keys()
+    ids.sort()
+    run.ids = as_steps(ids)
+    run.sums.reserve(8 * ids.len())
+    for id in ids { run.sums.push_u64_le(ix.rows.get_cloned(id) ?? 0) }
+    let body = frame(wire(run))
+    let row: Vec<u8> = Vec.with_capacity(8 + body.len())
+    row.push_u64_le(std.hash.xxh64(body, 0))
+    row.push_bytes(body)
+    write_rows(mut ix.db, "INSERT OR REPLACE INTO groups VALUES (0,?)", [row], { mut st, body => st.bind(1, bsqlite.OwnedVal.blob(body))? })?
+    ix.run = run
+}
+
+/// What the rows at `ids` have, which is nothing for one that the index does not have.
+priv fn read_pages(mut ix: IndexStore, ids: [u64]) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(ids.len())
+    let first: u64 = 0
+    while first < ids.len() && !ix.rows.contains(ids[first]) {
+        out.push([])
+        first += 1
+    }
+    if first == ids.len() { return out }
+    let st = ix.db.prepare("SELECT body FROM groups WHERE id=?")?
+    defer finish_rows(move st, mut ix.db)?
+    for id in ids[first..] {
+        let .Some(sum) = ix.rows.get_cloned(id) else { out.push([]); continue }
+        st.bind(1, bsqlite.OwnedVal.Int(id.to_i64()))?
+        if st.step(mut ix.db)? != .Row { fail bsqlite.Error.Corrupt }
+        let cell = st.column(0)?
+        let .Some(body) = cell.as_blob() else { fail bsqlite.Error.Corrupt }
+        if std.hash.xxh64(body, 0) != sum { fail bsqlite.Error.Corrupt }
+        out.push(body.to_vec())
+        st.reset(mut ix.db)?
+    }
+    out
+}
+
+/// Rows without a body go.
+priv fn write_pages(mut ix: IndexStore, rows: [(u64, Vec<u8>)]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let gone: Vec<u64> = []
+    let new: Vec<u64> = Vec.with_capacity(rows.len())
+    for k in 0..rows.len() {
+        let id = rows[k].0
+        if !rows[k].1.is_empty() { ix.rows.insert(id, std.hash.xxh64(rows[k].1, 0)); new.push(k) }
+        else if ix.rows.remove(id).is_some() { gone.push(id) }
+    }
+    write_rows(mut ix.db, "DELETE FROM groups WHERE id=?", gone, { mut st, id => st.bind(1, bsqlite.OwnedVal.Int(id.to_i64()))? })?
+    write_rows(mut ix.db, "INSERT OR REPLACE INTO groups VALUES (?,?)", new, { mut st, k =>
+        st.bind(1, bsqlite.OwnedVal.Int(rows[k].0.to_i64()))?
+        st.bind(2, bsqlite.OwnedVal.blob(rows[k].1))?
+    })?
+}
+
+/// Drops all rows from `first` on.
+priv fn forget_pages(mut ix: IndexStore, first: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = ix.db.exec("DELETE FROM groups WHERE id>=$first")?
+    for id in ix.rows.keys() { if id >= first { let _ = ix.rows.remove(id) } }
+}
+
+priv fn ids_about(ix: IndexStore, topic: u64) -> Vec<u64> {
+    let out = [id for id in ix.rows.keys_view() if id >> 52 == topic]
+    out.sort()
+    out
+}
+
+/// `generation` is that of the last run that changed something about the function, and `stamp` stands for the graph and the evidence.
+@derive(bind.Pack)
+priv struct IndexedFunction { name: str, mode: str, generation: i64, stamp: Vec<u8> }
+
+/// Where something starts is counted from the function, and where it ends or leads to from there.
+@derive(bind.Pack)
+priv struct IndexedCode {
+    blocks: Vec<(i64, u64, str)>
+    edges: Vec<(i64, i64, str)>
+    ranges: Vec<(i64, u64)>
+    /// The functions that it depends on, and the pages that it refers to. See `as_steps`.
+    uses: Vec<u64>
+    pages: Vec<u64>
+}
+
+/// Keep the names of layouts for canonical ordering and duplicate witnesses for the same definition.
+/// Each problem has its place, category and text.
+@derive(bind.Pack)
+priv struct IndexedEvidence { abi: str, effects: str, header: str, reasons: Vec<Reason>, layouts: Vec<(str, str)>, problems: Vec<(u64, str, str)> }
+
+priv fn wire<T: bind.Pack>(value: T) -> Vec<u8> {
+    let bytes: buf<u8> = std.buf.new()
+    bind.Pack.pack(value, mut bytes)
+    bind.derive.vec_from_buf(move bytes)
+}
+
+/// Keep short or oversized frames uncompressed. The final flag distinguishes
+/// zlib (which includes a checksum) from a raw frame with a trailing CRC.
+priv fn frame(move bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() >= 64 && bytes.len() <= std.compress.deflate.DEFAULT_MAX_OUT {
+        let packed: Vec<u8> = []
+        let size = std.compress.deflate.deflate_zlib_level_into(bytes, 1, mut packed)
+        if size < bytes.len() { packed.push(1); return packed }
+    }
+    let check = std.hash.crc32(bytes)
+    bytes.push_u32_le(check)
+    bytes.push(0)
+    bytes
+}
+
+priv fn open_frame(frame: [u8]) -> Vec<u8> fails { bsqlite.Error } {
+    if frame.len() < 5 { fail bsqlite.Error.Corrupt }
+    let end = frame.len() - 1
+    if frame[end] == 1 {
+        let .Ok(raw) = try std.compress.deflate.inflate_zlib(frame[..end], std.compress.deflate.Options {}) else { fail bsqlite.Error.Corrupt }
+        return raw
+    }
+    let data = frame[..end - 4]
+    if frame[end] != 0 || std.hash.crc32(data) != std.bytes.load_u32_le(frame, end - 4) { fail bsqlite.Error.Corrupt }
+    data.to_vec()
+}
+
+priv fn unpack_record<T: bind.Pack>(bytes: [u8]) -> T fails { bsqlite.Error } {
+    let .Ok(r) = try bind.reader_with_limit(bytes, bytes.len()) else { fail bsqlite.Error.Corrupt }
+    let value: T = bind.Pack.unpack(bytes, mut r) catch { std.Malformed { .. } => fail bsqlite.Error.Corrupt }
+    if (try bind.finished(bytes, r)).is_err() { fail bsqlite.Error.Corrupt }
+    value
+}
+
+/// Match the query's ordering, including an absent related address sorting
+/// before a real address zero. Equal rows are distinct witnesses.
+priv fn reason_order(a: Reason, b: Reason) -> Ordering {
+    if a.origin != b.origin { return a.origin.cmp(b.origin) }
+    if a.rule != b.rule { return a.rule.cmp(b.rule) }
+    if a.site != b.site { return a.site.cmp(b.site) }
+    if a.detail != b.detail { return a.detail.cmp(b.detail) }
+    let .Some(x) = a.related else { return if b.related.is_none() { .Equal } else { .Less } }
+    let .Some(y) = b.related else { return .Greater }
+    x.cmp(y)
+}
+
+priv fn index_evidence(move why: Explanation, header: str, move layouts: Vec<(str, str)>, problems: [diagnostic.Problem]) -> IndexedEvidence {
+    let reasons = move why.reasons
+    reasons.sort_by { a, b => reason_order(a, b) }
+    layouts.sort()
+    let found: Vec<(u64, str, str)> = [(p.addr, p.category.code(), p.detail.clone()) for p in problems]
+    found.sort()
+    found.dedup()
+    IndexedEvidence { abi: why.signature, effects: why.effects, header: header.clone(), reasons, layouts, problems: found }
+}
+
+priv fn index_code(owner: u64, mut graph: IndexGraph, dependencies: [u64], refs: [IndexRef]) -> IndexedCode {
+    graph.blocks.sort_by { a, b => if a.start == b.start { a.last.cmp(b.last) } else { a.start.cmp(b.start) } }
+    graph.edges.sort_by { a, b =>
+        if a.site != b.site { a.site.cmp(b.site) }
+        else if a.kind != b.kind { a.kind.cmp(b.kind) }
+        else { a.target.cmp(b.target) }
+    }
+    graph.ranges.sort()
+    let pages = [page_of(r.target) for r in refs]
+    pages.dedup()
+    IndexedCode {
+        blocks: [(b.start.wrapping_sub(owner).to_i64(), b.last.wrapping_sub(b.start), b.status.clone()) for b in graph.blocks],
+        edges: [(e.site.wrapping_sub(owner).to_i64(), e.target.wrapping_sub(e.site).to_i64(), e.kind.clone()) for e in graph.edges],
+        ranges: [(first.wrapping_sub(owner).to_i64(), last.wrapping_sub(first)) for (first, last) in graph.ranges],
+        uses: as_steps(dependencies),
+        pages: as_steps(pages),
+    }
+}
+
+priv struct Projection {
+    graph: IndexGraph
+    why: Explanation
+    header: str = "unknown"
+    layouts: Vec<(str, str)> = []
+}
+
+priv fn stamp_text(mut bytes: std.bytes.Bytes, value: str) {
+    bytes.push_u64_le(value.len())
+    bytes.push_str(value)
+}
+
+/// The two halves tell changes to the graph and searchable edges from those to the explanation, header, layouts
+/// or diagnostics.
+priv fn projection_stamp(fun: elf.Function, mode: str, refs: [IndexRef], code: [u8], evidence: [u8]) -> Vec<u8> {
+    let stamp: Vec<u8> = Vec.with_capacity(2 * STAMP_HALF)
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(refs.len())
+    for r in refs { b.push_u64_le(r.site); b.push_u64_le(r.target); b.push_byte(r.kind) }
+    let graph = std.hash.Blake3.new()
+    graph.update(b)
+    graph.update(code)
+    let first = graph.finish()
+    stamp.push_bytes(first[..STAMP_HALF])
+    b.clear()
+    b.push_u64_le(fun.addr)
+    b.push_u64_le(fun.size)
+    stamp_text(mut b, fun.name)
+    stamp_text(mut b, mode)
+    let hash = std.hash.Blake3.new()
+    hash.update(b)
+    hash.update(evidence)
+    let second = hash.finish()
+    stamp.push_bytes(second[..STAMP_HALF])
+    stamp
+}
+
+priv const STAMP_HALF: u64 = 16
+
+/// Bind a group through one prepared statement. Reset finishes the write
+/// before rebinding; always return the statement to the database that owns it.
+priv fn write_rows<T>(mut db: bsqlite.Database, sql: str, rows: [T], bind: (mut bsqlite.Statement, T) -> () fails E) needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    if rows.is_empty() { return }
+    let st = db.prepare(sql)?
+    defer finish_rows(move st, mut db)?
+    for row in rows {
+        bind(mut st, row)?
+        if st.step(mut db)? != .Done { fail bsqlite.Error.Usage }
+        st.reset(mut db)?
+    }
+}
+
+priv fn finish_rows(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => ()
+        .Failed(e) => fail e
+        .WrongOwner(held) => { bsqlite.internal.release_statement(move held); fail bsqlite.Error.Usage }
+    }
+}

@@ -1,0 +1,371 @@
+/// Apply durable choices to a freshly loaded image. Patches address the file
+/// backing, never the loaded address space or the immutable chunks themselves.
+namespace project
+
+priv fn is_annotation(kind: str) -> bool { kind == "comment" || kind == "tag" || kind == "bookmark" }
+
+priv fn project_integer(text: str) -> Option<u64> {
+    if text.starts_with("0x") { return (try std.num.parse_u64_radix(text[2..], 16)).ok() }
+    (try std.num.parse_u64(text)).ok()
+}
+
+priv fn boundary_name(addr: u64) -> str { "sub_${elf.hex(addr)}" }
+
+priv fn project_target(im: elf.Image, edits: [Edit], text: str) -> u64 needs { std.sys.Stdio } fails { driver.Exit } {
+    if text.starts_with("0x") {
+        let .Some(raw) = project_integer(text) else { fail project_error("invalid address $text") }
+        return raw
+    }
+    if address_called(im, edits, text) is .Some(addr) { return addr }
+    fail project_error("no symbol called $text")
+}
+
+priv fn is_renamed(edits: [Edit], addr: u64) -> bool { edits.any { e => e.kind == "rename" && e.addr == addr } }
+
+/// What `name` stands for: what somebody calls that, else what still has the name in the file, else what had it there before somebody
+/// chose another one. `im` has to have the names of the file. With `is_entry`, only a function will do. See `query_target` for the same
+/// with an index.
+priv fn address_called(im: elf.Image, edits: [Edit], name: str, is_entry: bool = false) -> Option<u64> {
+    for e in edits { if e.kind == "rename" && e.value == name { return .Some(e.addr) } }
+    let former = Option<u64>.None
+    // The image can still be without these.
+    for e in edits {
+        if e.kind != "boundary" || boundary_name(e.addr) != name || im.starts_function(e.addr) { continue }
+        if !is_renamed(edits, e.addr) { return .Some(e.addr) }
+        former = .Some(e.addr)
+    }
+    for f in im.functions {
+        if f.name != name { continue }
+        if !is_renamed(edits, f.addr) { return .Some(f.addr) }
+        if former.is_none() { former = .Some(f.addr) }
+    }
+    for s in im.symbols {
+        if s.name != name || (is_entry && !im.starts_function(s.addr)) { continue }
+        if s.kind == .Import && im.exports(name) { continue }
+        if !is_renamed(edits, s.addr) { return .Some(s.addr) }
+        if former.is_none() { former = .Some(s.addr) }
+    }
+    // An import without a stub has the name, but no place in the image.
+    let has_stub = im.symbols.any { s => s.kind == .Import && s.name == name }
+    if !is_entry && !has_stub && !im.exports(name) && (im.relocations.externs.any { e => e.name == name }) { return .None }
+    former
+}
+
+priv fn patch_bytes(value: str) -> Vec<u8> needs { std.sys.Stdio } fails { driver.Exit } {
+    let .Ok(part) = try std.enc.hex_decode_vec(value) else { fail project_error("expected pairs of hexadecimal digits for a patch") }
+    if part.is_empty() { fail project_error("empty patch") }
+    part
+}
+
+/// A virtual address need not have a unique file offset, even in an ELF.
+priv fn patch_offset(im: elf.Image, addr: u64, length: u64) -> u64 needs { std.sys.Stdio } fails { driver.Exit } {
+    let found: Option<u64> = .None
+    for s in im.segments {
+        if addr < s.addr || addr - s.addr >= s.file_size { continue }
+        let off = addr - s.addr
+        if length > s.file_size - off { fail project_error("patch crosses a file-backed region") }
+        let pos = s.offset + off
+        if found is .Some(other) && other != pos { fail project_error("ambiguous address, specify file:OFFSET") }
+        found = .Some(pos)
+    }
+    let .Some(pos) = found else { fail project_error("no file bytes at 0x${elf.hex(addr)}") }
+    pos
+}
+
+priv fn apply_patches(mut bytes: Vec<u8>, edits: [Edit]) needs { std.sys.Stdio } fails { driver.Exit } {
+    let end: u64 = 0
+    for edit in edits {
+        if edit.kind != "patch" { continue }
+        let part = patch_bytes(edit.value)?
+        if edit.addr < end { fail project_error("overlapping patches: clear the earlier one first") }
+        if edit.addr > bytes.len() || part.len() > bytes.len() - edit.addr { fail project_error("patch extends beyond the original image") }
+        for i in 0..part.len() { bytes[edit.addr + i] = part[i] }
+        end = edit.addr + part.len()
+    }
+}
+
+/// What somebody chose to call functions, for the symbol and for the function at each address.
+priv fn chosen_names(edits: [Edit]) -> Map<u64, (str, str)> {
+    let out: Map<u64, (str, str)> = Map.new()
+    for e in edits { if e.kind == "rename" { out.insert(e.addr, (e.value.clone(), e.value.clone())) } }
+    out
+}
+
+/// A name released by another edit is available regardless of address order.
+/// So this checks against what is left of the others.
+priv fn check_names(im: elf.Image, edits: [Edit]) needs { std.sys.Stdio } fails { driver.Exit } {
+    let owners: Map<str, u64> = Map.new()
+    let renamed: Set<u64> = Set.new()
+    let reserved = emit.reserved_names()
+    for e in edits {
+        if e.kind != "rename" { continue }
+        if !c_identifier(e.value) || reserved.contains(e.value) || emit.generated_global(im, e.value) {
+            fail project_error("invalid or reserved function name: ${e.value}")
+        }
+        if owners.contains(e.value) { fail project_error("duplicate function name: ${e.value}") }
+        owners.insert(e.value.clone(), e.addr)
+        renamed.insert(e.addr)
+    }
+    for f in im.functions { if !renamed.contains(f.addr) && owners.contains(f.name) { fail project_error("duplicate function name: ${f.name}") } }
+    for k in 0..im.symbols.len() {
+        let s: view elf.Symbol = im.symbols[k]
+        if renamed.contains(s.addr) && im.by_addr.get_cloned(s.addr) == .Some(k) { continue }
+        if owners.get_cloned(s.name) is .Some(addr) && addr != s.addr { fail project_error("name already used by a symbol: ${s.name}") }
+    }
+}
+
+/// The analysis looks for these in the image itself: where the program starts, and what the compiler and its libraries have.
+priv fn has_a_role(name: str) -> bool { name == "main" || cfg.is_reserved(name) }
+
+/// Puts the chosen names into the image where the old or the new one has a role there, and returns what they replace. All others are for
+/// `lift.World.rename`, and so are those of clones, whose own names say more.
+priv fn assign_roles(mut im: elf.Image, edits: [Edit]) -> Map<u64, (str, str)> {
+    let names = chosen_names(edits)
+    for addr in names.keys() {
+        let own = if im.function_at(addr) is .Some(f) && f.addr == addr { f.name.clone() } else { "" }
+        let is_needed = has_a_role(own) || (names.get_view(addr) is .Some(name) && has_a_role(name.0)) || (im.symbol_at(addr) is .Some(s) && has_a_role(s.name))
+        if !is_needed || lift.is_clone(own) { let _ = names.remove(addr) }
+    }
+    im.exchange_names(mut names)
+    names
+}
+
+/// For commands that only show what is in the image.
+priv fn show_names(mut im: elf.Image, edits: [Edit]) {
+    let names = chosen_names(edits)
+    im.exchange_names(mut names)
+}
+
+/// Instruction starts alone do not constrain a variable-length decoder.
+/// Check the reachable instruction at the cut, not a linear sweep through data.
+priv fn check_extent(im: elf.Image, tables: x86.Tables, f: elf.Function) needs { std.sys.Stdio } fails { driver.Exit } {
+    let end = f.addr + f.size
+    let graph = cfg.build(im, tables, f, watch.Set.new(), cfg.Hints.new())
+    for b in graph.blocks {
+        if b.last_addr() < end && b.after() > end {
+            fail project_error("boundary at 0x${elf.hex(end)} cuts the instruction at 0x${elf.hex(b.last_addr())}")
+        }
+    }
+}
+
+/// Split a containing function only when an explicit new entry is placed in it.
+/// A length never silently swallows another known entry.
+priv fn set_boundary(mut im: elf.Image, edit: Edit) needs { std.sys.Stdio } fails { driver.Exit } {
+    let addr = edit.addr
+    let .Some(size) = project_integer(edit.value) else { fail project_error("expected a function length") }
+    if size == 0 || !im.is_code(addr) || im.section_end(addr) <= addr || size > im.section_end(addr) - addr {
+        fail project_error("invalid code extent at 0x${elf.hex(addr)}")
+    }
+    let alignment: u64 = match im.machine {
+        .Arm64 | .Mips32 => 4
+        .Arm32 => if im.mode_at(addr) == .Thumb { 2 } else if im.mode_at(addr) == .Arm { 4 } else { fail project_error("not ARM or Thumb code") }
+        _ => 1
+    }
+    if addr % alignment != 0 || size % alignment != 0 { fail project_error("misaligned code extent") }
+    let at: u64 = 0
+    while at < im.functions.len() && im.functions[at].addr < addr { at += 1 }
+    let existing = at < im.functions.len() && im.functions[at].addr == addr
+    let next = if existing { at + 1 } else { at }
+    if next < im.functions.len() && im.functions[next].addr < addr + size { fail project_error("boundary overlaps the next function") }
+    let split = !existing && at != 0 && im.functions[at - 1].size > addr - im.functions[at - 1].addr
+    if existing {
+        im.functions[at].size = size
+        im.functions[at].estimated = false
+        im.functions[at].is_part = false
+    } else {
+        if split { im.functions[at - 1].size = addr - im.functions[at - 1].addr }
+        im.functions.push(elf.Function { addr, size, name: boundary_name(addr), is_part: false })
+        im.functions.sort_by { a, b => a.addr.cmp(b.addr) }
+    }
+    if im.machine is .X86 | .I386 | .Arm32 {
+        let tables = im.take_tables()
+        if split { check_extent(im, tables, im.functions[at - 1])? }
+        check_extent(im, tables, im.functions[at])?
+        im.decoder = .Some(tables)
+    }
+}
+
+/// This checks the names, but the image keeps those of the file. See `assign_roles`.
+priv fn apply_project_facts(mut im: elf.Image, edits: [Edit]) needs { std.sys.Stdio } fails { driver.Exit } {
+    let end: u64 = 0
+    for edit in edits {
+        if edit.kind != "boundary" { continue }
+        if edit.addr < end { fail project_error("overlapping explicit function boundaries") }
+        set_boundary(mut im, edit)?
+        end = edit.addr + (project_integer(edit.value) ?? 0)
+    }
+    for edit in edits {
+        if is_annotation(edit.kind) {
+            if !valid_label(edit.value) { fail project_error("invalid ${edit.kind} at 0x${elf.hex(edit.addr)}") }
+            continue
+        }
+        if edit.kind == "type" || edit.kind == "patch" || edit.kind == "boundary" { continue }
+        if !im.starts_function(edit.addr) {
+            fail project_error("orphaned ${edit.kind} at 0x${elf.hex(edit.addr)}; clear the edit or restore its boundary")
+        }
+    }
+    if (edits.any { e => e.kind == "rename" }) { check_names(im, edits)? }
+    validate_declarations(im, edits)?
+}
+
+priv fn apply_project_debug(mut w: lift.World, edits: [Edit]) needs { std.sys.Stdio } fails { driver.Exit } {
+    if edits.is_empty() { return }
+    w.rename(chosen_names(edits))
+    for edit in edits {
+        if edit.kind != "rename" { continue }
+        if w.debug.functions.remove(edit.addr) is .Some(f) {
+            f.name = edit.value.clone()
+            w.debug.functions.insert(edit.addr, move f)
+        }
+    }
+    apply_declarations(mut w, edits)?
+}
+
+pub fn Session.annotations(s: Session, im: elf.Image) -> Map<u64, str> {
+    let by_function: Map<u64, str> = Map.new()
+    for edit in s.edits {
+        if !is_annotation(edit.kind) { continue }
+        let .Some(f) = im.function_at(edit.addr) else { continue }
+        let text = by_function.remove(f.addr) ?? ""
+        text.push("/* ${edit.kind} 0x${elf.hex(edit.addr)}: ${edit.value.replace("*/", "* /")} */\n")
+        by_function.insert(f.addr, move text)
+    }
+    by_function
+}
+
+priv fn choice(action: str, args: [str], im: elf.Image, edits: [Edit]) -> Edit needs { std.sys.Stdio } fails { driver.Exit } {
+    let clearing = action == "clear"
+    let i: u64 = if clearing { 1 } else { 0 }
+    let kind = if clearing { args[0].clone() } else { action.clone() }
+    let value = if clearing { "" } else { args[args.len() - 1].clone() }
+    if !clearing && !valid_label(value) { fail project_error("empty or multiline value for $kind") }
+    let target = args[i]
+    if kind == "type" { return Edit { kind, addr: 0, key: target.clone(), value } }
+    if kind == "patch" {
+        let size = if clearing { 1 } else { patch_bytes(value)?.len() }
+        let offset = if target.starts_with("file:") {
+            let .Some(off) = project_integer(target[5..]) else { fail project_error("expected file:OFFSET") }
+            off
+        } else { patch_offset(im, project_target(im, edits, target)?, size)? }
+        return Edit { kind, addr: offset, value }
+    }
+    let address = project_target(im, edits, target)?
+    if is_annotation(kind) {
+        if !clearing && im.segment_at(address).is_none() { fail project_error("annotation outside the image") }
+        return Edit { kind, addr: address, value }
+    }
+    let addr = im.code_address(address)
+    if kind == "boundary" && !clearing {
+        let .Some(length) = project_integer(value) else { fail project_error("expected a function length") }
+        return Edit { kind, addr, value: "$length" }
+    }
+    let key = if kind == "variable" { args[i + 1].clone() } else { "" }
+    Edit { kind, addr, key, value }
+}
+
+priv fn author_name() -> str needs { std.sys.Env } {
+    let name = std.sys.Env.var("BLOODCOMP_AUTHOR") ?? std.sys.Env.var("USER") ?? "local"
+    if valid_label(name) { name } else { "local" }
+}
+
+/// Each row has the verb and its literal arguments. In particular there is no
+/// way for a row to switch projects or images or to run another command.
+priv fn read_batch(path: str) -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Stdio } fails { driver.Exit } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail project_error("cannot read edits from $path: $kind")
+        std.Malformed { .. } => fail project_error("$path: expected UTF-8")
+    }
+    let rows: Vec<Vec<str>> = std.json.decode(text) catch {
+        std.json.Bad { .. } => fail project_error("$path: expected a JSON array of edit argument arrays")
+    }
+    if rows.is_empty() { fail project_error("$path: no edits") }
+    for k in 0..rows.len() {
+        let row: [str] = rows[k]
+        if row.is_empty() || driver.edit_arity(row[0], row[1..]) != .Some(row.len() - 1) {
+            fail project_error("$path: invalid edit or argument count in row ${k + 1}")
+        }
+        if row.any({ arg => !valid_label(arg) }) { fail project_error("$path: empty or multiline argument in row ${k + 1}") }
+    }
+    rows
+}
+
+priv fn edit_slot(e: Edit) -> EditSlot { EditSlot { kind: e.kind.clone(), addr: e.addr, key: e.key.clone() } }
+
+/// Names and clears see earlier rows. All addresses refer to the image at the
+/// start of the transaction. Validate the resulting overlay as a whole, so
+/// related types and signatures can be replaced together.
+priv fn proposed_edits(request: driver.Options, batch: [Vec<str>], im: elf.Image, state: ProjectState, mut changes: Vec<Edit>) -> Vec<Edit> needs { std.sys.Stdio } fails { driver.Exit } {
+    let active: Map<EditSlot, Edit> = Map.new()
+    active.reserve(state.edits.len() + batch.len())
+    for e in state.edits { active.insert(edit_slot(e), e.clone()) }
+    for i in 0..std.num.max(1u64, batch.len()) {
+        let e = if batch.is_empty() { choice(request.action, request.operands, im, active.values_view())? }
+            else { choice(batch[i][0], batch[i].view_of()[1..], im, active.values_view())? }
+        if e.value.is_empty() {
+            if active.remove(edit_slot(e)).is_none() { fail project_error("no matching ${e.kind} edit") }
+        } else { active.insert(edit_slot(e), e.clone()) }
+        changes.push(move e)
+    }
+    let next: Vec<Edit> = Vec.with_capacity(active.len())
+    for (_, edit) in move active.into_entries() { next.push(move edit) }
+    next.sort_by { a, b => history_order(a, b) }
+    next
+}
+
+priv fn changes_bytes(action: str, args: [str]) -> bool { action == "patch" || (action == "clear" && args[0] == "patch") }
+
+priv fn edit_command(request: driver.Options) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { bsqlite.Error, driver.Exit } {
+    let batch = if request.action == "apply" { read_batch(request.operands[0])? } else { [] }
+    let patch = changes_bytes(request.action, request.operands) || batch.any({ row => changes_bytes(row[0], row.view_of()[1..]) })
+    let ProjectInput { bytes, debug, state } = open_project(request.file, true, request.image)?
+    // Resolve targets against the same patched discovery as the project queries.
+    let cache: Option<AnalysisCache> = if request.uses_cache && index_location(state) is .Some(found) { .Some(found.discovery) } else { .None }
+    let original: Vec<u8> = if patch { bytes.clone() } else { [] }
+    let sidecar = if patch { debug.clone() } else { Option<Vec<u8>>.None }
+    apply_patches(mut bytes, state.edits)?
+    let (im, external) = load(request.file, move bytes, .Automatic, cache, move debug)?
+    let changes: Vec<Edit> = Vec.with_capacity(std.num.max(1u64, batch.len()))
+    let next = proposed_edits(request, batch, im, state, mut changes)?
+    if patch {
+        apply_patches(mut original, next)?
+        let (updated, info) = load(request.file, move original, .Automatic, .None, move sidecar)?
+        check_patch_mapping(im, updated, next)?
+        im = move updated
+        external = move info
+    }
+    apply_project_facts(mut im, next)?
+    if has_declarations(next) {
+        let w = lift.World.new(move im)
+        w.use_debug(move external)
+        apply_project_debug(mut w, next)?
+    }
+    let (db, lease) = project_db(request.file, true)?
+    defer close_project(move db, move lease)
+    check_identity(mut db, state)?
+    record_edits(mut db, state, changes, author_name(), request.action)?
+    commit_project(mut db, request.file)?
+}
+
+priv fn project_command(request: driver.Options, mut out: std.bytes.Bytes, trouble: driver.Trouble) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, driver.Exit } {
+    if driver.is_index_command(request.action) { indexed_command(request, mut out, trouble)?; return }
+    match request.action {
+        "add" | "images" | "diff" | "export" | "compact" => project_tools(request, request.action, mut out)?
+        "status" => project_status(request, mut out)?
+        "history" | "edits" | "changes" | "checkpoint" | "restore" | "undo" | "redo" => {
+            let write = request.action != "history" && request.action != "edits" && request.action != "changes"
+            let (db, lease) = project_db(request.file, write)?
+            defer close_project(move db, move lease)
+            let id = project_image(mut db, request.image)?
+            if project_version(mut db)? == 1 {
+                if request.action == "changes" { fail project_error("unknown checkpoint: ${request.operands[0]}") }
+                return
+            }
+            let start = out.len()
+            errdefer out.truncate(start)
+            if request.action == "changes" { checkpoint_changes(mut db, id, request.operands, mut out)?; return }
+            project_history(mut db, id, request.action, request.operands.get_cloned(0) ?? "", author_name(), mut out)?
+            if write { commit_project(mut db, request.file)? }
+        }
+        _ => edit_command(request)?
+    }
+}

@@ -1,0 +1,148 @@
+namespace project
+
+priv fn tools_output(move args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, driver.Exit, std.Malformed } {
+    let request = driver.options(move args)?
+    let out = std.bytes.Bytes.new()
+    project_tools(request, request.action, mut out)?
+    out.to_str()?
+}
+
+priv fn tools_status(move args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        try { let _ = tools_output(move args)?; 0u8 } catch {
+            driver.Exit { code } => code
+            _ => ?
+        }
+    }
+}
+
+test "add allocates stable IDs, honors the symbol choice and rolls back rejected images" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bcdb-add")?
+        defer std.r#test.TempDir.close(move folder)?
+        let path = std.path.join(folder.path(), "images.bcdb")
+        let file = std.path.join(folder.path(), "second.elf")
+        import_project(driver.options(["import", "first.elf", "-o", path.clone()])?, bloodcomp.versioned_library())?
+        let bytes = bloodcomp.versioned_library()
+        bytes.push(0x81)
+        std.sys.Fs.write(file, bytes)?
+        assert tools_status(["add", path.clone(), file.clone(), "--pdb", "missing"])? == 1
+        assert tools_status(["add", path.clone(), file.clone(), "--image", "02"])? == 1
+        let _ = tools_output(["add", path.clone(), file.clone(), "--no-pdb"])?
+        assert tools_status(["add", path.clone(), file.clone()])? == 1
+        let _ = tools_output(["add", path.clone(), file.clone(), "--image", "third"])?
+        std.sys.Fs.remove(file)?
+        let listing = tools_output(["images", path.clone()])?
+        assert listing.contains("1\t\"first.elf\"") && listing.contains("2\t\"second.elf\"") && listing.contains("3\t\"third\"")
+        let (db, lease) = project_db(path, false)?
+        defer close_project(move db, move lease)
+        assert read_project_image(mut db, 2, true)?.bytes == bytes
+        assert project_number(db.query("SELECT count(*) FROM chunks")?)? == 2
+    }
+}
+
+/// Exercise the storage boundary: debug payloads are opaque here, even when
+/// there is no matching file on disk and two images share the same bytes.
+priv fn comparison_project(path: str, reversed: bool, changed: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    create_schema(mut db)?
+    let left: i64 = if reversed { 2 } else { 1 }
+    let right: i64 = if reversed { 1 } else { 2 }
+    let bytes = bloodcomp.versioned_library()
+    store_image(mut db, left, "left", bytes.clone(), if changed { b"new\0" } else { b"old\0" })?
+    if changed { bytes.push(0x80) }
+    if changed { store_image(mut db, 3, "added", bytes.clone(), b"")? }
+    store_image(mut db, right, "right", move bytes, b"")?
+    export_edits(mut db, right, [Edit { kind: "variable", addr: 0x1080, key: "rdi", value: if changed { "int dst" } else { "int src" } }])?
+    let _ = db.exec("COMMIT")?
+}
+
+test "diff pairs images by logical name, not ID, and compares PDB, unmapped bytes and keyed edits" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bcdb-diff")?
+        defer std.r#test.TempDir.close(move folder)?
+        let a = std.path.join(folder.path(), "a")
+        let b = std.path.join(folder.path(), "b")
+        let c = std.path.join(folder.path(), "c")
+        comparison_project(a, false, false)?
+        comparison_project(b, true, false)?
+        comparison_project(c, true, true)?
+        assert tools_output(["diff", a.clone(), a.clone()])?.is_empty()
+        assert tools_output(["diff", a.clone(), b.clone()])?.is_empty()
+        let delta = tools_output(["diff", a.clone(), c.clone()])?
+        assert delta.contains("+ \"added\" image ") && delta.contains("- \"left\" pdb ") && delta.contains("+ \"left\" pdb ")
+        assert delta.contains("- \"right\" image ") && !delta.contains("\"left\" image ")
+        assert delta.contains("- \"right\" variable 0x0000000000001080 \"rdi\" \"int src\"")
+        assert delta.contains("+ \"right\" variable 0x0000000000001080 \"rdi\" \"int dst\"")
+        assert tools_output(["diff", c.clone(), a.clone()])?.contains("- \"added\" image ")
+    }
+}
+
+priv fn tools_history(path: str, restore: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, driver.Exit } {
+    let (db, lease) = project_db(path, true)?
+    defer close_project(move db, move lease)
+    let out = std.bytes.Bytes.new()
+    if restore {
+        project_history(mut db, 1, "restore", "private-checkpoint", "tester", mut out)?
+    } else {
+        let first = project_edits(mut db, 1)?
+        record_edits(mut db, first, [Edit { kind: "comment", addr: 0x1080, value: "discarded-comment" }], "tester", "before")?
+        project_history(mut db, 1, "checkpoint", "private-checkpoint", "tester", mut out)?
+        let second = project_edits(mut db, 1)?
+        record_edits(mut db, second, [
+            Edit { kind: "comment", addr: 0x1080, value: "line one\nline two" },
+            Edit { kind: "patch", addr: 0x80, value: "cc" },
+        ], "tester", "after")?
+        store_parts(mut db, "orphan", b"discarded-payload")?
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+test "compact keeps checkpoints while clean export retains original inputs and active edits only" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bcdb-clean")?
+        defer std.r#test.TempDir.close(move folder)?
+        let path = std.path.join(folder.path(), "source")
+        let clean = std.path.join(folder.path(), "clean")
+        comparison_project(path, false, false)?
+        tools_history(path, false)?
+        let _ = tools_output(["compact", path.clone()])?
+        let _ = tools_output(["export", path.clone(), "--clean", "-o", clean.clone()])?
+        assert tools_output(["diff", path.clone(), clean.clone()])?.is_empty()
+        let saved = std.sys.Fs.read(clean)?
+        assert std.bytes.rfind(saved, b"discarded-comment").is_none()
+        assert std.bytes.rfind(saved, b"private-checkpoint").is_none()
+        assert std.bytes.rfind(saved, b"discarded-payload").is_none()
+        tools_history(path, true)?
+        let delta = tools_output(["diff", path.clone(), clean.clone()])?
+        assert delta.contains("discarded-comment") && delta.contains("line one\\nline two") && delta.contains("patch ")
+        assert tools_status(["export", path.clone(), "--clean", "-o", clean.clone()])? == 1
+        assert std.sys.Fs.read(clean)? == saved
+        let (db, lease) = project_db(clean, false)?
+        defer close_project(move db, move lease)
+        let input = read_project_image(mut db, 1, true)?
+        assert input.bytes == bloodcomp.versioned_library()
+        assert input.debug is .Some(pdb) && std.bytes.eq(pdb, b"old\0")
+    }
+}
+
+test "export rejects a corrupt later image without publishing a partial project" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bcdb-incomplete")?
+        defer std.r#test.TempDir.close(move folder)?
+        let path = std.path.join(folder.path(), "source")
+        let clean = std.path.join(folder.path(), "clean")
+        comparison_project(path, false, false)?
+        change_project(path, "DELETE FROM parts WHERE source='image:2'")?
+        let rejected = try {
+            let _ = tools_output(["export", path.clone(), "--clean", "-o", clean.clone()])?
+            false
+        } catch {
+            bsqlite.Error.Corrupt => true
+            _ => ?
+        }
+        assert rejected
+        assert !std.sys.Fs.exists(clean)? && std.sys.Fs.list(folder.path())?.len() == 1
+    }
+}
