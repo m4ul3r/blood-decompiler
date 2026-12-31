@@ -106,6 +106,9 @@ for subsequent use. Temporary reads by parallel tasks are counted separately and
 graph more than once. `retired packed` counts final graphs skipped at printing, not intermediate reports
 that a later round replaced.
 `study packs` counts the packs selected for the current loader assumptions, before inspecting their contents.
+`study decompression` counts successful control and payload inflations and the bytes they produced, not
+compressed file sizes. Logical bytes count the studies in accepted packs before compression. Repeated
+private graph reads can inflate the same bytes more than once. Uncompressed members need no inflation.
 `row checks` counts functions checked together and individual proof pages fetched when a group could not
 be reused. The same page can be requested in two print batches. `body-only inputs` counts individual
 observations proved by body identity and their direct arguments without replaying a table log.
@@ -221,6 +224,11 @@ undo. The scheduler still applies all results in the usual order, and an old res
 The directory lets a run skip packs for a different mapping or debug source. It is not evidence for a
 hit: each selected pack must still match the program and the loader. A group can replay its combined
 read list without unpacking the individual lists. A changed input sends it back to those lists.
+The index checks a pack's complete contents before trusting its directory. Looking up a job or a group
+in that directory needs no decompression. Jobs in the same wave share a control stream once any of
+them needs it. It contains contracts and individual lookups but not the function graphs. Older answers
+can stay compressed when a newer one fits. Graphs and final lifts have independent frames. Keeping
+an answer through compaction does not require decompressing its frame.
 In a wave, unchanged groups can skip the individual jobs. A group names the exact studies from checked
 packs, in order. All the lookups of its members must still match in this wave. A mismatch, a lost read
 log or a removed pack sends the work back to individual checks. The optional scheduling data is bounded
@@ -554,6 +562,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   A known wide-string reader keeps the address and can show a comment in the target's code units. Reads that go
   through initialized pointers, cross a terminator, or expose storage can rule out a replacement without proving
   any encoding. A guess at wide text for an otherwise untyped escaping address is marked as possible.
+  `decompile` and `fragments` can show a short suffix or the empty string beside its original address.
+  For writable data, `initial:` describes bytes in the file, not the value after a write. A long preview
+  shows both ends and the byte count before the zero, once per address in a function. A known access
+  that crosses that zero rules the preview out, even if the access starts earlier than the text.
 - An argument of one letter or none is a literal only if the callee reads a text there: a library function or a format says
   so, or a function of the file hands it to one of these, or gets a longer text in another call (`emit/texts`). That
   function must not do anything else with the address: no store, no return, no index, no loop over the bytes, no
@@ -864,6 +876,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Outgoing.fresh`). One call that finds nothing at all, also not in the words behind the first one, shows that there are none (`World.wordless`): `_errno` is often called
   between the arguments of another function. What a call only seems to take that way must not count as a use of the place
   (`Lifter.touched`), or the call that it is for loses it.
+- For a fixed i386 library call, `decompile` shows the arguments directly when only the call can see the pushed words.
+  Reads that supplied them keep their original order. A live spill, an address passed on to another reader or a partial
+  access can keep the stack assignments in the listing. `fragments` and `unit` keep the original memory operations.
 - On i386, a word on the stack without a value is padding of a structure if one with a value comes behind it for the same call
   (`Lifter.is_unset_part`). A register that is only pushed to move the stack pointer has no value either: `only_room` has those. A word that
   is not even written still ends the arguments. At `-O0`, a variable that nothing reads can lie behind such a hole, and would become one.
@@ -1612,8 +1627,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   note, if the function saves a register right below it (`word_before` in `tests/by_value.c`).
 - On 32-bit machines, `table[k - 1000]` without any test of `k` counts in a unit from what is 4,000 bytes in front of the table. If
   that is another variable, there is no note.
-- A project refresh can skip unrelated proof pages and individual read logs. It still inflates the
-  eligible study packs, applies results in order and combines the retained inputs for all current bodies.
+- A project refresh still reads and authenticates the eligible study packs, even those it never
+  decompresses. It applies results in order and combines the retained inputs for all current bodies.
   Type and record propagation still cross functions.
   ARM32 aggregate inference reads the calls and register pairs of every final body.
   An edit can have a wide effect: a prototype for `lua_gettop` can change a field in a record shared

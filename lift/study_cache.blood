@@ -20,26 +20,47 @@ pub fn fingerprint(raw: [u8]) -> Fingerprint {
 @derive(Copy, Eq, Hash, Ord, bind.Pack)
 priv enum Stage { Survey, Study, Last }
 
-/// What one analysis left. `seen` stands for what it found where it looked.
+/// A result is saved once with its observed inputs. The graph lives apart
+/// from the much smaller part the scheduler needs. A retained member can
+/// pass through compaction still compressed.
 @derive(bind.Pack)
 priv struct Study { key: StudyKey, left: Vec<u8>, looks: watch.Log }
 
-/// New results are only ever sorted, trimmed and written, not looked up. Keep the wire bytes
-/// instead of holding a separate allocation for every map's owners until the end of analysis.
 @derive(Copy, Eq, Ord, bind.Pack)
 priv struct StudyKey { pc: u64, stage: Stage, seen: Fingerprint }
 
-priv struct SavedStudy { study: StudyKey, weight: u64, size: u64, raw: Vec<u8>, serial: u64 }
+priv struct SavedStudy {
+    study: StudyKey
+    weight: u64
+    size: u64
+    serial: u64
+    left: Vec<u8>
+    reads: Vec<u8>
+    graph: Vec<u8>
+    framed: bool
+}
 
-/// Offsets into one inflated pack. A length around the study lets us skip both
-/// the result and the trailing read log without allocating either one.
+/// The control offsets and logical size fit in 32 bits by MAX_PACK_BYTES.
+/// Graph and stop are offsets in the separate member area.
 @derive(Copy)
-priv struct Entry { key: StudyKey, start: u64, left: u64, looks: u64, end: u64 }
+priv struct Entry { key: StudyKey, graph: u64, stop: u64, left: u32, looks: u32, end: u32, size: u32 = 0 }
+
+/// Only the directory is needed for the older chains and group bindings.
+/// `cold` is cleared on the first request, including a failed inflation.
+priv struct SourcePack {
+    bytes: Vec<u8> = []
+    start: u64 = 0
+    members: u64 = 0
+    expected: u64 = 0
+    logical: u64 = 0
+    cold: bool = false
+    raw: Vec<u8> = []
+}
 
 /// Older answers for the same function and stage form a chain, newest first.
 priv struct KnownStudy { older: Option<u64>, pack: u64, study: Entry, needed: bool = false }
 
-priv struct NewStudy { weight: u64, study: Study }
+priv struct NewStudy { weight: u64, study: Study, graph: Vec<u8> = [] }
 
 /// Uncompressed study bytes charged to eviction, not counting the frame lengths.
 pub struct StudyPack { pub body: Vec<u8>, pub size: u64 }
@@ -63,7 +84,11 @@ pub struct StudyCache {
     pub order_reused: bool = false
     priv latest: Map<(u64, Stage), u64> = Map.new()
     priv known: Vec<KnownStudy> = []
-    priv raw: Vec<Vec<u8>> = []
+    priv packs: Vec<SourcePack> = []
+    priv cold: u64 = 0
+    pub expanded: u64 = 0
+    pub control_bytes: u64 = 0
+    pub eligible_bytes: u64 = 0
     /// Which of the packs from before had something that was needed.
     pub used: Vec<bool> = []
     priv new: Vec<SavedStudy> = []
@@ -129,78 +154,153 @@ priv const PACK: u64 = 256 * 1024
 /// The largest function of SQLite takes an eighth of this.
 priv const MOST_STUDY_BYTES: u64 = 1024 * 1024
 
-priv fn entries(raw: [u8]) -> Vec<Entry> fails { std.Malformed } {
-    // Even a one-byte record adds at most one byte of framing per byte.
-    let r = bind.reader_with_limit(raw, 2 * bind.MAX_PACK_BYTES) catch { bind.TooLarge { .. } => return [] }
-    let count = bind.open_vec_header<Study>(raw, mut r)?
-    defer bind.leave(mut r)
-    let size = r.at
-    // At least a length, PC, stage, two fingerprint words and three vector counts.
-    if count > (raw.len() - r.at) / 8 { return [] }
-    let out: Vec<Entry> = Vec.with_capacity(count)
-    for _ in 0..count {
-        let bytes: u64 = bind.Pack.unpack(raw, mut r)?
-        if bytes > raw.len() - r.at { return [] }
-        size += bytes
-        if size > bind.MAX_PACK_BYTES { return [] }
-        let start = r.at
-        let end = start + bytes
-        let key: StudyKey = bind.Pack.unpack(raw, mut r)?
-        let length: u64 = bind.Pack.unpack(raw, mut r)?
-        if r.at > end || length > end - r.at || end - r.at - length < 2 { return [] }
-        out.push(Entry { key, start, left: r.at, looks: r.at + length, end })
-        r.at = end
-    }
-    bind.finished(raw, r)?
-    out
+/// Charge the logical answer, not its compressed form or how many waves
+/// share it. A study originally held a length-prefixed graph in the empty
+/// `encoded` slot. A last lift stores its entire answer in the member.
+priv fn answer_size(stage: Stage, left: u64, graph: u64) -> u64 {
+    if graph == 0 { return left }
+    if stage == .Last { return graph }
+    left + graph + bind.varint_len(graph) - 1
 }
 
-/// A pack of another base is as good as none, and so is a damaged one.
-priv fn open_pack(base: [u8; 32], body: [u8]) -> (Vec<u8>, Vec<Entry>) {
-    if body.len() <= 32 { return ([], []) }
-    let packed = body[32..]
-    if !std.bytes.eq(std.hash.blake3_keyed(base, packed), body[..32]) { return ([], []) }
-    let .Ok(raw) = try std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options {}) else { return ([], []) }
-    let .Ok(index) = try entries(raw) else { return ([], []) }
-    if index.is_empty() { return ([], []) }
-    (raw, index)
+/// After the tag: control stream length, directory, control stream, then
+/// graph frames. A nonempty frame needs at least five bytes. Lengths 1–4
+/// instead refer back that many slots at the same address and stage.
+priv fn directory(body: [u8]) -> (SourcePack, Vec<Entry>) fails { std.Malformed } {
+    if body.len() < 37 { return (SourcePack {}, []) }
+    let packed = std.bytes.load_u32_le(body, 32).to_u64()
+    let bytes = body[36..]
+    let reader = bind.reader_with_limit(bytes, 2 * bind.MAX_PACK_BYTES) catch { bind.TooLarge { .. } => return (SourcePack {}, []) }
+    let count = bind.open_vec_header<Entry>(bytes, mut reader)?
+    defer bind.leave(mut reader)
+    // Each slot has a PC, stage, two words of fingerprint and three lengths.
+    if count == 0 || count > (bytes.len() - reader.at) / 7 { return (SourcePack {}, []) }
+    let jobs: Vec<Entry> = Vec.with_capacity(count)
+    let data: u64 = 0
+    let total: u64 = 0
+    let logical = reader.at
+    for _ in 0..count {
+        let start = reader.at
+        let key: StudyKey = bind.Pack.unpack(bytes, mut reader)?
+        logical += reader.at - start
+        let left = bind.unsigned(bytes, mut reader, MOST_STUDY_BYTES)?
+        let reads = bind.unsigned(bytes, mut reader, bind.MAX_PACK_BYTES)?
+        let length = bind.unsigned(bytes, mut reader, MOST_STUDY_BYTES + 4)?
+        if reads < 2 || data + left + reads > bind.MAX_PACK_BYTES { return (SourcePack {}, []) }
+        if key.stage == .Survey && length != 0 { return (SourcePack {}, []) }
+        if key.stage == .Last && (left != 0 || length == 0) { return (SourcePack {}, []) }
+        let graph = total
+        let stop = total
+        if length > 0 && length <= 4 {
+            if length > jobs.len() { return (SourcePack {}, []) }
+            let earlier = jobs[jobs.len() - length]
+            if earlier.key.pc != key.pc || earlier.key.stage != key.stage || earlier.graph == earlier.stop { return (SourcePack {}, []) }
+            graph = earlier.graph
+            stop = earlier.stop
+        } else {
+            total += length
+            if total > bytes.len() { return (SourcePack {}, []) }
+            stop = total
+        }
+        jobs.push(Entry { key, graph, stop, left: data.to_u32(), looks: (data + left).to_u32(), end: (data + left + reads).to_u32() })
+        data += left + reads
+    }
+    if packed == 0 || packed > bytes.len() - reader.at || bytes.len() - reader.at - packed != total { return (SourcePack {}, []) }
+    let members = 36 + reader.at + packed
+    for job in mut jobs {
+        let graph = if job.graph == job.stop { 0 } else {
+            let .Some(n) = graph_frame_size(body[members + job.graph..members + job.stop]) else { return (SourcePack {}, []) }
+            n
+        }
+        let size = answer_size(job.key.stage, (job.looks - job.left).to_u64(), graph)
+        if size > MOST_STUDY_BYTES { return (SourcePack {}, []) }
+        job.size = size.to_u32()
+        logical += bind.varint_len(size) + size + (job.end - job.looks).to_u64()
+        if logical > bind.MAX_PACK_BYTES { return (SourcePack {}, []) }
+    }
+    (SourcePack { start: 36 + reader.at, members, expected: data, logical, cold: true }, jobs)
+}
+
+/// Authenticate *all* bytes before consulting even the first directory
+/// entry. In particular a damaged graph cannot authorize a metadata hit.
+priv fn open_pack(base: [u8; 32], body: [u8]) -> (SourcePack, Vec<Entry>) {
+    if body.len() <= 32 || !std.bytes.eq(std.hash.blake3_keyed(base, body[32..]), body[..32]) { return (SourcePack {}, []) }
+    directory(body) ?? (SourcePack {}, [])
+}
+
+/// Several waves can produce identical IR with different contracts or logs.
+/// Compare the actual bytes, not a guessed identity such as the PC alone.
+priv fn same_member(studies: [SavedStudy], i: u64) -> u64 {
+    let s: view SavedStudy = studies[i]
+    if s.graph.is_empty() { return 0 }
+    for back in 1..=std.num.min(4u64, i) {
+        let other: view SavedStudy = studies[i - back]
+        if s.study.pc != other.study.pc || s.study.stage != other.study.stage { break }
+        if s.framed == other.framed && std.bytes.eq(s.graph, other.graph) { return back }
+    }
+    0
 }
 
 priv fn close_pack(base: [u8; 32], studies: [SavedStudy]) -> StudyPack {
-    let bytes = bind.varint_len(studies.len())
-    let framing: u64 = 0
-    for s in studies { bytes += s.raw.len(); framing += bind.varint_len(s.raw.len()) }
-    let raw: Vec<u8> = Vec.with_capacity(bytes + framing)
-    bind.Pack.pack(studies.len(), mut raw.items)
-    for s in studies { bind.Pack.pack(s.raw.len(), mut raw.items); raw.push_bytes(s.raw) }
-    let packed: Vec<u8> = []
-    let _ = std.compress.deflate.deflate_zlib_level_into(raw.view_of(), 1, mut packed)
-    let body: Vec<u8> = Vec.with_capacity(32 + packed.len())
-    body.push_bytes(std.hash.blake3_keyed(base, packed))
-    body.push_bytes(packed)
-    StudyPack { body, size: bytes }
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let index: Vec<u8> = Vec.filled(36, 0u8)
+    let bytes: u64 = 0
+    for s in studies { bytes += s.left.len() + s.reads.len() }
+    let control: Vec<u8> = Vec.with_capacity(bytes)
+    let members: Vec<u8> = []
+    bind.Pack.pack(studies.len(), mut index.items)
+    let logical = index.len() - 36
+    for i in 0..studies.len() {
+        let s: view SavedStudy = studies[i]
+        let start = index.len()
+        bind.Pack.pack(s.study, mut index.items)
+        logical += index.len() - start + bind.varint_len(s.size) + s.size + s.reads.len()
+        bind.Pack.pack(s.left.len(), mut index.items)
+        bind.Pack.pack(s.reads.len(), mut index.items)
+        control.push_bytes(s.left)
+        control.push_bytes(s.reads)
+        let back = same_member(studies, i)
+        let first = members.len()
+        if back == 0 && !s.graph.is_empty() {
+            if s.framed { members.push_bytes(s.graph) }
+            else { write_graph_frame(s.graph, mut scratch, mut members) }
+        }
+        bind.Pack.pack(if back != 0 { back } else { members.len() - first }, mut index.items)
+    }
+    let length = std.compress.deflate.deflate_zlib_level_with_scratch_into(control.view_of(), 1, mut scratch, mut index)
+    index.put_u32_le(32, length.to_u32())
+    index.push_bytes(members)
+    let tag = std.hash.blake3_keyed(base, index.view_of()[32..])
+    for i in 0..32 { index[i] = tag[i] }
+    StudyPack { body: index, size: logical }
 }
 
-/// Makes the studies in `packs` available.
-pub fn StudyCache.open(mut s: StudyCache, packs: Vec<Vec<u8>>) needs { std.tasks.Tasks } {
+/// Make the ordered slots visible without decompressing the eligible packs.
+pub fn StudyCache.open(mut s: StudyCache, move packs: Vec<Vec<u8>>) needs { std.tasks.Tasks } {
     s.prior = Map.new()
     s.pending = []
-    let first = s.used.len()
     let base = s.base
     let opened = std.tasks.par_map_dynamic(packs.view_of(), 1, { body => open_pack(base, body) })
-    let count: u64 = 0
+    let count = s.known.len()
     for pack in opened { count += pack.1.len() }
     s.known.reserve(count)
     s.latest.reserve(count)
-    for (raw, studies) in move opened {
-        if !studies.is_empty() { s.tags.push_bytes(packs[s.used.len() - first].view_of()[..32]) }
+    let i: u64 = 0
+    for (source, studies) in move opened {
+        if !studies.is_empty() {
+            s.tags.push_bytes(packs[i].view_of()[..32])
+            source.bytes = std.mem.take(mut packs[i])
+            s.eligible_bytes += source.logical
+            s.cold += 1
+        }
         let pack = s.used.len()
-        s.raw.push(move raw)
+        s.packs.push(move source)
         for study in move studies {
             let older = s.latest.replace((study.key.pc, study.key.stage), s.known.len())
             s.known.push(KnownStudy { older, pack, study })
         }
         s.used.push(false)
+        i += 1
     }
 }
 
@@ -243,9 +343,9 @@ pub fn StudyCache.close_groups(s: StudyCache) -> Vec<u8> {
 }
 
 /// Trimming and pack boundaries count only the result, not what was looked up.
-priv fn StudyCache.save(mut s: StudyCache, key: StudyKey, size: u64, weight: u64, move raw: Vec<u8>) {
-    s.size += size
-    s.new.push(SavedStudy { study: key, weight, size, raw, serial: s.new.len() })
+priv fn StudyCache.save(mut s: StudyCache, move saved: SavedStudy) {
+    s.size += saved.size
+    s.new.push(move saved)
 }
 
 /// How many bytes this run has to add.
@@ -262,14 +362,18 @@ pub fn StudyCache.close(mut s: StudyCache, is_alone: bool = false) -> Vec<StudyP
         for one in move std.mem.take(mut s.known) {
             if one.needed {
                 let entry = one.study
-                let size = entry.looks - entry.left
-                s.save(entry.key, size, size, s.raw[one.pack].slice(entry.start, entry.end))
+                let p: view SourcePack = s.packs[one.pack]
+                let saved = SavedStudy { study: entry.key, size: entry.size.to_u64(), weight: entry.size.to_u64(), serial: s.new.len(),
+                    left: p.raw.slice(entry.left.to_u64(), entry.looks.to_u64()), reads: p.raw.slice(entry.looks.to_u64(), entry.end.to_u64()),
+                    graph: member(p, entry).to_vec(), framed: true }
+                s.save(move saved)
             }
         }
     } else {
         s.known = []
     }
-    s.raw = []
+    s.packs = []
+    s.cold = 0
     s.trim()
     s.new.sort_by { a, b => a.study.cmp(b.study) }
     if !s.pending.is_empty() && !s.new.is_empty() {
@@ -304,47 +408,111 @@ priv fn seen_at(w: World, looks: watch.Log) -> Fingerprint {
 
 priv fn StudyCache.left(s: StudyCache, k: u64) -> [u8] {
     let one: view KnownStudy = s.known[k]
-    s.raw[one.pack].view_of()[one.study.left..one.study.looks]
+    s.packs[one.pack].raw.view_of()[one.study.left.to_u64()..one.study.looks.to_u64()]
 }
 
 priv fn StudyCache.reads(s: StudyCache, k: u64) -> [u8] {
     let one: view KnownStudy = s.known[k]
-    s.raw[one.pack].view_of()[one.study.looks..one.study.end]
+    s.packs[one.pack].raw.view_of()[one.study.looks.to_u64()..one.study.end.to_u64()]
 }
 
-/// An earlier result that would come out again now. Keep its decoded reads
-/// through group formation, without reopening the log on the serial path.
-priv fn StudyCache.find(s: StudyCache, w: World, pc: u64, stage: Stage) -> Option<(u64, watch.Log)> {
-    let k = s.latest.get_cloned((pc, stage))?
-    while true {
-        if unpack_whole<watch.Log>(s.reads(k)) is .Some(looks) && looks.valid(false) {
-            let seen = seen_at(w, looks)
-            // Several rounds can ask the same questions but receive different answers.
-            while seen != s.known[k].study.key.seen {
-                let older = s.known[k].older?
-                if !std.bytes.eq(s.reads(older), s.reads(k)) { break }
-                k = older
-            }
-            if seen == s.known[k].study.key.seen { return .Some((k, move looks)) }
+priv fn member(pack: SourcePack, entry: Entry) -> [u8] from {pack} {
+    pack.bytes.view_of()[pack.members + entry.graph..pack.members + entry.stop]
+}
+
+priv fn StudyCache.graph(s: StudyCache, k: u64) -> [u8] {
+    let one: view KnownStudy = s.known[k]
+    member(s.packs[one.pack], one.study)
+}
+
+priv fn open_control(p: SourcePack) -> Vec<u8> {
+    let options = std.compress.deflate.Options { max_out: p.expected, size_hint: p.expected }
+    let bytes = std.compress.deflate.inflate_zlib(p.bytes.view_of()[p.start..p.members], options) ?? []
+    if bytes.len() == p.expected { bytes } else { [] }
+}
+
+/// The serial barrier coalesces all first requests for a control stream.
+/// Failed streams stay unavailable; the slot numbers never change.
+priv fn StudyCache.request(mut s: StudyCache, pack: u64, mut needed: Vec<u64>) {
+    if !s.packs[pack].cold { return }
+    s.packs[pack].cold = false
+    s.cold -= 1
+    needed.push(pack)
+}
+
+priv fn StudyCache.expand(mut s: StudyCache, needed: [u64]) needs { std.tasks.Tasks } {
+    if needed.is_empty() { return }
+    let streams = std.tasks.par_map_dynamic(needed, 1, { k => open_control(s.packs[k]) })
+    let i: u64 = 0
+    for bytes in move streams {
+        let pack = needed[i]
+        i += 1
+        if !bytes.is_empty() {
+            s.expanded += 1
+            s.control_bytes += bytes.len()
+            s.packs[pack].raw = move bytes
         }
-        k = s.known[k].older?
     }
-    .None
+}
+
+/// An unopened pack is neither a match nor a miss. Request it only when the
+/// search reaches it. A newer match leaves the rest of the chain untouched.
+priv fn StudyCache.find(s: StudyCache, w: World, pc: u64, stage: Stage, resume: Option<u64>) -> Result<Option<(u64, watch.Log)>, u64> {
+    let next = if resume.is_some() { resume } else { s.latest.get_cloned((pc, stage)) }
+    while next is .Some(k) {
+        let pack = s.known[k].pack
+        if s.packs[pack].cold { return .Err(k) }
+        next = s.known[k].older
+        if s.packs[pack].raw.is_empty() { continue }
+        let .Some(looks) = unpack_whole<watch.Log>(s.reads(k)) else { continue }
+        if !looks.valid(false) { continue }
+        let seen = seen_at(w, looks)
+        let candidate = k
+        while seen != s.known[candidate].study.key.seen {
+            let .Some(older) = next else { return .Ok(.None) }
+            if s.packs[s.known[older].pack].raw.is_empty() || !std.bytes.eq(s.reads(older), s.reads(k)) { break }
+            candidate = older
+            next = s.known[older].older
+        }
+        if seen == s.known[candidate].study.key.seen { return .Ok(.Some((candidate, move looks))) }
+    }
+    .Ok(.None)
+}
+
+/// A suspended job returns the slot it reached, not just the pack. After
+/// expanding each requested stream once, resume there without repeating
+/// any lookups or applying results out of order.
+priv fn suspended<T>(mut s: StudyCache, done: Vec<Result<T, u64>>) -> Vec<(u64, u64)> needs { std.tasks.Tasks } {
+    let needed: Vec<u64> = []
+    let retry: Vec<(u64, u64)> = []
+    for i in 0..done.len() {
+        if done[i] is .Err(k) {
+            s.request(s.known[k].pack, mut needed)
+            retry.push((i, k))
+        }
+    }
+    s.expand(needed)
+    retry
+}
+
+priv fn resume_jobs<T>(mut done: Vec<Result<T, u64>>, retry: Vec<(u64, u64)>, move more: Vec<Result<T, u64>>) {
+    let i: u64 = 0
+    for answer in move more { done[retry[i].0] = move answer; i += 1 }
 }
 
 /// Where a result comes from: `Known` gives its index in `StudyCache.known`.
 priv enum Source { Known(u64, watch.Log), New(NewStudy), Lost }
 
 /// Has to come right after the analysis that left `left`, in the same task.
-priv fn World.note_study(w: World, pc: u64, stage: Stage, weight: u64, move left: Vec<u8>) -> Source {
+priv fn World.note_study(w: World, pc: u64, stage: Stage, weight: u64, move left: Vec<u8>, move graph: Vec<u8> = []) -> Source {
     // The last lift gets this directly from the scheduler, not through a lookup.
     if stage == .Last { let _ = w.image.function_at(pc) }
     let looks = watch.Looks.new()
     looks.add(w)
     let .Some(all) = looks.known() else { return .Lost }
-    if left.len() > MOST_STUDY_BYTES { return .Lost }
+    if answer_size(stage, left.len(), graph.len()) > MOST_STUDY_BYTES { return .Lost }
     let seen = seen_at(w, all)
-    .New(NewStudy { weight, study: Study { key: StudyKey { pc, stage, seen }, looks: all, left } })
+    .New(NewStudy { weight, graph, study: Study { key: StudyKey { pc, stage, seen }, looks: all, left } })
 }
 
 /// Either kind of answer can include a finished function.
@@ -392,85 +560,92 @@ priv fn OrderedCode.swap(mut code: OrderedCode, mut f: ir.Func) {
 /// Even a fresh result must have its maps and sets in wire order. Pack the entire answer for storage, but on the
 /// round trip here leave out the ordered code. A shorter message also gets a smaller reader budget; if refused,
 /// use the full message as for answers without a body.
-priv fn save_answer<T: bind.Pack + Answer>(mut answer: T, separate: bool = false) -> Vec<u8> {
+priv fn save_answer<T: bind.Pack + Answer>(mut answer: T, separate: bool = false) -> (Vec<u8>, Vec<u8>) {
     let has_body = false
     answer.edit { mut done => done.lifted.f.unlink(); has_body = true }
-    // A checked study can be applied with metadata alone. Encode its compact
-    // IR as one length-delimited field so ordinary replay can skip the graph.
+    let graph: Vec<u8> = []
+    // Leave the compact graph out of the control stream. Restoring the
+    // contract must not require inflating the graph first.
     let left = if separate && has_body {
         let f = ir.Func.new()
-        answer.edit { mut done => std.mem.swap(mut f, mut done.lifted.f); done.encoded = packed(f) }
+        answer.edit { mut done => std.mem.swap(mut f, mut done.lifted.f) }
+        graph = packed(f)
         let bytes = packed(answer)
-        answer.edit { mut done => std.mem.swap(mut f, mut done.lifted.f); done.encoded = [] }
+        answer.edit { mut done => std.mem.swap(mut f, mut done.lifted.f) }
         bytes
     } else { packed(answer) }
-    if has_body && left.len() <= bind.MAX_PACK_BYTES {
+    if has_body && left.len() + graph.len() <= bind.MAX_PACK_BYTES {
         let code = OrderedCode {}
         answer.edit { mut done => code.swap(mut done.lifted.f) }
         let restored = false
         if unpack_whole<T>(packed(answer)) is .Some(same) { answer = same; restored = true }
         answer.edit { mut done => code.swap(mut done.lifted.f) }
-        if restored { return left }
+        if restored { return (move left, move graph) }
     }
     if separate && has_body {
         if unpack_whole<T>(packed(answer)) is .Some(same) { answer = same }
     } else if unpack_whole<T>(left) is .Some(same) { answer = same }
-    left
+    (move left, move graph)
 }
 
 priv trait InWave {
-    fn restore(raw: [u8], defer_ir: bool) -> Option<Self>;
+    fn restore(raw: [u8], graph: [u8], defer_ir: bool) -> Option<Self>;
     fn analyze(w: World, addr: u64) -> Self;
     fn save(mut one: Self, w: World, addr: u64) -> Source;
 }
 
 impl InWave for Survey {
-    fn restore(raw: [u8], defer_ir: bool) -> Option<Self> { unpack_whole<Survey>(raw) }
+    fn restore(raw: [u8], graph: [u8], defer_ir: bool) -> Option<Self> { unpack_whole<Survey>(raw) }
     fn analyze(w: World, addr: u64) -> Self { w.survey_at(addr) }
     fn save(mut survey: Self, w: World, addr: u64) -> Source { w.note_study(addr, .Survey, std.u64.MAX, packed(survey)) }
 }
 
 impl InWave for Report {
-    fn restore(raw: [u8], defer_ir: bool) -> Option<Self> {
+    fn restore(raw: [u8], graph: [u8], defer_ir: bool) -> Option<Self> {
         let report = unpack_whole<Report>(raw)?
-        if report.outcome is .Done(found) && (found.print.is_none() || found.done.encoded.is_empty()) { return .None }
-        if !defer_ir {
-            let ok = true
-            report.edit { mut done =>
-                let .Some(f) = opened_graph(done.encoded) else { ok = false; return }
-                done.lifted.f = move f
-                done.encoded = []
+        if report.outcome is .Done(found) {
+            if graph.is_empty() || found.print.is_none() || !found.done.encoded.is_empty() { return .None }
+            if defer_ir { report.edit { mut done => done.encoded = graph.to_vec() } }
+            else {
+                let .Some(f) = opened_graph(graph) else { return .None }
+                let code = f
+                report.edit { mut done => std.mem.swap(mut done.lifted.f, mut code) }
             }
-            if !ok { return .None }
-        }
+        } else if !graph.is_empty() { return .None }
         .Some(move report)
     }
     fn analyze(w: World, addr: u64) -> Self { w.study(addr, true) }
     fn save(mut report: Self, w: World, addr: u64) -> Source {
         // What only says who to wait for takes next to nothing.
         let weight = if report.outcome is .Done(finding) { finding.done.lifted.f.nodes.len() } else { std.u64.MAX }
-        let left = save_answer(mut report, true)
-        let source = w.note_study(addr, .Study, weight, move left)
+        let (left, graph) = save_answer(mut report, true)
+        let source = w.note_study(addr, .Study, weight, move left, move graph)
         report.edit { mut done => done.lifted.f.relink() }
         source
     }
 }
 
-priv fn World.lift_or_find(w: World, f: elf.Function, s: StudyCache) -> (LastLift, Source) needs { Progress } {
-    if s.find(w, f.addr, .Last) is .Some((k, looks)) && unpack_whole<LastLift>(s.left(k)) is .Some(found) {
-        let last = found
-        last.edit { mut done => done.lifted.f.relink() }
-        return (last, .Known(k, move looks))
+priv fn World.lift_or_find(w: World, f: elf.Function, s: StudyCache, resume: Option<u64>) -> Result<(LastLift, Source), u64> needs { Progress } {
+    if s.find(w, f.addr, .Last, resume)? is .Some((k, looks)) {
+        let frame = s.graph(k)
+        let scratch: Vec<u8> = []
+        let raw = graph_data(frame, mut scratch)
+        w.finished.note_graph(frame, raw.len())
+        if unpack_whole<LastLift>(raw) is .Some(found) {
+            let last = found
+            last.edit { mut done => done.lifted.f.relink() }
+            return .Ok((last, .Known(k, move looks)))
+        }
     }
     Progress.begin(f.addr)
     let (jumps, result) = w.lift_once_more(f)
     Progress.end(f.addr)
     let last = LastLift { jumps, result }
     let weight = if last.result is .Ok(done) { done.lifted.f.nodes.len() } else { std.u64.MAX }
-    let left = save_answer(mut last)
-    let source = w.note_study(f.addr, .Last, weight, move left)
+    let (left, _) = save_answer(mut last)
+    let source = w.note_study(f.addr, .Last, weight, [], move left)
     last.edit { mut done => done.lifted.f.relink() }
-    (last, source)
+    .Ok((last, source))
 }
 
 priv fn StudyCache.hit(mut s: StudyCache, k: u64) {
@@ -485,7 +660,9 @@ pub fn StudyCache.keep(mut s: StudyCache, move source: Source) {
         .New(new) => {
             s.misses += 1
             if new.weight < s.least { return }
-            s.save(new.study.key, new.study.left.len(), new.weight, packed(new.study))
+            let Study { key, left, looks } = move new.study
+            let size = answer_size(key.stage, left.len(), new.graph.len())
+            s.save(SavedStudy { study: key, size, weight: new.weight, serial: s.new.len(), left, reads: packed(looks), graph: move new.graph, framed: false })
             // Not after every result, because this sorts them.
             if s.size > 2 * s.limit { s.trim() }
         }
@@ -501,11 +678,11 @@ priv fn Proof.fits(p: Proof, batch: Vec<u64>, start: u64, s: StudyCache) -> bool
     true
 }
 
-priv fn Proof.replay<T: InWave>(p: Proof, w: World, s: StudyCache) -> Vec<T> {
-    if fingerprint(watch.grouped(w, p.looks).bytes()) != p.seen { return [] }
+priv fn Proof.replay<T: InWave>(p: Proof, s: StudyCache) -> Vec<T> {
     let out: Vec<T> = Vec.with_capacity(p.slots.len())
     for k in p.slots {
-        let one: Option<T> = InWave.restore(s.left(k), s.defer_ir)
+        if s.packs[s.known[k].pack].raw.is_empty() { return [] }
+        let one: Option<T> = InWave.restore(s.left(k), s.graph(k), s.defer_ir)
         let .Some(value) = move one else { return [] }
         out.push(move value)
     }
@@ -533,16 +710,16 @@ priv fn Forming.add(mut f: Forming, w: World, mut s: StudyCache, src: Source) {
     else if f.slots.len() == WIDTH { f.finish(w, mut s) }
 }
 
-priv fn World.one<T: InWave>(w: World, pc: u64, s: StudyCache, stage: Stage) -> (T, Source) needs { Progress } {
-    if s.find(w, pc, stage) is .Some((k, looks)) {
-        let one: Option<T> = InWave.restore(s.left(k), s.defer_ir)
-        if one is .Some(value) { return (value, .Known(k, move looks)) }
+priv fn World.one<T: InWave>(w: World, pc: u64, s: StudyCache, stage: Stage, resume: Option<u64>) -> Result<(T, Source), u64> needs { Progress } {
+    if s.find(w, pc, stage, resume)? is .Some((k, looks)) {
+        let one: Option<T> = InWave.restore(s.left(k), s.graph(k), s.defer_ir)
+        if one is .Some(value) { return .Ok((value, .Known(k, move looks))) }
     }
     Progress.begin(pc)
     let value: T = InWave.analyze(w, pc)
     Progress.end(pc)
     let source = InWave.save(mut value, w, pc)
-    (value, source)
+    .Ok((value, source))
 }
 
 /// Check groups without listening. Only the gaps and failed proofs need
@@ -560,7 +737,19 @@ priv fn World.wave<T: InWave + std.Portable + std.Storable>(mut w: World, batch:
             } else { i += 1 }
         }
     }
-    let parts = std.tasks.par_map_dynamic(plans.view_of(), 1, { plan => plan.1.replay<T>(w, s) })
+    let valid = std.tasks.par_map_dynamic(plans.view_of(), 1, { plan =>
+        fingerprint(watch.grouped(w, plan.1.looks).bytes()) == plan.1.seen
+    })
+    let needed: Vec<u64> = []
+    for i in 0..plans.len() {
+        // A stale group must not wake old slots ahead of individual lookup.
+        if !valid[i] { plans[i].1.slots.clear(); continue }
+        if s.cold != 0 {
+            for slot in plans[i].1.slots { s.request(s.known[slot].pack, mut needed) }
+        }
+    }
+    s.expand(needed)
+    let parts = std.tasks.par_map_dynamic(plans.view_of(), 1, { plan => plan.1.replay<T>(s) })
     let gaps: Vec<u64> = []
     let at: u64 = 0
     for i in 0..plans.len() {
@@ -570,17 +759,24 @@ priv fn World.wave<T: InWave + std.Portable + std.Storable>(mut w: World, batch:
     }
     if at != 0 { while at < batch.len() { gaps.push(batch[at]); at += 1 } }
     let jobs = if at == 0 { batch.view_of() } else { gaps.view_of() }
-    let done: Vec<(T, Source)> = []
+    let done: Vec<Result<(T, Source), u64>> = []
     if !jobs.is_empty() {
         watch.listen(mut w, true)
-        done = std.tasks.par_map_dynamic(jobs, grain, { addr => w.one<T>(addr, s, stage) })
+        done = std.tasks.par_map_dynamic(jobs, grain, { pc => w.one<T>(pc, s, stage, .None) })
+        while s.cold != 0 {
+            let retry = suspended(mut s, done)
+            if retry.is_empty() { break }
+            let more = std.tasks.par_map_dynamic(retry.view_of(), grain, { r => w.one<T>(jobs[r.0], s, stage, .Some(r.1)) })
+            resume_jobs(mut done, retry, move more)
+        }
         watch.listen(mut w, false)
     }
     let out: Vec<T> = Vec.with_capacity(batch.len())
     let f = Forming {}
     let next: u64 = 0
     let remaining = done.len()
-    for (report, source) in move done {
+    for job in move done {
+        let .Ok((report, source)) = move job else { assert false; continue }
         while next < plans.len() && plans[next].0 == out.len() {
             if !parts[next].is_empty() {
                 f.finish(w, mut s)
@@ -624,9 +820,19 @@ pub fn World.study_cached(mut w: World, batch: Vec<u64>, mut s: StudyCache) -> V
 pub fn World.lift_cached(mut w: World, functions: [elf.Function], rest: [u64], mut s: StudyCache) -> Vec<(Jumps, Result<Finished, Vec<u64>>)> needs { std.tasks.Tasks, Progress } {
     let out: Vec<(Jumps, Result<Finished, Vec<u64>>)> = Vec.with_capacity(rest.len())
     watch.listen(mut w, true)
-    let done = std.tasks.par_map_dynamic(rest, 1, { k => w.lift_or_find(functions[k], s) })
+    let done = std.tasks.par_map_dynamic(rest, 1, { k => w.lift_or_find(functions[k], s, .None) })
+    while s.cold != 0 {
+        let retry = suspended(mut s, done)
+        if retry.is_empty() { break }
+        let more = std.tasks.par_map_dynamic(retry.view_of(), 1, { r => w.lift_or_find(functions[rest[r.0]], s, .Some(r.1)) })
+        resume_jobs(mut done, retry, move more)
+    }
     watch.listen(mut w, false)
-    for (last, source) in move done { s.keep(move source); out.push((last.jumps, last.result)) }
+    for job in move done {
+        let .Ok((last, source)) = move job else { assert false; continue }
+        s.keep(move source)
+        out.push((last.jumps, last.result))
+    }
     out
 }
 
