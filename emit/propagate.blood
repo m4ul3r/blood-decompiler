@@ -439,23 +439,127 @@ impl BodyInput<RecordContext, (Shapes, InputUpdate)> for RecordReads {
     }
 }
 
-priv fn bounded_record(mut all: Vec<Access>, tag: str, limit: Option<u64>) -> Option<dwarf.Record> {
-    if limit is .Some(size) {
-        for a in all { if a.offset < 0 || a.offset.to_u64() + (a.bits.to_u64() + 7) / 8 > size { return .None } }
+/// Only roots that can supply a record, and only ports assigned to those
+/// roots. A declaration is a claim to check in today's debug information;
+/// an inferred layout has no ID until it is applied to today's world.
+@derive(bind.Pack)
+priv enum RecordChoice { Declared(u64, Vec<Access>), Inferred(dwarf.Record) }
+
+@derive(bind.Pack)
+priv struct RecordPlan {
+    choices: Vec<RecordChoice> = []
+    ports: Vec<((u64, u64), u64)> = []
+}
+
+priv fn apply_records(mut w: lift.World, move plan: RecordPlan) {
+    let ids = Vec.with_capacity<u64>(plan.choices.len())
+    let next = std.u64.MAX
+    for choice in move plan.choices {
+        match move choice {
+            .Declared(id, uses) => {
+                let fits = w.debug.records.get_view(id) is .Some(r) && compatible_fields(r, uses)
+                ids.push(if fits { id } else { 0 })
+            }
+            .Inferred(r) => {
+                while w.debug.records.contains(next) { next -= 1 }
+                w.debug.records.insert(next, move r)
+                ids.push(next)
+                next -= 1
+            }
+        }
     }
-    if record_from(mut all, tag.clone(), true) is .Some(r) { return .Some(move r) }
-    let size = limit?
-    // Same-width fixed accesses can be fields when they cover the exact
-    // allocation. An index or overlapping access still rules this out.
-    let places = places_of(mut all)?
-    if places.len() < 2 { return .None }
-    let end: u64 = 0
-    for a in places {
-        if a.offset.to_u64() != end { return .None }
-        end += a.bits.to_u64() / 8
+    for (key, slot) in plan.ports { if ids[slot] != 0 { w.record_at.insert(key, ids[slot]) } }
+}
+
+priv fn record_edges(edges: Vec<((u64, u64), (u64, u64))>, mut active: Set<(u64, u64)>, mut raw: buf<u8>) {
+    bind.Pack.pack(edges, mut raw)
+    for (a, b) in edges {
+        let _ = active.insert(a)
+        let _ = active.insert(b)
     }
-    if end != size { return .None }
-    record_with(places, tag.clone())
+}
+
+/// A port not mentioned in any relation cannot join another one. Its
+/// position among the other groups is immaterial unless it can itself
+/// supply a declaration or get the second witness from `passed`.
+priv fn record_graph(shapes: Shapes) -> lift.Fingerprint {
+    let raw: buf<u8> = std.buf.new()
+    let active = Set.with_capacity<(u64, u64)>(shapes.groups.len())
+    record_edges(shapes.certain, mut active, mut raw)
+    record_edges(shapes.likely, mut active, mut raw)
+    record_edges(shapes.through, mut active, mut raw)
+    bind.Pack.pack(shapes.fields.len(), mut raw)
+    shapes.fields.for_each { field, place =>
+        bind.Pack.pack(field, mut raw)
+        bind.Pack.pack(place, mut raw)
+        let _ = active.insert(field)
+        let _ = active.insert(place.0)
+    }
+    // Edges can mention ports with no local group at all. Include both
+    // positive and negative answers even for those late-created ports.
+    for key in active.items_view() {
+        bind.Pack.pack(shapes.passed.contains(key), mut raw)
+        bind.Pack.pack(shapes.unsure.contains(key), mut raw)
+    }
+    for group in shapes.groups {
+        if !active.contains(group.port) && (group.conflict || (group.source == 0 && !shapes.passed.contains(group.port))) { continue }
+        // Joined groups are singletons. Parent and weight are implicit,
+        // and `is_passed` follows from the port, including field ports.
+        bind.Pack.pack(group.port, mut raw)
+        bind.Pack.pack(group.source, mut raw)
+        bind.Pack.pack(group.conflict, mut raw)
+        bind.Pack.pack(group.uses, mut raw)
+        bind.Pack.pack(group.more, mut raw)
+    }
+    lift.fingerprint(raw.view_of())
+}
+
+priv fn saved_records(bytes: [u8], graph: lift.Fingerprint) -> Option<RecordPlan> {
+    let reader = (try bind.reader(bytes)).ok()?
+    let prior: lift.Fingerprint = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+    if prior != graph { return .None }
+    let plan: RecordPlan = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+    if (try bind.finished(bytes, reader)).is_err() { return .None }
+    for (_, slot) in plan.ports { if slot >= plan.choices.len() { return .None } }
+    .Some(move plan)
+}
+
+/// One unit is the connection and fitting of one nonempty graph, even if
+/// every proposed layout clashes. No solved record is an input to it.
+priv fn solve_records(mut w: lift.World, move shapes: Shapes, numbers: watch.Set<Port>, mut cache: FactCache) {
+    if !cache.enabled {
+        shapes.connect(numbers)
+        apply_records(mut w, fitted_records(mut shapes))
+        return
+    }
+    eligible_edges(mut shapes, numbers)
+    let untied = shapes.certain.is_empty() && shapes.likely.is_empty() && shapes.through.is_empty() && shapes.fields.is_empty()
+    if shapes.groups.is_empty() || (untied && (shapes.passed.is_empty() || !shapes.groups.any { g => shapes.passed.contains(g.port) })) {
+        // A witness without observations cannot create a layout. Without
+        // ties or matching witnesses only a declared singleton can survive.
+        for group in shapes.groups {
+            if !group.conflict && group.source != 0 && w.debug.records.get_view(group.source) is .Some(r) && compatible_fields(r, group.uses) {
+                w.record_at.insert(group.port, group.source)
+            }
+        }
+        if !cache.records.bytes.is_empty() { cache.records.bytes.clear(); cache.records.changed = true }
+        return
+    }
+    let graph = record_graph(shapes)
+    if saved_records(cache.records.bytes.view_of(), graph) is .Some(plan) {
+        cache.records.reused += 1
+        apply_records(mut w, move plan)
+        return
+    }
+    connect_eligible(mut shapes)
+    let plan = fitted_records(mut shapes)
+    let raw: buf<u8> = std.buf.new()
+    bind.Pack.pack(graph, mut raw)
+    bind.Pack.pack(plan, mut raw)
+    cache.records.bytes = if raw.len() > bind.MAX_PACK_BYTES { [] } else { bind.derive.vec_from_buf(move raw) }
+    cache.records.changed = true
+    cache.records.computed += 1
+    apply_records(mut w, move plan)
 }
 
 /// Finds the records that functions pass each other, before anything takes the functions out of `finished`. What else
@@ -477,47 +581,9 @@ pub fn share_records(mut w: lift.World, mut numbers: watch.Set<Port>, reads: Vec
             shapes.join(move own)
         }
     }
-    if cache.enabled { watch.listen(mut context, false) }
-    let RecordContext { numbers: restored, pools } = move context
-    numbers = move restored
-    shapes.connect(numbers)
-    let limits: Map<u64, u64> = Map.new()
-    let extents = std.mem.take(mut shapes.extents)
-    extents.for_each { site, size =>
-        if !shapes.indices.contains((site, HERE)) { return }
-        let root = shapes.port((site, HERE))
-        limits.insert(root, std.num.min(limits.get_cloned(root) ?? size, size))
-    }
-    for key in shapes.passed.items_view() { let root = shapes.port(key); shapes.groups[root].weight += 1 }
-    let next = std.u64.MAX
-    for i in 0..shapes.groups.len() {
-        let group: view Shape = shapes.groups[i]
-        if group.parent != i || group.conflict { continue }
-        let limit = limits.get_cloned(i)
-        if group.source != 0 {
-            if !(w.debug.records.get_view(group.source) is .Some(r) && r.size <= (limit ?? std.u64.MAX) && compatible_fields(r, group.uses)) { shapes.groups[i].conflict = true }
-            continue
-        }
-        if group.weight < 2 && limit.is_none() { continue }
-        let label = record_label(group.port)
-        // Where not all of it fits together, what is only alike is something else.
-        let whole = if group.more.is_empty() { Option<dwarf.Record>.None } else {
-            let all = group.uses.clone()
-            all.append_copy(group.more)
-            bounded_record(mut all, label, limit)
-        }
-        let .Some(r) = if whole.is_some() { whole } else { bounded_record(mut shapes.groups[i].uses, label, limit) } else { continue }
-        while w.debug.records.contains(next) { next -= 1 }
-        shapes.groups[i].source = next
-        w.debug.records.insert(next, r)
-        next -= 1
-    }
-    for key in shapes.indices.keys() {
-        let root = shapes.port(key)
-        if !shapes.groups[root].conflict && shapes.groups[root].source != 0 { w.record_at.insert(key, shapes.groups[root].source) }
-    }
-    share_count_results(mut w, numbers, cache.inputs, pools)
-    move pools
+    if cache.enabled { watch.listen(mut numbers, false) }
+    solve_records(mut w, move shapes, numbers, mut cache)
+    share_count_results(mut w, numbers, cache.inputs)
 }
 
 /// A compacted plan may have different node indices than the lifted function. Match ports

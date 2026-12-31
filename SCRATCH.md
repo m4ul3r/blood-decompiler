@@ -112,6 +112,11 @@ private graph reads can inflate the same bytes more than once. Uncompressed memb
 `row checks` counts functions checked together and individual proof pages fetched when a group could not
 be reused. The same page can be requested in two print batches. `body-only inputs` counts individual
 observations proved by body identity and their direct arguments without replaying a table log.
+`propagation` counts the pointer and number pass, the shared record graph and nontrivial components
+of argument widths. It counts solves, not the number of functions affected or the time saved.
+`reports` counts accepted findings, including retries. Even an unchanged caller contract can supply
+new local evidence. The last four counts are surveys, bodies, reverse edges and caller contributions
+that did not need replacing or registering again.
 An annotation or checkpoint can advance the revision without making the index stale.
 
 Examples of edits (use addresses and types appropriate to the selected image):
@@ -220,7 +225,9 @@ ran does not change what another function reads from its finished body. Maps rec
 makes, including missing entries (`watch/`).
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
-undo. The scheduler still applies all results in the usual order, and an old result never counts as something that is known.
+undo. Results still take effect in order. An unchanged survey or an already registered edge need not be
+published twice. Neither a matching contract nor an identical body excuses checking new caller demands,
+imports or invalidations from earlier in the wave. An old result never counts as something known.
 The directory lets a run skip packs for a different mapping or debug source. It is not evidence for a
 hit: each selected pack must still match the program and the loader. A group can replay its combined
 read list without unpacking the individual lists. A changed input sends it back to those lists.
@@ -246,14 +253,18 @@ addresses, edits, caller evidence, lookups before printing and lookups during pr
 check leaves the individual proof pages on disk. An order-sensitive print still needs its own proof.
 Within a failed window the index checks each row, rather than printing every neighbor again.
 The type pass saves each body's own observations, including strings, tables and the uses of call results,
-with the body and the other inputs it read. It combines them in the current order, never starting with an old
-inferred type. A removed caller can thus withdraw the only evidence for a shared type. When two records
-don't fit, the retry leaves unrelated groups alone. Caller evidence is formatted only for descriptions
-that have to be made again.
+with the body and the other inputs it read. It can reuse a pointer and number solution when the ordered
+evidence and the library lookups agree. A forwarding edge that carried nothing can change without
+invalidating the pass, but the agreement of callers is checked again. A shared layout needs the same
+contributing fields, ties and witnesses. Declarations and the allocation of record numbers are current.
+When two records don't fit, the retry leaves unrelated groups alone. Caller evidence is formatted only
+for descriptions that have to be made again.
 The index keeps observations about calls, memory effects, return bits and frame arguments under the
 complete body identity. Record accesses, argument masks and stack reach have additional read logs:
-new information about a different function can change them. The current callers, field connections,
-widths and extents are worked out anew. A missing observation needs the graph again.
+new information about a different function can change them. Argument widths can reuse independent
+connected groups. Changes to a group, including lost callers and split cycles, start from today's local
+masks, never the last answer. The three optional solutions each get at most the image size before
+compression, bounded between 128 KiB and 4 MiB. Missing solutions cost a solve, not another lift.
 Demands on fixed text storage have their own proof, because they also depend on the current readers after those
 observations have been combined. A retained caller can need new text demands even when its own bytes are unchanged.
 A patch runs discovery on the patched image. The analysis watches the file pages it reads, including reads outside
@@ -1631,8 +1642,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - On 32-bit machines, `table[k - 1000]` without any test of `k` counts in a unit from what is 4,000 bytes in front of the table. If
   that is another variable, there is no note.
 - A project refresh still reads and authenticates the eligible study packs, even those it never
-  decompresses. It applies results in order and combines the retained inputs for all current bodies.
-  Type and record propagation still cross functions.
+  decompresses. Each refresh reconstructs the current world and checks ordered results and local inputs.
+  A change to active pointer evidence or to the contributing record graph still needs a whole solve of
+  that phase. Caller agreement, stack reach and text demands can cross the program.
   ARM32 aggregate inference reads the calls and register pairs of every final body.
   An edit can have a wide effect: a prototype for `lua_gettop` can change a field in a record shared
   by most of Lua, requiring hundreds of new descriptions.

@@ -19,8 +19,7 @@ priv fn passed_on(f: ir.Func, id: u32) -> (u32, u64) {
     }
 }
 
-/// The local demand and the edges along which a *current* caller can pass
-/// demand. The propagated widths themselves are never replayed.
+/// Only local demand and forwarding edges belong to the watched body.
 @derive(bind.Pack)
 priv struct BitReads { own: Vec<(Port, u64)> = [], links: Vec<(Port, Port, u64)> = [] }
 
@@ -75,32 +74,291 @@ impl BodyInput<Prototypes, (BitReads, InputUpdate)> for OpenArgs {
 /// Works out which bits of each parameter anything needs, where passing it on only counts for as much as the other
 /// function needs. Leaves alone what is known to be an address.
 pub fn Prototypes.find_short(mut p: Prototypes, mut w: lift.World, mut cache: FactCache) needs { std.tasks.Tasks } {
-    if p.word != 64 { return }
+    if p.word != 64 {
+        if cache.enabled { discard_widths(mut cache.widths) }
+        return
+    }
     let needs: Map<Port, u64> = Map.new()
-    let links: Map<Port, Vec<(Port, u64)>> = Map.new()
+    let graph = WidthGraph {}
     let owners = [OpenArgs { pc } for pc in w.finished.keys_view() if w.metadata(pc) is .Some(done) && p.has_open_parameter(w.convention, pc, done.signature)]
     if cache.enabled { watch.listen(mut p, true) }
     let reads = input_batch<OpenArgs, Prototypes, (BitReads, InputUpdate)>(mut w, owners, p, cache.enabled, cache.bits)
     if cache.enabled { watch.listen(mut p, false) }
+    let complete = true
     for item in move reads {
-        let .Some((votes, saved)) = move item else { continue }
+        let .Some((votes, saved)) = move item else { complete = false; continue }
         if saved is .Body { cache.body_reused += 1 }
         if move saved is .Write(pc, raw) { cache.bits.insert(pc, move raw); cache.revised.insert(pc) }
         for (own, used) in votes.own { let all = (needs.get_cloned(own) ?? 0) | used; needs.insert(own, all) }
-        for (to, own, mask) in votes.links { links.push_entry(to, (own, mask)) }
+        for (to, own, mask) in votes.links { graph.link(to, own, mask) }
     }
-    let work = [port for port in links.keys_view() if needs.contains(port)]
-    while (try work.pop()).ok() is .Some(from) {
-        let bits = needs.get_cloned(from) ?? 0
-        let Some(targets) = links.get_view(from) else { continue }
-        for (to, mask) in targets.view_of() {
-            let was = needs.get_cloned(to) ?? 0
-            if (was | (bits & mask)) == was { continue }
-            needs.insert(to, was | (bits & mask))
-            if links.contains(to) { work.push(to) }
+    if cache.enabled && !complete { discard_widths(mut cache.widths) }
+    graph.solve(mut needs, cache.enabled && complete, mut cache.widths)
+    needs.for_each { port, bits => if bits != 0 && bits <= LOW_HALF && p.is_open(port.addr, port.index) { let _ = p.short.insert(port) } }
+}
+
+priv fn discard_widths(mut cache: Reuse) {
+    if !cache.bytes.is_empty() { cache.bytes = []; cache.changed = true }
+}
+
+/// Index only ports on edges. Local-only masks are already final. Sources
+/// keep the original order of first outgoing edge, not first mention.
+priv struct WidthGraph {
+    links: Map<Port, Vec<(u64, u64)>> = Map.new()
+    sources: Vec<u64> = []
+    edges: u64 = 0
+}
+
+priv fn WidthGraph.link(mut graph: WidthGraph, from: Port, to: Port, mask: u64) {
+    let i = graph.links.ensure_default(from)
+    let j = graph.links.ensure_default(to)
+    if graph.links.values_view()[i].is_empty() { graph.sources.push(i) }
+    graph.links.push_at(i, (j, mask))
+    graph.edges += 1
+}
+
+/// A patch contains each changed port once, in order of first change:
+/// (initial worklist source, destination, settled bits), local to this group.
+/// The source lets unrelated groups interleave exactly as on a cold run.
+@derive(bind.Pack)
+priv struct WidthAnswer { stamp: lift.Fingerprint, patch: Vec<(u64, u64, u64)> = [] }
+
+priv fn width_answers(raw: [u8]) -> Map<Port, (u64, WidthAnswer)> {
+    if raw.is_empty() { return Map.new() }
+    let .Some(r) = (try bind.reader(raw)).ok() else { return Map.new() }
+    let entries: Vec<(Port, WidthAnswer)> = bind.Pack.unpack(raw, mut r) catch { std.Malformed { .. } => return Map.new() }
+    if (try bind.finished(raw, r)).is_err() { return Map.new() }
+    let out: Map<Port, (u64, WidthAnswer)> = Map.with_capacity(entries.len())
+    for (first, answer) in move entries {
+        let at = out.len()
+        out.insert(first, (at, move answer))
+        if out.len() == at { return Map.new() }
+    }
+    out
+}
+
+priv fn width_root(mut parents: Vec<u64>, at: u64) -> u64 {
+    let i = at
+    while parents[i] != i { parents[i] = parents[parents[i]]; i = parents[i] }
+    i
+}
+
+priv struct WidthRun {
+    members: Vec<u64>
+    stamp: Option<lift.Fingerprint> = .None
+    patch: Vec<(u64, u64, u64)> = []
+    next: u64 = 0
+}
+priv struct WidthPlan { run: Vec<u64> = [], slot: Vec<u64> = [], runs: Vec<WidthRun> = [], unchanged: bool = false }
+
+/// Bind the saved patch itself, including its length, to this component's
+/// complete directed input. No global indices survive unrelated edits.
+priv fn WidthGraph.stamp(graph: WidthGraph, members: [u64], slot: [u64], own: [u64], patch: Vec<(u64, u64, u64)>, mut raw: buf<u8>) -> lift.Fingerprint {
+    let ports = graph.links.keys_view()
+    let links = graph.links.values_view()
+    raw.truncate(0)
+    bind.Pack.pack(members.len(), mut raw)
+    for i in members {
+        bind.Pack.pack((ports[i], own[i], links[i].len()), mut raw)
+        for (j, mask) in links[i] { bind.Pack.pack((slot[j], mask), mut raw) }
+    }
+    bind.Pack.pack(patch, mut raw)
+    lift.fingerprint(raw.view_of())
+}
+
+/// Rebuild weak components from *current* edges. A split, merge or lost
+/// witness changes the proof of every affected component, including both
+/// sides of a deleted bridge. Never use old widths to seed a changed group.
+priv fn WidthGraph.plan(graph: WidthGraph, bits: [u64], mut cache: Reuse) -> WidthPlan {
+    let plan = WidthPlan {}
+    // Bound the extra scratch space as well as the packet. At most two
+    // members per edge; a lone transfer costs less than a proof.
+    if graph.edges < 2 || graph.edges > bind.MAX_PACK_BYTES / 128 { return plan }
+    let ports = graph.links.keys_view()
+    let links = graph.links.values_view()
+    let parents = [i for i in 0..ports.len()]
+    for i in graph.sources {
+        let root = width_root(mut parents, i)
+        for (j, _) in links[i] { let other = width_root(mut parents, j); parents[other] = root }
+    }
+    let groups: Map<u64, Vec<u64>> = Map.new()
+    for i in graph.sources { groups.push_entry(width_root(mut parents, i), i) }
+    for i in 0..ports.len() { if links[i].is_empty() { groups.push_entry(width_root(mut parents, i), i) } }
+    plan.run = Vec.filled(ports.len(), std.u64.MAX)
+    plan.slot = Vec.filled(ports.len(), 0)
+    let previous = width_answers(cache.bytes)
+    let raw: buf<u8> = std.buf.new()
+    let count = previous.len()
+    let ordered = true
+    let lists = groups.values_view_mut()
+    for index in 0..lists.len() {
+        let members = std.mem.take(mut lists[index])
+        if members.len() == 1 { continue }
+        let edges: u64 = 0
+        let seeded = false
+        for i in members {
+            edges += links[i].len()
+            if bits[i] != 0 && !links[i].is_empty() { seeded = true }
+        }
+        if !seeded || edges < 2 { continue }
+        for k in 0..members.len() {
+            plan.run[members[k]] = plan.runs.len()
+            plan.slot[members[k]] = k
+        }
+        let prior = previous.remove(ports[members[0]])
+        if move prior is .Some((at, answer)) && answer.patch.len() <= members.len()
+            && answer.patch.all({ step => step.0 < members.len() && step.1 < members.len() })
+            && answer.stamp == graph.stamp(members, plan.slot, bits, answer.patch, mut raw) {
+            if at != plan.runs.len() { ordered = false }
+            cache.reused += 1
+            plan.runs.push(WidthRun { members, stamp: .Some(answer.stamp), patch: move answer.patch })
+        } else {
+            ordered = false
+            cache.computed += 1
+            plan.runs.push(WidthRun { members })
         }
     }
-    needs.for_each { port, bits => if bits != 0 && bits <= LOW_HALF && p.is_open(port.addr, port.index) { let _ = p.short.insert(port) } }
+    plan.unchanged = ordered && count != 0 && count == plan.runs.len()
+    plan
+}
+
+priv fn WidthPlan.save(move plan: WidthPlan, graph: WidthGraph, own: [u64], bits: [u64], mut cache: Reuse) {
+    if plan.unchanged { return }
+    let raw: Vec<u8> = []
+    let proof: buf<u8> = std.buf.new()
+    if !plan.runs.is_empty() { bind.Pack.pack(plan.runs.len(), mut raw.items) }
+    for run in move plan.runs {
+        let stamp = if run.stamp is .Some(saved) { saved } else {
+            for step in mut run.patch { step.2 = bits[run.members[step.1]] }
+            graph.stamp(run.members, plan.slot, own, run.patch, mut proof)
+        }
+        bind.Pack.pack(graph.links.keys_view()[run.members[0]], mut raw.items)
+        bind.Pack.pack(WidthAnswer { stamp, patch: move run.patch }, mut raw.items)
+    }
+    if raw.len() > bind.MAX_PACK_BYTES { raw = [] }
+    if raw != cache.bytes {
+        cache.bytes = move raw
+        cache.changed = true
+    }
+}
+
+priv fn WidthGraph.solve(graph: WidthGraph, mut needs: Map<Port, u64>, enabled: bool, mut cache: Reuse) {
+    let ports = graph.links.keys_view()
+    let links = graph.links.values_view()
+    let own = [needs.get_cloned(port) ?? 0 for port in ports]
+    let plan = if enabled { graph.plan(own, mut cache) } else { WidthPlan {} }
+    let bits = own.clone()
+    let work: Vec<u64> = []
+    let changed: Vec<u64> = []
+    for k in 0..graph.sources.len() {
+        let start = graph.sources[graph.sources.len() - 1 - k]
+        if own[start] == 0 { continue }
+        let group = if plan.run.is_empty() { std.u64.MAX } else { plan.run[start] }
+        if group != std.u64.MAX && plan.runs[group].stamp.is_some() {
+            let run: view WidthRun = plan.runs[group]
+            let at = run.next
+            while at < run.patch.len() && run.patch[at].0 == plan.slot[start] {
+                let (_, slot, value) = run.patch[at]
+                let to = run.members[slot]
+                bits[to] = value
+                changed.push(to)
+                at += 1
+            }
+            plan.runs[group].next = at
+            continue
+        }
+        work.push(start)
+        while (try work.pop()).ok() is .Some(from) {
+            let used = bits[from]
+            for (to, mask) in links[from] {
+                let was = bits[to]
+                let now = was | (used & mask)
+                if now == was { continue }
+                if was == own[to] {
+                    changed.push(to)
+                    if group != std.u64.MAX { plan.runs[group].patch.push((plan.slot[start], plan.slot[to], 0)) }
+                }
+                bits[to] = now
+                if !links[to].is_empty() { work.push(to) }
+            }
+        }
+    }
+    for i in changed { needs.insert(ports[i], bits[i]) }
+    if enabled { WidthPlan.save(move plan, graph, own, bits, mut cache) }
+}
+
+test "a cycle loses its last width witness without disturbing a separate chain" {
+    let a = port_of(1, 0)
+    let b = port_of(2, 0)
+    let c = port_of(2, 1)
+    let x = port_of(10, 0)
+    let y = port_of(11, 0)
+    let z = port_of(12, 0)
+    let graph = WidthGraph {}
+    graph.link(a, b, std.u64.MAX)
+    graph.link(x, y, std.u64.MAX)
+    graph.link(b, a, std.u64.MAX)
+    graph.link(b, c, LOW_HALF)
+    graph.link(y, z, 127)
+    let high: u64 = 1 << 48
+    let prior: Vec<u8> = []
+    let expected: Vec<u64> = [high | 1, high | 3, 1, 2, 0, 0]
+    for step in 0..6 {
+        let needs: Map<Port, u64> = Map.new()
+        if step < 3 { needs.insert(a, if step == 2 { 1 } else { high | 1 }) }
+        if step == 1 || step == 3 { needs.insert(b, 2) }
+        needs.insert(x, 255)
+        let widths = Reuse { bytes: move prior }
+        graph.solve(mut needs, true, mut widths)
+        assert (needs.get_cloned(a) ?? 0) == expected[step]
+        assert (needs.get_cloned(b) ?? 0) == expected[step]
+        assert (needs.get_cloned(c) ?? 0) == (expected[step] & LOW_HALF)
+        assert needs.get_cloned(y) == .Some(255) && needs.get_cloned(z) == .Some(127)
+        if step != 0 { assert widths.reused == 1 }
+        if step == 2 { assert widths.computed == 1 }
+        assert widths.changed == (step != 5)
+        prior = move widths.bytes
+    }
+}
+
+test "merging and splitting width components respects masks, alternate sources and worklist order" {
+    let a = port_of(1, 0)
+    let b = port_of(2, 0)
+    let c = port_of(3, 0)
+    let d = port_of(4, 0)
+    let x = port_of(10, 0)
+    let y = port_of(11, 0)
+    let z = port_of(12, 0)
+    let prior: Vec<u8> = []
+    for step in 0..8 {
+        let graph = WidthGraph {}
+        graph.link(a, b, std.u64.MAX)
+        graph.link(x, y, std.u64.MAX)
+        graph.link(b, c, std.u64.MAX)
+        graph.link(y, z, std.u64.MAX)
+        graph.link(d, c, if step == 1 { 1 } else { std.u64.MAX })
+        if step == 2 { graph.link(c, x, 2) }
+        let needs: Map<Port, u64> = Map.new()
+        needs.insert(a, 1)
+        needs.insert(x, 4)
+        needs.insert(d, 2)
+        if step == 5 { prior.truncate(prior.len() - 1) }
+        // A changed answer that still decodes must not pass its proof.
+        if step == 6 { let last = prior.len() - 1; prior[last] = prior[last] ^ 1 }
+        let widths = Reuse { bytes: move prior }
+        graph.solve(mut needs, step != 7, mut widths)
+        assert needs.get_cloned(c) == .Some(if step == 1 { 1 } else { 3 })
+        assert needs.get_cloned(z) == .Some(if step == 2 { 6 } else { 4 })
+        if step == 1 { assert widths.reused == 1 && widths.computed == 1 }
+        if step == 3 || step == 5 { assert widths.reused == 0 && widths.computed == 2 }
+        if step == 4 {
+            assert widths.reused == 2 && !widths.changed
+            assert needs.keys_view().to_vec() == [a, x, d, c, y, z, b]
+        }
+        if step == 6 { assert widths.reused == 1 && widths.computed == 1 && widths.changed }
+        if step == 7 { assert widths.reused == 0 && widths.computed == 0 && !widths.changed }
+        prior = move widths.bytes
+    }
 }
 
 /// Whether nothing says what is in the register for the parameter.
