@@ -235,6 +235,8 @@ The index keeps observations about calls, memory effects, return bits and frame 
 complete body identity. Record accesses, argument masks and stack reach have additional read logs:
 new information about a different function can change them. The current callers, field connections,
 widths and extents are worked out anew. A missing observation needs the graph again.
+Demands on fixed text storage have their own proof, because they also depend on the current readers after those
+observations have been combined. A retained caller can need new text demands even when its own bytes are unchanged.
 A patch runs discovery on the patched image. The analysis watches the file pages it reads, including reads outside
 the function, and the names, extents and callers it looks up. A boundary or a name with special meaning, such as
 `main`, can change the list of functions or how they are called without discarding independent analyses. An edit
