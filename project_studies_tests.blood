@@ -9,8 +9,9 @@ priv fn study_fixture() -> elf.Image {
 
 /// What the run for `generation` with these decisions left, and how many analyses it could use again, and could not. All functions
 /// have to come out as without any studies.
-priv fn study_again(mut ix: IndexStore, edits: [Edit], generation: i64, scope: str = "same image") -> (lift.World, u64, u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, Exit } {
+priv fn study_again(mut ix: IndexStore, edits: [Edit], generation: i64, scope: str = "same image", writable: bool = false) -> (lift.World, u64, u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, lift.Progress } fails { bsqlite.Error, Exit } {
     let im = study_fixture()
+    im.segments[0].writable = writable
     apply_patches(mut im.bytes, edits)?
     apply_project_facts(mut im, edits)?
     let _ = assign_roles(mut im, edits)
@@ -155,25 +156,143 @@ test "the studies that nobody has needed for the longest time make room, and dam
 
 priv fn packs_in(ix: IndexStore) -> Vec<u64> { [id - group_id(STUDIES, 0) for id in ix.ids_about(STUDIES)[1..]] }
 
+test "only packs for this mapping are read, and their uses still refer to the original ids" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } {
+        let ix = empty_index()?
+        defer IndexStore.close(move ix)
+        let scope = std.hash.blake3("same image")
+        let typed = [leaf("int leaf(double x)")]
+        let _ = study_again(mut ix, [], 1)?
+        let (_, foreign, _) = study_again(mut ix, [], 2, "same image", true)?
+        assert foreign == 0
+        let (_, hits, misses) = study_again(mut ix, typed, 3)?
+        assert hits > 0 && misses > 0
+        let (_, back, fresh) = study_again(mut ix, [], 4, "same image", true)?
+        assert back >= 10 && fresh == 0
+        let im = study_fixture()
+        let w = lift.World.new(im.another())
+        apply_project_debug(mut w, typed)?
+        let (cache, uses) = prior_studies(mut ix, mut w, scope)?
+        assert [(u.id, u.used) for u in uses] == [(1u64, 3i64), (2, 4), (3, 3)]
+        assert cache.used.len() == 2
+        w.learn_indexed([f.addr for f in im.functions], mut cache)
+        w.finish_indexed(im.functions, false, mut cache)
+        assert cache.misses == 0 && cache.hits == hits + misses && cache.used == [true, true]
+        // Only the intervening pack can go, even though it was used more recently.
+        cache.limit = (uses[0].size + uses[2].size + 1) / 2
+        store_studies(mut ix, mut cache, move uses, 5)?
+        assert packs_in(ix) == [1u64, 3]
+        let (_, again, none) = study_again(mut ix, typed, 6)?
+        assert again == hits + misses && none == 0
+    }
+}
+
+test "a skipped row is still checked by status and by a later run that needs it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } {
+        let ix = empty_index()?
+        defer IndexStore.close(move ix)
+        let _ = study_again(mut ix, [], 1)?
+        let _ = study_again(mut ix, [], 2, "same image", true)?
+        let id = group_id(STUDIES, 2)
+        let original = ix.read([id])?
+        let _ = ix.db.exec("UPDATE groups SET body='text' WHERE id=$id")?
+        let (_, reused, fresh) = study_again(mut ix, [], 3)?
+        assert reused >= 10 && fresh == 0
+        assert (try check_index_rows(mut ix)) is .Err(bsqlite.Error.Corrupt)
+        let im = study_fixture()
+        im.segments[0].writable = true
+        let w = lift.World.new(move im)
+        let scope = std.hash.blake3("same image")
+        assert (try prior_studies(mut ix, mut w, scope)) is .Err(bsqlite.Error.Corrupt)
+        w.suspects.insert(0x1000)
+        let (disabled, uses) = prior_studies(mut ix, mut w, scope)?
+        assert !disabled.is_on && disabled.used.is_empty() && uses.len() == 2
+        store_studies(mut ix, mut disabled, move uses, 4)?
+        ix.write([(id, std.mem.take(mut original[0]))])?
+        let _ = check_index_rows(mut ix)?
+        let (_, back, none) = study_again(mut ix, [], 5, "same image", true)?
+        assert back >= 10 && none == 0
+    }
+}
+
+test "a directory cannot admit a foreign pack or redirect a skipped id outside the study rows" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } {
+        let ix = empty_index()?
+        defer IndexStore.close(move ix)
+        let _ = study_again(mut ix, [], 1, "same image", true)?
+        let w = lift.World.new(study_fixture())
+        let scope = std.hash.blake3("same image")
+        let (cache, uses) = prior_studies(mut ix, mut w, scope)?
+        assert cache.used.is_empty() && uses.len() == 1
+        let directory = group_id(STUDIES, 0)
+        uses[0].base = lift.fingerprint(cache.base)
+        ix.write([(directory, frame(wire(uses)))])?
+        let (_, hits, misses) = study_again(mut ix, [], 2)?
+        assert hits == 0 && misses >= 10
+        let (again, both) = prior_studies(mut ix, mut w, scope)?
+        assert again.used.len() == 2
+        assert both[0].used == 1 && both[1].used == 2
+        both[1].base = lift.fingerprint(b"foreign")
+        for invalid in [1u64, 3, group_id(FUNCTIONS, 0)] {
+            both[1].id = invalid
+            ix.write([(directory, frame(wire(both)))])?
+            assert (try prior_studies(mut ix, mut w, scope)) is .Err(bsqlite.Error.Corrupt)
+        }
+    }
+}
+
+test "group slots follow accepted packs across a layout change and reject a stale schedule" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } {
+        let ix = empty_index()?
+        defer IndexStore.close(move ix)
+        let entries = [0x1000u64 + 4 * i for i in 0..80]
+        let code: Vec<u8> = []
+        for _ in entries { code.push_bytes(b"\x8d\x47\x03\xc3") }
+        let scope = std.hash.blake3(code)
+        let first: Vec<u8> = []
+        for round in 0..6 {
+            let im = elf.image_to_search(.X86, code, entries, [], false)
+            im.segments[0].writable = round == 1
+            if round >= 3 { im.bytes[2] = 7 }
+            // The old plan mentions the same PCs, but predates the new studies of the edited page.
+            if round == 4 { ix.write([(SCHEDULE, std.mem.take(mut first))])? }
+            ix.run = fill_index(mut ix, lift.World.new(move im), [], .Some(scope), false)?
+            if round == 1 { assert ix.run.study_hits == 0 }
+            if round == 2 {
+                assert ix.run.study_misses == 0
+                let saved = ix.read([SCHEDULE])?
+                first = std.mem.take(mut saved[0])
+            }
+            if round == 3 { assert ix.run.study_misses > 0 && ix.run.grouped_reports > 0 }
+            if round >= 4 {
+                assert ix.run.study_misses == 0 && ix.run.study_hits >= 2 * entries.len()
+                assert (ix.run.grouped_surveys > 0) == (round == 5)
+                assert (ix.run.grouped_reports > 0) == (round == 5)
+            }
+        }
+    }
+}
+
 test "what is still needed from too many studies moves into new ones" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lift.Unwatched } {
         let ix = empty_index()?
         defer IndexStore.close(move ix)
         let last = [leaf("int leaf(double x)")]
         let (_, _, all) = study_again(mut ix, [], 1)?
-        let (_, hits, misses) = study_again(mut ix, last, 2)?
-        assert packs_in(ix) == [1u64, 2]
-        // As if both had much more that nobody needs any more.
+        let _ = study_again(mut ix, [], 2, "same image", true)?
+        let (_, hits, misses) = study_again(mut ix, last, 3)?
+        assert packs_in(ix) == [1u64, 2, 3]
+        // As if all three had much more that nobody needs any more.
         let w = lift.World.new(study_fixture())
         let (_, uses) = prior_studies(mut ix, mut w, std.hash.blake3("same image"))?
         for one in mut uses { one.size = 3_000_000 }
         ix.write([(group_id(STUDIES, 0), frame(wire(uses)))])?
-        let (_, again, none) = study_again(mut ix, last, 3)?
-        assert none == 0 && again == hits + misses && packs_in(ix) == [3u64]
-        let (_, still, new) = study_again(mut ix, last, 4)?
+        let (_, again, none) = study_again(mut ix, last, 4)?
+        assert none == 0 && again == hits + misses && packs_in(ix) == [4u64]
+        let (_, still, new) = study_again(mut ix, last, 5)?
         assert new == 0 && still == again
         // The rest is gone.
-        let (_, old, more) = study_again(mut ix, [], 5)?
-        assert more > 0 && old + more == all && packs_in(ix) == [3u64, 4]
+        let (_, old, more) = study_again(mut ix, [], 6)?
+        assert more > 0 && old + more == all && packs_in(ix) == [4u64, 5]
     }
 }
