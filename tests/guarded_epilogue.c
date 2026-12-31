@@ -69,15 +69,12 @@ KEEP uint32_t jump_to_clear(volatile uint32_t *p, uint32_t how) {
 }
 
 // A speculative read or call on the disabled path would fault.
-static KEEP void clear_when_enabled(volatile uint32_t *p, uint32_t enabled) {
-    if (enabled) {
-        replace(p);
-        p[3] = p[0];
-        p[0] = 0;
-    }
-}
-
 //@ void absent_buffer u32* u32
 KEEP void absent_buffer(volatile uint32_t *p, uint32_t enabled) {
-    clear_when_enabled((enabled & 1) ? p : 0, enabled & 1);
+    volatile uint32_t *q = (enabled & 1) ? p : 0;
+    if (q) {
+        replace(q);
+        q[3] = q[0];
+        q[0] = 0;
+    }
 }
