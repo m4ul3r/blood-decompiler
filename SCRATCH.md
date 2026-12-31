@@ -859,7 +859,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`leaves_lifted`), and an instruction without a model on a way that goes on. The same goes for a call, a system call or a trap at the end of a function
   (`cfg.Block.is_unsure`), without a note: most of them do not come back. The call itself leaves nothing in the link register,
   and one through a stub of the linker leaves nothing in `x16` and `x17`, or in `r12` on 32-bit ARM, which the stub
-  may write. `tests/fixtures/kept.c` has the round trips.
+  may write. `tests/fixtures/kept.c` has the round trips. On ARM64, an instruction without a model does not end this
+  for the scratch registers that it cannot write (`kept_scratch`), if it has a definite destination, as `crc32`, or is
+  for the system alone (`arm64.Insn.only_changes_system`): `sys`, `sysl`, the flags as a number (`mrs nzcv`, `msr nzcv`),
+  and `msr` of a field of the processor state with a number. `msr spsel` is none of them, since `sp` is another
+  register behind it.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
   into the same function, and a note says so. The width of a byte, a shift and a mask limit the index, but are no
   check: compilers leave out entries for values that do not occur. If a table has no entry for the lowest of those that are left, it
@@ -1135,7 +1139,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
 - What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
   drop the argument, and nothing there would say so. System calls are left out: how many arguments they have depends on the
-  number, so callers of functions such as `munmap` in a static program still drop them.
+  number, so callers of functions such as `munmap` in a static program still drop them. On ARM64 the register that `sys`
+  or `msr nzcv` hands to the system counts as read, like the two sources of `crc32` (`ir.Func.consumed`), so it is a
+  parameter, and a result that goes there is used.
 - `lwl` and `lwr`, or `swl` and `swr`, are one word at any address. The second can be anywhere later in the block if
   nothing in between uses the register or changes memory (`mips_partner`). `unit` reads and writes four bytes there,
   because a C compiler takes the address of a word for a multiple of four. Output for reading shows the word.
@@ -1602,7 +1608,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   calculations in order with a call that sets the direction of rounding, like `fesetround`, and there is no note.
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
   `cpy`/`set`, `crc32`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
-  middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
+  middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes. A register that an instruction without
+  a model reads is only a parameter for `sys`, `msr nzcv` and the ones with two sources such as `crc32`: after
+  `stg x0, [x1]` or `setp` callers drop the argument, as they do on x86 after `ptwrite rdi`, with nothing but the
+  instruction itself to say so.
 - 32-bit ARM: no model for NEON, `crc32` and the instructions for AES and SHA.
 - x86 has no model for these, either:
   - vectors: SM3, SM4, GFNI, AVX-VNNI in all variants, AVX-IFMA, AVX-NE-CONVERT and `maskmovdqu`.
