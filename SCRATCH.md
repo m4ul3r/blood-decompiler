@@ -1489,6 +1489,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   when the builder preserves the bytes and there is room for the terminator. An unrolled reader can
   also take a first group unconditionally, then take more groups according to a named argument.
   For reading, the count can explain why no group follows the first. It cannot erase an actual store.
+  A reader can also advance a saved copy of the entry stack pointer, checking a tag to stop
+  and taking extra words for some tags. In reading modes, that loop distinguishes the stack
+  list from a fixed object. Keep the registers actually used and every word supplied on the
+  stack. An escaped cursor or a fixed incoming load leaves the longer prefix possible.
   At the first call in a fresh frame, a linker-declared string with no conversions can agree with
   an untouched first stack word and a direct, unchanged format handoff. This says what the caller
   supplied, not that the bytes are immutable. A later call on a null-result edge can use the same
