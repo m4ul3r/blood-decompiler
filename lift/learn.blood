@@ -35,7 +35,13 @@ priv enum PairOffer { None, Own, Needs(Vec<u64>) }
 /// Whose results a function does something with, and whether it returns a number that it has made or loaded itself. See
 /// `handed_results`.
 @derive(bind.Pack)
-priv struct HandedResults { words: Vec<u64>, numbers: Vec<u64>, has_own_number: bool }
+priv struct HandedResults {
+    words: Vec<u64>
+    numbers: Vec<u64>
+    has_own_number: bool
+    /// A choice between unmodified direct results and fixed status codes.
+    has_status: bool = false
+}
 
 /// What callers have shown about a function, as far as lifting it depends on that.
 @derive(Copy, Eq, bind.Pack)
@@ -230,17 +236,33 @@ priv fn handed_results(f: ir.Func) -> HandedResults {
         }
     }
     seen.clear()
+    // An arithmetic expression that mentions a call is not a handoff of
+    // its status. A different arm can widen the join to a full register.
+    let plain = true
+    let fixed = false
     while (try work.pop()).ok() is .Some(raw) {
-        if raw == ir.NONE { continue }
+        if raw == ir.NONE { plain = false; continue }
         let at = f.resolve(raw)
         if !seen.insert(at) { continue }
         let n = f.nodes[at]
         match n.op {
-            .Call => if f.calls[n.imm].callee is .Direct(to) && !out.words.contains(to) { out.words.push(to) }
-            .CallExtra | .Load => ()
-            _ => for part in f.operands(at) { work.push(part) }
+            .Call => if f.calls[n.imm].callee is .Direct(to) {
+                if !out.words.contains(to) { out.words.push(to) }
+            } else { plain = false }
+            .CallExtra | .Load => plain = false
+            .Const => {
+                if n.imm > 0xffff_ffff { plain = false }
+                if n.imm != 0 { fixed = true }
+            }
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Trunc | .Zext => {
+                if n.bits < 32 || f.node(n.a).bits < 32 { plain = false }
+                work.push(n.a)
+            }
+            _ => { plain = false; for part in f.operands(at) { work.push(part) } }
         }
     }
+    out.has_status = plain && fixed && !out.words.is_empty()
     out
 }
 
@@ -293,12 +315,19 @@ priv fn World.finalize(w: World, addr: u64, move lifted: Lifted, keep_result: bo
     signature.place_unbounded = unbounded
     if unbounded { lifted.problems.push(diagnostic.at(.Stack, lifted.f.blocks[0].addr, UNBOUNDED_PLACE.clone())) }
     // It may pass on what it does not look at. A caller can stay doubtful
-    // after its callees settle. Keep an O32 alignment hole when every
+    // after its callees settle. Keep a register hole only when every
     // outbound argument is now accounted for, not guessed.
     if is_doubtful && signature.ignored != 0 {
-        let hole = w.convention.is_o32() && !signature.open && signature.ignored == 2 && signature.params.len() == w.convention.int_count
-        if !hole || (for call in lifted.f.calls {
-            if call.callee is .Direct(to) && !w.is_partial(to) && w.signature(to) is .Some(s) && !s.open && s.format == 0 { continue }
+        let o32 = w.convention.is_o32() && !signature.open && signature.ignored == 2 && signature.params.len() == w.convention.int_count
+        let arm64 = waits_for_writes(w, signature) && !lifted.dropped
+        if !(o32 || arm64) || (for call in lifted.f.calls {
+            if arm64 && call.callee is .Helper(_) { continue }
+            if call.callee is .Direct(to) && !w.is_partial(to) && w.signature(to) is .Some(s) {
+                if !s.open && s.format == 0 { continue }
+                // A known Darwin forwarder takes its entire unnamed list
+                // from the stack, never from an unused register position.
+                if arm64 && w.convention.stack_varargs && s.forwards_rest && call.certain >= s.params.len() { continue }
+            }
             break true
         } else { false }) { signature.ignored = 0 }
     }
@@ -760,6 +789,10 @@ pub fn World.apply(mut w: World, addr: u64, move found: Finding, at: u64) {
     w.kept.insert(addr, lifted.kept.clone())
     // What an earlier analysis said about the results that it returns does not hold any more.
     for to in lifted.callees {
+        // A different caller may already have handed on the result before
+        // this one showed an independent status alongside it.
+        if w.image.machine == .Arm64 && !w.mode.is_exact() && to != addr && w.passed_results.contains(to)
+            && returns_status_of(done, to) != (w.metadata(addr) is .Some(old) && returns_status_of(old, to)) { w.mark_stale(to) }
         if !(w.returned_whole.get_view(to) is .Some(known) && known.contains(addr)) || (for n in notes { if n is .Both(other) && other == to { break true } } else { false }) { continue }
         let known = w.returned_whole.remove(to) ?? Set.new()
         known.remove(addr)
@@ -2742,6 +2775,14 @@ pub fn World.describe(w: World, lifted: Lifted, result: abi.Kind) -> abi.Signatu
     }
     let (unread, halves) = unread_words(c, lifted, widths, on_stack)
     if on_stack > 0 { last = c.int_count + on_stack; s.ignored = unread_registers(c, widths) | unread }
+    // An unused position before a real register argument is still an ABI
+    // slot. It need not read a previous call's incidental x0 or x1. An
+    // incomplete graph or a possible handoff cannot establish the gap.
+    if c.style == .Aapcs64 && !w.mode.is_exact() && on_stack == 0 && last > 1 &&
+        !lifted.is_open && !lifted.survey.is_open && !lifted.survey.is_partial &&
+        !lifted.dropped && !lifted.switches_stack && lifted.unmodelled.is_empty() && !w.is_partial(lifted.f.blocks[0].addr) {
+        s.ignored = unread_registers(c, widths) & ((1u64 << last) - 1)
+    }
     if c.style == .Windows {
         for k in 0..c.float_count { if widths.contains(XMM_LOW.to_u64() + k) && k >= last { last = k + 1 } }
         for k in 0..last { s.params.push(windows_kind(c, widths, k)) }
