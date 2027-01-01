@@ -606,6 +606,12 @@ and DecBench's text-only type matching. Missing targets do not earn points.
 tools/scorekit.py DATASET "$kit/results.zip" -o scores.json
 ```
 
+A rule that chooses between two ways to write the same program can fit the 40 projects of DecBench and nothing else. Measure it
+on programs from elsewhere, too. Lua, SQLite, cJSON, LZ4, jq, MuJS, Dropbear, BearSSL, nginx and Redis for x86-64, and Lua, cJSON, littlefs,
+nanopb, BearSSL, Mbed TLS and lwIP for a Cortex-M4 have 47,891 functions whose names DecBench does not have. Built with its flags (`-g
+-fno-builtin -save-temps=obj` and `-O0`, `-O2` or `-O2 -fno-inline`), `decbench.publish.cfg_export` makes the graphs of their sources, and
+`decbench.evalkit.export` a kit.
+
 ## Comparing stripped files
 
 This takes ELF files only. Use a separate directory in `target/` per sample. Keep the original as `full` and
@@ -1442,7 +1448,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   return, one test of two things or two tests. Where both are the same program, `decompile` and `fragments` have what most
   authors write. The rules only look at what a test asks about, how much depends on it and where the code is. Each one
   was kept because it brought the graphs of many more functions of DecBench to those of their sources than it took away, in
-  several projects:
+  several projects, and the same in programs that DecBench does not have (see [DecBench](#decbench)):
   - What a function without a result does last goes under its test (`src/emit/statements/trailing_guard`). Authors leave early if there
     is nothing to do: without an argument, or if something is set already or went wrong. A guard and the test behind it are
     one test, also if something is read in between.
@@ -1458,6 +1464,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   - What ends the program goes under its test, and the rest follows (`goes_past` in `tree`).
   Whoever joins two ways has to compare what computes a value and not which variable gets it: one variable can stand for two values.
   The round trip found that, and no benchmark did. `unit` has none of these.
+- `n = read(b); if (n != 0)` after another test is a statement of its own, and no part of `if (a && (n = read(b)) != 0)`. Unoptimized code can
+  show `||`. In optimized code it is only one test if several lead to the same code (`Printer.join_tests`), or for `if (n == 0 && (p =
+  first(q)) == 0) return 0;`. OpenSSH has such tests everywhere, and hardly anybody else: a rule for all of them won 469 functions of
+  DecBench and lost 32, but in other programs it won 24 and lost 73.
+- Compilers ask whether a number is one of several with a difference, a mask or both. `src/ir/ranges` names every number again:
+  `x >= 3 && x <= 10` and not `(uint32_t)(x - 3) < 8`, `c == 'Y' || c == 'y'` and not `(c & 0xdf) == 'Y'`, and one comparison for each bit of a
+  mask. A sum (`n + 1 < 30`), a difference that is compared with something else as well and a test for other flags stay. This is before the
+  plan, so a value from memory gets a name and is still read once.
 - Readable output leaves out casts that C makes unnecessary. Arithmetic below `int` keeps the bits above
   its type until a store, a comparison or a wider use cuts them (`Expr.over`), and an argument is not cast to the type
   that the declaration of the callee or of a helper converts it to. `ir.Func.reuse_wide` makes the low bits of a sum a
