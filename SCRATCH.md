@@ -1777,7 +1777,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - ARM64: no model for SVE, SME, `fcmla`, `fcadd`, products of matrices and dot products beyond v8.2 (`usdot`, `sudot`,
   `bfdot`, `bfmlalb`, `smmla`), `bfcvt`, `frint32x` and its relatives, `fjcvtzs`, ordered loads and stores of vector
   registers (`ldapur`, `stlur`, `ldap1`, `stl1`), memory tags, `cpy`/`set`, `crc32`, and flags as a number
-  (`mrs nzcv`). Assembly that jumps from one function into the
+  (`mrs nzcv`). Behind one of them, the flags stay as they were where the instruction cannot change them
+  (`arm64.Insn.keeps_flags`): those on vectors and on single numbers, the loads and stores of vector registers, what
+  SVE and SME have outside of vectors, and `crc32` with the others that take two registers. Behind any other they
+  are gone, also where the processor keeps them: the loads and stores of memory tags, `ldraa`, the atomic pairs,
+  `msr` and `sys`. Assembly
+  that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
 - What an instruction without a model reads from a vector or floating-point register counts on x86, on ARM64, on
   MIPS and for instructions on vectors on 32-bit ARM. There, a function returns a vector as the numbers that C has
