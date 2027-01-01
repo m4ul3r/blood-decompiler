@@ -244,6 +244,11 @@ ran does not change what another function reads from its finished body. Maps rec
 makes, including missing entries (`src/watch/`).
 Where many tasks look at a large value, each is told its hash, which the map keeps until the value changes
 (`watch.Map.for_large`): signatures, surveys, kept registers and debug records.
+A task's lookups are one run of bytes (`watch.Log`): every list of owners once, as ascending numbers, and after
+the lists one short number for each look that says which list it means and how many fields it skips. The
+index stores exactly these bytes, so a check reads a saved list as it lies there and builds nothing from it,
+and a group or a window of rows copies its list back as it came. Only bytes that are a list as `watch` writes
+one unpack at all (`sound`), so no reader checks its form again.
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
 undo. Results still take effect in order. An unchanged survey or an already registered edge need not be
@@ -1847,6 +1852,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   decompresses. Each refresh reconstructs the current world and checks ordered results and local inputs.
   It reads what every call passes, and of each study's report what the scheduler and `World.apply` take: the
   brief of the function, its notes and its direct calls. Applying those to the world is repeated in every run.
+  A check still reads every owner of its list, and a list that several looks share once for each of them. It
+  asks the image about every function that the list names and packs the answer again, and it hashes all the
+  answers. The schedule of a project is packed and compressed in every run to see whether it has changed.
   A forward refresh still opens the three answer sections. On a miss it can need a whole component
   history, even for a local edit. Changed record or width
   contributions can require rejoining the observations. Numeric and extent propagation can still span
