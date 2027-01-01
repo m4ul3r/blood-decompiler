@@ -321,7 +321,7 @@ struct probe {
     unsigned accesses;
     const struct observation *next;
     size_t left;
-    uint32_t lookup, offset;
+    uint32_t lookup, offset, window;
 };
 
 static void observe(void *user, enum m68k_observation kind, uint32_t pc,
@@ -338,6 +338,12 @@ static void observe(void *user, enum m68k_observation kind, uint32_t pc,
     --p->left;
 }
 
+// Put the scratch window anywhere on a mirrored 24-bit bus, including across zero.
+static uint32_t probe_address(const struct probe *p, uint32_t address) {
+    uint32_t i = (address - p->window) & 0xffffffu;
+    return i < STACK_BYTES ? STACK + i : address & 0xffffffu;
+}
+
 static uint32_t probe_read(void *user, uint32_t address, unsigned bytes) {
     struct probe *p = user;
     ++p->accesses;
@@ -348,19 +354,20 @@ static uint32_t probe_read(void *user, uint32_t address, unsigned bytes) {
         }
         return p->offset;
     }
-    return guest_read(p->stack, address & 0xffffffu, bytes);
+    return guest_read(p->stack, probe_address(p, address), bytes);
 }
 
 static void probe_write(void *user, uint32_t address, unsigned bytes, uint32_t value) {
     struct probe *p = user;
     ++p->accesses;
-    guest_write(p->stack, address, bytes, value);
+    guest_write(p->stack, probe_address(p, address), bytes, value);
 }
 
 static struct m68k_state probe_start(struct probe *p, uint32_t start, const struct observation *events, size_t count) {
     entry = start;
     p->next = events;
     p->left = count;
+    p->window = STACK;
     struct m68k_state s = {0};
     s.user = p;
     s.read = probe_read;
@@ -393,6 +400,117 @@ static void check_spill(int enabled, int alias) {
         p.left || p.accesses != 10 || guest_read(p.stack, slot + 4, 4) != SPILL_PC + 8) {
         fprintf(stderr, "spill (observer=%d alias=%d): pc=%#x accesses=%u missing=%zu\n",
                 enabled, alias, s.pc, p.accesses, p.left);
+        exit(1);
+    }
+}
+
+static void check_wrapped_slots(bool tracking, bool observing, bool alias) {
+    // The save starts at bus fffffe. Write the last byte and low word through
+    // mirrors, undo both writes, reload, then write once more AFTER the reload.
+    const uint32_t slot = 0xfffffeu, original = 0x11223344u;
+    const uint32_t byte = alias ? 0x2000001u : 0x2fffffdu, word = byte - 1;
+    const struct observation hits[] = {
+        {1, M68K_SAVED, WRAPPED_PC, slot, original, 2},
+        {2, M68K_SLOT_OVERLAP, WRAPPED_PC + 2, byte, 0xaa, 0x12fffffeu},
+        {3, M68K_SLOT_OVERLAP, WRAPPED_PC + 6, byte, 0x44, 0x12fffffeu},
+        {4, M68K_SLOT_OVERLAP, WRAPPED_PC + 10, word, 0xbbcc, 0x22fffffeu},
+        {5, M68K_SLOT_OVERLAP, WRAPPED_PC + 14, word, 0x3344, 0x22fffffeu},
+        {6, M68K_RELOADED, WRAPPED_PC + 18, slot, original, 2}
+    };
+    const struct observation pair[] = {hits[0], hits[5]};
+    const bool hit = tracking && alias;
+    struct probe p = {0};
+    struct m68k_state s = probe_start(&p, WRAPPED_PC, hit ? hits : pair, !observing ? 0 : hit ? 6 : 2);
+    struct m68k_slot storage[1];
+    struct m68k_watch w = {.slots = storage, .capacity = 1};
+    if (tracking) s.watch = &w;
+    s.a[0] = byte;
+    s.a[1] = word;
+    s.a[2] = original;
+    s.a[7] = slot + 4;
+    p.window = slot + 8 - STACK_BYTES;
+    put_be(p.stack + STACK_BYTES - 4, 4, RETURN_PC);
+    if (m68k_run(&s, RETURN_PC, 1) != M68K_DONE || p.left || p.accesses != 8 ||
+        s.a[7] != slot + 8 || s.a[2] != original || w.count || w.lost || w.overlap != hit ||
+        p.stack[STACK_BYTES - 5] != (alias ? 0x55 : 0x44)) {
+        fprintf(stderr, "wrapped slots (watch=%d observer=%d alias=%d): pc=%#x accesses=%u missing=%zu\n",
+                tracking, observing, alias, s.pc, p.accesses, p.left);
+        exit(1);
+    }
+}
+
+static void check_nested_slots(size_t capacity) {
+    // The outer MOVEM and inner LINK both save A6. Write to each while both
+    // live. After UNLK, a single mirrored long store straddles A2 and A6.
+    const uint32_t child = NESTED_PC + 18, outer = 0x1000000u, inner = outer - 16;
+    const uint32_t a6 = 0x11223344u, a2 = 0x98765432u, split = 0x2fffffeu;
+    const bool full = capacity < 3;
+    const uint32_t mirror = full ? 0 : 0x1000000u;
+    const struct observation events[] = {
+        {1, M68K_SAVED, NESTED_PC, outer, a6, 6},
+        {2, M68K_SAVED, NESTED_PC, outer - 4, a2, 2},
+        {5, M68K_SAVED, child, inner, a6, 6},
+        full ? (struct observation){5, M68K_WATCH_LOST, child, inner, M68K_WATCH_FULL, 6}
+             : (struct observation){6, M68K_SLOT_OVERLAP, child + 4, inner + 3, 0x44, 0x16fffff0u},
+        {7, M68K_SLOT_OVERLAP, child + 8, outer + 3, 0x44, 0x16000000u},
+        {8, M68K_RELOADED, child + 12, inner, a6, 6},
+        {10, M68K_SLOT_OVERLAP, NESTED_PC + 6, split, 0xaabbccddu, 0x46000000u},
+        {10, M68K_SLOT_OVERLAP, NESTED_PC + 6, split, 0xaabbccddu, 0x42fffffcu},
+        {12, M68K_RELOADED, NESTED_PC + 12, outer - 4 + mirror, 0x9876aabbu, 2},
+        {13, M68K_RELOADED, NESTED_PC + 12, outer + mirror, 0xccdd3344u, 6}
+    };
+    struct probe p = {0};
+    struct m68k_state s = probe_start(&p, NESTED_PC, events, sizeof events / sizeof *events);
+    struct m68k_slot storage[3];
+    struct m68k_watch w = {.slots = storage, .capacity = capacity};
+    s.watch = &w;
+    s.d[0] = 0xdeadbeefu;
+    s.a[0] = inner + 3;
+    s.a[1] = split;
+    s.a[2] = a2;
+    s.a[3] = outer + 3;
+    s.a[6] = a6;
+    s.a[7] = outer + 4;
+    p.window = outer + 8 - STACK_BYTES;
+    put_be(p.stack + STACK_BYTES - 4, 4, RETURN_PC);
+    if (m68k_run(&s, RETURN_PC, 1) != M68K_LIMIT || s.pc != child || p.accesses != 4 ||
+        w.count != 2 || w.depth != 1 || w.overlap || w.lost ||
+        m68k_run(&s, RETURN_PC, 1) != M68K_LIMIT || s.pc != NESTED_PC + 6 || p.accesses != 9 ||
+        w.count != 2 || w.depth || !w.overlap || w.lost != full) {
+        fprintf(stderr, "nested slots stop (capacity=%zu): pc=%#x accesses=%u live=%zu\n",
+                capacity, s.pc, p.accesses, w.count);
+        exit(1);
+    }
+    // A change in the unconnected high byte must not break a reload match.
+    s.a[7] += mirror;
+    if (m68k_run(&s, RETURN_PC, 1) != M68K_DONE || p.left || p.accesses != 14 ||
+        s.d[0] != 0xdeadbeefu || s.a[2] != 0x9876aabbu || s.a[6] != 0xccdd3344u ||
+        s.a[7] != outer + 8 + mirror || w.count || w.depth || !w.overlap || w.lost != full) {
+        fprintf(stderr, "nested slots resume (capacity=%zu): pc=%#x accesses=%u missing=%zu live=%zu\n",
+                capacity, s.pc, p.accesses, p.left, w.count);
+        exit(1);
+    }
+}
+
+static void check_unmatched_reload(void) {
+    // Resume the caller with no recorded prologue. Never infer clean coverage.
+    const uint32_t slot = STACK + STACK_BYTES - 8, pc = NESTED_PC + 12;
+    const struct observation events[] = {
+        {3, M68K_RELOADED, pc, slot - 4, 0, 2},
+        {3, M68K_WATCH_LOST, pc, slot - 4, M68K_NO_SAVE, 2},
+        {4, M68K_RELOADED, pc, slot, 0, 6}
+    };
+    struct probe p = {0};
+    struct m68k_state s = probe_start(&p, NESTED_PC + 6, events, sizeof events / sizeof *events);
+    struct m68k_slot storage[2];
+    struct m68k_watch w = {.slots = storage, .capacity = 2};
+    s.watch = &w;
+    s.a[1] = STACK;
+    s.a[7] = slot - 8;
+    put_be(p.stack + STACK_BYTES - 4, 4, RETURN_PC);
+    if (m68k_run(&s, RETURN_PC, 1) != M68K_DONE || p.left || p.accesses != 5 ||
+        s.a[7] != slot + 8 || !w.lost || w.count || w.overlap) {
+        fprintf(stderr, "unmatched reload: pc=%#x accesses=%u missing=%zu\n", s.pc, p.accesses, p.left);
         exit(1);
     }
 }
@@ -444,7 +562,13 @@ static void check_words(int enabled, uint16_t first, uint16_t second,
 }
 
 static void observation_checks(void) {
+    check_nested_slots(3);
+    check_nested_slots(2);
+    check_unmatched_reload();
+    check_wrapped_slots(true, true, false);
     for (int enabled = 0; enabled <= 1; ++enabled) {
+        check_wrapped_slots(false, enabled, true);
+        check_wrapped_slots(true, enabled, true);
         check_spill(enabled, 0);
         check_spill(enabled, 1);
         check_words(enabled, 2, 3, M68K_WORD, M68K_WORD);
@@ -488,6 +612,15 @@ def native(args, folder, image, inputs, extra_roots, fixture_pcs):
     fixture_pcs['WORD_PC'] = CODE + len(image)
     image.extend(bytes.fromhex('b348 4e75'))
     extra_roots.extend((fixture_pcs['SPILL_PC'], fixture_pcs['WORD_PC']))
+    # Save A2; replace and restore a byte and a word; pop A2; write again.
+    fixture_pcs['WRAPPED_PC'] = CODE + len(image)
+    image.extend(bytes.fromhex('2f0a 10bc 00aa 10bc 0044 32bc bbcc 32bc 3344 245f 10bc 0055 4e75'))
+    # MOVEM.L D0/A2/A6,-(SP); BSR child; write a long; MOVEM.L (SP)+,...; RTS.
+    # child: LINK A6,#0; write a byte each via A0 and A3; UNLK A6; RTS.
+    fixture_pcs['NESTED_PC'] = CODE + len(image)
+    image.extend(bytes.fromhex('48e7 8022 610c 22bc aabb ccdd 4cdf 4401 4e75'
+                               ' 4e56 0000 10bc 0044 16bc 0044 4e5e 4e75'))
+    extra_roots.extend((fixture_pcs['WRAPPED_PC'], fixture_pcs['NESTED_PC']))
     for code, sr, result, vector in PROBES:
         pc = CODE + len(image)
         extra_roots.append(pc)

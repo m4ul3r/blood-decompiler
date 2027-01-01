@@ -102,9 +102,24 @@ If the board's stack allocation is known, pass `--stack LOW:HIGH` to bloodcomp o
 `tools/firmware.py`. This declares that **all live stack bytes** lie in that interval,
 including LOW but excluding HIGH. The endpoints must be even, the interval at least
 four bytes, and the stack must not alias mapped ROM on the 24-bit bus. `stack_resolved`
-marks calls whose fixed-write exclusions the declaration satisfies. The ordinary
+marks calls justified by fixed-write exclusions or by `stack_replay`. The ordinary
 resolution score remains independent of the declaration. A conditional floor computed
 from the reset SP is a requirement to check, not an observed RAM boundary.
+
+`stack_replay` follows the caller from `entry` to that particular call.
+It tracks stack bytes and mapped constants through nested calls, checks
+return PCs and explores both arms of an unknown branch. Its `depth` is
+the peak below the caller's entry SP **before** the requested call.
+For each earlier outer call, `depth` includes the pushed PC and nested
+frames; `outputs` lists half-open ranges written in the caller. Both
+use SP just before the earlier call as zero. The proof applies only at
+the listed site. It is not a calling convention or a whole-stack bound.
+If replay stops, `frame_guard.replay_stop` identifies the instruction,
+active call chain and reason. A stopped proof is not a witnessed overwrite.
+`profile_return` rows in `stack` show which invocations gained a return
+effect under the declared profile. Their `depth`, like `normal_return.depth`,
+starts **after** the return PC is pushed. Proving a call's target does not
+by itself prove how the callee returns.
 
 `a5_guard` lists additional conditions on a call: each relative write names
 the earlier call whose incoming A5 it uses. `a5_resolved` requires a known
@@ -165,6 +180,25 @@ disagreements without clamping the value, rereading memory or changing
 the transfer. The observer must not mutate guest state or the bus.
 A selector read can produce both a selector event and a word event:
 an in-table offset can still violate a narrower declared input bound.
+
+To watch for intervening writes, supply zero-initialized tracking state
+and storage for the maximum number of simultaneous saved slots:
+
+```c
+struct m68k_slot slots[32];
+struct m68k_watch watch = {.slots = slots, .capacity = 32};
+state.watch = &watch;
+```
+
+Keep both alive across transfers and budget stops. `watch.overlap` stays
+set after any generated write touching a tracked slot, including one
+that puts the original bytes back through a bus mirror. `watch.lost` means
+storage ran out or a save and reload could not be paired. `watch.count`
+counts open slots. The observer receives `M68K_SLOT_OVERLAP` with the
+writer PC, address and value; the reference packs the write width in bits
+31–28, An in 27–24 and the slot's bus address in 23–0. `M68K_WATCH_LOST`
+reports the first gap. Only marked saves and generated writes are visible;
+absence of a report does not prove noninterference.
 
 For the [firmware climb](SCRATCH.md#the-firmware-climb), add `--base OLD_TOOL` to compare
 builds. `--capstone` needs the Python `capstone` package; omit it for a standard-library-only report.

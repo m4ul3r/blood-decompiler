@@ -647,6 +647,28 @@ to reach matching reloads on every returning path. Equality of values at
 a join does not imply a common save site. The optional C observation hook
 uses the address and value of the original bus operation, never a new load.
 
+An alternative to a generic write summary is to replay an individual
+caller's paths to a register transfer under `--stack`. Start at one entry
+with arbitrary registers and no saved values. Track the same entry-relative
+A7 through nested calls. Exact mapped loads can supply bytes of a literal;
+other nonstack reads are unknown. Forget released bytes, reject writes to
+live register pushes and return PCs, and require the matching return address
+at the original stack position. An unknown caller store invalidates the
+stack facts. An unknown callee store ends the proof. Do not prune an
+unknown branch, count an unverified earlier call, or report a truncated
+loop as a bound. The resulting `stack_replay` does not supply a general
+callee return mask. Each outer call on a successfully checked prefix
+can use its own verified pop and the intersection of all returning paths.
+Test the last invocation separately: failing to verify its return must
+not lose its independently proved target. A stop describes the limit of
+this proof only.
+
+Runtime watches open after the actual save and close at the matching
+reload in that invocation. Test intervening stores against both ends of
+each circular 24-bit interval, even when the reloaded value is unchanged.
+Report missing coverage separately. The watch does not see external
+stores and cannot establish a static target.
+
 `--word` is a separate contract on a physical 16-bit read. For a mutable
 selector, list constant and unknown writes to witnessed addresses and
 state changes in each case. Do not infer a bound from those sightings.
