@@ -1280,7 +1280,17 @@ proves correct behavior. For timing and peak memory, run one input per process.
   coprocessor. Moving it comes along with the access, so it is nothing that the function has put there for its
   caller (`Lifter.written`): a function that ends with it returns nothing. Giving the register its value was tried,
   and changed results, arguments of calls through pointers and walks over the stack far beyond the loops that it
-  repaired.
+  repaired. The instructions of the floating-point unit that have no model work on `s` and `d` registers one by one:
+  numbers of 16 bits, `vmaxnm` and `vminnm`, conversions to and from halves, `vjcvt`. `arm32.Insn.read_numbers` has
+  what each reads, as long as the instruction takes it, with the register for its result where a product is added to
+  it, where it is compared or converted in place, and where a half goes next to the other half of it
+  (`vcvtb.f16.f32`, `vins`). `Insn.written_number` has the one register for its result, which holds `Unknown`
+  afterwards, while the other half of a `d` register stays. None of them changes the flags of the processor. A
+  comparison leaves its answer in the status of the unit, which holds nothing known after one without a model: else
+  `vmrs` would fetch the answer of a comparison before it. A function with such instructions says which registers it
+  leaves alone as one with instructions on vectors does (`kept_scratch`), by halves where it only uses halves of a
+  register: GCC keeps an address in `r0` across a call of `fminf(fmaxf(x, lo), hi)` in the same file, and the caller
+  would take it for a result of that function otherwise.
 - A return from an exception on 32-bit ARM has no model: `rfe`, `eret`, and what writes `pc` and sets the flags, as
   `subs pc, lr, #4` and `movs pc, lr`. Its block ends as before, mostly with a return, and the text of the instruction
   comes before that (`Lifter.arm32_jump`). It says what C cannot: the status of before the exception comes back with
@@ -1768,11 +1778,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   function that it ends in gets a note that the number may be the result. The halves of a `q` register that one
   instruction writes are values of their own: if the function reads only one, the other looks made for the next call
   through a pointer, which then gets it with all registers before it. The address that a load or store moves along
-  is not followed: a loop over it goes on
-  with `UNDEFINED`, and a caller that uses the register after a call gets a note. The instructions of the
-  floating-point unit that have no model (numbers of 16 bits, `vmaxnm`, `vcvtb`, `vjcvt`) count no reads at all,
-  what they write is `Undef`, and the flags are forgotten after them, although none can change them. In a file that
-  passes numbers in general registers, no vector register is a parameter and none leads to a note. On
+  is not followed: a loop over it goes on with `UNDEFINED`, and a caller that uses the register after a call gets a
+  note. In a file that passes numbers in general registers, no vector register is a parameter and none leads to a
+  note. On
   ARM64, most of SVE is not decoded at all, so a function ends at the first such instruction, and the registers for
   predicates and `za` have no
   variable. A register that such an instruction saves on the stack counts as read like any other, so `str z8, [sp]`
