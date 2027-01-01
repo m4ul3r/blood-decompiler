@@ -1313,8 +1313,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   on the same for a function of the same file that it does not export. The rows were checked against the text of
   every instruction in the three groups of encodings, and against Capstone where it lists operands. A load or store
   on vectors leaves the register with its address moved on by what it has transferred, or by what the register
-  that it names holds (`arm32.Insn.moved_by`, `Lifter.arm32_moved_on`). An address that nobody knows stays one, and
-  so does one that moves by a step that nobody knows. For a coprocessor the register still holds `Undef` afterwards.
+  that it names holds, and one for a coprocessor by the offset that it names, up or down (`arm32.Insn.moved_by`,
+  `Lifter.arm32_moved_on`). An address that nobody knows stays one, and so does one that moves by a step that nobody
+  knows. Where a coprocessor adds its offset first, the access is that far from the register (`Insn.reaches`): that
+  is what it may have written, and where it is when the question is whether it is in the stack of the caller.
   Moving the address comes along with the access, so it is nothing that the function has put there for its caller
   (`Lifter.written`), and for reading it is no result while it is in the register that the access left it in
   (`Lifter.advanced`). The sum has a node of its own for that: the same sum by an instruction is a result, and so is
@@ -1881,9 +1883,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   over, as all of the register even if its callers read a `float`. A wrapper that sets such a register for the
   function that it ends in gets a note that the number may be the result. The halves of a `q` register that one
   instruction writes are values of their own: if the function reads only one, the other looks made for the next call
-  through a pointer, which then gets it with all registers before it. The address that a load or store for a
-  coprocessor moves along is not followed, and neither is one that a load on vectors moves over the stack of the
-  caller: a loop over it goes on with `UNDEFINED`. In a file that passes numbers in general registers, no vector
+  through a pointer, which then gets it with all registers before it. The address that a load without a model moves
+  over the stack of the caller is not followed: a loop over it goes on with `UNDEFINED`. How many bytes a coprocessor
+  takes or leaves is its own affair, so all memory from its address on counts as written. In a file that passes
+  numbers in general registers, no vector
   register is a parameter and none leads to a note. On
   ARM64, most of SVE is not decoded at all, so a function ends at the first such instruction, and the registers for
   predicates and `za` have no
