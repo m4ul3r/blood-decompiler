@@ -1,6 +1,6 @@
-/// A conditional leaf proof. Between the sentinel and the drain the entire
-/// variable part of A7 is a stack of nonzero bytes, each in a two-byte slot.
-/// Neither the depth nor disjointness of the output buffer is known here.
+/// Track nonzero bytes above a sentinel, including the two-byte stride
+/// of a byte push on A7. A proved quotient bound can limit the depth and
+/// output span; whether those two spans can alias is a separate question.
 namespace cfg
 
 /// An unsigned interval plus 0..upper extra high words. Keeping the words
@@ -26,10 +26,15 @@ priv struct M68kStream {
     kept: u16 = 0x7fff
     saved: u16 = 0
     output: u8 = 7
+    argument_at: i32 = 0
+    prefix_bytes: u64 = 0
     largest: i64 = 0
     drain: Option<u64> = .None
-    states: Map<u64, [M68kDigit; 8]> = Map.new()
-    pending: Vec<u64> = []
+    peak: u64 = 0
+    output_bytes: u64 = 0
+    unbounded: bool = false
+    states: Map<(u64, u64, u64), [M68kDigit; 8]> = Map.new()
+    pending: Vec<(u64, u64, u64)> = []
 }
 
 /// Also check each implicit edge: an adjacent mapped bank is not a fallthrough.
@@ -68,6 +73,7 @@ priv fn M68kStream.prefix(mut s: M68kStream, im: raw.Image, w: M68kWalk, entry: 
             if neg.op != .Neg || neg.size != 4 || sign.op != .Move || sign.size != 1 || !(sign.first is .Imm(_)) ||
                 s.output == 7 || sign.second != .Postinc(s.output) || i.target() != .Some(pc) { return .None }
             s.kept &= ~(1u16 << n.to_u16())
+            s.prefix_bytes += 1
             continue
         }
         if i.size != 4 { return .None }
@@ -77,15 +83,27 @@ priv fn M68kStream.prefix(mut s: M68kStream, im: raw.Image, w: M68kWalk, entry: 
             s.saved = bits
         } else {
             if !(i.op is .Move | .Movea) || !s.argument(i.first) || i.second == .Address(7) { return .None }
-            if i.second is .Address(n) { s.output = n }
+            if i.second is .Address(n) {
+                if s.output != 7 { return .None }
+                let .Disp { offset, .. } = i.first else { return .None }
+                s.output = n
+                s.argument_at = offset.to_i32() - 4 * s.saved.popcount().to_i32()
+            }
             s.kept &= ~m68k_stream_mask(i.second)?
         }
     }
     .None
 }
 
-priv fn M68kStream.visit(mut s: M68kStream, pc: u64, regs: [M68kDigit; 8]) {
-    if s.states.index_of_opt(pc) is .Some(k) {
+/// A digit gives another opportunity to divide a smaller value. Do not
+/// merge its quotient with the original dividend. Beyond the partition
+/// budget we retain the sentinel proof, but never publish a saturated size.
+priv fn M68kStream.visit(mut s: M68kStream, pc: u64, pushed: u64, emitted: u64, regs: [M68kDigit; 8]) {
+    if pushed > 64 || emitted > 64 { s.unbounded = true }
+    s.peak = std.num.max(s.peak, pushed)
+    s.output_bytes = std.num.max(s.output_bytes, pushed + emitted)
+    let key = (pc, std.num.min(pushed, 64), std.num.min(emitted, 64))
+    if s.states.index_of_opt(key) is .Some(k) {
         let states = s.states.values_view_mut()
         let changed = false
         for n in 0..8 {
@@ -95,8 +113,8 @@ priv fn M68kStream.visit(mut s: M68kStream, pc: u64, regs: [M68kDigit; 8]) {
             if joined != a { states[k][n] = joined; changed = true }
         }
         if !changed { return }
-    } else { s.states.insert(pc, regs) }
-    s.pending.push(pc)
+    } else { s.states.insert(key, regs) }
+    s.pending.push(key)
 }
 
 /// LSL.L #1,Dv; ROXL.L #1,Dr; CMP.B radix,Dr; BCS next;
@@ -122,8 +140,12 @@ priv fn M68kStream.divide(mut s: M68kStream, im: raw.Image, w: M68kWalk, shift: 
         back.op != .Dbcc(1) || back.target() != .Some(shift.addr) { return .None }
     let radix = m68k_digit(cmp.first, regs)?
     if regs[r].maximum() >= radix.low || radix.maximum() > 128 { return .None }
+    // Exactly 32 rounds with a zero remainder consume the entire dividend.
+    // LSL clears bit zero, so adding the quotient bit cannot carry out of
+    // the low byte. A shorter loop still bounds the remainder, not the quotient.
+    let full = regs[r].maximum() == 0 && regs[c].low == 31 && regs[c].maximum() == 31
     regs[r] = M68kDigit { high: radix.maximum() - 1 }
-    regs[v] = M68kDigit {}
+    regs[v] = if full { M68kDigit { high: regs[v].maximum() / radix.low } } else { M68kDigit {} }
     regs[c] = M68kDigit {}
     s.kept &= ~((1u16 << v.to_u16()) | (1u16 << c.to_u16()) | (1u16 << r.to_u16()))
     .Some(())
@@ -132,17 +154,18 @@ priv fn M68kStream.divide(mut s: M68kStream, im: raw.Image, w: M68kWalk, shift: 
 /// The only variable-depth memory accesses allowed before the drain are
 /// pushes. Revisit every join that widens a register, including back edges.
 priv fn M68kStream.body(mut s: M68kStream, im: raw.Image, w: M68kWalk, start: u64) -> Option<u64> {
-    s.visit(start, [M68kDigit {}; 8])
+    s.visit(start, 1, s.prefix_bytes, [M68kDigit {}; 8])
     let left = MOST_M68K_PROOF_EDGES
-    while (try s.pending.pop()).ok() is .Some(at) {
+    while (try s.pending.pop()).ok() is .Some(key) {
+        let (at, pushed, emitted) = key
         if left == 0 || at < start { return .None }
         left -= 1
-        let regs = s.states.get_cloned(at)?
+        let regs = s.states.get_cloned(key)?
         let pc = at
         let i = m68k_stream_next(im, w, mut pc)?
         match i.op {
-            .Bra => { s.visit(i.target()?, regs); continue }
-            .Bcc(_) => s.visit(i.target()?, regs)
+            .Bra => { s.visit(i.target()?, pushed, emitted, regs); continue }
+            .Bcc(_) => s.visit(i.target()?, pushed, emitted, regs)
             .Cmp | .Cmpi if i.size == 4 => {
                 let .Data(n) = i.second else { return .None }
                 let src = m68k_digit(i.first, regs)?
@@ -155,9 +178,9 @@ priv fn M68kStream.body(mut s: M68kStream, im: raw.Image, w: M68kWalk, start: u6
                 let higher = if cc & 1 != 0 { pc } else { branch.target()? }
                 let old = regs[n]
                 regs[n] = M68kDigit { low: old.low, high: std.num.min(old.maximum(), src.maximum() + by - 1) }
-                if regs[n].low <= regs[n].high { s.visit(lower, regs) }
+                if regs[n].low <= regs[n].high { s.visit(lower, pushed, emitted, regs) }
                 regs[n] = M68kDigit { low: std.num.max(old.low, src.low + by), high: old.maximum() }
-                if regs[n].low <= regs[n].high { s.visit(higher, regs) }
+                if regs[n].low <= regs[n].high { s.visit(higher, pushed, emitted, regs) }
                 continue
             }
             .Lsl => s.divide(im, w, i, mut pc, mut regs)?
@@ -171,7 +194,9 @@ priv fn M68kStream.body(mut s: M68kStream, im: raw.Image, w: M68kWalk, start: u6
                 if i.second == .Predec(7) {
                     if d.low <= 0 || d.high > 255 { return .None }
                     s.largest = std.num.max(s.largest, d.high)
-                } else if i.second != .Postinc(s.output) { return .None }
+                    pushed += 1
+                } else if i.second == .Postinc(s.output) { emitted += 1 }
+                else { return .None }
             }
             .Swap => {
                 let .Data(n) = i.first else { return .None }
@@ -188,7 +213,7 @@ priv fn M68kStream.body(mut s: M68kStream, im: raw.Image, w: M68kWalk, start: u6
                     .Moveq if src.low >= 0 => src
                     // The quotient must fit: on overflow DIVU does not produce a remainder.
                     .Divu if src.low > 0 && src.maximum() <= 0xffff && d.maximum() <= 0xffff =>
-                        M68kDigit { high: 0xffff, upper: src.maximum() - 1 }
+                        M68kDigit { high: d.maximum() / src.low, upper: src.maximum() - 1 }
                     .Addi if i.size == 1 && d.high + src.high <= 255 =>
                         M68kDigit { low: d.low + src.low, high: d.high + src.high, upper: d.upper }
                     .Andi if i.size == 1 && src.high == 0 && d.high <= 255 => M68kDigit { high: 0, upper: d.upper }
@@ -198,7 +223,7 @@ priv fn M68kStream.body(mut s: M68kStream, im: raw.Image, w: M68kWalk, start: u6
             }
             _ => return .None
         }
-        s.visit(pc, regs)
+        s.visit(pc, pushed, emitted, regs)
     }
     s.drain
 }
@@ -251,8 +276,15 @@ priv fn m68k_stream(im: raw.Image, w: M68kWalk, entry: u64) -> Option<M68kEffect
     let s = M68kStream {}
     let start = s.prefix(im, w, entry)?
     let drain = s.body(im, w, start)?
+    let save_bytes = 4 * s.saved.popcount().to_i32()
     s.finish(im, w, drain)?
-    let result = M68kEffect { pop: 0, unknown: true, variable_depth: true, private_slots: true }
+    let result = M68kEffect { pop: 0, unknown: s.unbounded, variable_depth: s.unbounded, stream: true, private_slots: true }
+    if !s.unbounded {
+        let width = s.output_bytes.to_i32()
+        result.lowest_sp = -save_bytes - 2 * s.peak.to_i32()
+        result.writes.push(M68kWrite { address: M68kValue { origin: .Argument(s.argument_at) }, width })
+        result.stream_output = .Some((s.argument_at, width))
+    }
     for n in 0..15u8 {
         if s.kept & (1u16 << n.to_u16()) != 0 { result.regs[n].origin = .Input(n) }
     }

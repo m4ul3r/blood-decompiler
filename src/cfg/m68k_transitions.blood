@@ -1,0 +1,124 @@
+/// Addresses and values have different proof obligations. A selector can
+/// have six known sources and still take an arbitrary value. Report the
+/// stores we see without treating absence of another store as evidence.
+namespace cfg
+
+@derive(Copy, Eq)
+pub struct M68kTransition { pub slot: u64, pub pc: u64, pub value: Option<u16> }
+
+/// Record only a direct write through the same, still-live address
+/// register. Partial, overlapping and read-modify-write stores do not
+/// establish a new word. A long store contributes the appropriate half.
+priv fn m68k_transition(i: m68k.Insn, reg: u8, offset: i16, slot: u64) -> Option<M68kTransition> {
+    if i.op is .Tst | .Cmp | .Cmpi | .Cmpa | .Cmpm | .Btst | .Lea | .Pea | .Movep { return .None }
+    let dest = if i.second == .None { i.first } else { i.second }
+    let start = match dest {
+        .Indirect(n) | .Postinc(n) if n == reg => 0i32
+        .Disp { base: .Address(n), offset: by } if n == reg => by.to_i32()
+        _ => return .None
+    }
+    if i.second != .None && (i.first == .Predec(reg) || i.first == .Postinc(reg)) { return .None }
+    let bytes = if i.first is .List(mask) { i.size.to_i32() * mask.popcount().to_i32() } else { i.size.to_i32() }
+    let delta = offset.to_i32() - start
+    if delta < -1 || delta >= bytes { return .None }
+    let value: Option<u16> = .None
+    if delta >= 0 && delta + 2 <= bytes {
+        if i.op == .Clr { value = .Some(0) }
+        else if i.op == .Move && i.first is .Imm(v) {
+            value = .Some((v.to_u32() >> ((bytes - delta - 2) * 8).to_u32()).to_u16())
+        }
+    }
+    .Some(M68kTransition { slot, pc: i.addr, value })
+}
+
+/// Follow case control flow, not address order. Shared tails get a row
+/// for every originating slot. An opaque call ends this witness; it must
+/// not make a later write look like a store through the incoming pointer.
+priv fn m68k_transitions(im: raw.Image, w: M68kWalk, saves: M68kSaves, t: M68kTable) -> Vec<M68kTransition> {
+    let .Some((reg, offset)) = t.state_word else { return [] }
+    if reg == 7 { return [] }
+    let mask = 1u8 << reg
+    let result: Vec<M68kTransition> = []
+    let seen: Set<u64> = Set.new()
+    let pending: Vec<u64> = []
+    let left = MOST_M68K_PROOF_EDGES
+    for slot in 0..t.targets.len() {
+        seen.clear()
+        pending.push(t.targets[slot])
+        while pending.try_pop() is .Some(pc) {
+            if !seen.insert(pc) { continue }
+            if left == 0 { return [] }
+            left -= 1
+            let .Some(step) = w.steps.get_cloned(pc) else { continue }
+            let .Some(i) = m68k_read(im, w, pc) else { continue }
+            if step.call {
+                if !m68k_keeps(im, w, saves.kept, pc, mask) { continue }
+            } else {
+                if i.flow() == .Next && m68k_transition(i, reg, offset, slot) is .Some(write) { result.push(write) }
+                if step.kills & mask != 0 { continue }
+                if step.jump is .Some(to) { pending.push(to) }
+                else if w.complete.contains(pc) && w.candidates.get_view(pc) is .Some(targets) {
+                    if targets.len() > left { return [] }
+                    left -= targets.len()
+                    for to in targets { pending.push(to) }
+                }
+            }
+            if step.falls { pending.push(pc + step.size) }
+        }
+    }
+    result.sort_by { a, b => if a.slot == b.slot { a.pc.cmp(b.pc) } else { a.slot.cmp(b.slot) } }
+    result
+}
+
+priv fn m68k_word_allows(bound: raw.WordBound, value: u16) -> bool {
+    value <= bound.maximum && value % bound.stride == 0
+}
+
+/// The contract constrains reads, not mutable memory contents for lifting.
+/// Check every distinct caller and retain the logical addresses, even if
+/// two happen to be mirrors of the same constrained physical word.
+priv fn m68k_selector_guard(im: raw.Image, w: M68kWalk, a5: M68kA5, pc: u64, t: M68kTable) -> Option<M68kA5Guard> {
+    if !w.steps.get_cloned(pc)?.call || t.complete || t.width != 2 || t.origins.is_empty() || im.words.is_empty() { return .None }
+    let load = t.selector_pc?
+    let expected = im.a5?
+    let candidates = w.candidates.get_view(pc)?
+    if candidates.is_empty() || candidates.any({ to => !t.targets.contains(to) }) { return .None }
+    for to in t.targets {
+        if !candidates.contains(to) || !w.entries.contains(to) || w.steps.get_cloned(to)?.bad { return .None }
+    }
+    let g = M68kA5Guard { satisfied: true }
+    for (caller, by) in t.origins {
+        if a5.base(caller) != .Some(expected) { return .None }
+        let address = m68k_global_address(expected, by)
+        let bound = im.word_bound(address)?
+        if bound.maximum.to_u64() >= 2 * t.targets.len() || bound.stride != 2 && bound.maximum != 0 { return .None }
+        for edit in t.transitions {
+            if edit.value is .Some(v) && !m68k_word_allows(bound, v) { return .None }
+        }
+        for write in t.selector_writes {
+            if (write.address ^ address) & 0xff_ffff == 0 && write.value is .Some(v) && !m68k_word_allows(bound, v) { return .None }
+        }
+        g.reads.push(M68kWordUse { pc: load, address, maximum: bound.maximum, stride: bound.stride })
+    }
+    g.reads.sort_by { a, b => a.address.cmp(b.address) }
+    g.reads.dedup()
+    .Some(move g)
+}
+
+priv fn m68k_selector_evidence(im: raw.Image, mut w: M68kWalk, saves: M68kSaves, a5: M68kA5, mut guards: Map<u64, M68kA5Guard>) {
+    for k in 0..w.tables.len() {
+        let site = w.tables.keys_view()[k]
+        let count = w.tables.values_view()[k].len()
+        for j in 0..count {
+            if w.tables.values_view()[k][j].state_word.is_none() { continue }
+            let changes = m68k_transitions(im, w, saves, w.tables.values_view()[k][j])
+            let writes = m68k_selector_writes(im, w, saves, a5, w.tables.values_view()[k][j])
+            let tables = w.tables.values_view_mut()
+            tables[k][j].transitions = move changes
+            tables[k][j].selector_writes = move writes
+            if count == 1 && !w.complete.contains(site) && m68k_selector_guard(im, w, a5, site, w.tables.values_view()[k][j]) is .Some(g) {
+                guards.insert(site, move g)
+            }
+        }
+    }
+}

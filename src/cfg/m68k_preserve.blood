@@ -59,8 +59,10 @@ priv struct M68kEffect {
     indexed: bool = false
     /// A stack-relative store outside the live frame need not hit stack memory.
     below_sp: bool = false
-    /// Only the conditional frame pass may use a variable byte stack.
-    /// It can establish a net pop, never a numerical low-water mark.
+    /// Even an unbounded drain may have a known net pop. Keep its depth
+    /// separate from the use of a stream with a verified finite peak.
+    stream: bool = false
+    stream_output: Option<(i32, i32)> = .None
     variable_depth: bool = false
     /// Conditional analysis only: nonlocal stores miss live frame slots.
     private_slots: bool = false
@@ -93,7 +95,7 @@ priv fn M68kEffect.include(mut e: M68kEffect, f: M68kFrame, pop: i32) -> bool {
 }
 
 @derive(Copy)
-priv struct M68kSpill { at: i32 = 0, value: M68kValue = M68kValue {} }
+priv struct M68kSpill { at: i32 = 0, value: M68kValue = M68kValue {}, saved_at: u64 = std.u64.MAX }
 
 /// Remember full, live longwords by location, not by the register that saved them.
 /// A second copy need not replace the first. Dropping excess saves loses only facts.
@@ -116,8 +118,13 @@ priv fn M68kFrame.load(f: M68kFrame, address: M68kValue) -> M68kValue {
         if at == 0 { return M68kValue { origin: .Pc } }
         if at >= 4 { return M68kValue { origin: .Argument(at) } }
     }
-    for k in 0..f.count { if f.spills[k].at == at { return f.spills[k].value } }
+    if f.slot_at(at) is .Some(slot) { return slot.value }
     M68kValue {}
+}
+
+priv fn M68kFrame.slot_at(f: M68kFrame, at: i32) -> Option<M68kSpill> {
+    for k in 0..f.count { if f.spills[k].at == at { return .Some(f.spills[k]) } }
+    .None
 }
 
 priv fn M68kFrame.remove(mut f: M68kFrame, k: u64) {
@@ -135,9 +142,15 @@ priv fn m68k_merge_frame(mut f: M68kFrame, other: M68kFrame) -> bool {
     let k = f.count
     while k != 0 {
         k -= 1
-        let v = other.load(M68kValue { origin: .Input(15), delta: f.spills[k].at })
+        let prior = f.spills[k]
+        let slot = other.slot_at(prior.at)
+        let v = if slot is .Some(s) { s.value } else { other.load(M68kValue { origin: .Input(15), delta: prior.at }) }
         if f.spills[k].value.meet(v) { changed = true }
         if f.spills[k].value.origin == .Unknown { f.remove(k) }
+        else if prior.saved_at != std.u64.MAX && !(slot is .Some(s) && s.saved_at == prior.saved_at) {
+            f.spills[k].saved_at = std.u64.MAX
+            changed = true
+        }
     }
     changed
 }
@@ -195,13 +208,13 @@ priv fn M68kFrame.store(mut f: M68kFrame, mut e: M68kEffect, address: M68kValue,
     true
 }
 
-priv fn M68kFrame.save(mut f: M68kFrame, address: M68kValue, value: M68kValue) {
+priv fn M68kFrame.save(mut f: M68kFrame, address: M68kValue, value: M68kValue, saved_at: u64 = std.u64.MAX) {
     if !address.stack() || value.origin == .Unknown || f.count == f.spills.len() { return }
     if address.delta < f.regs[15].delta { return }
     // A callee can discard stack arguments by copying the original PC over them
     // with MOVE.L (sp)+,(sp). Its writes still count as writes in the caller.
     if address.delta > -4 && !(address.delta >= 4 && value == (M68kValue { origin: .Pc })) { return }
-    f.spills[f.count] = M68kSpill { at: address.delta, value }
+    f.spills[f.count] = M68kSpill { at: address.delta, value, saved_at }
     f.count += 1
 }
 
@@ -276,7 +289,7 @@ priv fn M68kFrame.movem(mut f: M68kFrame, mut e: M68kEffect, i: m68k.Insn) -> bo
             }
         } else if i.size == 4 {
             let value = if updating == .Some(n) { before } else { f.regs[n] }
-            f.save(address, value)
+            f.save(address, value, i.addr)
         }
         address = address.plus(i.size.to_i64())
     }
@@ -294,7 +307,7 @@ priv fn M68kFrame.execute(mut f: M68kFrame, mut e: M68kEffect, i: m68k.Insn, sca
             if !e.observe_sp(at) { return false }
             f.regs[15] = at
             if !f.store(mut e, at, 4) { return false }
-            f.save(at, old)
+            f.save(at, old, i.addr)
             f.regs[8 + n] = at
             f.regs[15] = at.plus(d)
             return true
@@ -369,7 +382,7 @@ priv fn M68kFrame.execute(mut f: M68kFrame, mut e: M68kEffect, i: m68k.Insn, sca
         if i.op == .Movep { width = width * 2 - 1 }
         if !f.store(mut e, dst, width) { return false }
         if i.first == .Sr && dst.stack() && dst.delta <= -2 { f.saved_sr = dst.delta }
-        if i.size == 4 && i.op is .Move | .Pea { f.save(dst, value) }
+        if i.size == 4 && i.op is .Move | .Pea { f.save(dst, value, i.addr) }
     }
     true
 }
@@ -452,6 +465,7 @@ priv fn M68kFrame.call(mut f: M68kFrame, mut result: M68kEffect, callee: M68kEff
     if callee.variable_depth || callee.private_slots {
         if !result.private_slots { return false }
         result.variable_depth = result.variable_depth || callee.variable_depth
+        result.stream = result.stream || callee.stream
         result.conditional_edge = result.conditional_edge || callee.conditional_edge
     }
     if callee.below_sp { result.below_sp = true }
@@ -515,6 +529,23 @@ priv struct M68kProof {
     /// Conditional effects and targets never enter the ordinary summary table.
     guarded: Map<u64, M68kEffect> = Map.new()
     admitted: Map<u64, (u64, bool)> = Map.new()
+    buffers: Map<u64, Option<M68kStreamCall>> = Map.new()
+}
+
+/// The output is measured from the caller's SP just before the call.
+/// The stacked PC and the entire temporary byte stack lie below zero.
+/// Retain a location only when all visits agree on the same live local.
+priv fn M68kProof.buffer(mut p: M68kProof, pc: u64, to: u64, f: M68kFrame) {
+    let .Some(e) = p.guarded.get_view(to) else { return }
+    let .Some((arg, width)) = e.stream_output else { return }
+    let address = f.substitute(M68kValue { origin: .Argument(arg) })
+    let sp = f.regs[15].delta
+    let observed: Option<M68kStreamCall> = .None
+    if address.stack() && address.delta >= sp && address.delta + width <= 0 {
+        observed = .Some(M68kStreamCall { pc, to, offset: address.delta - sp, width, depth: 4 - e.lowest_sp })
+    }
+    if p.buffers.get_cloned(pc) is .Some(old) && old != observed { observed = .None }
+    p.buffers.insert(pc, observed)
 }
 
 priv fn m68k_visit(mut p: M68kProof, pc: u64, frame: M68kFrame) -> bool {
@@ -573,6 +604,7 @@ priv fn m68k_start_proof(mut p: M68kProof, im: raw.Image, w: M68kWalk, entry: u6
                          known: Map<u64, M68kEffect>, initial: M68kFrame) -> Option<M68kEffect> {
     p.frames.clear()
     p.pending.clear()
+    p.buffers.clear()
     p.blocked = false
     p.weak_end = false
     let result = M68kEffect { indexed: p.index_depth != 0, private_slots: p.private_slots }
@@ -643,10 +675,11 @@ priv fn m68k_start_proof(mut p: M68kProof, im: raw.Image, w: M68kWalk, entry: u6
                             if !p.local_call(mut f, mut result, to, pc + step.size) { return .None }
                             break
                         }
+                        if p.private_slots { p.buffer(pc, to, f) }
                         if !p.invoke(im, w, known, to, mut f, mut result) { return .None }
                     } else if p.private_slots && p.admitted.get_cloned(pc) is .Some((to, stream)) {
                         if !p.invoke(im, w, known, to, mut f, mut result) { return .None }
-                        result.variable_depth = result.variable_depth || stream
+                        result.stream = result.stream || stream
                         result.conditional_edge = true
                     } else {
                         if !step.falls { return .None }

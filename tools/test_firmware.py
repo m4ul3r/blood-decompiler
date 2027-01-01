@@ -355,6 +355,69 @@ class Coverage(unittest.TestCase):
                        dict(a5_guard=dict(writes=[dict(write, offset=-3, size=2)], fixed=[]))]:
             self.assertEqual(fw.compare(parse(rom, first, dict(call, **change), end), old, None, None), {})
 
+    def test_word_contract_validates_address_bus_and_range(self):
+        rom = image('4e71 4e75', '0:0xfffffe:4')
+        stack = (0x100, 0x200)
+        bounds = fw.word_bounds(['2:32767:1', '0x10000fe:0x7ffe:2', '512:0:1'], rom, stack)
+        self.assertEqual(bounds[254], (0x10000fe, 32766, 2))
+        for specs in [['2:0:2', '0x1000002:0:2'], ['2:2:2', '2:2:1'], ['0x1000000:0:1'], ['0xfffffffe:2:2'],
+                      ['0x1000100:2:2'], ['0x1fe:2:2'], ['0x100000000:0:1'], ['3:4:1'], ['-2:0:1'],
+                      ['2:4'], ['2:4:1:2'], ['2:32768:2'], ['2:-2:2'], ['2:3:2'], ['2:4:0'], ['2:6:3']]:
+            with self.subTest(specs=specs), self.assertRaises(ValueError):
+                fw.word_bounds(specs, rom, stack)
+
+    def test_register_word_guard_needs_matching_reads_and_all_writes_disjoint(self):
+        rom = image('3010 6102 4e92 4e75')
+        first = [row(0, text='move.w (a0),d0'), row(2, 'call', 'bsr.b $6', target=6)]
+        end = row(6, 'return', 'rts', entry=True)
+        call = dict(row(4, 'call', 'jsr (a2)'), candidates=['0x6'])
+        stack = (0x100, 0x200)
+        words = fw.word_bounds(['0x1000020:4:1', '0x30:0:2'], rom, stack)
+        read = dict(pc='0x0', address='0x20', maximum=4, stride=1)
+        second = dict(read, address='0x30', maximum=0, stride=2)
+        write = dict(call='0x2', offset=-2, size=2, base='0x1000100')
+        fixed = dict(address='0x200', size=4)
+        guard = dict(reads=[read, second], writes=[write], fixed=[fixed])
+        guarded = dict(call, word_guard=guard)
+        marked = dict(guarded, word_resolved=True)
+
+        def check(site, bounds=words, window=stack, tail=end):
+            sites = fw.parse(map(json.dumps, [*first, site, tail]), rom, window, words=bounds)
+            return fw.measure(rom, sites, None, None, window, words=bounds)
+
+        result = check(marked)
+        self.assertEqual(result['indirect'][0]['word_guard'], guard)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_words'], 1)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_stack'], 0)
+        self.assertNotIn('resolved_indirect_calls_under_profile', result['totals'])
+        self.assertEqual(check(marked, tail=row(6, 'bad', '(bad)'))['totals']['word_resolved_calls'], 0)
+        self.assertEqual(check(guarded, window=None)['totals']['word_resolved_calls'], 0)
+        with self.assertRaises(ValueError):
+            check(marked, bounds=None)
+        for change in [dict(writes=[dict(write, size=3)]), dict(fixed=[dict(fixed, address='0x1ff')]),
+                       dict(writes=[dict(call='0x2', offset=-2, size=2)])]:
+            site = dict(guarded, word_guard=dict(guard, **change))
+            self.assertEqual(check(site)['words']['contract_only'], [])
+            with self.assertRaisesRegex(ValueError, 'word_resolved'):
+                check(dict(site, word_resolved=True))
+        invalid = [guarded, dict(call, word_resolved=True), dict(marked, complete=True), dict(marked, flow='jump'),
+                   dict(marked, conditional=True), dict(marked, candidates=['0x0', '0x6']),
+                   dict(marked, a5_guard=dict(writes=[write], fixed=[]), a5_resolved=True),
+                   dict(marked, stack_exclusions=[fixed], stack_resolved=True),
+                   dict(marked, frame_guard=dict(crossings=[dict(call='0x2', callee='0x6', register='a2')]))]
+        invalid.extend(dict(guarded, word_resolved=v) for v in [None, False, 1, 'true'])
+        guards = [None, {}, dict(guard, ram=True), dict(guard, writes=[]), dict(guard, fixed=None),
+                  dict(guard, writes=[dict(write, call='0x0')])]
+        guards.extend(dict(guard, reads=v) for v in [None, [], {}, [None], [second, read],
+                                                      [read, dict(read, address='0x020')]])
+        guards.extend(dict(guard, reads=[v]) for v in [dict(read, extra=True), dict(read, address='0x22'),
+                      dict(read, maximum=2), dict(read, maximum=4.0), dict(read, stride=True), dict(read, stride=2),
+                      dict(read, pc='0x2'), dict(read, pc='0x6'), dict(read, pc='0x8')])
+        invalid.extend(dict(marked, word_guard=v) for v in guards)
+        for bad in invalid:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(bad)
+
     def test_vector_sp_yields_only_a_conditional_even_floor(self):
         data = bytes.fromhex('4e71 00000200 00000108 4e92 4e75')
         rom = fw.Image(data, SimpleNamespace(map=['2:0x100:12'], entry=[], vectors='0x100:2', base_address=None))
@@ -470,6 +533,93 @@ class Coverage(unittest.TestCase):
         for bad in invalid:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse(rom, dict(jump, tables=[dict(state, selector_origins=bad)]), *tail)
+
+    def test_state_writes_are_unscored_and_must_reference_decoded_instructions(self):
+        rom = image('4ed0 4e71 4e71 4e75 fffe fffe')
+        jump = dict(row(0, 'jump', 'jmp (a0)'), candidates=['0x6'])
+        tail = [row(2), row(4), row(6, 'return', 'rts')]
+        table = dict(address='0x8', width=2, targets=['0x6', '0x6'])
+        write = dict(pc='0x2', address='0x200', value=None)
+        case = dict(slot=1, pc='0x4', value=65535)
+        state = dict(table, state_word=dict(register='a0', offset=2),
+                     selector_writes=[write, dict(write, address='0x202', value=17)],
+                     transitions=[dict(case, slot=0, value=None), case])
+        sites = parse(rom, dict(jump, tables=[state]), *tail)
+        report = fw.measure(rom, sites, None, None)
+        self.assertEqual(report['indirect'][0]['tables'], [state])
+        self.assertFalse(report['indirect'][0]['resolved'])
+        self.assertNotIn('words', report)
+        for field, item in [('selector_writes', write), ('transitions', case)]:
+            with self.assertRaises(ValueError):
+                parse(rom, dict(jump, tables=[dict(table, **{field: [item]})]), *tail)
+            invalid = [None, [], {}, [None], [dict(item, extra=1)], [item, item], state[field][::-1],
+                       [dict(item, pc='0x8')], [dict(item, pc='0x3')]]
+            invalid.extend([dict(item, value=v)] for v in [True, -1, 65536, 0.0, '7'])
+            if field == 'transitions':
+                invalid.extend([dict(item, slot=v)] for v in [-1, 2, True, 1.0, '0'])
+            else:
+                invalid.extend([dict(item, address=v)] for v in ['0x1', '0x100000000', 2])
+            for bad in invalid:
+                with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
+                    parse(rom, dict(jump, tables=[dict(state, **{field: bad})]), *tail)
+
+    def test_indexed_word_guard_checks_load_chain_origins_and_slot_bounds(self):
+        # Two calls to MOVE.W -2(a2),d0; MOVE.W $16(pc,d0.w),d1; JSR $16(pc,d1.w).
+        code = '6104 6102 4e75 302a fffe 323b 000a 4ebb 1006 4e71 4e75 0006 0008 0008 4e75 4e75'
+        head = [row(pc, 'call', 'bsr.b $6', target=6) for pc in (0, 2)]
+        head += [row(4, 'return', 'rts'), row(6, text='move.w -2(a2),d0', size=4, entry=True),
+                 row(10, text='move.w $16(pc,d0.w),d1', size=4)]
+        tail = [row(18), row(20, 'return', 'rts'), row(28, 'return', 'rts'), row(30, 'return', 'rts')]
+        table = dict(address='0x16', width=2, targets=['0x1c', '0x1e', '0x1e'],
+                     state_word=dict(register='a2', offset=-2),
+                     selector_origins=[dict(call='0x0', offset=-66), dict(call='0x2', offset=2)],
+                     selector_writes=[dict(pc='0x12', address='0xfffffffe', value=4)],
+                     transitions=[dict(slot=2, pc='0x12', value=None)])
+        call = dict(row(14, 'call', 'jsr $16(pc,d1.w)', size=4), candidates=['0x1c', '0x1e'], tables=[table])
+        first = dict(pc='0x6', address='0x42', maximum=0, stride=1)
+        second = dict(pc='0x6', address='0xfffffffe', maximum=4, stride=2)
+        guard = dict(reads=[first, second], writes=[], fixed=[])
+        marked = dict(call, word_guard=guard, word_resolved=True)
+
+        def check(site, a5=64, rom_code=code, prefix=head, suffix=tail, spec='0xfffffe:4:2'):
+            rom = image(rom_code)
+            words = fw.word_bounds(['0xaa000042:0:1', spec], rom)
+            sites = fw.parse(map(json.dumps, [*prefix, site, *suffix]), rom, a5=a5, words=words)
+            return fw.measure(rom, sites, None, None, a5=a5, words=words)
+
+        result = check(marked)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_words'], 1)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_profile'], 0)
+        self.assertEqual(result['totals']['resolved_indirect_calls'], 0)
+        self.assertEqual(result['indirect'][0]['word_guard'], guard)
+        self.assertEqual(result['indirect'][0]['tables'], [table])
+        self.assertEqual(check(marked, suffix=tail[:-1])['totals']['word_resolved_calls'], 0)
+        self.assertEqual(check(call)['totals']['word_resolved_calls'], 0)
+        invalid = [dict(marked, flow='jump'), dict(marked, complete=True), dict(call, word_guard=guard),
+                   dict(marked, word_guard=dict(guard, fixed=[dict(address='0x100', size=1)])),
+                   dict(marked, word_guard=dict(guard, writes=[dict(call='0x0', offset=1, size=2)]))]
+        invalid.extend(dict(marked, word_guard=dict(guard, reads=reads)) for reads in [
+            [first], [dict(first, address='0xaa000042'), second], [first, dict(second, pc='0xa')],
+            [dict(first, pc='0x12'), dict(second, pc='0x12')]])
+        invalid.extend(dict(marked, tables=[dict(table, **change)]) for change in [
+            dict(state_word=dict(register='a2', offset=0)), dict(selector_origins=[dict(call='0x0', offset=0)]),
+            dict(selector_writes=[dict(table['selector_writes'][0], value=1)]),
+            dict(transitions=[dict(table['transitions'][0], value=6)])])
+        for bad in invalid:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(bad)
+        for a5 in [None, 0x1000040]:
+            with self.assertRaises(ValueError):
+                check(marked, a5=a5)
+        for maximum, stride in [(4, 1), (6, 2)]:
+            reads = [first, dict(second, maximum=maximum, stride=stride)]
+            with self.assertRaises(ValueError):
+                check(dict(marked, word_guard=dict(guard, reads=reads)), spec=f'0xfffffe:{maximum}:{stride}')
+        for op, wrong in [('302a', '3029'), ('323b', '303b'), ('000a', '100a'), ('4ebb', '4efb'), ('1006', '1008')]:
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                check(marked, rom_code=code.replace(op, wrong))
+        with self.assertRaises(ValueError):
+            check(marked, prefix=head[:-1])
 
     def test_complete_requires_every_candidate_to_be_decoded(self):
         rom = image('4e90 4e75 303c 0000 ffff 4e75')
@@ -642,11 +792,11 @@ class Harness(unittest.TestCase):
         self.rom.write_bytes(bytes.fromhex('4e71 4e75'))
         self.report = self.root / 'report.json'
 
-    def tool(self, name, rows, status=0, stack=None, a5=None):
+    def tool(self, name, rows, status=0, stack=None, a5=None, words=()):
         script = self.root / name
         # Simulate an old tool rejecting unknown flags, or a new tool requiring the requested profile.
         check = ''
-        for flag, value in [('--stack', stack), ('--a5', a5)]:
+        for flag, value in [('--stack', stack), ('--a5', a5), *(('--word', spec) for spec in words or [None])]:
             check += (f'case " $* " in *" {flag} "*) exit 2;; esac\n' if value is None else
                       f'case " $* " in *" {flag} {value} "*) ;; *) exit 2;; esac\n')
         script.write_text('#!/bin/sh\n' + check + 'cat <<\'LINES\'\n' + ''.join(json.dumps(r) + '\n' for r in rows)
@@ -809,6 +959,46 @@ class Harness(unittest.TestCase):
         self.assertEqual(totals['candidate_edges'], 5)
         self.assertEqual(self.invoke(new, '--base', strict, *args).returncode, 1)
         self.assertEqual(json.loads(self.report.read_text())['regressions'], {'lost_resolved': ['0xa']})
+
+    def test_word_contracts_only_to_current_tool_and_do_not_replace_earlier_scores(self):
+        self.rom.write_bytes(bytes.fromhex('3010 6108 4e91 4e92 4e93 4e94 4e75'))
+        head = [row(0, text='move.w (a0),d0', entry=True), row(2, 'call', 'bsr.b $c', target=12)]
+        calls = [dict(row(pc, 'call', f'jsr (a{(pc-2)//2})'), candidates=['0xc']) for pc in (4, 6, 8, 10)]
+        end = row(12, 'return', 'rts', entry=True)
+        write = dict(call='0x2', offset=-2, size=2)
+        crossing = dict(call='0x2', callee='0xc', register='a2')
+        frame = dict(crossings=[crossing])
+        calls[0].update(complete=True)
+        calls[1].update(a5_guard=dict(writes=[write], fixed=[]))
+        calls[2].update(conditional=True, frame_guard=frame)
+        calls[3].update(frame_guard=dict(crossings=[dict(crossing, call='0x8')]))
+        old = self.tool('old', [*head, *calls, end])
+        profile = dict(writes=[dict(write, base='0x20', assumed=True)], fixed=[])
+        guard = dict(profile, reads=[dict(pc='0x0', address='0x40', maximum=4, stride=1)])
+        calls[1].update(a5_guard=profile, a5_resolved=True)
+        calls[2] = dict(row(8, 'call', 'jsr (a3)'), candidates=['0xc'], word_guard=guard, word_resolved=True)
+        specs = ['0xff000040:4:1', '128:2:2']
+        new = self.tool('new', [*head, *calls, end], stack='0x100:512', a5='32', words=specs)
+        args = ['--stack', '0x100:512', '--a5', '32', '--word', specs[0], '--word', specs[1], '--metrics']
+        done = self.invoke(new, '--base', old, *args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for metric in ['resolved_indirect_calls=1', 'resolved_indirect_calls_under_stack=1',
+                       'resolved_indirect_calls_under_profile=2', 'word_resolved_calls=1',
+                       'resolved_indirect_calls_under_words=3']:
+            self.assertIn(f'METRIC {metric}\n', done.stdout)
+        result = json.loads(self.report.read_text())
+        contracts = [dict(address='0xff000040', maximum=4, stride=1), dict(address='0x80', maximum=2, stride=2)]
+        self.assertEqual(result['words'], dict(source='--word', profile=contracts, guarded=['0x8'], contract_only=['0x8']))
+        self.assertNotIn('words', result['base'])
+        self.assertNotIn('resolved_indirect_calls_under_words', result['base']['totals'])
+        self.assertEqual(result['base']['indirect'][2]['frame_guard'], frame)
+        self.assertEqual(result['indirect'][2]['word_guard'], guard)
+        self.assertTrue(result['indirect'][2]['word_resolved'])
+        self.assertFalse(result['indirect'][2]['resolved'])
+        strict = self.tool('strict', [*head, calls[0], dict(row(6, 'call', 'jsr (a2)'), candidates=['0xc']),
+                                     dict(row(8, 'call', 'jsr (a3)'), candidates=['0xc'], complete=True), calls[3], end])
+        self.assertEqual(self.invoke(new, '--base', strict, *args).returncode, 1)
+        self.assertEqual(json.loads(self.report.read_text())['regressions'], {'lost_resolved': ['0x8']})
 
     def test_a5_accepts_only_unsigned_guest_addresses_and_does_not_imply_stack(self):
         rows = [row(0, entry=True), row(2, 'return', 'rts')]

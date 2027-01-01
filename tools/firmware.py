@@ -10,6 +10,8 @@ all at exact decoded PCs. Candidate edges alone are not proof of resolution.
 strict resolution, the baseline invocation or the regression gate.
 --a5 declares the incoming A5 and coherent A5 RAM at marked writes.
 These calls also need --stack and are scored separately.
+--word declares a range and stride for reads of one RAM word. Additional
+resolutions under these contracts never count toward the stack or A5 scores.
 Frame guards describe conditional save/reload paths, not an assumed contract.
 Table selector origins identify sources, not bounds on the selector.
 --capstone checks lengths and mnemonic names at attempted PCs, not operands.
@@ -36,11 +38,14 @@ TRANSFERS = ('branch', 'jump', 'call')
 FLOWS = TRANSFERS + ('next', 'return', 'trap', 'stop', 'bad')
 MAX_SIZE = 10  # MOVE.L with two absolute long addresses
 Site = namedtuple('Site', 'size entry flow target mnemonic candidates complete tables conditional barriers '
-                          'stack_exclusions a5_guard frame_guard')
+                          'stack_exclusions a5_guard frame_guard word_guard')
 A5Guard = namedtuple('A5Guard', 'writes fixed ram')
 A5Write = namedtuple('A5Write', 'call offset size base assumed')
 FrameGuard = namedtuple('FrameGuard', 'crossings stream definition')
-Table = namedtuple('Table', 'address width targets state_word selector_origins')
+WordBound = namedtuple('WordBound', 'address maximum stride')
+WordRead = namedtuple('WordRead', 'pc address maximum stride')
+WordGuard = namedtuple('WordGuard', 'reads exclusions')
+Table = namedtuple('Table', 'address width targets state_word selector_origins selector_writes transitions')
 
 
 def number(s):
@@ -153,6 +158,26 @@ def stack_disjoint(stack, exclusions):
     return all(last_alias_end(start, end, high) <= low for start, end in exclusions)
 
 
+def word_bounds(specs, image, stack=None):
+    """Index declarations by bus address but retain the supplied logical addresses."""
+    words = {}
+    for spec in specs:
+        parts = spec.split(':')
+        if len(parts) != 3:
+            raise ValueError('expected --word ADDRESS:MAX:STRIDE')
+        addr, maximum, stride = map(number, parts)
+        if addr >= 2**32 or addr % 2 or maximum > 32767 or stride not in (1, 2) or maximum % stride:
+            raise ValueError('expected even 32-bit --word address, MAX <= 32767 divisible by STRIDE (1 or 2)')
+        bus = addr & 0xffffff
+        if bus in words:
+            raise ValueError(f'duplicate --word at bus address {bus:#x}')
+        if (any(last_alias_end(base, base + size, addr + 2) > addr for _, base, size in image.maps)
+                or stack and last_alias_end(addr, addr + 2, stack[1]) > stack[0]):
+            raise ValueError('--word must not overlap mapped ROM or --stack')
+        words[bus] = WordBound(addr, maximum, stride)
+    return words
+
+
 def conditional_floor(image, exclusions):
     """Least legal LOW if HIGH were the reset vector SP, not an observed bound."""
     high = image.initial_sp
@@ -196,13 +221,42 @@ def parse_selector_origins(values):
     return tuple(origins)
 
 
+def parse_state_writes(values, slots=None):
+    """A concrete cell is keyed by (pc, address), a case-relative write by (slot, pc)."""
+    if not isinstance(values, list) or not values:
+        raise ValueError('expected nonempty state write evidence')
+    fields = {'pc', 'value', 'address' if slots is None else 'slot'}
+    writes = []
+    for item in values:
+        if not isinstance(item, dict) or item.keys() != fields:
+            raise ValueError('expected state write PC, cell or slot, and value')
+        pc, value = address(item['pc']), item['value']
+        if value is not None and (type(value) is not int or not 0 <= value <= 65535):
+            raise ValueError('expected an unsigned word or null for a state write')
+        if slots is None:
+            cell = address(item['address'])
+            if cell % 2:
+                raise ValueError('expected even selector cell address')
+            key = pc, cell
+        else:
+            slot = item['slot']
+            if type(slot) is not int or not 0 <= slot < slots:
+                raise ValueError('expected a transition slot within the table')
+            key = slot, pc
+        if writes and key <= writes[-1][:2]:
+            raise ValueError('expected sorted, distinct state writes')
+        writes.append((*key, value))
+    return tuple(writes)
+
+
 def parse_tables(values, candidates, image):
     if not isinstance(values, list) or not values:
         raise ValueError('expected a nonempty list of tables')
     tables = []
     for value in values:
         if (not isinstance(value, dict)
-                or value.keys() - {'state_word', 'selector_origins'} != {'address', 'width', 'targets'}):
+                or value.keys() - {'state_word', 'selector_origins', 'selector_writes', 'transitions'}
+                != {'address', 'width', 'targets'}):
             raise ValueError('expected table address, width and targets')
         start, width, targets = address(value['address']), value['width'], value['targets']
         if tables and start <= tables[-1].address:
@@ -222,7 +276,11 @@ def parse_tables(values, candidates, image):
             if state is None:
                 raise ValueError('selector origins require a state word')
             origins = parse_selector_origins(value['selector_origins'])
-        tables.append(Table(start, width, tuple(map(address, targets)), state, origins))
+        if state is None and ('selector_writes' in value or 'transitions' in value):
+            raise ValueError('state writes require a state word')
+        writes = parse_state_writes(value['selector_writes']) if 'selector_writes' in value else ()
+        transitions = parse_state_writes(value['transitions'], len(targets)) if 'transitions' in value else ()
+        tables.append(Table(start, width, tuple(map(address, targets)), state, origins, writes, transitions))
     # Different paths to a shared dispatch instruction may use different tables.
     # Candidates have already been checked for alignment and mapping.
     if {to for table in tables for to in table.targets} != set(candidates):
@@ -305,6 +363,70 @@ def a5_disjoint(image, stack, guard, a5):
     return True
 
 
+def parse_word_guard(value, words, a5, tables):
+    if (not isinstance(value, dict) or value.keys() != {'reads', 'writes', 'fixed'}
+            or not isinstance(value['reads'], list) or not value['reads']):
+        raise ValueError('expected nonempty word reads, writes and fixed ranges')
+    reads = []
+    for item in value['reads']:
+        if (not isinstance(item, dict) or item.keys() != {'pc', 'address', 'maximum', 'stride'}
+                or type(item['maximum']) is not int or type(item['stride']) is not int):
+            raise ValueError('expected word read PC, address, maximum and stride')
+        read = WordRead(address(item['pc']), address(item['address']), item['maximum'], item['stride'])
+        bound = words.get(read.address & 0xffffff) if words else None
+        if not bound or (read.maximum, read.stride) != (bound.maximum, bound.stride):
+            raise ValueError(f'word read at {read.pc:#x} disagrees with --word')
+        if reads and read[:2] <= reads[-1][:2]:
+            raise ValueError('expected sorted, distinct word reads')
+        reads.append(read)
+    if not tables:
+        exclusions = parse_a5_guard(dict(writes=value['writes'], fixed=value['fixed']), a5)
+        return WordGuard(tuple(reads), exclusions)
+    if (len(tables) != 1 or not tables[0].selector_origins or a5 is None
+            or value['writes'] != [] or value['fixed'] != []):
+        raise ValueError('indexed word guard requires one state table, origins, --a5 and no exclusions')
+    table = tables[0]
+    # Origin offsets already include the state load's displacement. The bound
+    # may be declared at a mirror, but the listing must name the actual cell.
+    cells = {(a5 + offset) & 0xffffffff for _, offset in table.selector_origins}
+    if any(r.pc != reads[0].pc for r in reads) or {r.address for r in reads} != cells:
+        raise ValueError('expected one selector load covering exactly the A5-relative origins')
+    if any(r.maximum > 2 * (len(table.targets) - 1) or r.maximum and r.stride != 2 for r in reads):
+        raise ValueError('selector must be an even byte offset within the table')
+    for _, cell, known in table.selector_writes:
+        if cell not in cells or known is not None and (known % 2 or known > words[cell & 0xffffff].maximum):
+            raise ValueError('selector write disagrees with word guard')
+    limit = min(r.maximum for r in reads)
+    if any(known is not None and (known % 2 or known > limit) for _, _, known in table.transitions):
+        raise ValueError('state transition disagrees with word guard')
+    return WordGuard(tuple(reads), None)
+
+
+def check_selector_load(image, sites, pc, site):
+    """Check MOVE.W (An) or d16(An),Dn; MOVE.W d8(PC,Dn.W),Dm; JSR d8(PC,Dm.W)."""
+    table = site.tables[0]
+    load = site.word_guard.reads[0].pc
+    state = sites[load]
+    index = load + state.size
+    read = sites.get(index)
+    if (state.mnemonic != 'move' or state.size not in (2, 4) or not read or read.flow != 'next'
+            or read.mnemonic != 'move' or read.size != 4 or index + 4 != pc or site.size != 4):
+        raise ValueError(f'expected consecutive state load, indexed word read and call at {pc:#x}')
+    code = image.code(load)
+    op = int.from_bytes(code[:2], 'big')
+    source = (0x3010 if state.size == 2 else 0x3028) | int(table.state_word['register'][1])
+    displacement = int.from_bytes(code[2:state.size], 'big', signed=True)
+    if op & 0xf1ff != source or displacement != table.state_word['offset']:
+        raise ValueError(f'state load at {load:#x} disagrees with state word')
+    selector = (op >> 9) & 7
+    dest = (image.code(index)[0] >> 1) & 7
+    for at, opcode, reg in ((index, 0x303b | (dest << 9), selector), (pc, 0x4ebb, dest)):
+        code = image.code(at)
+        base = (at + 2 + int.from_bytes(code[3:4], 'big', signed=True)) & 0xffffffff
+        if int.from_bytes(code[:2], 'big') != opcode or code[2] != reg << 4 or base != table.address:
+            raise ValueError(f'indexed dispatch at {at:#x} disagrees with state table')
+
+
 def parse_frame_guard(value):
     if (not isinstance(value, dict) or value.keys() - {'stream', 'definition'} != {'crossings'}
             or not isinstance(value['crossings'], list) or not value['crossings']):
@@ -342,7 +464,7 @@ def check_frame_guard(sites, pc, dependencies):
             raise ValueError(f'frame crossing callee {callee:#x} is not a decoded function')
         if prior.frame_guard:
             dependencies[pc].add(call)
-        elif prior.target is None and not (prior.complete or prior.stack_exclusions or prior.a5_guard):
+        elif prior.target is None and not (prior.complete or prior.stack_exclusions or prior.a5_guard or prior.word_guard):
             raise ValueError(f'frame crossing at {call:#x} has no independent guard')
 
 
@@ -381,11 +503,11 @@ def check_frame_cycles(sites, dependencies):
                     raise ValueError(f'cyclic frame guard at {pc:#x} lacks a local definition')
 
 
-def parse(lines, image, stack=None, a5=None):
+def parse(lines, image, stack=None, a5=None, words=None):
     sites = {}
     table_ranges = set()
     optional = {'candidates', 'complete', 'tables', 'conditional', 'barriers', 'stack_exclusions', 'stack_resolved',
-                'a5_guard', 'a5_resolved', 'frame_guard'}
+                'a5_guard', 'a5_resolved', 'frame_guard', 'word_guard', 'word_resolved'}
     end = 0
     for n, line in enumerate(lines, 1):
         try:
@@ -454,8 +576,22 @@ def parse(lines, image, stack=None, a5=None):
                 if flow != 'call' or len(candidates) != 1 or tables or 'complete' in row or exclusions or guard:
                     raise ValueError('frame guard requires one incomplete register call without a stack or A5 guard')
                 frame = parse_frame_guard(row['frame_guard'])
+            word = None
+            if 'word_guard' in row:
+                if (flow != 'call' or mnemonic(text) != 'jsr' or 'complete' in row or 'conditional' in row
+                        or exclusions or guard or frame or not tables and len(candidates) != 1):
+                    raise ValueError('word guard requires an incomplete call without other guards')
+                if not tables:
+                    op = int.from_bytes(image.code(pc)[:2], 'big')
+                    if op & 7 == 7 or (op & 0xfff8, size) not in ((0x4e90, 2), (0x4ea8, 4)):
+                        raise ValueError('expected a register call for non-table word guard')
+                word = parse_word_guard(row['word_guard'], words, a5, tables)
+            if 'word_resolved' in row and (row['word_resolved'] is not True or not word):
+                raise ValueError('expected word_resolved: true only with a word guard')
+            if word and ('word_resolved' in row) != (bool(tables) or a5_disjoint(image, stack, word.exclusions, a5)):
+                raise ValueError('word_resolved disagrees with the profile and word guard')
             sites[pc] = Site(size, entry, flow, target, mnemonic(text), candidates, 'complete' in row,
-                             tables, 'conditional' in row, barriers, exclusions, guard, frame)
+                             tables, 'conditional' in row, barriers, exclusions, guard, frame, word)
             end = pc + size
         except ValueError as e:
             raise ValueError(f'disasm line {n}: {e}') from e
@@ -469,11 +605,25 @@ def parse(lines, image, stack=None, a5=None):
             for call, _ in table.selector_origins:
                 if call not in sites or sites[call].flow != 'call':
                     raise ValueError(f'selector origin at {call:#x} is not a decoded call')
+            for at, _, _ in table.selector_writes:
+                if not decoded(sites, at):
+                    raise ValueError(f'selector write at {at:#x} is not a decoded instruction')
+            for _, at, _ in table.transitions:
+                if not decoded(sites, at):
+                    raise ValueError(f'transition at {at:#x} is not a decoded instruction')
         for at, _ in site.barriers:
             if at not in sites or sites[at].flow != 'call':
                 raise ValueError(f'preservation barrier at {at:#x} is not a decoded call')
-        if site.a5_guard:
-            for write in site.a5_guard.writes:
+        writes = site.a5_guard
+        if site.word_guard:
+            for read in site.word_guard.reads:
+                if read.pc not in sites or sites[read.pc].flow != 'next':
+                    raise ValueError(f'word read at {read.pc:#x} is not a straight-line instruction')
+            if site.tables:
+                check_selector_load(image, sites, pc, site)
+            writes = site.word_guard.exclusions
+        if writes:
+            for write in writes.writes:
                 if write.call not in sites or sites[write.call].flow != 'call':
                     raise ValueError(f'A5 write at {write.call:#x} is not a decoded call')
     if dependencies:
@@ -491,7 +641,7 @@ def parse(lines, image, stack=None, a5=None):
     return sites
 
 
-def run(tool, args, image, stack=None, a5=None):
+def run(tool, args, image, stack=None, a5=None, words=None):
     if tool.samefile(args.file):
         raise ValueError('the disassembler must not be the input file')
     command = [str(tool.absolute()), '--no-cache', '--raw', 'm68k']
@@ -507,10 +657,13 @@ def run(tool, args, image, stack=None, a5=None):
         command.extend(['--stack', args.stack])
     if a5 is not None:
         command.extend(['--a5', args.a5])
+    if words:
+        for spec in args.word:
+            command.extend(['--word', spec])
     command.extend(['disasm', str(args.file.absolute()), '--json'])
     with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
         try:
-            sites = parse(proc.stdout, image, stack, a5)
+            sites = parse(proc.stdout, image, stack, a5, words)
         except ValueError as e:
             raise ValueError(f'{tool}: {e}') from e
         if proc.wait():
@@ -589,12 +742,16 @@ def a5_evidence(guard):
     return evidence
 
 
+def word_evidence(bound):
+    return dict(address=hex(bound.address), maximum=bound.maximum, stride=bound.stride)
+
+
 def grouped_obligations(groups):
     return [dict(callee=hex(to), register=reg, count=len(pcs), sites=list(map(hex, sorted(pcs))))
             for (to, reg), pcs in sorted(groups.items(), key=lambda x: (-len(x[1]), x[0]))]
 
 
-def measure(image, sites, ref, reviewed, stack=None, a5=None):
+def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None):
     totals = dict(attempts=len(sites), instructions=0, decoded_bytes=0, mapped_bytes=sum(m[2] for m in image.maps),
                   functions=0, bad=0, bad_bytes=0, direct=0, indirect=0, resolved=0,
                   direct_calls=0, indirect_calls=0, resolved_calls=0, branches=0, jumps=0,
@@ -617,6 +774,7 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None):
     indirect = []
     contract_only = []
     a5_guarded, a5_stack, a5_profile = [], [], []
+    word_guarded, word_only = [], []
     frame_sites, stream_sites = [], []
     obligations = defaultdict(set)
     blocked = defaultdict(set)
@@ -668,6 +826,16 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None):
                         evidence['a5_resolved'] = True
                         needs_profile = site.a5_guard.ram or any(w.assumed for w in site.a5_guard.writes)
                         (a5_profile if needs_profile else a5_stack).append(evidence['address'])
+                if site.word_guard:
+                    word_guarded.append(evidence['address'])
+                    exclusions = site.word_guard.exclusions
+                    guard = a5_evidence(exclusions) if exclusions else dict(writes=[], fixed=[])
+                    guard['reads'] = [dict(pc=hex(r.pc), **word_evidence(r)) for r in site.word_guard.reads]
+                    evidence['word_guard'] = guard
+                    if (words and (not exclusions or a5_disjoint(image, stack, exclusions, a5))
+                            and all(decoded(sites, to) for to in site.candidates)):
+                        evidence['word_resolved'] = True
+                        word_only.append(evidence['address'])
                 if site.frame_guard:
                     frame_sites.append(evidence['address'])
                     frame = dict(crossings=[])
@@ -699,12 +867,18 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None):
                 if site.tables:
                     totals['table_sites'] += 1
                     evidence['tables'] = []
-                for start, width, targets, state, origins in site.tables:
+                for start, width, targets, state, origins, writes, transitions in site.tables:
                     table = dict(address=hex(start), width=width, targets=list(map(hex, targets)))
                     if state is not None:
                         table['state_word'] = state
                     if origins:
                         table['selector_origins'] = [dict(call=hex(at), offset=offset) for at, offset in origins]
+                    if writes:
+                        table['selector_writes'] = [dict(pc=hex(at), address=hex(cell), value=value)
+                                                    for at, cell, value in writes]
+                    if transitions:
+                        table['transitions'] = [dict(slot=slot, pc=hex(at), value=value)
+                                                for slot, at, value in transitions]
                     evidence['tables'].append(table)
                     # Shared tables and overlapping suffixes do not multiply slots.
                     tables.add((start, width))
@@ -720,6 +894,8 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None):
                     issue('call if fixed writes miss stack', pc, ' -> ' + evidence['candidates'][0])
                 elif site.a5_guard:
                     issue('call if A5 and fixed writes miss stack', pc, ' -> ' + evidence['candidates'][0])
+                elif site.word_guard:
+                    issue('call under word contracts', pc, ' -> ' + ', '.join(evidence['candidates'][:3]))
                 elif not site.complete:
                     issue(f'indirect {site.flow} with candidates', pc, ' -> ' + ', '.join(evidence['candidates'][:3]))
                 elif not ok:
@@ -762,6 +938,10 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None):
     totals['resolved_indirect_calls_under_stack'] = totals['resolved_indirect_calls'] + len(contract_only) + len(a5_stack)
     if a5 is not None:
         totals['resolved_indirect_calls_under_profile'] = totals['resolved_indirect_calls_under_stack'] + len(a5_profile)
+    if words:
+        totals['word_resolved_calls'] = len(word_only)
+        totals['resolved_indirect_calls_under_words'] = (totals['resolved_indirect_calls_under_stack']
+                                                         + len(a5_profile) + len(word_only))
     for kind in ('direct', 'indirect'):
         totals['unresolved_' + kind] = totals[kind] - totals['resolved_' + kind]
         totals['unresolved_' + kind + '_calls'] = totals[kind + '_calls'] - totals['resolved_' + kind + '_calls']
@@ -788,6 +968,9 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None):
         result['a5'] = dict(guarded=a5_guarded, stack_only=a5_stack, profile_only=a5_profile)
         if a5 is not None:
             result['a5'].update(source='--a5', profile=hex(a5))
+    if words:
+        result['words'] = dict(source='--word', profile=[word_evidence(w) for w in words.values()],
+                               guarded=word_guarded, contract_only=word_only)
     return result
 
 
@@ -1006,6 +1189,10 @@ def report(result, metrics):
               f"{totals['a5_profile_resolved_calls']} additional calls, "
               f"{totals['resolved_indirect_calls_under_profile']}/{totals['indirect_calls']} indirect calls resolved "
               f"under the supplied profile (not gated)")
+    if 'words' in result:
+        print(f"Assuming {len(result['words']['profile'])} word contracts: {totals['word_resolved_calls']} additional calls, "
+              f"{totals['resolved_indirect_calls_under_words']}/{totals['indirect_calls']} indirect calls resolved "
+              f"under all supplied assumptions (not gated)")
     if result['blockers']:
         print('Unproven preservation at known callees (affected sites): ' + ', '.join(
             f"{b['callee']} {b['register']} ({b['count']})" for b in result['blockers'][:5]))
@@ -1064,6 +1251,8 @@ def main():
     parser.add_argument('--vectors', metavar='ADDR[:COUNT]')
     parser.add_argument('--stack', metavar='LOW:HIGH', help='assume all live stack bytes in this even, non-ROM interval')
     parser.add_argument('--a5', metavar='ADDRESS', help='assume this 32-bit A5 value and coherent RAM at marked writes')
+    parser.add_argument('--word', action='append', default=[], metavar='ADDRESS:MAX:STRIDE',
+                        help='assume reads of this RAM word are in 0..MAX in steps of 1 or 2 (repeatable)')
     parser.add_argument('--base', type=Path, metavar='OLD_TOOL')
     parser.add_argument('--functions', type=Path, metavar='PATH', help='one reviewed address per line, # comments allowed')
     parser.add_argument('--json', type=Path, metavar='PATH')
@@ -1084,6 +1273,7 @@ def main():
         a5 = number(args.a5) if args.a5 is not None else None
         if a5 is not None and a5 >= 2**32:
             raise ValueError('expected 32-bit --a5 address')
+        words = word_bounds(args.word, image, stack)
         result = dict(input=image.layout, tool=str(args.tool), regressions={})
         ghidra = None
         if args.ghidra is not None:
@@ -1092,11 +1282,11 @@ def main():
         reviewed = ref = None
         if args.functions:
             reviewed, result['functions_sha256'] = reviewed_functions(args.functions, image)
-        new = run(args.tool, args, image, stack, a5)
+        new = run(args.tool, args, image, stack, a5, words)
         old = run(args.base, args, image) if args.base else {}
         if args.capstone:
             ref, result['capstone_version'] = capstone_reference(image, chain(new, old))
-        result.update(measure(image, new, ref, reviewed, stack, a5))
+        result.update(measure(image, new, ref, reviewed, stack, a5, words))
         if args.base:
             result['base'] = dict(tool=str(args.base), **measure(image, old, ref, reviewed))
             result['regressions'] = compare(new, old, ref, reviewed)
