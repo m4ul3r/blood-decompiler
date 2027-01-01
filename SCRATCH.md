@@ -830,6 +830,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   The stack protector's check leaves a zero for nobody.
 - `unit` returns more than callers in the file ask for where the code may have put it there, since other files can ask
   for it. `decompile` does so only for functions without callers.
+- On x86-64 outside of Windows, `unit` also counts `rdx` after a product of two words, a sign extension into it and an exchange of
+  two registers (`Lifter.makes_second`), if nothing reads it or the flags of the product. GCC's `-Oz` has the same code for the
+  upper half of a product and for both halves exchanged, so that shows two words. A division leaves both of its results in any
+  case, so its remainder does not count, and neither does a quotient that an exchange for size has moved to `rdx`.
 - A number that a call left is a result unless the code wrote the register again. If every way to a return puts a word in
   the other register after that call, and looks at it, either can be the result. Where a caller that nobody knows could
   ask (`World.may_be_asked`), `unit` returns both on x86-64. C cannot do that elsewhere, so there the number gets a note.
