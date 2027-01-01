@@ -1253,6 +1253,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Survey.is_wide`), so the notes about them also say what no parameter and no result shows of 64 bytes. For reading,
   a function that nothing calls and that ends in such an instruction for whole registers returns the lower half as a
   `double`, as after `addps`: nothing says that what is above is a vector. `unit` returns the register.
+  On ARM64, `arm64.Insn.read_vectors` has the vector registers that such an instruction reads, with the number of bytes
+  from the lowest one: its operands, the register for its result if a product is added to what is there (all but
+  `fcadd`), what a store puts into memory, and of an operand by lane only the lanes that it names with what is below
+  them. Less than the lower half counts as a number of 8, 16 or 32 bits if it is as long as one, and else as that
+  half (`Lifter.note_vector`): three lanes of 16 bits are no `float`. What it leaves in the register that it writes is
+  in `arm64.Insn.left_in_vector`: a number or half a register with zeros above, a whole register, or one half next to
+  the other as it was (`bfcvtn2`, `ldap1`), each as after an instruction with a model. Where all registers are listed
+  (`smstart`), they get `Undef`. Both functions only have rows for what has no model. Those are found by decompiling
+  one function for every word of a group with fixed registers: vectors and numbers, loads and stores, SVE and SME.
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `src/cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
   Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
@@ -1759,12 +1768,17 @@ proves correct behavior. For timing and peak memory, run one input per process.
   put in a place on the stack which the function also uses for something else (`jnl`, `ynl`). `fnclex` does nothing, so what `fnstsw`
   reads after it can be older. `__scalbl_finite` pops from an empty register stack on one path, which loses it. Nothing keeps
   calculations in order with a call that sets the direction of rounding, like `fesetround`, and there is no note.
-- ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
-  `cpy`/`set`, `crc32`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
+- ARM64: no model for SVE, SME, `fcmla`, `fcadd`, products of matrices and dot products beyond v8.2 (`usdot`, `sudot`,
+  `bfdot`, `bfmlalb`, `smmla`), `bfcvt`, `frint32x` and its relatives, `fjcvtzs`, ordered loads and stores of vector
+  registers (`ldapur`, `stlur`, `ldap1`, `stl1`), memory tags, `cpy`/`set`, `crc32`, and flags as a number
+  (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
-- What an instruction without a model reads from a vector or floating-point register counts on x86 and on MIPS, but
-  not on ARM: after `fjcvtzs`, `fcmla` or an instruction of NEON on 32-bit ARM, the function has no parameter for it
-  and callers drop the argument, with nothing but the instruction itself to say so. On x86, the registers that came
+- What an instruction without a model reads from a vector or floating-point register counts on x86, on ARM64 and on
+  MIPS, but not on 32-bit ARM: after an instruction of NEON there, the function has no parameter for it
+  and callers drop the argument, with nothing but the instruction itself to say so. On ARM64, most of SVE is not
+  decoded at all, so a function ends at the first such instruction, and the registers for predicates and `za` have no
+  variable. A register that such an instruction saves on the stack counts as read like any other, so `str z8, [sp]`
+  leads to a note that the function reads `v8`. On x86, the registers that came
   with AVX-512, `zmm16` to `zmm31` and those for masks, have no variable, and neither have those of MMX. What such an
   instruction reads from the registers of x87 is not counted, and it is written there with no more than the first 16
   bytes known of a vector.
