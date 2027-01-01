@@ -1204,7 +1204,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   On ARM64, `hvc` and `smc` answer in `x0` to `x3`, so all four are results and none keeps what a call before it left.
   `x4` to `x17` keep their values, which the convention promises since version 1.1 unless a function answers there
   too. Such an answer shows what went in. On 32-bit ARM they answer in `r0` to `r3`, and an `svc` without a model in
-  `r0` (`arm32.Insn.answers`): a C library asks a debugger that way, with the number of its request in `r0`.
+  `r0` (`arm32.Insn.answers`). A C library that has no system below it asks a debugger, in one of the five ways that
+  Arm's rules for semihosting name (`arm32.Insn.asks_debugger`): `svc 0x123456` and `hlt 0xf000` in A32, and
+  `svc 0xab`, `hlt 0x3c` and, on a Cortex-M, `bkpt 0xab` in T32. Each takes the number of the request in `r0` and what
+  goes with it in `r1`, answers in `r0`, and may change `r1`, which holds `Undef` afterwards. The program goes on
+  behind each, also behind the two that are breakpoints and would end the code with any other number.
   An unknown result stays in a contiguous list, but is not evidence for extending it across a missing word.
   In `fragments`, the comment behind `UNDEFINED` says which instruction it was (`Node.made_by`). What it reads from a
   variable is in `ir.Func.consumed` and counts as used until `emit.prepare` has settled what the function takes:
@@ -1788,10 +1792,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - What an instruction takes that is asked by a number is not counted beyond the number: `rbx`, `rcx` and `rdx` of
   `encls`, `enclu`, `enclv`, `getsec` and `pconfig`, and what `tdcall` and `seamcall` hand over. Of `vmcall`, `int`
   with another number than a system's, and `svc`, `hvc` and `smc` without a model, nothing is counted: what they take
-  is up to whoever answers. A function that only passes its parameters on to one of these has none. Nor is an argument
-  on the stack counted where the size of what is read does not show, as for `xrstor`.
-- 32-bit ARM: `bkpt` and `hlt` end the code, also where a debugger answers them and the program goes on, as a C
-  library for a Cortex-M does with `bkpt 0xab`.
+  is up to whoever answers, unless that is a debugger. A function that only passes its parameters on to one of these
+  has none. Nor is an argument on the stack counted where the size of what is read does not show, as for `xrstor`.
+- 32-bit ARM: a request to a debugger has no model. Its text does not show the number of the request and what goes with
+  it, which only count as read. A request that ends the program looks like any other, so the code seems to go on behind
+  it and into the next function, with a note.
 - 32-bit ARM: the loads of `ldm` with `^` and `pc`, which is how a handler that calls something returns from an
   exception, are not followed. It is text as the other returns from exceptions, but the stack pointer is lost with it,
   and the function gets a note about that.
