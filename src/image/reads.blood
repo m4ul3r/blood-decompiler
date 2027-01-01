@@ -4,13 +4,73 @@ namespace elf
 
 priv const PAGE: u64 = 256
 
+/// Answers that are the same for a whole run, packed once: the bytes of each in turn, and where each starts. One more
+/// start follows the last answer. `longest` is how many bytes the longest one has.
+priv struct Packed { bytes: Vec<u8> = [], starts: Vec<u64> = [0], longest: u64 = 0 }
+
+/// With room for `count` answers of about `each` bytes.
+priv fn Packed.with_room(count: u64, each: u64) -> Packed {
+    let p = Packed {}
+    p.bytes.reserve(count * each)
+    p.starts.reserve(count)
+    p
+}
+
+/// Ends the answer that was packed behind the others.
+priv fn Packed.close(mut p: Packed) {
+    p.longest = std.num.max(p.longest, p.bytes.len() - p.starts[p.starts.len() - 1])
+    p.starts.push(p.bytes.len())
+}
+
+priv fn Packed.count(p: Packed) -> u64 { p.starts.len() - 1 }
+
+/// An answer up to this long is copied into room that was made for many at once. A longer one, which is a function
+/// with a very long name, makes its own: so the room for each key does not grow with the longest name of a program.
+priv const MOST_COPIED: u64 = 256
+
+/// How much room `give` needs before each answer.
+priv fn Packed.most(p: Packed) -> u64 { std.num.min(p.longest, MOST_COPIED) }
+
+/// Appends answer `k` to `out`, which has room for `most` bytes.
+@inline(always)
+priv fn Packed.give(p: Packed, k: u64, mut out: buf<u8>) {
+    let from = p.starts[k]
+    let count = p.starts[k + 1] - from
+    if count > MOST_COPIED { out.reserve(count) }
+    out.copy_from_slice(out.len(), p.bytes.view_of(), from, count)
+}
+
 priv struct ImageReads {
     bytes: watch.Reads = watch.Reads.new()
     functions: watch.Reads = watch.Reads.new()
     next: watch.Reads = watch.Reads.new()
     symbols: watch.Reads = watch.Reads.new()
-    pages: Vec<(u64, u64)> = []
+    /// The hash of each page, as `tell` gives it.
+    pages: Packed = Packed {}
     whole: [u8; 32] = [0; 32]
+    /// What `tell` says about an address in each function, in the order of the functions. Nothing changes a function
+    /// while tasks look things up.
+    found: Packed = Packed {}
+    /// Whether lists from an index are told. Only such a list can name a page or a symbol that the image does not have.
+    has_saved: bool = false
+    /// How many such pages and symbols the lists have named since then.
+    strays: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+}
+
+/// From here on a list may come from an index. A page or a symbol that a list names and the image does not have then
+/// gets no answer and is counted, whichever list names it, where it stopped the program before. Whoever reads saved
+/// lists throws away what the run made of them if `strays` is not zero at its end: a list was not about this image.
+pub fn Image.expect_saved_lists(mut im: Image) { im.reads.has_saved = true }
+
+/// How many owners that lists have named this image does not have.
+pub fn Image.strays(im: Image) -> u64 { im.reads.strays.load(.Relaxed) }
+
+/// A list names an entry that a table of the image does not have. That is counted once lists may be saved. Before
+/// that every list is one that this run made, and only a fault of the program makes it name what is not there.
+@cold
+priv fn ImageReads.stray(r: ImageReads) {
+    assert r.has_saved
+    let _ = r.strays.fetch_add(1, .Relaxed)
 }
 
 /// What the loader decided about the image as a whole. Decoder tables follow from the machine; the debug link has already
@@ -47,15 +107,23 @@ impl watch.Facts for Image {
         im.reads.symbols.start(room)
         if room.tasks == 0 { return }
         let count = (im.bytes.len() + PAGE - 1) / PAGE
-        im.reads.pages = Vec.with_capacity(count)
+        im.reads.pages = Packed.with_room(count, 20)
         // A task that runs out of keys depends on all the pages. Never serialize them all again for each such task.
         if count > addresses.entries { im.reads.whole = std.hash.blake3(im.bytes) }
         let pos: u64 = 0
         while pos < im.bytes.len() {
             let end = std.num.min(pos + PAGE, im.bytes.len())
             let hash = std.hash.blake3(im.bytes.view_of()[pos..end])
-            im.reads.pages.push((std.bytes.load_u64_le(hash, 0), std.bytes.load_u64_le(hash, 8)))
+            bind.Pack.pack((std.bytes.load_u64_le(hash, 0), std.bytes.load_u64_le(hash, 8)), mut im.reads.pages.bytes.items)
+            im.reads.pages.close()
             pos = end
+        }
+        // A check asks about the same function many times, and packing it with its name costs more than finding it.
+        im.reads.found = Packed.with_room(im.functions.len(), 32)
+        for f in im.functions {
+            im.reads.found.bytes.push(1)
+            bind.Pack.pack(f, mut im.reads.found.bytes.items)
+            im.reads.found.close()
         }
     }
 
@@ -74,21 +142,25 @@ impl watch.Facts for Image {
     }
 
     fn tell(im: Image, looks: watch.Log, mut out: watch.Told) {
-        out.answer(looks, { page, mut raw =>
-            if page is .Some(k) { bind.Pack.pack(im.reads.pages[k], mut raw) }
+        // Had a function come or gone since the answers were packed, a check would be told about another one.
+        assert im.reads.found.count() == im.functions.len()
+        out.answer(looks, im.reads.pages.most(), { page, mut raw =>
+            if page is .Some(k) { if k < im.reads.pages.count() { im.reads.pages.give(k, mut raw) } else { im.reads.stray() } }
             else { for byte in im.reads.whole { raw.push(byte) } }
         })
-        out.answer(looks, { query, mut raw =>
+        // The addresses of a look ascend, so the search for each goes on where the one before it ended.
+        let reached: u64 = 0
+        out.answer(looks, im.reads.found.most(), { query, mut raw =>
             if query is .Some(addr) {
-                if containing(im, addr) is .Some(f) { raw.push(1); bind.Pack.pack(f, mut raw) } else { raw.push(0) }
+                if holder(im, addr, mut reached) is .Some(k) { im.reads.found.give(k, mut raw) } else { raw.push(0) }
             } else { bind.Pack.pack(im.functions, mut raw) }
         })
-        out.answer(looks, { query, mut raw =>
+        out.answer(looks, 0, { query, mut raw =>
             if query is .Some(addr) { bind.Pack.pack(following(im, addr), mut raw) }
             else { bind.Pack.pack(im.functions, mut raw) }
         })
-        out.answer(looks, { query, mut raw =>
-            if query is .Some(k) { bind.Pack.pack(im.symbols[k].name, mut raw) }
+        out.answer(looks, 0, { query, mut raw =>
+            if query is .Some(k) { if k < im.symbols.len() { bind.Pack.pack(im.symbols[k].name, mut raw) } else { im.reads.stray() } }
             else { bind.Pack.pack(im.symbols, mut raw) }
         })
     }
