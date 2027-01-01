@@ -1208,10 +1208,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   moves along is no variable of the output and must not decide how a loop is written. An analysis that goes
   through statements for the uses of a value has to look there as well. `x86.reads_first` has the instructions that read
   what they write. The registers that it names count in the same way (`Lifter.note_registers`): every register operand
-  that it does not only write (`x86.reads_operand`), and base and index of an address, unless that counts from the stack
-  pointer. An argument on the stack that nothing else in the function looks at has no variable, so a load of it stands
-  for the read. If such an instruction reads an address on the stack, its result can be that address, so what it leads
-  to stays in memory (`Lifter.let_out`).
+  that it does not only write (`x86.reads_operand`), and base and index of an address, unless the register holds an
+  address on the stack whichever way the program came (`ir.Func.is_surely_on_stack`). At the start of a loop that shows
+  only when the other ways into it are known, so `Lifter.count_open_reads` decides at the end. The registers that it
+  reads without naming them are in `x86.implied_reads`, with the number of bytes: the three of `wrmsr`, the mask of
+  `xsave`, all four of `cmpxchg8b`, the count of a repeated instruction. Only what it reads whatever it is used for is
+  there. Where a number in `eax` says what is asked for (`encls`, `enclu`, `getsec`, `pconfig`), that is the number: a
+  register that such an instruction takes for one request only, and that the function has not set, would be a false
+  register parameter on i386. An argument on the stack that nothing else in the function looks at has no variable, so
+  loads of it stand for the read, one for each word of what the instruction reads. If such an instruction reads an
+  address on the stack, its result can be that address, so what it leads to stays in memory (`Lifter.let_out`).
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `src/cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
   Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
@@ -1685,8 +1691,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
 - What an instruction without a model reads from a vector or floating-point register counts only on MIPS, so after
   `fjcvtzs`, `fcmla` or `gf2p8mulb` the function has no parameter for it and callers drop the argument, with nothing
-  but the instruction itself to say so. The same goes for what an x86 instruction reads without naming it (`wrmsr`,
-  the mask of `xsave`), and for an argument on the stack that is not 1, 2, 4 or 8 bytes long (`fbld`).
+  but the instruction itself to say so.
+- What an instruction takes that is asked by a number is not counted beyond the number: `rbx`, `rcx` and `rdx` of
+  `encls`, `enclu`, `enclv`, `getsec` and `pconfig`, and what `tdcall` and `seamcall` hand over. Of `vmcall`, `int`
+  with another number than a system's, and `svc`, `hvc` and `smc` without a model, nothing is counted: what they take
+  is up to whoever answers. A function that only passes its parameters on to one of these has none. Nor is an argument
+  on the stack counted where the size of what is read does not show, as for `xrstor`.
 - 32-bit ARM: a return from an exception (`rfe`, `eret`, `subs pc, lr, #4`) prints as a plain return, without the
   status that it restores and without the register that `rfe` takes the address from. `bkpt` and `hlt` end the code,
   also where a debugger answers them and the program goes on, as a C library for a Cortex-M does with `bkpt 0xab`.
