@@ -1477,7 +1477,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   their debug information. Before a jump to another function some do, as the address can be in the register. What a
   call left there is then also the result of that call (`World.note_spared`). The check does not show how wide a result is or
   whether there is a second word, and on ARM64 only GCC's form (`subs`, then a cleared register) says something, since
-  Clang compares in `x8` and `x9`. i386 was not measured and is left alone.
+  Clang compares in `x8` and `x9`. i386 was not measured and is left alone. It says nothing about others that call the same
+  function: `void drop() { pass(); x = 9; }` and `int drop() { int n = pass(); x = 9; return n; }` are the same code. If only
+  such a check shows the result of `pass` and nothing in the file can call `drop`, that one returns nothing
+  (`World.ignores_guarded_result`). Any reference to it from code or data that the analysis does not see keeps the result.
 - Whoever uses a word also uses what others returned for it, so that goes down the chain (`World.pass_use`), up to a
   function that has made a number itself. It does not settle that a function has a word: on ARM, what a call leaves in
   `r0` is also where the next one finds its first argument (`World.shown_words`).
