@@ -39,3 +39,7 @@ blood test src/main.blood src/integration/
 [Native fixtures](tests/fixtures/) are inputs to the [round-trip runner](tools/roundtrip.py), which compiles and executes both the original and the decompiled code. Use only trusted fixtures.
 
 See the [working notes](SCRATCH.md) for saved projects, the [detailed layout](SCRATCH.md#layout) and [additional checks](SCRATCH.md#checks).
+
+## License
+
+[MIT](LICENSE)
