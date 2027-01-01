@@ -1511,12 +1511,22 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `r3`, `ip` and the vectors with their constants to their callers, which would otherwise take what is there after
   the call for results that the helper does not have, and pass parameters on to it that it never reads. GCC relies
   on the same for a function of the same file that it does not export. The rows were checked against the text of
-  every instruction in the three groups of encodings, and against Capstone where it lists operands. The register
-  with the address that a load or store without a model moves along holds `Undef` afterwards, also for a
-  coprocessor. Moving it comes along with the access, so it is nothing that the function has put there for its
-  caller (`Lifter.written`): a function that ends with it returns nothing. Giving the register its value was tried,
-  and changed results, arguments of calls through pointers and walks over the stack far beyond the loops that it
-  repaired. The instructions of the floating-point unit that have no model work on `s` and `d` registers one by one:
+  every instruction in the three groups of encodings, and against Capstone where it lists operands. A load or store
+  on vectors leaves the register with its address moved on by what it has transferred, or by what the register
+  that it names holds (`arm32.Insn.moved_by`, `Lifter.arm32_moved_on`). An address that nobody knows stays one, and
+  so does one that moves by a step that nobody knows. For a coprocessor the register still holds `Undef` afterwards.
+  Moving the address comes along with the access, so it is nothing that the function has put there for its caller
+  (`Lifter.written`), and for reading it is no result while it is in the register that the access left it in
+  (`Lifter.advanced`). The sum has a node of its own for that: the same sum by an instruction is a result, and so is
+  the moved address once the function puts it into another register. A unit returns it, since a caller can go on
+  with it. Where the step gives back what an instruction has taken off before, the register holds what was there
+  before that, and that keeps its node: a copy of the variable of a loop would be a second variable. A load or store
+  on vectors in the stack of the caller leaves an address that nobody knows, in the lifter and in the pass over the
+  stack before it (`step_arm32`, `arm32_forget_walks`): helpers written by hand walk over what their caller has put
+  there, and a pointer that moves on among the arguments is what a list of variable arguments looks like. With the
+  address known, those helpers would be functions with such a list, and their callers would lose the arguments in
+  registers that they really pass. The instructions of the floating-point unit that have no model work on `s` and
+  `d` registers one by one:
   numbers of 16 bits, `vmaxnm` and `vminnm`, conversions to and from halves, `vjcvt`. `arm32.Insn.read_numbers` has
   what each reads, as long as the instruction takes it, with the register for its result where a product is added to
   it, where it is compared or converted in place, and where a half goes next to the other half of it
@@ -1780,6 +1790,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   it on. Words do not have that yet, so `static int f()` behind `int g() { return f(); }` can still end up without a result.
   The code can also contradict itself: no function returns a `float` on one path and a `double` on another. Only widths
   that it shows itself count for that (`Candidate.is_mixed`). The result of an unknown function is as wide as the others.
+- A check of the stack protector settles it for some of these. Compilers take `rax` or `x0` for it once nothing needs that
+  any more, so if they take others right before a return, the register has the result (`Lifter.spared_results`). In
+  21 programs and libraries of Ubuntu for x86-64 and ARM64, no function without a result did that on a way to `ret`, compared with
+  their debug information. Before a jump to another function some do, as the address can be in the register. What a
+  call left there is then also the result of that call (`World.note_spared`). The check does not show how wide a result is or
+  whether there is a second word, and on ARM64 only GCC's form (`subs`, then a cleared register) says something, since
+  Clang compares in `x8` and `x9`. i386 was not measured and is left alone. It says nothing about others that call the same
+  function: `void drop() { pass(); x = 9; }` and `int drop() { int n = pass(); x = 9; return n; }` are the same code. If only
+  such a check shows the result of `pass` and nothing in the file can call `drop`, that one returns nothing
+  (`World.ignores_guarded_result`). Any reference to it from code or data that the analysis does not see keeps the result.
 - Whoever uses a word also uses what others returned for it, so that goes down the chain (`World.pass_use`), up to a
   function that has made a number itself. It does not settle that a function has a word: on ARM, what a call leaves in
   `r0` is also where the next one finds its first argument (`World.shown_words`).
@@ -1996,6 +2016,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 
 ## Known gaps
 
+- On ARM64, a function that leaves its first argument in `x0` and has no check of the stack protector shows nothing at the
+  return, and a caller that goes on with `x0` only shows that the register was kept. GCC knows which registers a local function
+  leaves alone, so that is no proof of a result. `rm_escape` of mawk returns its argument like that and is shown as `void`.
 - A number that a call left still counts as an argument of the next one if only some of the ways there put a word in place:
   `int e(int a) { if (gi) d(); int r = ei(a); gi = 2; return r; }` is a `double` for x86-64 with `-O2` if `d` returns one.
 - Files without section headers: a static program has no dynamic table, so its stubs for functions that it picks when it
@@ -2049,10 +2072,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   over, as all of the register even if its callers read a `float`. A wrapper that sets such a register for the
   function that it ends in gets a note that the number may be the result. The halves of a `q` register that one
   instruction writes are values of their own: if the function reads only one, the other looks made for the next call
-  through a pointer, which then gets it with all registers before it. The address that a load or store moves along
-  is not followed: a loop over it goes on with `UNDEFINED`, and a caller that uses the register after a call gets a
-  note. In a file that passes numbers in general registers, no vector register is a parameter and none leads to a
-  note. On
+  through a pointer, which then gets it with all registers before it. The address that a load or store for a
+  coprocessor moves along is not followed, and neither is one that a load on vectors moves over the stack of the
+  caller: a loop over it goes on with `UNDEFINED`. In a file that passes numbers in general registers, no vector
+  register is a parameter and none leads to a note. On
   ARM64, most of SVE is not decoded at all, so a function ends at the first such instruction, and the registers for
   predicates and `za` have no
   variable. A register that such an instruction saves on the stack counts as read like any other, so `str z8, [sp]`
@@ -2063,12 +2086,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - A caller that takes a word from the register for results after a call whose callee returns a number gets the bits of
   that number, as `(int32_t)f64_to_bits(f())`, if it uses nothing else of the call (`Printer.own_result`). The word is
   only what the call left there.
-- 32-bit ARM: the address that a load or store without a model moves along is no result, and nothing that the
-  function leaves for its caller (`Lifter.arm32_unmodelled`). So a function that returns it has none:
-  `x264_nal_escape_neon` returns the end of what it wrote, and comes out as `void` for reading. Nothing in such a
-  function tells it from the many that return nothing, and only a call through a pointer uses what it returns. A
-  caller in the file that goes on with the register gets a note. In `unit`, the register is only returned if another
-  path puts something there, and is `UNDEFINED` after the store.
+- 32-bit ARM: the address that a load or store without a model has moved along is no result for reading, and
+  nothing that the function leaves for its caller (`Lifter.arm32_unmodelled`, `Lifter.advanced`). So a function that
+  returns it has none there: `x264_nal_escape_neon` returns the end of what it wrote, and comes out as `void` for
+  reading. Nothing in such a function tells it from the many that return nothing, and only a call through a pointer
+  uses what it returns. A caller in the file that goes on with the register makes it a result. In `unit`, the
+  function returns the address, with what is in `r1` as a second word, and so do the many functions of assembly that
+  end with such a store and return nothing. What a function computes from a moved address and leaves in `r0` is a
+  result for reading, too: the loops over rows of dav1d put the address at the start of the next row, and come out
+  with a result that they do not have.
 - What an instruction takes that is asked by a number is only counted for `rbx`, `rcx` and `rdx` of `encls`, `enclu`,
   `enclv`, `getsec` and `pconfig`. What an enclave and its host hand each other in other registers is not, nor what
   tboot leaves in `esi` and `edi` for the module that ENTERACCS starts, nor what `tdcall` and `seamcall` hand over
