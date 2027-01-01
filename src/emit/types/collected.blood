@@ -12,6 +12,9 @@ priv struct LocalFacts {
     /// transfers can use the more precise test of which edges were active.
     seeds: Option<lift.Fingerprint> = .None
     transfers: Option<lift.Fingerprint> = .None
+    /// How many of its votes a saved input has left out of `shown`, and how many bytes after it hold them. See `OtherVotes`.
+    omitted: u64 = 0
+    extra: u64 = 0
 }
 
 /// Minimum raw payload worth giving a transfer window its own row.
@@ -69,6 +72,9 @@ pub struct FactCache {
     pub reused: u64 = 0
     /// Successful singleton checks across the local passes using this cache.
     pub body_reused: u64 = 0
+    /// Votes from saved inputs that stayed packed, and those that a solver had to read again.
+    pub votes_skipped: u64 = 0
+    pub votes_opened: u64 = 0
 }
 
 priv enum InputUpdate { None, Body, Write(u64, Vec<u8>) }
@@ -226,25 +232,119 @@ priv fn vote_keys(shown: Vec<Shown>) -> (Option<lift.Fingerprint>, Option<lift.F
     (if seeds.len() > 0 { .Some(lift.fingerprint(seeds.view_of())) } else { .None },
         if transfers.len() > 0 { .Some(lift.fingerprint(transfers.view_of())) } else { .None })
 }
+
+/// What `Prototypes.current_arguments` takes. A whole-answer hit needs only these, so the others can stay packed.
+priv fn agreement(f: Shown) -> bool {
+    f is .Passed | .Supplied | .Unsure | .Truth
+}
+
+/// The others, and one bit for each fact that says whether it stayed in `shown`. With both, a miss gets the facts
+/// in the order in which the function showed them, which the keys are for and which the solver sees after a new lift.
+@derive(bind.Pack)
+priv struct OtherVotes { stayed: Vec<u8>, facts: Vec<Shown> }
+
+/// Leaves in `kept` what `agreement` has of `all`.
+priv fn other_votes(all: Vec<Shown>, mut kept: Vec<Shown>) -> OtherVotes {
+    let others = OtherVotes { stayed: Vec.filled((all.len() + 7) / 8, 0u8), facts: [] }
+    for i in 0..all.len() {
+        if agreement(all[i]) { kept.push(all[i]); others.stayed[i / 8] |= 1u8 << (i % 8).to_u8() }
+        else { others.facts.push(all[i]) }
+    }
+    others
+}
+
+priv fn save_votes(w: lift.World, inputs: Collector, pc: u64, mut facts: LocalFacts) -> Vec<u8> {
+    if facts.shown.is_empty() { return save_input(w, inputs.narrow, pc, .Votes, facts, []) }
+    let (seeds, transfers) = vote_keys(facts.shown)
+    facts.seeds = seeds
+    facts.transfers = transfers
+    let all = std.mem.take(mut facts.shown)
+    let others = other_votes(all, mut facts.shown)
+    let tail: buf<u8> = std.buf.new()
+    if !others.facts.is_empty() { bind.Pack.pack(others, mut tail) }
+    facts.omitted = others.facts.len()
+    facts.extra = tail.len()
+    let bytes = save_input(w, inputs.narrow, pc, .Votes, facts, [])
+    facts.shown = move all
+    facts.omitted = 0
+    facts.extra = 0
+    if bytes.is_empty() || bytes.len() + tail.len() > bind.MAX_PACK_BYTES { return [] }
+    bytes.push_bytes(tail.view_of())
+    move bytes
+}
+
+/// Where the other votes of a function are whose saved input still holds. `slot` is its place in the groups.
+@derive(Copy)
+priv struct VoteColumn { slot: u64, pc: u64, extra: u64, count: u64 }
+
+/// All votes of the function in their first order, or none if the bytes are not what `save_votes` wrote for `kept`.
+priv fn all_votes(raw: [u8], kept: Vec<Shown>, column: VoteColumn) -> Option<Vec<Shown>> {
+    if column.extra > raw.len() { return .None }
+    let bytes = raw[raw.len() - column.extra..]
+    let reader = (try bind.reader(bytes)).ok()?
+    let others: OtherVotes = bind.Pack.unpack(bytes, mut reader) catch { std.Malformed { .. } => return .None }
+    if (try bind.finished(bytes, reader)).is_err() { return .None }
+    let count = kept.len() + others.facts.len()
+    if others.facts.len() != column.count || others.stayed.len() != (count + 7) / 8 { return .None }
+    let out: Vec<Shown> = Vec.with_capacity(count)
+    let a: u64 = 0
+    let b: u64 = 0
+    for i in 0..count {
+        if others.stayed[i / 8] & (1u8 << (i % 8).to_u8()) != 0 {
+            if a == kept.len() { return .None }
+            out.push(kept[a])
+            a += 1
+        } else {
+            if b == others.facts.len() { return .None }
+            out.push(others.facts[b])
+            b += 1
+        }
+    }
+    .Some(move out)
+}
+
+/// Gives every group the votes that were left packed. A solver must never see a part of them: if the packed ones
+/// of a function are damaged, although its body and all it looked at are as before, the function shows them again
+/// and gets a new input.
+priv fn expand_votes(mut w: lift.World, inputs: Collector, mut groups: Vec<Vec<Shown>>, mut columns: Vec<VoteColumn>, mut cache: FactCache) needs { std.tasks.Tasks } {
+    if columns.is_empty() { return }
+    let previous: view Map<u64, Vec<u8>> = cache.previous
+    let kept: view Vec<Vec<Shown>> = groups
+    let parts = std.tasks.par_map_dynamic(columns.view_of(), 16, { c =>
+        if previous.get_view(c.pc) is .Some(raw) { all_votes(raw.view_of(), kept[c.slot], c) } else { Option<Vec<Shown>>.None }
+    })
+    for i in 0..columns.len() {
+        let c = columns[i]
+        if std.mem.take(mut parts[i]) is .Some(all) {
+            groups[c.slot] = move all
+            cache.votes_opened += c.count
+            continue
+        }
+        let retry = input_batch<u64, Collector, (LocalFacts, InputUpdate)>(mut w, [c.pc], inputs, true, Map.new())
+        cache.reused -= 1
+        if std.mem.take(mut retry[0]) is .Some((facts, saved)) {
+            groups[c.slot] = move facts.shown
+            note_facts(mut cache, move saved)
+        } else { groups[c.slot] = [] }
+    }
+    columns.clear()
+}
+
 impl BodyInput<Collector, (LocalFacts, InputUpdate)> for u64 {
     fn address(pc: u64) -> u64 { pc }
     fn collect(pc: u64, w: lift.World, inputs: Collector, enabled: bool, prior: Option<view Vec<u8>>) -> Option<(LocalFacts, InputUpdate)> {
         if prior is .Some(raw) {
-            let (facts, saved) = previous_input<LocalFacts, watch.Map<u64, Type>>(w, inputs.narrow, pc, .Votes, raw.view_of(), [])?
-            if facts.records.addr != pc { return .None }
-            return .Some((move facts, move saved))
+            let (reader, local) = input_reader(w, inputs.narrow, pc, .Votes, raw.view_of(), [])?
+            let facts: LocalFacts = bind.Pack.unpack(raw.view_of(), mut reader) catch { std.Malformed { .. } => return .None }
+            if facts.records.addr != pc || facts.extra != raw.len() - reader.at || facts.omitted > facts.extra || (facts.omitted == 0) != (facts.extra == 0) { return .None }
+            return .Some((move facts, if local { InputUpdate.Body } else { .None }))
         }
         let .Some(done) = w.finished.get_view(pc) else {
             if enabled { let _ = collected_looks(w, inputs.narrow) }
             return .None
         }
         let facts = local_facts(inputs, w, pc, done.lifted)
-        if enabled && !facts.shown.is_empty() {
-            let (seeds, transfers) = vote_keys(facts.shown)
-            facts.seeds = seeds
-            facts.transfers = transfers
-        }
-        let saved: InputUpdate = if enabled { .Write(pc, save_input(w, inputs.narrow, pc, .Votes, facts, [])) } else { .None }
+        let saved: InputUpdate = if enabled { .Write(pc, save_votes(w, inputs, pc, mut facts)) } else { .None }
         .Some((move facts, move saved))
     }
 }
