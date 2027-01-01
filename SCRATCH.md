@@ -1959,8 +1959,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   It reads what every call passes, and of each study's report what the scheduler and `World.apply` take: the
   brief of the function, its notes and its direct calls. Applying those to the world is repeated in every run.
   A check still reads every owner of its list, and a list that several looks share once for each of them. It
-  asks the image about every function that the list names and packs the answer again, and it hashes all the
-  answers. The schedule of a project is packed and compressed in every run to see whether it has changed.
+  looks for the function of every address that the list names and copies what the image says about it, packs the
+  name of every symbol and the start of a following function again, and hashes all the answers. The image hashes
+  every page of the file at the start of every run. The schedule of a project is packed and compressed in every
+  run to see whether it has changed.
   A forward refresh still opens the three answer sections. On a miss it can need a whole component
   history, even for a local edit. Changed record or width
   contributions can require rejoining the observations. Numeric and extent propagation can still span
