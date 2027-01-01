@@ -57,3 +57,12 @@ int read_in_front(int *p, int n) { int s = 0; n &= 7; if (n == 0) return 9; int 
 int other_result(int *p, int n) { int s = 0; n &= 7; if (n == 0) return 7; for (int i = 0; i < n; i++) s += mix(p[i], i); return s; }
 //@ i32 in_rows i32* i32
 int in_rows(int *p, int n) { int s = 0; for (int r = 0; r < (n & 3); r++) { int i = p[r] & 15; while (i) { if (p[i] & 1) { s = mix(s, i); i = p[i] & (i - 1); } else { s++; i--; } } s ^= r; } return s; }
+// A variable that only some rounds change. Compilers make one instruction of the test and the change.
+//@ i32 last_odd i32* i32
+int last_odd(int *p, int n) { int last = 0; for (int i = 0; i < (n & 7); i++) { int r = mix(p[i], i); if (r & 1) last = r; } return last; }
+//@ i32 largest i32* i32
+int largest(int *p, int n) { int most = 0; for (int i = 0; i < (n & 7); i++) { int r = mix(p[i], i); if (r > most) most = r; } return most; }
+//@ i32 was_there i32* i32
+int was_there(int *p, int n) { int k = 3; for (int i = 0; i < (n & 7); i++) { if (mix(p[i], i) % 3 == 0) k = 9; touch(p + 8 + i, k); } return k; }
+//@ i32 unless_odd i32* i32
+int unless_odd(int *p, int n) { int last = n; for (int i = 0; i < (n & 7); i++) { int r = mix(p[i], last); last = r & 1 ? last : r + i; } return last; }

@@ -415,7 +415,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `src/emit/variables/` | Decide which variables to introduce and where to assign them (`plan`, `locals`, `objects`) |
 | `src/emit/types/` | Infer types across calls (`prototypes`, `arguments`), recover structures (`records`, `alike`, `propagate`, `connect`), pass structures by value (`aggregates`) and recognize strings (`texts`) |
 | `src/emit/unit/` | Data and tables (`data`, `tables`, `far`), single functions (`fragments`) and whole files (`unit`) |
-| `tests/fixtures/` | C functions for the round trip. `loops.c`, `loop_ends.c`, `several_numbers.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `returned.c` functions that return a number which came through a pointer, `stackargs.c` what calls pass on the stack, `by_value.c` structures that a function goes through, `far_tables.c` tables whose first index is far from 0, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `complex.c` complex results with callers that the decompiler does not get to see, `noreturn.c` functions of the program that are called `err` or `error`, `passing.c` functions that only jump to another library, `x87.c` what calls and returns leave on the x87 register stack, `arm64_*.c` what only ARM64 has, `vectors.c` whole vector registers as arguments and results on x86-64, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
+| `tests/fixtures/` | C functions for the round trip. `loops.c`, `loop_ends.c`, `several_numbers.c`, `divisions.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `returned.c` functions that return a number which came through a pointer, `stackargs.c` what calls pass on the stack, `by_value.c` structures that a function goes through, `far_tables.c` tables whose first index is far from 0, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `complex.c` complex results with callers that the decompiler does not get to see, `noreturn.c` functions of the program that are called `err` or `error`, `passing.c` functions that only jump to another library, `x87.c` what calls and returns leave on the x87 register stack, `arm64_*.c` what only ARM64 has, `vectors.c` whole vector registers as arguments and results on x86-64, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
 | `tools/` | The checks below |
 
 ## Checks
@@ -1494,6 +1494,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `x >= 3 && x <= 10` and not `(uint32_t)(x - 3) < 8`, `c == 'Y' || c == 'y'` and not `(c & 0xdf) == 'Y'`, and one comparison for each bit of a
   mask. A sum (`n + 1 < 30`), a difference that is compared with something else as well and a test for other flags stay. This is before the
   plan, so a value from memory gets a name and is still read once.
+- A variable that is set again only if a test holds (`src/emit/statements/updates`) has an `if` and no `x = c ? y : x`, unless the test asks
+  about `x`, as in `m = m < r ? r : m`: that can also be a macro for the larger of two. Of 424 functions with such a choice,
+  only one had the graph of its source.
+- A signed division by a power of two is a shift, and a negative number is moved up before it. Each processor does that in its own way:
+  with a choice, with a mask of the sign, with the top bits of the sign or with a jump. `src/ir/divide` knows all of them, also for the
+  remainder. A short or a `char` stays a shift, and so does a product for a division of a small number (`x * 205 >> 11` is `x / 10`).
 - Readable output leaves out casts that C makes unnecessary. Arithmetic below `int` keeps the bits above
   its type until a store, a comparison or a wider use cuts them (`Expr.over`), and an argument is not cast to the type
   that the declaration of the callee or of a helper converts it to. `ir.Func.reuse_wide` makes the low bits of a sum a
