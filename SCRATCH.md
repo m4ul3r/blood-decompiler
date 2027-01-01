@@ -1256,8 +1256,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   it (`vbsl`, `vsli`), goes on with it (`aese`, the hashes), fills one lane of it (`vld1` of a lane, `vmov` from a
   general register) or exchanges it (`vswp`, `vzip`). `veor` and an integer `vsub` of a register with itself read
   nothing. Such a read also ends the trail of a register for numbers (`Lifter.note_access`), so a vector that the
-  function goes on to use itself is not left for its caller. What such an instruction writes stays `Undef` for now,
-  so a function has the parameters but no result from them. None of them changes the flags, which stay, and each
+  function goes on to use itself is not left for its caller. What such an instruction writes has something in it
+  afterwards that nobody knows (`Unknown`), as on x86 and ARM64, and zeros where it clears a register with itself
+  (`Insn.clears_vector`). So a function that makes a vector returns it, as up to four `double`. That waited for the
+  registers below: with a result and nothing kept, a helper of assembly that leaves a vector and `r0` to `r3` to its
+  callers could only return one of the two. None of them changes the flags, which stay, and each
   writes the general registers in `Insn.written` and no other. So a function whose only instructions without a model
   are of this kind says which registers it leaves alone (`kept_scratch`), although `lifted_whole` is false for it:
   the general ones that nothing writes, here with `r0` and `r1`, and the vector registers that still have their input
@@ -1740,13 +1743,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
 - What an instruction without a model reads from a vector or floating-point register counts on x86, on ARM64, on
-  MIPS and for instructions on vectors on 32-bit ARM. There, what such an instruction writes is still `Undef`, so a
-  function that returns a vector has no result and its callers get a note at most, and the address that a load or
-  store moves along is not followed: a loop over it goes on with `UNDEFINED`, and a caller that uses the register
-  after a call gets a note. The instructions of the floating-point unit that have no model (numbers of 16 bits,
-  `vmaxnm`, `vcvtb`, `vjcvt`) count no reads at all, and the flags are forgotten after them, although none can
-  change them. In a file that passes numbers in general registers, no vector register is a parameter and none leads
-  to a note. On
+  MIPS and for instructions on vectors on 32-bit ARM. There, a function returns a vector as the numbers that C has
+  for it, at most four `double` from `d0` to `d3`. So what a helper of assembly leaves for its caller in another
+  register is still a note, and a function that ends with a vector in `d0` which nothing reads returns it, also where
+  it was only left over. A wrapper that sets such a register for the function that it ends in gets a note that the
+  number may be the result. The address that a load or store moves along is not followed: a loop over it goes on
+  with `UNDEFINED`, and a caller that uses the register after a call gets a note. The instructions of the
+  floating-point unit that have no model (numbers of 16 bits, `vmaxnm`, `vcvtb`, `vjcvt`) count no reads at all,
+  what they write is `Undef`, and the flags are forgotten after them, although none can change them. In a file that
+  passes numbers in general registers, no vector register is a parameter and none leads to a note. On
   ARM64, most of SVE is not decoded at all, so a function ends at the first such instruction, and the registers for
   predicates and `za` have no
   variable. A register that such an instruction saves on the stack counts as read like any other, so `str z8, [sp]`
