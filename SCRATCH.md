@@ -1763,8 +1763,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   are the exceptions: `vucomish`, `kortestw`, `ktestw`, Key Locker, and `fcomi` where the registers of the unit could
   not be traced, next to `comiss`, `ptest` and `pcmpistri`, which have a model. Behind any other instruction without
   a model the flags are gone, unless it came with APX. So they are behind a vector instruction that the decoder has no
-  name for, which shows as `(vector)`. A condition that needs a flag which the processor leaves undefined is unknown
-  as well, as the `jle` behind `sar rax, 2` in `csum_k` of OpenBLAS.
+  name for, which shows as `(vector)`: `vcomxsd` of AVX10.2 is one, and the list of exceptions has it for the day
+  that it gets a name. A condition that needs a flag which the processor leaves undefined is unknown as well, as the
+  `jle` behind `sar rax, 2` in `csum_k` of OpenBLAS. And where the two ways behind a condition differ only in what
+  an instruction without a model reads, no `if` is printed, but the loads that the comparison reads stay as
+  assignments that nothing uses (`ztrsm_iunncopy` of OpenBLAS).
 - Vectors on x86: `_mm_add_sd` and the like look the same as calculating with one `double`, so the upper half that they keep is not
   returned. Neither is one that a load cleared, nor by `_mm_move_epi64` in a function with calls (a `double` saved over a call looks the same), nor one in a function that also stores what it returns. Calls of imports without a
   prototype pass and return the lower half. Also without a note, and also in `unit`, only half is returned if a loop reads the register
