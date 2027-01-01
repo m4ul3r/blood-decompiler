@@ -1628,10 +1628,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `src/lift/inference/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
   caller that nobody knows. The zero displacement of a long x86-64 alignment nop does not.
-- On x86-64, a caller that only jumps on at its start does not show that a result is unwanted unless its own callers are
-  all known, through any number of such jumps (`World.is_relayed_away`). One that sets an argument or calls something
-  first still counts as a caller that ignores the result, so `int f(int x) { return g(x + 1); }` can cost a hidden `g`
-  its result if nobody in the file uses it. The same code comes from functions without a result.
+- On x86-64, a caller that only prepares registers and jumps on does not show that a result is unwanted unless its own
+  callers are all known, through any number of such jumps (`World.is_relayed_away`). This includes a callback selected
+  by a conditional move, as in `fold_either`. A separate call, memory access or another way out can still hide a result.
 - A named x86-64 function can end with another one whose other callers all ignore the result. If it also has a way out
   that only leaves a word it has tested, up to four small callers of the other function are looked at, and the result
   goes if none of them uses it or hands it on to somebody unknown (`World.ask_about_forwarded`).
