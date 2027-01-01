@@ -239,8 +239,8 @@ Which roots start, who calls whom, who waits for whom and the order that follows
 what is known before the first analysis and from the surveys, and never kept. A check of what a kept value was made
 from, a hash over calls or over what a decision looked up, says that its inputs are the same, not that it is the
 value which they give: an index that named a caller which does not exist, or that let no root start, changed the
-answers without a sign. Only working the value out shows that, and for each of these that costs a run no more than
-carrying, reading and checking it. So the index keeps no result that a run can derive from what it has in hand
+answers without a sign. Only working the value out shows that, and for each of these that costs a run about what
+carrying, reading and checking it costs. So the index keeps no result that a run can derive from what it has in hand
 anyway. What it keeps is the result of work: studies, the proofs for groups of them, type inputs, answers and rows.
 The scheduler looks at what the roots call outside of themselves before anybody waits: a new split part can change
 its callers without moving the call.
@@ -2109,8 +2109,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   A check still reads every owner of its list, and a list that several looks share once for each of them. It
   looks for the function of every address that the list names and copies what the image says about it, packs the
   name of every symbol and the start of a following function again, and hashes all the answers. The image hashes
-  every page of the file at the start of every run. The schedule of a project is packed and compressed in every
-  run to see whether it has changed.
+  every page of the file at the start of every run. The proofs for groups of studies are packed and compressed in
+  every run to see whether they have changed.
   A forward refresh still opens the three answer sections. On a miss it can need a whole component
   history, even for a local edit. Changed record or width
   contributions can require rejoining the observations. Numeric and extent propagation can still span
