@@ -238,9 +238,13 @@ none are kept. A different mapping or other global assumption rules out this sho
 journal and its checkpoints have no such limit.
 
 For new inputs the scheduler checks groups of root addresses against what made them eligible last time.
-Changed groups are decided again, not just the function an edit names. With the same ordered roots and
-calls, it can use the earlier wait order without traversing the graph. It checks targets outside the roots
-even if they were not functions before: a new split part can change its callers without moving the call.
+Changed groups are decided again, not just the function an edit names. Who calls whom, who waits for whom and the
+order that follows are built from the surveys in every run. The index kept them once, to save the walk over the
+calls, and used them when the roots and their calls had the same hash as before. But nothing tied the kept order
+itself to the program: an index that named a caller which does not exist changed the answers without a sign, and
+carrying the order cost more than the walk. So the index keeps no result that a run can derive from what it has in
+hand anyway. The scheduler tries targets outside the roots whatever they were in an earlier run: a new split part
+can change its callers without moving the call.
 Each wave sees a single snapshot, even when the results are applied one by one. Changing when a function
 ran does not change what another function reads from its finished body. Maps record the lookups a task
 makes, including missing entries (`src/watch/`).
