@@ -415,7 +415,7 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `src/emit/variables/` | Decide which variables to introduce and where to assign them (`plan`, `locals`, `objects`) |
 | `src/emit/types/` | Infer types across calls (`prototypes`, `arguments`), recover structures (`records`, `alike`, `propagate`, `connect`), pass structures by value (`aggregates`) and recognize strings (`texts`) |
 | `src/emit/unit/` | Data and tables (`data`, `tables`, `far`), single functions (`fragments`) and whole files (`unit`) |
-| `tests/fixtures/` | C functions for the round trip. `loops.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `returned.c` functions that return a number which came through a pointer, `stackargs.c` what calls pass on the stack, `by_value.c` structures that a function goes through, `far_tables.c` tables whose first index is far from 0, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `complex.c` complex results with callers that the decompiler does not get to see, `noreturn.c` functions of the program that are called `err` or `error`, `passing.c` functions that only jump to another library, `x87.c` what calls and returns leave on the x87 register stack, `arm64_*.c` what only ARM64 has, `vectors.c` whole vector registers as arguments and results on x86-64, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
+| `tests/fixtures/` | C functions for the round trip. `loops.c`, `loop_ends.c`, `several_numbers.c`, `locals.c` and `readable.c` are for `--readable`, `results.c` has callers that the decompiler does not get to see, `returned.c` functions that return a number which came through a pointer, `stackargs.c` what calls pass on the stack, `by_value.c` structures that a function goes through, `far_tables.c` tables whose first index is far from 0, `system.c` system calls and threads' variables, `threads.c` atomics and spinning, `gotos.c` code that a compiler keeps once and jumps to, `complex.c` complex results with callers that the decompiler does not get to see, `noreturn.c` functions of the program that are called `err` or `error`, `passing.c` functions that only jump to another library, `x87.c` what calls and returns leave on the x87 register stack, `arm64_*.c` what only ARM64 has, `vectors.c` whole vector registers as arguments and results on x86-64, `i386.c` tables of addresses and divisions of two words, with types that also suit 32 bits |
 | `tools/` | The checks below |
 
 ## Checks
@@ -1473,6 +1473,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   - What ends the program goes under its test, and the rest follows (`goes_past` in `tree`).
   Whoever joins two ways has to compare what computes a value and not which variable gets it: one variable can stand for two values.
   The round trip found that, and no benchmark did. `unit` has none of these.
+- Compilers put the test of a loop at its end, and a copy in front of it. `src/emit/statements/loops` only takes the copy away if the
+  loop's own test, run first, does all that it did (`spare_guard`). Everything here has to be proved, and no benchmark decides:
+  - Both may read memory, if nothing writes between the two (`last_loads`). What the last round has just stored is read again
+    (`while (left > 0) left--;`), and so are globals that the loop keeps in registers, as they are always there.
+  - The way past the loop and the one out of it have to do the same (`Ways`), also if the compiler has copied that code. What a test
+    has shown to be a number counts as one.
+  - A result that only a round computes gets a variable, which starts with what the way past the loop returns: `r = -1; while (c) r = f();
+    return r;`. Not if that is where the loop's own variable starts: `if (!p) return 0; while (p->next) p = p->next; return p;`.
+  - `while (p < end)` becomes `p != end`, and only the copy in front shows the `<` (`keep_order`).
+  - A loop can get its end, with the test, in every arm of its body. `copied_ends` makes one of them first.
 - `n = read(b); if (n != 0)` after another test is a statement of its own, and no part of `if (a && (n = read(b)) != 0)`. Unoptimized code can
   show `||`. In optimized code it is only one test if several lead to the same code (`Printer.join_tests`), or for `if (n == 0 && (p =
   first(q)) == 0) return 0;`. OpenSSH has such tests everywhere, and hardly anybody else: a rule for all of them won 469 functions of
@@ -1529,6 +1539,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   For reading, `src/lift/inference/unclaimed` takes results away once everybody has been looked at, if no caller needs them and the
   code shows that what is in the register was there for something else. A zero, a sum that nothing else needs and a number that
   a test has settled can be there on purpose, so those stay.
+  On ARM64, so does what the first argument makes way for, without a call that needs the register (`Lifted.frees_result`). On 32-bit
+  ARM, that says nothing: of 38 functions in DecBench that it would give a result, 32 have none.
   The code can also contradict itself: no function returns a `float` on one path and a `double` on another. Only widths
   that it shows itself count for that (`Candidate.is_mixed`). The result of an unknown function is as wide as the others.
 - Whoever uses a word also uses what others returned for it, so that goes down the chain (`World.pass_use`), up to a
