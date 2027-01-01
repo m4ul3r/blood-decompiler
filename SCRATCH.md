@@ -1553,13 +1553,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   - Both may read memory, if nothing writes between the two (`last_loads`). What the last round has just stored is read again
     (`while (left > 0) left--;`), and so are globals that the loop keeps in registers, as they are always there.
   - The way past the loop and the one out of it have to do the same (`Ways`), also if the compiler has copied that code. What a test
-    has shown to be a number counts as one.
+    has shown to be a number counts as one, and so do two variables that the test in front has shown to be the same.
   - What is used after the loop is the loop's own value. One with a known number in it, as the last round has it, can only show that both ways
     return the same, and gets no variable: `if (n == 0) return 99;` was lost in front of a sum.
   - A result that only a round computes gets a variable, which starts with what the way past the loop returns: `r = -1; while (c) r = f();
     return r;`. Not if that is where the loop's own variable starts: `if (!p) return 0; while (p->next) p = p->next; return p;`.
   - `while (p < end)` becomes `p != end`, and only the copy in front shows the `<` (`keep_order`).
-  - A loop can get its end, with the test, in every arm of its body. `copied_ends` makes one of them first.
+  - A loop can get its end, with the test, in every arm of its body. `copied_ends` makes one of them first. A `switch` in the loop then leads
+    there with each of its cases.
+  - Compilers put one of two values for the other where a test has shown that they are the same: `p = end` right after `while (p != end)`.
+    `keep_known_values` leaves the variable alone. In unoptimized code, that is a statement of the source (`r = 0;` after `if (r != 0) goto out;`).
 - `n = read(b); if (n != 0)` after another test is a statement of its own, and no part of `if (a && (n = read(b)) != 0)`. Unoptimized code can
   show `||`. In optimized code it is only one test if several lead to the same code (`Printer.join_tests`), or for `if (n == 0 && (p =
   first(q)) == 0) return 0;`. OpenSSH has such tests everywhere, and hardly anybody else: a rule for all of them won 469 functions of
