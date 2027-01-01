@@ -316,3 +316,212 @@ test "i386 copied stack words reach a separately compiled last-word consumer thr
         }
     }
 }
+
+test "i386 copied stack words follow a register only within the fixed prefix" {
+    // Save edi, load the first input there, align, push the second input
+    // then edi. A leaf with no evidence of using edi's slot is a control.
+    let wrapper = b"\x57\x8b\x7c\x24\x08\x83\xec\x08\xff\x74\x24\x14\x57\xe8\x05\x00\x00\x00\x83\xc4\x10\x5f\xc3"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for used in [true, false] {
+            let code = std.bytes.Bytes.new()
+            code.push_bytes(wrapper)
+            if used { code.push_bytes(b"\x8b\x44\x24\x04\xc3") } else { code.push_bytes(b"\x31\xc0\xc3") }
+            for mode in [OutputMode.Readable, .Unit] {
+                let w = code_only(.I386, code.view_of(), [0x1000, 0x1017], mode)?
+                w.learn([0x1000])
+                w.reconcile_copies()
+                let .Some((caller, s)) = w.take_finished(0x1000) else { assert false; return }
+                let count: u64 = if used { 2 } else { 0 }
+                assert w.signature(0x1017) is .Some(leaf) && leaf.params.len() == count && !leaf.open
+                check_copies(caller, count)
+                if used { assert s.params.len() == 2 }
+            }
+        }
+    }
+}
+
+test "i386 copied stack words survive prefix reuse only when later calls leave the suffix alone" {
+    // Load esi from the first input. Push [esi+12,+8,+4,+0] for a leaf
+    // reading only word three. Replace the top with [esi+24], [esi+16]
+    // and esi for three calls, then release all four words at once.
+    let wrapper = b"\x56\x8b\x74\x24\x08\xff\x76\x0c\xff\x76\x08\xff\x76\x04\xff\x36\xe8\x1f\x00\x00\x00\x58\xff\x76\x18\xe8\x1b\x00\x00\x00\x5a\xff\x76\x10\xe8\x12\x00\x00\x00\x89\x34\x24\xe8\x0a\x00\x00\x00\x83\xc4\x10\x5e\xc3"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for outer in [false, true] {
+            let code = std.bytes.Bytes.new()
+            code.push_bytes(wrapper)
+            code.push_bytes(b"\x8b\x44\x24\x0c\xc3\x8b\x44\x24")
+            code.push_byte(if outer { 16 } else { 4 })
+            code.push_byte(0xc3)
+            for mode in [OutputMode.Readable, .Unit] {
+                let w = code_only(.I386, code.view_of(), [0x1000, 0x1034, 0x1039], mode)?
+                w.learn([0x1000])
+                w.reconcile_copies()
+                let .Some((caller, _)) = w.take_finished(0x1000) else { assert false; return }
+                let count: u64 = if outer { 3 } else { 4 }
+                assert w.signature(0x1034) is .Some(leaf) && leaf.params.len() == count && !leaf.open
+                let f: view ir.Func = caller.f
+                assert f.calls.len() == 4 && f.calls[0].args.len() == count
+                let base = f.node(f.calls[0].args[0]).a
+                for k in 0..count {
+                    let word = f.node(f.calls[0].args[k])
+                    assert word.op == .Load && word.bits == 32 && f.apart(word.a) == (f.resolve(base), 4 * k.to_i64())
+                }
+                if !outer {
+                    for k in 1..4u64 { assert f.calls[k].args.len() == 1 }
+                    assert f.apart(f.node(f.calls[1].args[0]).a) == (f.resolve(base), 24i64)
+                    assert f.apart(f.node(f.calls[2].args[0]).a) == (f.resolve(base), 16i64)
+                    assert f.resolve(f.calls[3].args[0]) == f.resolve(base)
+                }
+            }
+        }
+    }
+}
+
+test "i386 a spill outside a copied row does not hide the last lane during stack reuse" {
+    // Save esi, reserve a word, load the pointer and push its four fields.
+    // Spill esi above them or over the last field. Call a three-word reader,
+    // reload esi and overwrite [esp] for a one-word call before releasing both rows.
+    let bytes = b"\x56\x83\xec\x04\x8b\x74\x24\x0c\xff\x76\x0c\xff\x76\x08\xff\x76\x04\xff\x36\x89\x74\x24\x10\xe8\x11\x00\x00\x00\x8b\x74\x24\x10\x89\x34\x24\xe8\x0a\x00\x00\x00\x83\xc4\x14\x5e\xc3\x8b\x44\x24\x0c\xc3\x8b\x44\x24\x04\xc3"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for outside in [true, false] {
+            let code = bytes.to_vec()
+            if !outside { code[0x16] = 12; code[0x1f] = 12 }
+            let w = code_only(.I386, code, [0x1000, 0x102d, 0x1032])?
+            w.learn([0x1000])
+            let .Some((caller, _)) = w.take_finished(0x1000) else { assert false; return }
+            let f: view ir.Func = caller.f
+            let count: u64 = if outside { 4 } else { 3 }
+            assert f.calls.len() == 2 && f.calls[0].args.len() == count && f.calls[1].args.len() == 1
+            if outside {
+                let last = f.node(f.calls[0].args[3])
+                assert last.op == .Load && f.apart(last.a) == (f.resolve(f.calls[1].args[0]), 12i64)
+            }
+        }
+    }
+}
+
+test "i386 copied stack words exclude a frame-relative restore but not an unrelated input" {
+    // push ebp; mov ebp,esp; push [ebp+12]; push [ebp+8]; call plus1;
+    // mov ecx,[ebp-4] (save) or [ebp+12] (input); add esp,8; add eax,ecx; pop ebp; ret
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for saved in [true, false] {
+            let code = std.bytes.Bytes.new()
+            code.push_bytes(b"\x55\x89\xe5\xff\x75\x0c\xff\x75\x08\xe8\x0a\x00\x00\x00\x8b\x4d")
+            code.push_byte(if saved { 0xfc } else { 12 })
+            code.push_bytes(b"\x83\xc4\x08\x01\xc8\x5d\xc3\x8b\x44\x24\x04\x40\xc3")
+            for mode in [OutputMode.Readable, .Unit] {
+                let w = code_only(.I386, code.view_of(), [0x1000, 0x1018], mode)?
+                w.learn([0x1000])
+                w.reconcile_copies()
+                let .Some((caller, s)) = w.take_finished(0x1000) else { assert false; return }
+                let count: u64 = if saved { 1 } else { 2 }
+                assert s.params.len() == 2 && w.signature(0x1018) is .Some(leaf) && leaf.params.len() == count
+                check_copies(caller, count)
+            }
+        }
+    }
+}
+
+test "i386 copied stack words do not turn stale words or register padding into fixed operands" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for stale in [false, true] {
+            let code = std.bytes.Bytes.new()
+            copied_caller(mut code, 2, false)
+            if stale {
+                // Pass two inputs, then overwrite only [esp] and call again.
+                code.push_bytes(b"\xff\x74\x24\x08\xff\x74\x24\x08\xe8\x13\x00\x00\x00\xc7\x04\x24\x07\x00\x00\x00\xe8\x07\x00\x00\x00\x83\xc4\x08\xc3")
+            } else {
+                // An earlier copy above two padding pushes is not a fourth argument.
+                code.push_bytes(b"\xff\x74\x24\x08\x50\x50\xff\x74\x24\x10\xe8\x11\x00\x00\x00\x83\xc4\x10\xc3")
+            }
+            while code.len() < 64 { code.push_byte(0x90) }
+            code.push_bytes(b"\x8b\x44\x24\x04\xc3")
+            for reverse in [false, true] {
+                let w = code_only(.I386, code.view_of(), [0x1000, 0x1020, 0x1040])?
+                w.learn(if reverse { [0x1020, 0x1000] } else { [0x1000, 0x1020] })
+                w.reconcile_copies()
+                assert w.signature(0x1040) is .Some(leaf) && leaf.params.len() == 1 && leaf.open
+                let .Some((long, _)) = w.take_finished(0x1000) else { assert false; return }
+                check_copies(long, 2)
+                let .Some((other, _)) = w.take_finished(0x1020) else { assert false; return }
+                if stale {
+                    let f: view ir.Func = other.f
+                    assert f.calls.len() == 2 && f.calls[0].args.len() == 2
+                    assert f.calls[1].args.len() == 1 && f.is_const(f.calls[1].args[0], 7)
+                } else { check_copies(other, 1) }
+            }
+        }
+    }
+}
+
+test "i386 copied stack words for an outer call that ignores them do not belong to the inner call" {
+    // push [esp+8]; push [esp+8]; call inner; MIDDLE; call outer; add esp,8; ret. Both read one word.
+    // The second can still be an argument of outer if that takes what inner returned.
+    let cases: Vec<([u8], bool)> = [
+        (b"\x83\xc4\x04\x50", false), // add esp,4; push eax
+        (b"\x5a\x50", false), // pop edx; push eax
+        (b"\x89\x04\x24", false), // mov [esp],eax
+        (b"\x83\xc4\x04\x89\xc1\x51", false), // add esp,4; mov ecx,eax; push ecx
+        (b"\x83\xc4\x04\xff\x70\x04", false), // add esp,4; push [eax+4]
+        (b"\x83\xc4\x04\x31\xc9\x85\xc0\x0f\x95\xc1\x51", false), // add esp,4; xor ecx,ecx; test eax,eax; setne cl; push ecx
+        (b"\x83\xc4\x04\x89\xc1\xb1\x01\x51", false), // add esp,4; mov ecx,eax; mov cl,1; push ecx
+        (b"\x83\xc4\x04\x6a\x07", true), // add esp,4; push 7
+        (b"\x58\x6a\x07", true), // pop eax; push 7
+        (b"\x83\xc4\x04\x89\xc1\x6a\x07", true), // add esp,4; mov ecx,eax; push 7
+        (b"\x83\xc4\x04\x8b\x44\x24\x0c\x50", true), // add esp,4; mov eax,[esp+12]; push eax
+        (b"\xc7\x04\x24\x07\x00\x00\x00", true)] // mov dword ptr [esp],7
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (middle, apart) in cases {
+            let code = std.bytes.Bytes.new()
+            code.push_bytes(b"\xff\x74\x24\x08\xff\x74\x24\x08\xe8\x33\x00\x00\x00")
+            code.push_bytes(middle)
+            code.push_byte(0xe8)
+            code.push_u32_le((0x48 - code.len() - 4).to_u32())
+            code.push_bytes(b"\x83\xc4\x08\xc3")
+            while code.len() < 0x40 { code.push_byte(0x90) }
+            // inner: mov eax,[esp+4]; ret. outer: mov eax,[esp+4]; inc eax; ret
+            code.push_bytes(b"\x8b\x44\x24\x04\xc3\x90\x90\x90\x8b\x44\x24\x04\x40\xc3")
+            for mode in [OutputMode.Readable, .Unit] {
+                let w = code_only(.I386, code.view_of(), [0x1000, 0x1040, 0x1048], mode)?
+                w.learn([0x1000])
+                w.reconcile_copies()
+                let .Some((caller, _)) = w.take_finished(0x1000) else { assert false; return }
+                let count: u64 = if apart { 2 } else { 1 }
+                assert caller.f.calls.len() == 2 && caller.f.calls[0].args.len() == count && caller.f.calls[1].args.len() == 1
+                assert w.signature(0x1040) is .Some(s) && s.params.len() == count
+            }
+        }
+    }
+}
+
+test "i386 copied stack words stay when a call for a structure takes its address off the stack" {
+    // push esi; sub esp,20; mov esi,[esp+28]; push [esp+44] four times; call inner; add esp,12; push 9; push 7; push esi;
+    // call maker; add esp,12; add esp,20; mov eax,esi; pop esi; ret 4. inner reads its third word.
+    let wrapper = b"\x56\x83\xec\x14\x8b\x74\x24\x1c\xff\x74\x24\x2c\xff\x74\x24\x2c\xff\x74\x24\x2c\xff\x74\x24\x2c\xe8\x23\x00\x00\x00\x83\xc4\x0c\x6a\x09\x6a\x07\x56\xe8\x1e\x00\x00\x00\x83\xc4\x0c\x83\xc4\x14\x89\xf0\x5e\xc2\x04\x00"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for reads_more in [false, true] {
+            let code = std.bytes.Bytes.new()
+            code.push_bytes(wrapper)
+            while code.len() < 0x40 { code.push_byte(0x90) }
+            // mov eax,[esp+12]; ret. maker: store the second and third word where the first says.
+            code.push_bytes(b"\x8b\x44\x24\x0c\xc3\x90\x90\x90\x8b\x44\x24\x04\x8b\x54\x24\x08\x89\x10\x8b\x54\x24\x0c\x89\x50\x04")
+            // Or also the word that was left from the first call.
+            if reads_more { code.push_bytes(b"\x8b\x54\x24\x10\x89\x50\x08") }
+            code.push_bytes(b"\xc2\x04\x00")
+            for mode in [OutputMode.Readable, .Unit] {
+                let w = code_only(.I386, code.view_of(), [0x1000, 0x1040, 0x1048], mode)?
+                w.learn([0x1000])
+                w.reconcile_copies()
+                let .Some((caller, _)) = w.take_finished(0x1000) else { assert false; return }
+                let f: view ir.Func = caller.f
+                let count: u64 = if reads_more { 3 } else { 4 }
+                assert f.calls.len() == 2 && f.calls[0].args.len() == count
+                for k in 0..count {
+                    let word = f.node(f.calls[0].args[k])
+                    assert word.op == .Input && caller.slots[word.imm - SLOTS.to_u64()].offset == (8 + 4 * k).to_i64()
+                }
+                assert f.is_const(f.calls[1].args[1], 7) && f.is_const(f.calls[1].args[2], 9)
+            }
+        }
+    }
+}
