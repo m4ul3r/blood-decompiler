@@ -1280,7 +1280,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `r3`, `ip` and the vectors with their constants to their callers, which would otherwise take what is there after
   the call for results that the helper does not have, and pass parameters on to it that it never reads. GCC relies
   on the same for a function of the same file that it does not export. The rows were checked against the text of
-  every instruction in the three groups of encodings, and against Capstone where it lists operands.
+  every instruction in the three groups of encodings, and against Capstone where it lists operands. The register
+  with the address that a load or store without a model moves along holds `Undef` afterwards, also for a
+  coprocessor. Moving it comes along with the access, so it is nothing that the function has put there for its
+  caller (`Lifter.written`): a function that ends with it returns nothing. Giving the register its value was tried,
+  and changed results, arguments of calls through pointers and walks over the stack far beyond the loops that it
+  repaired.
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `src/cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
   Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
@@ -1777,10 +1782,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - A caller that takes a word from the register for results after a call whose callee returns a number gets the bits of
   that number, as `(int32_t)f64_to_bits(f())`, if it uses nothing else of the call (`Printer.own_result`). The word is
   only what the call left there.
-- 32-bit ARM: the address that a store without a model moves along is no result (`Lifter.arm32_unmodelled`), so for
-  reading, a function that returns it has none: `x264_nal_escape_neon` returns the end of what it wrote, and comes
-  out as `void`. Nothing in such a function tells it from the many that return nothing, and only a call through a
-  pointer uses what it returns. `unit` keeps the register, as `UNDEFINED` after the store.
+- 32-bit ARM: the address that a load or store without a model moves along is no result, and nothing that the
+  function leaves for its caller (`Lifter.arm32_unmodelled`). So a function that returns it has none:
+  `x264_nal_escape_neon` returns the end of what it wrote, and comes out as `void` for reading. Nothing in such a
+  function tells it from the many that return nothing, and only a call through a pointer uses what it returns. A
+  caller in the file that goes on with the register gets a note. In `unit`, the register is only returned if another
+  path puts something there, and is `UNDEFINED` after the store.
 - What an instruction takes that is asked by a number is not counted beyond the number: `rbx`, `rcx` and `rdx` of
   `encls`, `enclu`, `enclv`, `getsec` and `pconfig`, and what `tdcall` and `seamcall` hand over. Of `vmcall`, `int`
   with another number than a system's, and `svc`, `hvc` and `smc` without a model, nothing is counted: what they take
