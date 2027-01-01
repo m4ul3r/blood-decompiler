@@ -830,6 +830,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   The stack protector's check leaves a zero for nobody.
 - `unit` returns more than callers in the file ask for where the code may have put it there, since other files can ask
   for it. `decompile` does so only for functions without callers.
+- On x86-64 outside of Windows, `unit` also counts `rdx` after a product of two words, a sign extension into it and an exchange of
+  two registers (`Lifter.makes_second`), if nothing reads it or the flags of the product. GCC's `-Oz` has the same code for the
+  upper half of a product and for both halves exchanged, so that shows two words. A division leaves both of its results in any
+  case, so its remainder does not count, and neither does a quotient that an exchange for size has moved to `rdx`.
 - A number that a call left is a result unless the code wrote the register again. If every way to a return puts a word in
   the other register after that call, and looks at it, either can be the result. Where a caller that nobody knows could
   ask (`World.may_be_asked`), `unit` returns both on x86-64. C cannot do that elsewhere, so there the number gets a note.
@@ -1019,6 +1023,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - For a fixed i386 library call, `decompile` shows the arguments directly when only the call can see the pushed words.
   Reads that supplied them keep their original order. A live spill, an address passed on to another reader or a partial
   access can keep the stack assignments in the listing. `fragments` and `unit` keep the original memory operations.
+- An i386 callee in the same file can leave out its last parameters, but a call keeps the words that it copies for them
+  (`copied_arguments`). Those have to be gone behind the call without anything reading them, also through `ebp`. A register only
+  counts as one of the words that the callee reads. If another call uses a part of the space again first, it may take only what was
+  replaced, and nothing that depends on the result of the first call: in `outer(inner(x), y)`, `y` can already be there. A
+  call keeps the shorter row if that is not clear.
 - On i386, a word on the stack without a value is padding of a structure if one with a value comes behind it for the same call
   (`Lifter.is_unset_part`). A register that is only pushed to move the stack pointer has no value either: `only_room` has those. A word that
   is not even written still ends the arguments. At `-O0`, a variable that nothing reads can lie behind such a hole, and would become one.
