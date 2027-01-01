@@ -19,6 +19,7 @@ target/bloodcomp structs FILE [NAME...]      # record definitions and field offs
 target/bloodcomp decompile FILE [NAME...]    # for reading, including named fields
 target/bloodcomp diagnostics FILE [NAME...]  # one JSON object per issue, no C output
 target/bloodcomp fragments FILE [NAME...]    # individual C definitions and entry addresses
+target/bloodcomp lines FILE [NAME...]        # the same as JSON Lines, with the instructions behind each line
 target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug-type guesses
 target/bloodcomp ir FILE NAME...             # the form in between, for debugging
 ```
@@ -582,6 +583,12 @@ sized symbol, inline data, a wide instruction or an IT block. Unmatched addresse
 are reported, never replaced with the enclosing function. `local_` offsets are
 hexadecimal distances below the incoming stack pointer. `unknown_` externs and
 `UNMODELLED` comments identify missing information.
+
+`lines` prints one JSON object for each function: its `code` as `fragments` has it, `lines` with pairs of a line
+number and the addresses of the instructions that it stands for, and `variables` with the name, the type and the
+lines of each, its `parameter` index or its `offset` below the incoming stack pointer. The addresses are those that
+the lifter saw (`ir.Trace`), also where a value moved or several instructions became one expression. A line that
+nothing in the code stands for, as a declaration, has none.
 
 Only the stripped binaries and public addresses go to `bloodcomp`. It emits `fragments`:
 each function has an address marker and declares the other functions, unknown inputs and
@@ -1431,6 +1438,26 @@ proves correct behavior. For timing and peak memory, run one input per process.
   loop back to its start and counts what walks along an array, `src/lift/inference/endings` finds results that are only left
   over, `src/emit/types/arguments` finds parameters that are only an `int` or a `bool`, and `src/emit/variables/objects` splits the stack
   into variables. All of this is off if `World.is_exact`.
+- Optimized code does not show whether its source has `if (!p) return; work();` or `if (p) { work(); }`, an `else` or an early
+  return, one test of two things or two tests. Where both are the same program, `decompile` and `fragments` have what most
+  authors write. The rules only look at what a test asks about, how much depends on it and where the code is. Each one
+  was kept because it brought the graphs of many more functions of DecBench to those of their sources than it took away, in
+  several projects:
+  - What a function without a result does last goes under its test (`src/emit/statements/trailing_guard`). Authors leave early if there
+    is nothing to do: without an argument, or if something is set already or went wrong. A guard and the test behind it are
+    one test, also if something is read in between.
+  - Work in front of a return that both ways share does too (`shared_return`), unless the test asks about what is returned. Then the
+    order of the code decides: GCC puts a call that depends on a test out of the way, and lets one behind an early return follow.
+  - Comparisons in a row that leave with the same number are one test (`joined_exits`). A return says the number that a test has settled.
+  - Of two ways, the one that comes first in the code does so in the text (`arm_order`). That is not so for two that both leave.
+  - Compilers copy what both ways end with. It is written once if one way has nothing else (`shared_tail`).
+  - A zero that only one way sets is the value before the test (`Builder.start_with_default`). A negative number is mostly what
+    an error returns and stays.
+  - A choice between numbers at the end is two returns, also behind a call or a row of returns (`predicate_return`), and a number
+    that is added to a choice goes into its arms (`src/ir/choices`).
+  - What ends the program goes under its test, and the rest follows (`goes_past` in `tree`).
+  Whoever joins two ways has to compare what computes a value and not which variable gets it: one variable can stand for two values.
+  The round trip found that, and no benchmark did. `unit` has none of these.
 - Readable output leaves out casts that C makes unnecessary. Arithmetic below `int` keeps the bits above
   its type until a store, a comparison or a wider use cuts them (`Expr.over`), and an argument is not cast to the type
   that the declaration of the callee or of a helper converts it to. `ir.Func.reuse_wide` makes the low bits of a sum a
@@ -1441,14 +1468,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   program may read a word there, and C leaves the upper half of the register open for an `int`, so its arguments stay
   as wide as the code made them (`wide_rest` in `tests/fixtures/casts.c`).
 - Code that nobody optimized still has the statements of its source. `src/lift/plain` recognizes a function like that: it
-  uses no parameter straight from the register, and what changes in its loops is on the stack, or, without loops, it
-  loads what it has just stored. For readable output, `World.lift_as_written` then lifts it once more with its variables
+  uses no parameter straight from the register, and what changes in its loops is on the stack. Without loops, it loads what it has
+  just stored, reads a parameter from its place on the stack although hardly any register is saved, or has an instruction that does
+  nothing in front of its end. For readable output, `World.lift_as_written` then lifts it once more with its variables
   in memory (`Slot.in_memory`), and `src/emit/variables/locals` stands for each of them with a phi of all that is stored there. All
   analysis uses the first form, so a wrong guess changes the style and not the meaning. The one exception: a test that
   leads straight to the return shows that there is no result (`Lifter.skips_result`), unless a caller uses one.
 - In such code, GCC has a `nop` for each `break`, `continue`, `goto` and `return` that only depends on a test, and Clang
-  a block with nothing but a jump right after the test (`Func.jumps`, `Tree.Pin`). A way out of a loop without one is
-  part of the loop's condition. What is in a register where two paths meet is one `?:`, because a variable that both
+  a block with nothing but a jump right after the test (`Func.jumps`, `Tree.Pin`). GCC marks the closing brace like that as well,
+  so a `nop` right before the function returns only stands for `return` if it returns somewhere else, too. A way out of a loop without
+  one is part of the loop's condition. What is in a register where two paths meet is one `?:`, because a variable that both
   set is stored twice. Some things look the same all the same: `return a ? b : c` and two returns, `if (a && b)` and two
   `if`s, `a` and `a != 0`. A result that is used right from its register was used inside of the expression, so the call
   goes there as well (`call_can_move` in `src/emit/variables/plan`). But C may read the rest of the expression before or after the
@@ -1459,16 +1488,24 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - With few cases, or numbers far apart, a compiler turns a `switch` into tests: `==`, `<` to halve what is left, and
   bits of a mask for cases with the same code. `src/ir/switches` does not know these forms. It follows numbers through all
   tests of one value and sees where they come out, each number next to a constant and one between any two of them. What
-  does not only depend on where the number lies, as a bit of a mask, has to be asked for every number.
+  does not only depend on where the number lies, as a bit of a mask, has to be asked for every number. Numbers that are close
+  to each other can have a jump table among the tests, which is part of the same `switch`. A test for a single number in front of
+  a table stays apart, because that is mostly what ends a loop, unless the next test splits the others at that number.
 - Tests in a row can also be `if`s. In unoptimized code, all tests of a `switch` come before all of its cases. In
   optimized code, GCC starts with the number in the middle, then halves what is left with `<` for the same number, and
   both compilers look into masks. What shows none of this stays as `if`s. Clang makes a `switch` of `if`s itself, so
   with up to three numbers its code is the same for both.
 - `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. On ARM, so are
   `return a` and `return` for the first argument. Such a function only returns nothing if there are callers and none
-  of them looks. Dropping a result is worse than showing one too many. Numbers are more
+  of them looks. Two things say more. GCC checks the stack protector in the register for results if nothing is in there: of
+  8,004 functions in DecBench with all their checks in another one, one returns nothing (`Lifter.spares_result`). And where functions
+  without optimization have a mark for their closing brace (`marks_closing_braces`), one without any mark returns what its last call
+  left (`Lifted.returns_last`). Dropping a result is worse than showing one too many. Numbers are more
   careful (`World.shows_unwanted`): one goes once all callers were analyzed with it, and none of them looks at it or hands
   it on. Words do not have that yet, so `static int f()` behind `int g() { return f(); }` can still end up without a result.
+  For reading, `src/lift/inference/unclaimed` takes results away once everybody has been looked at, if no caller needs them and the
+  code shows that what is in the register was there for something else. A zero, a sum that nothing else needs and a number that
+  a test has settled can be there on purpose, so those stay.
   The code can also contradict itself: no function returns a `float` on one path and a `double` on another. Only widths
   that it shows itself count for that (`Candidate.is_mixed`). The result of an unknown function is as wide as the others.
 - Whoever uses a word also uses what others returned for it, so that goes down the chain (`World.pass_use`), up to a
@@ -1936,8 +1973,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   are rebuilt, most of all those without optimization.
 - A structure for a call that `rep movs` copies has a note if the number of words comes from memory, as with GCC at `-Os`
   and Clang at `-O0`.
-- `decompile` and `fragments` often show a result where the source has `void`: something is left in the register, and
-  no caller says that it is not wanted. In 213 such functions from 18 stripped x86-64 programs, this happened to 54.
+- `decompile` and `fragments` can show a result where the source has `void`: something is left in the register, and
+  no caller says that it is not wanted. In DecBench, that goes for 2,574 of 38,286 such functions. The other way round, 1,138 of
+  57,138 functions with a result show none, mostly because they return what a call does and no caller asks for it.
 - Too many parameters are left in three cases. A function that nothing calls directly passes on every argument register
   that it has not written when it calls through a pointer, because it could have that many. A function that shows a
   result in `xmm0` which the source does not have takes that register as a parameter, and so do its callers. And GCC for
