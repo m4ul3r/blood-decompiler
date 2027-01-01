@@ -1244,6 +1244,30 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Survey.is_wide`), so the notes about them also say what no parameter and no result shows of 64 bytes. For reading,
   a function that nothing calls and that ends in such an instruction for whole registers returns the lower half as a
   `double`, as after `addps`: nothing says that what is above is a vector. `unit` returns the register.
+  On ARM64, `arm64.Insn.read_vectors` has the vector registers that such an instruction reads, with the number of bytes
+  from the lowest one: its operands, the register for its result if a product is added to what is there (all but
+  `fcadd`), what a store puts into memory, and of an operand by lane only the lanes that it names with what is below
+  them. Less than the lower half counts as a number of 8, 16 or 32 bits if it is as long as one, and else as that
+  half (`Lifter.note_vector`): three lanes of 16 bits are no `float`. What it leaves in the register that it writes is
+  in `arm64.Insn.left_in_vector`: a number or half a register with zeros above, a whole register, or one half next to
+  the other as it was (`bfcvtn2`, `ldap1`), each as after an instruction with a model. Where all registers are listed
+  (`smstart`), they get `Undef`. Both functions only have rows for what has no model. Those are found by decompiling
+  one function for every word of a group with fixed registers: vectors and numbers, loads and stores, SVE and SME.
+  On 32-bit ARM, no instruction on vectors has a model, and `arm32.Insn.read_vectors` has the `d` registers that each
+  reads, whole, since any of them makes the function follow whole registers (`Insn.halves_used`): its operands, a `q`
+  register as two, of an operand by lane the register with the lane, the tables of `vtbl`, what a store puts into
+  memory, and the register for its result where the instruction adds to it (`vmla`, `vsra`, `vpadal`), chooses bits of
+  it (`vbsl`, `vsli`), goes on with it (`aese`, the hashes), fills one lane of it (`vld1` of a lane, `vmov` from a
+  general register) or exchanges it (`vswp`, `vzip`). `veor` and an integer `vsub` of a register with itself read
+  nothing. Such a read also ends the trail of a register for numbers (`Lifter.note_access`), so a vector that the
+  function goes on to use itself is not left for its caller. What such an instruction writes stays `Undef` for now,
+  so a function has the parameters but no result from them. None of them changes the flags, which stay, and each
+  writes the general registers in `Insn.written` and no other. So a function whose only instructions without a model
+  are of this kind says which general registers it leaves alone (`kept_scratch`, here with `r0` and `r1`), although
+  `lifted_whole` is false for it: helpers of assembly leave `r0` to `r3` and `ip` to their callers, which would
+  otherwise take what is there after the call for results that the helper does not have, and pass parameters on to
+  it that it never reads. The rows were checked against the text of every instruction in the three groups of
+  encodings, and against Capstone where it lists operands.
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `src/cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
   Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
@@ -1712,15 +1736,33 @@ proves correct behavior. For timing and peak memory, run one input per process.
   put in a place on the stack which the function also uses for something else (`jnl`, `ynl`). `fnclex` does nothing, so what `fnstsw`
   reads after it can be older. `__scalbl_finite` pops from an empty register stack on one path, which loses it. Nothing keeps
   calculations in order with a call that sets the direction of rounding, like `fesetround`, and there is no note.
-- ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
-  `cpy`/`set`, `crc32`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
+- ARM64: no model for SVE, SME, `fcmla`, `fcadd`, products of matrices and dot products beyond v8.2 (`usdot`, `sudot`,
+  `bfdot`, `bfmlalb`, `smmla`), `bfcvt`, `frint32x` and its relatives, `fjcvtzs`, ordered loads and stores of vector
+  registers (`ldapur`, `stlur`, `ldap1`, `stl1`), memory tags, `cpy`/`set`, `crc32`, and flags as a number
+  (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
-- What an instruction without a model reads from a vector or floating-point register counts on x86 and on MIPS, but
-  not on ARM: after `fjcvtzs`, `fcmla` or an instruction of NEON on 32-bit ARM, the function has no parameter for it
-  and callers drop the argument, with nothing but the instruction itself to say so. On x86, the registers that came
+- What an instruction without a model reads from a vector or floating-point register counts on x86, on ARM64, on
+  MIPS and for instructions on vectors on 32-bit ARM. There, what such an instruction writes is still `Undef`, so a
+  function that returns a vector has no result and its callers get a note at most, and the address that a load or
+  store moves along is not followed: a loop over it goes on with `UNDEFINED`, and a caller that uses the register
+  after a call gets a note. The instructions of the floating-point unit that have no model (numbers of 16 bits,
+  `vmaxnm`, `vcvtb`, `vjcvt`) count no reads at all, and the flags are forgotten after them, although none can
+  change them. In a file that passes numbers in general registers, no vector register is a parameter and none leads
+  to a note. On
+  ARM64, most of SVE is not decoded at all, so a function ends at the first such instruction, and the registers for
+  predicates and `za` have no
+  variable. A register that such an instruction saves on the stack counts as read like any other, so `str z8, [sp]`
+  leads to a note that the function reads `v8`. On x86, the registers that came
   with AVX-512, `zmm16` to `zmm31` and those for masks, have no variable, and neither have those of MMX. What such an
   instruction reads from the registers of x87 is not counted, and it is written there with no more than the first 16
   bytes known of a vector.
+- A caller that takes a word from the register for results after a call whose callee returns a number gets the bits of
+  that number, as `(int32_t)f64_to_bits(f())`, if it uses nothing else of the call (`Printer.own_result`). The word is
+  only what the call left there.
+- 32-bit ARM: the address that a store without a model moves along is no result (`Lifter.arm32_unmodelled`), so for
+  reading, a function that returns it has none: `x264_nal_escape_neon` returns the end of what it wrote, and comes
+  out as `void`. Nothing in such a function tells it from the many that return nothing, and only a call through a
+  pointer uses what it returns. `unit` keeps the register, as `UNDEFINED` after the store.
 - What an instruction takes that is asked by a number is not counted beyond the number: `rbx`, `rcx` and `rdx` of
   `encls`, `enclu`, `enclv`, `getsec` and `pconfig`, and what `tdcall` and `seamcall` hand over. Of `vmcall`, `int`
   with another number than a system's, and `svc`, `hvc` and `smc` without a model, nothing is counted: what they take
