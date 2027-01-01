@@ -1770,8 +1770,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   not be traced, next to `comiss`, `ptest` and `pcmpistri`, which have a model. Behind any other instruction without
   a model the flags are gone, unless it came with APX. So they are behind a vector instruction that the decoder has no
   name for, which shows as `(vector)`: `vcomxsd` of AVX10.2 is one, and the list of exceptions has it for the day
-  that it gets a name. A condition that needs a flag which the processor leaves undefined is unknown as well, as the
-  `jle` behind `sar rax, 2` in `csum_k` of OpenBLAS. And where the two ways behind a condition differ only in what
+  that it gets a name. A condition that needs a flag which the processor leaves undefined is unknown as well, as a
+  `jle` behind `shr rax, 2`. One such flag has a value for reading: the overflow flag behind `sar` by more than one
+  place counts as clear (`Lifter.overflow_behind_sar`). The loops of OpenBLAS count on that (`sar rax, 2; jle` in
+  `csum_k`), and an AMD Zen 3 and QEMU's emulation leave it clear for every count. A unit still takes that condition
+  as unknown, because only the manual binds it. Behind `shr` and `shl` by more places, those two left the flag as one
+  place would leave it, but no code in the nine libraries looked at asks for it there, so it stays unknown. And where
+  the two ways behind a condition differ only in what
   an instruction without a model reads, no `if` is printed, but the loads that the comparison reads stay as
   assignments that nothing uses (`ztrsm_iunncopy` of OpenBLAS).
 - Vectors on x86: `_mm_add_sd` and the like look the same as calculating with one `double`, so the upper half that they keep is not
