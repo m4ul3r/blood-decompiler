@@ -1637,7 +1637,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   it on. Words do not have that yet, so `static int f()` behind `int g() { return f(); }` can still end up without a result.
   For reading, `src/lift/inference/unclaimed` takes results away once everybody has been looked at, if no caller needs them and the
   code shows that what is in the register was there for something else. A zero, a sum that nothing else needs and a number that
-  a test has settled can be there on purpose, so those stay. So does a parameter from another register, which the code has moved there.
+  a test has settled can be there on purpose, so those stay. So does a parameter from another register, which the code has moved there,
+  unless a caller ignores it (of 71 functions in DecBench that kept it then, 66 had no result), and a copy of a register that is still as it was
+  (`Lifted.leaves_copy`): whoever looks at the copy could have looked at that one, so only the return explains it
+  (`may_set` in `tests/fixtures/i386.c`, which `tools/climb.py` checks).
   On ARM64, so does what the first argument makes way for, without a call that needs the register (`Lifted.frees_result`). On 32-bit
   ARM, that says nothing: of 38 functions in DecBench that it would give a result, 32 have none.
   The code can also contradict itself: no function returns a `float` on one path and a `double` on another. Only widths
