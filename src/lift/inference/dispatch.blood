@@ -1,0 +1,590 @@
+/// A dispatcher can call through a *copy* of a table of function descriptors.
+/// Follow the registration, the copy and the reader. Neither adjacent addresses
+/// nor a load of a second register establishes a shared calling convention.
+namespace lift
+
+/// A failed or expensive probe must not add a root or publish guesses about
+/// any of its callees. The byte budget includes checking individual targets.
+@derive(Copy)
+priv struct Probes { left: u64 = 131072, calls: u64 = 512 }
+
+priv fn World.probe_dispatch(mut w: World, pc: u64, mut budget: Probes) -> Option<ir.Func> needs { Progress } {
+    if budget.calls == 0 || w.suspects.contains(pc) || w.failed.contains(pc) { return .None }
+    let fun = w.image.function_at(pc)?
+    if fun.addr != pc || fun.is_part || fun.size == 0 || fun.size > 16384 || fun.size > budget.left { return .None }
+    budget.left -= fun.size
+    budget.calls -= 1
+    if !w.scheduler.witnesses.insert(pc) { return .None }
+    Progress.begin(pc)
+    defer { w.scheduler.witnesses.remove(pc); Progress.end(pc) }
+    let jumps = w.jumps_of(pc)
+    let .Done(body) = w.lift(fun.to_owned(), mut jumps, false) else { return .None }
+    .Some(move body.f)
+}
+
+/// A cheap filter only. A literal in data or a displacement inside another
+/// instruction is harmless: only a lifted induction variable can name a table.
+priv fn candidates(im: elf.Image, slots: Set<u64>) -> (Vec<u64>, Vec<u64>) {
+    let writers: Vec<u64> = []
+    let readers: Vec<u64> = []
+    for fnc in im.functions {
+        if fnc.size > 16384 || fnc.size < 8 { continue }
+        let .Some(code) = im.prefix(fnc.addr, fnc.size) else { continue }
+        let uses = false
+        let calls: u64 = 0
+        if im.machine == .X86 {
+            for i in 1..code.len() {
+                if code[i - 1] == 0xff && code[i] & 0x38 == 0x10 && code[i] != 0x15 { calls += 1 }
+                if code[i - 1] == 0x8d && code[i] & 0xc7 == 5 && i + 5 <= code.len() {
+                    let d = std.bytes.load_u32_le(code, i + 1).to_i32().to_u64()
+                    if slots.contains(fnc.addr.wrapping_add(i + 5).wrapping_add(d)) { uses = true }
+                }
+            }
+        } else {
+            let pages: [u64; 32] = [0; 32]
+            for i in 0..code.len() / 4 {
+                let inst = std.bytes.load_u32_le(code, i * 4)
+                if inst & 0xffff_fc1f == 0xd63f_0000 { calls += 1 }
+                if inst & 0x1f00_0000 == 0x1000_0000 {
+                    let d = ((inst >> 5 << 13).to_i32() >> 11).to_i64() | ((inst >> 29) & 3).to_i64()
+                    let at = fnc.addr.wrapping_add(i * 4)
+                    if inst >> 31 != 0 { pages[(inst & 31).to_u64()] = (at & ~0xfffu64).wrapping_add((d << 12).to_u64()) }
+                    else if slots.contains(at.wrapping_add(d.to_u64())) { uses = true }
+                } else if inst & 0xffc0_0000 == 0x9100_0000 && slots.contains(pages[(inst >> 5 & 31).to_u64()].wrapping_add((inst >> 10 & 0xfff).to_u64())) { uses = true }
+            }
+        }
+        if uses { writers.push(fnc.addr) }
+        if calls >= 2 { readers.push(fnc.addr) }
+        if writers.len() > 16 || readers.len() > 64 { return ([], []) }
+    }
+    (writers, readers)
+}
+
+/// A single-block traversal of [first, end). The latch can test either
+/// the incremented pointer against end, or the old one against end-stride.
+@derive(Copy)
+priv struct Records { first: u64, stride: u64, count: u64 }
+
+priv fn records(f: ir.Func, block: u32, id: u32) -> Option<Records> {
+    let n = f.node(id)
+    if n.op != .Phi || n.bits != 64 { return .None }
+    let p: view ir.Phi = f.phis[n.imm]
+    let b: view ir.Block = f.blocks[block]
+    if p.block != block || p.args.len() != 2 || b.preds.len() != 2 { return .None }
+    let back: u64 = if b.preds[0] == block { 0 } else { 1 }
+    if b.preds[back] != block || b.preds[1 - back] == block { return .None }
+    let first = f.as_fixed(p.args[1 - back])?
+    let step = f.node(p.args[back])
+    if step.op != .Add || f.resolve(step.a) != f.resolve(id) { return .None }
+    let stride = f.as_const(step.b)?
+    if stride < 16 || stride > 128 || stride % 8 != 0 { return .None }
+    let .Branch { cond, yes, no } = b.end else { return .None }
+    let cmp = f.node(cond)
+    if !((cmp.op == .Eq && no == block) || (cmp.op == .Ne && yes == block)) { return .None }
+    let limit = f.as_fixed(cmp.b)?
+    if limit < first || (limit - first) % stride != 0 { return .None }
+    let count = (limit - first) / stride
+    if f.resolve(cmp.a) == f.resolve(id) { count += 1 } else if f.resolve(cmp.a) != f.resolve(p.args[back]) { return .None }
+    if count < 2 || count > 256 || first > std.u64.MAX - count * stride { return .None }
+    .Some(Records { first, stride, count })
+}
+
+priv fn input_at(c: abi.Convention, f: ir.Func, id: u32, k: u64) -> bool {
+    if id == ir.NONE { return false }
+    let n = f.node(id)
+    if n.op == .Trunc { n = f.node(n.a) }
+    n.op == .Input && c.int_index(n.imm) == .Some(k)
+}
+
+priv fn field(f: ir.Func, at: u32) -> Option<(u32, i64)> {
+    let p = f.place(at, 64)
+    let .Value(id) = p.base else { return .None }
+    .Some((id, p.offset))
+}
+
+priv fn loaded(f: ir.Func, id: u32) -> Option<(u32, i64)> {
+    let n = f.node(id)
+    if n.op != .Load || n.bits != 64 { return .None }
+    field(f, n.a)
+}
+
+/// Follow a tagged node through list construction to the argument passed to
+/// the copier. Merely loading the same offset in two functions is insufficient.
+priv fn carries(f: ir.Func, id: u32, target: u32, depth: u64) -> bool {
+    if f.resolve(id) == target { return true }
+    let n = f.node(id)
+    if depth == 0 || n.op != .Call { return false }
+    let call: view ir.Call = f.calls[n.imm]
+    if !(call.callee is .Direct) { return false }
+    for k in 0..std.num.min(call.args.len(), 2) { if carries(f, call.args[k], target, depth - 1) { return true } }
+    false
+}
+
+/// The constructor stores its discriminator in the object it returns.
+priv fn discriminator(c: abi.Convention, f: ir.Func) -> Option<i64> {
+    // Raw SSA can have an empty entry block leading to the constructor.
+    let block = if f.blocks[0].end is .Jump(next) && f.blocks[0].stmts.is_empty() { next } else { 0u32 }
+    let .Return { value, .. } = f.blocks[block].end else { return .None }
+    if value == ir.NONE || f.node(value).op != .Call { return .None }
+    for s in f.blocks[block].stmts {
+        if s is .Store { addr, value: v } && f.node(v).bits == 32 && input_at(c, f, v, 0)
+            && field(f, addr) is .Some((base, offset)) && base == f.resolve(value) { return .Some(offset) }
+    }
+    .None
+}
+
+priv fn reads_tag(f: ir.Func, id: u32, node: u32, offset: i64) -> bool {
+    let n = f.node(id)
+    n.op == .Load && n.bits == 32 && field(f, n.a) == .Some((node, offset))
+}
+
+priv fn when_tagged(f: ir.Func, block: u32, node: u32, offset: i64, tag: u64) -> bool {
+    let at = block
+    for _ in 0..6 {
+        if f.blocks[at].preds.len() != 1 { return false }
+        let parent = f.blocks[at].preds[0]
+        if f.blocks[parent].end is .Branch { cond, yes, no } {
+            let n = f.node(cond)
+            if ((n.op == .Eq && yes == at) || (n.op == .Ne && no == at)) && f.is_const(n.b, tag) {
+                if reads_tag(f, n.a, node, offset) { return true }
+                let check = f.node(n.a)
+                if check.op == .Phi && !f.phis[check.imm].args.is_empty() && (f.phis[check.imm].args.all { a => reads_tag(f, a, node, offset) }) { return true }
+            }
+        }
+        at = parent
+    }
+    false
+}
+
+/// owner->directory->entries[index]. Index and field order must agree
+/// in the allocating function, the copier and the dispatcher.
+@derive(Copy, Eq)
+priv struct Directory { member: i64, entries: i64 }
+
+priv fn indexed(f: ir.Func, id: u32, stride: u64) -> Option<(u32, Directory)> {
+    let sum = f.node(id)
+    if sum.op != .Add { return .None }
+    let (scale, data) = if f.node(sum.a).op == .Mul { (f.node(sum.a), sum.b) } else { (f.node(sum.b), sum.a) }
+    if scale.op != .Mul || !f.is_const(scale.b, stride) || f.node(scale.a).is_fixed() { return .None }
+    let (dir, entries) = loaded(f, data)?
+    let (root, member) = loaded(f, dir)?
+    .Some((root, Directory { member, entries }))
+}
+
+/// The list cursor must actually start with the argument carrying the
+/// registered nodes. A helper can splice the list through a local head.
+priv fn starts_with_list(c: abi.Convention, f: ir.Func, node: u32) -> bool {
+    let phi = f.nodes[node]
+    if phi.op != .Phi { return false }
+    let h: view ir.Phi = f.phis[phi.imm]
+    if h.args.len() < 2 { return false }
+    for a in h.args {
+        if input_at(c, f, a, 1) { return true }
+        if f.node(a).op != .Load || f.node(a).bits != 64 { continue }
+        let head = f.place_of(a)
+        // This is before note_memory sets owns_frame. Probes exclude cold
+        // parts; require a private slot and its initialization in this block.
+        if !head.is_below() { continue }
+        for b in f.blocks {
+            let from_list = false
+            for s in b.stmts {
+                if s is .Load(id) && f.resolve(id) == f.resolve(a) { return from_list }
+                let .Store { addr, value } = s else { continue }
+                if f.place(addr, f.node(value).bits) != head { continue }
+                let v = f.node(value)
+                if v.op == .Call && from_list && !f.calls[v.imm].args.is_empty() {
+                    let arg = f.calls[v.imm].args[0]
+                    from_list = f.node(arg).op == .Load && f.place_of(arg) == head
+                } else { from_list = input_at(c, f, value, 1) }
+            }
+        }
+    }
+    false
+}
+
+/// Require a contiguous, complete, unchanged record copy, not just one
+/// field loaded from some object with the same layout as the constructor.
+priv fn copied(c: abi.Convention, f: ir.Func, stride: u64, slot: i64, tag_at: i64, tag: u64) -> Option<Directory> {
+    for k in 0..f.blocks.len() {
+        let b: view ir.Block = f.blocks[k]
+        for i in 0..b.stmts.len() {
+            let .Store { addr, value } = b.stmts[i] else { continue }
+            let .Some((source, 0)) = loaded(f, value) else { continue }
+            let .Some((node, offset)) = loaded(f, source) else { continue }
+            if offset != slot || !starts_with_list(c, f, node) { continue }
+            let .Some((root, dir)) = indexed(f, addr, stride) else { continue }
+            if !input_at(c, f, root, 0) || !when_tagged(f, k.to_u32(), node, tag_at, tag) { continue }
+            let next: i64 = 8
+            for j in i + 1..b.stmts.len() {
+                if b.stmts[j] is .Load { continue }
+                let .Store { addr: other, value: new } = b.stmts[j] else { break }
+                if field(f, other) != .Some((f.resolve(addr), next)) || loaded(f, new) != .Some((source, next)) { break }
+                next += 8
+                if next.to_u64() == stride { return .Some(dir) }
+            }
+        }
+    }
+    .None
+}
+
+/// A second, independent path through the same allocation. The call is
+/// passed the fresh owner and the list containing the registered nodes.
+priv fn allocation(c: abi.Convention, f: ir.Func, owner: u32, stride: u64) -> Option<(Directory, i64)> {
+    if f.node(owner).op != .Call { return .None }
+    let directory = Option<(u32, i64)>.None
+    let table = Option<Directory>.None
+    for b in f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            let .Some((base, offset)) = field(f, addr) else { continue }
+            let v = f.node(value)
+            if v.op != .Call { continue }
+            if base == owner { directory = .Some((f.resolve(value), offset)) }
+            if directory is .Some((id, member)) && id == base && f.calls[v.imm].args.len() >= 2 && f.is_const(f.calls[v.imm].args[1], stride) {
+                table = .Some(Directory { member, entries: offset })
+            }
+            if f.resolve(value) == owner && input_at(c, f, base, 0) && table is .Some(d) { return .Some((d, offset)) }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Registry { rows: Records, directory: Directory, owner: i64 }
+
+priv fn World.registration(mut w: World, f: ir.Func, slots: Set<u64>, mut budget: Probes) -> Option<Registry> needs { Progress } {
+    for k in 0..f.blocks.len() {
+        if !f.blocks[k].preds.contains(k.to_u32()) { continue }
+        for s in f.blocks[k].stmts {
+            let .Store { addr, value } = s else { continue }
+            let .Some(rows) = records(f, k.to_u32(), value) else { continue }
+            if !slots.contains(rows.first) { continue }
+            let .Some((node, slot)) = field(f, addr) else { continue }
+            let n = f.node(node)
+            if n.op != .Call || f.calls[n.imm].args.is_empty() { continue }
+            let .Direct(constructor) = f.calls[n.imm].callee else { continue }
+            let tag = f.as_const(f.calls[n.imm].args[0])?
+            let make = w.probe_dispatch(constructor, mut budget)?
+            let tag_at = discriminator(w.convention, make)?
+            if slot == tag_at { continue }
+            for call in f.calls {
+                let .Direct(to) = call.callee else { continue }
+                if call.args.len() < 2 || !carries(f, call.args[1], node, 5) { continue }
+                let .Some((directory, owner)) = allocation(w.convention, f, f.resolve(call.args[0]), rows.stride) else { continue }
+                let copy = w.probe_dispatch(to, mut budget)?
+                if copied(w.convention, copy, rows.stride, slot, tag_at, tag) == .Some(directory) {
+                    return .Some(Registry { rows, directory, owner })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Match corresponding incoming edges, never the cross product of two phi
+/// nodes. A merge further downstream may also carry unrelated pairs.
+priv fn carries_both(f: ir.Func, low: u32, high: u32, call: u64, mut work: u64) -> bool {
+    if work == 0 { return false }
+    work -= 1
+    let a = f.node(low)
+    let b = f.node(high)
+    if a.op == .Call { return a.imm == call && b.op == .CallExtra && ir.extra_of(b) == .High && b.call_index() == call }
+    if a.op != .Phi || b.op != .Phi { return false }
+    let x: view ir.Phi = f.phis[a.imm]
+    let y: view ir.Phi = f.phis[b.imm]
+    if x.block != y.block || x.args.len() != y.args.len() { return false }
+    for i in 0..x.args.len() { if carries_both(f, x.args[i], y.args[i], call, mut work) { return true } }
+    false
+}
+
+/// The consumer publishes the pair. Saving two registers on its own stack
+/// or inspecting just the first word is not evidence about the second.
+priv fn publishes(c: abi.Convention, f: ir.Func) -> bool {
+    let reachable = f.reachable()
+    for k in 0..f.blocks.len() {
+        if !reachable[k] { continue }
+        let stmts: view Vec<ir.Stmt> = f.blocks[k].stmts
+        for i in 1..stmts.len() {
+            let .Store { addr: p, value: low } = stmts[i - 1] else { continue }
+            let .Store { addr: q, value: high } = stmts[i] else { continue }
+            if f.node(low).bits != 64 || f.node(high).bits != 64 || !input_at(c, f, low, 1) || !input_at(c, f, high, 2) { continue }
+            let .Some((base, offset)) = field(f, p) else { continue }
+            if field(f, q) == .Some((base, offset.wrapping_add(8))) && (input_at(c, f, base, 0) || cursor(c, f, base).is_some()) { return true }
+        }
+    }
+    false
+}
+
+/// A frame cursor is the sum of a stack base and an offset in the same
+/// context. Relate a writer and a reader by *both* fields and the stored
+/// cursor value, not just by one matching member displacement.
+@derive(Copy, Eq)
+priv struct Cursor { stack: i64, top: i64 }
+
+priv fn cursor(c: abi.Convention, f: ir.Func, id: u32) -> Option<(i64, u32)> {
+    let sum = f.node(id)
+    if sum.op != .Add { return .None }
+    let (base, index) = if f.node(sum.a).op == .Load { (sum.a, sum.b) } else { (sum.b, sum.a) }
+    let (context, stack) = loaded(f, base)?
+    if !input_at(c, f, context, 0) { return .None }
+    let n = f.node(index)
+    if n.op != .Sext && n.op != .Zext { return .None }
+    .Some((stack, f.resolve(n.a)))
+}
+
+priv fn current_frame(c: abi.Convention, f: ir.Func) -> Option<Cursor> {
+    let result = Option<Cursor>.None
+    for b in f.blocks {
+        let .Return { value, .. } = b.end else { continue }
+        if value == ir.NONE { return .None }
+        let (stack, index) = cursor(c, f, value)?
+        let n = f.node(index)
+        if n.op != .Load { return .None }
+        let (context, top) = field(f, n.a)?
+        if !input_at(c, f, context, 0) { return .None }
+        let choice = Cursor { stack, top }
+        if result is .Some(previous) && previous != choice { return .None }
+        result = .Some(choice)
+    }
+    result
+}
+
+priv fn saves_owner(c: abi.Convention, f: ir.Func, frame: Cursor, member: i64) -> bool {
+    for b in f.blocks {
+        for s in b.stmts {
+            let .Store { addr, value } = s else { continue }
+            if !input_at(c, f, value, 1) || f.node(value).bits != 64 { continue }
+            let .Some((base, at)) = field(f, addr) else { continue }
+            let .Some((stack, index)) = cursor(c, f, base) else { continue }
+            if at != member || stack != frame.stack { continue }
+            for end in f.blocks {
+                for put in end.stmts {
+                    if put is .Store { addr: dest, value: v } && f.resolve(v) == index && field(f, dest) is .Some((root, top)) &&
+                        top == frame.top && input_at(c, f, root, 0) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn state_argument(c: abi.Convention, f: ir.Func, call: ir.Call) -> bool {
+    !call.args.is_empty() && input_at(c, f, call.args[0], 0)
+}
+
+/// A setup entry takes the published owner from the context into a frame,
+/// then calls the very same pair consumer on that context. Require a common
+/// direct operation on the context in both setup and registration as well.
+priv fn World.connected(mut w: World, maker: ir.Func, reader: u64, sink: u64, owner: i64, frame: Cursor, member: i64, mut budget: Probes) -> bool needs { Progress } {
+    let sites = w.mentions.get_cloned(sink) ?? []
+    let seen: Set<u64> = Set.new()
+    for site in sites {
+        let .Some(fun) = w.image.function_at(site) else { continue }
+        if fun.addr == reader || fun.size > 2048 || !seen.insert(fun.addr) { continue }
+        let .Some(start) = w.probe_dispatch(fun.addr, mut budget) else { continue }
+        if !(start.calls.any { call => call.callee == .Direct(sink) && state_argument(w.convention, start, call) }) { continue }
+        if !(start.calls.any { call => call.callee is .Direct(to) && to != sink && state_argument(w.convention, start, call)
+            && (maker.calls.any { init => init.callee == .Direct(to) && state_argument(w.convention, maker, init) }) }) { continue }
+        for call in start.calls {
+            let .Direct(to) = call.callee else { continue }
+            if to == sink || call.args.len() < 2 || !state_argument(w.convention, start, call) { continue }
+            let .Some((context, at)) = loaded(start, call.args[1]) else { continue }
+            if at != owner || !input_at(w.convention, start, context, 0) { continue }
+            if w.probe_dispatch(to, mut budget) is .Some(save) && saves_owner(w.convention, save, frame, member) { return true }
+        }
+    }
+    false
+}
+
+/// Each case is selected by the very record whose callback it invokes.
+/// Switch lowering on x86-64 and compare chains on ARM64 give the same map.
+priv fn selected_by(f: ir.Func, block: u32, record: u32) -> Option<(i64, u64)> {
+    let at = block
+    for _ in 0..4 {
+        if f.blocks[at].preds.len() != 1 { return .None }
+        let parent = f.blocks[at].preds[0]
+        let (id, tag) = match f.blocks[parent].end {
+            .Jump(_) => { at = parent; continue }
+            .Branch { cond, yes, no } => {
+                let cmp = f.node(cond)
+                if !((cmp.op == .Eq && yes == at) || (cmp.op == .Ne && no == at)) { return .None }
+                (cmp.a, f.as_const(cmp.b)?)
+            }
+            .Switch { value, cases, default } => {
+                if default == at { return .None }
+                let key = Option<u64>.None
+                for item in cases { if item.block == at { if key.is_some() { return .None }; key = .Some(item.value) } }
+                (value, key?)
+            }
+            _ => return .None
+        }
+        let n = f.node(id)
+        if n.op != .Load || n.bits != 32 { return .None }
+        let (row, offset) = field(f, n.a)?
+        if row == record { return .Some((offset, tag)) }
+        return .None
+    }
+    .None
+}
+
+priv fn consumes(c: abi.Convention, f: ir.Func, call: ir.Call, index: u64) -> bool {
+    if !state_argument(c, f, call) { return false }
+    // On SysV the third argument may still be in rdx. Trimming a guess
+    // must not hide it if the sink really stores both incoming words.
+    let args: view Vec<u32> = if call.args.len() >= 3 { call.args } else { words_for_notes(call) }
+    let work: u64 = 32
+    args.len() >= 3 && carries_both(f, args[1], args[2], index, mut work)
+}
+
+priv fn World.dispatch_reads(mut w: World, maker: ir.Func, source: Registry, f: ir.Func, mut budget: Probes) -> bool needs { Progress } {
+    let reachable = f.reachable()
+    let base = ir.NONE
+    let selected: Set<u64> = Set.new()
+    let selector = 0i64
+    let consumers: Set<u64> = Set.new()
+    for k in 0..f.blocks.len() {
+        if !reachable[k] { continue }
+        for s in f.blocks[k].stmts {
+            let .Call(id) = s else { continue }
+            let ci = f.node(id).imm
+            let .Pointer(target) = f.calls[ci].callee else { continue }
+            let .Some((row, 0)) = loaded(f, target) else { continue }
+            let .Some((root, dir)) = indexed(f, row, source.rows.stride) else { continue }
+            if dir != source.directory { continue }
+            let .Some((offset, tag)) = selected_by(f, k.to_u32(), row) else { return false }
+            if base == ir.NONE { selector = offset; base = root }
+            if root != base || selector != offset || offset < 8 || offset.to_u64() > source.rows.stride - 4 || !selected.insert(tag) { return false }
+            if selected.len() == 1 {
+                for call in f.calls {
+                    if call.callee is .Direct(to) && consumes(w.convention, f, call, ci) { consumers.insert(to) }
+                }
+            } else {
+                let keep: Set<u64> = Set.new()
+                for call in f.calls {
+                    if call.callee is .Direct(to) && consumers.contains(to) && consumes(w.convention, f, call, ci) { keep.insert(to) }
+                }
+                consumers = move keep
+            }
+            if consumers.is_empty() { return false }
+        }
+    }
+    if selected.len() < 2 { return false }
+    for i in 0..source.rows.count {
+        let at = source.rows.first + i * source.rows.stride + selector.to_u64()
+        if w.image.is_set_early(at) || w.image.relocations.pointers.contains(at) { return false }
+        let .Some(bytes) = w.image.prefix(at, 4) else { return false }
+        if bytes.len() != 4 || !selected.contains(std.bytes.load_u32_le(bytes, 0).to_u64()) { return false }
+    }
+    let .Some((current, member)) = loaded(f, base) else { return false }
+    let n = f.node(current)
+    if n.op != .Call || !state_argument(w.convention, f, f.calls[n.imm]) { return false }
+    let .Direct(read) = f.calls[n.imm].callee else { return false }
+    let .Some(get) = w.probe_dispatch(read, mut budget) else { return false }
+    let .Some(frame) = current_frame(w.convention, get) else { return false }
+    for sink in consumers.items_view() {
+        if w.probe_dispatch(sink, mut budget) is .Some(body) && publishes(w.convention, body)
+            && w.connected(maker, f.blocks[0].addr, sink, source.owner, frame, member, mut budget) { return true }
+    }
+    false
+}
+
+/// Check the raw return registers before inference discards the high lane.
+/// A stale high register, or the other half of an unrelated call, is not a
+/// pair. A declared scalar in any row invalidates the group as a whole.
+priv fn compatible(c: abi.Convention, f: ir.Func, low: u32, high: u32, mut fuel: u64) -> bool {
+    if low == ir.NONE || high == ir.NONE || fuel == 0 { return false }
+    fuel -= 1
+    let a = f.node(low)
+    let b = f.node(high)
+    if a.op == .Undef || b.op == .Undef || a.op == .Unknown || b.op == .Unknown { return false }
+    if b.op == .Phi {
+        let h: view ir.Phi = f.phis[b.imm]
+        let paired = a.op == .Phi && f.phis[a.imm].block == h.block && f.phis[a.imm].args.len() == h.args.len()
+        if !paired { return false }
+        let grounded = false
+        for i in 0..h.args.len() {
+            let first = f.phis[a.imm].args[i]
+            // A loop iteration may keep both words. It must still have a
+            // source, and changing just one word is not a parallel backedge.
+            if f.resolve(first) == f.resolve(low) && f.resolve(h.args[i]) == f.resolve(high) { continue }
+            if !compatible(c, f, first, h.args[i], mut fuel) { return false }
+            grounded = true
+        }
+        return grounded
+    }
+    if b.op == .CallExtra { return ir.extra_of(b) == .High && f.resolve(f.calls[b.call_index()].node) == f.resolve(low) }
+    if b.op == .Input {
+        return a.op == .Input && c.int_index(a.imm) is .Some(index) && c.int_index(b.imm) is .Some(other)
+            && (other == index + 1 || (b.imm != c.high.to_u64() && index != other))
+    }
+    if a.op != .Load || b.op != .Load || a.bits != 64 || b.bits != 64 { return false }
+    let first = f.place(a.a, 64)
+    let next = f.place(b.a, 64)
+    first.base == next.base && first.offset.wrapping_add(8) == next.offset
+}
+
+priv fn World.check_members(mut w: World, rows: Records, mut budget: Probes) -> Option<Vec<u64>> needs { Progress } {
+    let targets: Vec<u64> = []
+    for i in 0..rows.count {
+        let slot = rows.first + i * rows.stride
+        if !w.image.is_sealed(slot) || !w.image.is_sealed(slot + rows.stride - 1) { return .None }
+        let pc = w.read_only(slot, 64)?
+        if w.image.relocations.pointers.get_cloned(slot) != .Some(pc) || w.is_foreign(pc) || w.stops.contains(pc) { return .None }
+        if w.declared.get_view(pc) is .Some(s) && (!s.pair || s.result.is_float()) { return .None }
+        if targets.contains(pc) { continue }
+        let f = w.probe_dispatch(pc, mut budget)?
+        let live = f.reachable()
+        let returns = false
+        for block in 0..f.blocks.len() {
+            if !live[block] { continue }
+            if f.blocks[block].end is .Unknown { return .None }
+            if f.blocks[block].end is .Return { value, high, .. } {
+                let fuel: u64 = 64
+                if !compatible(w.convention, f, value, high, mut fuel) { return .None }
+                returns = true
+            }
+        }
+        if !returns { return .None }
+        targets.push(pc)
+    }
+    .Some(move targets)
+}
+
+/// Apply demand before any studies: a named target and a whole image get
+/// the same observations. None of the probes becomes a source of arguments.
+pub fn World.read_descriptors(mut w: World, starts: Vec<u64>) needs { Progress } {
+    let im: view elf.Image = w.image
+    if w.mode.is_exact() || im.format != .Elf || im.big_endian || im.relro.1 <= im.relro.0 ||
+        !(w.convention.style == .SystemV || w.convention.style == .Aapcs64) || w.convention.word != 64 { return }
+    let slots: Set<u64> = Set.new()
+    let members: Set<u64> = Set.new()
+    im.relocations.pointers.for_each { at, to =>
+        if slots.len() <= 4096 && im.is_sealed(at) && at % 8 == 0 && at <= std.u64.MAX - 8 && im.is_code(to) &&
+            im.relocations.pointers.get_cloned(at + 8) is .Some(data) && im.is_for_data(data) && !im.is_code(data) {
+            slots.insert(at)
+            let _ = members.insert(to)
+        }
+    }
+    if slots.len() < 2 || slots.len() > 4096 { return }
+    if (for pc in members.items_view() { if !w.pairs.contains(pc) || !w.results.contains(pc) { break false } } else { true }) { return }
+    if !(starts.any { addr => members.contains(addr) || (w.mentions.get_view(addr) is .Some(sites) &&
+        (sites.any { site => im.function_at(site) is .Some(fn0) && members.contains(fn0.addr) })) }) { return }
+    let (writers, readers) = candidates(im, slots)
+    if readers.is_empty() { return }
+    let budget = Probes {}
+    for pc in writers {
+        let .Some(maker) = w.probe_dispatch(pc, mut budget) else { continue }
+        let .Some(registry) = w.registration(maker, slots, mut budget) else { continue }
+        for at in readers {
+            let .Some(reader) = w.probe_dispatch(at, mut budget) else { continue }
+            if !w.dispatch_reads(maker, registry, reader, mut budget) { continue }
+            let .Some(targets) = w.check_members(registry.rows, mut budget) else { break }
+            for to in targets {
+                if w.declared.contains(to) { continue }
+                let used = w.results.insert(to)
+                if w.pairs.insert(to) || used { w.mark_stale(to) }
+            }
+            break
+        }
+    }
+}

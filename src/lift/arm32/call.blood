@@ -62,7 +62,11 @@ pub fn Lifter.arm32_jump(mut l: Lifter, w: World, i: arm32.Insn) {
             let d = i.data()
             let (b, _) = l.arm32_operand(i, d.operand, false)
             l.target = match d.op { .Mov => b, .Add => l.f.bin(.Add, 32, l.r(i, d.rn), b), .Sub => l.f.bin(.Sub, 32, l.r(i, d.rn), b), _ => l.f.undef(32) }
+            // With the flags, it brings back the status of before an exception, and the code goes on where that one came
+            // in. C has no word for either, so the text has to say it.
+            if d.sets_flags { l.arm32_unmodelled(i) }
         }
+        .ReturnException => l.arm32_unmodelled(i)
         _ => ()
     }
 }
@@ -234,33 +238,89 @@ pub fn Lifter.arm32_call(mut l: Lifter, w: World, i: arm32.Insn, tail: bool) -> 
     l.call_to(w, i.addr, callee, tail, through)
 }
 
+/// Where a load or store on vectors without a model leaves the register `base` with its address: moved on by `step`. An
+/// address that nobody knows stays one, and so does any address moved by a step that nobody knows. The sum gets a node of
+/// its own that `Lifter.advanced` keeps with the register. So the same sum still means something else if an instruction
+/// was there to compute it, and this one does once the function moves it to another register.
+priv fn Lifter.arm32_moved_on(mut l: Lifter, i: arm32.Insn, base: u32, step: arm32.Operand) -> u32 {
+    let start = l.read(base)
+    let (by, _) = l.arm32_operand(i, step, false)
+    let from = l.f.node(start)
+    if from.op == .Undef || l.f.node(by).op == .Undef { return ir.NONE }
+    // An access right where the stack of the caller begins. `arm32_forget_walks` only gets a sum that is no place on the
+    // stack itself.
+    if from.op == .Frame && from.imm.to_i64() >= l.convention.stack_start { return ir.NONE }
+    let sum = l.f.bin(.Add, 32, start, by)
+    // The step can give back what an instruction has taken off before. Then the register holds again what was there
+    // before that, such as the variable of a loop, and that keeps its node.
+    if (from.op == .Add || from.op == .Sub) && l.f.resolve(from.a) == sum { return sum }
+    let own = l.f.fresh(l.f.node(sum))
+    l.advanced.push((base, own))
+    own
+}
+
+/// Takes back what `arm32_moved_on` has put where the address leads up from the place where the stack of the caller
+/// begins. A pointer that moves on among the arguments there is what a list of variable arguments looks like, and a
+/// helper written by hand that reads what its caller has on the stack is no function with such a list. So nobody
+/// knows such an address afterwards.
+pub fn Lifter.arm32_forget_walks(mut l: Lifter) {
+    // All of them first: one can be the sum of another.
+    let walks: Vec<u32> = []
+    for (_, id) in l.advanced { if starts_in_arguments(l.f, id, l.convention.stack_start) { walks.push(id) } }
+    for id in walks { let gone = l.f.undef(32); l.f.replace(id, gone) }
+}
+
 /// Keeps an instruction this program has no model for as text, and forgets what it may write.
 priv fn Lifter.arm32_unmodelled(mut l: Lifter, i: arm32.Insn) {
+    // What an instruction of the floating-point unit or on vectors changes is known, so a function with nothing else
+    // that has no model can say which registers it leaves alone. See `kept_scratch`.
+    if i.uses_vectors() { l.register_asms.insert(l.f.asms.len().to_u32()) }
     let shown = std.bytes.Bytes.new()
     arm32.push_insn(i, mut shown)
     l.assembly(i.addr, std.bytes.Bytes.into_str(move shown) ?? "")
-    // The caller has to pass what it reads, even if nothing in the output does. See `ir.Func.consumed`.
+    // The caller has to pass what it reads, even if nothing in the output does. See `ir.Func.consumed`. That goes for
+    // the vector registers of an instruction on vectors as well, and for the numbers of the floating-point unit, each
+    // as long as the instruction takes it.
     let read = i.read()
     for r in 0..15u32 { if (read >> r) & 1 != 0 { let given = l.read(r); l.f.consumed.push(given) } }
+    let taken = i.read_vectors()
+    let (singles, doubles) = i.read_numbers()
+    for r in 0..32u32 {
+        if ((taken | doubles) >> r) & 1 != 0 { let given = l.d(r); l.f.consumed.push(given) }
+        if (singles >> r) & 1 != 0 { let given = l.s(r); l.f.consumed.push(given) }
+    }
     // Whoever takes an `svc` answers in `r0`, and a hypervisor or a secure monitor in `r0` to `r3`. None of them keeps what
     // it had.
     for r in 0..i.answers() { let gone = l.unknown_result(32); l.write(r, gone) }
+    // A debugger may also change the register with what went with the request.
+    if i.asks_debugger() { let gone = l.f.undef(32); l.write(1, gone) }
     if i.writes_through() is .Some(r) { let at = l.read(r.to_u32()); l.may_write(at, 0) }
     let general = i.written()
-    // Loads of many registers say nothing about any one of them, and an address that is moved along is no result.
+    // Loads of many registers say nothing about any one of them.
     let is_named = general.popcount() <= 2
     let address = i.writes_through() ?? 15
+    // A load or store on vectors leaves its address moved on by what it has transferred, or by another register.
+    let moved = if i.moved_by() is .Some(step) { l.arm32_moved_on(i, address.to_u32(), step) } else { ir.NONE }
     let vectors = i.written_vectors()
+    // What it writes to a vector register is its result, and holds something afterwards as a general register does:
+    // zeros if it clears a register with itself, and else something that nobody knows. The floating-point unit names
+    // one register for it, half a `d` register or a whole one, and leaves the other half as it is.
+    let is_cleared = i.clears_vector()
+    let number = i.written_number()
     for r in 0..32u32 {
-        if r < 15 && (general >> r) & 1 != 0 { let gone = if is_named && r != address.to_u32() { l.unknown_result(32) } else { l.f.undef(32) }; l.write(r, gone) }
-        if (vectors >> r) & 1 != 0 {
-            let low = l.f.undef(l.bits_of(XMM_LOW + r))
-            l.write(XMM_LOW + r, low)
-            if l.is_split(r) { let high = l.f.undef(32); l.write(XMM_HIGH + r, high) }
+        if r < 15 && (general >> r) & 1 != 0 {
+            let now = if r != address.to_u32() { if is_named { l.unknown_result(32) } else { l.f.undef(32) } } else if moved != ir.NONE { moved } else { l.f.undef(32) }
+            l.write(r, now)
         }
+        if (vectors >> r) & 1 != 0 && number is .None { let now = if is_cleared { l.f.constant(64, 0) } else { l.unknown_result(64) }; l.set_d(r, now) }
     }
-    // Even without a model for the status register, its NZCV effects are known.
-    if (i.class == .StatusRead || i.class == .StatusWrite || i.class == .StatusImmediate) && !i.sets_flags() { return }
+    if number is .Some((n, is_wide)) { if is_wide { let now = l.unknown_result(64); l.set_d(n, now) } else { let now = l.unknown_result(32); l.set_s(n, now) } }
+    // Moving the address on comes along with the access, so it is nothing that the function has put there for its caller.
+    if address.to_u32() == l.convention.result { l.written[FIRST_WORD] = false }
+    // Even without a model for the status register, its NZCV effects are known. An instruction of the floating-point unit
+    // or on vectors has none: a comparison of numbers leaves its answer in the status of the unit, which is gone then.
+    if i.compares_numbers() { let gone = l.f.undef(8); l.write(FLOAT_FLAGS, gone) }
+    if i.uses_vectors() || ((i.class == .StatusRead || i.class == .StatusWrite || i.class == .StatusImmediate) && !i.sets_flags()) { return }
     let gone = l.f.undef(8)
     l.write(FLAGS, gone)
 }
