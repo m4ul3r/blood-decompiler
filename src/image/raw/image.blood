@@ -1,0 +1,131 @@
+/// A headerless ROM has no ABI or link metadata. Only the file slices the user mapped exist;
+/// in particular a gap between two chips is not a stretch of zero-filled memory.
+namespace raw
+
+pub struct Spec {
+    /// File offset, virtual address and byte count. One file range may appear at several addresses.
+    pub maps: Vec<(u64, u64, u64)> = []
+    pub base: Option<u64> = .None
+    pub entries: Vec<u64> = []
+    /// Start address and number of 32-bit slots, including the initial SP and reset PC.
+    pub vectors: Option<(u64, u64)> = .None
+    /// Optional analyst contract, not a mapping and never a source of roots.
+    pub stack: Option<StackBounds> = .None
+    /// Optional data base at otherwise unbound A5 uses. Not a reset value.
+    pub a5: Option<u64> = .None
+}
+
+pub struct Image {
+    pub bytes: Vec<u8>
+    pub segments: Vec<elf.Segment>
+    pub entries: Vec<u64>
+    pub stack: Option<StackBounds> = .None
+    pub a5: Option<u64> = .None
+    pub initial_sp: Option<u64> = .None
+    pub reset: Option<u64> = .None
+    /// A shared interrupt vector or an explicit root admits a different SP.
+    pub reset_only: bool = false
+    /// Non-reset slots, in vector number order. One handler can serve several.
+    pub exceptions: Map<u64, Vec<u8>> = Map.new()
+}
+
+/// Never read an extension word across an unmapped byte, a mapping boundary or a vector table.
+pub fn Image.bytes_at(im: Image, addr: u64) -> Option<[u8]> {
+    let low: u64 = 0
+    let high = im.segments.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let s = im.segments[mid]
+        if addr < s.addr { high = mid }
+        else if addr - s.addr >= s.size { low = mid + 1 }
+        else if !s.executable { return .None }
+        else { return .Some(im.bytes[s.offset + (addr - s.addr)..s.offset + s.size]) }
+    }
+    .None
+}
+
+priv fn segment(offset: u64, addr: u64, size: u64, executable: bool = true) -> elf.Segment {
+    elf.Segment { offset, addr, size, file_size: size, writable: false, executable }
+}
+
+/// Split the table out as data even if it is in the middle of a code mapping.
+priv fn mappings(spec: Spec, length: u64) -> Vec<elf.Segment> fails { elf.Unsupported } {
+    if spec.base.is_some() && !spec.maps.is_empty() { fail elf.Unsupported { reason: "--base and --map are alternatives" } }
+    let segments: Vec<elf.Segment> = []
+    if spec.maps.is_empty() { segments.push(segment(0, spec.base ?? 0, length)) }
+    for (offset, addr, size) in spec.maps { segments.push(segment(offset, addr, size)) }
+    segments.sort_by { a, b => a.addr.cmp(b.addr) }
+    let end: u64 = 0
+    for s in segments {
+        if s.size == 0 || s.offset > length || s.size > length - s.offset {
+            fail elf.Unsupported { reason: "empty or out-of-file ROM mapping at offset 0x${elf.hex(s.offset)}" }
+        }
+        if s.addr & 1 != 0 || s.addr > 0xffff_ffff || s.size > 0x1_0000_0000 - s.addr {
+            fail elf.Unsupported { reason: "m68k mapping needs an even start and must fit in 32 bits" }
+        }
+        if s.addr < end { fail elf.Unsupported { reason: "overlapping ROM mappings at 0x${elf.hex(s.addr)}" } }
+        end = s.addr + s.size
+    }
+    let .Some((at, count)) = spec.vectors else { return segments }
+    if at & 1 != 0 || count < 2 || count > 256 {
+        fail elf.Unsupported { reason: "m68k vectors need an even address and 2 to 256 slots" }
+    }
+    let size = count * 4
+    for i in 0..segments.len() {
+        let s = segments[i]
+        if at < s.addr || at - s.addr >= s.size { continue }
+        let before = at - s.addr
+        if size > s.size - before { break }
+        let offset = s.offset + before
+        segments[i] = segment(offset, at, size, false)
+        if before > 0 { segments.push(segment(s.offset, s.addr, before)) }
+        if before + size < s.size { segments.push(segment(offset + size, at + size, s.size - before - size)) }
+        segments.sort_by { a, b => a.addr.cmp(b.addr) }
+        return segments
+    }
+    fail elf.Unsupported { reason: "m68k vector table does not fit in a ROM mapping" }
+}
+
+priv fn Image.is_entry(im: Image, addr: u64) -> bool { addr & 1 == 0 && im.bytes_at(addr).is_some() }
+
+/// On the 68000 only the second slot is the reset PC. Unused exception slots can be zero,
+/// erased, or point outside this dump. They do not invalidate a mapped reset vector.
+pub fn load(move bytes: Vec<u8>, spec: Spec) -> Image fails { elf.Unsupported } {
+    let segments = mappings(spec, bytes.len())?
+    if spec.stack is .Some(bounds) { validate_stack(bounds, segments)? }
+    if spec.a5 is .Some(base) && base > 0xffff_ffff { fail elf.Unsupported { reason: "A5 must fit in 32 bits" } }
+    let im = Image { bytes, segments, entries: [], stack: spec.stack, a5: spec.a5 }
+    let roots: Set<u64> = Set.new()
+    for addr in spec.entries {
+        if !im.is_entry(addr) { fail elf.Unsupported { reason: "unmapped or odd m68k entry 0x${elf.hex(addr)}" } }
+        let _ = roots.insert(addr)
+    }
+    for s in im.segments {
+        if s.executable { continue }
+        let sp = std.bytes.load_u32_be(im.bytes, s.offset).to_u64()
+        im.initial_sp = .Some(sp)
+        if im.stack is .Some(bounds) && sp != 0 && sp & 1 == 0 && (sp < bounds.low || sp > bounds.high) {
+            fail elf.Unsupported { reason: "initial supervisor SP is outside --stack" }
+        }
+        for slot in 1..s.size / 4 {
+            let addr = std.bytes.load_u32_be(im.bytes, s.offset + slot * 4).to_u64()
+            if slot != 1 && addr == 0 { continue }
+            if !im.is_entry(addr) {
+                if slot == 1 { fail elf.Unsupported { reason: "unmapped or odd m68k reset PC 0x${elf.hex(addr)}" } }
+                continue
+            }
+            let _ = roots.insert(addr)
+            if slot == 1 {
+                im.reset = .Some(addr)
+                im.reset_only = !spec.entries.contains(addr)
+            } else {
+                if im.reset == .Some(addr) { im.reset_only = false }
+                im.exceptions.push_entry(addr, slot.to_u8())
+            }
+        }
+    }
+    if roots.is_empty() { let _ = roots.insert(im.segments[0].addr) }
+    im.entries = roots.items()
+    im.entries.sort()
+    im
+}
