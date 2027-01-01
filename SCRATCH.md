@@ -1013,6 +1013,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - For a fixed i386 library call, `decompile` shows the arguments directly when only the call can see the pushed words.
   Reads that supplied them keep their original order. A live spill, an address passed on to another reader or a partial
   access can keep the stack assignments in the listing. `fragments` and `unit` keep the original memory operations.
+- An i386 callee in the same file can leave out its last parameters, but a call keeps the words that it copies for them
+  (`copied_arguments`). Those have to be gone behind the call without anything reading them, also through `ebp`. A register only
+  counts as one of the words that the callee reads. If another call uses a part of the space again first, it may take only what was
+  replaced, and nothing that depends on the result of the first call: in `outer(inner(x), y)`, `y` can already be there. A
+  call keeps the shorter row if that is not clear.
 - On i386, a word on the stack without a value is padding of a structure if one with a value comes behind it for the same call
   (`Lifter.is_unset_part`). A register that is only pushed to move the stack pointer has no value either: `only_room` has those. A word that
   is not even written still ends the arguments. At `-O0`, a variable that nothing reads can lie behind such a hole, and would become one.
