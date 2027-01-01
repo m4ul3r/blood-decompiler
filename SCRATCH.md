@@ -99,10 +99,8 @@ Order, repeated requests and empty answers are preserved. An invalid pair fails 
 `status` reads the selected image and checks the saved index without building or repairing it. It reports `missing`,
 `current`, `stale`, `damaged`, `unavailable` or, with `--no-cache`, `disabled`. A valid index shows the generation,
 revision, completeness and how many function rows were rewritten. It also shows how many studies were reused
-or computed across all rounds and how many bodies needed new type inputs. `roots` counts entry decisions,
-not lifted functions. It shows how many came from unchanged groups and how many needed individual checks.
-The surveys and reports reused in groups are part of the study count, not extra work. If it restored the previous
-analysis instead, it says so.
+or computed across all rounds and how many bodies needed new type inputs. The surveys and reports reused in groups
+are part of the study count, not extra work. If it restored the previous analysis instead, it says so.
 `not saved` appears after the computed studies only if some could not be saved, because the next run would
 not read from their bytes what this one went on with. Those are computed again in every run. The results
 are right, but it is a fault: report it.
@@ -237,13 +235,15 @@ a budget for old pages of four times the input size, at least 128 KiB and at mos
 none are kept. A different mapping or other global assumption rules out this shortcut. The project's own
 journal and its checkpoints have no such limit.
 
-For new inputs the scheduler checks groups of root addresses against what made them eligible last time.
-Changed groups are decided again, not just the function an edit names. Who calls whom, who waits for whom and the
-order that follows are built from the surveys in every run and never kept. A hash over the roots and their calls
-can say that a kept order was made from the same calls, not that it is the order which they give: an index that
-named a caller which does not exist changed the answers without a sign. Only building the order shows that, and
-carrying it in the index cost about what the walk over the calls costs. The scheduler looks at what the roots call
-outside of themselves before anybody waits: a new split part can change its callers without moving the call.
+Which roots start, who calls whom, who waits for whom and the order that follows are worked out in every run, from
+what is known before the first analysis and from the surveys, and never kept. A check of what a kept value was made
+from, a hash over calls or over what a decision looked up, says that its inputs are the same, not that it is the
+value which they give: an index that named a caller which does not exist, or that let no root start, changed the
+answers without a sign. Only working the value out shows that, and for each of these that costs a run no more than
+carrying, reading and checking it. So the index keeps no result that a run can derive from what it has in hand
+anyway. What it keeps is the result of work: studies, the proofs for groups of them, type inputs, answers and rows.
+The scheduler looks at what the roots call outside of themselves before anybody waits: a new split part can change
+its callers without moving the call.
 Each wave sees a single snapshot, even when the results are applied one by one. Changing when a function
 ran does not change what another function reads from its finished body. Maps record the lookups a task
 makes, including missing entries (`src/watch/`).
@@ -252,7 +252,7 @@ Where many tasks look at a large value, each is told its hash, which the map kee
 A task's lookups are one run of bytes (`watch.Log`): every list of owners once, as ascending numbers, and after
 the lists one short number for each look that says which list it means and how many fields it skips. The
 index stores exactly these bytes, so unpacking a list is one copy and one pass over its form, a check builds
-nothing from it, and a group or a window of roots copies its list back as it came. Only bytes that are a list as
+nothing from it, and a group of studies copies its list back as it came. Only bytes that are a list as
 `watch` writes one unpack at all (`sound`), so no reader checks its form again.
 A list can be sound and still not be about this image: it names a page or a symbol that the image does not have. The
 image gives such an owner no answer and counts it (`Image.strays`). A run that has counted one keeps nothing of what
