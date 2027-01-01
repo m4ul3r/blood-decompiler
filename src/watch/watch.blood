@@ -113,56 +113,436 @@ priv fn Reads.note(r: Reads, owner: u64) {
     }
 }
 
-/// A function often asks a dozen maps about exactly the same callees. Store their addresses once, in order of first use.
-/// Field and list numbers count the maps in the schema, not the functions in the program.
-/// At most one new list comes from each field. Only the owners themselves need 64 bits.
-@derive(Copy, Eq, bind.Pack)
-priv struct Look { field: u16, asked: u8, list: u16 }
-
-@derive(Eq, bind.Pack)
-pub struct Log { priv fields: Vec<Look> = [], priv lists: Vec<Vec<u64>> = [] }
+/// A function often asks a dozen maps about exactly the same callees. A log has their addresses once, and each look says which
+/// list it means. Field numbers count the maps in the schema, not the functions in the program.
+///
+/// A log is one run of bytes, in memory and behind its length in an index. So a saved one is copied and then read as it
+/// is: nothing decodes it into another shape first. The bytes are:
+///
+/// - How many lists there are, and how many bytes they take together.
+/// - Where each list but the last one ends, in the 1, 2, 4 or 8 bytes that the second number needs.
+/// - The lists. One has its owners in ascending order, each once: the first one, and for every other the distance from
+///   the one before it, less one.
+/// - The looks, in the order of their fields. One is a number with three parts, from the low end: one bit for whether it
+///   asked anything, its list in as many bits as the number of lists takes, and how many fields it skips. What it asked
+///   follows as a byte. List 0 is no owners.
+///
+/// A number has seven bits in a byte, the low ones first, and takes as few bytes as it can. A log without looks has no bytes.
+@derive(Eq)
+pub struct Log { priv raw: Vec<u8> = [] }
 
 pub fn Log.new() -> Log { Log {} }
 
-/// Validate the field and list references before traversing a persisted proof.
-/// Only individual checks can answer a whole-table question.
-pub fn Log.valid(log: Log, grouped: bool) -> bool {
-    let next: u64 = 0
-    for look in log.fields {
-        if look.field.to_u64() < next || look.list.to_u64() >= log.lists.len() { return false }
-        if look.asked & (ITS_SIZE | EMPTINESS | EVERYTHING | ORDERED) != look.asked { return false }
-        if grouped && look.asked & EVERYTHING != 0 { return false }
-        next = look.field.to_u64() + 1
+/// The field of a look that is not there, and the owner before the first one of a list.
+priv const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Only what `sound` accepts unpacks, so nobody has to check the form of a log from a file before reading it. Whether
+/// an owner means anything to the map that is asked about it is another question.
+impl bind.Pack for Log {
+    fn pack(x: Self, mut out: buf<u8>) { bind.pack_u8_vec(x.raw, mut out) }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Log fails { std.Malformed } {
+        let start = r.at
+        let raw = bind.unpack_u8_vec(bytes, mut r)?
+        if !sound(raw) { fail std.Malformed { at: start } }
+        Log { raw }
+    }
+}
+
+/// How many bytes say where a list ends, if all lists together take `total`.
+priv fn width_of(total: u64) -> u64 { if total <= 0xff { 1 } else if total <= 0xffff { 2 } else if total <= 0xffff_ffff { 4 } else { 8 } }
+
+/// The end of a list that is written in `1 << wide` bytes at `at`.
+@inline(always)
+priv fn end_at(raw: [u8], at: u64, wide: u64) -> u64 {
+    if wide == 0 { raw[at].to_u64() }
+    else if wide == 1 { std.bytes.load_u16_le(raw, at).to_u64() }
+    else if wide == 2 { std.bytes.load_u32_le(raw, at).to_u64() }
+    else { std.bytes.load_u64_le(raw, at) }
+}
+
+/// The number at `at`, which then moves behind it. Only for a log, where every number is whole.
+@inline(always)
+@overflow(wrap)
+priv fn number(raw: [u8], mut at: u64) -> u64 {
+    let start = at
+    let low = raw[start].to_u64()
+    if low < 128 { at = start + 1; return low }
+    let middle = raw[start + 1].to_u64()
+    if middle < 128 { at = start + 2; return (low & 127) | (middle << 7) }
+    let high = raw[start + 2].to_u64()
+    let value = (low & 127) | ((middle & 127) << 7) | ((high & 127) << 14)
+    if high < 128 { at = start + 3; return value }
+    let next = start + 3
+    let shift: u64 = 21
+    while true {
+        let more = raw[next].to_u64()
+        next += 1
+        value |= (more & 127) << shift
+        if more < 128 { break }
+        shift += 7
+    }
+    at = next
+    value
+}
+
+/// A number of five bytes or more, or one that the bytes may end in, as `bind` reads it: the value and where it ends.
+/// That is `NONE` unless a whole number starts at `at` in its shortest form.
+@cold
+priv fn strict_long(raw: [u8], at: u64) -> (u64, u64) {
+    let r = bind.reader_with_budget(at, 0, 0)
+    let value: u64 = bind.Pack.unpack(raw, mut r) catch { std.Malformed { .. } => return (0, NONE) }
+    (value, r.at)
+}
+
+/// A number in bytes that nobody has checked: `.None` unless a whole number starts there in its shortest form.
+/// `bind` decides that for a `u64`. A number of up to four bytes is read here, by the same rule: its last byte is
+/// below 128 and, unless it is the only one, not zero.
+@inline(always)
+@overflow(wrap)
+priv fn strict(raw: [u8], mut at: u64) -> Option<u64> {
+    let start = at
+    if start >= raw.len() { return .None }
+    let left = raw.len() - start
+    let first = raw[start].to_u64()
+    if first < 128 { at = start + 1; return .Some(first) }
+    if left >= 2 {
+        let second = raw[start + 1].to_u64()
+        if second < 128 {
+            if second == 0 { return .None }
+            at = start + 2
+            return .Some((first & 127) | (second << 7))
+        }
+        if left >= 3 {
+            let third = raw[start + 2].to_u64()
+            let low = (first & 127) | ((second & 127) << 7)
+            if third < 128 {
+                if third == 0 { return .None }
+                at = start + 3
+                return .Some(low | (third << 14))
+            }
+            if left >= 4 {
+                let fourth = raw[start + 3].to_u64()
+                if fourth < 128 {
+                    if fourth == 0 { return .None }
+                    at = start + 4
+                    return .Some(low | ((third & 127) << 14) | (fourth << 21))
+                }
+            }
+        }
+    }
+    let (value, next) = strict_long(raw, start)
+    if next == NONE { return .None }
+    at = next
+    .Some(value)
+}
+
+/// Whether these bytes are owners in ascending order and nothing else: the first one, then gaps that are whole numbers
+/// in their shortest form and do not lead past the last address.
+priv fn sound_list(list: [u8]) -> bool {
+    let at: u64 = 0
+    let .Some(first) = strict(list, mut at) else { return false }
+    // A gap of up to seven bytes is below 2^49. Where the first owner leaves every byte after it that much room, such
+    // gaps cannot lead too far, and it is enough to look at the bytes: the last one ends a number, and no number of
+    // several bytes ends in a zero. A list from 32 KiB on, with a longer number or near the last address is added up.
+    let rest = list.len() - at
+    if rest < 32768 && first <= NONE - (rest << 49) {
+        let more: u64 = 0
+        let k = at
+        while k < list.len() && more < 7 {
+            let byte = list[k]
+            k += 1
+            if byte >= 128 { more += 1; continue }
+            if byte == 0 && more != 0 { return false }
+            more = 0
+        }
+        if more < 7 { return more == 0 }
+    }
+    let owner = first
+    while at < list.len() {
+        let .Some(gap) = strict(list, mut at) else { return false }
+        if gap >= NONE - owner { return false }
+        owner += gap + 1
     }
     true
 }
+
+/// Whether `raw` is a log as `Draft.finish` writes one, so that whoever reads it need not check what it finds. Two lists
+/// with the same owners pass, although no draft writes them: finding them would take a comparison of each with every other.
+priv fn sound(raw: [u8]) -> bool {
+    if raw.is_empty() { return true }
+    let at: u64 = 0
+    let .Some(lists) = strict(raw, mut at) else { return false }
+    let .Some(total) = strict(raw, mut at) else { return false }
+    // Every list has an owner, every owner takes a byte, and a look comes after them.
+    let rest = raw.len() - at
+    if lists > total || (lists == 0 && total != 0) || total >= rest { return false }
+    let wide = width_of(total).trailing_zeros()
+    let ends = if lists == 0 { 0u64 } else { (lists - 1) << wide }
+    if ends >= rest - total { return false }
+    let owners = at + ends
+    let from: u64 = 0
+    for k in 0..lists {
+        let end = if k + 1 == lists { total } else { end_at(raw, at + (k << wide), wide) }
+        if end <= from || end > total || !sound_list(raw[owners + from..owners + end]) { return false }
+        from = end
+    }
+    let bits = 64 - lists.leading_zeros()
+    let field = NONE
+    let used: u64 = 0
+    at = owners + total
+    while at < raw.len() {
+        let .Some(head) = strict(raw, mut at) else { return false }
+        let list = (head >> 1) & ((1u64 << bits) - 1)
+        field = field.wrapping_add(1) + (head >> (bits + 1))
+        if field > std.u16.MAX.to_u64() || list > used + 1 { return false }
+        used = std.num.max(used, list)
+        let asked: u8 = 0
+        if head & 1 != 0 {
+            if at == raw.len() { return false }
+            asked = raw[at]
+            at += 1
+            if asked == 0 || asked & (ITS_SIZE | EMPTINESS | EVERYTHING | ORDERED) != asked { return false }
+        }
+        // A look without owners has asked something, and one that asked about every entry names none.
+        if (list == 0 && asked == 0) || (list != 0 && asked & EVERYTHING != 0) { return false }
+    }
+    used == lists
+}
+
+/// A look as a reader finds it. Its owners are the bytes of the log from `from` to `end`.
+@derive(Copy)
+priv struct Look { field: u64, asked: u8 = 0, from: u64 = 0, end: u64 = 0 }
+
+/// Where somebody is who reads the looks of a log one by one.
+priv struct Reader {
+    /// The field of the look that `take` gives next, and `NONE` after the last one.
+    field: u64 = NONE
+    /// What the first number of that look said about it, and where the look goes on.
+    list: u64 = 0
+    has_asked: bool = false
+    at: u64 = 0
+    /// How many lists the log has, where their ends and they themselves start, and where the looks start.
+    /// An end takes `1 << wide` bytes.
+    lists: u64 = 0
+    wide: u64 = 0
+    ends: u64 = 0
+    owners: u64 = 0
+    looks: u64 = 0
+    /// Which bits of a look's first number are its list, once the lowest one is gone, and where the skipped fields start.
+    mask: u64 = 0
+    shift: u64 = 1
+}
+
+priv fn Reader.open(raw: [u8]) -> Reader {
+    let r = Reader {}
+    if raw.is_empty() { return r }
+    let at: u64 = 0
+    r.lists = number(raw, mut at)
+    let total = number(raw, mut at)
+    r.wide = width_of(total).trailing_zeros()
+    r.ends = at
+    r.owners = if r.lists == 0 { at } else { at + ((r.lists - 1) << r.wide) }
+    r.looks = r.owners + total
+    r.shift = 65 - r.lists.leading_zeros()
+    r.mask = (1u64 << (r.shift - 1)) - 1
+    r.at = r.looks
+    r.head(raw)
+    r
+}
+
+/// Reads the first number of the next look, if there is one.
+@inline(always)
+@overflow(wrap)
+priv fn Reader.head(mut r: Reader, raw: [u8]) {
+    if r.at == raw.len() { r.field = NONE; return }
+    let head = number(raw, mut r.at)
+    r.has_asked = head & 1 != 0
+    r.list = (head >> 1) & r.mask
+    r.field = r.field + 1 + (head >> r.shift)
+}
+
+/// The next look, which has to be there.
+@inline(always)
+@overflow(wrap)
+priv fn Reader.take(mut r: Reader, raw: [u8]) -> Look {
+    let look = Look { field: r.field }
+    if r.has_asked {
+        look.asked = raw[r.at]
+        r.at += 1
+    }
+    if r.list != 0 {
+        look.from = if r.list == 1 { r.owners } else { r.owners + end_at(raw, r.ends + ((r.list - 2) << r.wide), r.wide) }
+        look.end = if r.list == r.lists { r.looks } else { r.owners + end_at(raw, r.ends + ((r.list - 1) << r.wide), r.wide) }
+    }
+    r.head(raw)
+    look
+}
+
+/// The owners of `look`, which is one of `log`, as the bytes they are there.
+priv fn Log.list(log: Log, look: Look) -> [u8] from {log} { log.raw.view_of()[look.from..look.end] }
+
+/// The owner after `owner` in a list that goes on at `at`, which then moves behind it. Before the first one, `owner` is `NONE`.
+@inline(always)
+@overflow(wrap)
+priv fn next_owner(list: [u8], mut at: u64, owner: u64) -> u64 { owner + 1 + number(list, mut at) }
+
+/// Adds the owners of `look`, which is one of `log`, to `out`.
+priv fn Log.owners_into(log: Log, look: Look, mut out: Vec<u64>) {
+    let list = log.list(look)
+    let at: u64 = 0
+    let owner = NONE
+    while at < list.len() {
+        owner = next_owner(list, mut at, owner)
+        out.push(owner)
+    }
+}
+
+/// Whether a look in `log` asked any of `what`. No list is found for this.
+priv fn Log.asks(log: Log, what: u8) -> bool {
+    let r = Reader.open(log.raw)
+    while r.field != NONE {
+        if r.has_asked {
+            if log.raw[r.at] & what != 0 { return true }
+            r.at += 1
+        }
+        r.head(log.raw)
+    }
+    false
+}
+
+/// Only individual checks can answer a question about a whole table, so the log of a group has none.
+pub fn Log.asks_everything(log: Log) -> bool { log.asks(EVERYTHING) }
 
 /// After a successful, watched body lookup the log must include that map.
 /// A single field then identifies it without depending on its schema position.
 /// ORDERED alone is implicit in any body lookup, not a size or coverage query.
 pub fn Log.only_body(log: Log, pc: u64) -> bool {
-    log.fields.len() == 1 && log.fields[0].asked == ORDERED && log.fields[0].list == 0
-        && log.lists.len() == 1 && log.lists[0].len() == 1 && log.lists[0][0] == pc
+    let r = Reader.open(log.raw)
+    if r.field == NONE { return false }
+    let look = r.take(log.raw)
+    if r.field != NONE || look.asked != ORDERED || look.from == look.end { return false }
+    let at = look.from
+    number(log.raw, mut at) == pc && at == look.end
 }
 
-/// Returns whether this is the first use of `owners`, so the caller can hand over its buffer instead of copying it.
-priv fn Log.needs_list(mut log: Log, field: u16, asked: u8, owners: [u64]) -> bool {
-    let list = log.lists.len()
-    for k in 0..list {
-        if log.lists[k].view_of() == owners { list = k; break }
+/// How many owners the bytes of a list have: each ends in the one byte of its number that is below 128.
+priv fn count_of(list: [u8]) -> u64 {
+    let count: u64 = 0
+    for byte in list { if byte < 128 { count += 1 } }
+    count
+}
+
+/// Whether the bytes `list` are these owners, of which there are as many.
+priv fn same(list: [u8], owners: [u64]) -> bool {
+    let at: u64 = 0
+    let owner = NONE
+    for wanted in owners {
+        owner = next_owner(list, mut at, owner)
+        if owner != wanted { return false }
     }
-    log.fields.push(Look { field, asked, list: list.to_u16() })
-    list == log.lists.len()
+    true
 }
 
-priv fn Log.add(mut log: Log, field: u16, asked: u8, owners: [u64]) {
-    if log.needs_list(field, asked, owners) { log.lists.push(owners.to_vec()) }
+/// Appends a number as `bind` packs a `u64`, without a call: seven bits a byte, low end first, top bit for more.
+@inline(always)
+priv fn put(mut out: buf<u8>, value: u64) {
+    let rest = value
+    while rest >= 128 {
+        out.push((rest & 127).to_u8() | 128)
+        rest >>= 7
+    }
+    out.push(rest.to_u8())
 }
 
-priv fn Log.owners(log: Log, k: u64) -> [u64] { log.lists[log.fields[k].list].view_of() }
+/// A look of a log that is still growing. Its list counts from 1 among `Draft.lists`, and 0 is no owners.
+@derive(Copy)
+priv struct Entry { field: u32, list: u32, asked: u8 }
+
+/// A list of a draft: where it ends in `Draft.owners`, its first owner and how many it has. Most lists differ in the
+/// last two, and a list of one owner is nothing else.
+@derive(Copy)
+priv struct Kept { end: u64, first: u64, count: u64 }
+
+/// A log that is still growing, which gets its looks in the order of their fields. `owners` has each list once, as the
+/// bytes that the log will have.
+priv struct Draft { looks: Vec<Entry> = [], lists: Vec<Kept> = [], owners: Vec<u8> = [] }
+
+/// The number that these owners have among the lists of the draft from now on, and 0 for none. They are in ascending
+/// order, each once.
+priv fn Draft.keep(mut d: Draft, owners: [u64]) -> u64 {
+    if owners.is_empty() { return 0 }
+    let from: u64 = 0
+    for list in 0..d.lists.len() {
+        let kept = d.lists[list]
+        if kept.first == owners[0] && kept.count == owners.len() && (kept.count == 1 || same(d.owners.view_of()[from..kept.end], owners)) { return list + 1 }
+        from = kept.end
+    }
+    // Few logs have more lists than this, or longer ones. Room for them at once saves growing to it.
+    if d.lists.is_empty() {
+        d.lists.reserve(8)
+        d.owners.reserve(64)
+    }
+    let last = NONE
+    for owner in owners {
+        put(mut d.owners.items, owner.wrapping_sub(last).wrapping_sub(1))
+        last = owner
+    }
+    d.lists.push(Kept { end: d.owners.len(), first: owners[0], count: owners.len() })
+    d.lists.len()
+}
+
+/// The same for the owners that a log has as the bytes `list`.
+priv fn Draft.keep_list(mut d: Draft, list: [u8]) -> u64 {
+    if list.is_empty() { return 0 }
+    let at: u64 = 0
+    let first = number(list, mut at)
+    let count = count_of(list)
+    let from: u64 = 0
+    for place in 0..d.lists.len() {
+        let kept = d.lists[place]
+        if kept.first == first && kept.count == count && std.bytes.eq(d.owners.view_of()[from..kept.end], list) { return place + 1 }
+        from = kept.end
+    }
+    if d.lists.is_empty() { d.lists.reserve(8) }
+    d.owners.push_bytes(list)
+    d.lists.push(Kept { end: d.owners.len(), first, count })
+    d.lists.len()
+}
+
+/// Adds a look at the list with this number, which `keep` or `keep_list` gave.
+priv fn Draft.look(mut d: Draft, field: u64, asked: u8, list: u64) {
+    // Many logs have a few dozen looks.
+    if d.looks.is_empty() { d.looks.reserve(32) }
+    d.looks.push(Entry { field: field.to_u32(), list: list.to_u32(), asked })
+}
+
+/// The log of these looks.
+priv fn Draft.finish(d: Draft) -> Log {
+    if d.looks.is_empty() { return Log {} }
+    let lists = d.lists.len()
+    let total = d.owners.len()
+    let width = width_of(total)
+    let shift = 65 - lists.leading_zeros()
+    let raw: buf<u8> = std.buf.new()
+    // The numbers take 20 bytes at most, so the lists fit behind the ends. Two bytes a look are a guess: `put` grows.
+    raw.reserve(20 + lists * width + total + 2 * d.looks.len())
+    put(mut raw, lists)
+    put(mut raw, total)
+    if lists > 1 { for k in 0..lists - 1 { raw.push_le(d.lists[k].end, width) } }
+    if total != 0 { raw.copy_from_slice(raw.len(), d.owners.view_of(), 0, total) }
+    let last = NONE
+    for look in d.looks {
+        let field = look.field.to_u64()
+        let asks: u64 = if look.asked != 0 { 1 } else { 0 }
+        put(mut raw, field.wrapping_sub(last).wrapping_sub(1) << shift | look.list.to_u64() << 1 | asks)
+        if look.asked != 0 { raw.push(look.asked) }
+        last = field
+    }
+    Log { raw: bind.derive.vec_from_buf(move raw) }
+}
 
 /// What a task has looked up in all the maps and sets, in the order of their numbers.
-pub struct Looks { priv log: Log = Log.new(), priv next: u64 = 0, priv is_lost: bool = false }
+pub struct Looks { priv draft: Draft = Draft {}, priv next: u64 = 0, priv is_lost: bool = false }
 
 pub fn Looks.new() -> Looks { Looks {} }
 
@@ -179,11 +559,13 @@ pub fn Reads.collect(r: Reads, mut out: Looks) {
     // Refuse the result rather than wrap a field number. Still release the lane.
     if field > std.u16.MAX.to_u64() { out.is_lost = true }
     else if count == 1 {
-        out.log.add(field.to_u16(), asked, [r.cells[lane + HEAD].load(.Relaxed)])
+        let list = out.draft.keep([r.cells[lane + HEAD].load(.Relaxed)])
+        out.draft.look(field, asked, list)
     } else {
         let owners = [r.cells[lane + HEAD + i].load(.Relaxed) for i in 0..count]
         owners.sort()
-        if out.log.needs_list(field.to_u16(), asked, owners) { out.log.lists.push(move owners) }
+        let list = out.draft.keep(owners)
+        out.draft.look(field, asked, list)
     }
     r.cells[lane + TURN].store(r.cells[lane + TURN].load(.Relaxed) + 1, .Relaxed)
     r.cells[lane + COUNT].store(0, .Relaxed)
@@ -192,29 +574,52 @@ pub fn Reads.collect(r: Reads, mut out: Looks) {
 }
 
 /// What the entries that somebody looked up are now, as bytes. The same bytes mean that all of it is the same.
-pub struct Told { priv values: buf<u8> = std.buf.new(), priv next: u64 = 0, priv at: u64 = 0, priv grouped: bool = false }
+/// One of these is about one log: `new` opens it, and each `add` gets the same one.
+pub struct Told { priv values: buf<u8> = std.buf.new(), priv next: u64 = 0, priv reader: Reader = Reader {}, priv size: u64 = 0, priv grouped: bool = false }
 
-pub fn Told.new() -> Told { Told {} }
+/// No more than this is reserved before the first answer is there.
+priv const MOST_ROOM: u64 = 32 * 1024
 
-/// The place of the look at the next map or set in `looks`, if there is one.
+priv fn Told.open(looks: Log, grouped: bool) -> Told {
+    let t = Told { reader: Reader.open(looks.raw), size: looks.raw.len(), grouped }
+    // An owner's answer is a few times as long as the owner is in its list. This saves most of the growing.
+    t.values.reserve(std.num.min(16 * looks.raw.len(), MOST_ROOM))
+    t
+}
+
+pub fn Told.new(looks: Log) -> Told { Told.open(looks, false) }
+
+/// Whether the log has a look at the next map or set. Whoever gets a yes then takes that look from the reader.
 @inline(always)
-priv fn Told.own(mut t: Told, looks: Log) -> Option<u64> {
+priv fn Told.own(mut t: Told) -> bool {
     let field = t.next
     t.next += 1
-    if t.at >= looks.fields.len() || looks.fields[t.at].field.to_u64() != field { return .None }
-    t.at += 1
-    .Some(t.at - 1)
+    field == t.reader.field
 }
 
 /// One answer for each requested key. `.None` asks for the entire table. Looking an answer up must not itself log a read.
+@inline(always)
 pub fn Told.answer(mut t: Told, looks: Log, give: |Option<u64>, mut buf<u8>| -> ()) {
-    let .Some(k) = t.own(looks) else { return }
-    if looks.fields[k].asked & EVERYTHING != 0 { give(.None, mut t.values); return }
-    for owner in looks.owners(k) { give(.Some(owner), mut t.values) }
+    if !t.own() { return }
+    let look = t.reader.take(looks.raw)
+    let whole = look.asked & EVERYTHING != 0
+    let list = looks.list(look)
+    let at: u64 = 0
+    let owner = NONE
+    // One call in the source, so that what answers goes in here: once for the table, else once for each owner.
+    while whole || at < list.len() {
+        let key: Option<u64> = .None
+        if !whole {
+            owner = next_owner(list, mut at, owner)
+            key = .Some(owner)
+        }
+        give(key, mut t.values)
+        if whole { return }
+    }
 }
 
 /// A result that can depend on which entries have already been consumed needs the same order as before.
-pub fn depends_on_order(looks: Log) -> bool { looks.fields.any { look => look.asked & ORDERED != 0 } }
+pub fn depends_on_order(looks: Log) -> bool { looks.asks(ORDERED) }
 
 /// What a field says about itself: `fixed` if it cannot change while anybody watches.
 @derive(Copy)
@@ -267,7 +672,7 @@ pub fn listen<T: Facts>(mut x: T, on: bool) { x.listen(on) }
 pub fn Looks.add<T: Facts>(mut l: Looks, x: T) { x.collect(mut l) }
 
 /// `.None` if there were more tasks than somebody expected, or if nobody watches.
-pub fn Looks.known(move l: Looks) -> Option<Log> { if l.is_lost { .None } else { .Some(move l.log) } }
+pub fn Looks.known(move l: Looks) -> Option<Log> { if l.is_lost { .None } else { .Some(l.draft.finish()) } }
 
 /// Everything in `a` and `b`, which are about the same maps and sets, if both are known.
 pub fn joined(a: Option<Log>, b: Option<Log>) -> Option<Log> {
@@ -277,56 +682,75 @@ pub fn joined(a: Option<Log>, b: Option<Log>) -> Option<Log> {
 }
 
 priv fn join(a: Log, b: Log) -> Log {
-    let out = Log { fields: Vec.with_capacity(std.num.max(a.fields.len(), b.fields.len())) }
-    let j: u64 = 0
-    for i in 0..a.fields.len() {
-        let look = a.fields[i]
-        while j < b.fields.len() && b.fields[j].field < look.field {
-            out.add(b.fields[j].field, b.fields[j].asked, b.owners(j))
-            j += 1
+    let out = Draft {}
+    let x = Reader.open(a.raw)
+    let y = Reader.open(b.raw)
+    while x.field != NONE || y.field != NONE {
+        if x.field < y.field {
+            let look = x.take(a.raw)
+            let list = out.keep_list(a.list(look))
+            out.look(look.field, look.asked, list)
+        } else if y.field < x.field {
+            let look = y.take(b.raw)
+            let list = out.keep_list(b.list(look))
+            out.look(look.field, look.asked, list)
+        } else {
+            let first = x.take(a.raw)
+            let second = y.take(b.raw)
+            let asked = first.asked | second.asked
+            let list: u64 = 0
+            // Whoever asked about every entry names no owner.
+            if asked & EVERYTHING == 0 {
+                if std.bytes.eq(a.list(first), b.list(second)) { list = out.keep_list(a.list(first)) }
+                else {
+                    let owners: Vec<u64> = Vec.with_capacity(a.list(first).len() + b.list(second).len())
+                    a.owners_into(first, mut owners)
+                    b.owners_into(second, mut owners)
+                    owners.sort()
+                    owners.dedup()
+                    list = out.keep(owners)
+                }
+            }
+            out.look(first.field, asked, list)
         }
-        if j == b.fields.len() || b.fields[j].field != look.field {
-            out.add(look.field, look.asked, a.owners(i))
-            continue
-        }
-        let asked = look.asked | b.fields[j].asked
-        if asked & EVERYTHING != 0 { out.add(look.field, asked, []) }
-        else if a.owners(i) == b.owners(j) { out.add(look.field, asked, a.owners(i)) }
-        else {
-            let owners = a.owners(i).to_vec()
-            owners.append_copy(b.lists[b.fields[j].list])
-            owners.sort()
-            owners.dedup()
-            if out.needs_list(look.field, asked, owners) { out.lists.push(move owners) }
-        }
-        j += 1
     }
-    while j < b.fields.len() { out.add(b.fields[j].field, b.fields[j].asked, b.owners(j)); j += 1 }
-    out
+    out.finish()
 }
 
-/// A temporary union for checking a batch of independent logs. Each field has
-/// its own list here, so another log can extend it without copying or sorting.
-pub struct Group { priv log: Log = Log.new() }
+/// What a group has for one field: what its logs asked there, and which of the lists in `Group.owners` they looked at.
+priv struct Part { field: u64, asked: u8, lists: Vec<u32> }
+
+/// A temporary union for checking a batch of independent logs. It has the owners of each list of each log once, and a
+/// field only says which of these lists its looks had. So another log is added by reading each of its lists once, and
+/// fields that have the same lists, as most do, are merged and sorted once.
+pub struct Group { priv parts: Vec<Part> = [], priv owners: Vec<u64> = [], priv ends: Vec<u64> = [] }
 
 pub fn Group.new() -> Group { Group {} }
 
 /// A whole-table fingerprint need not include the representation of a missing
 /// owner. Leave those logs to the individual checks rather than subsume them.
 pub fn Group.add(mut g: Group, more: Log) -> bool {
-    let at: u64 = 0
-    for look in more.fields {
+    // A log numbers its lists as they first come up. Here they go on where those of the logs before it stop.
+    let before = g.ends.len()
+    let k: u64 = 0
+    let r = Reader.open(more.raw)
+    while r.field != NONE {
+        let list = r.list
+        let look = r.take(more.raw)
         if look.asked & EVERYTHING != 0 { return false }
-        while at < g.log.fields.len() && g.log.fields[at].field < look.field { at += 1 }
-        if at == g.log.fields.len() || g.log.fields[at].field != look.field {
-            let list = g.log.lists.len().to_u16()
-            g.log.fields.insert(at, Look { field: look.field, asked: 0, list }) catch { NotFound { .. } => return false }
-            g.log.lists.push([])
+        while k < g.parts.len() && g.parts[k].field < look.field { k += 1 }
+        if k == g.parts.len() || g.parts[k].field != look.field {
+            g.parts.insert(k, Part { field: look.field, asked: 0, lists: [] }) catch { NotFound { .. } => return false }
         }
-        g.log.fields[at].asked |= look.asked
-        let list = g.log.fields[at].list
-        g.log.lists[list].append_copy(more.lists[look.list])
-        at += 1
+        g.parts[k].asked |= look.asked
+        if list != 0 {
+            if before + list > g.ends.len() {
+                more.owners_into(look, mut g.owners)
+                g.ends.push(g.owners.len())
+            }
+            g.parts[k].lists.push((before + list - 1).to_u32())
+        }
+        k += 1
     }
     true
 }
@@ -334,26 +758,53 @@ pub fn Group.add(mut g: Group, more: Log) -> bool {
 /// A saved group must ask each owner once. Several fields often have the
 /// same owners, as in an individual log. Keep only one copy of each list.
 pub fn Group.compact(move g: Group) -> Log {
-    let out = Log { fields: Vec.with_capacity(g.log.fields.len()) }
-    for look in g.log.fields {
-        let keys = std.mem.take(mut g.log.lists[look.list])
-        keys.sort()
-        keys.dedup()
-        if out.needs_list(look.field, look.asked, keys) { out.lists.push(move keys) }
+    let out = Draft {}
+    // Which fields were the first with their lists, and the number that their owners got in `out`.
+    let firsts: Vec<u64> = []
+    let numbers: Vec<u64> = []
+    let keys: Vec<u64> = []
+    for k in 0..g.parts.len() {
+        let list: u64 = 0
+        if !g.parts[k].lists.is_empty() {
+            let found = firsts.len()
+            for j in 0..firsts.len() {
+                if g.parts[firsts[j]].lists == g.parts[k].lists { found = j; break }
+            }
+            if found == firsts.len() {
+                keys.clear()
+                let room: u64 = 0
+                for n in g.parts[k].lists { room += g.ends[n.to_u64()] - (if n == 0 { 0u64 } else { g.ends[n.to_u64() - 1] }) }
+                keys.reserve(room)
+                for n in g.parts[k].lists {
+                    let from = if n == 0 { 0u64 } else { g.ends[n.to_u64() - 1] }
+                    keys.items.copy_from_slice(keys.len(), g.owners.view_of(), from, g.ends[n.to_u64()] - from)
+                }
+                keys.sort()
+                keys.dedup()
+                firsts.push(k)
+                numbers.push(out.keep(keys))
+            }
+            list = numbers[found]
+        }
+        out.look(g.parts[k].field, g.parts[k].asked, list)
     }
-    out
+    out.finish()
 }
 
 /// Group members can ask about different owners of the same table. Mark
 /// where an owner is represented by a fingerprint, even for a saved group.
 pub fn grouped<T: Facts>(x: T, looks: Log) -> Told {
-    let out = Told { grouped: true }
+    let out = Told.open(looks, true)
     out.add(x, looks)
     out
 }
 
 /// Adds what the entries in `x` that `looks` has are now. If there were several in `Looks.add`, they come in the same order here.
-pub fn Told.add<T: Facts>(mut t: Told, x: T, looks: Log) { x.tell(looks, mut t) }
+/// `looks` is the log that this was made for. Every `Facts.tell` starts here.
+pub fn Told.add<T: Facts>(mut t: Told, x: T, looks: Log) {
+    assert looks.raw.len() == t.size
+    x.tell(looks, mut t)
+}
 
 /// Adds something else that a result depends on.
 pub fn Told.push(mut t: Told, more: [u8]) {
@@ -621,37 +1072,47 @@ impl<K: std.Eq + std.Hash + std.Ord + Key + bind.Pack + std.Storable, V: bind.Pa
     }
     fn listen(mut m: Map<K, V>, on: bool) { m.reads.listen(on) }
     fn collect(m: Map<K, V>, mut out: Looks) {
-        let start = out.log.fields.len()
+        let start = out.draft.looks.len()
         m.reads.collect(mut out)
-        if m.consumable && out.log.fields.len() != start { out.log.fields[start].asked |= ORDERED }
+        if m.consumable && out.draft.looks.len() != start { out.draft.looks[start].asked |= ORDERED }
     }
     @inline(always)
     fn tell(m: Map<K, V>, looks: Log, mut out: Told) {
-        let .Some(k) = out.own(looks) else { return }
-        m.tell_field(looks, k, mut out)
+        if out.own() { m.tell_field(looks, mut out) }
     }
 }
 
 /// What `tell` does for a map that the task has looked at. A check asks about few of all the maps there are, so
 /// the part for the others is small enough to go into its caller.
-priv fn Map.tell_field<K: std.Eq + std.Hash + std.Ord + Key + bind.Pack, V: bind.Pack>(m: Map<K, V>, looks: Log, k: u64, mut out: Told) {
-    let asked = looks.fields[k].asked
+priv fn Map.tell_field<K: std.Eq + std.Hash + std.Ord + Key + bind.Pack, V: bind.Pack>(m: Map<K, V>, looks: Log, mut out: Told) {
+    let look = out.reader.take(looks.raw)
+    let asked = look.asked
     if asked & ITS_SIZE != 0 { bind.Pack.pack(m.entries.len(), mut out.values) }
     if asked & EMPTINESS != 0 { bind.Pack.pack(m.entries.is_empty(), mut out.values) }
     if asked & EVERYTHING != 0 { m.tell_everything(mut out.values) }
-    let owners = looks.owners(k)
-    if owners.is_empty() { return }
+    let list = looks.list(look)
+    let at: u64 = 0
+    let owner = NONE
     if !m.prints.places.is_empty() {
-        for owner in owners { m.tell_owner(owner, mut out.values, out.grouped) }
+        while at < list.len() {
+            owner = next_owner(list, mut at, owner)
+            m.tell_owner(owner, mut out.values, out.grouped)
+        }
     } else if m.entries.is_empty() {
         // A missing single key and a group of zero keys both pack as one zero. An empty map
         // with fingerprint slots, above, must still hash the absence of former owners.
-        let bytes = if out.grouped { 2 * owners.len() } else { owners.len() }
-        for _ in 0..bytes { out.values.push(0) }
-    } else if out.grouped {
-        for owner in owners { out.values.push(0); m.pack_owner(owner, mut out.values) }
+        let zeros = if out.grouped { 2 * count_of(list) } else { count_of(list) }
+        while zeros >= 8 {
+            out.values.push_le(0, 8)
+            zeros -= 8
+        }
+        if zeros != 0 { out.values.push_le(0, zeros) }
     } else {
-        for owner in owners { m.pack_owner(owner, mut out.values) }
+        while at < list.len() {
+            owner = next_owner(list, mut at, owner)
+            if out.grouped { out.values.push(0) }
+            m.pack_owner(owner, mut out.values)
+        }
     }
 }
 
