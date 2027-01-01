@@ -1259,11 +1259,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   function goes on to use itself is not left for its caller. What such an instruction writes stays `Undef` for now,
   so a function has the parameters but no result from them. None of them changes the flags, which stay, and each
   writes the general registers in `Insn.written` and no other. So a function whose only instructions without a model
-  are of this kind says which general registers it leaves alone (`kept_scratch`, here with `r0` and `r1`), although
-  `lifted_whole` is false for it: helpers of assembly leave `r0` to `r3` and `ip` to their callers, which would
-  otherwise take what is there after the call for results that the helper does not have, and pass parameters on to
-  it that it never reads. The rows were checked against the text of every instruction in the three groups of
-  encodings, and against Capstone where it lists operands.
+  are of this kind says which registers it leaves alone (`kept_scratch`), although `lifted_whole` is false for it:
+  the general ones that nothing writes, here with `r0` and `r1`, and the vector registers that still have their input
+  at every exit, since what such an instruction writes is gone from the register. Helpers of assembly leave `r0` to
+  `r3`, `ip` and the vectors with their constants to their callers, which would otherwise take what is there after
+  the call for results that the helper does not have, and pass parameters on to it that it never reads. GCC relies
+  on the same for a function of the same file that it does not export. The rows were checked against the text of
+  every instruction in the three groups of encodings, and against Capstone where it lists operands.
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `src/cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
   Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
