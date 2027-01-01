@@ -1228,9 +1228,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
   only when the other ways into it are known, so `Lifter.count_open_reads` decides at the end. The registers that it
   reads without naming them are in `x86.implied_reads`, with the number of bytes: the three of `wrmsr`, the mask of
   `xsave`, all four of `cmpxchg8b`, the count of a repeated instruction. Only what it reads whatever it is used for is
-  there. Where a number in `eax` says what is asked for (`encls`, `enclu`, `getsec`, `pconfig`), that is the number: a
-  register that such an instruction takes for one request only, and that the function has not set, would be a false
-  register parameter on i386. An argument on the stack that nothing else in the function looks at has no variable, so
+  there. Where a number in `eax` says what is asked for (`encls`, `enclu`, `enclv`, `getsec`, `pconfig`), it also
+  reads what the request with that number takes of `rbx`, `rcx` and `rdx` (`x86.request_reads`, from Intel's manual of
+  December 2023, which agrees with `sgxintrin.h` of GCC and with `encls.h` of Linux, and EVERIFYREPORT2 from the
+  one call in Intel's SDK), if the number is a constant there (`Lifter.unnamed_reads`). A register that the request
+  takes and the function has not set then comes from the
+  caller, which on i386 makes a parameter in a register. Where the number is not known, or no request has it, any
+  request can be meant: then the three count that the function has put something into, and those that pass an
+  argument. So an untouched `rbx` is no input of such a function, and on i386 none of the three is. An argument on
+  the stack that nothing else in the function looks at has no variable, so
   loads of it stand for the read, one for each word of what the instruction reads. If such an instruction reads an
   address on the stack, its result can be that address, so what it leads to stays in memory (`Lifter.let_out`).
   Vector registers count with the number of bytes that the instruction takes from each (`x86.vector_read`): every one
@@ -1818,11 +1824,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   function tells it from the many that return nothing, and only a call through a pointer uses what it returns. A
   caller in the file that goes on with the register gets a note. In `unit`, the register is only returned if another
   path puts something there, and is `UNDEFINED` after the store.
-- What an instruction takes that is asked by a number is not counted beyond the number: `rbx`, `rcx` and `rdx` of
-  `encls`, `enclu`, `enclv`, `getsec` and `pconfig`, and what `tdcall` and `seamcall` hand over. Of `vmcall`, `int`
-  with another number than a system's, and `svc`, `hvc` and `smc` without a model, nothing is counted: what they take
-  is up to whoever answers, unless that is a debugger. A function that only passes its parameters on to one of these
-  has none. Nor is an argument on the stack counted where the size of what is read does not show, as for `xrstor`.
+- What an instruction takes that is asked by a number is only counted for `rbx`, `rcx` and `rdx` of `encls`, `enclu`,
+  `enclv`, `getsec` and `pconfig`. What an enclave and its host hand each other in other registers is not, nor what
+  tboot leaves in `esi` and `edi` for the module that ENTERACCS starts, nor what `tdcall` and `seamcall` hand over
+  beyond the number. Other requests that the manual of December 2023 does not have (EREPORT2, EUPDATESVN) count as
+  not known. Of `vmcall`, `int` with another number than a system's, and `svc`, `hvc` and `smc` without a
+  model, nothing is counted: what they take is up to whoever answers, unless that is a debugger. A function that only
+  passes its parameters on to one of these has none. Nor is an argument on the stack counted where the size of what
+  is read does not show, as for `xrstor`. After `encls`, `enclv` and `getsec`, the three registers count as changed
+  whatever the number is, and after `enclu` every register does, although the compiler's own `sgxintrin.h` relies on
+  most requests keeping them.
 - 32-bit ARM: a request to a debugger has no model. Its text does not show the number of the request and what goes with
   it, which only count as read. A request that ends the program looks like any other, so the code seems to go on behind
   it and into the next function, with a note.
