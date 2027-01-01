@@ -1757,7 +1757,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   them, they count as code. `.gcc_except_table` and `.ARM.extab` count as constants of the program.
 - No model for AVX-512, SHA-512, most of MMX, `lahf`, `rcl`/`rcr` by `cl`, `fptan`, `fsincos` and BCD, for `rdsspd`, and
   for what writes to a shadow stack or changes to another one (`wrssq`, `rstorssp`, `saveprevssp`, `setssbsy`,
-  `clrssbsy`). `rdsspq`, `incsspq` and `incsspd` have one, and show as calls of a helper.
+  `clrssbsy`). `rdsspq`, `incsspq` and `incsspd` have one, and show as calls of a helper. Behind one of them, the
+  flags stay as they were if it is for numbers (`x86.keeps_flags`): one that names a vector register, a register of
+  MMX or one for a mask, one of the floating-point unit, `emms` and a prefetch. Those of them that answer in the flags
+  are the exceptions: `vucomish`, `kortestw`, `ktestw`, Key Locker, and `fcomi` where the registers of the unit could
+  not be traced, next to `comiss`, `ptest` and `pcmpistri`, which have a model. Behind any other instruction without
+  a model the flags are gone, unless it came with APX. So they are behind a vector instruction that the decoder has no
+  name for, which shows as `(vector)`. A condition that needs a flag which the processor leaves undefined is unknown
+  as well, as the `jle` behind `sar rax, 2` in `csum_k` of OpenBLAS.
 - Vectors on x86: `_mm_add_sd` and the like look the same as calculating with one `double`, so the upper half that they keep is not
   returned. Neither is one that a load cleared, nor by `_mm_move_epi64` in a function with calls (a `double` saved over a call looks the same), nor one in a function that also stores what it returns. Calls of imports without a
   prototype pass and return the lower half. Also without a note, and also in `unit`, only half is returned if a loop reads the register
