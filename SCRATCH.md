@@ -806,6 +806,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   argument before it. What is left from exchanging two registers or from a calculation looks the same: `__mulsc3` got up to six
   numbers instead of four. So reading only does that for a constant right after the same one, if nothing else in the function
   has that value (`World.passes_copy`), and has a note otherwise.
+- For x86-64 and ARM64 ELF, `decompile` and `signatures` can follow a table of callbacks through registration
+  and a copy into a dispatch frame. The dispatcher has to use both words from the same call. This recovers
+  the tag and payload of jq builtins together, not the source-level names of the fields. A writable table,
+  an incompatible target or a broken link between the writer and the reader gives no such evidence.
 - On 32-bit machines but i386, a function also returns two words if all its callers only return both, up to callers that
   nothing here calls (`World.only_hands_on`). Each return has to have a second word that is there for nothing else
   (`fills_second`): behind a system call, the register can still have an argument.
