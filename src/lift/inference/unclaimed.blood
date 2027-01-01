@@ -1,0 +1,282 @@
+/// Takes results away that nobody asks for and that were there for something else.
+///
+/// Every register holds something when a function returns. As long as others are still to be analyzed, whatever could be
+/// the result counts as one, since one too many does no harm then and one that is missing does. In text to read, `return v1;`
+/// at the end of a function without a result is wrong, too. Once everybody has been looked at, two things tell it from a
+/// result: the code never put it in the register for the return (see `Lifter.leaves`), and no caller needs it.
+namespace lift
+
+/// What reaches the returns of a function in the register for its result.
+@derive(Copy)
+priv struct Remains {
+    /// The function needed one of the values itself, or has a constant other than zero there.
+    is_spent: bool = false
+    /// Another function returned one of them.
+    is_handed: bool = false
+    /// One is zero, which can be there for `return 0;`. Compilers clear registers for other reasons, too.
+    is_zero: bool = false
+    /// A test on the way to the return has settled what one of them is. That can be a `return 0;` as well, which then takes no code.
+    is_settled: bool = false
+    /// Nothing else seems to need one of them, as with a sum that a loop adds up. Or they belong together: the function works with a
+    /// variable that holds several, or makes one of another.
+    is_made: bool = false
+    /// There are several of them.
+    is_mixed: bool = false
+    /// The function does something besides calling another one and leaving what that returned.
+    does_more: bool = false
+}
+
+/// The functions whose results another one needs, those whose results it only returns, and those whose results it ignores.
+priv struct Claims { needed: Vec<u64> = [], returned: Vec<u64> = [], ignored: Vec<u64> = [] }
+
+/// Whether a test that every path to `block` goes through, or the one that leads from there to `next`, lets only one number by as `id`.
+priv fn ir.Func.is_settled_at(f: ir.Func, id: u32, block: u32, next: u32) -> bool {
+    let known = f.known_at(block)
+    if next != ir.NONE && f.blocks[block].end is .Branch { cond, yes, no } && yes != no { known.push((f.resolve(cond), yes == next)) }
+    for (cond, outcome) in known {
+        let n = f.nodes[cond]
+        let holds = outcome
+        if n.op == .LogicalNot { n = f.node(n.a); holds = !holds }
+        if (n.op != .Eq && n.op != .Ne && n.op != .Feq) || (n.op != .Ne) != holds { continue }
+        if f.as_const(n.b).is_some() && f.bare(n.a) == id || f.as_const(n.a).is_some() && f.bare(n.b) == id { return true }
+    }
+    false
+}
+
+/// What is in the register for words at the returns of `f`, or in the one for numbers.
+priv fn remains(f: ir.Func, is_number: bool) -> Remains {
+    let out = Remains {}
+    let needed = f.needed(false, false, false)
+    let reachable = f.reachable()
+    let handed: Vec<u32> = []
+    // Each value with the block that it comes from, and the one where it meets others.
+    let work: Vec<(u32, u32, u32)> = []
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        match f.blocks[b].end {
+            .Return { value, float, .. } => work.push((if is_number { float } else { value }, b.to_u32(), ir.NONE))
+            .Branch { .. } | .Switch { .. } => out.does_more = true
+            _ => ()
+        }
+    }
+    let seen: Set<(u32, u32)> = Set.new()
+    let values: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some((raw, block, next)) {
+        if raw == ir.NONE { continue }
+        let id = f.bare(raw)
+        if !seen.insert((id, block)) { continue }
+        let n = f.nodes[id]
+        if n.op == .Phi {
+            let phi: view ir.Phi = f.phis[n.imm]
+            for i in 0..phi.args.len() { work.push((phi.args[i], f.blocks[phi.block].preds[i], phi.block)) }
+            if needed[id] { out.is_made = true }
+            continue
+        }
+        if n.op == .Select { work.push((n.b, block, next)); work.push((n.c, block, next)); continue }
+        values.insert(id)
+        match n.op {
+            // Constants are shared, so other uses of this one do not say what the register had it for.
+            .Const => if n.imm == 0 { out.is_zero = true } else { out.is_spent = true; out.is_made = true }
+            .Undef => ()
+            _ => if f.is_settled_at(id, block, next) { out.is_settled = true }
+                else if n.op == .Call || n.op == .CallExtra { out.is_handed = true; handed.push(f.resolve(f.calls[n.call_index()].node)) }
+                else if needed[id] { out.is_spent = true } else { out.is_made = true }
+        }
+    }
+    out.is_mixed = values.len() > 1
+    if out.is_mixed && !out.is_made {
+        let parts: Vec<u32> = []
+        for id in values.items_view() { if f.nodes[id].op.is_pure() { parts.append_move(f.operands(id)) } }
+        let known: Set<u32> = Set.new()
+        while (try parts.pop()).ok() is .Some(raw) {
+            let id = f.bare(raw)
+            if !known.insert(id) { continue }
+            if values.contains(id) && !f.nodes[id].is_fixed() { out.is_made = true; break }
+            if f.nodes[id].op.is_pure() { parts.append_move(f.operands(id)) }
+        }
+        // One can also be read from where another one was stored.
+        for b in f.blocks {
+            for s in b.stmts {
+                let .Store { addr, value } = s else { continue }
+                if values.contains(f.bare(value)) && (values.items_view().any { id => f.nodes[id].op == .Load && f.resolve(f.nodes[id].a) == f.resolve(addr) }) { out.is_made = true }
+            }
+        }
+    }
+    if out.does_more || !out.is_handed { return out }
+    // What the last call gets belongs to it.
+    let parts: Set<u32> = Set.new()
+    let pending = handed.clone()
+    while (try pending.pop()).ok() is .Some(id) { if parts.insert(id) { pending.append_move(f.operands(id)) } }
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            match s {
+                .Store => out.does_more = true
+                .Call(id) => if !parts.contains(f.resolve(id)) { out.does_more = true }
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+/// Whether the function at `addr` could do without its result, by what is known without looking at its code.
+priv fn World.may_lack_result(w: World, addr: u64) -> bool {
+    let .Some(last) = w.metadata(addr) else { return false }
+    let s: view abi.Signature = last.signature
+    if s.result == .Void || s.result == .Extended || s.pair || s.real != .Void || s.place != 0 { return false }
+    if last.lifted.leaves.has(if s.result.is_float() { FIRST_NUMBER } else { FIRST_WORD }) { return false }
+    if last.lifted.is_open || last.lifted.returns_past || last.lifted.returns_inside || last.lifted.switches_stack || last.lifted.resumes { return false }
+    if w.declared.contains(addr) || w.aggregates.contains(addr) || w.passing.contains(addr) || w.record_at.contains((addr, std.u64.MAX)) { return false }
+    if w.label(addr) == "main" || (w.library_name(addr) is .Some(name) && w.import_signature(name).is_some()) { return false }
+    w.hears_callers(addr)
+}
+
+/// Whether each function that has the address of the one at `addr` in its code has been analyzed.
+priv fn World.hears_callers(w: World, addr: u64) -> bool {
+    // Without a query, that is all of them.
+    if w.scheduler.subjects.is_empty() { return !w.scheduler.witnesses.contains(addr) }
+    if !finds_mentions(w.image) { return false }
+    let .Some(sites) = w.mentions.get_view(addr) else { return true }
+    sites.all { site => site == OUTSIDE || (w.image.function_at(site) is .Some(f) && w.metadata(f.addr).is_some()) }
+}
+
+/// How sure it is that a function has no result.
+@derive(Copy, Eq)
+priv enum Doubt {
+    /// On different ways, it leaves different things that were there for something else.
+    None
+    /// That only shows once somebody calls it and has no use for its result.
+    Open
+    /// It may well be a result.
+    Likely
+}
+
+/// What the code of the function at `addr` shows about that.
+priv fn World.doubt_about(w: World, addr: u64) -> Doubt {
+    let .Some(last) = w.metadata(addr) else { return .Likely }
+    let (r, is_plain) = w.with_code(last, { f => (remains(f, last.signature.result.is_float()), f.is_plain) })
+    if r.is_spent { return if r.is_mixed && !r.is_zero && !r.is_settled && !r.is_made { .None } else { .Open } }
+    // Code without optimization does something after its last call if it has no result. See `ends_idle`.
+    if r.is_zero || !(r.is_settled || (r.is_handed && r.does_more && !is_plain)) { .Likely } else { .Open }
+}
+
+/// Notes the functions in `open` whose results the values in `work` are made from.
+priv fn World.note_claims(w: World, f: ir.Func, open: Set<u64>, move work: Vec<u32>, mut seen: Vec<bool>, mut out: Vec<u64>) {
+    while (try work.pop()).ok() is .Some(raw) {
+        if raw == ir.NONE { continue }
+        let id = f.resolve(raw)
+        if seen[id] { continue }
+        seen[id] = true
+        let n = f.nodes[id]
+        if n.op != .Call && n.op != .CallExtra { work.append_move(f.operands(id)); continue }
+        if f.calls[n.call_index()].callee is .Direct(at) {
+            let to = w.stands_for(at)
+            if open.contains(to) && !out.contains(to) { out.push(to) }
+        }
+    }
+}
+
+/// What `f` does with the results of the functions in `open`.
+priv fn World.claims_of(w: World, f: ir.Func, open: Set<u64>) -> Claims {
+    let out = Claims {}
+    let seen: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    let reachable = f.reachable()
+    let used: Vec<u32> = []
+    let returned: Vec<u32> = []
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            match s {
+                .Store { addr, value } => { used.push(addr); used.push(value) }
+                .Call(id) => used.append_move(f.operands(f.resolve(id)))
+                _ => ()
+            }
+        }
+        match f.blocks[b].end {
+            .Branch { cond, .. } => used.push(cond)
+            .Switch { value, .. } => used.push(value)
+            .Unknown(target) => used.push(target)
+            .Return { value, float, high, rest } => for id in [value, float, high, rest] { returned.push(id) }
+            _ => ()
+        }
+    }
+    w.note_claims(f, open, move used, mut seen, mut out.needed)
+    w.note_claims(f, open, move returned, mut seen, mut out.returned)
+    for call in f.calls {
+        let .Direct(at) = call.callee else { continue }
+        let to = w.stands_for(at)
+        // That a function calls itself shows nothing about others.
+        if to == f.blocks[0].addr || !open.contains(to) { continue }
+        if !out.needed.contains(to) && !out.returned.contains(to) && !out.ignored.contains(to) { out.ignored.push(to) }
+    }
+    out
+}
+
+/// Returns nothing, and leaves out what was only calculated for that.
+priv fn drop_returned(mut f: ir.Func) {
+    f.recall()
+    for i in 0..f.blocks.len() {
+        if f.blocks[i].end is .Return { .. } { f.blocks[i].end = .Return { value: ir.NONE, float: ir.NONE, high: ir.NONE, rest: ir.NONE } }
+    }
+    f.settle()
+    f.drop_unused_bits([])
+    f.compact()
+}
+
+/// Takes the results away that only remain from something else, for output to read. `World.finish_all` comes before, and nothing is
+/// analyzed again after that: a caller may still show that it needs one.
+pub fn World.drop_remains(mut w: World) needs { std.tasks.Tasks } {
+    if w.mode.is_exact() { return }
+    let open = [addr for addr in w.finished.keys_view() if w.may_lack_result(addr)]
+    let doubts: Map<u64, Doubt> = Map.new()
+    let about: Set<u64> = Set.new()
+    let i: u64 = 0
+    for doubt in move std.tasks.par_map_dynamic(open.view_of(), 16, { addr => w.doubt_about(addr) }) {
+        if doubt != .Likely { doubts.insert(open[i], doubt); about.insert(open[i]) }
+        i += 1
+    }
+    if about.is_empty() { return }
+    let callers = [addr for addr in w.finished.keys_view() if w.metadata(addr) is .Some(last) && last.lifted.callees.any({ to => about.contains(w.stands_for(to)) })]
+    let handed: Map<u64, Vec<u64>> = Map.new()
+    let ignored: Vec<u64> = []
+    i = 0
+    for claim in move std.tasks.par_map_dynamic(callers.view_of(), 16, { addr => match w.metadata(addr) {
+        .Some(last) => w.with_code(last, { f => w.claims_of(f, about) })
+        .None => Claims {}
+    } }) {
+        for to in claim.needed { let _ = about.remove(to) }
+        handed.insert(callers[i], claim.returned)
+        ignored.append_move(claim.ignored)
+        i += 1
+    }
+    // Whoever has no result ignores what it hands on.
+    let found: Set<u64> = Set.new()
+    for addr in open { if doubts.get_cloned(addr) == .Some(.None) { ignored.push(addr) } }
+    while (try ignored.pop()).ok() is .Some(addr) {
+        if !about.contains(addr) || !found.insert(addr) { continue }
+        if handed.get_view(addr) is .Some(list) { ignored.append_copy(list) }
+    }
+    // One that keeps its result makes what it returns a result, too.
+    let kept = [from for from in callers if !found.contains(from)]
+    while (try kept.pop()).ok() is .Some(from) {
+        if handed.get_view(from) is .Some(list) { for to in list { if found.remove(to) { kept.push(to) } } }
+    }
+    let gone = [addr for addr in open if found.contains(addr)]
+    w.materialize_many(gone.view_of())
+    for addr in gone {
+        let .Some(told) = w.found.get_view(addr) else { continue }
+        let s = told.to_owned()
+        s.result = .Void
+        s.first_only_returned = false
+        w.finished.amend(addr, { mut done =>
+            done.signature.result = .Void
+            done.signature.first_only_returned = false
+            drop_returned(mut done.lifted.f)
+            done.lifted.ends_empty = true
+            done.hands_on = handed_results(done.lifted.f)
+        })
+        w.found.insert(addr, move s)
+        w.unclaimed.insert(addr)
+    }
+}
