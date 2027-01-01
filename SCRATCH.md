@@ -251,6 +251,17 @@ the lists one short number for each look that says which list it means and how m
 index stores exactly these bytes, so unpacking a list is one copy and one pass over its form, a check builds
 nothing from it, and a group or a window of roots copies its list back as it came. Only bytes that are a list as
 `watch` writes one unpack at all (`sound`), so no reader checks its form again.
+A list can be sound and still not be about this image: it names a page or a symbol that the image does not have. The
+image gives such an owner no answer and counts it (`Image.strays`). A run that has counted one keeps nothing of what
+it made, and the index is removed and built again, as for a row that does not read. A list that the run made itself
+never names such an owner. The image only counts after it was told that lists may be saved
+(`Image.expect_saved_lists`), which a run with an index does before it reads one. Until then such an owner stops the
+program.
+What the image says about a page of the file and about a function is the same for a whole run. It is packed once,
+when the watching starts (`Image.prepare`), and a check copies it. So nothing may change the bytes or a function of
+the image between that and the last check; what renames a function for the output puts the name back first. A run
+in which a function came or went in between stops. One that changed where it is would go unnoticed, as a changed
+byte of the file always did.
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
 undo. Results still take effect in order. An unchanged survey or an already registered edge need not be
@@ -1516,9 +1527,25 @@ proves correct behavior. For timing and peak memory, run one input per process.
   memory twice can be a bug that has to show. `src/emit/variables/forward` replaces loads from the own stack by a
   number or a parameter that was stored there. None of this applies to `unit` (`Func.keeps_order`).
 - Readable output (`decompile`, `fragments`) may guess where `unit` may not: `src/emit/statements/loops` moves the test of a turned
-  loop back to its start and counts what walks along an array, `src/lift/inference/endings` finds results that are only left
+  loop back to its start and counts what walks along an array, or counts the rounds next to a pointer that the loop keeps
+  (`count_first`: only if that test can go to the top, never from an end that the loop computes, and with a count as wide as an
+  address only if the loop reads or writes through the pointer), `src/lift/inference/endings` finds results that are only left
   over, `src/emit/types/arguments` finds parameters that are only an `int` or a `bool`, and `src/emit/variables/objects` splits the stack
   into variables. All of this is off if `World.is_exact`.
+- A pointer is declared by all the loads and stores of its variable together (`element_of` in `src/emit/types/types`), and a phi
+  shares its variable with what flows into it (`Plan.share_variables`). A compiler that reads several numbers of an array
+  at a time often moves the register of the parameter itself along. So what a function was given, with all that shares
+  its variable by then, stays apart from a pointer that has gone on from it where the first has elements of one size by
+  its own accesses, of more than a byte, and the second takes several of them at a time (`loses_element`): one variable
+  for both is a pointer to bytes, in the signature as well, and whether the two were apart used to depend on whether the
+  loop still needed the parameter for its test. Gone on means that the pointer can be a sum that counts from either of
+  the two, looking through every phi and `?:` (`walks_on`), at no more than 64 values. The sum adds a constant, also
+  one below 0, or an index: a step that has a variable of its own (`p += stride`, `p -= stride`) is not seen, nor is
+  a start that is itself a sum with a variable of its own (`q = p + n; p = q + 16`), and such a pointer shares the
+  variable as before. Two addresses that only meet stay one variable: CPython counts the uses of an object up in
+  4 bytes through the parameter and down in 8 through whatever the function ends up with. So do anything narrower in
+  the loop, bytes in front of it, no access at the start or by an index, and two sizes on either side, as the fields of
+  a record have. `spread_word` in `tests/fixtures/calls.c` is the case, in ARM64 code whose loop counts its rounds.
 - Readable output leaves out casts that C makes unnecessary. Arithmetic below `int` keeps the bits above
   its type until a store, a comparison or a wider use cuts them (`Expr.over`), and an argument is not cast to the type
   that the declaration of the callee or of a helper converts it to. `ir.Func.reuse_wide` makes the low bits of a sum a
@@ -2095,8 +2122,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   It reads what every call passes, and of each study's report what the scheduler and `World.apply` take: the
   brief of the function, its notes and its direct calls. Applying those to the world is repeated in every run.
   A check still reads every owner of its list, and a list that several looks share once for each of them. It
-  asks the image about every function that the list names and packs the answer again, and it hashes all the
-  answers. The schedule of a project is packed and compressed in every run to see whether it has changed.
+  looks for the function of every address that the list names and copies what the image says about it, packs the
+  name of every symbol and the start of a following function again, and hashes all the answers. The image hashes
+  every page of the file at the start of every run. The schedule of a project is packed and compressed in every
+  run to see whether it has changed.
   A forward refresh still opens the three answer sections. On a miss it can need a whole component
   history, even for a local edit. Changed record or width
   contributions can require rejoining the observations. Numeric and extent propagation can still span
