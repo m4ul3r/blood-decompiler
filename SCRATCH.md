@@ -809,6 +809,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   argument before it. What is left from exchanging two registers or from a calculation looks the same: `__mulsc3` got up to six
   numbers instead of four. So reading only does that for a constant right after the same one, if nothing else in the function
   has that value (`World.passes_copy`), and has a note otherwise.
+- For x86-64 and ARM64 ELF, `decompile` and `signatures` can follow a table of callbacks through registration
+  and a copy into a dispatch frame. The dispatcher has to use both words from the same call. This recovers
+  the tag and payload of jq builtins together, not the source-level names of the fields. A writable table,
+  an incompatible target or a broken link between the writer and the reader gives no such evidence.
 - On 32-bit machines but i386, a function also returns two words if all its callers only return both, up to callers that
   nothing here calls (`World.only_hands_on`). Each return has to have a second word that is there for nothing else
   (`fills_second`): behind a system call, the register can still have an argument.
@@ -1589,6 +1593,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   it on. Words do not have that yet, so `static int f()` behind `int g() { return f(); }` can still end up without a result.
   The code can also contradict itself: no function returns a `float` on one path and a `double` on another. Only widths
   that it shows itself count for that (`Candidate.is_mixed`). The result of an unknown function is as wide as the others.
+- A check of the stack protector settles it for some of these. Compilers take `rax` or `x0` for it once nothing needs that
+  any more, so if they take others right before a return, the register has the result (`Lifter.spared_results`). In
+  21 programs and libraries of Ubuntu for x86-64 and ARM64, no function without a result did that on a way to `ret`, compared with
+  their debug information. Before a jump to another function some do, as the address can be in the register. What a
+  call left there is then also the result of that call (`World.note_spared`). The check does not show how wide a result is or
+  whether there is a second word, and on ARM64 only GCC's form (`subs`, then a cleared register) says something, since
+  Clang compares in `x8` and `x9`. i386 was not measured and is left alone. It says nothing about others that call the same
+  function: `void drop() { pass(); x = 9; }` and `int drop() { int n = pass(); x = 9; return n; }` are the same code. If only
+  such a check shows the result of `pass` and nothing in the file can call `drop`, that one returns nothing
+  (`World.ignores_guarded_result`). Any reference to it from code or data that the analysis does not see keeps the result.
 - Whoever uses a word also uses what others returned for it, so that goes down the chain (`World.pass_use`), up to a
   function that has made a number itself. It does not settle that a function has a word: on ARM, what a call leaves in
   `r0` is also where the next one finds its first argument (`World.shown_words`).
@@ -1657,7 +1671,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `src/lift/inference/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
-  caller that nobody knows.
+  caller that nobody knows. The zero displacement of a long x86-64 alignment nop does not.
+- On x86-64, a caller that only prepares registers and jumps on does not show that a result is unwanted unless its own
+  callers are all known, through any number of such jumps (`World.is_relayed_away`). This includes a callback selected
+  by a conditional move, as in `fold_either`. A separate call, memory access or another way out can still hide a result.
+- A named x86-64 function can end with another one whose other callers all ignore the result. If it also has a way out
+  that only leaves a word it has tested, up to four small callers of the other function are looked at, and the result
+  goes if none of them uses it or hands it on to somebody unknown (`World.ask_about_forwarded`).
 - A query by name analyzes the function with all that it leads to, as `unit` does, its callers (`World.find_callers`),
   and what else those call, but not what that leads to in turn: from a few callers, this is most of a large program. So
   the types that a caller has from further away are missing in the answer, and `decompile FILE` can show more. It can
@@ -1805,6 +1825,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 
 ## Known gaps
 
+- On ARM64, a function that leaves its first argument in `x0` and has no check of the stack protector shows nothing at the
+  return, and a caller that goes on with `x0` only shows that the register was kept. GCC knows which registers a local function
+  leaves alone, so that is no proof of a result. `rm_escape` of mawk returns its argument like that and is shown as `void`.
 - A number that a call left still counts as an argument of the next one if only some of the ways there put a word in place:
   `int e(int a) { if (gi) d(); int r = ei(a); gi = 2; return r; }` is a `double` for x86-64 with `-O2` if `d` returns one.
 - Files without section headers: a static program has no dynamic table, so its stubs for functions that it picks when it
