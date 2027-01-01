@@ -23,9 +23,11 @@ target/bloodcomp unit FILE [NAME...]         # C translation unit, without debug
 target/bloodcomp ir FILE NAME...             # the form in between, for debugging
 ```
 
-`package.blood` names the version of Blood. If it is missing, `blood toolchain install VERSION` gets it. Blood keeps a database
-of 1 to 2 GB for each checkout in `~/.cache/blood` and does not delete it with the checkout. `BLOOD_CACHE_DIR` moves all of
-them, and `BLOOD_DB` one of them; both have to be outside of the checkout.
+`package.blood` names the version of Blood. If it is missing, `blood toolchain install VERSION` gets it. An installed Blood can
+refuse a checkout that names an older version, as 0.0.29 does. `BLOOD_TOOLCHAIN=VERSION` builds an earlier commit all the same.
+
+Blood keeps a database of 1 to 2 GB for each checkout in `~/.cache/blood` and does not delete it with the checkout.
+`BLOOD_CACHE_DIR` moves all of them, and `BLOOD_DB` one of them; both have to be outside of the checkout.
 
 ## Saved projects
 
