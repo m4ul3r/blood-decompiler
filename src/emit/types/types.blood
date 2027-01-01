@@ -369,9 +369,17 @@ priv fn Inference.vote(mut inf: Inference, plan: Plan, id: u32, is_signed: bool)
     if inf.at(plan, id) is .Some(v) { if is_signed { inf.evidence[v].signed += 1 } else { inf.evidence[v].unsigned += 1 } }
 }
 
-priv fn Inference.access(mut inf: Inference, f: ir.Func, plan: Plan, alike: Alike, moving: Vec<bool>, addr: u32, bits: u8, value: u32, sort: Sort) {
+/// Where an access at `addr` counts from, if that is a value with a variable and no index.
+priv fn counted_from(f: ir.Func, plan: Plan, addr: u32) -> Option<Place> {
     let place = split_address(f, plan, addr)
-    if place.base == ir.NONE || plan.roles[place.base] == .Index { return }
+    if place.base == ir.NONE || !plan.is_named(place.base) || plan.roles[place.base] == .Index { .None } else { .Some(place) }
+}
+
+/// The bytes between two elements that an access at `p` is indexed by, or 0 without an index.
+priv fn Place.step(p: Place) -> u64 { if p.index == ir.NONE { 0 } else { p.scale } }
+
+priv fn Inference.access(mut inf: Inference, f: ir.Func, plan: Plan, alike: Alike, moving: Vec<bool>, addr: u32, bits: u8, value: u32, sort: Sort) {
+    let .Some(place) = counted_from(f, plan, addr) else { return }
     if inf.at(plan, place.base) is .Some(v) {
         // A load that feeds the same base when a loop goes around is a link.
         let recursive = false
@@ -380,7 +388,7 @@ priv fn Inference.access(mut inf: Inference, f: ir.Func, plan: Plan, alike: Alik
             for arg in f.phis[base.imm].args { if f.resolve(arg) == value { recursive = true } }
         }
         let is_link = alike.parents.len() > 0 && bits == f.word && place.index == ir.NONE && alike.root(value) == alike.root(place.base)
-        inf.evidence[v].accesses.push(Access { bits, sort, value, offset: place.offset, scale: if place.index == ir.NONE { 0 } else { place.scale }, recursive, is_link, moves: moving.len() > 0 && moving[place.base] })
+        inf.evidence[v].accesses.push(Access { bits, sort, value, offset: place.offset, scale: place.step(), recursive, is_link, moves: moving.len() > 0 && moving[place.base] })
     }
 }
 
@@ -464,17 +472,35 @@ priv fn is_used_as_text(f: ir.Func, plan: Plan, texts: Set<(u32, u32)>, users: V
     bytes
 }
 
+/// What some accesses say about elements of one size in an array, so that two sets of them can be put together:
+/// whether there is `any`, the width of the first one, whether all have that width and lie a whole number of elements
+/// from the start, in steps of one element if indexed, and whether one of them is at the start or indexed.
+@derive(Copy)
+priv struct Elements { any: bool, bits: u8, fits: bool, is_anchored: bool }
+
+priv const NO_ELEMENTS: Elements = Elements { any: false, bits: 0, fits: true, is_anchored: false }
+
+/// With one more access of `bits` at `offset`, indexed in steps of `step` bytes, or of 0 without an index.
+priv fn Elements.with(e: Elements, bits: u8, offset: i64, step: u64) -> Elements {
+    let bytes = bits.to_i64() / 8
+    let fits = bits >= 8 && bits != 80 && offset % bytes == 0 && (step == 0 || step == bytes.to_u64())
+    e.and(Elements { any: true, bits, fits, is_anchored: offset == 0 || step != 0 })
+}
+
+priv fn Elements.and(e: Elements, other: Elements) -> Elements {
+    if !e.any { return other }
+    if !other.any { return e }
+    Elements { any: true, bits: e.bits, fits: e.fits && other.fits && e.bits == other.bits, is_anchored: e.is_anchored || other.is_anchored }
+}
+
+/// Only fields at fixed offsets are more likely a structure than an array.
+priv fn Elements.agree(e: Elements) -> bool { e.any && e.fits && e.is_anchored }
+
 /// Whether these `accesses` can all be to elements of one size in an array.
 priv fn agree_on_element(accesses: Vec<Access>) -> bool {
-    if accesses.is_empty() || accesses[0].bits < 8 || accesses[0].bits == 80 { return false }
-    let bytes = accesses[0].bits.to_i64() / 8
-    let is_anchored = false
-    for a in accesses {
-        if a.bits != accesses[0].bits || a.offset % bytes != 0 || (a.scale != 0 && a.scale != bytes.to_u64()) { return false }
-        if a.offset == 0 || a.scale != 0 { is_anchored = true }
-    }
-    // Only fields at fixed offsets: more likely a structure than an array.
-    is_anchored
+    let all = NO_ELEMENTS
+    for a in accesses { all = all.with(a.bits, a.offset, a.scale) }
+    all.agree()
 }
 
 /// What a pointer with these accesses points to: one element type if they all agree, or else bytes.
@@ -487,6 +513,94 @@ priv fn element_of(accesses: Vec<Access>) -> (Sort, u8) {
     }
     if sort == .Pair { return (.Void, 0) }
     (if sort == .Void { .Int } else { sort }, accesses[0].bits)
+}
+
+/// What the loads and stores through the values of each of these `groups` say about elements, before the groups
+/// become the variables of `plan`. These are the accesses that `infer_types` counts for a variable, and those of the
+/// devices of a microcontroller, which it leaves out.
+priv fn elements_of(f: ir.Func, plan: Plan, groups: Vec<Vec<u32>>) -> Vec<Elements> {
+    let by: Map<u32, Elements> = Map.new()
+    for i in 0..plan.live.len() {
+        let id = i.to_u32()
+        if !plan.live[i] || f.resolve(id) != id { continue }
+        let n = f.nodes[i]
+        if n.op == .Load { note_elements(f, plan, n.a, n.bits, mut by) }
+        if n.op == .Call && f.calls[n.imm].atomic_bits != 0 { note_elements(f, plan, f.calls[n.imm].args[0], f.calls[n.imm].atomic_bits, mut by) }
+    }
+    for b in f.blocks { for s in b.stmts { if s is .Store { addr, value } { note_elements(f, plan, addr, f.node(value).bits, mut by) } } }
+    let out: Vec<Elements> = []
+    for g in groups {
+        let all = NO_ELEMENTS
+        for id in g { all = all.and(by.get_cloned(id) ?? NO_ELEMENTS) }
+        out.push(all)
+    }
+    out
+}
+
+priv fn note_elements(f: ir.Func, plan: Plan, addr: u32, bits: u8, mut by: Map<u32, Elements>) {
+    let .Some(place) = counted_from(f, plan, addr) else { return }
+    by.insert(place.base, (by.get_cloned(place.base) ?? NO_ELEMENTS).with(bits, place.offset, place.step()))
+}
+
+/// Group `from` becomes a part of group `into`.
+priv fn join_elements(mut elements: Vec<Elements>, into: u32, from: u32) { elements[into] = elements[into].and(elements[from]) }
+
+/// Whether one variable for the groups `a` and `b` would leave only bytes where one of them is `given` to the
+/// function and points to elements of one size by its own accesses, and the other is a pointer that has gone on
+/// from there and takes several of them at a time: the vectors of a loop over `int *p`, next to `p[i]`. The type of
+/// a parameter is what its callers read. It must not depend on whether the loop happens to need the parameter again.
+priv fn loses_element(f: ir.Func, plan: Plan, elements: Vec<Elements>, given: Vec<bool>, groups: Vec<Vec<u32>>, a: u32, b: u32) -> bool {
+    if given[a] && takes_several(elements[b], elements[a]) && walks_on(f, plan, groups[b], b, a) { return true }
+    given[b] && takes_several(elements[a], elements[b]) && walks_on(f, plan, groups[a], a, b)
+}
+
+/// Whether `wide` are elements of one size that holds several of those of `own`, which are more than a byte. For
+/// bytes, one variable says the same as two. Widths that differ among themselves on either side are the fields of a
+/// record rather than an array.
+priv fn takes_several(wide: Elements, own: Elements) -> bool { own.agree() && wide.agree() && own.bits > 8 && wide.bits > own.bits }
+
+/// How many values `walks_on` and `comes_from` look at. The pointer of a loop is a handful of phis. A function with
+/// thousands of joins would have all of them looked at again for each.
+priv const FAR: u64 = 64
+
+/// Whether one of these `members` of the group `wide` can be a sum that counts from a value of `wide` or of `own`.
+/// Groups are still being joined, so a phi or `?:` stands for all that it can be here, whatever group that is in.
+/// Two addresses that only meet are something else: CPython counts the uses of an object up in 4 bytes through the
+/// parameter and down in 8 through whatever the function ends up with. The sum adds a constant, also one below 0,
+/// or an index (`base_inside`). Not seen: a step with a variable of its own, and a start that is a sum with one.
+priv fn walks_on(f: ir.Func, plan: Plan, members: Vec<u32>, wide: u32, own: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = []
+    for start in members {
+        work.push(start)
+        while (try work.pop()).ok() is .Some(id) {
+            // What comes from the other side is where the pointer started.
+            if id == ir.NONE || plan.variable[id] == own || !seen.insert(id) { continue }
+            if seen.len() > FAR { return false }
+            if f.nodes[id].op == .Add && comes_from(f, plan, base_inside(f, plan, id), wide, own) { return true }
+            for x in choices(f, id) { work.push(x) }
+        }
+    }
+    false
+}
+
+/// Whether `id` can be a value of the group `wide` or `own`.
+priv fn comes_from(f: ir.Func, plan: Plan, id: u32, wide: u32, own: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [id]
+    while (try work.pop()).ok() is .Some(x) {
+        if x == ir.NONE || !seen.insert(x) { continue }
+        if plan.variable[x] == wide || plan.variable[x] == own { return true }
+        if seen.len() > FAR { return false }
+        for y in choices(f, x) { work.push(y) }
+    }
+    false
+}
+
+/// What a phi or a `?:` can be.
+priv fn choices(f: ir.Func, id: u32) -> Vec<u32> {
+    let n = f.nodes[id]
+    if n.op == .Phi { f.operands(id) } else if n.op == .Select { [f.resolve(n.b), f.resolve(n.c)] } else { [] }
 }
 
 /// An unoptimized copy can be kept in a local. Only a slot with one
