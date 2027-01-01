@@ -66,3 +66,10 @@ int largest(int *p, int n) { int most = 0; for (int i = 0; i < (n & 7); i++) { i
 int was_there(int *p, int n) { int k = 3; for (int i = 0; i < (n & 7); i++) { if (mix(p[i], i) % 3 == 0) k = 9; touch(p + 8 + i, k); } return k; }
 //@ i32 unless_odd i32* i32
 int unless_odd(int *p, int n) { int last = n; for (int i = 0; i < (n & 7); i++) { int r = mix(p[i], last); last = r & 1 ? last : r + i; } return last; }
+// Without a round, these return what they were given, and not what the last round starts with.
+//@ i32 mixed_or_same i32* i32
+int mixed_or_same(int *p, int n) { int s = 0, i = n & 7; if (i <= 0) return n; do { i--; s ^= i; p[i + 1] += s; } while (i != 0); return s; }
+//@ u32 summed_or_same i32* i32
+unsigned summed_or_same(int *p, int n) { int s = 0, l = n & 7; unsigned char i = 0; if (l <= 0) return n; do { s ^= i; s += p[i]; i++; } while (i < l); p[2] = s; return s; }
+//@ i32 summed_or_number i32* i32
+int summed_or_number(int *p, int n) { int s = 0, i = n & 7; if (i == 0) return 99; do { s = mix(s, p[--i]); } while (i != 0); return s; }
