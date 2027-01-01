@@ -1,0 +1,153 @@
+/// The MC68000's CCR and status register share their low five bits. The inactive stack
+/// pointer is USP in supervisor mode and SSP in user mode. Entering user mode swaps them.
+namespace lift
+
+priv fn m68k_supervisor(mut l: Lifter, addr: u64) {
+    let sr = l.read(M68K_SR)
+    let bit = l.f.constant(32, 0x2000)
+    let supervisor = l.f.bin(.And, 32, sr, bit)
+    let zero = l.f.constant(32, 0)
+    let user = l.f.bin(.Eq, 1, supervisor, zero)
+    l.m68k_raise_if(user, 8, addr)
+}
+
+priv fn m68k_status(mut l: Lifter, full: bool) -> u32 {
+    let value = l.f.constant(32, 0)
+    if full {
+        let sr = l.read(M68K_SR)
+        let upper = l.f.constant(32, 0xa700)
+        value = l.f.bin(.And, 32, sr, upper)
+    }
+    for k in 0..5u32 {
+        let bit = l.m68k_flag(M68K_C - k)
+        value = l.f.insert(value, bit, k.to_u64())
+    }
+    l.f.trunc(if full { 16 } else { 8 }, value)
+}
+
+priv fn m68k_set_status(mut l: Lifter, value: u32, full: bool) {
+    let wide = l.f.zext(32, value)
+    for k in 0..5u32 {
+        let shift = l.f.constant(32, k.to_u64())
+        let moved = l.f.bin(.Shr, 32, wide, shift)
+        let bit = l.f.trunc(1, moved)
+        l.m68k_set(M68K_C - k, bit)
+    }
+    if !full { return }
+    // A successful write of the full SR always starts in supervisor mode.
+    let mask = l.f.constant(32, 0x2000)
+    let s = l.f.bin(.And, 32, wide, mask)
+    let stays = l.f.bin(.Eq, 1, s, mask)
+    let sp = l.read(M68K_SP)
+    let other = l.read(M68K_OTHER_SP)
+    let current = l.f.select(stays, sp, other)
+    let inactive = l.f.select(stays, other, sp)
+    l.write(M68K_SP, current)
+    l.write(M68K_OTHER_SP, inactive)
+    let upper = l.f.constant(32, 0xa700)
+    l.write(M68K_SR, l.f.bin(.And, 32, wide, upper))
+}
+
+priv fn m68k_status_op(mut l: Lifter, i: m68k.Insn) {
+    if i.first == .Usp || i.second == .Usp {
+        m68k_supervisor(mut l, i.addr)
+        if i.first == .Usp {
+            let value = l.read(M68K_OTHER_SP)
+            let place = l.m68k_place(i.second, 32)
+            l.m68k_put(place, 32, value)
+        } else {
+            let value = l.m68k_read(i.first, 32)
+            l.write(M68K_OTHER_SP, value)
+        }
+        return
+    }
+    if i.first == .Sr {
+        // Reading SR is unprivileged on the original 68000 (not the 68010).
+        let value = m68k_status(mut l, true)
+        let place = l.m68k_place(i.second, 16)
+        l.m68k_put(place, 16, value)
+        return
+    }
+    let full = i.second == .Sr
+    if full { m68k_supervisor(mut l, i.addr) }
+    let bits = i.size * 8
+    let value = l.m68k_read(i.first, bits)
+    if i.op != .Move {
+        let old = m68k_status(mut l, full)
+        let op: ir.Op = match i.op { .Andi => .And, .Eori => .Xor, _ => .Or }
+        value = l.f.bin(op, bits, old, value)
+    }
+    m68k_set_status(mut l, value, full)
+}
+
+/// DBcc decrements only when the condition fails. The test for -1 after decrement
+/// is the test for zero before it; neither operation modifies the flags.
+priv fn m68k_branch(mut l: Lifter, i: m68k.Insn) -> u32 {
+    if i.op is .Bcc(cc) { return l.m68k_condition(cc) }
+    let .Dbcc(cc) = i.op else { assert false; return ir.NONE }
+    let take = l.f.negate(l.m68k_condition(cc))
+    let place = l.m68k_place(i.first, 16)
+    let old = l.m68k_get(place, 16)
+    let one = l.f.constant(16, 1)
+    let dec = l.f.bin(.Sub, 16, old, one)
+    let after = l.f.select(take, dec, old)
+    l.m68k_put(place, 16, after)
+    let more = l.f.bin(.Ne, 1, old, l.f.constant(16, 0))
+    l.f.bin(.LogicalAnd, 1, take, more)
+}
+
+/// RTS pops a long PC. RTR and RTE first pop a word, restoring CCR or the full SR
+/// respectively. Read both words of the frame before a possible supervisor stack switch.
+priv fn m68k_return_pc(mut l: Lifter, i: m68k.Insn) -> u32 {
+    if i.op == .Rte { m68k_supervisor(mut l, i.addr) }
+    let sr = if i.op == .Rts { ir.NONE } else { l.m68k_read(.Postinc(7), 16) }
+    let pc = l.m68k_read(.Postinc(7), 32)
+    if sr != ir.NONE { m68k_set_status(mut l, sr, i.op == .Rte) }
+    pc
+}
+
+/// Instructions with an exceptional path keep the guard in the graph. A terminal exception
+/// or stopped processor has no ordinary successor in the recovered function.
+priv fn m68k_special(mut l: Lifter, i: m68k.Insn) -> bool {
+    if i.first is .Sr | .Usp || i.second is .Sr | .Ccr | .Usp { m68k_status_op(mut l, i); return true }
+    match i.op {
+        .Nop | .Dbcc(0) => ()
+        .Scc(cc) => {
+            let condition = l.m68k_condition(cc)
+            let value = l.f.sext(8, condition)
+            let place = l.m68k_place(i.first, 8)
+            if !(i.first is .Data(_)) { let _ = l.m68k_get(place, 8) }
+            l.m68k_put(place, 8, value)
+        }
+        .Chk => {
+            let bound = l.m68k_read(i.first, 16)
+            let n = l.m68k_read(i.second, 16)
+            let negative = l.f.bin(.Slt, 1, n, l.f.constant(16, 0))
+            let over = l.f.bin(.Slt, 1, bound, n)
+            let outside = l.f.bin(.LogicalOr, 1, negative, over)
+            l.m68k_raise_if(outside, 6, i.addr)
+            for flag in M68K_N..=M68K_C { l.write(flag, l.f.undef(32)) }
+        }
+        .Trapv => {
+            let v = l.m68k_flag(M68K_V)
+            l.m68k_raise_if(v, 7, i.addr)
+        }
+        .Trap | .Illegal => {
+            let vector = if i.first is .Imm(n) { 32 + n.to_u64() } else { 4 }
+            let yes = l.f.constant(1, 1)
+            l.m68k_raise_if(yes, vector, i.addr)
+        }
+        .Reset => {
+            m68k_supervisor(mut l, i.addr)
+            let _ = l.typed_helper("m68k_reset_devices", [], 32)
+        }
+        .Stop => {
+            m68k_supervisor(mut l, i.addr)
+            let sr = l.m68k_read(i.first, 16)
+            m68k_set_status(mut l, sr, true)
+            let _ = l.typed_helper("m68k_stop", [sr], 32)
+        }
+        _ => return false
+    }
+    true
+}

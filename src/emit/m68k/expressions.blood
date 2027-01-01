@@ -1,0 +1,160 @@
+/// The operands are already evaluated, unsigned and confined to their IR widths. Keep that
+/// invariant even within a larger expression: a carry test must see the wrapped sum.
+namespace emit
+
+priv const M68K_C_MATH: str = """
+/* Flip the sign bit, then subtract its weight. All arithmetic is unsigned. */
+M68K_MATH uint64_t m68k_sext(uintmax_t x, unsigned bits) {
+    uintmax_t sign = (uintmax_t)1 << (bits - 1);
+    return (x ^ sign) - sign;
+}
+
+/* The instruction handles a zero divisor on its exception path. */
+M68K_MATH uint64_t m68k_divisor(uint64_t x) {
+    if (x == 0) { abort(); }
+    return x;
+}
+
+/* Divide magnitudes so even the most negative dividend divided by -1 is defined. */
+M68K_MATH uintmax_t m68k_magnitude(uintmax_t x, unsigned bits) {
+    uintmax_t sign = (uintmax_t)1 << (bits - 1);
+    return (x & sign) ? (sign << 1) - x : x;
+}
+
+M68K_MATH uint64_t m68k_sdiv(uintmax_t a, uintmax_t b, unsigned bits) {
+    uintmax_t q = m68k_magnitude(a, bits) / m68k_divisor(m68k_magnitude(b, bits));
+    return ((a ^ b) >> (bits - 1)) ? -q : q;
+}
+
+M68K_MATH uint64_t m68k_srem(uintmax_t a, uintmax_t b, unsigned bits) {
+    uintmax_t r = m68k_magnitude(a, bits) % m68k_divisor(m68k_magnitude(b, bits));
+    return (a >> (bits - 1)) ? -r : r;
+}
+
+/* Narrower results are cut to width at the use site. */
+M68K_MATH uint64_t m68k_shl(uintmax_t x, uint64_t count) {
+    return count < 64 ? x << count : 0;
+}
+
+M68K_MATH uint64_t m68k_shr(uintmax_t x, uint64_t count) {
+    return count < 64 ? x >> count : 0;
+}
+
+M68K_MATH uint64_t m68k_sar(uintmax_t x, uint64_t count, unsigned bits) {
+    uintmax_t sign = (uintmax_t)1 << (bits - 1);
+    if (count >= bits) { count = bits - 1; }
+    return ((x ^ sign) >> count) - (sign >> count);
+}
+
+M68K_MATH uint64_t m68k_rol(uintmax_t x, uint64_t count, unsigned bits) {
+    count %= bits;
+    return count == 0 ? x : (x << count) | (x >> (bits - count));
+}
+
+M68K_MATH uint64_t m68k_ror(uintmax_t x, uint64_t count, unsigned bits) {
+    count %= bits;
+    return count == 0 ? x : (x >> count) | (x << (bits - count));
+}
+
+"""
+
+priv fn m68k_literal(value: u64) -> str {
+    if value <= 32 { "${value}u" } else { "0x${elf.hex(value)}u" }
+}
+
+/// A cast to bool would test for nonzero rather than take the low bit.
+priv fn m68k_modulo(bits: u8, term: str) -> str {
+    if bits == 1 { "($term & 1u)" } else { "((uint${bits}_t)$term)" }
+}
+
+priv fn m68k_insert(f: ir.Func, n: ir.Node, a: str, b: str) -> Option<str> {
+    let part = f.node(n.b).bits
+    if part > n.bits || n.imm > (n.bits - part).to_u64() { return .None }
+    let keep = ir.mask(n.bits) & ~(ir.mask(part) << n.imm)
+    if f.is_const(n.b, 0) { return .Some("($a & 0x${elf.hex(keep)}u)") }
+    if n.imm == 0 { return .Some("(($a & 0x${elf.hex(keep)}u) | $b)") }
+    .Some("(($a & 0x${elf.hex(keep)}u) | ((uintmax_t)$b << ${n.imm}))")
+}
+
+/// Bias both operands to turn signed order into unsigned order. Tests of N usually
+/// compare with zero, or with -1 after the comparison has been inverted.
+priv fn m68k_signed_order(f: ir.Func, n: ir.Node, a: str, b: str) -> str {
+    let mask = ir.mask(f.node(n.a).bits)
+    let sign = "0x${elf.hex((mask >> 1) + 1)}u"
+    if n.op == .Slt && f.is_const(n.b, 0) { return "(($a & $sign) != 0)" }
+    if n.op == .Slt && f.is_const(n.a, mask) { return "(($b & $sign) == 0)" }
+    let op = if n.op == .Slt { "<" } else { "<=" }
+    "(($a ^ $sign) $op ($b ^ $sign))"
+}
+
+/// A u suffix forces unsigned arithmetic, even if uint32_t promotes to a
+/// wider int. But unsigned int can also have just 16 bits. For larger results
+/// rely on the other operand only if its C type is already wide enough (not,
+/// for example, a selection between two small literals). Without a literal,
+/// widen before the operation: even two unsigned words can overflow signed int.
+priv fn m68k_arithmetic(f: ir.Func, n: ir.Node, a: str, b: str, converted: bool) -> str {
+    let op = match n.op { .Add => "+", .Sub => "-", _ => "*" }
+    let left = f.node(n.a)
+    let wide = n.bits <= 16 || left.op is .Load | .Zext | .Trunc || (left.op == .Input && n.bits == 32)
+    let cast = if wide && f.node(n.b).is_fixed() { "" } else { "(uintmax_t)" }
+    let term = if n.op == .Add && f.as_const(n.b) is .Some(k) && k > ir.mask(n.bits) >> 1 {
+        // IR represents subtracting a constant as adding its two's complement.
+        let delta = m68k_literal((0u64).wrapping_sub(k) & ir.mask(n.bits))
+        "($cast$a - $delta)"
+    } else { "($cast$a $op $b)" }
+    // Exact-width declarations, assignments and callback parameters convert
+    // at the boundary. Everywhere else, wrap before evaluating the consumer.
+    if converted && n.bits != 1 { term } else { m68k_modulo(n.bits, term) }
+}
+
+/// Only expressions with no ordering requirements belong here. In particular, a load
+/// or a call used twice must refer to the result of the same statement both times.
+priv fn m68k_expression(f: ir.Func, id: u32, a: str, b: str, c: str, converted: bool = false) -> Option<str> {
+    let n = f.node(id)
+    let bits = n.bits
+    if !(bits is 1 | 8 | 16 | 32 | 64) { return .None }
+    let text = match n.op {
+        .Const => m68k_literal(n.imm)
+        .Address => "0x${elf.hex(n.imm)}u"
+        .Add | .Sub | .Mul => m68k_arithmetic(f, n, a, b, converted)
+        .Neg => m68k_modulo(bits, "-(uintmax_t)$a")
+        .Not => m68k_modulo(bits, "~(uintmax_t)$a")
+        .And => if bits == 1 { "($a && $b)" } else { "($a & $b)" }
+        .Or => if bits == 1 { "($a || $b)" } else { "($a | $b)" }
+        .Xor => "($a ^ $b)"
+        .Udiv | .Urem => {
+            let op = if n.op == .Udiv { "/" } else { "%" }
+            if f.as_const(n.b) is .Some(k) && k != 0 { "($a $op $b)" } else { "($a $op m68k_divisor($b))" }
+        }
+        .Shr if f.as_const(n.b) is .Some(k) && k < bits.to_u64() => "((uintmax_t)$a >> $b)"
+        .Trunc if bits == 1 && f.node(n.a).op == .Input && f.node(n.a).imm >= lift.M68K_X.to_u64() &&
+            f.node(n.a).imm <= lift.M68K_C.to_u64() => "$a"
+        .Zext | .Trunc => m68k_modulo(bits, a)
+        .Sext if f.node(n.a).bits == 1 => "($a ? 0x${elf.hex(ir.mask(bits))}u : 0u)"
+        .Insert => return m68k_insert(f, n, a, b)
+        .Eq => "($a == $b)"
+        .Ne => "($a != $b)"
+        .Ult => "($a < $b)"
+        .Ule => "($a <= $b)"
+        .Slt | .Sle => m68k_signed_order(f, n, a, b)
+        .LogicalNot => "(!$a)"
+        .LogicalAnd => "($a && $b)"
+        .LogicalOr => "($a || $b)"
+        .Select => "($a ? $b : $c)"
+        _ => {
+            let call = match n.op {
+                .Sext => "m68k_sext($a, ${f.node(n.a).bits})"
+                .Sdiv => "m68k_sdiv($a, $b, $bits)"
+                .Srem => "m68k_srem($a, $b, $bits)"
+                .Shl => "m68k_shl($a, $b)"
+                .Shr => "m68k_shr($a, $b)"
+                .Sar => "m68k_sar($a, $b, $bits)"
+                .Rol => "m68k_rol($a, $b, $bits)"
+                .Ror => "m68k_ror($a, $b, $bits)"
+                _ => return .None
+            }
+            if bits == 64 { call } else { m68k_modulo(bits, call) }
+        }
+    }
+    .Some(move text)
+}

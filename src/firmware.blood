@@ -1,0 +1,236 @@
+/// Raw code has no link information or declared calling convention. Keep it out of the
+/// linked-image cache: a different map of the very same bytes can give different answers.
+namespace bloodcomp
+
+priv fn render_rom(request: driver.Options, rom: driver.Firmware, trouble: driver.Trouble, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, lift.Progress } fails { driver.Exit } {
+    let im = try {
+        let bytes = std.sys.Fs.read(request.file)?
+        raw.load(move bytes, rom.layout)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bloodcomp: cannot read ${request.file}: $kind")
+            fail driver.Exit { code: 1 }
+        }
+        elf.Unsupported { reason } => {
+            std.sys.Stdio.eprintln("bloodcomp: ${request.file}: $reason")
+            fail driver.Exit { code: 1 }
+        }
+    }
+    if request.command == .Sweep { sweep_rom(im, mut out); return }
+    let lifting = request.command is .Ir | .Diagnostics | .Stack | .Globals
+    let code = cfg.discover_m68k(im, lifting || request.command is .Decompile | .Fragments | .Unit)
+    if im.stack is .Some(bounds) && rom_stack_conflict(im, code, bounds) is .Some(reason) {
+        std.sys.Stdio.eprintln("bloodcomp: $reason")
+        fail driver.Exit { code: 1 }
+    }
+    if request.command == .Funcs { list_functions(code.functions, mut out); return }
+    let selected: Set<u64> = Set.new()
+    for selector in request.selectors {
+        if request.command == .Fragments && selector.address is .Some(at) && code.owner(at) != .Some(at) {
+            std.sys.Stdio.eprintln("bloodcomp: no entry at ${selector.text}")
+            fail driver.Exit { code: 1 }
+        }
+        let .Some(entry) = rom_function(code, selector) else {
+            std.sys.Stdio.eprintln("bloodcomp: no function called ${selector.text}; use --entry ADDRESS to add a root")
+            fail driver.Exit { code: 1 }
+        }
+        let _ = selected.insert(entry)
+    }
+    if request.command == .Stack { rom_stack(im, code, selected, mut out); return }
+    if request.command == .Globals { rom_globals(im, code, selected, mut out); return }
+    if request.command is .Decompile | .Fragments | .Unit {
+        let mode: lift.OutputMode = match request.command { .Unit => .Unit, .Fragments => .Fragments, _ => .Readable }
+        emit.m68k_c(im, code, selected, mode, trouble.failed, mut out)
+        return
+    }
+    if lifting {
+        for f in code.functions {
+            if !selected.is_empty() && !selected.contains(f.addr) { continue }
+            if trouble.failed.get_view(f.addr) is .Some(reason) {
+                push_diagnostics(f.name, f.addr, [diagnostic.at(.IncompleteAnalysis, f.addr, reason.to_owned())], mut out)
+                continue
+            }
+            lift.Progress.begin(f.addr)
+            let result = lift.lift_m68k(im, code, f.addr)
+            if request.command == .Diagnostics {
+                push_diagnostics(f.name, f.addr, result.problems, mut out)
+            } else {
+                out.push_str("${f.name}:\n")
+                out.push_str("  ; MC68000 big-endian: in0..7 D0..7, in8..15 A0..7, in16..20 XNZVC, in21 SR upper, in22 inactive SP\n")
+                if im.stack is .Some(b) { out.push_str("  ; assumes --stack [0x${elf.hex(b.low)},0x${elf.hex(b.high)})\n") }
+                if im.a5 is .Some(base) { out.push_str("  ; assumes --a5 0x${elf.hex(base)} at unbound data uses\n") }
+                out.push_str("  ; calls take D0..7, A0..7, SR, inactive SP; return D0 / _ high:D1\n")
+                project.print_graph(result.f, [], result.problems, mut out, result.outputs)
+            }
+            lift.Progress.end(f.addr)
+        }
+        return
+    }
+    let text = std.bytes.Bytes.new()
+    for at in code.sites {
+        let owner = code.owner(at)
+        if !selected.is_empty() && !(owner is .Some(entry) && selected.contains(entry)) { continue }
+        let .Some(rest) = im.bytes_at(at) else { continue }
+        // Discovery may have stopped at a conflicting entry inside the proposed encoding.
+        let bytes = rest[..code.size(at)]
+        let insn = m68k.decode(bytes, 0, at)
+        let entry = owner == .Some(at)
+        if rom.json { rom_record(code, at, bytes.len(), entry, insn, mut text, mut out) }
+        else { rom_line(code, at, bytes, entry, insn, mut out) }
+    }
+}
+
+priv fn rom_function(code: cfg.M68kCode, selector: driver.Selector) -> Option<u64> {
+    if selector.address is .Some(addr) {
+        // Select an address in an instruction, not a gap inside a function's estimated extent.
+        let start = addr & ~1u64
+        while addr - start < m68k.MAX_BYTES {
+            if code.size(start) > addr - start { return code.owner(start) }
+            if start < 2 { break }
+            start -= 2
+        }
+    } else {
+        for f in code.functions { if f.name == selector.text { return .Some(f.addr) } }
+    }
+    .None
+}
+
+priv fn rom_text(insn: Option<m68k.Insn>, mut out: std.bytes.Bytes) {
+    if insn is .Some(i) { m68k.push_insn(i, mut out) } else { out.push_str("(bad)") }
+}
+
+priv fn rom_line(code: cfg.M68kCode, at: u64, bytes: [u8], entry: bool, insn: Option<m68k.Insn>, mut out: std.bytes.Bytes) {
+    if entry { out.push_str("\n${elf.hex(at)} <sub_${elf.hex(at)}>:\n") }
+    out.push_str("  ")
+    out.push_hex(at, 0, .Lower)
+    out.push_str(":  ")
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower); out.push_byte(' ') }
+    for _ in bytes.len()..m68k.MAX_BYTES { out.push_str("   ") }
+    out.push_byte(' ')
+    rom_text(insn, mut out)
+    if insn is .Some(i) && i.target() is .Some(to) && code.owner(to) == .Some(to) { out.push_str(" <sub_${elf.hex(to)}>") }
+    if code.candidates.get_view(at) is .Some(targets) {
+        out.push_str(if code.complete.contains(at) { "  # targets:" } else if code.stack_resolved(at) {
+            "  # under --stack:"
+        } else if code.profile_resolved(at) {
+            "  # under A5 stack guard:"
+        } else if code.frame_guards.contains(at) {
+            "  # if live frames stay intact:"
+        } else if code.conditional.contains(at) {
+            "  # if register preserved:"
+        } else { "  # possible:" })
+        for to in targets { out.push_str(" 0x${elf.hex(to)}") }
+        if code.tables.get_view(at) is .Some(tables) {
+            for t in tables {
+                out.push_str("; table 0x${elf.hex(t.address)} (${t.targets.len()} x ${t.width} bytes)")
+                if t.state_word.is_some() { out.push_str("; ${t.selector_note()}") }
+            }
+        }
+    }
+    if code.barriers.contains(at) || code.stack_exclusions.contains(at) || code.a5_guards.contains(at) || code.frame_guards.contains(at) {
+        out.push_str("  # ${code.barrier_note(at)}")
+    }
+    out.push_byte('\n')
+}
+
+priv fn rom_addresses(addrs: [u64], mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for k in 0..addrs.len() {
+        if k != 0 { out.push_byte(',') }
+        out.push_str("\"0x")
+        out.push_hex(addrs[k], 0, .Lower)
+        out.push_byte('"')
+    }
+    out.push_byte(']')
+}
+
+/// Addresses and destinations are virtual, never indices into the input file. A failed decode
+/// has its own record so a smaller reachable set cannot silently improve a comparison.
+priv fn rom_record(code: cfg.M68kCode, at: u64, size: u64, entry: bool, insn: Option<m68k.Insn>, mut text: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    out.push_str("{\"address\":\"0x")
+    out.push_hex(at, 0, .Lower)
+    out.push_str("\",\"size\":")
+    out.push_u64(size)
+    out.push_str(if entry { ",\"entry\":true" } else { ",\"entry\":false" })
+    out.push_str(",\"flow\":\"")
+    if insn is .Some(i) {
+        out.push_str(match i.flow() {
+            .Next => "next", .Branch => "branch", .Jump => "jump", .Call => "call",
+            .Return => "return", .Trap => "trap", .Stop => "stop"
+        })
+    } else { out.push_str("bad") }
+    out.push_str("\",\"target\":")
+    if insn is .Some(i) && i.target() is .Some(to) {
+        out.push_str("\"0x")
+        out.push_hex(to, 0, .Lower)
+        out.push_byte('"')
+    } else { out.push_str("null") }
+    if code.candidates.get_view(at) is .Some(targets) {
+        out.push_str(",\"candidates\":")
+        rom_addresses(targets.view_of(), mut out)
+        if code.complete.contains(at) { out.push_str(",\"complete\":true") }
+        if code.conditional.contains(at) { out.push_str(",\"conditional\":true") }
+        if code.tables.get_view(at) is .Some(tables) {
+            out.push_str(",\"tables\":[")
+            for k in 0..tables.len() {
+                if k != 0 { out.push_byte(',') }
+                let t: view cfg.M68kTable = tables[k]
+                out.push_str("{\"address\":\"0x${elf.hex(t.address)}\",\"width\":${t.width},\"targets\":")
+                rom_addresses(t.targets.view_of(), mut out)
+                if t.state_word is .Some((reg, offset)) {
+                    out.push_str(",\"state_word\":{\"register\":\"a$reg\",\"offset\":$offset}")
+                }
+                if !t.origins.is_empty() {
+                    out.push_str(",\"selector_origins\":[")
+                    for j in 0..t.origins.len() {
+                        if j != 0 { out.push_byte(',') }
+                        let (call, by) = t.origins[j]
+                        out.push_str("{\"call\":\"0x${elf.hex(call)}\",\"offset\":$by}")
+                    }
+                    out.push_byte(']')
+                }
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        }
+    }
+    if code.barriers.get_view(at) is .Some(items) {
+        out.push_str(",\"barriers\":[")
+        for k in 0..items.len() {
+            if k != 0 { out.push_byte(',') }
+            let (call, bit) = items[k]
+            out.push_str("{\"call\":\"0x${elf.hex(call)}\",\"register\":\"a${bit.trailing_zeros()}\"}")
+        }
+        out.push_byte(']')
+    }
+    if code.stack_exclusions.get_view(at) is .Some(ranges) {
+        out.push_str(",\"stack_exclusions\":")
+        rom_exclusions(ranges.view_of(), mut out)
+        if code.stack_resolved(at) { out.push_str(",\"stack_resolved\":true") }
+    }
+    if code.a5_guards.get_view(at) is .Some(g) { rom_a5_guard(code, g, mut out) }
+    if code.frame_guards.get_view(at) is .Some(g) { rom_frame_guard(g, mut out) }
+    out.push_str(",\"text\":")
+    text.clear()
+    rom_text(insn, mut text)
+    std.json.push_str_bytes(mut out, text)
+    out.push_str("}\n")
+}
+
+/// Unlike disasm, sweep deliberately tries every word after a gap or failed decode.
+priv fn sweep_rom(im: raw.Image, mut out: std.bytes.Bytes) {
+    for s in im.segments {
+        if !s.executable { continue }
+        let bytes = im.bytes[s.offset..s.offset + s.size]
+        let offset: u64 = 0
+        while offset < bytes.len() {
+            let addr = s.addr + offset
+            let insn = m68k.decode(bytes, offset, addr)
+            out.push_hex(addr, 0, .Lower)
+            out.push_byte('\t')
+            rom_text(insn, mut out)
+            out.push_byte('\n')
+            offset += if insn is .Some(i) { i.len } else { 2 }
+        }
+    }
+}

@@ -1,0 +1,133 @@
+/// Finish each straight-line region before arranging the control flow. Preserve
+/// the guest stack, the actual transfer expression and every changed register.
+namespace emit
+
+priv const M68K_FLAG_NAMES: [str; 5] = ["M68K_X", "M68K_N", "M68K_Z", "M68K_V", "M68K_C"]
+
+priv fn m68k_flag_bits(run: lift.M68kRegion, p: M68kValues, undefined: bool, mut out: std.bytes.Bytes) {
+    let any = false
+    for (r, id) in run.changes {
+        if r < lift.M68K_X || r > lift.M68K_C { continue }
+        let flag: view str = M68K_FLAG_NAMES[r - lift.M68K_X]
+        let value: view str = if undefined { p.unknown[id] } else { p.text[id] }
+        if value.is_empty() || (!undefined && run.f.is_const(id, 0)) { continue }
+        if any { out.push_str(" | ") }
+        if (undefined && value == "true") || (!undefined && run.f.is_const(id, 1)) { out.push_str(flag) }
+        else { out.push_str("($value ? $flag : 0u)") }
+        any = true
+    }
+    if !any { out.push_str("0u") }
+}
+
+priv fn m68k_outputs(run: lift.M68kRegion, p: M68kValues, mut out: std.bytes.Bytes) {
+    match run.end {
+        .Branch { cond, .. } => m68k_require(p, cond, mut out)
+        .Jump(id) | .Call(id) | .Return(id) => m68k_require(p, id, mut out)
+        _ => ()
+    }
+    let flags: u32 = 0
+    for (r, id) in run.changes {
+        if r >= lift.M68K_X && r <= lift.M68K_C { flags |= 1u32 << (lift.M68K_C - r) }
+        else { m68k_require(p, id, mut out) }
+    }
+    for (r, id) in run.changes {
+        if r < lift.M68K_X || r == lift.M68K_OTHER_SP { out.push_str("    ${m68k_register(r)} = ${p.text[id]};\n") }
+        if r == lift.M68K_SR { out.push_str("    s->sr = (s->sr & 31u) | ${p.text[id]};\n") }
+    }
+    if flags == 0 { return }
+    match run.ccr {
+        .Logic(id) => {
+            let invalid: view str = if p.unknown[id].is_empty() { "false" } else { p.unknown[id] }
+            out.push_str("    m68k_logic_flags(s, ${run.f.node(id).bits}, ${p.text[id]}, $invalid);\n")
+        }
+        .Arithmetic { op, a, b, extend } => {
+            let kind = if op == .Add { "M68K_ADD" } else if extend { "M68K_SUB" } else { "M68K_CMP" }
+            out.push_str("    m68k_alu_flags(s, $kind, ${run.f.node(a).bits}, ${p.text[a]}, ${p.text[b]});\n")
+        }
+        .Separate => {
+            let mask = match flags { 15 => "M68K_NZVC", 31 => "M68K_XNZVC", _ => "0x${elf.hex(flags.to_u64())}u" }
+            out.push_str("    m68k_set_ccr(s, $mask, ")
+            m68k_flag_bits(run, p, false, mut out)
+            out.push_str(", ")
+            m68k_flag_bits(run, p, true, mut out)
+            out.push_str(");\n")
+        }
+    }
+}
+
+priv fn m68k_call_note(code: cfg.M68kCode, site: u64, mut out: std.bytes.Bytes) {
+    if code.tables.get_view(site) is .Some(tables) {
+        for t in tables {
+            out.push_str("    // Call table at 0x${elf.hex(t.address)}, ${t.width}-byte slots")
+            if !code.complete.contains(site) { out.push_str(" (bounds not proved)") }
+            out.push_str(":\n")
+            if t.state_word.is_some() { out.push_str("    // Note: ${t.selector_note()}\n") }
+            for k in 0..t.targets.len() {
+                if k % 4 == 0 { out.push_str("    //") }
+                out.push_str(" +${k * t.width}: sub_${elf.hex(t.targets[k])}")
+                if k % 4 == 3 || k + 1 == t.targets.len() { out.push_byte('\n') }
+            }
+        }
+        return
+    }
+    if code.frame_guards.contains(site) { out.push_str("    // Note: indirect call if live frames stay intact:") }
+    else if code.conditional.contains(site) { out.push_str("    // Note: only if the register survives:") }
+    else if code.stack_resolved(site) { out.push_str("    // Indirect call under --stack:") }
+    else if code.profile_resolved(site) { out.push_str("    // Indirect call under A5 stack guard:") }
+    else if !code.complete.contains(site) { out.push_str("    // Note: incomplete indirect call targets:") }
+    else { out.push_str("    // Indirect call:") }
+    if code.candidates.get_view(site) is .Some(targets) {
+        for k in 0..targets.len() {
+            if k != 0 && k % 6 == 0 { out.push_str("\n    // ") }
+            out.push_str(" sub_${elf.hex(targets[k])}")
+        }
+    } else { out.push_str(" unknown") }
+    out.push_byte('\n')
+    if code.barriers.contains(site) || code.stack_exclusions.contains(site) || code.a5_guards.contains(site) || code.frame_guards.contains(site) {
+        out.push_str("    // Note: ${code.barrier_note(site)}.\n")
+    }
+}
+
+priv fn m68k_body(code: cfg.M68kCode, entry: u64, run: lift.M68kRegion, mut out: std.bytes.Bytes) -> M68kPiece {
+    let pc = run.f.blocks[0].addr
+    let start = out.len()
+    out.push_str("    M68K_ENTER(0x${elf.hex(pc)}u);\n")
+    let p = m68k_values(run, code.a5.base(pc), !code.a5.known.contains(pc))
+    if !m68k_statements(mut p, run.f, mut out) {
+        out.push_str("    // UNMODELLED(\"unsupported SSA operation\")\n    return M68K_UNMODELLED;\n")
+        return M68kPiece { pc, start, stop: out.len(), end: .Bad }
+    }
+    m68k_outputs(run, p, mut out)
+    let predicate = ""
+    match run.end {
+        .To(_) => ()
+        .Branch { cond, .. } => predicate = std.mem.take(mut p.text[cond])
+        .Call(id) => {
+            if run.f.as_const(id) is .Some(to) { out.push_str("    // Call sub_${elf.hex(to)}\n") }
+            else { m68k_call_note(code, run.last, mut out) }
+            out.push_str("    return m68k_transfer(s, ${p.text[id]});  // Resume at 0x${elf.hex(run.next.to_u32().to_u64())}\n")
+        }
+        .Jump(id) => {
+            if !code.complete.contains(run.last) {
+                out.push_str("    // Note: indirect jump without an exhaustive target set\n")
+                let note = code.selector_note(run.last)
+                if !note.is_empty() { out.push_str("    // Note: $note\n") }
+            }
+            if code.candidates.get_view(run.last) is .Some(targets) {
+                // Memory hooks supply even the table bytes. A non-listed value
+                // must always keep the actual PC, never a default from a guess.
+                out.push_str("    switch (${p.text[id]}) {\n")
+                for to in targets {
+                    if !code.is_label(to) || code.owner(to) != .Some(entry) { continue }
+                    out.push_str("    case 0x${elf.hex(to)}u: goto loc_${elf.hex(to)};\n")
+                }
+                out.push_str("    default: break;\n    }\n")
+            }
+            out.push_str("    return m68k_transfer(s, ${p.text[id]});\n")
+        }
+        .Return(id) => out.push_str("    return m68k_transfer(s, ${p.text[id]});  // Popped return PC\n")
+        .Stop => out.push_str("    s->pc = 0x${elf.hex(run.next.to_u32().to_u64())}u;\n    return M68K_STOPPED;\n")
+        .Bad => out.push_str("    // UNMODELLED(\"invalid or unsupported MC68000 instruction\")\n    s->pc = 0x${elf.hex(run.last)}u;\n    return M68K_UNMODELLED;\n")
+    }
+    M68kPiece { pc, start, stop: out.len(), end: run.end, predicate }
+}

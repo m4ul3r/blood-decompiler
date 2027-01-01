@@ -1,0 +1,180 @@
+/// Regions communicate only through guest state. A label inside a loop or
+/// conditional is therefore a safe resumption point: it never uses temporaries
+/// from the region whose test was bypassed. Keep the dispatch index after the
+/// normal path, and let lexical fallthrough do the work of simple forward edges.
+namespace emit
+
+priv const M68K_OUTSIDE: u64 = std.u64.MAX
+priv const MOST_M68K_NESTING: u64 = 6
+
+priv struct M68kPiece {
+    pc: u64
+    start: u64
+    stop: u64
+    end: lift.M68kExit
+    predicate: str = ""
+}
+
+priv struct M68kFlow {
+    parts: Vec<M68kPiece> = []
+    index: Map<u64, u64> = Map.new()
+    /// The last backward edge to each potential loop header, or the header
+    /// itself for a one-block loop. A crossing interval stays an explicit jump.
+    back: Map<u64, u64> = Map.new()
+}
+
+@derive(Copy)
+priv struct M68kLoop { head: u64 = M68K_OUTSIDE, exit: u64 = M68K_OUTSIDE }
+
+priv fn m68k_piece(mut flow: M68kFlow, move part: M68kPiece) {
+    let pos = flow.parts.len()
+    flow.index.insert(part.pc, pos)
+    let dest = match part.end {
+        .To(to) => to
+        .Branch { yes, .. } => yes
+        _ => M68K_OUTSIDE
+    }
+    if dest <= part.pc && flow.index.contains(dest) { flow.back.insert(dest, pos) }
+    flow.parts.push(move part)
+}
+
+priv fn m68k_indent(level: u64, mut out: std.bytes.Bytes) {
+    for _ in 0..level { out.push_str("    ") }
+}
+
+/// The statement printer already supplies one level of indentation. Copy
+/// contiguous lines directly from the routine scratch buffer, without strings.
+priv fn m68k_lines(text: [u8], level: u64, mut out: std.bytes.Bytes) {
+    if level == 0 { out.push_bytes(text); return }
+    let first: u64 = 0
+    for i in 0..text.len() {
+        if text[i] != '\n' { continue }
+        m68k_indent(level, mut out)
+        out.push_bytes(text[first..i + 1])
+        first = i + 1
+    }
+}
+
+priv fn m68k_edge(flow: M68kFlow, cycle: M68kLoop, to: u64, mut out: std.bytes.Bytes) {
+    if to == cycle.head { out.push_str("continue;") }
+    else if to == cycle.exit { out.push_str("break;") }
+    else if flow.index.contains(to) { out.push_str("goto loc_${elf.hex(to)};") }
+    else { out.push_str("return m68k_transfer(s, 0x${elf.hex(to.to_u32().to_u64())}u);") }
+}
+
+priv fn m68k_if(predicate: str, reverse: bool, mut out: std.bytes.Bytes) {
+    if reverse { out.push_str("if (!$predicate) {") }
+    else if predicate.starts_with("(") { out.push_str("if $predicate {") }
+    else { out.push_str("if ($predicate) {") }
+}
+
+priv fn m68k_edges(flow: M68kFlow, part: M68kPiece, cycle: M68kLoop, fall: u64, level: u64, mut out: std.bytes.Bytes) {
+    let target = match part.end {
+        .To(to) => to
+        .Branch { yes, no, .. } => {
+            if yes == no {
+                m68k_indent(level, mut out)
+                out.push_str("(void)${part.predicate};\n")
+            } else {
+                let reverse = yes == fall
+                m68k_indent(level, mut out)
+                m68k_if(part.predicate, reverse, mut out)
+                out.push_byte(' ')
+                m68k_edge(flow, cycle, if reverse { no } else { yes }, mut out)
+                out.push_str(" }\n")
+                if reverse { return }
+            }
+            no
+        }
+        _ => return
+    }
+    if target == fall { return }
+    m68k_indent(level, mut out)
+    m68k_edge(flow, cycle, target, mut out)
+    out.push_byte('\n')
+}
+
+/// Only group short contiguous arms with a single lexical continuation. An
+/// early transfer can end an arm, but must not absorb unrelated code after it.
+priv fn M68kFlow.arm(flow: M68kFlow, first: u64, limit: u64) -> bool {
+    if limit <= first || limit - first > 8 { return false }
+    for k in first..limit - 1 {
+        if !(flow.parts[k].end is .To(to) && to == flow.parts[k + 1].pc) { return false }
+    }
+    true
+}
+
+priv fn M68kFlow.diamond(flow: M68kFlow, pos: u64, limit: u64) -> Option<(u64, u64)> {
+    let .Branch { yes, no, .. } = flow.parts[pos].end else { return .None }
+    let split = flow.index.get_cloned(yes)?
+    if split <= pos + 1 || split >= limit || flow.parts[pos + 1].pc != no || !flow.arm(pos + 1, split) { return .None }
+    if flow.parts[split - 1].end is .To(to) {
+        if to == yes { return .Some((split, split)) }
+        let join = flow.index.get_cloned(to)?
+        if join > split && join < limit && flow.arm(split, join) && flow.parts[join - 1].end is .To(back) && back == to {
+            return .Some((split, join))
+        }
+    } else if flow.parts[split - 1].end is .Return(_) | .Stop | .Call(_) { return .Some((split, split)) }
+    .None
+}
+
+/// The continuation passed into an arm may differ from the following PC in
+/// address order. In a loop the bottom falls back to its header, not past it.
+priv fn M68kFlow.sequence(flow: M68kFlow, text: [u8], first: u64, limit: u64, after: u64,
+    cycle: M68kLoop, level: u64, mut out: std.bytes.Bytes) {
+    let pos = first
+    while pos < limit {
+        let part: view M68kPiece = flow.parts[pos]
+        let nested = level < MOST_M68K_NESTING
+        if nested && cycle.head != part.pc && flow.back.get_cloned(part.pc) is .Some(last) && last < limit {
+            let exit = if last + 1 < limit { flow.parts[last + 1].pc } else { after }
+            m68k_indent(level, mut out)
+            out.push_str("for (;;) {\n")
+            flow.sequence(text, pos, last + 1, part.pc, M68kLoop { head: part.pc, exit }, level + 1, mut out)
+            m68k_indent(level, mut out)
+            out.push_str("}\n")
+            pos = last + 1
+            continue
+        }
+        m68k_indent(level, mut out)
+        out.push_str("loc_${elf.hex(part.pc)}: {\n")
+        m68k_lines(text[part.start..part.stop], level, mut out)
+        if nested && flow.diamond(pos, limit) is .Some((split, join)) {
+            let dest = flow.parts[join].pc
+            m68k_indent(level + 1, mut out)
+            m68k_if(part.predicate, split == join, mut out)
+            out.push_byte('\n')
+            if split == join {
+                flow.sequence(text, pos + 1, split, dest, cycle, level + 2, mut out)
+            } else {
+                flow.sequence(text, split, join, dest, cycle, level + 2, mut out)
+                m68k_indent(level + 1, mut out)
+                out.push_str("} else {\n")
+                flow.sequence(text, pos + 1, split, dest, cycle, level + 2, mut out)
+            }
+            m68k_indent(level + 1, mut out)
+            out.push_str("}\n")
+            pos = join
+        } else {
+            pos += 1
+            let fall = if pos < limit { flow.parts[pos].pc } else { after }
+            m68k_edges(flow, part, cycle, fall, level + 1, mut out)
+        }
+        m68k_indent(level, mut out)
+        out.push_str("}\n")
+    }
+}
+
+priv fn m68k_flow(flow: M68kFlow, text: [u8], mut out: std.bytes.Bytes) {
+    let first: view M68kPiece = flow.parts[0]
+    if flow.parts.len() == 1 && !(first.end is .Jump(_) | .Branch { .. } | .To(_)) {
+        out.push_str("    if (s->pc != 0x${elf.hex(first.pc)}u) { return M68K_UNMAPPED; }\n")
+        out.push_bytes(text)
+        return
+    }
+    out.push_str("    if (s->pc != 0x${elf.hex(first.pc)}u) { goto resume; }\n")
+    flow.sequence(text, 0, flow.parts.len(), M68K_OUTSIDE, M68kLoop {}, 1, mut out)
+    out.push_str("\nresume:  // Re-enter at a guest block boundary.\n    switch (s->pc) {\n")
+    for part in flow.parts { out.push_str("    case 0x${elf.hex(part.pc)}u: goto loc_${elf.hex(part.pc)};\n") }
+    out.push_str("    default: return M68K_UNMAPPED;\n    }\n")
+}
