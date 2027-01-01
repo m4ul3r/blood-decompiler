@@ -23,6 +23,50 @@ pub enum M68kCcr {
     Arithmetic { op: ir.Op, a: u32, b: u32, extend: bool }
 }
 
+/// Index by the actual instruction, not by region or function: an epilogue
+/// can be shared, and a register can be restored on several return paths.
+pub struct M68kWatches {
+    priv slots: Map<(u64, bool), u16> = Map.new()
+    priv selectors: Map<u64, u16> = Map.new()
+}
+
+pub fn m68k_watches(code: cfg.M68kCode) -> M68kWatches {
+    let w = M68kWatches {}
+    for slots in code.save_slots.values_view() {
+        for slot in slots {
+            let bit = 0x100u16 << slot.reg.to_u16()
+            let key = (slot.save, false)
+            w.slots.insert(key, (w.slots.get_cloned(key) ?? 0) | bit)
+            for pc in slot.reloads {
+                let load = (pc, true)
+                w.slots.insert(load, (w.slots.get_cloned(load) ?? 0) | bit)
+            }
+        }
+    }
+    for tables in code.tables.values_view() {
+        for t in tables {
+            if t.state_word.is_some() && t.selector_pc is .Some(pc) {
+                w.selectors.insert(pc, ((t.targets.len() - 1) * t.width).to_u16())
+            }
+        }
+    }
+    w
+}
+
+@derive(Copy)
+pub enum M68kObservation { Saved(u8), Reloaded(u8), Selector(u16), Word }
+
+/// Both operands are SSA IDs from the bus statement itself. No extra load,
+/// recomputed stack address, or register read after a callback is needed.
+@derive(Copy)
+pub struct M68kObserved {
+    pub statement: u64
+    pub pc: u64
+    pub addr: u32
+    pub value: u32
+    pub kind: M68kObservation
+}
+
 pub struct M68kRegion {
     pub f: ir.Func
     pub changes: Vec<(u32, u32)>
@@ -30,6 +74,53 @@ pub struct M68kRegion {
     pub next: u64
     pub end: M68kExit
     pub ccr: M68kCcr = .Separate
+    pub observed: Vec<M68kObserved> = []
+    pub expected_call: Option<u64> = .None
+}
+
+priv fn M68kWatches.record(w: M68kWatches, i: m68k.Insn, f: ir.Func, first: u64, words: bool, mut observed: Vec<M68kObserved>) {
+    let stmts: view Vec<ir.Stmt> = f.blocks[0].stmts
+    if first == stmts.len() { return }
+    let pc = i.addr
+    // Table extent and a declared RAM bound are independent conditions.
+    // Both checks use the same sampled value, before the indexed read.
+    if stmts[first] is .Load(value) && f.nodes[value].bits == 16 && w.selectors.get_cloned(pc) is .Some(last) {
+        observed.push(M68kObserved { statement: first, pc, addr: f.nodes[value].a, value, kind: .Selector(last) })
+    }
+    if words {
+        for k in first..stmts.len() {
+            if stmts[k] is .Load(value) && f.nodes[value].bits == 16 {
+                observed.push(M68kObserved { statement: k, pc, addr: f.nodes[value].a, value, kind: .Word })
+            }
+        }
+    }
+    let reload = stmts[first] is .Load(_)
+    let .Some(watched) = w.slots.get_cloned((pc, reload)) else { return }
+    let mask = match (i.op, i.first, i.second) {
+        (.Movem, .List(bits), _) | (.Movem, _, .List(bits)) if i.size == 4 => bits
+        (.Move, .Address(n), _) | (.Movea, _, .Address(n)) if i.size == 4 => 0x100u16 << n.to_u16()
+        (.Link, .Address(n), _) | (.Unlk, .Address(n), _) | (.Pea, .Indirect(n), _) => 0x100u16 << n.to_u16()
+        _ => return
+    }
+    // MOVEM has a normalized mask. Count every transfer (including Dn and
+    // unobserved An) in bus order, which reverses for predecrement stores.
+    let reverse = i.second is .Predec(_)
+    let at = first
+    for k in 0..16u16 {
+        let r = if reverse { 15 - k } else { k }
+        let bit = 1u16 << r
+        if mask & bit == 0 { continue }
+        let statement = at
+        at += 1
+        if watched & bit == 0 { continue }
+        let reg = (r - 8).to_u8()
+        let (addr, value, kind) = match stmts[statement] {
+            .Load(id) => (f.nodes[id].a, id, M68kObservation.Reloaded(reg))
+            .Store { addr, value } => (addr, value, M68kObservation.Saved(reg))
+            _ => continue
+        }
+        if f.nodes[value].bits == 32 { observed.push(M68kObserved { statement, pc, addr, value, kind }) }
+    }
 }
 
 /// A synchronous exception must expose the state at the offending instruction,
@@ -61,7 +152,7 @@ priv fn m68k_terminate(mut l: Lifter, i: m68k.Insn, next: u64) -> M68kExit {
     }
 }
 
-pub fn m68k_region(im: raw.Image, code: cfg.M68kCode, entry: u64, start: u64) -> M68kRegion {
+pub fn m68k_region(im: raw.Image, code: cfg.M68kCode, entry: u64, start: u64, watches: M68kWatches) -> M68kRegion {
     let block = ir.Block { addr: start, preds: [], stmts: [], end: .Stop }
     // A7 is a runtime guest address, just like the other An. It need not be tied
     // to the entry stack frame of the containing function.
@@ -73,6 +164,7 @@ pub fn m68k_region(im: raw.Image, code: cfg.M68kCode, entry: u64, start: u64) ->
     let next = start
     let end: M68kExit = .Bad
     let branch: Option<u8> = .None
+    let observed: Vec<M68kObserved> = []
     let .Some(bytes) = im.bytes_at(start) else { assert false; return M68kRegion { f: move l.f, changes: [], last, next, end } }
     loop {
         let at = next
@@ -87,7 +179,9 @@ pub fn m68k_region(im: raw.Image, code: cfg.M68kCode, entry: u64, start: u64) ->
         next = at + size
         let .Some(i) = insn else { end = .Bad; break }
         if i.op is .Bcc(cc) { branch = .Some(cc) }
+        let first = l.f.blocks[0].stmts.len()
         end = m68k_terminate(mut l, i, next)
+        watches.record(i, l.f, first, !im.words.is_empty(), mut observed)
         if i.flow() != .Next || end is .Bad || !code.falls_through(at) || code.is_label(next) || code.owner(next) != .Some(entry) { break }
     }
     if end is .Jump(target) && code.pc_returns.contains((entry, last)) { end = .Return(target) }
@@ -113,5 +207,10 @@ pub fn m68k_region(im: raw.Image, code: cfg.M68kCode, entry: u64, start: u64) ->
         }
         if cond != ir.NONE { end = .Branch { cond, yes, no } }
     }
-    M68kRegion { f: move l.f, changes, last, next, end, ccr }
+    let expected_call: Option<u64> = .None
+    if end is .Call(_) && !code.complete.contains(last) && !code.tables.contains(last) &&
+        code.candidates.get_view(last) is .Some(targets) && targets.len() == 1 {
+        expected_call = .Some(targets[0])
+    }
+    M68kRegion { f: move l.f, changes, last, next, end, ccr, observed, expected_call }
 }

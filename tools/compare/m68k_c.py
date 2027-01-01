@@ -250,8 +250,11 @@ static void guest_write(void *user, uint32_t addr, unsigned n, uint32_t v) {
     put_be(access_bytes(user, addr, n, 1), n, v);
 }
 
+static void observation_checks(void);
+
 int main(void) {
     if (fread(rom, 1, sizeof rom, stdin) != sizeof rom) return 1;
+    observation_checks();
     for (size_t k = 0; k < sizeof checks / sizeof *checks; ++k) {
         const struct check *test = &checks[k];
         unsigned char out[66 + STACK_BYTES + 2] = {0};
@@ -303,6 +306,161 @@ int main(void) {
 '''
 
 
+# Synthetic devices can return an unlisted destination, even for an in-range
+# selector. These checks deliberately include an odd device address, which is
+# left up to the supplied bus just like any other address in generated C.
+OBSERVATIONS = r'''
+struct observation {
+    unsigned after;
+    enum m68k_observation kind;
+    uint32_t pc, address, value, expected;
+};
+
+struct probe {
+    unsigned char stack[STACK_BYTES];
+    unsigned accesses;
+    const struct observation *next;
+    size_t left;
+    uint32_t lookup, offset;
+};
+
+static void observe(void *user, enum m68k_observation kind, uint32_t pc,
+                    uint32_t address, uint32_t value, uint32_t expected) {
+    struct probe *p = user;
+    const struct observation *e = p->next;
+    if (!p->left || e->after != p->accesses || e->kind != kind || e->pc != pc ||
+        e->address != address || e->value != value || e->expected != expected) {
+        fprintf(stderr, "entry %#x after access %u: unexpected event %d at %#x: [%#x] = %#x, expected field %#x\n",
+                entry, p->accesses, (int)kind, pc, address, value, expected);
+        exit(1);
+    }
+    ++p->next;
+    --p->left;
+}
+
+static uint32_t probe_read(void *user, uint32_t address, unsigned bytes) {
+    struct probe *p = user;
+    ++p->accesses;
+    if (entry == SELECTOR_PC && p->accesses == 3) {
+        if (address != p->lookup || bytes != 2 || p->left) {
+            fprintf(stderr, "selector: wrong or premature table read at %#x, expected %#x\n", address, p->lookup);
+            exit(1);
+        }
+        return p->offset;
+    }
+    return guest_read(p->stack, address & 0xffffffu, bytes);
+}
+
+static void probe_write(void *user, uint32_t address, unsigned bytes, uint32_t value) {
+    struct probe *p = user;
+    ++p->accesses;
+    guest_write(p->stack, address, bytes, value);
+}
+
+static struct m68k_state probe_start(struct probe *p, uint32_t start, const struct observation *events, size_t count) {
+    entry = start;
+    p->next = events;
+    p->left = count;
+    struct m68k_state s = {0};
+    s.user = p;
+    s.read = probe_read;
+    s.write = probe_write;
+    if (count) s.observe = observe;
+    s.pc = start;
+    s.a[7] = STACK + STACK_BYTES - 4;
+    return s;
+}
+
+static void check_spill(int enabled, int alias) {
+    const uint32_t helper = SPILL_PC + 10, slot = STACK + STACK_BYTES - 12;
+    const uint32_t other = 0x12345678u, a1 = 0x11223344u;
+    const uint32_t target = alias ? other : helper;
+    const struct observation events[] = {
+        {2, M68K_SAVED, helper, slot, helper, 2},
+        {3, M68K_SAVED, helper, slot - 4, a1, 1},
+        {7, M68K_RELOADED, helper + 10, slot - 4, a1, 1},
+        {8, M68K_RELOADED, helper + 10, slot, target, 2},
+        {10, alias ? M68K_OTHER_TARGET : M68K_CALL_TARGET, SPILL_PC + 6, slot + 4, target, helper}
+    };
+    struct probe p = {0};
+    struct m68k_state s = probe_start(&p, SPILL_PC, events, enabled ? sizeof events / sizeof *events : 0);
+    s.a[0] = alias ? slot : STACK;
+    s.a[1] = a1;
+    s.d[0] = 0xdeadbeefu;
+    // Stop just after the first return, then take exactly one more call.
+    if (m68k_run(&s, SPILL_PC + 6, 2) != M68K_DONE || m68k_run(&s, target, 1) != M68K_DONE ||
+        s.pc != target || s.a[7] != slot + 4 || s.a[1] != a1 || s.a[2] != target || s.d[0] != 0xdeadbeefu ||
+        p.left || p.accesses != 10 || guest_read(p.stack, slot + 4, 4) != SPILL_PC + 8) {
+        fprintf(stderr, "spill (observer=%d alias=%d): pc=%#x accesses=%u missing=%zu\n",
+                enabled, alias, s.pc, p.accesses, p.left);
+        exit(1);
+    }
+}
+
+static void check_selector(int enabled, int32_t index, uint32_t offset, enum m68k_observation kind) {
+    const uint32_t table = SELECTOR_PC + 20, target = table + offset;
+    const uint32_t word = (uint16_t)index;
+    const struct observation events[] = {
+        {2, kind, SELECTOR_PC + 2, STACK, word, 4},
+        {2, word > 2 || (word & 1) ? M68K_BAD_WORD : M68K_WORD, SELECTOR_PC + 2, STACK, word, 2},
+    };
+    struct probe p = {.lookup = table + index, .offset = offset};
+    struct m68k_state s = probe_start(&p, SELECTOR_PC, events, enabled ? 1 + WORD_PROFILE : 0);
+    put_be(p.stack, 2, word);
+    s.a[1] = STACK + 4;
+    s.a[2] = STACK + 4;
+    s.d[0] = 0x98760000u;
+    int known = offset == 6 || offset == 8;
+    enum m68k_result result = m68k_run(&s, known ? target : RETURN_PC, 1);
+    if (result != (known ? M68K_DONE : M68K_UNMAPPED) || s.pc != target || s.d[0] != (0x98760000u | offset) ||
+        p.left || p.accesses != 4 || s.a[7] != STACK + STACK_BYTES - 8 ||
+        guest_read(p.stack, s.a[7], 4) != SELECTOR_PC + 14) {
+        fprintf(stderr, "selector (observer=%d index=%#x): result=%d pc=%#x accesses=%u missing=%zu\n",
+                enabled, word, (int)result, s.pc, p.accesses, p.left);
+        exit(1);
+    }
+}
+
+static void check_words(int enabled, uint16_t first, uint16_t second,
+                        enum m68k_observation a, enum m68k_observation b) {
+    const uint32_t mirror = STACK + 0x2000000u;
+    const struct observation events[] = {
+        {1, a, WORD_PC, mirror, first, 2},
+        {2, b, WORD_PC, STACK + 2, second, 3}
+    };
+    struct probe p = {0};
+    struct m68k_state s = probe_start(&p, WORD_PC, events, enabled && WORD_PROFILE ? 2 : 0);
+    put_be(p.stack, 2, first);
+    put_be(p.stack + 2, 2, second);
+    put_be(p.stack + STACK_BYTES - 4, 4, RETURN_PC);
+    s.a[0] = mirror;
+    s.a[1] = STACK + 2;
+    if (m68k_run(&s, RETURN_PC, 1) != M68K_DONE || p.left || p.accesses != 3 ||
+        s.a[0] != mirror + 2 || s.a[1] != STACK + 4 || !!(s.sr & M68K_C) != (second < first)) {
+        fprintf(stderr, "word observations (observer=%d): pc=%#x accesses=%u missing=%zu\n",
+                enabled, s.pc, p.accesses, p.left);
+        exit(1);
+    }
+}
+
+static void observation_checks(void) {
+    for (int enabled = 0; enabled <= 1; ++enabled) {
+        check_spill(enabled, 0);
+        check_spill(enabled, 1);
+        check_words(enabled, 2, 3, M68K_WORD, M68K_WORD);
+        check_words(enabled, 1, 4, M68K_BAD_WORD, M68K_BAD_WORD);
+        check_words(enabled, 6, 0, M68K_BAD_WORD, M68K_WORD);
+        check_selector(enabled, 0, 6, M68K_SELECTOR);
+        check_selector(enabled, 4, 8, M68K_SELECTOR);
+        check_selector(enabled, 2, 0x2000, M68K_SELECTOR);
+        check_selector(enabled, 1, 0x2000, M68K_BAD_SELECTOR);
+        check_selector(enabled, 6, 0x2000, M68K_BAD_SELECTOR);
+        check_selector(enabled, -2, 0x2000, M68K_BAD_SELECTOR);
+    }
+}
+'''
+
+
 def adapter(mode, source, expected):
     names = re.findall(r'^enum m68k_result (sub_[0-9a-fA-F]+)\(', source, re.MULTILINE)
     entries = {int(name[4:], 16) for name in names}
@@ -316,6 +474,20 @@ def adapter(mode, source, expected):
 
 def native(args, folder, image, inputs, extra_roots, fixture_pcs):
     checks = [f'{{{pc:#x}, {sr}, M68K_DONE, 0, {a:#x}u, {b:#x}u, "M68K_DONE"}}' for pc, a, b, sr in inputs]
+    # LEA helper,A2; JSR (A2) twice. Save D0/A1/A2, store through A0,
+    # and restore all three. A0 can alias the saved A2.
+    fixture_pcs['SPILL_PC'] = CODE + len(image)
+    image.extend(bytes.fromhex('45fa 0008 4e92 4e92 4e75 48e7 8060 20bc 1234 5678 4cdf 0601 4e75'))
+    # The sole caller supplies A2 from A5. Resume in its callee, discard
+    # (A1), then use -4(A2) as a byte index into three word slots.
+    extra_roots.append(CODE + len(image))
+    image.extend(bytes.fromhex('45ed 0000 6102 4e75'))
+    fixture_pcs['SELECTOR_PC'] = CODE + len(image)
+    image.extend(bytes.fromhex('3011 302a fffc 303b 000c 4ebb 0008 4a42 6608 4e75 0006 0008 0008 4e75 4e75'))
+    # CMPM.W (A0)+,(A1)+ issues two reads at the same PC.
+    fixture_pcs['WORD_PC'] = CODE + len(image)
+    image.extend(bytes.fromhex('b348 4e75'))
+    extra_roots.extend((fixture_pcs['SPILL_PC'], fixture_pcs['WORD_PC']))
     for code, sr, result, vector in PROBES:
         pc = CODE + len(image)
         extra_roots.append(pc)
@@ -334,6 +506,10 @@ def native(args, folder, image, inputs, extra_roots, fixture_pcs):
         command.extend(['--stack', f'{STACK + 4:#x}:{STACK + STACK_BYTES:#x}'])
     if args.a5_profile:
         command.extend(['--a5', hex(STACK + 4)])
+    if args.word_profile:
+        # With --a5-profile the first cell's mirror constrains the selector.
+        # Slot +4 is still inside the table even though this bound excludes it.
+        command.extend(['--word', f'{STACK + 0x1000000:#x}:2:2', '--word', f'{STACK + 2:#x}:3:1'])
     modes = MODES if args.mode == 'all' else (args.mode,)
     if args.mode != 'unit':
         listing = subprocess.check_output([*command, 'funcs', path], text=True, timeout=60)
@@ -347,6 +523,7 @@ def native(args, folder, image, inputs, extra_roots, fixture_pcs):
             f.write(source)
             if mode != 'unit':
                 f.write(adapter(mode, source, expected))
+            f.write(f'\n#define WORD_PROFILE {int(args.word_profile)}\n')
             for name, pc in fixture_pcs.items():
                 f.write(f'\n#define {name} {pc:#x}u\n')
             f.write(f'\n#define CODE {CODE}u\n#define IMAGE_SIZE {len(image)}u\n#define RETURN_PC {RETURN}u\n'
@@ -354,6 +531,7 @@ def native(args, folder, image, inputs, extra_roots, fixture_pcs):
                     'struct check { uint32_t pc, sr; enum m68k_result result; unsigned vector; uint32_t d0, d1; const char *name; };\n'
                     f'static const struct check checks[] = {{\n{rows}\n}};\n')
             f.write(HARNESS)
+            f.write(OBSERVATIONS)
         exe = folder / mode
         subprocess.run([args.cc, '-std=c11', '-Wall', '-Wextra', '-Werror', src, '-o', exe], check=True, timeout=90)
         result = subprocess.check_output([exe], input=image, timeout=10)
@@ -412,7 +590,7 @@ def compare_mode(mode, inputs, expected, actual, fixtures_by_pc, cases):
             failures += 1
             print(f'{mode}: {pc:#x} {label} QEMU/C: {", ".join(diffs)}', file=sys.stderr)
     print(f'{mode}: Compared {len(inputs)} executions ({len(cases)} operand cases, {len(fixtures_by_pc)} fixtures) '
-          f'with QEMU m68000: {failures} mismatches; {len(PROBES)} native status checks passed')
+          f'with QEMU m68000: {failures} mismatches; {len(PROBES)} native status checks and observer checks passed')
     return failures
 
 
@@ -424,6 +602,7 @@ def main():
                         help='C output to compile and execute against QEMU (default: unit)')
     parser.add_argument('--stack-profile', action='store_true', help='declare the synthetic stack bounds to the tool')
     parser.add_argument('--a5-profile', action='store_true', help='declare the synthetic scratch base, including a deliberately relocated case')
+    parser.add_argument('--word-profile', action='store_true', help='check declared word bounds and their 24-bit mirrors')
     parser.add_argument('--all', action='store_true', help='run all operands, not two samples per opcode/width')
     args = parser.parse_args()
     try:

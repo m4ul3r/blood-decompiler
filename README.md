@@ -54,6 +54,10 @@ asserts that arbitrary pointers cannot alias a save. These guards never
 change the score, the lifted register state or the actual C transfer.
 `selector_origins` traces the source of a state word to individual callers'
 A5 displacements. The address of a word does not prove its value is in range.
+`selector_writes` lists possible writes to those cells, including other
+24-bit bus mirrors. `transitions` lists writes through the selector register
+in each recovered case (zero-based slot). A null value is not known, and
+neither list is a complete inventory of all possible writers.
 `stack_exclusions` gives the fixed writes that would need to miss the live
 stack for a target to follow. These calls are still counted as unresolved.
 `sweep` instead scans linearly, including unreachable bytes that might be data.
@@ -84,8 +88,15 @@ bounds all interrupt nesting. Select functions by name or address to limit the
 function and guarded-call records.
 `preserves` lists the address registers verified unchanged on normal return.
 `if_frame_intact` lists any additional preserved registers and conditional
-pop. `stream: true` means there is no numeric bound on the byte stack in this
-proof.
+pop. `save_slots` gives each verified four-byte save relative to the entry
+SP, the saving instruction and its matching reloads. `stream: true` marks
+a variable byte stack. A verified quotient bound can also give a conditional
+`depth` and `stream_output.max_bytes`, including the terminator. In
+`separated_buffers`, half-open `output` and `stack` spans are relative to
+SP immediately **before** the call; `stack` includes the pushed return PC.
+When a wrapper relies on a nested save, follow `save_dependencies` to
+the callee. Its `entry_offset` is measured from the wrapper's entry SP.
+Add it to the callee's slot offset to locate the protected bytes.
 
 If the board's stack allocation is known, pass `--stack LOW:HIGH` to bloodcomp or
 `tools/firmware.py`. This declares that **all live stack bytes** lie in that interval,
@@ -104,6 +115,21 @@ RAM, with no intervening device, interrupt, DMA or other external changes.
 Their base must be even and their physical bytes must not overlap ROM.
 The climb separates calls resolved by stack bounds alone from those requiring
 the A5 profile. Neither changes the strict score or the code discovered.
+
+If an external specification constrains a RAM word, use
+`--word ADDRESS:MAX:STRIDE` on either command line. For example,
+`--word 0x8000:4:1` declares values from zero to four inclusive;
+`--word 0x8010:24:2` declares only the even offsets from zero to 24.
+Repeat for separate words. Use even guest addresses, `MAX` at most 32767
+and divisible by `STRIDE` (1 or 2). Mirrored duplicates and aliases of ROM
+or the declared stack are rejected. These are assumptions about each
+16-bit read, **not** values inferred from initialization.
+
+An indexed call needs bounds covering every selector source under `--a5`.
+For a counted loop the analysis must still check the induction, each
+possible write and the stack exclusions. `word_guard` records the reads
+and writes; only `word_resolved` counts in the additional
+`resolved_indirect_calls_under_words` total. No earlier score includes it.
 
 For `ir`, replace `NAME` with a function from `funcs` or one of its instruction
 addresses. The graph shows register and flag values, big-endian memory accesses,
@@ -128,6 +154,18 @@ and use of an undefined value. `undefined_ccr` marks unspecified XNZVC bits. Cal
 returns use the guest stack rather than host recursion. The unit does not model a board,
 interrupt delivery, bus faults or self-modifying code.
 
+Leave `state.observe` null for normal execution. An optional read-only
+observer receives the instruction PC, address, value and a reference value.
+`M68K_SAVED` / `M68K_RELOADED` identify the address register by number;
+match them by guest slot and invocation, not just by register. Selector
+events report the last even slot offset, word events the declared maximum,
+and guarded call events the candidate target and the guest return-PC slot.
+`M68K_BAD_SELECTOR`, `M68K_BAD_WORD` and `M68K_OTHER_TARGET` report
+disagreements without clamping the value, rereading memory or changing
+the transfer. The observer must not mutate guest state or the bus.
+A selector read can produce both a selector event and a word event:
+an in-table offset can still violate a narrower declared input bound.
+
 For the [firmware climb](SCRATCH.md#the-firmware-climb), add `--base OLD_TOOL` to compare
 builds. `--capstone` needs the Python `capstone` package; omit it for a standard-library-only report.
 
@@ -146,6 +184,7 @@ python3 tools/compare/m68k_semantics.py target/bloodcomp --json target/m68k-sema
 python3 tools/compare/m68k_c.py target/bloodcomp --mode all --all
 python3 tools/compare/m68k_c.py target/bloodcomp --mode all --all --stack-profile
 python3 tools/compare/m68k_c.py target/bloodcomp --mode all --all --stack-profile --a5-profile
+python3 tools/compare/m68k_c.py target/bloodcomp --mode all --all --stack-profile --a5-profile --word-profile
 ```
 
 The first command runs generated register operations, lists Ghidra differences separately

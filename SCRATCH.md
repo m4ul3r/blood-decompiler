@@ -626,8 +626,13 @@ The independent frame pass checks the save, any nested calls, the exact
 reload, and the return on each path assuming that nonlocal writes cannot
 overwrite live frame slots. `if_frame_intact` is not a return summary for
 lifting. A zero-terminated byte stack must push only nonzero bytes above
-the sentinel and drain exactly through it. This can establish the net pop
-conditionally but not a depth bound. `frame_guard` records the local load
+the sentinel and drain exactly through it. Keep different push counts
+apart while bounding the quotient after each division. Count a bitwise
+division as a full quotient only after 32 rounds with an initially zero
+remainder. Losing a numeric bound need not lose the conditional pop;
+never report a saturated iteration count as a depth. Compare the entire
+output, including sign and terminator, with the callee's stack window.
+`frame_guard` records the local load
 and earlier crossings needed by the call. Joint loop proofs require a
 definition for every member; conditional callee summaries may use only
 previously established targets. Neither these guards nor the observed
@@ -637,6 +642,19 @@ be discharged by a finite write check. Prove any output pointers land
 in the caller's allocated frame on every path, and retain the remaining
 absolute and A5 writes as exclusions. Any resulting return summary belongs
 to that invocation alone, never to the callee in general.
+Register locations in `save_slots` require the original saving instruction
+to reach matching reloads on every returning path. Equality of values at
+a join does not imply a common save site. The optional C observation hook
+uses the address and value of the original bus operation, never a new load.
+
+`--word` is a separate contract on a physical 16-bit read. For a mutable
+selector, list constant and unknown writes to witnessed addresses and
+state changes in each case. Do not infer a bound from those sightings.
+Require a compatible declaration for every incoming selector address and
+reject conflicting known writes. For a loop, enumerate each induction
+value below the declared limit, not just the multiples allowed for the
+limit itself. Discharge the resulting writes only if the stack avoids all
+of them. These facts do not enter discovery or the earlier score tiers.
 
 An indirect instruction still has a null `target`. Its `candidates` are distinct destinations.
 Only `complete: true` and a decoded instruction at every destination count as resolved.
