@@ -2,6 +2,7 @@
 
 A disassembler and decompiler for ELF, PE and Mach-O files, written in Blood.
 `decompile` prints C for reading; `unit` emits a translation unit for recompilation.
+For raw Motorola 68000 ROMs it also supports discovery, disassembly, SSA lifting, diagnostics and machine-state C.
 
 ## Build and try it
 
@@ -15,6 +16,144 @@ target/bloodcomp funcs target/simple
 target/bloodcomp disasm target/simple sum_array
 target/bloodcomp decompile target/simple sum_array
 ```
+
+## Raw 68000 firmware
+
+`--raw m68k` selects big-endian MC68000 code. For a flat dump use `--base ADDRESS`
+(default zero). For separate ROM banks, specify each `--map FILE_OFFSET:ADDRESS:SIZE`
+in decimal or hex. For example, the second half of this 256 KiB dump starts at `0x40000`:
+
+```sh
+set -- --map 0:0:0x20000 --map 0x20000:0x40000:0x20000 --vectors 0
+target/bloodcomp --raw m68k "$@" funcs rom.bin
+target/bloodcomp --raw m68k "$@" disasm rom.bin
+target/bloodcomp --raw m68k "$@" ir rom.bin NAME
+target/bloodcomp --raw m68k "$@" stack rom.bin
+target/bloodcomp --raw m68k "$@" globals rom.bin
+target/bloodcomp --raw m68k "$@" diagnostics rom.bin
+target/bloodcomp --raw m68k "$@" decompile rom.bin NAME
+target/bloodcomp --raw m68k "$@" unit rom.bin > target/rom.c
+python3 tools/firmware.py target/bloodcomp rom.bin "$@" --capstone --metrics --json target/rom.json
+```
+
+`--vectors ADDRESS[:COUNT]` marks a table of 2–256 slots (default 256) as data.
+The reset PC must point into mapped code. Other mapped handlers and repeated
+`--entry ADDRESS` options add roots. With neither option, decoding starts at the lowest
+mapping. `disasm` follows direct transfers, register targets and indexed tables.
+Select a function by name or address. `# targets:` lists destinations established
+on all recovered paths; `# possible:` marks an incomplete set. `# if register preserved:`
+is a weaker hint, never a discovery edge or a solved call. Add `--json` for
+one record per attempted instruction, including table slots in their original order.
+When an earlier call prevents proof, `barriers` names that call site and the
+register in question. The climb reports which known callees block the most sites.
+`frame_guard` identifies the local pointer definition and the earlier calls
+whose returning paths preserve it **if nonlocal stores miss live frame slots**.
+This is evidence to check, not a calling convention. A byte stream also
+requires enough stack and an intact sentinel. Neither `--stack` nor `--a5`
+asserts that arbitrary pointers cannot alias a save. These guards never
+change the score, the lifted register state or the actual C transfer.
+`selector_origins` traces the source of a state word to individual callers'
+A5 displacements. The address of a word does not prove its value is in range.
+`stack_exclusions` gives the fixed writes that would need to miss the live
+stack for a target to follow. These calls are still counted as unresolved.
+`sweep` instead scans linearly, including unreachable bytes that might be data.
+
+`globals` prints JSON Lines. Its header lists constant assignments to A5,
+including temporary code pointers. Each `reference` gives the instruction,
+function, access kind, byte count and signed displacement from the incoming A5.
+`via` can be another address register copied within the block. A size of zero
+means the code takes an address. An indexed access keeps its index register and
+width; it has no single address. The final `global` rows group exact starting
+addresses, not guessed objects, and count proved and assumed references separately.
+Use `globals rom.bin NAME` to limit the references and counts to a function.
+
+`--a5 ADDRESS` supplies a data base at otherwise unbound uses. It does not
+replace a known value, a local clobber or conflicting assignments. Without it,
+unknown addresses stay null. In C, `global_...` and `assumed_global_...` name
+address calculations, not the contents of memory. Both use the runtime register.
+
+None of these commands executes the ROM.
+
+`stack` prints JSON Lines. The first record gives the initial supervisor SP, reset PC,
+explicit SP loads and any supplied bounds. Each function reports its local downward
+A7 displacement, including pushed return addresses. A nonempty `blocked` list
+means the depth is partial. `normal_return.depth` includes nested calls on verified
+return paths. `exception_frames` adds the hardware frame for each handler:
+14 bytes for bus/address errors, 6 for other exceptions. None of these depths
+bounds all interrupt nesting. Select functions by name or address to limit the
+function and guarded-call records.
+`preserves` lists the address registers verified unchanged on normal return.
+`if_frame_intact` lists any additional preserved registers and conditional
+pop. `stream: true` means there is no numeric bound on the byte stack in this
+proof.
+
+If the board's stack allocation is known, pass `--stack LOW:HIGH` to bloodcomp or
+`tools/firmware.py`. This declares that **all live stack bytes** lie in that interval,
+including LOW but excluding HIGH. The endpoints must be even, the interval at least
+four bytes, and the stack must not alias mapped ROM on the 24-bit bus. `stack_resolved`
+marks calls whose fixed-write exclusions the declaration satisfies. The ordinary
+resolution score remains independent of the declaration. A conditional floor computed
+from the reset SP is a requirement to check, not an observed RAM boundary.
+
+`a5_guard` lists additional conditions on a call: each relative write names
+the earlier call whose incoming A5 it uses. `a5_resolved` requires a known
+or explicitly supplied base at each such site and `--stack` disjoint from
+**all** listed relative and fixed writes. For guards marked `ram: true`,
+`--a5` also asserts that the indicated cells are ordinary, coherent, writable
+RAM, with no intervening device, interrupt, DMA or other external changes.
+Their base must be even and their physical bytes must not overlap ROM.
+The climb separates calls resolved by stack bounds alone from those requiring
+the A5 profile. Neither changes the strict score or the code discovered.
+
+For `ir`, replace `NAME` with a function from `funcs` or one of its instruction
+addresses. The graph shows register and flag values, big-endian memory accesses,
+calls, computed jumps and the return PC. Call inputs are machine state, not an
+inferred source signature. `diagnostics` prints JSON Lines for gaps such as an
+unresolved transfer or unknown stack adjustment. It accepts function names too.
+
+`decompile` prints C11 functions with an explicit `struct m68k_state`, not guessed
+source prototypes. Local loops and conditional arms appear in execution order;
+the `resume` switch at the end handles re-entry after a transfer or budget stop.
+`fragments` adds entry markers and requires exact starts for numeric selectors.
+Neither mode has link-time dependencies on other routines.
+`unit` adds `m68k_run(&state, until_pc, budget)` for the selected code (all by default).
+Set `pc`, registers and status yourself. Supply `read` and `write` callbacks that access
+the guest bus through `user`, converting 1, 2 or 4 big-endian bytes to or from a number.
+The unit contains no ROM data; reads of constants and tables use these callbacks too.
+
+Execution stops **before** the block at `until_pc`, for example a return address
+placed at `a[7]`. The budget counts lifted blocks. The result distinguishes completion,
+budget exhaustion, unmapped code, missing hooks, STOP, exceptions, unmodelled operations
+and use of an undefined value. `undefined_ccr` marks unspecified XNZVC bits. Calls and
+returns use the guest stack rather than host recursion. The unit does not model a board,
+interrupt delivery, bus faults or self-modifying code.
+
+For the [firmware climb](SCRATCH.md#the-firmware-climb), add `--base OLD_TOOL` to compare
+builds. `--capstone` needs the Python `capstone` package; omit it for a standard-library-only report.
+
+For an independent reference, install PyGhidra 3 and set `GHIDRA_INSTALL_DIR`.
+Add `--ghidra target/rom-ghidra.json` to the firmware command above. It creates
+a fresh Ghidra analysis on first use and reuses it only for the same bytes,
+mappings and roots. The report separates Ghidra's independently discovered code
+from per-address SLEIGH decoding. The closest bundled classic language is MC68020,
+so a decoder disagreement needs review rather than an automatic override.
+
+To compare the lifted integer results and condition codes with both the Ghidra
+P-code emulator and `qemu-m68k -cpu m68000`, run:
+
+```sh
+python3 tools/compare/m68k_semantics.py target/bloodcomp --json target/m68k-semantics.json
+python3 tools/compare/m68k_c.py target/bloodcomp --mode all --all
+python3 tools/compare/m68k_c.py target/bloodcomp --mode all --all --stack-profile
+python3 tools/compare/m68k_c.py target/bloodcomp --mode all --all --stack-profile --a5-profile
+```
+
+The first command runs generated register operations, lists Ghidra differences separately
+and fails on a disagreement between bloodcomp and the MC68000 execution reference. The
+second compiles all three C modes and compares runtime inputs, ordered memory
+accesses, calls, branches and resumed loops with QEMU. The profile runs include
+a relocated data base that overwrites a saved pointer, changing the actual call.
+Neither executes a firmware image.
 
 ## Source map
 

@@ -1,0 +1,1120 @@
+#!/usr/bin/env python3
+"""Measure reachable MC68000 disassembly, not semantics. The ROM is never executed.
+
+Counts decoded PCs, their union of mapped bytes and decoded function entries.
+Transfers are branches, jumps and calls, not returns or implicit fallthrough.
+Resolution requires a direct target or an exhaustive set of indirect targets,
+all at exact decoded PCs. Candidate edges alone are not proof of resolution.
+--base checks individual PCs and edges, so gains cannot cancel losses.
+--stack assumes all live stack bytes lie in [LOW,HIGH). It never changes
+strict resolution, the baseline invocation or the regression gate.
+--a5 declares the incoming A5 and coherent A5 RAM at marked writes.
+These calls also need --stack and are scored separately.
+Frame guards describe conditional save/reload paths, not an assumed contract.
+Table selector origins identify sources, not bounds on the selector.
+--capstone checks lengths and mnemonic names at attempted PCs, not operands.
+--ghidra [CAPTURE] independently analyzes the same maps and roots. With a path,
+reuse that capture or create it once with PyGhidra and GHIDRA_INSTALL_DIR.
+Ghidra's standard processor module uses the MC68020, not an exact 68000 model.
+--functions takes a complete reviewed set, never supplied to the disassembler.
+Numbers are decimal or 0x-prefixed. Exit: 0 pass, 1 regression or no decoded
+instructions, 2 unusable input, tool failure or malformed disassembly.
+"""
+import argparse
+from bisect import bisect_right
+from collections import defaultdict, namedtuple
+import hashlib
+from itertools import chain
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+TRANSFERS = ('branch', 'jump', 'call')
+FLOWS = TRANSFERS + ('next', 'return', 'trap', 'stop', 'bad')
+MAX_SIZE = 10  # MOVE.L with two absolute long addresses
+Site = namedtuple('Site', 'size entry flow target mnemonic candidates complete tables conditional barriers '
+                          'stack_exclusions a5_guard frame_guard')
+A5Guard = namedtuple('A5Guard', 'writes fixed ram')
+A5Write = namedtuple('A5Write', 'call offset size base assumed')
+FrameGuard = namedtuple('FrameGuard', 'crossings stream definition')
+Table = namedtuple('Table', 'address width targets state_word selector_origins')
+
+
+def number(s):
+    if not re.fullmatch(r'(?:0[xX][0-9a-fA-F]+|[0-9]+)', s):
+        raise ValueError(f'expected decimal or hex number: {s!r}')
+    return int(s, 16 if s.lower().startswith('0x') else 10)
+
+
+class Image:
+    def __init__(self, data, args):
+        self.data = data
+        maps = [tuple(map(number, m.split(':'))) for m in args.map]
+        if any(len(m) != 3 for m in maps):
+            raise ValueError('expected --map OFFSET:ADDR:SIZE')
+        if not maps:
+            maps = [(0, number(args.base_address or '0'), len(data))]
+        self.maps = sorted(maps, key=lambda m: m[1])
+        end = 0
+        for offset, addr, size in self.maps:
+            if not size or offset + size > len(data) or addr < end or addr % 2 or addr + size > 2**32:
+                raise ValueError(f'invalid or overlapping mapping {offset:#x}:{addr:#x}:{size:#x}')
+            end = addr + size
+        self.starts = [addr for _, addr, _ in self.maps]
+        entries = sorted(set(map(number, args.entry)))
+        self.roots = set(entries)
+        self.table = None
+        self.initial_sp = None
+        vectors = None
+        if args.vectors is not None:
+            addr, *counts = map(number, args.vectors.split(':'))
+            count = counts[0] if counts else 256
+            if len(counts) > 1 or addr % 2 or not 2 <= count <= 256 or self.available(addr) < count * 4:
+                raise ValueError('expected a mapped vector table ADDR[:COUNT], count 2..256')
+            vectors = dict(address=hex(addr), count=count)
+            self.table = (addr, addr + count * 4)
+            offset, base, _ = self.maps[bisect_right(self.starts, addr) - 1]
+            start = offset + addr - base
+            self.initial_sp = int.from_bytes(data[start:start + 4], 'big')
+            for slot in range(1, count):
+                pos = start + 4 * slot
+                pc = int.from_bytes(data[pos:pos + 4], 'big')
+                if slot == 1:
+                    self.check_entry(pc)
+                elif not pc or pc % 2 or not self.available(pc):
+                    continue
+                self.roots.add(pc)
+        elif not entries:
+            entries = [self.starts[0]]
+            self.roots.add(self.starts[0])
+        for addr in entries:
+            self.check_entry(addr)
+        self.layout = dict(sha256=hashlib.sha256(data).hexdigest(), size=len(data), arch='m68k',
+                           maps=[dict(offset=o, address=hex(a), size=n) for o, a, n in self.maps],
+                           entries=list(map(hex, entries)), vectors=vectors, roots=list(map(hex, sorted(self.roots))))
+
+    def available(self, pc):
+        i = bisect_right(self.starts, pc) - 1
+        if i < 0:
+            return 0
+        _, addr, size = self.maps[i]
+        end = addr + size
+        if self.table:
+            start, limit = self.table
+            if start <= pc < limit:
+                return 0
+            if pc < start:
+                end = min(end, start)
+        return max(0, end - pc)
+
+    def check_entry(self, pc):
+        if pc % 2 or not self.available(pc):
+            raise ValueError(f'odd or unmapped function address: {pc:#x}')
+
+    def code(self, pc):
+        offset, addr, _ = self.maps[bisect_right(self.starts, pc) - 1]
+        at = offset + pc - addr
+        return self.data[at:at + min(MAX_SIZE, self.available(pc))]
+
+
+def last_alias_end(start, end, high):
+    """End of the last 24-bit bus alias of [start,end) starting below HIGH.
+
+    This copy ends latest, so any alias overlaps [LOW,HIGH) iff this end
+    exceeds LOW. This also covers wrapped or full-bus intervals.
+    """
+    period = 1 << 24
+    return end + ((high - 1 - start) // period) * period
+
+
+def stack_bounds(spec, image):
+    if spec is None:
+        return None
+    parts = spec.split(':')
+    if len(parts) != 2:
+        raise ValueError('expected --stack LOW:HIGH')
+    low, high = map(number, parts)
+    if low % 2 or high % 2 or high - low < 4 or high > 2**32:
+        raise ValueError('expected even --stack bounds, at least 4 bytes, within the 32-bit address space')
+    if any(last_alias_end(addr, addr + size, high) > low for _, addr, size in image.maps):
+        raise ValueError('--stack must not overlap mapped ROM')
+    # SP itself need not be a live byte: an empty descending stack can start at HIGH.
+    sp = image.initial_sp
+    if sp and sp % 2 == 0 and not low <= sp <= high:
+        raise ValueError(f'initial vector SP {sp:#x} outside --stack bounds')
+    return low, high
+
+
+def stack_disjoint(stack, exclusions):
+    low, high = stack
+    return all(last_alias_end(start, end, high) <= low for start, end in exclusions)
+
+
+def conditional_floor(image, exclusions):
+    """Least legal LOW if HIGH were the reset vector SP, not an observed bound."""
+    high = image.initial_sp
+    rom = ((addr, addr + size) for _, addr, size in image.maps)
+    floor = max(0, max(last_alias_end(start, end, high) for start, end in chain(rom, exclusions)))
+    floor += floor % 2
+    return hex(floor) if not high % 2 and high - floor >= 4 else None
+
+
+def mnemonic(text):
+    name = text.split(None, 1)[0].lower().split('.', 1)[0]
+    return {'dbra': 'dbf', 'bhs': 'bcc', 'blo': 'bcs', 'dbhs': 'dbcc', 'dblo': 'dbcs',
+            'shs': 'scc', 'slo': 'scs'}.get(name, name)
+
+
+def address(s):
+    if not isinstance(s, str) or not re.fullmatch(r'0x[0-9a-fA-F]+', s) or int(s, 16) >= 2**32:
+        raise ValueError(f'expected 32-bit hex address: {s!r}')
+    return int(s, 16)
+
+
+def unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError('duplicate JSON key')
+    return obj
+
+
+def parse_selector_origins(values):
+    if not isinstance(values, list) or not values:
+        raise ValueError('expected nonempty selector origins')
+    origins = []
+    for value in values:
+        if (not isinstance(value, dict) or value.keys() != {'call', 'offset'}
+                or type(value['offset']) is not int or not -2**31 <= value['offset'] < 2**31):
+            raise ValueError('expected selector origin call and signed 32-bit offset')
+        origin = address(value['call']), value['offset']
+        if origins and origin <= origins[-1]:
+            raise ValueError('expected sorted, distinct selector origins')
+        origins.append(origin)
+    return tuple(origins)
+
+
+def parse_tables(values, candidates, image):
+    if not isinstance(values, list) or not values:
+        raise ValueError('expected a nonempty list of tables')
+    tables = []
+    for value in values:
+        if (not isinstance(value, dict)
+                or value.keys() - {'state_word', 'selector_origins'} != {'address', 'width', 'targets'}):
+            raise ValueError('expected table address, width and targets')
+        start, width, targets = address(value['address']), value['width'], value['targets']
+        if tables and start <= tables[-1].address:
+            raise ValueError('expected sorted, distinct table addresses')
+        if type(width) is not int or width not in (2, 4) or not isinstance(targets, list) or not targets:
+            raise ValueError('expected 2- or 4-byte table slots and nonempty targets')
+        if start % 2 or image.available(start) < width * len(targets):
+            raise ValueError(f'odd or unmapped table at {start:#x}')
+        state = value.get('state_word')
+        if 'state_word' in value:
+            if (width != 2 or not isinstance(state, dict) or state.keys() != {'register', 'offset'}
+                    or state['register'] not in ('a0', 'a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7')
+                    or type(state['offset']) is not int or not -32768 <= state['offset'] <= 32767):
+                raise ValueError('expected a word table state register and signed 16-bit offset')
+        origins = ()
+        if 'selector_origins' in value:
+            if state is None:
+                raise ValueError('selector origins require a state word')
+            origins = parse_selector_origins(value['selector_origins'])
+        tables.append(Table(start, width, tuple(map(address, targets)), state, origins))
+    # Different paths to a shared dispatch instruction may use different tables.
+    # Candidates have already been checked for alignment and mapping.
+    if {to for table in tables for to in table.targets} != set(candidates):
+        raise ValueError('union of table targets must match candidates')
+    return tuple(tables)
+
+
+def parse_barriers(values):
+    if not isinstance(values, list) or not values:
+        raise ValueError('expected a nonempty list of preservation barriers')
+    barriers = []
+    for value in values:
+        if (not isinstance(value, dict) or value.keys() != {'call', 'register'}
+                or value['register'] not in ('a0', 'a1', 'a2', 'a3', 'a4', 'a5', 'a6')):
+            raise ValueError('expected call address and address register')
+        barriers.append((address(value['call']), value['register']))
+    if sorted(set(barriers)) != barriers:
+        raise ValueError('expected sorted, distinct preservation barriers')
+    return tuple(barriers)
+
+
+def parse_exclusions(values):
+    if not isinstance(values, list) or not values:
+        raise ValueError('expected a nonempty list of fixed write ranges')
+    ranges = []
+    for value in values:
+        if not isinstance(value, dict) or value.keys() != {'address', 'size'}:
+            raise ValueError('expected fixed write address and size')
+        start, size = address(value['address']), value['size']
+        if (type(size) is not int or size <= 0 or start + size > 2**32
+                or ranges and start <= ranges[-1][1]):
+            raise ValueError('expected sorted, merged, nonwrapping fixed write ranges')
+        ranges.append((start, start + size))
+    return tuple(ranges)
+
+
+def parse_a5_guard(value, a5):
+    if (not isinstance(value, dict) or value.keys() - {'ram'} != {'writes', 'fixed'}
+            or not isinstance(value['writes'], list) or not value['writes']):
+        raise ValueError('expected nonempty A5 writes and a list of fixed writes')
+    if 'ram' in value and value['ram'] is not True:
+        raise ValueError('expected ram: true for a coherent A5 RAM requirement')
+    fixed = () if value['fixed'] == [] else parse_exclusions(value['fixed'])
+    writes = []
+    for item in value['writes']:
+        if not isinstance(item, dict) or item.keys() - {'base', 'assumed'} != {'call', 'offset', 'size'}:
+            raise ValueError('expected A5 write call, offset and size')
+        call, offset, size = address(item['call']), item['offset'], item['size']
+        if type(offset) is not int or not -2**31 <= offset < 2**31 or type(size) is not int or size <= 0:
+            raise ValueError('expected a signed 32-bit A5 offset and positive write size')
+        base = address(item['base']) if 'base' in item else None
+        assumed = 'assumed' in item
+        if assumed and (item['assumed'] is not True or a5 is None or base != a5):
+            raise ValueError('expected assumed: true only with a base matching --a5')
+        if writes:
+            prev = writes[-1]
+            if call < prev.call or (call == prev.call and offset <= prev.offset + prev.size):
+                raise ValueError('expected sorted A5 writes, merged per call')
+            if call == prev.call and (base, assumed) != (prev.base, prev.assumed):
+                raise ValueError('inconsistent A5 base at the same call')
+        writes.append(A5Write(call, offset, size, base, assumed))
+    return A5Guard(tuple(writes), fixed, 'ram' in value)
+
+
+def a5_disjoint(image, stack, guard, a5):
+    if stack is None or not stack_disjoint(stack, guard.fixed):
+        return False
+    if guard.ram and (a5 is None or a5 % 2):
+        return False
+    for write in guard.writes:
+        if write.base is None or ((guard.ram or write.assumed) and write.base != a5):
+            return False
+        # Wrap the start as a guest address, not the length across a bus boundary.
+        start = (write.base + write.offset) & 0xffffffff
+        if last_alias_end(start, start + write.size, stack[1]) > stack[0]:
+            return False
+        if guard.ram and any(last_alias_end(addr, addr + size, start + write.size) > start
+                             for _, addr, size in image.maps):
+            return False
+    return True
+
+
+def parse_frame_guard(value):
+    if (not isinstance(value, dict) or value.keys() - {'stream', 'definition'} != {'crossings'}
+            or not isinstance(value['crossings'], list) or not value['crossings']):
+        raise ValueError('expected nonempty frame guard crossings')
+    if 'stream' in value and value['stream'] is not True:
+        raise ValueError('expected stream: true for a stream frame guard')
+    definition = address(value['definition']) if 'definition' in value else None
+    crossings = []
+    for item in value['crossings']:
+        if (not isinstance(item, dict) or item.keys() != {'call', 'callee', 'register'}
+                or item['register'] not in ('a0', 'a1', 'a2', 'a3', 'a4', 'a5', 'a6')):
+            raise ValueError('expected frame crossing call, callee and address register')
+        crossing = address(item['call']), address(item['callee']), item['register']
+        if crossings and crossing <= crossings[-1]:
+            raise ValueError('expected sorted, distinct frame crossings')
+        crossings.append(crossing)
+    return FrameGuard(tuple(crossings), 'stream' in value, definition)
+
+
+def check_frame_guard(sites, pc, dependencies):
+    site = sites[pc]
+    target = site.candidates[0]
+    if not decoded(sites, target) or not sites[target].entry:
+        raise ValueError(f'frame guard target {target:#x} is not a decoded function')
+    definition = site.frame_guard.definition
+    if definition is not None and (definition not in sites or sites[definition].flow != 'next'):
+        raise ValueError(f'frame definition at {definition:#x} is not a straight-line instruction')
+    for call, callee, _ in site.frame_guard.crossings:
+        prior = sites.get(call)
+        if not prior or prior.flow != 'call' or prior.tables:
+            raise ValueError(f'frame crossing at {call:#x} is not a decoded non-table call')
+        if prior.target != callee and prior.candidates != (callee,):
+            raise ValueError(f'frame crossing at {call:#x} does not call only {callee:#x}')
+        if not decoded(sites, callee) or not sites[callee].entry:
+            raise ValueError(f'frame crossing callee {callee:#x} is not a decoded function')
+        if prior.frame_guard:
+            dependencies[pc].add(call)
+        elif prior.target is None and not (prior.complete or prior.stack_exclusions or prior.a5_guard):
+            raise ValueError(f'frame crossing at {call:#x} has no independent guard')
+
+
+def check_frame_cycles(sites, dependencies):
+    # Iterative Kosaraju: a long chain of calls must not exhaust Python's stack.
+    # An acyclic user of a loop does not itself need a local definition.
+    users = defaultdict(list)
+    finished, seen = [], set()
+    for start in dependencies:
+        pending = [(start, False)]
+        while pending:
+            pc, leaving = pending.pop()
+            if leaving:
+                finished.append(pc)
+            elif pc not in seen:
+                seen.add(pc)
+                pending.append((pc, True))
+                for call in dependencies.get(pc, ()):
+                    users[call].append(pc)
+                    pending.append((call, False))
+    for start in reversed(finished):
+        if start not in seen:
+            continue
+        seen.remove(start)
+        component = [start]
+        for pc in component:
+            for user in users.get(pc, ()):
+                if user in seen:
+                    seen.remove(user)
+                    component.append(user)
+        # The producer verifies the reaching loads. Jointly conditional loop
+        # crossings cannot bootstrap a target without a witness at each member.
+        if len(component) > 1 or start in dependencies.get(start, ()):
+            for pc in component:
+                if sites[pc].frame_guard.definition is None:
+                    raise ValueError(f'cyclic frame guard at {pc:#x} lacks a local definition')
+
+
+def parse(lines, image, stack=None, a5=None):
+    sites = {}
+    table_ranges = set()
+    optional = {'candidates', 'complete', 'tables', 'conditional', 'barriers', 'stack_exclusions', 'stack_resolved',
+                'a5_guard', 'a5_resolved', 'frame_guard'}
+    end = 0
+    for n, line in enumerate(lines, 1):
+        try:
+            row = json.loads(line, object_pairs_hook=unique_fields)
+            if not isinstance(row, dict) or row.keys() - optional != {
+                    'address', 'size', 'entry', 'flow', 'target', 'text'}:
+                raise ValueError('expected address, size, entry, flow, target and text')
+            pc = address(row['address'])
+            size, entry, flow, text = row['size'], row['entry'], row['flow'], row['text']
+            target = None if row['target'] is None else address(row['target'])
+            left = image.available(pc)
+            if not left or pc % 2 or pc < end:
+                raise ValueError(f'unmapped, odd, overlapping or unsorted PC {pc:#x}')
+            if type(entry) is not bool or flow not in FLOWS or (target is not None and flow not in TRANSFERS):
+                raise ValueError('invalid entry, flow or target')
+            if type(size) is not int or not 0 < size <= min(left, MAX_SIZE) or not isinstance(text, str):
+                raise ValueError('invalid size or text')
+            if flow == 'bad':
+                if size != min(2, left) or text != '(bad)':
+                    raise ValueError('invalid bad instruction')
+            elif size % 2 or not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9]*(?:\.[a-zA-Z]+)?(?:[ \t]+[^\r\n]*)?', text):
+                raise ValueError('invalid instruction size or mnemonic')
+            candidates = ()
+            if 'candidates' in row:
+                if flow not in ('call', 'jump') or target is not None or not isinstance(row['candidates'], list):
+                    raise ValueError('expected candidates only for a register call or jump')
+                candidates = tuple(map(address, row['candidates']))
+                if not candidates or sorted(set(candidates)) != list(candidates):
+                    raise ValueError('expected sorted, distinct candidates')
+                for to in candidates:
+                    image.check_entry(to)
+            if 'complete' in row and (row['complete'] is not True or not candidates):
+                raise ValueError('expected complete: true with indirect candidates')
+            if 'conditional' in row and (row['conditional'] is not True or flow != 'call' or len(candidates) != 1
+                                         or 'complete' in row or 'tables' in row):
+                raise ValueError('conditional evidence requires one unproven register call target')
+            tables = parse_tables(row['tables'], candidates, image) if 'tables' in row else ()
+            for table in tables:
+                table_ranges.add((table.address, table.address + table.width * len(table.targets)))
+            barriers = ()
+            if 'barriers' in row:
+                if flow != 'call' or target is not None or 'complete' in row or tables:
+                    raise ValueError('barriers require an incomplete register call')
+                barriers = parse_barriers(row['barriers'])
+            exclusions = ()
+            if 'stack_exclusions' in row:
+                if flow != 'call' or len(candidates) != 1 or tables or 'complete' in row or 'conditional' in row:
+                    raise ValueError('stack exclusions require one unproved register call target')
+                exclusions = parse_exclusions(row['stack_exclusions'])
+            if 'stack_resolved' in row and (row['stack_resolved'] is not True or not exclusions):
+                raise ValueError('expected stack_resolved: true only with stack exclusions')
+            if exclusions and ('stack_resolved' in row) != (stack is not None and stack_disjoint(stack, exclusions)):
+                raise ValueError('stack_resolved disagrees with --stack and fixed write ranges')
+            guard = None
+            if 'a5_guard' in row:
+                if (flow != 'call' or len(candidates) != 1 or tables or 'complete' in row
+                        or 'conditional' in row or exclusions):
+                    raise ValueError('A5 guard requires one unproved register call target without stack_exclusions')
+                guard = parse_a5_guard(row['a5_guard'], a5)
+            if 'a5_resolved' in row and (row['a5_resolved'] is not True or not guard):
+                raise ValueError('expected a5_resolved: true only with an A5 guard')
+            if guard and ('a5_resolved' in row) != a5_disjoint(image, stack, guard, a5):
+                raise ValueError('a5_resolved disagrees with the profile and A5 or fixed write ranges')
+            frame = None
+            if 'frame_guard' in row:
+                if flow != 'call' or len(candidates) != 1 or tables or 'complete' in row or exclusions or guard:
+                    raise ValueError('frame guard requires one incomplete register call without a stack or A5 guard')
+                frame = parse_frame_guard(row['frame_guard'])
+            sites[pc] = Site(size, entry, flow, target, mnemonic(text), candidates, 'complete' in row,
+                             tables, 'conditional' in row, barriers, exclusions, guard, frame)
+            end = pc + size
+        except ValueError as e:
+            raise ValueError(f'disasm line {n}: {e}') from e
+    if not sites:
+        raise ValueError('empty disassembly')
+    dependencies = defaultdict(set)
+    for pc, site in sites.items():
+        if site.frame_guard:
+            check_frame_guard(sites, pc, dependencies)
+        for table in site.tables:
+            for call, _ in table.selector_origins:
+                if call not in sites or sites[call].flow != 'call':
+                    raise ValueError(f'selector origin at {call:#x} is not a decoded call')
+        for at, _ in site.barriers:
+            if at not in sites or sites[at].flow != 'call':
+                raise ValueError(f'preservation barrier at {at:#x} is not a decoded call')
+        if site.a5_guard:
+            for write in site.a5_guard.writes:
+                if write.call not in sites or sites[write.call].flow != 'call':
+                    raise ValueError(f'A5 write at {write.call:#x} is not a decoded call')
+    if dependencies:
+        check_frame_cycles(sites, dependencies)
+    if table_ranges:
+        # Tables can precede their users. Reject data counted as code, including
+        # extension words of an instruction that starts just before a table.
+        candidates = {to for site in sites.values() for to in site.candidates}
+        for start, limit in sorted(table_ranges):
+            for pc in range(start - MAX_SIZE + 2, limit, 2):
+                if pc in sites and pc + sites[pc].size > start:
+                    raise ValueError(f'disassembly at {pc:#x} overlaps table at {start:#x}')
+                if pc >= start and pc in candidates:
+                    raise ValueError(f'candidate {pc:#x} inside table at {start:#x}')
+    return sites
+
+
+def run(tool, args, image, stack=None, a5=None):
+    if tool.samefile(args.file):
+        raise ValueError('the disassembler must not be the input file')
+    command = [str(tool.absolute()), '--no-cache', '--raw', 'm68k']
+    for mapping in args.map:
+        command.extend(['--map', mapping])
+    if args.base_address is not None:
+        command.extend(['--base', args.base_address])
+    for entry in args.entry:
+        command.extend(['--entry', entry])
+    if args.vectors is not None:
+        command.extend(['--vectors', args.vectors])
+    if stack is not None:
+        command.extend(['--stack', args.stack])
+    if a5 is not None:
+        command.extend(['--a5', args.a5])
+    command.extend(['disasm', str(args.file.absolute()), '--json'])
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
+        try:
+            sites = parse(proc.stdout, image, stack, a5)
+        except ValueError as e:
+            raise ValueError(f'{tool}: {e}') from e
+        if proc.wait():
+            raise ValueError(f'{tool}: disasm exited with {proc.returncode}')
+    for pc in sorted(image.roots):
+        if pc not in sites or (decoded(sites, pc) and not sites[pc].entry):
+            raise ValueError(f'{tool}: missing disassembly root at {pc:#x}')
+    return sites
+
+
+def capstone_reference(image, pcs):
+    try:
+        import capstone as cs
+    except ImportError as e:
+        raise ValueError('--capstone needs the Python capstone package with M68K support') from e
+    ref = {}
+    try:
+        decoder = cs.Cs(cs.CS_ARCH_M68K, cs.CS_MODE_BIG_ENDIAN | cs.CS_MODE_M68K_000)
+        for pc in pcs:
+            if pc in ref:
+                continue
+            code = image.code(pc)
+            # Capstone can clip a truncated instruction's length to the buffer.
+            # Request the full length but accept only bytes inside this mapping.
+            insn = next(decoder.disasm_lite(code.ljust(MAX_SIZE, b'\0'), pc, count=1), None)
+            if insn and insn[1] <= len(code) and insn[2] != 'dc.w':
+                ref[pc] = (insn[1], mnemonic(insn[2]))
+            else:
+                ref[pc] = None
+    except cs.CsError as e:
+        raise ValueError(f'Capstone: {e}') from e
+    return ref, cs.__version__
+
+
+def reviewed_functions(path, image):
+    raw = path.read_bytes()
+    functions = set()
+    for n, line in enumerate(raw.decode().splitlines(), 1):
+        value = line.partition('#')[0].strip()
+        if value:
+            addr = number(value)
+            image.check_entry(addr)
+            if addr in functions:
+                raise ValueError(f'{path}:{n}: duplicate reviewed function {addr:#x}')
+            functions.add(addr)
+    if not functions:
+        raise ValueError(f'{path}: no reviewed functions')
+    return functions, hashlib.sha256(raw).hexdigest()
+
+
+def decoded(sites, pc):
+    return pc in sites and sites[pc].flow != 'bad'
+
+
+def resolved(sites, site):
+    if site.target is not None:
+        return decoded(sites, site.target)
+    return site.complete and all(decoded(sites, to) for to in site.candidates)
+
+
+def fixed_writes(ranges):
+    return [dict(address=hex(lo), size=hi-lo) for lo, hi in ranges]
+
+
+def a5_evidence(guard):
+    evidence = dict(writes=[], fixed=fixed_writes(guard.fixed))
+    if guard.ram:
+        evidence['ram'] = True
+    for w in guard.writes:
+        item = dict(call=hex(w.call), offset=w.offset, size=w.size)
+        if w.base is not None:
+            item['base'] = hex(w.base)
+        if w.assumed:
+            item['assumed'] = True
+        evidence['writes'].append(item)
+    return evidence
+
+
+def grouped_obligations(groups):
+    return [dict(callee=hex(to), register=reg, count=len(pcs), sites=list(map(hex, sorted(pcs))))
+            for (to, reg), pcs in sorted(groups.items(), key=lambda x: (-len(x[1]), x[0]))]
+
+
+def measure(image, sites, ref, reviewed, stack=None, a5=None):
+    totals = dict(attempts=len(sites), instructions=0, decoded_bytes=0, mapped_bytes=sum(m[2] for m in image.maps),
+                  functions=0, bad=0, bad_bytes=0, direct=0, indirect=0, resolved=0,
+                  direct_calls=0, indirect_calls=0, resolved_calls=0, branches=0, jumps=0,
+                  resolved_direct=0, resolved_indirect=0, resolved_direct_calls=0, resolved_indirect_calls=0,
+                  indirect_with_candidates=0, candidate_edges=0, table_sites=0, conditional_calls=0, stack_guarded_calls=0)
+    if ref is not None:
+        totals.update(capstone_both=0, capstone_only=0, tool_only=0, neither=0,
+                      length_mismatches=0, mnemonic_mismatches=0, agreements=0, agreement_bytes=0)
+    groups = {}
+
+    def issue(cause, pc, detail=''):
+        if cause not in groups:
+            groups[cause] = dict(cause=cause, count=0, examples=[])
+        group = groups[cause]
+        group['count'] += 1
+        if len(group['examples']) < 3:
+            group['examples'].append(f'{pc:#x}{detail}')
+
+    functions = []
+    indirect = []
+    contract_only = []
+    a5_guarded, a5_stack, a5_profile = [], [], []
+    frame_sites, stream_sites = [], []
+    obligations = defaultdict(set)
+    blocked = defaultdict(set)
+    candidates, tables, slots = set(), set(), set()
+    for pc, site in sites.items():
+        if site.flow == 'bad':
+            totals['bad'] += 1
+            totals['bad_bytes'] += site.size
+            issue('bad opcode ' + image.code(pc)[:site.size].hex(), pc)
+        else:
+            totals['instructions'] += 1
+            totals['decoded_bytes'] += site.size
+            if site.entry:
+                functions.append(pc)
+        if site.flow in TRANSFERS:
+            kind = 'indirect' if site.target is None else 'direct'
+            totals[kind] += 1
+            if site.flow == 'call':
+                totals[kind + '_calls'] += 1
+            else:
+                totals['branches' if site.flow == 'branch' else 'jumps'] += 1
+            ok = resolved(sites, site)
+            if ok:
+                totals['resolved'] += 1
+                totals['resolved_' + kind] += 1
+                if site.flow == 'call':
+                    totals['resolved_calls'] += 1
+                    totals['resolved_' + kind + '_calls'] += 1
+            if site.target is None:
+                evidence = dict(address=hex(pc), flow=site.flow, mnemonic=site.mnemonic,
+                                candidates=list(map(hex, site.candidates)), complete=site.complete, resolved=ok)
+                indirect.append(evidence)
+                if site.conditional:
+                    totals['conditional_calls'] += 1
+                    evidence['conditional'] = True
+                if site.stack_exclusions:
+                    totals['stack_guarded_calls'] += 1
+                    evidence['stack_exclusions'] = fixed_writes(site.stack_exclusions)
+                    if image.initial_sp is not None:
+                        evidence['conditional_min_low_if_high_is_vector_sp'] = conditional_floor(image, site.stack_exclusions)
+                    if (stack is not None and stack_disjoint(stack, site.stack_exclusions)
+                            and decoded(sites, site.candidates[0])):
+                        evidence['stack_resolved'] = True
+                        contract_only.append(evidence['address'])
+                if site.a5_guard:
+                    a5_guarded.append(evidence['address'])
+                    evidence['a5_guard'] = a5_evidence(site.a5_guard)
+                    if a5_disjoint(image, stack, site.a5_guard, a5) and decoded(sites, site.candidates[0]):
+                        evidence['a5_resolved'] = True
+                        needs_profile = site.a5_guard.ram or any(w.assumed for w in site.a5_guard.writes)
+                        (a5_profile if needs_profile else a5_stack).append(evidence['address'])
+                if site.frame_guard:
+                    frame_sites.append(evidence['address'])
+                    frame = dict(crossings=[])
+                    if site.frame_guard.stream:
+                        stream_sites.append(evidence['address'])
+                        frame['stream'] = True
+                    if site.frame_guard.definition is not None:
+                        frame['definition'] = hex(site.frame_guard.definition)
+                    for call, callee, reg in site.frame_guard.crossings:
+                        frame['crossings'].append(dict(call=hex(call), callee=hex(callee), register=reg))
+                        obligations[callee, reg].add(pc)
+                    evidence['frame_guard'] = frame
+                if site.barriers:
+                    evidence['barriers'] = []
+                    for at, reg in site.barriers:
+                        prior = sites[at]
+                        barrier = dict(call=hex(at), register=reg)
+                        dest = prior.target
+                        if dest is None and prior.complete and len(prior.candidates) == 1:
+                            dest = prior.candidates[0]
+                        if dest is not None:
+                            barrier['callee'] = hex(dest)
+                            blocked[dest, reg].add(pc)
+                        evidence['barriers'].append(barrier)
+                if site.candidates:
+                    totals['indirect_with_candidates'] += 1
+                    totals['candidate_edges'] += len(site.candidates)
+                    candidates.update(site.candidates)
+                if site.tables:
+                    totals['table_sites'] += 1
+                    evidence['tables'] = []
+                for start, width, targets, state, origins in site.tables:
+                    table = dict(address=hex(start), width=width, targets=list(map(hex, targets)))
+                    if state is not None:
+                        table['state_word'] = state
+                    if origins:
+                        table['selector_origins'] = [dict(call=hex(at), offset=offset) for at, offset in origins]
+                    evidence['tables'].append(table)
+                    # Shared tables and overlapping suffixes do not multiply slots.
+                    tables.add((start, width))
+                    slots.update((start + i * width, width) for i in range(len(targets)))
+                    issue(f'{site.flow} table ({width}-byte slots)', pc, f' @ {start:#x} x {len(targets)}')
+                if not site.candidates:
+                    issue(f'indirect {site.flow}: {site.mnemonic}', pc)
+                elif site.conditional:
+                    issue('call if register preserved', pc, ' -> ' + evidence['candidates'][0])
+                elif site.frame_guard:
+                    issue('call if live frames are undisturbed', pc, ' -> ' + evidence['candidates'][0])
+                elif site.stack_exclusions:
+                    issue('call if fixed writes miss stack', pc, ' -> ' + evidence['candidates'][0])
+                elif site.a5_guard:
+                    issue('call if A5 and fixed writes miss stack', pc, ' -> ' + evidence['candidates'][0])
+                elif not site.complete:
+                    issue(f'indirect {site.flow} with candidates', pc, ' -> ' + ', '.join(evidence['candidates'][:3]))
+                elif not ok:
+                    missing = next(to for to in site.candidates if not decoded(sites, to))
+                    reason = 'bad' if missing in sites else 'unreached'
+                    issue(f'indirect {site.flow} to {reason} target', pc, f' -> {missing:#x}')
+            elif not ok:
+                target = site.target
+                reason = ('odd' if target % 2 else 'unmapped' if not image.available(target) else
+                          'bad' if target in sites else 'unreached')
+                issue(f'{site.flow} to {reason} target', pc, f' -> {target:#x}')
+        if ref is not None:
+            if ref[pc] is None:
+                if site.flow == 'bad':
+                    totals['neither'] += 1
+                else:
+                    totals['tool_only'] += 1
+                    issue(f'tool only: {site.mnemonic}', pc)
+            elif site.flow == 'bad':
+                totals['capstone_only'] += 1
+                issue(f'Capstone only: {ref[pc][1]}', pc)
+            else:
+                size, name = ref[pc]
+                totals['capstone_both'] += 1
+                if size == site.size and name == site.mnemonic:
+                    totals['agreements'] += 1
+                    totals['agreement_bytes'] += size
+                if size != site.size:
+                    totals['length_mismatches'] += 1
+                    issue(f'length: {site.mnemonic} {site.size} vs Capstone {size}', pc)
+                if name != site.mnemonic:
+                    totals['mnemonic_mismatches'] += 1
+                    issue(f'mnemonic: {site.mnemonic} vs Capstone {name}', pc)
+    totals['functions'] = len(functions)
+    totals.update(distinct_candidates=len(candidates), tables=len(tables), table_slots=len(slots))
+    totals['stack_resolved_calls'] = len(contract_only)
+    totals['frame_guarded_calls'] = len(frame_sites)
+    totals.update(a5_guarded_calls=len(a5_guarded), a5_stack_resolved_calls=len(a5_stack),
+                  a5_profile_resolved_calls=len(a5_profile), a5_resolved_calls=len(a5_stack) + len(a5_profile))
+    totals['resolved_indirect_calls_under_stack'] = totals['resolved_indirect_calls'] + len(contract_only) + len(a5_stack)
+    if a5 is not None:
+        totals['resolved_indirect_calls_under_profile'] = totals['resolved_indirect_calls_under_stack'] + len(a5_profile)
+    for kind in ('direct', 'indirect'):
+        totals['unresolved_' + kind] = totals[kind] - totals['resolved_' + kind]
+        totals['unresolved_' + kind + '_calls'] = totals[kind + '_calls'] - totals['resolved_' + kind + '_calls']
+    totals['unresolved'] = totals['unresolved_direct'] + totals['unresolved_indirect']
+    if reviewed is not None:
+        found = set(functions)
+        matches = len(found & reviewed)
+        totals.update(reviewed=len(reviewed), matched_functions=matches, recall=matches / len(reviewed),
+                      precision=matches / len(found) if found else 0)
+        for pc in sorted(reviewed - found):
+            issue('missed reviewed function', pc)
+        for pc in sorted(found - reviewed):
+            issue('entry outside reviewed set', pc)
+    frame_guards = dict(sites=frame_sites, stream_sites=stream_sites, obligations=grouped_obligations(obligations))
+    result = dict(totals=totals, functions=list(map(hex, functions)), indirect=indirect,
+                  blockers=grouped_obligations(blocked), frame_guards=frame_guards,
+                  groups=sorted(groups.values(), key=lambda g: (-g['count'], g['cause'])))
+    if image.initial_sp is not None:
+        result['vector_initial_sp'] = hex(image.initial_sp)
+    if stack is not None:
+        low, high = stack
+        result['stack'] = dict(source='--stack', profile=dict(low=hex(low), high=hex(high)), contract_only=contract_only)
+    if a5_guarded or a5 is not None:
+        result['a5'] = dict(guarded=a5_guarded, stack_only=a5_stack, profile_only=a5_profile)
+        if a5 is not None:
+            result['a5'].update(source='--a5', profile=hex(a5))
+    return result
+
+
+def covers(sites, pc):
+    # Starts are even. A new bad PC can be inside a formerly decoded extension.
+    return any(decoded(sites, at) and at + sites[at].size > pc for at in range(pc, pc - MAX_SIZE, -2))
+
+
+def preserves_guard(before, after):
+    # An assumed base cannot replace a proven one, even when the values agree.
+    if not after.a5_guard and not after.stack_exclusions:
+        return False
+    fixed = after.a5_guard.fixed if after.a5_guard else after.stack_exclusions
+    if any(not any(lo <= a and b <= hi for lo, hi in before.fixed) for a, b in fixed):
+        return False
+    if not after.a5_guard:
+        return True
+    if after.a5_guard.ram and not before.ram:
+        return False
+    return all(any(old.call == new.call and old.offset <= new.offset and new.offset + new.size <= old.offset + old.size
+                   and (old.base is None or old.assumed or (new.base == old.base and not new.assumed))
+                   for old in before.writes) for new in after.a5_guard.writes)
+
+
+def compare(new, old, ref, reviewed):
+    losses = defaultdict(list)
+    for pc, before in old.items():
+        after = new.get(pc)
+        if before.flow == 'bad':
+            if after is None and not covers(new, pc):
+                losses['lost_attempts'].append(hex(pc))
+            continue
+        if not decoded(new, pc):
+            losses['lost_instructions'].append(hex(pc))
+        elif after.size != before.size and (ref is None or not ref[pc] or ref[pc][0] != after.size):
+            losses['changed_lengths'].append(hex(pc))
+        if before.entry and not (decoded(new, pc) and after.entry):
+            losses['lost_functions'].append(hex(pc))
+        if before.flow in TRANSFERS:
+            lost = not after or after.flow != before.flow or (before.target is not None and before.target != after.target)
+            if lost:
+                losses['lost_transfers'].append(hex(pc))
+            elif before.candidates and not set(before.candidates).issubset(after.candidates or (after.target,)):
+                losses['lost_candidates'].append(hex(pc))
+                lost = True
+            elif before.candidates and not before.conditional and after.conditional:
+                losses['weaker_evidence'].append(hex(pc))
+            elif before.stack_exclusions and not resolved(new, after) and (not after.stack_exclusions or any(
+                    not any(lo <= a and b <= hi for lo, hi in before.stack_exclusions)
+                    for a, b in after.stack_exclusions)):
+                losses['weaker_evidence'].append(hex(pc))
+            elif before.a5_guard and not resolved(new, after) and not preserves_guard(before.a5_guard, after):
+                losses['weaker_evidence'].append(hex(pc))
+            if resolved(old, before) and (lost or not resolved(new, after)):
+                losses['lost_resolved'].append(hex(pc))
+            if before.tables:
+                current = {table.address: table for table in after.tables} if after else {}
+                for previous in before.tables:
+                    table = current.get(previous.address)
+                    if (not table or table.width != previous.width
+                            or table.targets[:len(previous.targets)] != previous.targets):
+                        losses['lost_tables'].append(hex(pc))
+                        break
+    for pc, site in new.items():
+        if site.flow == 'bad':
+            if covers(old, pc):
+                losses['new_bad'].append(hex(pc))
+            continue
+        before = old.get(pc)
+        if reviewed is not None and site.entry and pc not in reviewed and not (decoded(old, pc) and before.entry):
+            losses['new_false_positives'].append(hex(pc))
+        if ref is not None:
+            if ref[pc] is None:
+                if not decoded(old, pc):
+                    losses['new_tool_only'].append(hex(pc))
+            else:
+                size, name = ref[pc]
+                if site.size != size and (not decoded(old, pc) or before.size == size):
+                    losses['new_length_mismatches'].append(hex(pc))
+                if site.mnemonic != name and (not decoded(old, pc) or before.mnemonic == name):
+                    losses['new_mnemonic_mismatches'].append(hex(pc))
+    return dict(losses)
+
+
+def compare_ghidra(sites, ref):
+    """Keep independent discovery separate from SLEIGH decoding at a supplied PC."""
+    listing, extra = ref['listing'], ref['extra']
+    functions = {pc for pc, s in sites.items() if s.entry and s.flow != 'bad'}
+    gh_functions = set(ref['functions'])
+    ours = {pc for pc, s in sites.items() if s.flow != 'bad'}
+    common = ours.intersection(listing)
+    totals = dict(functions=len(gh_functions), common_functions=len(gh_functions & functions),
+                  decompiled=len(gh_functions) - len(ref['failed']), instructions=len(listing),
+                  common_instructions=len(common), listing_matches=0, sleigh_matches=0,
+                  sleigh_missing=0, length_mismatches=0, mnemonic_mismatches=0,
+                  direct_checked=0, direct_matches=0, direct_target_matches=0,
+                  listing_direct_checked=0, listing_direct_matches=0, flow_kind_differences=0,
+                  listing_indirect_edges=0, shared_listing_indirect_edges=0, decompiler_extra_cases=0,
+                  decompiler_switches=len(ref['switches']), shared_indirect_sites=0,
+                  proven_listing_indirect_edges=0, conditional_listing_indirect_edges=0,
+                  indirect_exact=0, indirect_edges=0, shared_indirect_edges=0, missing_indirect_edges=0)
+    details = dict(only_ghidra_functions=sorted(gh_functions - functions),
+                   only_tool_functions=sorted(functions - gh_functions),
+                   only_ghidra_instructions=sorted(listing.keys() - ours),
+                   only_tool_instructions=sorted(ours - listing.keys()))
+    result = {k: list(map(hex, values)) for k, values in details.items()}
+    differences, transfers, indirect = {}, {}, {}
+    for pc, site in sites.items():
+        if site.flow == 'bad':
+            continue
+        row = listing.get(pc) or extra.get(pc)
+        if not row:
+            totals['sleigh_missing'] += 1
+            differences[hex(pc)] = dict(tool=[site.size, site.mnemonic], ghidra=None)
+            continue
+        size, name, kind, flows = row
+        if (size, mnemonic(name)) == (site.size, site.mnemonic):
+            totals['sleigh_matches'] += 1
+            totals['listing_matches'] += pc in listing
+        else:
+            totals['length_mismatches'] += size != site.size
+            totals['mnemonic_mismatches'] += mnemonic(name) != site.mnemonic
+            differences[hex(pc)] = dict(tool=[site.size, site.mnemonic], ghidra=[size, name])
+        if site.flow not in TRANSFERS:
+            continue
+        if site.target is not None:
+            totals['direct_checked'] += 1
+            totals['listing_direct_checked'] += pc in listing
+            totals['direct_target_matches'] += flows == [site.target]
+            totals['flow_kind_differences'] += kind != site.flow
+            if kind == site.flow and flows == [site.target]:
+                totals['direct_matches'] += 1
+                totals['listing_direct_matches'] += pc in listing
+            else:
+                transfers[hex(pc)] = dict(tool=[site.flow, hex(site.target)], ghidra=[kind, list(map(hex, flows))])
+            continue
+        if pc not in listing:
+            continue
+        totals['shared_indirect_sites'] += 1
+        # A high-level switch can also name a default reached by the bounds
+        # check, not by the machine jump. Keep these two observations distinct.
+        machine = set(flows)
+        cases = set(ref['switches'].get(pc, ()))
+        edges = machine | cases
+        candidate = set(site.candidates)
+        totals['listing_indirect_edges'] += len(machine)
+        totals['shared_listing_indirect_edges'] += len(machine & candidate)
+        if resolved(sites, site):
+            totals['proven_listing_indirect_edges'] += len(machine & candidate)
+        elif site.conditional:
+            totals['conditional_listing_indirect_edges'] += len(machine & candidate)
+        totals['decompiler_extra_cases'] += len(cases - machine)
+        totals['indirect_edges'] += len(edges)
+        totals['shared_indirect_edges'] += len(edges & candidate)
+        totals['missing_indirect_edges'] += len(edges - candidate)
+        totals['indirect_exact'] += bool(edges) and edges == candidate and resolved(sites, site)
+        indirect[hex(pc)] = dict(flow=site.flow, ghidra=list(map(hex, sorted(edges))),
+                                 listing_targets=list(map(hex, sorted(machine))),
+                                 switch_cases=list(map(hex, sorted(cases))), tool=list(map(hex, site.candidates)),
+                                 resolved=resolved(sites, site), conditional=site.conditional,
+                                 decompiler=pc in ref['switches'])
+    result.update(version=ref['version'], language=ref['language'], totals=totals,
+                  decode_differences=differences, direct_differences=transfers, indirect=indirect)
+    return result
+
+
+def ghidra_gates(current, previous, old):
+    """A shared reference can reveal changed decoding even when reach is unchanged."""
+    losses = {}
+    for key in ('decode_differences', 'direct_differences'):
+        # A new PC is new evidence, not loss of an old match. Regressions at PCs
+        # dropped entirely are caught by the normal per-site gates.
+        changed = [pc for pc in current[key] if pc not in previous[key] and decoded(old, int(pc, 16))]
+        if changed:
+            losses['new_ghidra_' + key] = changed
+    return losses
+
+
+def report(result, metrics):
+    totals = result['totals']
+    base = result.get('base')
+
+    def count(name):
+        now = totals[name]
+        if base and now != base['totals'][name]:
+            return f"{base['totals'][name]} -> {now}"
+        return str(now)
+
+    print(f"Static disassembly: {count('instructions')} instructions, {count('decoded_bytes')} / "
+          f"{count('mapped_bytes')} mapped bytes, {count('functions')} function entries, {count('bad')} bad")
+    print(f"Transfers: {count('direct')} direct, {count('indirect')} indirect; {count('resolved')} resolved, "
+          f"{count('unresolved')} unresolved")
+    print(f"Direct: {count('resolved_direct')} resolved, {count('unresolved_direct')} unresolved")
+    print(f"Indirect: {count('resolved_indirect')} resolved, {count('unresolved_indirect')} unresolved; "
+          f"{count('indirect_with_candidates')} sites with {count('candidate_edges')} candidate edges "
+          f"to {count('distinct_candidates')} distinct targets")
+    if totals['conditional_calls']:
+        print(f"Conditional calls: {count('conditional_calls')} (not counted as resolved)")
+    if totals['frame_guarded_calls']:
+        print(f"Calls conditional on live-frame noninterference: {count('frame_guarded_calls')} "
+              f"({len(result['frame_guards']['stream_sites'])} stream; may overlap conditional calls; not scored)")
+    if totals['stack_guarded_calls']:
+        print(f"Calls conditional on fixed writes missing the stack: {count('stack_guarded_calls')} (strictly unresolved)")
+    if totals['a5_guarded_calls']:
+        print(f"Calls guarded by A5 writes: {count('a5_guarded_calls')} (strictly unresolved)")
+    if 'vector_initial_sp' in result:
+        print(f"Vector slot 0: initial SP {result['vector_initial_sp']} (not a stack bound)")
+    if 'stack' in result:
+        profile = result['stack']['profile']
+        print(f"Assuming live stack bytes in [{profile['low']}, {profile['high']}): "
+              f"{totals['stack_resolved_calls']} fixed-only and {totals['a5_stack_resolved_calls']} proven-A5 additional calls, "
+              f"{totals['resolved_indirect_calls_under_stack']}/{totals['indirect_calls']} indirect calls resolved "
+              f"under this assumption (not gated)")
+    if 'resolved_indirect_calls_under_profile' in totals:
+        print(f"Assuming A5={result['a5']['profile']} and coherent RAM at marked writes: "
+              f"{totals['a5_profile_resolved_calls']} additional calls, "
+              f"{totals['resolved_indirect_calls_under_profile']}/{totals['indirect_calls']} indirect calls resolved "
+              f"under the supplied profile (not gated)")
+    if result['blockers']:
+        print('Unproven preservation at known callees (affected sites): ' + ', '.join(
+            f"{b['callee']} {b['register']} ({b['count']})" for b in result['blockers'][:5]))
+    print(f"Calls: {count('direct_calls')} direct, {count('indirect_calls')} indirect, {count('resolved_calls')} resolved "
+          f"({count('resolved_direct_calls')} direct, {count('resolved_indirect_calls')} indirect)")
+    print(f"Tables: {count('tables')} tables, {count('table_slots')} slots, {count('table_sites')} sites")
+    if 'agreements' in totals:
+        print(f"Capstone: {count('agreements')} length + mnemonic agreements of {count('capstone_both')} both decoded, "
+              f"{count('length_mismatches')} length and {count('mnemonic_mismatches')} mnemonic mismatches; "
+              f"{count('tool_only')} tool only, {count('capstone_only')} Capstone only, {count('neither')} neither")
+    if 'ghidra' in result:
+        gh = result['ghidra']
+        g = gh['totals']
+        print(f"Ghidra {gh['version']} ({gh['language']}), independent discovery: "
+              f"{g['common_functions']} shared function starts of {g['functions']}, "
+              f"{g['common_instructions']} shared PCs of {g['instructions']}; "
+              f"{g['decompiled']} decompiled functions")
+        print(f"Ghidra SLEIGH at tool PCs: {g['sleigh_matches']} length + mnemonic matches, "
+              f"{g['sleigh_missing']} missing, {g['length_mismatches']} length and "
+              f"{g['mnemonic_mismatches']} mnemonic differences; "
+              f"{g['direct_target_matches']}/{g['direct_checked']} direct destinations agree, "
+              f"{g['flow_kind_differences']} flow-kind differences")
+        print(f"Ghidra indirect edges on shared PCs: "
+              f"{g['shared_listing_indirect_edges']}/{g['listing_indirect_edges']} listing edges in tool candidate sets; "
+              f"{g['proven_listing_indirect_edges']} in resolved sets, "
+              f"{g['conditional_listing_indirect_edges']} conditional on preservation; "
+              f"{g['decompiler_extra_cases']} additional decompiler cases")
+        for key in ('only_ghidra_functions', 'only_tool_functions', 'decode_differences', 'direct_differences'):
+            if gh[key]:
+                print(f"  {key}: {len(gh[key])} ({', '.join(list(gh[key])[:3])})")
+    if 'reviewed' in totals:
+        print(f"Reviewed: {count('matched_functions')} / {count('reviewed')}, precision {count('precision')}, recall {count('recall')}")
+    for group in result['groups'][:10]:
+        print(f"{group['count']:6}  {group['cause']}: {', '.join(group['examples'])}")
+    for name, pcs in result['regressions'].items():
+        print(f"{name}: {len(pcs)} ({', '.join(pcs[:3])})")
+    print('GATE: ' + ('FAIL: ' + ', '.join(result['failures']) if result['failures'] else 'pass'))
+    if metrics:
+        for name, value in totals.items():
+            print(f'METRIC {name}={value}')
+        if 'ghidra' in result:
+            for name, value in result['ghidra']['totals'].items():
+                print(f'METRIC ghidra_{name}={value}')
+        if base:
+            print(f"METRIC regressions={len(result['regressions'])}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('tool', type=Path, metavar='TOOL')
+    parser.add_argument('file', type=Path, metavar='FILE')
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument('--map', action='append', default=[], metavar='OFFSET:ADDR:SIZE')
+    layout.add_argument('--base-address', metavar='ADDR')
+    parser.add_argument('--entry', action='append', default=[], metavar='ADDR')
+    parser.add_argument('--vectors', metavar='ADDR[:COUNT]')
+    parser.add_argument('--stack', metavar='LOW:HIGH', help='assume all live stack bytes in this even, non-ROM interval')
+    parser.add_argument('--a5', metavar='ADDRESS', help='assume this 32-bit A5 value and coherent RAM at marked writes')
+    parser.add_argument('--base', type=Path, metavar='OLD_TOOL')
+    parser.add_argument('--functions', type=Path, metavar='PATH', help='one reviewed address per line, # comments allowed')
+    parser.add_argument('--json', type=Path, metavar='PATH')
+    parser.add_argument('--metrics', action='store_true')
+    parser.add_argument('--capstone', action='store_true')
+    parser.add_argument('--ghidra', nargs='?', const='', metavar='CAPTURE',
+                        help='analyze in Ghidra; optionally save or reuse a layout-bound reference')
+    args = parser.parse_args()
+    try:
+        capture = Path(args.ghidra) if args.ghidra else None
+        if args.json and capture and args.json.resolve() == capture.resolve():
+            raise ValueError('--json must not overwrite the Ghidra capture')
+        if args.json and args.json.exists() and any(args.json.samefile(p) for p in
+                                                    (args.file, args.tool, args.base, args.functions, capture) if p and p.exists()):
+            raise ValueError('--json must not overwrite an input')
+        image = Image(args.file.read_bytes(), args)
+        stack = stack_bounds(args.stack, image)
+        a5 = number(args.a5) if args.a5 is not None else None
+        if a5 is not None and a5 >= 2**32:
+            raise ValueError('expected 32-bit --a5 address')
+        result = dict(input=image.layout, tool=str(args.tool), regressions={})
+        ghidra = None
+        if args.ghidra is not None:
+            from compare import ghidra_rom
+            ghidra = ghidra_rom.reference(image, capture)
+        reviewed = ref = None
+        if args.functions:
+            reviewed, result['functions_sha256'] = reviewed_functions(args.functions, image)
+        new = run(args.tool, args, image, stack, a5)
+        old = run(args.base, args, image) if args.base else {}
+        if args.capstone:
+            ref, result['capstone_version'] = capstone_reference(image, chain(new, old))
+        result.update(measure(image, new, ref, reviewed, stack, a5))
+        if args.base:
+            result['base'] = dict(tool=str(args.base), **measure(image, old, ref, reviewed))
+            result['regressions'] = compare(new, old, ref, reviewed)
+        if ghidra:
+            result['ghidra'] = compare_ghidra(new, ghidra)
+            if args.base:
+                result['base']['ghidra'] = compare_ghidra(old, ghidra)
+                result['regressions'].update(ghidra_gates(result['ghidra'], result['base']['ghidra'], old))
+        result['failures'] = list(result['regressions'])
+        if not result['totals']['instructions']:
+            result['failures'].append('no decoded instructions')
+        if args.json:
+            args.json.write_text(json.dumps(result, indent=2, sort_keys=True) + '\n')
+        report(result, args.metrics)
+        return int(bool(result['failures']))
+    except (OSError, ValueError) as e:
+        parser.error(str(e))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,861 @@
+"""Exercise static coverage with synthetic M68000 banks and controlled JSON Lines."""
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+import firmware as fw
+from compare import ghidra_rom
+
+
+def image(data, *maps):
+    return fw.Image(bytes.fromhex(data), SimpleNamespace(map=maps, entry=[], vectors=None, base_address=None))
+
+
+def row(pc, flow='next', text='nop', size=2, target=None, entry=False):
+    return dict(address=hex(pc), flow=flow, text=text, size=size, entry=entry,
+                target=hex(target) if target is not None else None)
+
+
+def parse(rom, *rows):
+    return fw.parse(map(json.dumps, rows), rom)
+
+
+class Coverage(unittest.TestCase):
+    def test_banks_mirrors_bad_and_unresolved_edges(self):
+        rom = image('4e75 aa 6100 000e 4e90 6006 6708 4e75',
+                    '3:0x10:12', '0:0x20:3', '0:0x30:2')
+        sites = parse(rom, row(0x10, 'call', 'bsr.w $20', 4, 0x20, True),
+                      row(0x14, 'call', 'jsr (a0)'), row(0x16, 'jump', 'bra.b $1e', target=0x1e),
+                      row(0x18, 'branch', 'beq.b $22', target=0x22, entry=True),
+                      row(0x1a, 'return', 'rts'), row(0x20, 'return', 'rts', entry=True),
+                      row(0x22, 'bad', '(bad)', 1, entry=True), row(0x30, 'return', 'rts', entry=True))
+        result = fw.measure(rom, sites, None, {0x10, 0x20, 0x1a})
+        totals = result['totals']
+        self.assertEqual(result['functions'], ['0x10', '0x18', '0x20', '0x30'])
+        self.assertEqual(totals['recall'], 2 / 3)
+        self.assertEqual(totals['precision'], 1 / 2)
+        self.assertEqual((totals['mapped_bytes'], totals['decoded_bytes'], totals['bad_bytes']), (17, 16, 1))
+        self.assertEqual((totals['direct'], totals['indirect'], totals['resolved'], totals['unresolved']), (3, 1, 1, 3))
+        self.assertEqual((totals['direct_calls'], totals['indirect_calls'], totals['resolved_calls']), (1, 1, 1))
+        issues = {g['cause']: g['examples'] for g in result['groups']}
+        self.assertEqual(issues['bad opcode aa'], ['0x22'])
+        self.assertEqual(issues['jump to unmapped target'], ['0x16 -> 0x1e'])
+        self.assertEqual(issues['branch to bad target'], ['0x18 -> 0x22'])
+
+    def test_no_credit_for_transfers_to_instruction_interiors_or_odd_pcs(self):
+        rom = image('6100 0000 6601 4e75')
+        sites = parse(rom, row(0, 'call', 'bsr.w $2', 4, 2, True),
+                      row(4, 'branch', 'bne.b $7', target=7), row(6, 'return', 'rts'))
+        result = fw.measure(rom, sites, None, None)
+        self.assertEqual(result['totals']['resolved'], 0)
+        self.assertEqual(result['totals']['unresolved_direct'], 2)
+
+    def test_conditional_calls_never_count_as_resolved_or_replace_stronger_evidence(self):
+        rom = image('4e92 4e75')
+        site = dict(row(0, 'call', 'jsr (a2)', entry=True), candidates=['0x2'])
+        end = row(2, 'return', 'rts', entry=True)
+        current = parse(rom, dict(site, conditional=True), end)
+        measured = fw.measure(rom, current, None, None)
+        self.assertEqual(measured['totals']['conditional_calls'], 1)
+        self.assertEqual(measured['totals']['resolved_indirect_calls'], 0)
+        self.assertTrue(measured['indirect'][0]['conditional'])
+        reference = dict(version='example', language=ghidra_rom.LANGUAGE, functions=[0, 2], failed=[],
+                         listing={0: [2, 'jsr', 'call', [2]], 2: [2, 'rts', '', []]}, extra={}, switches={})
+        edges = fw.compare_ghidra(current, reference)['totals']
+        self.assertEqual(edges['conditional_listing_indirect_edges'], 1)
+        self.assertEqual(edges['proven_listing_indirect_edges'], 0)
+        self.assertEqual(fw.compare(current, parse(rom, site, end), None, None), {'weaker_evidence': ['0x0']})
+        for bad in [dict(site, complete=True), dict(site, flow='jump'), dict(site, candidates=[])]:
+            with self.assertRaises(ValueError):
+                parse(rom, dict(bad, conditional=True), end)
+
+    def test_call_barriers_are_obligations_not_proofs_or_indirect_edges(self):
+        rom = image('6104 6102 4e92 4e75')
+        first = row(0, 'call', 'bsr.b $6', target=6, entry=True)
+        second = row(2, 'call', 'bsr.b $6', target=6)
+        end = row(6, 'return', 'rts', entry=True)
+        calls = [dict(call=hex(pc), register='a2') for pc in (0, 2)]
+        site = dict(row(4, 'call', 'jsr (a2)'), barriers=calls)
+        result = fw.measure(rom, parse(rom, first, second, site, end), None, None)
+        self.assertEqual(result['blockers'], [dict(callee='0x6', register='a2', count=1, sites=['0x4'])])
+        self.assertEqual(result['totals']['resolved_indirect_calls'], 0)
+        self.assertEqual(result['totals']['candidate_edges'], 0)
+        for bad in [[], calls[::-1], [calls[0]] * 2, [dict(call='0x6', register='a2')],
+                    [dict(call='0x0', register='a7')]]:
+            with self.assertRaises(ValueError):
+                parse(rom, first, second, dict(site, barriers=bad), end)
+
+    def test_frame_guard_rejects_malformed_or_unfounded_crossings(self):
+        # bsr.s $6; jsr (a2); rts; rts; dc.w -2
+        rom = image('6104 4e92 4e75 4e75 fffe')
+        first = row(0, 'call', 'bsr.b $6', target=6, entry=True)
+        call = dict(row(2, 'call', 'jsr (a2)'), candidates=['0x4'])
+        end, callee = [row(pc, 'return', 'rts', entry=True) for pc in (4, 6)]
+        crossing = dict(call='0x0', callee='0x6', register='a2')
+        guard = dict(crossings=[crossing])
+        valid = dict(call, frame_guard=guard)
+        table = dict(address='0x8', width=2, targets=['0x4'])
+        fixed = [dict(address='0x100', size=2)]
+        a5 = dict(writes=[dict(call='0x0', offset=-4, size=2)], fixed=[])
+        sites = parse(rom, first, valid, end, callee)
+        for stronger in [dict(call, stack_exclusions=fixed), dict(call, a5_guard=a5)]:
+            before = parse(rom, first, stronger, end, callee)
+            self.assertEqual(fw.compare(sites, before, None, None), {'weaker_evidence': ['0x2']})
+        invalid = [dict(valid, complete=True), dict(valid, flow='jump'), dict(valid, candidates=['0x4', '0x6']),
+                   dict(valid, stack_exclusions=fixed), dict(valid, a5_guard=a5), dict(valid, tables=[table]),
+                   dict(row(2, 'call', 'bsr.b $6', target=6), frame_guard=guard)]
+        guards = [None, [], {}, dict(guard, extra=1), dict(stream=True)]
+        guards.extend(dict(guard, stream=v) for v in [False, None, 1, 'true'])
+        guards.extend(dict(guard, definition=v) for v in ['0x0', '0x2', '0x4', '0x8', 0, None])
+        guards.extend(dict(crossings=v) for v in [
+            None, {}, [], [None], [{}], [dict(crossing, extra=1)], [crossing, dict(crossing, call='0x00')],
+            [crossing, dict(crossing, register='a1')], [dict(crossing, call='0x4')], [dict(crossing, call='0x8')],
+            [dict(crossing, call=0)], [dict(crossing, callee='0x4')], [dict(crossing, callee='0x100000000')]])
+        guards.extend(dict(crossings=[dict(crossing, register=v)]) for v in ['a7', 'd0', 'A2', 2, None])
+        invalid.extend(dict(call, frame_guard=v) for v in guards)
+        for bad in invalid:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse(rom, first, bad, end, callee)
+        prior = dict(row(0, 'call', 'jsr (a0)', entry=True), candidates=['0x6'])
+        for bad in [prior, dict(prior, conditional=True), dict(prior, candidates=['0x4'], complete=True),
+                    dict(prior, candidates=['0x4', '0x6'], complete=True),
+                    dict(prior, tables=[dict(table, targets=['0x6'])], complete=True)]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse(rom, bad, valid, end, callee)
+        for tail in [[end], [end, dict(callee, entry=False)], [end, row(6, 'bad', '(bad)', entry=True)],
+                     [callee], [dict(end, entry=False), callee]]:
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                parse(rom, first, valid, *tail)
+
+    def test_frame_guard_cycles_need_local_definitions_at_every_member(self):
+        # lea $12(pc),a2; lea $14(pc),a3; loop: jsr (a2); jsr (a3); bne.s loop; jsr (a2); rts; rts; rts
+        rom = image('45fa 0010 47fa 000e 4e92 4e93 66fa 4e92 4e75 4e75 4e75')
+        loads = [row(0, text='lea $12(pc),a2', size=4, entry=True), row(4, text='lea $14(pc),a3', size=4)]
+        a = dict(row(8, 'call', 'jsr (a2)'), candidates=['0x12'])
+        b = dict(row(10, 'call', 'jsr (a3)'), candidates=['0x14'])
+        over_a = dict(crossings=[dict(call='0x8', callee='0x12', register='a3')])
+        over_b = dict(crossings=[dict(call='0xa', callee='0x14', register='a2')])
+        tail = [row(12, 'branch', 'bne.b $8', target=8),
+                dict(row(14, 'call', 'jsr (a2)'), candidates=['0x12'], frame_guard=over_b),
+                row(16, 'return', 'rts'), row(18, 'return', 'rts', entry=True), row(20, 'return', 'rts', entry=True)]
+        left, right = dict(over_b, definition='0x0'), dict(over_a, definition='0x4')
+        loop = dict(crossings=[dict(call='0x8', callee='0x12', register='a2')])
+
+        def cycle(first, second):
+            return parse(rom, *loads, dict(a, frame_guard=first), dict(b, frame_guard=second), *tail)
+
+        for first, second in [(over_b, over_a), (left, over_a), (over_b, right), (loop, right)]:
+            with self.subTest(first=first, second=second), self.assertRaisesRegex(ValueError, 'local definition'):
+                cycle(first, second)
+        for first, second in [(left, right), (dict(loop, definition='0x0'), over_a)]:
+            result = fw.measure(rom, cycle(first, second), None, None)
+            self.assertEqual([s['frame_guard'] for s in result['indirect']], [first, second, over_b])
+            self.assertEqual(result['totals']['frame_guarded_calls'], 3)
+            self.assertEqual(result['totals']['resolved_indirect_calls'], 0)
+
+    def test_fixed_writes_are_conditions_not_stack_bounds_or_resolved_edges(self):
+        rom = image('4e92 4e75')
+        fixed = dict(address='0x1000', size=2)
+        call = dict(row(0, 'call', 'jsr (a2)', entry=True), candidates=['0x2'])
+        end = row(2, 'return', 'rts', entry=True)
+        old = parse(rom, dict(call, stack_exclusions=[fixed]), end)
+        report = fw.measure(rom, old, None, None)
+        self.assertEqual(report['indirect'][0]['stack_exclusions'], [fixed])
+        self.assertEqual(report['totals']['stack_guarded_calls'], 1)
+        self.assertEqual(report['totals']['resolved'], 0)
+        for size in [1, 3]:
+            new = parse(rom, dict(call, stack_exclusions=[dict(fixed, size=size)]), end)
+            self.assertEqual(fw.compare(new, old, None, None), {} if size == 1 else {'weaker_evidence': ['0x0']})
+        self.assertEqual(fw.compare(parse(rom, dict(call, complete=True), end), old, None, None), {})
+        for bad in [[], [dict(fixed, size=0)], [fixed, fixed], [dict(fixed, address='0xffffffff')]]:
+            with self.assertRaises(ValueError):
+                parse(rom, dict(call, stack_exclusions=bad), end)
+        with self.assertRaises(ValueError):
+            parse(rom, dict(call, complete=True, stack_exclusions=[fixed]), end)
+
+    def test_stack_bounds_are_even_half_open_ram_intervals(self):
+        rom = image('4e71 4e75', '0:4:2', '2:10:2')
+        for spec, expected in [('0:4', (0, 4)), ('6:0xa', (6, 10)), ('0xfffffffc:4294967296', (2**32 - 4, 2**32))]:
+            self.assertEqual(fw.stack_bounds(spec, rom), expected)
+        for spec in ['', '0', '0:4:8', ':4', '-4:0', '0:+4', '0:0x', '0:5', '13:18', '16:16', '14:16',
+                     '16:12', '0:6', '4:10', '8:14', '0:20', '12:0x100000002']:
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                fw.stack_bounds(spec, rom)
+
+    def test_stack_checks_bus_aliases_and_wrap_but_sp_uses_guest_addresses(self):
+        rom = image('4e71 4e75', '0:0x1fffffe:4')
+        for spec in ('0:4', '0xfffffc:0x1000000', '0x2fffffe:0x3000002', '4:0x1000004'):
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                fw.stack_bounds(spec, rom)
+        self.assertEqual(fw.stack_bounds('2:6', rom), (2, 6))
+        self.assertEqual(fw.stack_bounds('0xfffffa:0xfffffe', rom), (0xfffffa, 0xfffffe))
+        stack = (0xfffffe, 0x1000002)
+        for write in [(0, 1), (0xffffff, 0x1000000), (0x2000001, 0x2000003), (4, 0x1000004)]:
+            self.assertFalse(fw.stack_disjoint(stack, [write]))
+        self.assertTrue(fw.stack_disjoint(stack, [(2, 3), (0xfffffffc, 0xfffffffe)]))
+        args = SimpleNamespace(map=[], entry=[], vectors='0:2', base_address=None)
+        rom = fw.Image(bytes.fromhex('01000200 00000008 4e75'), args)
+        with self.assertRaisesRegex(ValueError, 'initial vector SP'):
+            fw.stack_bounds('0x100:0x200', rom)
+        self.assertEqual(fw.conditional_floor(rom, [(0x181, 0x183)]), '0x1000184')
+
+    def test_vector_sp_is_a_pointer_not_a_live_byte(self):
+        args = SimpleNamespace(map=[], entry=[], vectors='0:2', base_address=None)
+        for sp in (0, 0xff, 0x100, 0x102, 0x104, 0xffffffff):
+            rom = fw.Image(sp.to_bytes(4, 'big') + bytes.fromhex('00000008 4e75'), args)
+            self.assertEqual(fw.stack_bounds('0x100:0x104', rom), (0x100, 0x104))
+        for sp in (0xfe, 0x106):
+            rom = fw.Image(sp.to_bytes(4, 'big') + bytes.fromhex('00000008 4e75'), args)
+            with self.subTest(sp=sp), self.assertRaisesRegex(ValueError, 'initial vector SP'):
+                fw.stack_bounds('0x100:0x104', rom)
+
+    def test_stack_flag_requires_every_write_to_miss_the_contract(self):
+        rom = image('4e92 4e75')
+        stack = (0x1000, 0x1010)
+        site = dict(row(0, 'call', 'jsr (a2)', entry=True), candidates=['0x2'])
+        left = dict(address='0xffe', size=2)
+        right = dict(address='0x1010', size=1)
+        guarded = dict(site, stack_exclusions=[left, right])
+        valid = dict(guarded, stack_resolved=True)
+        end = row(2, 'return', 'rts', entry=True)
+
+        def profiled(call, tail=end):
+            sites = fw.parse(map(json.dumps, [call, tail]), rom, stack)
+            return fw.measure(rom, sites, None, None, stack)
+
+        self.assertEqual(profiled(valid)['stack']['contract_only'], ['0x0'])
+        self.assertEqual(profiled(valid, row(2, 'bad', '(bad)'))['totals']['stack_resolved_calls'], 0)
+        for writes in [[dict(left, size=3), right], [left, dict(address='0x100f', size=2)],
+                       [dict(address='0x1000', size=1)], [dict(left, size=20)]]:
+            blocked = dict(guarded, stack_exclusions=writes)
+            with self.subTest(writes=writes):
+                self.assertEqual(profiled(blocked)['stack']['contract_only'], [])
+                with self.assertRaises(ValueError):
+                    profiled(dict(blocked, stack_resolved=True))
+        with self.assertRaises(ValueError):
+            parse(rom, valid, end)
+        invalid = [guarded, dict(site, stack_resolved=True), dict(valid, complete=True),
+                   dict(valid, conditional=True), dict(valid, candidates=['0x0', '0x2']), dict(valid, flow='jump')]
+        invalid.extend(dict(guarded, stack_resolved=v) for v in [False, None, 1, 'true'])
+        for bad in invalid:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                profiled(bad)
+
+    def test_a5_guard_schema_and_call_provenance(self):
+        rom = image('6102 4e92 4e75 fffe')
+        first, end = row(0, 'call', 'bsr.b $4', target=4, entry=True), row(4, 'return', 'rts')
+        site = dict(row(2, 'call', 'jsr (a2)'), candidates=['0x4'])
+        w = dict(call='0x0', offset=-3, size=2)
+        fixed = dict(address='0x100', size=1)
+        guard = dict(writes=[w], fixed=[])
+        valid = dict(site, a5_guard=guard)
+        table = dict(address='0x6', width=2, targets=['0x4'])
+        invalid = [dict(site, a5_resolved=True), dict(valid, flow='jump'), dict(valid, candidates=[]),
+                   dict(valid, candidates=['0x0', '0x4']), dict(valid, stack_exclusions=[fixed]),
+                   dict(valid, conditional=True), dict(valid, complete=True), dict(valid, tables=[table]),
+                   dict(valid, target='0x4'), dict(valid, stack_resolved=True)]
+        invalid.extend(dict(valid, a5_resolved=v) for v in [False, 1, None, 'true'])
+        guards = [None, {}, [], dict(writes=[w]), dict(fixed=[]), dict(guard, extra=1)]
+        guards.extend(dict(guard, ram=v) for v in [False, 1, None, 'true'])
+        guards.extend(dict(guard, fixed=v) for v in [None, {}, [fixed, fixed], [dict(fixed, size=0)],
+                                                     [fixed, dict(fixed, address='0x101')]])
+        guards.extend(dict(guard, writes=v) for v in [[], None, {}, [w, w], [w, dict(w, offset=-1)],
+                                                      [w, dict(w, offset=-2)], [w, dict(w, offset=-5)],
+                                                      [dict(w, call='0x2'), w], [w, dict(w, offset=0, base='0x1')]])
+        writes = [None, {}, dict(w, extra=1), dict(w, assumed=True), dict(w, assumed=True, base='0x1')]
+        writes.extend(dict(w, assumed=v, base='0x0') for v in [False, 1, None, 'true'])
+        writes.extend(dict(w, call=v) for v in ['0x4', '0x6', 0, None, '0x100000000'])
+        writes.extend(dict(w, offset=v) for v in [-2**31-1, 2**31, True, 0.0, '0'])
+        writes.extend(dict(w, size=v) for v in [0, -1, True, 1.0, '2'])
+        writes.extend(dict(w, base=v) for v in ['0x100000000', '0', None, 0])
+        guards.extend(dict(guard, writes=[v]) for v in writes)
+        invalid.extend(dict(site, a5_guard=v) for v in guards)
+        for bad in invalid:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fw.parse(map(json.dumps, [first, bad, end]), rom, a5=0)
+        with self.assertRaises(ValueError):
+            parse(rom, first, dict(site, a5_guard=dict(writes=[dict(w, base='0x0', assumed=True)], fixed=[])), end)
+        limits = dict(writes=[dict(w, offset=-2**31), dict(w, offset=2**31-1)], fixed=[])
+        sites = parse(rom, first, dict(site, a5_guard=limits), end)
+        self.assertEqual(fw.measure(rom, sites, None, None)['indirect'][0]['a5_guard'], limits)
+
+    def test_a5_flag_checks_all_bases_bus_aliases_wrap_and_fixed_writes(self):
+        rom = image('6104 6102 4e92 4e75', '0:0x100:8')
+        calls = [row(pc, 'call', 'bsr.b $106', target=0x106) for pc in (0x100, 0x102)]
+        site = dict(row(0x104, 'call', 'jsr (a2)'), candidates=['0x106'])
+        end = row(0x106, 'return', 'rts')
+        stack = (0, 4)
+        left = dict(call='0x100', offset=-2, size=2, base='0x0')
+        right = dict(call='0x102', offset=5, size=1, base='0xffffffff')
+        fixed = dict(address='0xfffffffe', size=2)
+
+        def check(expected, writes, fixed_writes=(), bounds=stack, a5=None, tail=end, **flags):
+            guard = dict(writes=writes, fixed=list(fixed_writes), **flags)
+            call = dict(site, a5_guard=guard)
+            marked = dict(call, a5_resolved=True)
+            with self.assertRaisesRegex(ValueError, 'a5_resolved'):
+                fw.parse(map(json.dumps, [*calls, call if expected else marked, tail]), rom, bounds, a5)
+            rows = [*calls, marked if expected else call, tail]
+            report = fw.measure(rom, fw.parse(map(json.dumps, rows), rom, bounds, a5), None, None, bounds, a5)
+            self.assertEqual(report['indirect'][0]['a5_guard'], guard)
+            self.assertEqual(report['totals']['a5_resolved_calls'], int(expected and tail is end))
+            self.assertEqual(report['totals']['resolved_indirect_calls'], 0)
+            return report
+
+        check(True, [left, right], [fixed])
+        check(True, [left, right], tail=row(0x106, 'bad', '(bad)'))
+        check(False, [left, right], [dict(address='0xff000003', size=1)])
+        check(False, [dict(left, size=3), right])
+        check(False, [left, dict(right, offset=4)])
+        check(False, [dict(left, base='0x1000002')])
+        check(False, [dict(left, size=1 << 24)])
+        check(False, [left], bounds=None)
+        unknown = dict(call='0x102', offset=4, size=1)
+        check(False, [left, unknown], a5=0)
+        check(False, [left], ram=True)
+        check(False, [left, right], ram=True, a5=0)
+        check(False, [left, unknown], ram=True, a5=0)
+        odd = dict(left, base='0x11')
+        check(True, [odd], a5=17)
+        check(False, [odd], a5=17, ram=True)
+        for offset in (0xff, 0x100, 0x1000107):
+            write = dict(left, offset=offset)
+            check(True, [write], a5=0)
+            check(False, [write], a5=0, ram=True)
+        check(True, [dict(left, offset=0xfe), dict(left, offset=0x108)], a5=0, ram=True)
+        check(False, [dict(left, assumed=True)], bounds=None, a5=0)
+        for flags in [dict(ram=True), {}]:
+            report = check(True, [left], a5=0, **flags)
+            self.assertEqual(report['totals']['resolved_indirect_calls_under_stack'], int(not flags))
+            self.assertEqual(report['totals']['resolved_indirect_calls_under_profile'], 1)
+        report = check(True, [left, dict(unknown, assumed=True, base='0x0')], a5=0)
+        self.assertEqual(report['a5']['profile_only'], ['0x104'])
+        self.assertEqual(report['totals']['resolved_indirect_calls_under_stack'], 0)
+
+    def test_previous_a5_guard_must_not_gain_obligations_or_lose_a_known_base(self):
+        rom = image('6102 4e92 4e75')
+        first, end = row(0, 'call', 'bsr.b $4', target=4), row(4, 'return', 'rts')
+        call = dict(row(2, 'call', 'jsr (a2)'), candidates=['0x4'])
+        write = dict(call='0x0', offset=-4, size=4, base='0x1')
+        guard = dict(writes=[write], fixed=[dict(address='0x40', size=4)])
+        old = parse(rom, first, dict(call, a5_guard=guard), end)
+        for change in [dict(guard, ram=True), dict(guard, fixed=[dict(address='0x40', size=5)]),
+                       dict(guard, writes=[dict(write, size=5)]), dict(guard, writes=[dict(write, base='0x2')]),
+                       dict(guard, writes=[dict(call='0x0', offset=-4, size=4)])]:
+            new = parse(rom, first, dict(call, a5_guard=change), end)
+            self.assertEqual(fw.compare(new, old, None, None), {'weaker_evidence': ['0x2']})
+        self.assertEqual(fw.compare(parse(rom, first, call, end), old, None, None), {'weaker_evidence': ['0x2']})
+        for change in [dict(complete=True), dict(stack_exclusions=guard['fixed']),
+                       dict(a5_guard=dict(writes=[dict(write, offset=-3, size=2)], fixed=[]))]:
+            self.assertEqual(fw.compare(parse(rom, first, dict(call, **change), end), old, None, None), {})
+
+    def test_vector_sp_yields_only_a_conditional_even_floor(self):
+        data = bytes.fromhex('4e71 00000200 00000108 4e92 4e75')
+        rom = fw.Image(data, SimpleNamespace(map=['2:0x100:12'], entry=[], vectors='0x100:2', base_address=None))
+        site = dict(row(0x108, 'call', 'jsr (a2)', entry=True), candidates=['0x10a'])
+        for start, expected in [(0x180, '0x182'), (0x1fc, None), (0x1ff, None), (0x200, '0x10c')]:
+            writes = [dict(address=hex(start), size=1), dict(address='0x300', size=4)]
+            sites = parse(rom, dict(site, stack_exclusions=writes), row(0x10a, 'return', 'rts'))
+            report = fw.measure(rom, sites, None, None)
+            self.assertEqual(report['vector_initial_sp'], '0x200')
+            self.assertEqual(report['indirect'][0]['conditional_min_low_if_high_is_vector_sp'], expected)
+            self.assertNotIn('stack', report)
+            self.assertEqual(report['totals']['resolved_indirect_calls_under_stack'], 0)
+
+    def test_candidate_edges_do_not_count_as_proven_transfers(self):
+        rom = image('4e90 4e75 4e75')
+        call = row(0, 'call', 'jsr (a0)', entry=True)
+        tail = [row(2, 'return', 'rts'), row(4, 'return', 'rts', entry=True)]
+        old = parse(rom, dict(call, candidates=['0x4']), *tail)
+        totals = fw.measure(rom, old, None, None)['totals']
+        self.assertEqual((totals['candidate_edges'], totals['indirect_with_candidates']), (1, 1))
+        self.assertEqual((totals['resolved'], totals['unresolved']), (0, 1))
+        self.assertEqual(fw.compare(parse(rom, call, *tail), old, None, None), {'lost_candidates': ['0x0']})
+        for bad in [['0x3'], ['0x8'], ['0x4', '0x4'], []]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse(rom, dict(call, candidates=bad), *tail)
+
+    def test_indirect_tables_share_slots_but_resolve_per_site(self):
+        rom = image('4e90 4ed0 6102 4e75 4e75 00000008 00000006 00000008')
+        table = dict(address='0xa', width=4, targets=['0x8', '0x6', '0x8'])
+        edges = dict(candidates=['0x6', '0x8'], tables=[table])
+        sites = parse(rom, dict(row(0, 'call', 'jsr (a0)', entry=True), **edges, complete=True),
+                      dict(row(2, 'jump', 'jmp (a0)'), **edges),
+                      row(4, 'call', 'bsr.b $8', target=8), row(6, 'return', 'rts'), row(8, 'return', 'rts'))
+        result = fw.measure(rom, sites, None, None)
+        totals = result['totals']
+        self.assertEqual((totals['tables'], totals['table_slots'], totals['table_sites']), (1, 3, 2))
+        self.assertEqual((totals['candidate_edges'], totals['distinct_candidates']), (4, 2))
+        self.assertEqual((totals['resolved'], totals['resolved_direct'], totals['resolved_indirect']), (2, 1, 1))
+        self.assertEqual((totals['unresolved'], totals['unresolved_direct'], totals['unresolved_indirect']), (1, 0, 1))
+        self.assertEqual((totals['resolved_calls'], totals['resolved_indirect_calls']), (2, 1))
+        self.assertEqual(result['indirect'], [
+            dict(address='0x0', flow='call', mnemonic='jsr', **edges, complete=True, resolved=True),
+            dict(address='0x2', flow='jump', mnemonic='jmp', **edges, complete=False, resolved=False)])
+
+    def test_shared_dispatch_uses_union_of_multiple_tables(self):
+        rom = image('4ed0 4e75 4e75 fffc fffc 00000004')
+        first = dict(address='0x6', width=2, targets=['0x2', '0x2'])
+        second = dict(address='0xa', width=4, targets=['0x4'])
+        jump = dict(row(0, 'jump', 'jmp (a0)', entry=True), candidates=['0x2', '0x4'], complete=True)
+        tail = [row(2, 'return', 'rts'), row(4, 'return', 'rts')]
+        sites = parse(rom, dict(jump, tables=[first, second]), *tail)
+        result = fw.measure(rom, sites, None, None)
+        totals = result['totals']
+        self.assertEqual((totals['tables'], totals['table_slots'], totals['table_sites']), (2, 3, 1))
+        self.assertEqual((totals['resolved_indirect'], totals['candidate_edges']), (1, 2))
+        self.assertEqual(result['indirect'][0]['tables'], [first, second])
+        one = parse(rom, dict(jump, candidates=['0x4'], tables=[second]), *tail)
+        self.assertEqual(fw.compare(sites, one, None, None), {})
+        losses = fw.compare(one, sites, None, None)
+        self.assertEqual(losses, {'lost_tables': ['0x0'], 'lost_candidates': ['0x0'], 'lost_resolved': ['0x0']})
+        for tables in [[first], [second, first], [first, first, second], [first, second, second]]:
+            with self.subTest(tables=tables), self.assertRaises(ValueError):
+                parse(rom, dict(jump, tables=tables), *tail)
+        with self.assertRaises(ValueError):
+            parse(rom, dict(jump, tables=[first, second]), *tail, row(12))
+
+    def test_state_word_is_optional_per_word_table_only(self):
+        rom = image('4ed0 4e75 fffe fffe')
+        jump = dict(row(0, 'jump', 'jmp (a0)', entry=True), candidates=['0x2'])
+        table = dict(address='0x4', width=2, targets=['0x2'])
+        other = dict(table, address='0x6')
+        for reg, offset in [('a0', -32768), ('a2', 0), ('a7', 32767)]:
+            tables = [dict(table, state_word=dict(register=reg, offset=offset)), other]
+            sites = parse(rom, dict(jump, tables=tables), row(2, 'return', 'rts'))
+            self.assertEqual(fw.measure(rom, sites, None, None)['indirect'][0]['tables'], tables)
+        state = dict(register='a2', offset=0)
+        invalid = [None, {}, [], dict(register='a2'), dict(state, extra=0)]
+        invalid.extend(dict(state, register=v) for v in ['a8', 'd0', 'A0', None, 2])
+        invalid.extend(dict(state, offset=v) for v in [-32769, 32768, True, 0.0, '0'])
+        for bad in invalid:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse(rom, dict(jump, tables=[dict(table, state_word=bad)]))
+        with self.assertRaises(ValueError):
+            parse(rom, dict(jump, tables=[dict(table, width=4, state_word=state)]))
+        with self.assertRaises(ValueError):
+            parse(rom, dict(jump, tables=[table], state_word=state))
+
+    def test_selector_origins_identify_calls_but_do_not_bound_state_word(self):
+        # jmp (a0); bsr.s $12; ...; jsr (a1); rts; dc.w -2
+        rom = image('4ed0 610e' + ' 4e71' * 6 + ' 4e91 4e75 fffe')
+        jump = dict(row(0, 'jump', 'jmp (a0)', entry=True), candidates=['0x12'])
+        tail = [row(2, 'call', 'bsr.b $12', target=18), row(16, 'call', 'jsr (a1)'),
+                row(18, 'return', 'rts', entry=True)]
+        table = dict(address='0x14', width=2, targets=['0x12'])
+        state = dict(table, state_word=dict(register='a1', offset=-2))
+        first = dict(call='0x2', offset=-2**31)
+        second = dict(first, offset=2**31-1)
+        last = dict(call='0x10', offset=-4)
+        origins = [first, second, last]
+        annotated = dict(state, selector_origins=origins)
+        sites = parse(rom, dict(jump, tables=[annotated]), *tail)
+        result = fw.measure(rom, sites, None, None)
+        self.assertEqual(result['indirect'][0]['tables'], [annotated])
+        self.assertFalse(result['indirect'][0]['resolved'])
+        before = parse(rom, dict(jump, tables=[state], complete=True), *tail)
+        self.assertEqual(fw.compare(sites, before, None, None), {'lost_resolved': ['0x0']})
+        with self.assertRaises(ValueError):
+            parse(rom, dict(jump, tables=[dict(table, selector_origins=origins)]), *tail)
+        invalid = [None, {}, [], [None], [{}], [dict(first, extra=1)], [first, dict(first, call='0x02')],
+                   [last, first], [second, first]]
+        invalid.extend([dict(first, call=v)] for v in [2, '0x0', '0x4', '0x12', '0x100000000'])
+        invalid.extend([dict(first, offset=v)] for v in [-2**31 - 1, 2**31, True, 0.0, '0'])
+        for bad in invalid:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse(rom, dict(jump, tables=[dict(state, selector_origins=bad)]), *tail)
+
+    def test_complete_requires_every_candidate_to_be_decoded(self):
+        rom = image('4e90 4e75 303c 0000 ffff 4e75')
+        tail = [row(2, 'return', 'rts'), row(4, size=4, text='move.w #0,d0'), row(8, 'bad', '(bad)')]
+        call = dict(row(0, 'call', 'jsr (a0)', entry=True), candidates=['0x2'], complete=True)
+        good = parse(rom, call, *tail)
+        self.assertEqual(fw.measure(rom, good, None, None)['totals']['resolved_indirect'], 1)
+        for to in ('0x6', '0x8', '0xa'):
+            with self.subTest(to=to):
+                sites = parse(rom, dict(call, candidates=['0x2', to]), *tail)
+                result = fw.measure(rom, sites, None, None)
+                self.assertEqual(result['totals']['resolved_calls'], 0)
+                self.assertEqual(result['totals']['unresolved_indirect_calls'], 1)
+                self.assertFalse(result['indirect'][0]['resolved'])
+                self.assertEqual(fw.compare(sites, good, None, None), {'lost_resolved': ['0x0']})
+
+    def test_earlier_table_slots_and_resolution_cannot_be_lost(self):
+        rom = image('4ed0 4e75 4e75 fffc fffe fffc fffe')
+        table = dict(address='0x6', width=2, targets=['0x2', '0x4', '0x2'])
+        jump = dict(row(0, 'jump', 'jmp (a0)', entry=True), candidates=['0x2', '0x4'])
+        tail = [row(2, 'return', 'rts'), row(4, 'return', 'rts')]
+        old = parse(rom, dict(jump, complete=True, tables=[table]), *tail)
+        saved = parse(rom, jump, *tail)
+        self.assertEqual(fw.compare(old, saved, None, None), {})
+        self.assertEqual(fw.compare(saved, old, None, None), {'lost_tables': ['0x0'], 'lost_resolved': ['0x0']})
+        for targets in [['0x2', '0x4'], ['0x4', '0x2', '0x2']]:
+            new = parse(rom, dict(jump, complete=True, tables=[dict(table, targets=targets)]), *tail)
+            self.assertEqual(fw.compare(new, old, None, None), {'lost_tables': ['0x0']})
+        extended = dict(table, targets=table['targets'] + ['0x4'])
+        self.assertEqual(fw.compare(parse(rom, dict(jump, complete=True, tables=[extended]), *tail), old, None, None), {})
+
+    def test_reject_invalid_proof_and_table_metadata(self):
+        rom = image('4e90 4e75 fffe fffe 4e75', '0:0:8', '8:8:2')
+        call = row(0, 'call', 'jsr (a0)', entry=True)
+        candidate = dict(call, candidates=['0x2'])
+        table = dict(address='0x4', width=2, targets=['0x2', '0x2'])
+        invalid = [dict(call, complete=True), dict(call, tables=[table]), dict(candidate, table=table),
+                   dict(candidate, candidates=['0x8', '0x2']), dict(candidate, flow='branch', complete=True),
+                   dict(candidate, target='0x2', tables=[table])]
+        invalid.extend(dict(candidate, complete=value) for value in [False, 1, None, 'true'])
+        invalid.extend(dict(candidate, tables=value) for value in [None, [], table])
+        invalid.extend(dict(candidate, tables=[value]) for value in [
+            None, [], {}, dict(table, extra=1), dict(table, width=2.0), dict(table, width=1),
+            dict(table, address='0x3'), dict(table, address='0x6'), dict(table, address='0x10'),
+            dict(table, targets=[]), dict(table, targets='0x2'), dict(table, targets=[2]),
+            dict(table, targets=['0x8']), dict(table, targets=['0x2', '0x8'])])
+        for bad in invalid:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse(rom, bad)
+
+    def test_table_data_cannot_be_counted_as_instructions_or_destinations(self):
+        rom = image('303c 0000 0000 4ed0 4e75')
+        table = dict(address='0x2', width=2, targets=['0x8', '0x8'])
+        jump = dict(row(6, 'jump', 'jmp (a0)'), candidates=['0x8'], complete=True, tables=[table])
+        for bad in [row(0, size=4, text='move.w #0,d0'), row(2), row(4, 'bad', '(bad)'),
+                    dict(row(0, 'call', 'jsr (a0)'), candidates=['0x4'])]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse(rom, bad, jump, row(8, 'return', 'rts'))
+
+    def test_per_pc_losses_even_when_totals_improve(self):
+        rom = image('6102 4e75 4e75 4e75 4e75')
+        old = parse(rom, row(0, 'call', 'bsr.b $4', target=4, entry=True), row(2, 'return', 'rts'),
+                    row(4, 'return', 'rts', entry=True))
+        new = parse(rom, row(0, 'call', 'bsr.b $6', target=6, entry=True), row(4, 'return', 'rts'),
+                    row(6, 'return', 'rts', entry=True), row(8, 'return', 'rts', entry=True))
+        losses = fw.compare(new, old, None, {0, 4, 8})
+        self.assertEqual(losses['lost_functions'], ['0x4'])
+        self.assertEqual(losses['lost_instructions'], ['0x2'])
+        self.assertEqual(losses['lost_transfers'], ['0x0'])
+        self.assertEqual(losses['lost_resolved'], ['0x0'])
+        self.assertEqual(losses['new_false_positives'], ['0x6'])
+
+    def test_new_gap_in_extension_but_not_in_newly_reached_code(self):
+        rom = image('303c 1234 4e75 ffff')
+        old = parse(rom, row(0, text='move.w #$1234,d0', size=4, entry=True))
+        new = parse(rom, row(0, entry=True), row(2, 'bad', '(bad)'), row(6, 'bad', '(bad)'))
+        self.assertEqual(fw.compare(new, old, None, None)['new_bad'], ['0x2'])
+        extended = parse(rom, row(0, text='move.w #$1234,d0', size=4, entry=True), row(6, 'bad', '(bad)'))
+        self.assertEqual(fw.compare(extended, old, None, None), {})
+        self.assertEqual(fw.compare(old, extended, None, None)['lost_attempts'], ['0x6'])
+
+    def test_reject_invalid_json_and_cross_bank_lengths(self):
+        rom = image('4e71 4e75', '0:0:2', '2:2:2')
+        for rows in [[], [row(0), row(0)], [row(2), row(0)], [row(0, size=4)], [row(0, size=True)],
+                     [row(1)], [row(4)], [row(0, entry=1)], [row(0, 'unknown')], [row(0, target=0)],
+                     [row(0, 'bad', '(bad)', 1)], [row(0, text='')], [{}], [dict(row(0), address=0)]]:
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                parse(rom, *rows)
+        for line in ['header', '', json.dumps(row(0)).replace('{', '{"size":2,')]:
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                fw.parse([line], rom)
+
+    def test_vector_roots_and_disassembly_exclude_the_table(self):
+        # An extension starting at 0 cannot consume the table at 2. SP is not a root.
+        data = bytes.fromhex('4eb9 00000000 00000012 00000014 ffffffff 4e75 4e73')
+        args = SimpleNamespace(map=[], entry=[], vectors='2:4', base_address=None)
+        rom = fw.Image(data, args)
+        self.assertEqual(rom.roots, {18, 20})
+        self.assertEqual(rom.code(0), bytes.fromhex('4eb9'))
+        for rows in [[row(2)], [row(0, size=4)], [row(18, size=4), row(20)]]:
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                parse(rom, *rows)
+        for vectors in ['1:2', '2:6', '2:4:3']:
+            args.vectors = vectors
+            with self.subTest(vectors=vectors), self.assertRaises(ValueError):
+                fw.Image(data, args)
+
+    def test_ghidra_regions_preserve_vectors_and_file_offsets(self):
+        data = bytes.fromhex('4e71 00000300 00000200 4e75 4e73')
+        rom = fw.Image(data, SimpleNamespace(map=['0:0x100:12', '12:0x200:2'],
+                                             entry=[], vectors='0x102:2', base_address=None))
+        self.assertEqual(list(ghidra_rom.regions(rom)),
+                         [(0, 256, 2, True), (2, 258, 8, False), (10, 266, 2, True), (12, 512, 2, True)])
+        self.assertEqual(rom.roots, {512})
+
+    def test_ghidra_discovery_is_distinct_from_decoding_at_a_supplied_pc(self):
+        rom = image('6102 4e75 4ed0 4e75')
+        sites = parse(rom, row(0, 'call', 'bsr.b $4', target=4, entry=True),
+                      row(2, 'return', 'rts'), dict(row(4, 'jump', 'jmp (a0)', entry=True),
+                                                  candidates=['0x2', '0x6'], complete=True),
+                      row(6, 'return', 'rts'))
+        ref = dict(version='example', language=ghidra_rom.LANGUAGE, functions=[0, 6], failed=[6],
+                   listing={0: [2, 'bsr.b', 'call', [4]], 4: [2, 'jmp', 'jump', [2]], 6: [2, 'rts', '', []]},
+                   extra={2: [2, 'RTS', '', []]}, switches={4: [6, 2]})
+        result = fw.compare_ghidra(sites, ref)
+        counts = result['totals']
+        self.assertEqual((counts['common_instructions'], counts['sleigh_matches']), (3, 4))
+        self.assertEqual((counts['shared_indirect_edges'], counts['indirect_exact']), (2, 1))
+        self.assertEqual((counts['listing_indirect_edges'], counts['decompiler_extra_cases']), (1, 1))
+        self.assertEqual(counts['proven_listing_indirect_edges'], 1)
+        self.assertEqual(result['indirect']['0x4']['listing_targets'], ['0x2'])
+        self.assertEqual(result['indirect']['0x4']['switch_cases'], ['0x2', '0x6'])
+        classified = dict(sites)
+        classified[0] = sites[0]._replace(flow='jump')
+        kinds = fw.compare_ghidra(classified, ref)['totals']
+        self.assertEqual((kinds['direct_target_matches'], kinds['flow_kind_differences'], kinds['direct_matches']), (1, 1, 0))
+        self.assertEqual(result['only_tool_functions'], ['0x4'])
+        self.assertEqual(result['only_ghidra_functions'], ['0x6'])
+        self.assertEqual(result['only_tool_instructions'], ['0x2'])
+        wrong = dict(sites)
+        wrong[0] = sites[0]._replace(target=2)
+        wrong[2] = sites[2]._replace(mnemonic='rte')
+        new = fw.compare_ghidra(wrong, ref)
+        self.assertEqual(fw.ghidra_gates(new, result, sites),
+                         {'new_ghidra_decode_differences': ['0x2'], 'new_ghidra_direct_differences': ['0x0']})
+
+    @unittest.skipUnless(importlib.util.find_spec('capstone'), 'needs Python capstone')
+    def test_68000_reference_at_attempts_only_with_aliases_and_truncated_bank(self):
+        rom = image('4eb9 51c8 fffe 4e75 4e71', '0:0x20:2', '2:0x100:8')
+        sites = parse(rom, row(0x20, 'bad', '(bad)'), row(0x100, 'branch', 'DBF D0,$100', 4, 0x100, True),
+                      row(0x104, 'return', 'rts'))
+        ref, _ = fw.capstone_reference(rom, sites)
+        self.assertEqual(ref, {0x20: None, 0x100: (4, 'dbf'), 0x104: (2, 'rts')})
+        totals = fw.measure(rom, sites, ref, None)['totals']
+        self.assertEqual((totals['agreements'], totals['neither']), (2, 1))
+        self.assertEqual(totals['agreement_bytes'], 6)
+        wrong = parse(rom, row(0x20, 'bad', '(bad)'), row(0x100, 'branch', 'dbra d0,$100', 2, 0x100, True),
+                      row(0x104, 'return', 'rte'))
+        self.assertEqual(fw.compare(wrong, sites, ref, None)['new_mnemonic_mismatches'], ['0x104'])
+        self.assertEqual(fw.compare(wrong, sites, ref, None)['new_length_mismatches'], ['0x100'])
+        self.assertEqual(fw.compare(sites, wrong, ref, None), {})
+
+
+class Harness(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.rom = self.root / 'input rom'
+        self.rom.write_bytes(bytes.fromhex('4e71 4e75'))
+        self.report = self.root / 'report.json'
+
+    def tool(self, name, rows, status=0, stack=None, a5=None):
+        script = self.root / name
+        # Simulate an old tool rejecting unknown flags, or a new tool requiring the requested profile.
+        check = ''
+        for flag, value in [('--stack', stack), ('--a5', a5)]:
+            check += (f'case " $* " in *" {flag} "*) exit 2;; esac\n' if value is None else
+                      f'case " $* " in *" {flag} {value} "*) ;; *) exit 2;; esac\n')
+        script.write_text('#!/bin/sh\n' + check + 'cat <<\'LINES\'\n' + ''.join(json.dumps(r) + '\n' for r in rows)
+                          + f'LINES\nexit {status}\n')
+        script.chmod(0o755)
+        return script
+
+    def invoke(self, tool, *args):
+        return subprocess.run([sys.executable, fw.__file__, tool, self.rom, '--json', self.report, *args],
+                              capture_output=True, text=True)
+
+    def test_baseline_loss_fails_and_identical_input_passes(self):
+        rows = [row(0x100, entry=True), row(0x102, 'return', 'rts')]
+        old = self.tool('old', rows)
+        new = self.tool('new', [rows[0], row(0x102, 'bad', '(bad)')])
+        reviewed = self.root / 'functions'
+        reviewed.write_text('256 # start\n')
+        args = ['--base', old, '--base-address', '0x100', '--functions', reviewed, '--metrics']
+        done = self.invoke(new, *args)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn('METRIC decoded_bytes=2\n', done.stdout)
+        result = json.loads(self.report.read_text())
+        self.assertEqual(result['input']['sha256'], hashlib.sha256(self.rom.read_bytes()).hexdigest())
+        self.assertEqual(result['input']['maps'], [dict(address='0x100', size=4, offset=0)])
+        self.assertEqual(result['regressions']['new_bad'], ['0x102'])
+        self.assertEqual(result['base']['totals']['instructions'], 2)
+        same = self.invoke(old, *args)
+        self.assertEqual(same.returncode, 0, same.stderr)
+        self.assertEqual(json.loads(self.report.read_text())['regressions'], {})
+
+    def test_indirect_metrics_and_evidence_against_saved_schema(self):
+        self.rom.write_bytes(bytes.fromhex('4ed0 4e75 fffe fffe'))
+        jump = dict(row(0, 'jump', 'jmp (a0)', entry=True), candidates=['0x2'])
+        table = dict(address='0x4', width=2, targets=['0x2', '0x2'])
+        tail = row(2, 'return', 'rts')
+        old = self.tool('old', [jump, tail])
+        new = self.tool('new', [dict(jump, complete=True, tables=[table]), tail])
+        done = self.invoke(new, '--base', old, '--metrics')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('Indirect: 0 -> 1 resolved, 1 -> 0 unresolved', done.stdout)
+        for metric in ('resolved_indirect=1', 'unresolved_indirect=0', 'resolved_direct=0', 'tables=1',
+                       'table_slots=2', 'table_sites=1', 'distinct_candidates=1'):
+            self.assertIn(f'METRIC {metric}\n', done.stdout)
+        result = json.loads(self.report.read_text())
+        self.assertEqual(result['indirect'][0]['tables'], [table])
+        self.assertFalse(result['base']['indirect'][0]['complete'])
+        self.assertEqual(self.invoke(old, '--base', new).returncode, 1)
+        self.assertEqual(json.loads(self.report.read_text())['regressions'],
+                         {'lost_resolved': ['0x0'], 'lost_tables': ['0x0']})
+
+    def test_only_current_tool_uses_stack_and_gate_remains_strict(self):
+        self.rom.write_bytes(bytes.fromhex('4e92 4e93 4e75'))
+        call = dict(row(0, 'call', 'jsr (a2)', entry=True), candidates=['0x4'])
+        guarded = dict(call, stack_exclusions=[dict(address='0xffe', size=2)])
+        tail = [dict(row(2, 'call', 'jsr (a3)'), candidates=['0x4'], complete=True), row(4, 'return', 'rts')]
+        old = self.tool('old', [guarded, *tail])
+        new = self.tool('new', [dict(guarded, stack_resolved=True), *tail], stack='0x1000:8192')
+        args = ['--stack', '0x1000:8192', '--metrics']
+        done = self.invoke(new, '--base', old, *args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for metric in ('stack_resolved_calls=1', 'resolved_indirect_calls_under_stack=2',
+                       'resolved_indirect_calls=1', 'resolved=1', 'unresolved=1'):
+            self.assertIn(f'METRIC {metric}\n', done.stdout)
+        result = json.loads(self.report.read_text())
+        self.assertEqual(result['stack'], dict(source='--stack', profile=dict(low='0x1000', high='0x2000'),
+                                               contract_only=['0x0']))
+        self.assertNotIn('stack', result['base'])
+        self.assertEqual(result['base']['totals']['stack_resolved_calls'], 0)
+        self.assertEqual(result['indirect'][0], dict(result['base']['indirect'][0], stack_resolved=True))
+        self.assertFalse(result['indirect'][0]['resolved'])
+        proven = self.tool('proven', [dict(call, complete=True), *tail])
+        self.assertEqual(self.invoke(new, '--base', proven, *args).returncode, 1)
+        self.assertEqual(json.loads(self.report.read_text())['regressions'], {'lost_resolved': ['0x0']})
+
+    def test_a5_profiles_only_current_tool_and_tallies_each_site_once(self):
+        self.rom.write_bytes(bytes.fromhex('4e90 4e91 4e92 4e93 4e94 4e75'))
+        calls = [dict(row(i * 2, 'call', f'jsr (a{i})', entry=i == 0), candidates=['0xa']) for i in range(5)]
+        end = row(10, 'return', 'rts')
+        fixed = [dict(address='0x40', size=4)]
+        w = dict(call='0x0', offset=-1, size=1)
+        known = dict(writes=[dict(w, base='0x20')], fixed=[])
+        unknown = dict(writes=[dict(w, call='0x2')], fixed=fixed)
+        calls[0].update(complete=True)
+        calls[1].update(stack_exclusions=fixed)
+        calls[2].update(a5_guard=known)
+        calls[3].update(a5_guard=unknown)
+        calls[4].update(a5_guard=dict(known, ram=True))
+        old = self.tool('old', [*calls, end])
+        proven = self.tool('proven', [*calls[:3], dict(row(6, 'call', 'jsr (a3)'), candidates=['0xa'], complete=True),
+                                      calls[4], end])
+        stack = '0x100:512'
+        calls[1].update(stack_resolved=True)
+        calls[2].update(a5_resolved=True)
+        stack_tool = self.tool('stack', [*calls, end], stack=stack)
+        done = self.invoke(stack_tool, '--base', old, '--stack', stack)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result = json.loads(self.report.read_text())
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_stack'], 3)
+        self.assertNotIn('resolved_indirect_calls_under_profile', result['totals'])
+        calls[3].update(a5_guard=dict(unknown, writes=[dict(unknown['writes'][0], base='0x20', assumed=True)]),
+                        a5_resolved=True)
+        calls[4].update(a5_resolved=True)
+        new = self.tool('new', [*calls, end], stack=stack, a5='32')
+        done = self.invoke(new, '--base', old, '--stack', stack, '--a5', '32', '--metrics')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for metric in ['stack_resolved_calls=1', 'a5_guarded_calls=3', 'a5_resolved_calls=3',
+                       'a5_stack_resolved_calls=1', 'a5_profile_resolved_calls=2',
+                       'resolved_indirect_calls_under_stack=3', 'resolved_indirect_calls_under_profile=5',
+                       'resolved_indirect_calls=1', 'unresolved_indirect_calls=4']:
+            self.assertIn(f'METRIC {metric}\n', done.stdout)
+        result = json.loads(self.report.read_text())
+        self.assertEqual(result['a5'], dict(source='--a5', profile='0x20', guarded=['0x4', '0x6', '0x8'],
+                                            stack_only=['0x4'], profile_only=['0x6', '0x8']))
+        self.assertEqual(result['stack']['contract_only'], ['0x2'])
+        self.assertNotIn('profile', result['base']['a5'])
+        for key in ['resolved', 'resolved_indirect_calls', 'unresolved', 'candidate_edges', 'instructions']:
+            self.assertEqual(result['totals'][key], result['base']['totals'][key])
+        done = self.invoke(new, '--base', proven, '--stack', stack, '--a5', '32')
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual(json.loads(self.report.read_text())['regressions'], {'lost_resolved': ['0x6']})
+
+    def test_frame_guards_group_sites_without_credit_under_any_profile(self):
+        # bsr.s $10; jsr (a0)..(a4); rts; nop; rts
+        self.rom.write_bytes(bytes.fromhex('610e 4e90 4e91 4e92 4e93 4e94 4e75 4e71 4e75'))
+        calls = [row(0, 'call', 'bsr.b $10', target=16, entry=True)]
+        calls.extend(dict(row(2 + 2*i, 'call', f'jsr (a{i})'), candidates=['0x10']) for i in range(5))
+        calls[1].update(complete=True)
+        calls[2].update(stack_exclusions=[dict(address='0x40', size=2)])
+        calls[3].update(a5_guard=dict(writes=[dict(call='0x0', offset=2, size=2, base='0x20')], fixed=[], ram=True))
+        calls[4].update(conditional=True, barriers=[dict(call='0x0', register='a0')])
+        tail = [row(12, 'return', 'rts'), row(16, 'return', 'rts', entry=True)]
+        old = self.tool('old', [*calls, *tail])
+        strict = self.tool('strict', [*calls[:5], dict(calls[5], complete=True), *tail])
+        crossing = dict(call='0x0', callee='0x10', register='a0')
+        first = dict(crossings=[crossing, dict(crossing, register='a6'),
+                                *(dict(crossing, call=hex(at)) for at in (2, 4, 6))])
+        second = dict(crossings=[dict(crossing, call='0x8')], stream=True)
+        calls[2].update(stack_resolved=True)
+        calls[3].update(a5_resolved=True)
+        calls[4].update(frame_guard=first)
+        calls[5].update(frame_guard=second)
+        new = self.tool('new', [*calls, *tail], stack='0x100:512', a5='32')
+        args = ['--stack', '0x100:512', '--a5', '32', '--metrics']
+        done = self.invoke(new, '--base', old, *args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('METRIC frame_guarded_calls=2\n', done.stdout)
+        self.assertIn('1 stream', done.stdout)
+        result = json.loads(self.report.read_text())
+        guarded = ['0x8', '0xa']
+        self.assertEqual(result['frame_guards'], dict(sites=guarded, stream_sites=['0xa'], obligations=[
+            dict(callee='0x10', register='a0', count=2, sites=guarded),
+            dict(callee='0x10', register='a6', count=1, sites=['0x8'])]))
+        self.assertEqual(result['blockers'], result['base']['blockers'])
+        self.assertEqual([s['frame_guard'] for s in result['indirect'][-2:]], [first, second])
+        totals = result['totals']
+        self.assertEqual(totals['conditional_calls'], 1)
+        self.assertEqual(totals['resolved_indirect_calls'], 1)
+        self.assertEqual(totals['resolved_indirect_calls_under_stack'], 2)
+        self.assertEqual(totals['resolved_indirect_calls_under_profile'], 3)
+        self.assertEqual(totals['candidate_edges'], 5)
+        self.assertEqual(self.invoke(new, '--base', strict, *args).returncode, 1)
+        self.assertEqual(json.loads(self.report.read_text())['regressions'], {'lost_resolved': ['0xa']})
+
+    def test_a5_accepts_only_unsigned_guest_addresses_and_does_not_imply_stack(self):
+        rows = [row(0, entry=True), row(2, 'return', 'rts')]
+        for spec in ['0', '0x0', '0xffffffff', '4294967295']:
+            tool = self.tool('tool', rows, a5=spec)
+            done = self.invoke(tool, '--a5', spec)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            result = json.loads(self.report.read_text())
+            self.assertEqual(result['a5']['profile'], hex(int(spec, 0)))
+            self.assertNotIn('stack', result)
+        for spec in ['', '-1', '0x', '+1', '0x100000000', '4294967296', '1:2', ' 1']:
+            with self.subTest(spec=spec):
+                self.assertEqual(self.invoke(self.tool('bad', rows, a5=spec), '--a5', spec).returncode, 2)
+
+    def test_cached_ghidra_reference_cannot_be_reused_for_different_roots_or_bytes(self):
+        tool = self.tool('tool', [row(0, entry=True), row(2, 'return', 'rts')])
+        path = self.root / 'capture.json'
+        path.write_text(json.dumps(dict(input=image('4e71 4e75').layout, schema=ghidra_rom.SCHEMA,
+                                        language=ghidra_rom.LANGUAGE, version='fixture', functions=[0], failed=[],
+                                        listing={0: [2, 'nop', '', []], 2: [2, 'rts', '', []]}, extra={}, switches={})))
+        args = ['--ghidra', path, '--metrics']
+        result = self.invoke(tool, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('METRIC ghidra_sleigh_matches=2', result.stdout)
+        profiled = self.tool('profiled', [row(0, entry=True), row(2, 'return', 'rts')], stack='4:8', a5='0x0')
+        reused = self.invoke(profiled, *args, '--stack', '4:8', '--a5', '0x0')
+        self.assertEqual(reused.returncode, 0, reused.stderr)
+        self.assertEqual(json.loads(self.report.read_text())['input'], json.loads(path.read_text())['input'])
+        self.assertEqual(self.invoke(tool, *args, '--entry', '2').returncode, 2)
+        self.assertEqual(self.invoke(tool, *args, '--base-address', '16').returncode, 2)
+        self.rom.write_bytes(bytes.fromhex('4e75 4e71'))
+        self.assertEqual(self.invoke(tool, *args).returncode, 2)
+        self.rom.write_bytes(bytes.fromhex('4e71 4e75'))
+        damaged = json.loads(path.read_text())
+        damaged['extra'] = damaged['listing']
+        path.write_text(json.dumps(damaged))
+        self.assertEqual(self.invoke(tool, *args).returncode, 2)
+
+    def test_empty_partial_failed_and_undecodable_are_not_passing_runs(self):
+        old = self.tool('failed', [row(0, entry=True)], 3)
+        new = self.tool('new', [row(0, entry=True)])
+        self.assertEqual(self.invoke(new, '--base', old).returncode, 2)
+        self.assertEqual(self.invoke(self.tool('empty', [])).returncode, 2)
+        self.assertFalse(self.report.exists())
+        self.assertEqual(self.invoke(new, '--entry', '2').returncode, 2)
+        self.assertEqual(self.invoke(self.tool('bad', [row(0, 'bad', '(bad)')])).returncode, 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
