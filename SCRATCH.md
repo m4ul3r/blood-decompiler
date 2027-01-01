@@ -1554,6 +1554,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
     (`while (left > 0) left--;`), and so are globals that the loop keeps in registers, as they are always there.
   - The way past the loop and the one out of it have to do the same (`Ways`), also if the compiler has copied that code. What a test
     has shown to be a number counts as one.
+  - What is used after the loop is the loop's own value. One with a known number in it, as the last round has it, can only show that both ways
+    return the same, and gets no variable: `if (n == 0) return 99;` was lost in front of a sum.
   - A result that only a round computes gets a variable, which starts with what the way past the loop returns: `r = -1; while (c) r = f();
     return r;`. Not if that is where the loop's own variable starts: `if (!p) return 0; while (p->next) p = p->next; return p;`.
   - `while (p < end)` becomes `p != end`, and only the copy in front shows the `<` (`keep_order`).
@@ -1569,6 +1571,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - A variable that is set again only if a test holds (`src/emit/statements/updates`) has an `if` and no `x = c ? y : x`, unless the test asks
   about `x`, as in `m = m < r ? r : m`: that can also be a macro for the larger of two. Of 424 functions with such a choice,
   only one had the graph of its source.
+- A choice that is used more than once has a variable (`Planner.decide`), although it is as short as `x + 1`: each copy would be one more
+  branch to read. In unoptimized code, what is there twice was so in the source.
 - A signed division by a power of two is a shift, and a negative number is moved up before it. Each processor does that in its own way:
   with a choice, with a mask of the sign, with the top bits of the sign or with a jump. `src/ir/divide` knows all of them, also for the
   remainder. A short or a `char` stays a shift, and so does a product for a division of a small number (`x * 205 >> 11` is `x / 10`).
@@ -1633,7 +1637,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   it on. Words do not have that yet, so `static int f()` behind `int g() { return f(); }` can still end up without a result.
   For reading, `src/lift/inference/unclaimed` takes results away once everybody has been looked at, if no caller needs them and the
   code shows that what is in the register was there for something else. A zero, a sum that nothing else needs and a number that
-  a test has settled can be there on purpose, so those stay.
+  a test has settled can be there on purpose, so those stay. So does a parameter from another register, which the code has moved there.
   On ARM64, so does what the first argument makes way for, without a call that needs the register (`Lifted.frees_result`). On 32-bit
   ARM, that says nothing: of 38 functions in DecBench that it would give a result, 32 have none.
   The code can also contradict itself: no function returns a `float` on one path and a `double` on another. Only widths
