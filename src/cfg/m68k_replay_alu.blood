@@ -1,0 +1,294 @@
+/// Scalar facts for one invocation. Only a defined, known condition can remove
+/// an edge. X survives comparisons and logical operations independently of C.
+namespace cfg
+
+@derive(Copy, Eq)
+priv struct M68kReplayFlags {
+    priv x: Option<bool> = .None
+    priv n: Option<bool> = .None
+    priv z: Option<bool> = .None
+    priv v: Option<bool> = .None
+    priv c: Option<bool> = .None
+    // An interval can prove <= without distinguishing < from equality.
+    priv ls: Option<bool> = .None
+}
+
+priv fn m68k_replay_either(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    if a == .Some(true) || b == .Some(true) { return .Some(true) }
+    if a == .Some(false) && b == .Some(false) { return .Some(false) }
+    .None
+}
+
+priv fn m68k_replay_test(flags: M68kReplayFlags, cc: u8) -> Option<bool> {
+    // Each odd condition is the complement of the preceding even one.
+    let odd = match cc >> 1 {
+        0 => false
+        1 => if flags.ls is .Some(ls) { ls } else { m68k_replay_either(flags.c, flags.z)? }
+        2 => flags.c?
+        3 => flags.z?
+        4 => flags.v?
+        5 => flags.n?
+        6 | 7 => {
+            if cc >= 14 && flags.z == .Some(true) { true }
+            else {
+                let less = flags.n? != flags.v?
+                if cc < 14 || less { less } else { flags.z? }
+            }
+        }
+        _ => return .None
+    }
+    .Some(if cc & 1 == 0 { !odd } else { odd })
+}
+
+priv fn m68k_replay_mask(size: u8) -> u32 {
+    match size { 1 => 0xff, 2 => 0xffff, 4 => 0xffff_ffff, _ => 0 }
+}
+
+priv fn m68k_replay_number(value: M68kValue, size: u8) -> Option<u32> {
+    let mask = m68k_replay_mask(size)
+    if mask == 0 || m68k_index_width(value) < size { return .None }
+    .Some(value.delta.to_u32() & mask)
+}
+
+priv fn m68k_replay_bits(bits: u32, size: u8 = 4) -> M68kValue {
+    let origin: M68kOrigin = match size { 4 => .Number, 2 => .LowWord, 1 => .LowByte, _ => .Unknown }
+    M68kValue { origin, delta: (bits & m68k_replay_mask(size)).to_i32() }
+}
+
+/// A partial write preserves old upper bytes, but never the old value of a
+/// written byte that is unknown in the source.
+priv fn m68k_replay_merge(value: M68kValue, dst: M68kValue, size: u8) -> M68kValue {
+    if value.hint { return M68kValue {} }
+    if size == 4 { return value }
+    let read = m68k_index_width(value)
+    if read < size { return m68k_replay_bits(value.delta.to_u32(), read) }
+    let mask = m68k_replay_mask(size)
+    let merged = (dst.delta.to_u32() & ~mask) | (value.delta.to_u32() & mask)
+    m68k_replay_bits(merged, std.num.max(size, m68k_index_width(dst)))
+}
+
+priv fn m68k_replay_nz(value: u32, size: u8, mut flags: M68kReplayFlags) {
+    flags.n = .Some(value > m68k_replay_mask(size) >> 1)
+    flags.z = .Some(value == 0)
+}
+
+priv fn m68k_replay_logic(value: M68kValue, size: u8, mut flags: M68kReplayFlags) {
+    flags = M68kReplayFlags { x: flags.x, c: .Some(false), v: .Some(false) }
+    if m68k_replay_number(value, size) is .Some(k) { m68k_replay_nz(k, size, mut flags) }
+}
+
+priv fn m68k_replay_move(value: M68kValue, dst: M68kValue, size: u8, mut flags: M68kReplayFlags) -> M68kValue {
+    m68k_replay_logic(value, size, mut flags)
+    m68k_replay_merge(value, dst, size)
+}
+
+/// Comparisons operate on guest longwords, not the 24-bit bus. Include the
+/// empty stack at HIGH and decline a range that crosses the longword boundary.
+priv fn m68k_replay_interval(value: M68kValue, bounds: raw.StackBounds) -> Option<(i64, i64)> {
+    if m68k_replay_number(value, 4) is .Some(k) { return .Some((k.to_i64(), k.to_i64())) }
+    if value.hint || value.origin != .Input(15) || !bounds.valid() { return .None }
+    let low = bounds.low.to_i64() + value.delta.to_i64()
+    let high = bounds.high.to_i64() + value.delta.to_i64()
+    if low < 0 || high > 0xffff_ffff { return .None }
+    .Some((low, high))
+}
+
+priv fn m68k_replay_order(a: M68kValue, b: M68kValue, bounds: raw.StackBounds, mut flags: M68kReplayFlags) {
+    let .Some((lo, hi)) = m68k_replay_interval(a, bounds) else { return }
+    let .Some((min, max)) = m68k_replay_interval(b, bounds) else { return }
+    if a.origin == .Input(15) && b.origin == .Input(15) {
+        // Both use the same entry A7, and neither addition wrapped.
+        flags.c = .Some(a.delta < b.delta)
+    } else {
+        if hi < min || lo > max { flags.z = .Some(false) }
+        if hi < min || lo >= max { flags.c = .Some(hi < min) }
+        if hi <= min || lo > max { flags.ls = .Some(hi <= min) }
+    }
+}
+
+/// a +/- (b + X), with X zero outside the extend family. Keep the original
+/// operand signs for overflow even when adding X alone would change one.
+priv fn m68k_replay_sum(op: m68k.Op, a: M68kValue, b: M68kValue, size: u8,
+                        bounds: raw.StackBounds, mut flags: M68kReplayFlags) -> M68kValue {
+    let add = op is .Add | .Addi | .Addq | .Addx
+    let extend = op is .Addx | .Subx | .Negx
+    let compare = op is .Cmp | .Cmpa | .Cmpi | .Cmpm
+    let prior = flags
+    flags = M68kReplayFlags {}
+    if compare { flags.x = prior.x }
+    if extend && prior.x.is_none() { return M68kValue {} }
+    let extra = if extend && prior.x == .Some(true) { 1i64 } else { 0i64 }
+    let result = M68kValue {}
+    let mask = m68k_replay_mask(size)
+    let width = std.num.min(size, std.num.min(m68k_index_width(a), m68k_index_width(b)))
+    if width != 0 {
+        let left = a.delta.to_u32() & mask
+        let right = b.delta.to_u32() & mask
+        let by = right.to_i64() + extra
+        let sum = left.to_i64() + (if add { by } else { -by })
+        let bits = sum.to_u32() & mask
+        result = m68k_replay_bits(bits, width)
+        if width == size {
+            let signs = if add { ~(left ^ right) } else { left ^ right }
+            flags.v = .Some(((left ^ bits) & signs) > (mask >> 1))
+            flags.c = .Some(sum < 0 || sum > mask.to_i64())
+        }
+    } else if !a.hint && !b.hint {
+        if !add && a.origin is .Input(_) && a.origin == b.origin {
+            let difference = a.delta.to_i64() - b.delta.to_i64()
+            result = m68k_replay_bits((difference - extra).to_u32(), size)
+            if difference.to_u32() & mask == 0 {
+                flags.c = .Some(extra != 0)
+                flags.v = .Some(false)
+            }
+        } else if size == 4 {
+            if a.origin is .Input(_) && b.origin == .Number {
+                let by = b.delta.to_i64() + extra
+                result = m68k_replay_plus(a, if add { by } else { -by })
+            } else if add && b.origin is .Input(_) && a.origin == .Number {
+                result = m68k_replay_plus(b, a.delta.to_i64() + extra)
+            }
+        }
+        if size == 4 && !add && extra == 0 { m68k_replay_order(a, b, bounds, mut flags) }
+    }
+    if m68k_replay_number(result, size) is .Some(bits) { m68k_replay_nz(bits, size, mut flags) }
+    if extend {
+        if prior.z == .Some(false) { flags.z = .Some(false) }
+        else if flags.z == .Some(true) { flags.z = prior.z }
+    }
+    if !compare { flags.x = flags.c }
+    result
+}
+
+/// Known low lanes can become a full constant after e.g. AND.L #$ffff,Dn.
+priv fn m68k_replay_bitwise(op: m68k.Op, src: M68kValue, dst: M68kValue) -> M68kValue {
+    let left = m68k_replay_mask(m68k_index_width(dst))
+    let right = m68k_replay_mask(m68k_index_width(src))
+    let a = dst.delta.to_u32() & left
+    let b = src.delta.to_u32() & right
+    let known = left & right
+    let bits = match op {
+        .And | .Andi => { known |= (left & ~a) | (right & ~b); a & b }
+        .Or | .Ori => { known |= a | b; a | b }
+        .Not => { known = left; ~a }
+        _ => a ^ b
+    }
+    if known == 0xffff_ffff { return m68k_replay_bits(bits) }
+    if known & 0xffff == 0xffff { return m68k_replay_bits(bits, 2) }
+    if known & 0xff == 0xff { return m68k_replay_bits(bits, 1) }
+    M68kValue {}
+}
+
+priv fn m68k_replay_shift(i: m68k.Insn, src: M68kValue, dst: M68kValue, mut flags: M68kReplayFlags) -> M68kValue {
+    let count = if i.second == .None { Option<u32>.Some(1) } else { m68k_replay_number(src, 1) }
+    let old_x = flags.x
+    flags = M68kReplayFlags {}
+    if i.op != .Asl { flags.v = .Some(false) }
+    let .Some(k) = count else { return M68kValue {} }
+    let n = (k & 63).to_u64()
+    if n == 0 {
+        flags.x = old_x
+        m68k_replay_logic(dst, i.size, mut flags)
+        return dst
+    }
+    let .Some(value) = m68k_replay_number(dst, i.size) else { return M68kValue {} }
+    let width = i.size.to_u64() * 8
+    let sign = 1i64 << (width - 1).to_i64()
+    let signed = (value.to_i64() ^ sign) - sign
+    let result = if i.op is .Lsl | .Asl {
+        // Clamping at the operand width suffices for overflow: every
+        // nonzero operand has changed sign at least once by then.
+        if i.op == .Asl {
+            let scaled = signed << std.num.min(n, width).to_i64()
+            flags.v = .Some(scaled < -sign || scaled >= sign)
+        }
+        let wide = value.to_u64() << n
+        flags.c = .Some((wide >> width) & 1 != 0)
+        wide.to_u32()
+    } else {
+        let wide = if i.op == .Asr { signed } else { value.to_i64() }
+        flags.c = .Some((wide >> (n - 1).to_i64()) & 1 != 0)
+        (wide >> n.to_i64()).to_u32()
+    }
+    let bits = result & m68k_replay_mask(i.size)
+    flags.x = flags.c
+    m68k_replay_nz(bits, i.size, mut flags)
+    m68k_replay_merge(m68k_replay_bits(bits), dst, i.size)
+}
+
+/// DIVU writes a packed long but tests only its quotient. An overflowing
+/// quotient leaves the dividend in place with undefined N and Z.
+priv fn m68k_replay_divu(src: M68kValue, dst: M68kValue, mut flags: M68kReplayFlags) -> Option<M68kValue> {
+    flags = M68kReplayFlags { x: flags.x, c: .Some(false) }
+    let .Some(b) = m68k_replay_number(src, 2) else { return .Some(M68kValue {}) }
+    if b == 0 { return .None }
+    let .Some(a) = m68k_replay_number(dst, 4) else { return .Some(M68kValue {}) }
+    let q = a / b
+    flags.v = .Some(q > 0xffff)
+    if q > 0xffff { return .Some(dst) }
+    m68k_replay_nz(q, 2, mut flags)
+    .Some(m68k_replay_bits(((a % b) << 16) | q))
+}
+
+/// Operands arrive in Motorola order before truncation. Return the entire
+/// destination after the operation, unchanged for a comparison or test.
+priv fn m68k_replay_alu(i: m68k.Insn, src: M68kValue, dst: M68kValue, bounds: raw.StackBounds,
+                        mut flags: M68kReplayFlags) -> Option<M68kValue> {
+    if i.second is .Ccr | .Sr || m68k_replay_mask(i.size) == 0 { return .None }
+    let result = match i.op {
+        .Add | .Addi | .Addq | .Addx | .Sub | .Subi | .Subq | .Subx | .Neg | .Negx => {
+            if i.second is .Address(_) { return .None }
+            let neg = i.op is .Neg | .Negx
+            let a = if neg { m68k_replay_bits(0) } else { dst }
+            let b = if neg { dst } else { src }
+            let value = m68k_replay_sum(i.op, a, b, i.size, bounds, mut flags)
+            m68k_replay_merge(value, dst, i.size)
+        }
+        .Cmp | .Cmpa | .Cmpi | .Cmpm => {
+            let word = i.op == .Cmpa && i.size == 2
+            let value = if word {
+                if m68k_replay_number(src, 2) is .Some(k) { m68k_replay_bits(k.to_i16().to_u32()) }
+                else { M68kValue {} }
+            } else { src }
+            let _ = m68k_replay_sum(i.op, dst, value, if word { 4 } else { i.size }, bounds, mut flags)
+            dst
+        }
+        .Tst => { m68k_replay_logic(dst, i.size, mut flags); dst }
+        .Btst | .Bchg | .Bclr | .Bset => {
+            // A bit test changes only Z. A relation between the previous
+            // Z and C is no longer a valid reason to prune BHI or BLS.
+            flags.ls = .None
+            flags.z = .None
+            let .Some(n) = m68k_replay_number(src, 1) else {
+                return .Some(if i.op == .Btst { dst } else { M68kValue {} })
+            }
+            let bit = 1u32 << (n & (8 * i.size.to_u32() - 1))
+            if m68k_replay_number(dst, i.size) is .Some(bits) { flags.z = .Some(bits & bit == 0) }
+            if i.op == .Btst { return .Some(dst) }
+            let value = match i.op {
+                .Bchg => m68k_replay_bitwise(.Eor, m68k_replay_bits(bit), dst)
+                .Bclr => m68k_replay_bitwise(.And, m68k_replay_bits(~bit), dst)
+                _ => m68k_replay_bitwise(.Or, m68k_replay_bits(bit), dst)
+            }
+            m68k_replay_merge(value, dst, i.size)
+        }
+        .Clr | .Ext | .Mulu | .Muls => {
+            let value = m68k_index_data(i, dst, src)
+            m68k_replay_logic(value, if i.op is .Mulu | .Muls { 4 } else { i.size }, mut flags)
+            value
+        }
+        .And | .Andi | .Or | .Ori | .Eor | .Eori | .Not => {
+            m68k_replay_move(m68k_replay_bitwise(i.op, src, dst), dst, i.size, mut flags)
+        }
+        .Swap => {
+            let value = if m68k_replay_number(dst, 4) is .Some(k) { m68k_replay_bits((k << 16) | (k >> 16)) }
+                        else { M68kValue {} }
+            m68k_replay_logic(value, 4, mut flags)
+            value
+        }
+        .Asl | .Asr | .Lsl | .Lsr => m68k_replay_shift(i, src, dst, mut flags)
+        .Divu => return m68k_replay_divu(src, dst, mut flags)
+        _ => return .None
+    }
+    .Some(result)
+}

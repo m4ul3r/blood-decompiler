@@ -133,6 +133,27 @@ class Coverage(unittest.TestCase):
             with self.subTest(tail=tail), self.assertRaises(ValueError):
                 parse(rom, first, valid, *tail)
 
+    def test_stopped_replay_keeps_the_actual_call_chain_but_earns_no_credit(self):
+        rom = image('6104 4e92 4e75 4250 4e75')
+        stop = dict(pc='0x6', reason='unknown store', calls=['0x0'])
+        frame = dict(crossings=[dict(call='0x0', callee='0x6', register='a2')])
+        stack = (0x100, 0x200)
+
+        def check(s, bounds=stack):
+            rows = [row(0, 'call', 'bsr.b $6', target=6, entry=True),
+                    dict(row(2, 'call', 'jsr (a2)'), candidates=['0x4'], frame_guard=dict(frame, replay_stop=s)),
+                    row(4, 'return', 'rts', entry=True), row(6, text='clr.w (a0)', entry=True), row(8, 'return', 'rts')]
+            return fw.parse(map(json.dumps, rows), rom, bounds)
+
+        result = fw.measure(rom, check(stop), None, None, stack)
+        self.assertEqual(result['indirect'][0]['frame_guard']['replay_stop'], stop)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_stack'], 0)
+        for bad in [None, dict(stop, calls=['0x6']), dict(stop, pc=None), dict(stop, reason=''), dict(stop, calls=None)]:
+            with self.assertRaises(ValueError):
+                check(bad)
+        with self.assertRaises(ValueError):
+            check(stop, None)
+
     def test_frame_guard_cycles_need_local_definitions_at_every_member(self):
         # lea $12(pc),a2; lea $14(pc),a3; loop: jsr (a2); jsr (a3); bne.s loop; jsr (a2); rts; rts; rts
         rom = image('45fa 0010 47fa 000e 4e92 4e93 66fa 4e92 4e75 4e75 4e75')
@@ -246,6 +267,163 @@ class Coverage(unittest.TestCase):
         for bad in invalid:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 profiled(bad)
+
+    def test_stack_replay_validates_bounds_and_merged_outputs(self):
+        rom = image('518f 6104 4e91 4e75 4e75')
+        head = [row(0, text='subq.l #8,a7', entry=True), row(2, 'call', 'bsr.b $8', target=8)]
+        call = dict(row(4, 'call', 'jsr (a1)'), candidates=['0x6'])
+        tail = [row(at, 'return', 'rts', entry=True) for at in (6, 8)]
+        stack = (0x100, 0x10c)
+        crossing = dict(call='0x2', callee='0x8', depth=4, outputs=[[0, 1], [2, 8]])
+        replay = dict(entry='0x0', depth=12, steps=5, crossings=[crossing])
+        valid = dict(call, stack_replay=replay, stack_resolved=True)
+
+        def check(site, bounds=stack):
+            return fw.parse(map(json.dumps, [*head, site, *tail]), rom, bounds)
+
+        sites = check(valid)
+        result = fw.measure(rom, sites, None, None, stack)
+        self.assertEqual(result['indirect'][0]['stack_replay'], replay)
+        self.assertEqual(result['stack']['replay']['output_bytes'], 7)
+        for bounds in (None, (0x100, 0x10a)):
+            with self.assertRaises(ValueError):
+                check(valid, bounds)
+        with self.assertRaises(ValueError):
+            fw.measure(rom, sites, None, None, (0x200, 0x20c))
+        fixed = [dict(address='0x80', size=2)]
+        a5 = dict(writes=[dict(call='0x2', offset=0, size=2)], fixed=[])
+        frame = dict(crossings=[dict(call='0x2', callee='0x8', register='a1')])
+        invalid = [dict(call, stack_replay=replay), dict(valid, complete=True), dict(valid, conditional=True),
+                   dict(valid, flow='jump'), dict(valid, text='nop'), dict(valid, candidates=['0x6', '0x8']),
+                   dict(valid, stack_exclusions=fixed), dict(valid, frame_guard=frame), dict(valid, a5_guard=a5),
+                   dict(valid, word_guard=dict(a5, reads=[])), dict(valid, a5_resolved=True)]
+        invalid.extend(dict(valid, stack_resolved=v) for v in (False, 1, None, 'true'))
+        proofs = [None, [], {}, dict(replay, extra=True)]
+        proofs.extend({k: v for k, v in replay.items() if k != key} for key in replay)
+        proofs.extend(dict(replay, depth=v) for v in (False, 0, -2, 2, 11, 13, 14, 12.0))
+        proofs.extend(dict(replay, steps=v) for v in (True, None, -1, 0, 1.0, '1'))
+        proofs.extend(dict(replay, crossings=v) for v in [None, {}, [], [None], [{}], [dict(crossing, extra=0)],
+                      [crossing, dict(crossing, call='0x02', outputs=[])]])
+        bad = [{k: v for k, v in crossing.items() if k != key} for key in crossing]
+        bad.extend(dict(crossing, depth=v, outputs=[]) for v in (True, -4, 0, 2, 5, 14, 4.0))
+        bad.extend(dict(crossing, outputs=v) for v in [
+            None, {}, [None], [1, 2], [[]], [[1]], [[1, 2, 3]], [[False, 2]], [[1, 2.0]], [[-1, 1]],
+            [[0, 0]], [[2, 1]], [[0, 9]], [[0, 2], [2, 4]], [[0, 2], [1, 3]], [[4, 5], [0, 2]]])
+        proofs.extend(dict(replay, crossings=[c]) for c in bad)
+        invalid.extend(dict(valid, stack_replay=v) for v in proofs)
+        for site in invalid:
+            with self.subTest(site=site), self.assertRaises(ValueError):
+                check(site)
+
+    def test_stack_replay_requires_decoded_calls_and_matching_callees(self):
+        rom = image('6106 4e92 4e75 4e75 4e75 4e71')
+        start = row(0, 'call', 'bsr.b $8', target=8, entry=True)
+        end, other, callee = [row(at, 'return', 'rts', entry=True) for at in (4, 6, 8)]
+        crossing = dict(call='0x0', callee='0x8', depth=4, outputs=[])
+        replay = dict(entry='0x0', depth=4, steps=3, crossings=[crossing])
+
+        def check(first=start, proof=replay, tail=(end, other, callee), data=rom):
+            site = dict(row(2, 'call', 'jsr (a2)'), candidates=['0x4'], stack_replay=proof, stack_resolved=True)
+            return fw.parse(map(json.dumps, [first, site, *tail]), data, (0x100, 0x104))
+
+        self.assertFalse(fw.resolved(check(), check()[2]))
+        for first in (dict(start, entry=False), row(0, entry=True), row(0, 'bad', '(bad)', entry=True)):
+            with self.subTest(first=first), self.assertRaises(ValueError):
+                check(first)
+        for tail in [(other, callee), (end, other), (dict(end, entry=False), other, callee),
+                     (end, other, dict(callee, entry=False)), (end, other, row(8, 'bad', '(bad)', entry=True))]:
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                check(tail=tail)
+        for entry in (0, '0x2', '0x4', '0x9', '0xa'):
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                check(proof=dict(replay, entry=entry))
+        for change in [dict(call=0), dict(call='0x4'), dict(call='0xa'), dict(call='0x2', callee='0x4'),
+                       dict(callee='0x6'), dict(callee='0xa')]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(proof=dict(replay, crossings=[dict(crossing, **change)]))
+        # Even mutually consistent metadata cannot change the actual BSR target.
+        with self.assertRaises(ValueError):
+            check(dict(start, target='0x6'), dict(replay, crossings=[dict(crossing, callee='0x6')]))
+        for head in ('4e71 4e92', '6106 4e71', '6106 4e97', '6106 4ea8'):
+            with self.subTest(head=head), self.assertRaises(ValueError):
+                check(data=image(head + ' 4e75 4e75 4e75 4e71'))
+
+    def test_stack_replay_reaches_shared_tails_through_reported_calls(self):
+        # The two arms from $c join at $2, one by jumping backwards. The
+        # replay may have eliminated either arm, but cannot invent a third.
+        rom = image('610e 4e92 4e75 6108 6106 60f6 67f2 60f8 4e75')
+        prefix = row(0, 'call', 'bsr.b $10', target=16)
+        tail = [row(4, 'return', 'rts'), row(6, 'call', 'bsr.b $10', target=16, entry=True),
+                row(8, 'call', 'bsr.b $10', target=16), row(10, 'jump', 'bra.b $2', target=2),
+                row(12, 'branch', 'beq.b $0', target=0, entry=True), row(14, 'jump', 'bra.b $8', target=8),
+                row(16, 'return', 'rts', entry=True)]
+
+        def check(*calls):
+            crossings = [dict(call=hex(at), callee='0x10', depth=4, outputs=[]) for at in calls]
+            replay = dict(entry='0xc', depth=4, steps=12, crossings=crossings)
+            site = dict(row(2, 'call', 'jsr (a2)'), candidates=['0x10'], stack_replay=replay, stack_resolved=True)
+            sites = fw.parse(map(json.dumps, [prefix, site, *tail]), rom, (0x100, 0x104))
+            return fw.measure(rom, sites, None, None, (0x100, 0x104))['indirect'][0]
+
+        for calls in [(0,), (8,), (0, 8)]:
+            self.assertTrue(check(*calls)['stack_resolved'])
+        for calls in [(8, 0), (0, 6, 8), (0, 8, 8)]:
+            with self.subTest(calls=calls), self.assertRaises(ValueError):
+                check(*calls)
+
+    def test_stack_replay_dependencies_require_stack_only_proofs(self):
+        rom = image('3010 6108 4e90 4e91 4e92 4e75 4e75')
+        head = [row(0, text='move.w (a0),d0', entry=True), row(2, 'call', 'bsr.b $c', target=12)]
+        calls = [dict(row(4 + 2*i, 'call', f'jsr (a{i})'), candidates=['0xc']) for i in range(3)]
+        tail = [row(10, 'return', 'rts'), row(12, 'return', 'rts', entry=True)]
+        stack = (0x100, 0x110)
+        words = fw.word_bounds(['0x40:4:1'], rom, stack)
+        crossings = [dict(call=hex(at), callee='0xc', depth=4, outputs=[]) for at in (2, 4)]
+        replay = dict(entry='0x0', depth=4, steps=6, crossings=crossings)
+        frame = dict(crossings=[dict(call='0x6', callee='0xc', register='a2')])
+        final = dict(calls[2], frame_guard=frame)
+
+        def check(first, proof=replay):
+            second = dict(calls[1], stack_resolved=True, stack_replay=proof)
+            return fw.parse(map(json.dumps, [*head, first, second, final, *tail]), rom, stack, 32, words)
+
+        fixed = [dict(address='0x110', size=2)]
+        write = dict(call='0x2', offset=0, size=2, base='0x20')
+        known = dict(writes=[write], fixed=[])
+        first = calls[0]
+        for valid in [dict(first, complete=True), dict(first, stack_exclusions=fixed, stack_resolved=True),
+                      dict(first, a5_guard=known, a5_resolved=True),
+                      dict(first, stack_replay=dict(replay, crossings=crossings[:1]), stack_resolved=True)]:
+            result = fw.measure(rom, check(valid), None, None, stack, 32, words)
+            self.assertEqual(result['totals']['resolved_indirect_calls_under_stack'], 2)
+            self.assertEqual(result['totals']['frame_guarded_calls'], 1)
+        for subset in (crossings[:1], crossings[1:]):
+            with self.assertRaises(ValueError):
+                check(dict(first, complete=True), dict(replay, crossings=subset))
+        word = dict(known, reads=[dict(pc='0x0', address='0x40', maximum=4, stride=1)])
+        weak = [first, dict(first, conditional=True), dict(first, candidates=['0x0', '0xc'], complete=True),
+                dict(first, frame_guard=dict(crossings=[dict(call='0x2', callee='0xc', register='a0')])),
+                dict(first, stack_exclusions=[dict(address='0x1000100', size=1)]),
+                dict(first, a5_guard=dict(known, writes=[dict(write, assumed=True)]), a5_resolved=True),
+                dict(first, a5_guard=dict(known, ram=True), a5_resolved=True),
+                dict(first, word_guard=word, word_resolved=True)]
+        for prior in weak:
+            with self.subTest(prior=prior), self.assertRaises(ValueError):
+                check(prior)
+
+    def test_stack_replay_rejects_mutually_dependent_calls(self):
+        rom = image('6704 4e90 4e71 4e91 66f8 4e75 4e75')
+
+        def call(pc, other):
+            crossing = dict(call=hex(other), callee='0xc', depth=4, outputs=[])
+            replay = dict(entry='0x0', depth=4, steps=7, crossings=[crossing])
+            return dict(row(pc, 'call', 'jsr (a0)' if pc == 2 else 'jsr (a1)'), candidates=['0xc'],
+                        stack_resolved=True, stack_replay=replay)
+
+        rows = [row(0, 'branch', 'beq.b $6', target=6, entry=True), call(2, 6), row(4), call(6, 2),
+                row(8, 'branch', 'bne.b $2', target=2), row(10, 'return', 'rts'), row(12, 'return', 'rts', entry=True)]
+        with self.assertRaisesRegex(ValueError, 'cyclic stack replay'):
+            fw.parse(map(json.dumps, rows), rom, (0x100, 0x104))
 
     def test_a5_guard_schema_and_call_provenance(self):
         rom = image('6102 4e92 4e75 fffe')
@@ -870,6 +1048,49 @@ class Harness(unittest.TestCase):
         proven = self.tool('proven', [dict(call, complete=True), *tail])
         self.assertEqual(self.invoke(new, '--base', proven, *args).returncode, 1)
         self.assertEqual(json.loads(self.report.read_text())['regressions'], {'lost_resolved': ['0x0']})
+
+    def test_stack_replay_profiles_keep_base_and_ghidra_strict(self):
+        data = '518f 4eb9 0000 0010 4e90 4ea9 0002 4e75 4e75'
+        self.rom.write_bytes(bytes.fromhex(data))
+        head = [row(0, text='subq.l #8,a7', entry=True), row(2, 'call', 'jsr $10.l', size=6, target=16)]
+        tail = [row(14, 'return', 'rts'), row(16, 'return', 'rts', entry=True)]
+        calls = [dict(row(8, 'call', 'jsr (a0)'), candidates=['0x10']),
+                 dict(row(10, 'call', 'jsr 2(a1)', size=4), candidates=['0x10'])]
+        frames = [dict(crossings=[dict(call=hex(at), callee='0x10', register=reg)]) for at, reg in [(2, 'a0'), (8, 'a1')]]
+        old = self.tool('old', [*head, *(dict(c, conditional=True, frame_guard=f) for c, f in zip(calls, frames)), *tail])
+        strict = self.tool('strict', [*head, *(dict(c, complete=True) for c in calls), *tail])
+        first = dict(call='0x2', callee='0x10', depth=4, outputs=[[0, 1], [4, 7]])
+        second = dict(call='0x8', callee='0x10', depth=4, outputs=[])
+        proofs = [dict(entry='0x0', depth=12, steps=13, crossings=[first]),
+                  dict(entry='0x0', depth=12, steps=20, crossings=[first, second])]
+        current = [*head, *(dict(c, stack_replay=p, stack_resolved=True) for c, p in zip(calls, proofs)), *tail]
+        capture = self.root / 'replay.json'
+        listing = {0: [2, 'subq.l', '', []], 2: [6, 'jsr', 'call', [16]], 8: [2, 'jsr', 'call', [16]],
+                   10: [4, 'jsr', 'call', []], 14: [2, 'rts', '', []], 16: [2, 'rts', '', []]}
+        capture.write_text(json.dumps(dict(input=image(data).layout, schema=ghidra_rom.SCHEMA,
+                                          language=ghidra_rom.LANGUAGE, version='fixture', functions=[0, 16],
+                                          failed=[], listing=listing, extra={}, switches={10: [16]})))
+        stack = '0x100:0x10c'
+        tool = self.tool('new', current, stack=stack, a5='32', words=['64:2:2'])
+        args = ['--stack', stack, '--a5', '32', '--word', '64:2:2', '--ghidra', capture, '--metrics']
+        done = self.invoke(tool, '--base', old, *args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for metric in ['stack_replay_calls=2', 'stack_replay_crossings=3', 'resolved_indirect_calls=0',
+                       'stack_resolved_calls=0', 'resolved_indirect_calls_under_stack=2',
+                       'resolved_indirect_calls_under_profile=2', 'resolved_indirect_calls_under_words=2',
+                       'ghidra_stack_replay_listing_indirect_edges=1', 'ghidra_proven_listing_indirect_edges=0']:
+            self.assertIn(f'METRIC {metric}\n', done.stdout)
+        result = json.loads(self.report.read_text())
+        self.assertEqual(result['stack']['replay'], dict(sites=['0x8', '0xa'], max_depth=12, steps=33,
+                                                        crossings=3, output_bytes=8))
+        self.assertEqual([site['stack_replay'] for site in result['indirect']], proofs)
+        self.assertTrue(all(site['stack_resolved'] and not site['resolved'] for site in result['indirect']))
+        self.assertEqual(result['ghidra']['totals']['indirect_exact'], 0)
+        self.assertTrue(result['ghidra']['indirect']['0x8']['stack_replay'])
+        self.assertEqual(result['base']['totals']['stack_replay_calls'], 0)
+        self.assertNotIn('stack', result['base'])
+        self.assertEqual(self.invoke(tool, '--base', strict, *args).returncode, 1)
+        self.assertEqual(json.loads(self.report.read_text())['regressions'], {'lost_resolved': ['0x8', '0xa']})
 
     def test_a5_profiles_only_current_tool_and_tallies_each_site_once(self):
         self.rom.write_bytes(bytes.fromhex('4e90 4e91 4e92 4e93 4e94 4e75'))

@@ -38,10 +38,13 @@ TRANSFERS = ('branch', 'jump', 'call')
 FLOWS = TRANSFERS + ('next', 'return', 'trap', 'stop', 'bad')
 MAX_SIZE = 10  # MOVE.L with two absolute long addresses
 Site = namedtuple('Site', 'size entry flow target mnemonic candidates complete tables conditional barriers '
-                          'stack_exclusions a5_guard frame_guard word_guard')
+                          'stack_exclusions a5_guard frame_guard word_guard stack_replay')
+StackReplay = namedtuple('StackReplay', 'entry depth steps crossings bounds')
+StackCrossing = namedtuple('StackCrossing', 'call callee depth outputs')
 A5Guard = namedtuple('A5Guard', 'writes fixed ram')
 A5Write = namedtuple('A5Write', 'call offset size base assumed')
-FrameGuard = namedtuple('FrameGuard', 'crossings stream definition')
+FrameGuard = namedtuple('FrameGuard', 'crossings stream definition stop')
+ReplayStop = namedtuple('ReplayStop', 'pc reason calls')
 WordBound = namedtuple('WordBound', 'address maximum stride')
 WordRead = namedtuple('WordRead', 'pc address maximum stride')
 WordGuard = namedtuple('WordGuard', 'reads exclusions')
@@ -427,8 +430,130 @@ def check_selector_load(image, sites, pc, site):
             raise ValueError(f'indexed dispatch at {at:#x} disagrees with state table')
 
 
+def register_call(image, pc, size):
+    op = int.from_bytes(image.code(pc)[:2], 'big')
+    return op & 7 != 7 and (op & 0xfff8, size) in ((0x4e90, 2), (0x4ea8, 4))
+
+
+def parse_stack_replay(value, stack):
+    if stack is None:
+        raise ValueError('stack replay requires --stack')
+    if (not isinstance(value, dict) or value.keys() != {'entry', 'depth', 'steps', 'crossings'}
+            or not isinstance(value['crossings'], list) or not value['crossings']):
+        raise ValueError('expected a stack replay entry, depth, steps and nonempty crossings')
+    depth, steps = value['depth'], value['steps']
+    if type(depth) is not int or depth % 2 or not 0 < depth <= stack[1] - stack[0]:
+        raise ValueError('expected a positive even replay depth fitting --stack')
+    if type(steps) is not int or steps <= 0:
+        raise ValueError('expected a positive replay step count')
+    crossings = []
+    for item in value['crossings']:
+        if (not isinstance(item, dict) or item.keys() != {'call', 'callee', 'depth', 'outputs'}
+                or not isinstance(item['outputs'], list)):
+            raise ValueError('expected replay call, callee, depth and output intervals')
+        call, peak = address(item['call']), item['depth']
+        if crossings and call <= crossings[-1].call:
+            raise ValueError('expected sorted, distinct replay calls')
+        if type(peak) is not int or peak % 2 or not 4 <= peak <= depth:
+            raise ValueError('expected an even crossing depth covering the return PC within the replay')
+        outputs = []
+        for span in item['outputs']:
+            # Outputs extend above the pre-call SP; the return PC and nested
+            # frames extend below it. Both must fit in the root's window.
+            if (not isinstance(span, list) or len(span) != 2 or any(type(n) is not int for n in span)
+                    or not 0 <= span[0] < span[1] <= depth - peak or outputs and span[0] <= outputs[-1][1]):
+                raise ValueError('expected sorted, merged replay outputs within the caller frame')
+            outputs.append(tuple(span))
+        crossings.append(StackCrossing(call, address(item['callee']), peak, tuple(outputs)))
+    return StackReplay(address(value['entry']), depth, steps, tuple(crossings), stack)
+
+
+def check_crossing_instruction(image, pc, site):
+    """Check the call form and recompute direct BSR/JSR targets from the image."""
+    code = image.code(pc)
+    op = int.from_bytes(code[:2], 'big')
+    if site.target is None:
+        if site.mnemonic == 'jsr' and (register_call(image, pc, site.size)
+                or site.complete and site.size == 4 and (op & 0xfff8 == 0x4eb0 or op == 0x4ebb)
+                and not code[2] & 7):
+            return
+    elif op >> 8 == 0x61 and site.mnemonic == 'bsr':
+        size = 2 if op & 0xff else 4
+        offset = int.from_bytes(code[1:2] if size == 2 else code[2:4], 'big', signed=True)
+        if site.size == size and (pc + 2 + offset) & 0xffffffff == site.target:
+            return
+    elif op in (0x4eb8, 0x4eb9, 0x4eba) and site.mnemonic == 'jsr':
+        size = 6 if op == 0x4eb9 else 4
+        base = pc + 2 if op == 0x4eba else 0
+        offset = int.from_bytes(code[2:size], 'big', signed=True)
+        if site.size == size and (base + offset) & 0xffffffff == site.target:
+            return
+    raise ValueError(f'replay crossing at {pc:#x} disagrees with the call instruction')
+
+
+def check_replay_paths(image, sites, pc, replay):
+    # Follow the caller CFG, not address order or a shared tail's linear owner.
+    # A branch may be infeasible, but each listed crossing needs a path from
+    # entry to the site that doesn't silently pass through an unlisted call.
+    calls = {c.call for c in replay.crossings}
+    predecessors = {replay.entry: []}
+    pending = [replay.entry]
+    while pending:
+        at = pending.pop()
+        site = sites[at]
+        if at == pc or site.flow == 'call' and at not in calls:
+            continue
+        successors = []
+        if site.flow in ('next', 'call', 'branch') and image.available(at) > site.size:
+            successors.append(at + site.size)
+        if site.flow in ('branch', 'jump'):
+            if site.target is not None:
+                successors.append(site.target)
+            elif site.complete:
+                successors.extend(site.candidates)
+        for to in successors:
+            if not decoded(sites, to):
+                continue
+            if to not in predecessors:
+                predecessors[to] = []
+                pending.append(to)
+            predecessors[to].append(at)
+    pending.append(pc)
+    while pending:
+        at = pending.pop()
+        calls.discard(at)
+        pending.extend(predecessors.pop(at, ()))
+    if calls:
+        raise ValueError(f'replay crossing at {min(calls):#x} is not on a reported path to {pc:#x}')
+
+
+def check_stack_replay(image, sites, pc, dependencies):
+    site = sites[pc]
+    replay = site.stack_replay
+    for at in (replay.entry, site.candidates[0]):
+        if not decoded(sites, at) or not sites[at].entry:
+            raise ValueError(f'stack replay at {pc:#x} requires a decoded function at {at:#x}')
+    for crossing in replay.crossings:
+        call, callee = crossing.call, crossing.callee
+        prior = sites.get(call)
+        if not prior or prior.flow != 'call' or call == pc:
+            raise ValueError(f'replay crossing at {call:#x} is not a prior call')
+        if not decoded(sites, callee) or not sites[callee].entry:
+            raise ValueError(f'replay crossing callee {callee:#x} is not a decoded function')
+        if prior.target != callee and prior.candidates != (callee,):
+            raise ValueError(f'replay crossing at {call:#x} does not call only {callee:#x}')
+        check_crossing_instruction(image, call, prior)
+        if prior.stack_replay:
+            dependencies[pc].add(call)
+        elif (prior.target is None and not prior.complete
+              and not (prior.stack_exclusions and stack_disjoint(replay.bounds, prior.stack_exclusions))
+              and not (prior.a5_guard and a5_disjoint(image, replay.bounds, prior.a5_guard, None))):
+            raise ValueError(f'replay crossing at {call:#x} lacks an independent stack-only target')
+    check_replay_paths(image, sites, pc, replay)
+
+
 def parse_frame_guard(value):
-    if (not isinstance(value, dict) or value.keys() - {'stream', 'definition'} != {'crossings'}
+    if (not isinstance(value, dict) or value.keys() - {'stream', 'definition', 'replay_stop'} != {'crossings'}
             or not isinstance(value['crossings'], list) or not value['crossings']):
         raise ValueError('expected nonempty frame guard crossings')
     if 'stream' in value and value['stream'] is not True:
@@ -443,7 +568,14 @@ def parse_frame_guard(value):
         if crossings and crossing <= crossings[-1]:
             raise ValueError('expected sorted, distinct frame crossings')
         crossings.append(crossing)
-    return FrameGuard(tuple(crossings), 'stream' in value, definition)
+    stop = None
+    if 'replay_stop' in value:
+        s = value['replay_stop']
+        if (not isinstance(s, dict) or s.keys() != {'pc', 'reason', 'calls'}
+                or not isinstance(s['reason'], str) or not s['reason'] or not isinstance(s['calls'], list)):
+            raise ValueError('expected replay stop PC, reason and call chain')
+        stop = ReplayStop(address(s['pc']), s['reason'], tuple(map(address, s['calls'])))
+    return FrameGuard(tuple(crossings), 'stream' in value, definition, stop)
 
 
 def check_frame_guard(sites, pc, dependencies):
@@ -454,6 +586,9 @@ def check_frame_guard(sites, pc, dependencies):
     definition = site.frame_guard.definition
     if definition is not None and (definition not in sites or sites[definition].flow != 'next'):
         raise ValueError(f'frame definition at {definition:#x} is not a straight-line instruction')
+    stop = site.frame_guard.stop
+    if stop and any(at not in sites or sites[at].flow != 'call' for at in stop.calls):
+        raise ValueError('replay stop chain contains a non-call')
     for call, callee, _ in site.frame_guard.crossings:
         prior = sites.get(call)
         if not prior or prior.flow != 'call' or prior.tables:
@@ -464,11 +599,12 @@ def check_frame_guard(sites, pc, dependencies):
             raise ValueError(f'frame crossing callee {callee:#x} is not a decoded function')
         if prior.frame_guard:
             dependencies[pc].add(call)
-        elif prior.target is None and not (prior.complete or prior.stack_exclusions or prior.a5_guard or prior.word_guard):
+        elif prior.target is None and not (prior.complete or prior.stack_exclusions or prior.stack_replay
+                                           or prior.a5_guard or prior.word_guard):
             raise ValueError(f'frame crossing at {call:#x} has no independent guard')
 
 
-def check_frame_cycles(sites, dependencies):
+def check_guard_cycles(sites, dependencies):
     # Iterative Kosaraju: a long chain of calls must not exhaust Python's stack.
     # An acyclic user of a loop does not itself need a local definition.
     users = defaultdict(list)
@@ -499,6 +635,8 @@ def check_frame_cycles(sites, dependencies):
         # crossings cannot bootstrap a target without a witness at each member.
         if len(component) > 1 or start in dependencies.get(start, ()):
             for pc in component:
+                if sites[pc].stack_replay:
+                    raise ValueError(f'cyclic stack replay at {pc:#x}')
                 if sites[pc].frame_guard.definition is None:
                     raise ValueError(f'cyclic frame guard at {pc:#x} lacks a local definition')
 
@@ -507,7 +645,7 @@ def parse(lines, image, stack=None, a5=None, words=None):
     sites = {}
     table_ranges = set()
     optional = {'candidates', 'complete', 'tables', 'conditional', 'barriers', 'stack_exclusions', 'stack_resolved',
-                'a5_guard', 'a5_resolved', 'frame_guard', 'word_guard', 'word_resolved'}
+                'stack_replay', 'a5_guard', 'a5_resolved', 'frame_guard', 'word_guard', 'word_resolved'}
     end = 0
     for n, line in enumerate(lines, 1):
         try:
@@ -557,8 +695,16 @@ def parse(lines, image, stack=None, a5=None, words=None):
                 if flow != 'call' or len(candidates) != 1 or tables or 'complete' in row or 'conditional' in row:
                     raise ValueError('stack exclusions require one unproved register call target')
                 exclusions = parse_exclusions(row['stack_exclusions'])
-            if 'stack_resolved' in row and (row['stack_resolved'] is not True or not exclusions):
-                raise ValueError('expected stack_resolved: true only with stack exclusions')
+            replay = None
+            if 'stack_replay' in row:
+                if (flow != 'call' or mnemonic(text) != 'jsr' or not register_call(image, pc, size)
+                        or len(candidates) != 1 or tables or exclusions or 'complete' in row or 'conditional' in row
+                        or 'frame_guard' in row or 'a5_guard' in row or 'word_guard' in row
+                        or row.get('stack_resolved') is not True):
+                    raise ValueError('stack replay requires one stack_resolved register call without other guards')
+                replay = parse_stack_replay(row['stack_replay'], stack)
+            if 'stack_resolved' in row and (row['stack_resolved'] is not True or not (exclusions or replay)):
+                raise ValueError('expected stack_resolved: true only with stack exclusions or a replay')
             if exclusions and ('stack_resolved' in row) != (stack is not None and stack_disjoint(stack, exclusions)):
                 raise ValueError('stack_resolved disagrees with --stack and fixed write ranges')
             guard = None
@@ -576,22 +722,22 @@ def parse(lines, image, stack=None, a5=None, words=None):
                 if flow != 'call' or len(candidates) != 1 or tables or 'complete' in row or exclusions or guard:
                     raise ValueError('frame guard requires one incomplete register call without a stack or A5 guard')
                 frame = parse_frame_guard(row['frame_guard'])
+                if frame.stop and stack is None:
+                    raise ValueError('replay stop requires --stack')
             word = None
             if 'word_guard' in row:
                 if (flow != 'call' or mnemonic(text) != 'jsr' or 'complete' in row or 'conditional' in row
                         or exclusions or guard or frame or not tables and len(candidates) != 1):
                     raise ValueError('word guard requires an incomplete call without other guards')
-                if not tables:
-                    op = int.from_bytes(image.code(pc)[:2], 'big')
-                    if op & 7 == 7 or (op & 0xfff8, size) not in ((0x4e90, 2), (0x4ea8, 4)):
-                        raise ValueError('expected a register call for non-table word guard')
+                if not tables and not register_call(image, pc, size):
+                    raise ValueError('expected a register call for non-table word guard')
                 word = parse_word_guard(row['word_guard'], words, a5, tables)
             if 'word_resolved' in row and (row['word_resolved'] is not True or not word):
                 raise ValueError('expected word_resolved: true only with a word guard')
             if word and ('word_resolved' in row) != (bool(tables) or a5_disjoint(image, stack, word.exclusions, a5)):
                 raise ValueError('word_resolved disagrees with the profile and word guard')
             sites[pc] = Site(size, entry, flow, target, mnemonic(text), candidates, 'complete' in row,
-                             tables, 'conditional' in row, barriers, exclusions, guard, frame, word)
+                             tables, 'conditional' in row, barriers, exclusions, guard, frame, word, replay)
             end = pc + size
         except ValueError as e:
             raise ValueError(f'disasm line {n}: {e}') from e
@@ -601,6 +747,8 @@ def parse(lines, image, stack=None, a5=None, words=None):
     for pc, site in sites.items():
         if site.frame_guard:
             check_frame_guard(sites, pc, dependencies)
+        if site.stack_replay:
+            check_stack_replay(image, sites, pc, dependencies)
         for table in site.tables:
             for call, _ in table.selector_origins:
                 if call not in sites or sites[call].flow != 'call':
@@ -627,7 +775,7 @@ def parse(lines, image, stack=None, a5=None, words=None):
                 if write.call not in sites or sites[write.call].flow != 'call':
                     raise ValueError(f'A5 write at {write.call:#x} is not a decoded call')
     if dependencies:
-        check_frame_cycles(sites, dependencies)
+        check_guard_cycles(sites, dependencies)
     if table_ranges:
         # Tables can precede their users. Reject data counted as code, including
         # extension words of an instruction that starts just before a table.
@@ -773,6 +921,8 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None):
     functions = []
     indirect = []
     contract_only = []
+    replay_sites = []
+    replay_steps = replay_depth = replay_crossings = replay_output_bytes = 0
     a5_guarded, a5_stack, a5_profile = [], [], []
     word_guarded, word_only = [], []
     frame_sites, stream_sites = [], []
@@ -819,6 +969,22 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None):
                             and decoded(sites, site.candidates[0])):
                         evidence['stack_resolved'] = True
                         contract_only.append(evidence['address'])
+                if site.stack_replay:
+                    replay = site.stack_replay
+                    if replay.bounds != stack:
+                        raise ValueError('stack replay must be scored under its original --stack bounds')
+                    replay_sites.append(evidence['address'])
+                    replay_steps += replay.steps
+                    replay_depth = max(replay_depth, replay.depth)
+                    replay_crossings += len(replay.crossings)
+                    crossings = []
+                    for call, callee, depth, outputs in replay.crossings:
+                        replay_output_bytes += sum(hi - lo for lo, hi in outputs)
+                        crossings.append(dict(call=hex(call), callee=hex(callee), depth=depth,
+                                              outputs=list(map(list, outputs))))
+                    evidence['stack_replay'] = dict(entry=hex(replay.entry), depth=replay.depth,
+                                                    steps=replay.steps, crossings=crossings)
+                    evidence['stack_resolved'] = True
                 if site.a5_guard:
                     a5_guarded.append(evidence['address'])
                     evidence['a5_guard'] = a5_evidence(site.a5_guard)
@@ -844,6 +1010,9 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None):
                         frame['stream'] = True
                     if site.frame_guard.definition is not None:
                         frame['definition'] = hex(site.frame_guard.definition)
+                    if site.frame_guard.stop:
+                        stop = site.frame_guard.stop
+                        frame['replay_stop'] = dict(pc=hex(stop.pc), reason=stop.reason, calls=list(map(hex, stop.calls)))
                     for call, callee, reg in site.frame_guard.crossings:
                         frame['crossings'].append(dict(call=hex(call), callee=hex(callee), register=reg))
                         obligations[callee, reg].add(pc)
@@ -892,6 +1061,8 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None):
                     issue('call if live frames are undisturbed', pc, ' -> ' + evidence['candidates'][0])
                 elif site.stack_exclusions:
                     issue('call if fixed writes miss stack', pc, ' -> ' + evidence['candidates'][0])
+                elif site.stack_replay:
+                    issue('call under stack replay', pc, ' -> ' + evidence['candidates'][0])
                 elif site.a5_guard:
                     issue('call if A5 and fixed writes miss stack', pc, ' -> ' + evidence['candidates'][0])
                 elif site.word_guard:
@@ -932,10 +1103,12 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None):
     totals['functions'] = len(functions)
     totals.update(distinct_candidates=len(candidates), tables=len(tables), table_slots=len(slots))
     totals['stack_resolved_calls'] = len(contract_only)
+    totals.update(stack_replay_calls=len(replay_sites), stack_replay_crossings=replay_crossings)
     totals['frame_guarded_calls'] = len(frame_sites)
     totals.update(a5_guarded_calls=len(a5_guarded), a5_stack_resolved_calls=len(a5_stack),
                   a5_profile_resolved_calls=len(a5_profile), a5_resolved_calls=len(a5_stack) + len(a5_profile))
-    totals['resolved_indirect_calls_under_stack'] = totals['resolved_indirect_calls'] + len(contract_only) + len(a5_stack)
+    totals['resolved_indirect_calls_under_stack'] = (totals['resolved_indirect_calls'] + len(contract_only)
+                                                     + len(replay_sites) + len(a5_stack))
     if a5 is not None:
         totals['resolved_indirect_calls_under_profile'] = totals['resolved_indirect_calls_under_stack'] + len(a5_profile)
     if words:
@@ -964,6 +1137,9 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None):
     if stack is not None:
         low, high = stack
         result['stack'] = dict(source='--stack', profile=dict(low=hex(low), high=hex(high)), contract_only=contract_only)
+        if replay_sites:
+            result['stack']['replay'] = dict(sites=replay_sites, crossings=replay_crossings, steps=replay_steps,
+                                           max_depth=replay_depth, output_bytes=replay_output_bytes)
     if a5_guarded or a5 is not None:
         result['a5'] = dict(guarded=a5_guarded, stack_only=a5_stack, profile_only=a5_profile)
         if a5 is not None:
@@ -1071,6 +1247,7 @@ def compare_ghidra(sites, ref):
                   listing_indirect_edges=0, shared_listing_indirect_edges=0, decompiler_extra_cases=0,
                   decompiler_switches=len(ref['switches']), shared_indirect_sites=0,
                   proven_listing_indirect_edges=0, conditional_listing_indirect_edges=0,
+                  stack_replay_listing_indirect_edges=0,
                   indirect_exact=0, indirect_edges=0, shared_indirect_edges=0, missing_indirect_edges=0)
     details = dict(only_ghidra_functions=sorted(gh_functions - functions),
                    only_tool_functions=sorted(functions - gh_functions),
@@ -1122,6 +1299,8 @@ def compare_ghidra(sites, ref):
             totals['proven_listing_indirect_edges'] += len(machine & candidate)
         elif site.conditional:
             totals['conditional_listing_indirect_edges'] += len(machine & candidate)
+        elif site.stack_replay:
+            totals['stack_replay_listing_indirect_edges'] += len(machine & candidate)
         totals['decompiler_extra_cases'] += len(cases - machine)
         totals['indirect_edges'] += len(edges)
         totals['shared_indirect_edges'] += len(edges & candidate)
@@ -1132,6 +1311,8 @@ def compare_ghidra(sites, ref):
                                  switch_cases=list(map(hex, sorted(cases))), tool=list(map(hex, site.candidates)),
                                  resolved=resolved(sites, site), conditional=site.conditional,
                                  decompiler=pc in ref['switches'])
+        if site.stack_replay:
+            indirect[hex(pc)]['stack_replay'] = True
     result.update(version=ref['version'], language=ref['language'], totals=totals,
                   decode_differences=differences, direct_differences=transfers, indirect=indirect)
     return result
@@ -1181,7 +1362,8 @@ def report(result, metrics):
     if 'stack' in result:
         profile = result['stack']['profile']
         print(f"Assuming live stack bytes in [{profile['low']}, {profile['high']}): "
-              f"{totals['stack_resolved_calls']} fixed-only and {totals['a5_stack_resolved_calls']} proven-A5 additional calls, "
+              f"{totals['stack_resolved_calls']} fixed-only, {totals['stack_replay_calls']} replay and "
+              f"{totals['a5_stack_resolved_calls']} proven-A5 additional calls, "
               f"{totals['resolved_indirect_calls_under_stack']}/{totals['indirect_calls']} indirect calls resolved "
               f"under this assumption (not gated)")
     if 'resolved_indirect_calls_under_profile' in totals:
@@ -1218,7 +1400,8 @@ def report(result, metrics):
         print(f"Ghidra indirect edges on shared PCs: "
               f"{g['shared_listing_indirect_edges']}/{g['listing_indirect_edges']} listing edges in tool candidate sets; "
               f"{g['proven_listing_indirect_edges']} in resolved sets, "
-              f"{g['conditional_listing_indirect_edges']} conditional on preservation; "
+              f"{g['conditional_listing_indirect_edges']} conditional on preservation, "
+              f"{g['stack_replay_listing_indirect_edges']} under stack replay; "
               f"{g['decompiler_extra_cases']} additional decompiler cases")
         for key in ('only_ghidra_functions', 'only_tool_functions', 'decode_differences', 'direct_differences'):
             if gh[key]:

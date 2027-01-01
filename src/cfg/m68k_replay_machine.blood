@@ -1,0 +1,265 @@
+/// A bounded caller proof uses the same symbolic A7 for every invocation.
+/// Unlike an isolated summary it can follow a pointer through a caller's
+/// stack object, then back out through a nested callee's argument list.
+namespace cfg
+
+@derive(Copy)
+priv struct M68kActivation { call: u64, resume: u64, slot: i32 }
+
+priv struct M68kReplayPath {
+    pc: u64
+    regs: [M68kValue; 16] = [M68kValue {}; 16]
+    /// Only an outer call can publish an invocation-specific return.
+    before: [M68kValue; 16] = [M68kValue {}; 16]
+    flags: M68kReplayFlags = M68kReplayFlags {}
+    memory: M68kReplayMemory = M68kReplayMemory {}
+    calls: Vec<M68kActivation> = []
+    /// LINK and long address-register pushes in descending allocation order.
+    /// A write of even the same value is not an undisturbed save.
+    saves: Vec<(i32, i32)> = []
+    crossing: u64 = 0
+}
+
+priv fn m68k_replay_sp(mut p: M68kReplayPass, mut f: M68kReplayPath, sp: M68kValue) -> bool {
+    if sp.hint || sp.origin != .Input(15) || sp.delta > 0 || sp.delta & 1 != 0 ||
+        !f.calls.is_empty() && sp.delta > f.calls[f.calls.len() - 1].slot {
+        p.reason = "unverified stack adjustment"
+        return false
+    }
+    let depth = (-sp.delta).to_u64()
+    if depth > p.bounds.high - p.bounds.low {
+        p.reason = "frame exceeds the declared stack"
+        return false
+    }
+    p.report.depth = std.num.max(p.report.depth, depth)
+    if !f.calls.is_empty() {
+        let distance = (f.calls[0].slot + 4 - sp.delta).to_u64()
+        let item = p.report.crossings[f.crossing].depth
+        p.report.crossings[f.crossing].depth = std.num.max(item, distance)
+    }
+    if sp.delta > f.regs[15].delta {
+        m68k_replay_forget(mut f.memory, sp.delta)
+        while !f.saves.is_empty() && f.saves[f.saves.len() - 1].1 <= sp.delta {
+            let _ = f.saves.try_pop()
+        }
+    }
+    f.regs[15] = sp
+    true
+}
+
+priv fn m68k_replay_output(mut spans: Vec<(u64, u64)>, first: u64, last: u64) -> bool {
+    let n = spans.len()
+    if n != 0 && spans[n - 1].1 == first { spans[n - 1] = (spans[n - 1].0, last) }
+    else {
+        spans.push((first, last))
+        if spans.len() > 64 { m68k_merge_fixed(mut spans) }
+    }
+    spans.len() <= 64
+}
+
+/// An unknown store in the outer function destroys all stack facts. It
+/// cannot change a register or the immutable ROM. Inside a call, however,
+/// we need a footprint for every store and must protect every return PC.
+priv fn m68k_replay_write(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image,
+                           at: M68kValue, size: u8, value: M68kValue) -> bool {
+    if at.hint || at.origin != .Input(15) {
+        if !f.calls.is_empty() { p.reason = "store outside the proven stack"; return false }
+        f.memory = M68kReplayMemory {}
+        return true
+    }
+    let end = at.delta + size.to_i32()
+    for (lo, hi) in f.saves {
+        if at.delta < hi && end > lo {
+            p.reason = "store overlaps a saved register"
+            return false
+        }
+    }
+    if !f.calls.is_empty() {
+        for active in f.calls {
+            if at.delta < active.slot + 4 && end > active.slot {
+                p.reason = "store overlaps a stacked return PC"
+                return false
+            }
+        }
+        let before = f.calls[0].slot + 4
+        if at.delta >= before {
+            let first = (at.delta - before).to_u64()
+            let last = (end - before).to_u64()
+            if !m68k_replay_output(mut p.report.crossings[f.crossing].outputs, first, last) {
+                p.reason = "too many disjoint outputs"
+                return false
+            }
+        }
+    }
+    if !m68k_replay_store(mut f.memory, im, at, size, value, f.regs[15].delta) {
+        p.reason = "store outside live stack storage"
+        return false
+    }
+    true
+}
+
+priv fn m68k_replay_base(f: M68kReplayPath, base: m68k.Base) -> M68kValue {
+    match base {
+        .Address(n) => f.regs[8 + n]
+        .Pc(at) => M68kValue { origin: .Number, delta: at.to_i32() }
+    }
+}
+
+priv fn m68k_replay_address(f: M68kReplayPath, op: m68k.Operand) -> M68kValue {
+    match op {
+        .Absolute { addr, .. } => M68kValue { origin: .Number, delta: addr.to_i32() }
+        .Indirect(n) => f.regs[8 + n]
+        .Disp { base, offset } => m68k_replay_plus(m68k_replay_base(f, base), offset.to_i64())
+        .Index { base, offset, reg, long } => {
+            let .Some(n) = m68k_replay_number(f.regs[reg], if long { 4 } else { 2 }) else { return M68kValue {} }
+            let by = if long { n.to_i32().to_i64() } else { n.to_i16().to_i64() }
+            m68k_replay_plus(m68k_replay_base(f, base), offset.to_i64() + by)
+        }
+        _ => M68kValue {}
+    }
+}
+
+priv fn M68kReplayPath.assign(mut f: M68kReplayPath, mut p: M68kReplayPass, reg: u8, value: M68kValue) -> bool {
+    if reg == 15 { return m68k_replay_sp(mut p, mut f, value) }
+    f.regs[reg] = value
+    true
+}
+
+/// Evaluate an updating operand once. Read-modify-write accesses share the
+/// captured address, and postincrement releases an A7 slot only afterwards.
+priv fn M68kReplayPath.address(mut f: M68kReplayPath, mut p: M68kReplayPass, op: m68k.Operand, bytes: u8) -> Option<M68kValue> {
+    if op is .Predec(n) {
+        let by = if n == 7 && bytes == 1 { 2i64 } else { bytes.to_i64() }
+        let value = m68k_replay_plus(f.regs[8 + n], -by)
+        if !f.assign(mut p, 8 + n, value) { return .None }
+        return .Some(value)
+    }
+    if op is .Postinc(n) { return .Some(f.regs[8 + n]) }
+    .Some(m68k_replay_address(f, op))
+}
+
+priv fn M68kReplayPath.finish_access(mut f: M68kReplayPath, mut p: M68kReplayPass, op: m68k.Operand, bytes: u8) -> bool {
+    let .Postinc(n) = op else { return true }
+    let by = if n == 7 && bytes == 1 { 2i64 } else { bytes.to_i64() }
+    let after = m68k_replay_plus(f.regs[8 + n], by)
+    f.assign(mut p, 8 + n, after)
+}
+
+priv fn M68kReplayPath.value(f: M68kReplayPath, im: raw.Image, op: m68k.Operand, at: M68kValue, size: u8) -> M68kValue {
+    if m68k_proof_reg(op) is .Some(reg) { return f.regs[reg] }
+    if op is .Imm(n) { return M68kValue { origin: .Number, delta: n.to_i32() } }
+    m68k_replay_load(f.memory, im, at, size)
+}
+
+priv fn m68k_replay_extended(v: M68kValue, size: u8) -> M68kValue {
+    if size == 4 { return v }
+    let .Some(word) = m68k_replay_number(v, 2) else { return M68kValue {} }
+    M68kValue { origin: .Number, delta: word.to_i16().to_i32() }
+}
+
+priv fn M68kReplayPath.multiple(mut f: M68kReplayPath, mut p: M68kReplayPass, im: raw.Image, i: m68k.Insn) -> bool {
+    let (list, op, load) = match (i.first, i.second) {
+        (.List(bits), dst) => (bits, dst, false)
+        (src, .List(bits)) => (bits, src, true)
+        _ => return false
+    }
+    if list == 0 { return true }
+    let bytes = i.size * list.popcount().to_u8()
+    let old = if op is .Predec(n) { f.regs[8 + n] } else { M68kValue {} }
+    let .Some(first) = f.address(mut p, op, bytes) else { return false }
+    let at = first
+    // The decoder has normalized the mask. The 68000 stores the original
+    // predecrement base, and a postincrement base wins over a register load.
+    for n in 0..16u8 {
+        if list & (1u16 << n.to_u16()) == 0 { continue }
+        if load {
+            if !(op is .Postinc(r) && n == 8 + r) {
+                // Do not release the remaining slots halfway through MOVEM.
+                if n == 15 { return false }
+                f.regs[n] = m68k_replay_extended(m68k_replay_load(f.memory, im, at, i.size), i.size)
+            }
+        } else {
+            let value = if op is .Predec(r) && n == 8 + r { old } else { f.regs[n] }
+            if !m68k_replay_write(mut p, mut f, im, at, i.size, value) { return false }
+        }
+        at = m68k_replay_plus(at, i.size.to_i64())
+    }
+    if op == .Predec(7) && i.size == 4 && list >> 8 != 0 {
+        let end = first.delta + bytes.to_i32()
+        f.saves.push((end - 4 * (list >> 8).popcount().to_i32(), end))
+    }
+    f.finish_access(mut p, op, bytes)
+}
+
+priv fn m68k_replay_insn(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image, i: m68k.Insn) -> bool {
+    if i.op == .Nop { return true }
+    if i.op == .Movem { return f.multiple(mut p, im, i) }
+    if i.op == .Exg {
+        let .Some(a) = m68k_proof_reg(i.first) else { return false }
+        let .Some(b) = m68k_proof_reg(i.second) else { return false }
+        let left = f.regs[a]
+        let right = f.regs[b]
+        return f.assign(mut p, a, right) && f.assign(mut p, b, left)
+    }
+    if i.op is .Link | .Unlk {
+        let .Address(n) = i.first else { return false }
+        if n == 7 { return false }
+        let old = f.regs[8 + n]
+        if i.op == .Link {
+            let .Imm(offset) = i.second else { return false }
+            let at = m68k_replay_plus(f.regs[15], -4)
+            if !m68k_replay_sp(mut p, mut f, at) || !m68k_replay_write(mut p, mut f, im, at, 4, old) { return false }
+            f.saves.push((at.delta, at.delta + 4))
+            f.regs[8 + n] = at
+            return m68k_replay_sp(mut p, mut f, m68k_replay_plus(at, offset))
+        }
+        if !m68k_replay_sp(mut p, mut f, old) { return false }
+        f.regs[8 + n] = m68k_replay_load(f.memory, im, old, 4)
+        return m68k_replay_sp(mut p, mut f, m68k_replay_plus(old, 4))
+    }
+    if i.op is .Lea | .Pea {
+        let value = m68k_replay_address(f, i.first)
+        if i.op == .Pea {
+            let sp = m68k_replay_plus(f.regs[15], -4)
+            return m68k_replay_sp(mut p, mut f, sp) && m68k_replay_write(mut p, mut f, im, sp, 4, value)
+        }
+        let .Address(reg) = i.second else { return false }
+        return f.assign(mut p, 8 + reg, value)
+    }
+    if i.size == 0 || i.first is .Sr | .Ccr | .Usp || i.second is .Sr | .Ccr | .Usp { return false }
+    let unary = i.second == .None
+    let src = M68kValue {}
+    if !unary {
+        let .Some(at) = f.address(mut p, i.first, i.size) else { return false }
+        src = f.value(im, i.first, at, i.size)
+        if !f.finish_access(mut p, i.first, i.size) { return false }
+    }
+    let op = if unary { i.first } else { i.second }
+    let .Some(at) = f.address(mut p, op, i.size) else { return false }
+    let dst = if i.op is .Move | .Movea && m68k_proof_reg(op).is_none() { M68kValue {} }
+        else { f.value(im, op, at, i.size) }
+    let value = match i.op {
+        .Move | .Moveq => m68k_replay_move(src, dst, i.size, mut f.flags)
+        .Movea => m68k_replay_extended(src, i.size)
+        .Adda | .Suba | .Addq | .Subq if op is .Address(_) => {
+            let amount = m68k_replay_extended(src, i.size)
+            let sub = i.op is .Suba | .Subq
+            if amount.origin == .Number { m68k_replay_plus(dst, if sub { -amount.delta.to_i64() } else { amount.delta.to_i64() }) }
+            else if !sub && dst.origin == .Number { m68k_replay_plus(amount, dst.delta.to_i64()) }
+            else { M68kValue {} }
+        }
+        _ => {
+            let .Some(v) = m68k_replay_alu(i, src, dst, p.bounds, mut f.flags) else { return false }
+            v
+        }
+    }
+    if !(i.op is .Cmp | .Cmpa | .Cmpi | .Cmpm | .Tst | .Btst) {
+        if m68k_proof_reg(op) is .Some(reg) {
+            if !f.assign(mut p, reg, value) { return false }
+        } else if !m68k_replay_write(mut p, mut f, im, at, i.size, value) { return false }
+        if op == .Predec(7) && i.op == .Move && i.size == 4 && i.first is .Address(_) {
+            f.saves.push((at.delta, at.delta + 4))
+        }
+    }
+    f.finish_access(mut p, op, i.size)
+}
