@@ -251,6 +251,12 @@ the lists one short number for each look that says which list it means and how m
 index stores exactly these bytes, so unpacking a list is one copy and one pass over its form, a check builds
 nothing from it, and a group or a window of roots copies its list back as it came. Only bytes that are a list as
 `watch` writes one unpack at all (`sound`), so no reader checks its form again.
+A list can be sound and still not be about this image: it names a page or a symbol that the image does not have. The
+image gives such an owner no answer and counts it (`Image.strays`). A run that has counted one keeps nothing of what
+it made, and the index is removed and built again, as for a row that does not read. A list that the run made itself
+never names such an owner. The image only counts after it was told that lists may be saved
+(`Image.expect_saved_lists`), which a run with an index does before it reads one. Until then such an owner stops the
+program.
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
 undo. Results still take effect in order. An unchanged survey or an already registered edge need not be
