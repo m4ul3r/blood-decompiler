@@ -1,0 +1,227 @@
+/// A conditional preservation proof has two parts. The earlier call must
+/// reach the named function, and its writes must miss the live stack. Keep
+/// them separate: a register that the callee never spills needs only the first.
+namespace cfg
+
+pub struct M68kA5Guard {
+    /// Earlier call PC, first byte and exclusive end relative to its incoming A5.
+    pub writes: Vec<(u64, i32, i32)> = []
+    pub fixed: Vec<(u64, u64)> = []
+    /// At least one write used a pointer reloaded from ordinary data RAM.
+    pub ram: bool = false
+    pub satisfied: bool = false
+}
+
+pub fn m68k_global_address(base: u64, offset: i32) -> u64 {
+    base.to_u32().wrapping_add(offset.to_u32()).to_u64()
+}
+
+priv fn m68k_only_a5(e: M68kEffect) -> bool {
+    !e.unknown && e.writes.all({ item => !item.address.hint && item.address.origin == .Input(13) })
+}
+
+priv fn M68kA5Guard.holds(g: M68kA5Guard, im: raw.Image, a5: M68kA5) -> bool {
+    let .Some(bounds) = im.stack else { return false }
+    if !bounds.excludes(g.fixed) { return false }
+    for (call, lo, hi) in g.writes {
+        let .Some(base) = a5.base(call) else { return false }
+        let start = m68k_global_address(base, lo)
+        let end = start + (hi.to_i64() - lo.to_i64()).to_u64()
+        if !bounds.misses(start, end) { return false }
+        if g.ram {
+            // --a5 explicitly confirms coherent cells, not just a number
+            // observed in a register. No part may be mirrored into ROM.
+            if im.a5 != .Some(base) || base & 1 != 0 || !im.misses_rom(start, end) { return false }
+        }
+    }
+    true
+}
+
+priv fn M68kA5Guard.include(mut g: M68kA5Guard, other: M68kA5Guard) {
+    g.ram = g.ram || other.ram
+    for item in other.writes { g.writes.push(item) }
+    for span in other.fixed { g.fixed.push(span) }
+}
+
+/// A call's base belongs to that invocation. Two calls using the same
+/// displacement need not use the same base, even within one function.
+priv fn M68kA5Guard.merge(mut g: M68kA5Guard) -> bool {
+    m68k_merge_fixed(mut g.fixed)
+    g.writes.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let n: u64 = 0
+    for k in 0..g.writes.len() {
+        let (call, lo, hi) = g.writes[k]
+        if n != 0 && g.writes[n - 1].0 == call && g.writes[n - 1].2 >= lo {
+            let prev = g.writes[n - 1]
+            g.writes[n - 1] = (call, prev.1, std.num.max(prev.2, hi))
+        } else { g.writes[n] = (call, lo, hi); n += 1 }
+    }
+    g.writes.truncate(n)
+    n <= 64 && g.fixed.len() <= 32
+}
+
+/// Never discard a write from the ordinary summary to make it fit. The
+/// specialized analyses must account for the entire effect from scratch.
+priv fn m68k_bounded_frame(im: raw.Image, w: M68kWalk, saves: M68kSaves, at: u64, to: u64, e: M68kEffect) -> Option<M68kA5Guard> {
+    if e.variable_depth || e.conditional_edge || e.unknown || e.below_sp || m68k_single_callee(im, w, at) != .Some(to) {
+        return .None
+    }
+    let g = M68kA5Guard {}
+    let outputs = false
+    for item in e.writes {
+        if item.address.hint { return .None }
+        if item.address.origin == .Input(13) {
+            let lo = item.address.delta
+            g.writes.push((at, lo, lo + item.width))
+        } else { outputs = true }
+    }
+    if g.writes.is_empty() || outputs && !m68k_caller_outputs(im, w, saves, at, e.writes) { return .None }
+    for span in e.fixed { g.fixed.push(span) }
+    .Some(move g)
+}
+
+priv fn M68kGuardPass.footprint(p: M68kGuardPass, im: raw.Image, w: M68kWalk, saves: M68kSaves, at: u64, to: u64) -> Option<M68kA5Guard> {
+    if p.derived.get_view(to) is .Some(frame) { return m68k_bounded_frame(im, w, saves, at, to, frame) }
+    let e = saves.effects.get_view(to)?
+    if !e.unknown && !m68k_only_a5(e) && m68k_bounded_frame(im, w, saves, at, to, e) is .Some(g) { return .Some(move g) }
+    let g = M68kA5Guard {}
+    for span in e.fixed { g.fixed.push(span) }
+    if m68k_only_a5(e) {
+        for item in e.writes {
+            let offset = item.address.delta
+            g.writes.push((at, offset, offset + item.width))
+        }
+    } else {
+        if m68k_index_writes(im, w, saves, at, to, p.local) is .Some(indexed) {
+            // The generic summary can see the first fixed store before a
+            // loop loses its pointer. Retain both pieces of evidence.
+            for span in indexed.fixed { g.fixed.push(span) }
+            for item in indexed.writes {
+                let offset = item.address.delta
+                g.writes.push((at, offset, offset + item.width))
+            }
+        } else {
+            g.ram = true
+            for (lo, hi) in m68k_cell_writes(im, w, saves, to)? { g.writes.push((at, lo, hi)) }
+        }
+    }
+    if g.writes.is_empty() && g.fixed.is_empty() { return .None }
+    .Some(move g)
+}
+
+priv struct M68kGuardPass {
+    inputs: M68kInputs = M68kInputs {}
+    visited: Set<u64> = Set.new()
+    /// Additional mask and the condition for restoring those registers.
+    stores: Map<u64, (u8, M68kA5Guard)> = Map.new()
+    /// Only effects with every obligation discharged may reach the IR.
+    derived: Map<u64, M68kEffect>
+    returns: Map<u64, (u64, M68kReturn)> = Map.new()
+    targets: Map<u64, M68kA5Guard> = Map.new()
+    local: Map<u64, M68kLocal> = Map.new()
+    attempted: Map<u64, u64> = Map.new()
+}
+
+/// A write through an argument can land in a verified caller local. An
+/// earlier frame pointer reload, in turn, can depend on an A5 exclusion.
+/// Keep all of those conditions; do not certify the intermediate call.
+priv fn M68kGuardPass.restores(p: M68kGuardPass, im: raw.Image, w: M68kWalk, saves: M68kSaves,
+                               at: u64, to: u64, extra: u8) -> Option<(u8, M68kA5Guard)> {
+    if p.footprint(im, w, saves, at, to) is .Some(g) { return .Some((extra, move g)) }
+    let g = M68kA5Guard {}
+    let mask: u8 = 0
+    for n in 0..7u8 {
+        let bit = 1u8 << n
+        if extra & bit == 0 || !m68k_has_spill(saves, to, bit) { continue }
+        if !p.local.contains(at) && !m68k_caller_candidate(im, w, saves, at, bit) { continue }
+        let left = MOST_M68K_PROOF_EDGES
+        let .Some((prior, used)) = m68k_caller_guard(im, w, saves, at, bit, p.local, mut left) else { continue }
+        g.include(prior)
+        for pc in used.items_view() { g.include(p.targets.get_view(pc)?) }
+        mask |= bit
+    }
+    if mask == 0 || g.writes.is_empty() || !g.merge() { return .None }
+    .Some((mask, move g))
+}
+
+/// A conditional call can supply a mask only after proving its own target.
+/// In particular, an arbitrary singleton hint is not a call-graph edge.
+priv fn M68kGuardPass.allow(mut p: M68kGuardPass, im: raw.Image, w: M68kWalk, saves: M68kSaves,
+                             a5: M68kA5, at: u64, to: u64, guarded: bool) {
+    if p.visited.contains(at) || p.attempted.get_cloned(at) == .Some(p.local.len()) { return }
+    p.attempted.insert(at, p.local.len())
+    let kept = saves.kept.get_cloned(to) ?? 0
+    let mask = if guarded { kept } else { 0u8 }
+    let restored = if p.derived.get_view(to) is .Some(e) { m68k_frame_mask(e) } else { saves.restored.get_cloned(to) ?? 0 }
+    let extra = restored & ~(kept | (w.site_kept.get_cloned(at) ?? 0))
+    if extra != 0 && p.restores(im, w, saves, at, to, extra) is .Some((bits, g)) {
+        if g.holds(im, a5) {
+            if saves.returns.get_cloned(to) is .Some(r) {
+                p.returns.insert(at, (to, M68kReturn { kept: r.kept | (bits.to_u16() << 8), ..r }))
+            } else if p.derived.get_view(to) is .Some(e) {
+                let r = M68kReturn { kept: (kept | bits).to_u16() << 8, pop: e.pop.to_u64(), depth: (-e.lowest_sp).to_u64() }
+                p.returns.insert(at, (to, r))
+            }
+        }
+        p.stores.insert(at, (bits, move g))
+        mask |= bits
+    } else if !guarded && extra != 0 && saves.effects.get_view(to) is .Some(e) && !e.unknown && !e.writes.is_empty() {
+        // A previous guarded target on the path might still be missing.
+        return
+    }
+    p.visited.insert(at)
+    if mask != 0 { p.inputs.conditional.insert(at, mask) }
+}
+
+priv fn M68kGuardPass.condition(p: M68kGuardPass, fixed: Map<u64, Vec<(u64, u64)>>) -> Option<M68kA5Guard> {
+    let g = M68kA5Guard {}
+    for pc in p.inputs.dependencies.keys_view() {
+        if p.targets.get_view(pc) is .Some(prior) { g.include(prior) }
+        else if fixed.get_view(pc) is .Some(ranges) { for span in ranges { g.fixed.push(span) } }
+        if p.stores.get_view(pc) is .Some(pair) && pair.0 & (p.inputs.dependencies.get_cloned(pc) ?? 0) != 0 {
+            g.include(pair.1)
+        }
+        if g.writes.len() + g.fixed.len() > MOST_M68K_PROOF_EDGES { return .None }
+    }
+    if g.writes.is_empty() || !g.merge() { return .None }
+    .Some(move g)
+}
+
+/// Like the fixed-address pass, this is a non-discovering fixed point. A
+/// newly crossed call can expose an earlier barrier not seen in the first
+/// trace. Never apply a mask to a different call of the same routine.
+priv fn m68k_a5_guards(im: raw.Image, w: M68kWalk, saves: M68kSaves, a5: M68kA5,
+                       fixed: Map<u64, Vec<(u64, u64)>>, move derived: Map<u64, M68kEffect>)
+                       -> (Map<u64, M68kA5Guard>, Map<u64, (u64, M68kReturn)>) {
+    let p = M68kGuardPass { derived }
+    for _ in 0..32u64 {
+        let before = p.inputs.conditional.len() + p.local.len()
+        for at in w.indirect {
+            if w.complete.contains(at) || w.tables.contains(at) ||
+                fixed.contains(at) || p.targets.contains(at) { continue }
+            let .Some(step) = w.steps.get_cloned(at) else { continue }
+            if !step.call || step.via == 0 || step.via == 0x80 { continue }
+            let .Some(targets) = w.candidates.get_view(at) else { continue }
+            if targets.len() != 1 || !(w.steps.get_cloned(targets[0]) is .Some(dest) && !dest.bad) { continue }
+            if !m68k_trace_guard(mut p.inputs, im, w, saves, at, step, targets[0]) {
+                for k in 0..p.inputs.barriers.len() {
+                    let call = p.inputs.barriers[k].0
+                    if p.visited.contains(call) { continue }
+                    if m68k_single_callee(im, w, call) is .Some(to) {
+                        p.allow(im, w, saves, a5, call, to, false)
+                    } else if fixed.contains(call) && w.candidates.get_view(call) is .Some(prior) {
+                        p.allow(im, w, saves, a5, call, prior[0], true)
+                    }
+                }
+                continue
+            }
+            let .Some(g) = p.condition(fixed) else { continue }
+            g.satisfied = g.holds(im, a5)
+            p.targets.insert(at, move g)
+            p.local.insert(at, M68kLocal { target: targets[0], obligations: [] })
+            p.allow(im, w, saves, a5, at, targets[0], true)
+        }
+        if p.inputs.conditional.len() + p.local.len() == before { break }
+    }
+    (move p.targets, move p.returns)
+}

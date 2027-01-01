@@ -1,0 +1,153 @@
+/// A saved-register idiom is not a proof. Replay the instructions on every
+/// returning path, this time asking a conditional question: if nonlocal
+/// stores cannot hit live frame slots, what is actually restored? Neither
+/// these effects nor these call edges are available during discovery.
+namespace cfg
+
+priv struct M68kFrameLink {
+    to: u64
+    definition: u64
+    needs_mask: Vec<(u64, u8)>
+}
+
+pub struct M68kFrameGuard {
+    pub definition: u64
+    /// Call PC, callee, one address-register bit. Direct prerequisites only.
+    pub crossings: Vec<(u64, u64, u8)> = []
+    pub stream: bool = false
+}
+
+@derive(Copy)
+pub struct M68kFrameReturn {
+    /// Additional registers only. A conditional pop is not a stack bound.
+    pub extra: u8
+    pub pop: u64
+    pub stream: bool
+}
+
+priv fn m68k_frame_mask(e: M68kEffect) -> u8 {
+    let mask: u8 = 0
+    for n in 0..7u8 {
+        if e.regs[8 + n] == (M68kValue { origin: .Input(8 + n) }) { mask |= 1u8 << n }
+    }
+    mask
+}
+
+priv struct M68kFramePass {
+    proof: M68kProof = M68kProof { private_slots: true }
+    links: Map<u64, M68kFrameLink> = Map.new()
+    pending: Vec<u64> = []
+    seen: Set<u64> = Set.new()
+}
+
+/// Reject a contradiction that is already visible at the call. In
+/// particular, a store to an absolute address may be a store to the
+/// register slot, including via a different 24-bit bus alias.
+priv fn m68k_frame_misses(w: M68kWalk, a5: M68kA5, at: u64, e: M68kEffect) -> bool {
+    let .Some(sp) = w.absolute.get_cloned(at) else { return true }
+    if e.variable_depth { return true }
+    let depth = 4 + (-e.lowest_sp).to_u64()
+    if sp < depth { return false }
+    let window = raw.StackBounds { low: sp - depth, high: sp }
+    if !window.excludes(e.fixed) { return false }
+    if a5.known.get_cloned(at) is .Some(base) {
+        for write in e.writes {
+            if write.address.origin != .Input(13) { continue }
+            let start = m68k_global_address(base, write.address.delta)
+            if !window.misses(start, start + write.width.to_u64()) { return false }
+        }
+    }
+    true
+}
+
+/// The first failing transfer in a loop would have to follow either its
+/// independently traced load or a prior iteration that reached the named
+/// callee. Check both, and every other member's prerequisites, before
+/// admitting even the first site. Recursive callee summaries cannot use
+/// this induction: they see only targets admitted in an earlier pass.
+priv fn M68kFramePass.prove(mut p: M68kFramePass, im: raw.Image, w: M68kWalk, saves: M68kSaves,
+                            a5: M68kA5, site: u64) -> Option<M68kFrameGuard> {
+    let guard = M68kFrameGuard { definition: p.links.get_view(site)?.definition }
+    p.pending.clear()
+    p.seen.clear()
+    p.pending.push(site)
+    let left = MOST_M68K_PROOF_EDGES
+    while p.pending.try_pop() is .Some(pc) {
+        if !p.seen.insert(pc) { continue }
+        let link = p.links.get_view(pc)?
+        if link.needs_mask.len() > left { return .None }
+        left -= link.needs_mask.len()
+        for (at, bit) in link.needs_mask {
+            if w.tables.contains(at) { return .None }
+            let to = if m68k_single_callee(im, w, at) is .Some(dest) { dest }
+            else if p.proof.admitted.get_cloned(at) is .Some((dest, stream)) {
+                guard.stream = guard.stream || stream
+                dest
+            } else {
+                p.pending.push(at)
+                p.links.get_view(at)?.to
+            }
+            if !w.entries.contains(to) || w.steps.get_cloned(to)?.bad { return .None }
+            if (saves.kept.get_cloned(to) ?? 0) & bit == 0 {
+                if saves.effects.get_view(to) is .Some(e) {
+                    if (saves.restored.get_cloned(to) ?? 0) & bit == 0 || !m68k_frame_misses(w, a5, at, e) { return .None }
+                } else {
+                    let e = p.proof.guarded.get_view(to)?
+                    if m68k_frame_mask(e) & bit == 0 || !m68k_frame_misses(w, a5, at, e) { return .None }
+                    guard.stream = guard.stream || e.variable_depth
+                }
+            }
+            if pc == site { guard.crossings.push((at, to, bit)) }
+        }
+    }
+    .Some(move guard)
+}
+
+/// Each fact depends on lower-tier facts or on an earlier iteration. A
+/// profile is never read here. Retain the footprints for the separate
+/// check that can discharge *all* alias obligations at a particular call.
+priv fn m68k_frame_guards(im: raw.Image, w: M68kWalk, saves: M68kSaves, a5: M68kA5, fixed: Map<u64, Vec<(u64, u64)>>)
+        -> (Map<u64, M68kFrameGuard>, Map<u64, M68kFrameReturn>, Map<u64, M68kEffect>) {
+    let result: Map<u64, M68kFrameGuard> = Map.new()
+    let returns: Map<u64, M68kFrameReturn> = Map.new()
+    if saves.kept.is_empty() { return (move result, move returns, Map.new()) }
+    let p = M68kFramePass {}
+    for site in w.indirect {
+        if m68k_frame_link(im, w, saves, site) is .Some(link) { p.links.insert(site, move link) }
+    }
+    let todo: Vec<u64> = []
+    let next: Vec<u64> = []
+    for entry in w.entries.items_view() {
+        if saves.returns.get_cloned(entry) is .Some(r) {
+            let extra = (saves.restored.get_cloned(entry) ?? 0) & ~(saves.kept.get_cloned(entry) ?? 0)
+            if extra != 0 { returns.insert(entry, M68kFrameReturn { extra, pop: r.pop, stream: false }) }
+        } else if m68k_stream(im, w, entry) is .Some(effect) {
+            p.proof.guarded.insert(entry, move effect)
+        } else { todo.push(entry) }
+    }
+    todo.sort()
+    let sites = p.links.keys()
+    sites.sort()
+    for _ in 0..MOST_M68K_PROOF_ROUNDS {
+        let before = p.proof.guarded.len() + p.proof.admitted.len()
+        while todo.try_pop() is .Some(entry) {
+            if m68k_private_summary(mut p.proof, im, w, entry, saves) is .Some(effect) {
+                p.proof.guarded.insert(entry, move effect)
+            } else if p.proof.blocked { next.push(entry) }
+        }
+        for at in sites {
+            if p.proof.admitted.contains(at) { continue }
+            let .Some(guard) = p.prove(im, w, saves, a5, at) else { continue }
+            let .Some(link) = p.links.get_view(at) else { continue }
+            p.proof.admitted.insert(at, (link.to, guard.stream))
+            if !fixed.contains(at) { result.insert(at, move guard) }
+        }
+        if p.proof.guarded.len() + p.proof.admitted.len() == before || next.is_empty() { break }
+        std.mem.swap(mut todo, mut next)
+    }
+    p.proof.guarded.for_each { entry, e =>
+        let extra = m68k_frame_mask(e) & ~(saves.kept.get_cloned(entry) ?? 0)
+        returns.insert(entry, M68kFrameReturn { extra, pop: e.pop.to_u64(), stream: e.variable_depth })
+    }
+    (move result, move returns, move p.proof.guarded)
+}

@@ -1,0 +1,107 @@
+/// Conditional store-to-load forwarding in ordinary, stable RAM. The caller
+/// must establish even A5 and exclude *every* returned byte from the live
+/// stack, including nested return PCs. No initial RAM contents are known.
+namespace cfg
+
+priv struct M68kCells {
+    frame: M68kFrame = M68kFrame {}
+    effect: M68kEffect = M68kEffect {}
+    /// A5-relative start of an intact longword -> its A5-relative value.
+    slots: Map<i32, i32> = Map.new()
+    writes: Vec<(i32, i32)> = []
+}
+
+priv fn m68k_cell_offset(v: M68kValue) -> Option<i32> {
+    if v.origin == .Input(13) && !v.hint { .Some(v.delta) } else { .None }
+}
+
+/// Sample the source before an instruction can replace its own base register
+/// or overwrite any part of the cell. Only an exact longword can carry a pointer.
+priv fn M68kCells.source(c: M68kCells, i: m68k.Insn) -> Option<i32> {
+    if i.size != 4 || !(i.op is .Move | .Movea) { return .None }
+    if m68k_proof_reg(i.first) is .Some(n) { return m68k_cell_offset(c.frame.regs[n]) }
+    let (reg, by) = match i.first {
+        .Indirect(n) => (n, 0i32)
+        .Disp { base: .Address(n), offset } => (n, offset.to_i32())
+        _ => return .None
+    }
+    c.slots.get_cloned(m68k_cell_offset(c.frame.regs[8 + reg])? + by)
+}
+
+priv fn M68kCells.step(mut c: M68kCells, i: m68k.Insn) -> bool {
+    if i.op == .Nop { return true }
+    if !(i.op is .Lea | .Move | .Movea | .Moveq | .Clr | .Addq | .Subq | .Adda | .Suba) { return false }
+    let dest = if i.op == .Clr { i.first } else { i.second }
+    if dest == .Address(7) && !(i.op is .Addq | .Subq) { return false }
+    let value = c.source(i)
+    c.effect.writes.clear()
+    if !m68k_apply_insn(mut c.frame, mut c.effect, i) || c.effect.unknown || !c.effect.fixed.is_empty() { return false }
+    if c.effect.writes.is_empty() {
+        // The frame engine consumes local stores. Only accept pushes: an
+        // arbitrary SP alias might write below the live frame or into a PC.
+        if dest == .Predec(7) { return i.first != .Postinc(7) }
+        let .Some(n) = m68k_proof_reg(dest) else { return false }
+        if value is .Some(delta) { c.frame.regs[n] = M68kValue { origin: .Input(13), delta } }
+        return true
+    }
+    if c.effect.writes.len() != 1 { return false }
+    let write = c.effect.writes[0]
+    let .Some(at) = m68k_cell_offset(write.address) else { return false }
+    if write.width > 1 && at & 1 != 0 { return false }
+    let end = at + write.width
+    if !c.writes.contains((at, end)) { c.writes.push((at, end)) }
+    if write.width == 4 && i.op is .Addq | .Subq && i.first is .Imm(k) && c.slots.get_cloned(at) is .Some(old) {
+        let next = old + (if i.op == .Addq { k.to_i32() } else { -k.to_i32() })
+        if next.to_i64().unsigned_abs() <= MOST_M68K_STACK_OFFSET.to_u64() { value = .Some(next) }
+    }
+    // The frame engine bounds symbolic deltas to +/-64 KiB, so distinct
+    // offsets cannot alias modulo 2^24, even across an address-space wrap.
+    for start in (at - 3)..end { let _ = c.slots.remove(start) }
+    if value is .Some(delta) { c.slots.insert(at, delta) }
+    true
+}
+
+/// Inline only straight-line, direct, normally returning calls. Preserve the
+/// register and cell state through the call; a standalone caller-independent
+/// effect cannot describe the pointer that was just stored. Charge every
+/// instruction, including repeated invocations, against one finite budget.
+priv fn m68k_cell_writes(im: raw.Image, w: M68kWalk, saves: M68kSaves, entry: u64) -> Option<Vec<(i32, i32)>> {
+    let summary = saves.returns.get_cloned(entry)?
+    if summary.pop != 0 { return .None }
+    let bottom = -summary.depth.to_i32()
+    let c = M68kCells {}
+    c.frame.regs[13].origin = .Input(13)
+    c.frame.regs[15].origin = .Input(15)
+    let calls: Vec<(u64, i32)> = []
+    let top: i32 = 0
+    let pc = entry
+    for _ in 0..96u64 {
+        let step = w.steps.get_cloned(pc)?
+        if step.bad { return .None }
+        let i = m68k.decode(im.bytes_at(pc)?[..step.size], 0, pc)?
+        if i.op == .Rts {
+            if c.frame.regs[15].delta != top { return .None }
+            let .Some((resume, outer)) = calls.try_pop() else {
+                if c.writes.is_empty() { return .None }
+                return .Some(move c.writes)
+            }
+            c.frame.regs[15].delta += 4
+            top = outer
+            pc = resume
+            continue
+        }
+        if !step.falls { return .None }
+        pc += step.size
+        if i.flow() == .Call {
+            let to = i.target()?
+            if saves.returns.get_cloned(to)?.pop != 0 { return .None }
+            calls.push((pc, top))
+            c.frame.regs[15].delta -= 4
+            top = c.frame.regs[15].delta
+            pc = to
+        } else if !c.step(i) { return .None }
+        let sp = c.frame.regs[15].delta
+        if sp > top || sp < bottom || c.effect.lowest_sp < bottom { return .None }
+    }
+    .None
+}

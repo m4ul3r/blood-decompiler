@@ -1,0 +1,207 @@
+/// Resolve a callee's possible spill alias in the caller. The backward address
+/// trace still has to find the actual register definition on every path.
+namespace cfg
+
+priv fn m68k_spill_effect(e: M68kEffect, reg: u8) -> bool {
+    !e.unknown && !e.writes.is_empty() && e.regs[reg] == (M68kValue { origin: .Input(reg), hint: true })
+}
+
+priv fn m68k_has_spill(saves: M68kSaves, to: u64, bit: u8) -> bool {
+    saves.effects.get_view(to) is .Some(e) && m68k_spill_effect(e, 8 + bit.trailing_zeros())
+}
+
+/// Don't walk the caller for an arbitrary clobber or an unbounded write. A
+/// partial list is not a target set, even when it contains just one address.
+priv fn m68k_caller_candidate(im: raw.Image, w: M68kWalk, saves: M68kSaves, at: u64, bit: u8) -> bool {
+    if w.complete.contains(at) && w.candidates.get_view(at) is .Some(targets) {
+        for to in targets {
+            if (saves.kept.get_cloned(to) ?? 0) & bit == 0 && !m68k_has_spill(saves, to, bit) { return false }
+        }
+        return !targets.is_empty()
+    }
+    m68k_read(im, w, at) is .Some(i) && i.target() is .Some(to) && m68k_has_spill(saves, to, bit)
+}
+
+@derive(Copy, Eq)
+priv enum M68kAlias { Unknown, Hit, Disjoint }
+
+priv struct M68kCaller {
+    at: u64
+    reg: u8
+    left: u64
+    paths: Set<u64> = Set.new()
+    frames: Map<(u64, u64, i32), M68kFrame> = Map.new()
+    pending: Vec<(u64, u64, i32)> = []
+    scratch: M68kEffect = M68kEffect {}
+    reached: bool = false
+    hit: bool = false
+    /// Only the non-discovering pass may retry a prior frame under A5
+    /// exclusions. Track the provenance of both its frame and its target.
+    guarded: bool = false
+    writes: Vec<(u64, i32, i32)> = []
+    required: Set<u64> = Set.new()
+}
+
+/// Include only paths to the crossing, including paths back to it. An entry
+/// admits arbitrary inputs regardless of who else branches or calls there.
+priv fn M68kCaller.ancestors(mut p: M68kCaller, w: M68kWalk) -> bool {
+    p.paths.insert(p.at)
+    let k: u64 = 0
+    while k < p.paths.len() {
+        if p.left == 0 { return false }
+        p.left -= 1
+        let pc = p.paths.items_view()[k]
+        k += 1
+        if w.entries.contains(pc) {
+            let initial = M68kFrame {}
+            initial.regs[15].origin = .Input(15)
+            p.frames.insert((pc, pc, 0), move initial)
+            p.pending.push((pc, pc, 0))
+            continue
+        }
+        let fall = m68k_fall_into(w, pc)
+        if fall is .Some(from) { p.paths.insert(from) }
+        if w.incoming.get_view(pc) is .Some(edges) {
+            if edges.len() > p.left { return false }
+            p.left -= edges.len()
+            for from in edges { p.paths.insert(from) }
+        } else if fall.is_none() { return false }
+    }
+    !p.pending.is_empty()
+}
+
+/// Two arms can pass different, equally safe locals. Meet states arriving
+/// along the same edge at the same stack depth. A loss on a back edge must
+/// propagate through the crossing before we can accept it.
+priv fn M68kCaller.visit(mut p: M68kCaller, w: M68kWalk, from: u64, pc: u64, f: M68kFrame) -> bool {
+    if p.left == 0 { return false }
+    p.left -= 1
+    if !p.paths.contains(pc) || w.entries.contains(pc) { return true }
+    let key = (pc, from, f.regs[15].delta)
+    if p.frames.index_of_opt(key) is .Some(k) {
+        let frames = p.frames.values_view_mut()
+        if !m68k_merge_frame(mut frames[k], f) { return true }
+    } else { p.frames.insert(key, f.clone()) }
+    p.pending.push(key)
+    true
+}
+
+/// At the crossing itself test a fresh, arbitrary input, never equality of
+/// two unknown values. The effect must return that very input. Substitution
+/// can clear its hint only if *all* stores are known to be above the call's
+/// stacked PC. The marker cannot supply a stack address or an index later.
+priv fn M68kCaller.invoke(mut p: M68kCaller, im: raw.Image, w: M68kWalk, saves: M68kSaves, pc: u64, to: u64, mut f: M68kFrame) -> bool {
+    if p.guarded && pc != p.at && (!saves.effects.contains(to) ||
+        saves.effects.get_view(to) is .Some(prior) && prior.regs[14].hint && m68k_only_a5(prior)) {
+        // The earlier UNLK may itself rely on an outer saved frame pointer.
+        // Replay with arbitrary arguments; no fact from the crossing under
+        // examination is allowed to justify this callee's stack adjustment.
+        let .Some(effect) = m68k_index_effect(im, w, saves.effects, to, m68k_index_blank(), 1, mut p.left) else { return false }
+        if effect.writes.is_empty() || !effect.fixed.is_empty() || !m68k_only_a5(effect) { return false }
+        for item in effect.writes {
+            let start = item.address.delta
+            p.writes.push((pc, start, start + item.width))
+        }
+        return m68k_apply_call(mut f, mut p.scratch, effect)
+    }
+    let .Some(e) = saves.effects.get_view(to) else { return false }
+    let marker = M68kValue { origin: .Input(p.reg) }
+    if pc == p.at {
+        if e.regs[p.reg] != marker && !m68k_spill_effect(e, p.reg) { return false }
+        f.regs[p.reg] = marker
+    }
+    if !m68k_apply_call(mut f, mut p.scratch, e) { return false }
+    if pc != p.at { return true }
+    p.reached = true
+    p.hit = f.regs[p.reg].origin == .Unknown
+    f.regs[p.reg] == marker
+}
+
+/// Only a direct edge, an exhaustive list, or a local definition whose full
+/// set of joint obligations is being checked can supply a callee effect.
+priv fn M68kCaller.prove(mut p: M68kCaller, im: raw.Image, w: M68kWalk, saves: M68kSaves,
+                         local: Map<u64, M68kLocal>, outputs: [M68kWrite] = []) -> bool {
+    if !p.ancestors(w) { return false }
+    while (try p.pending.pop()).ok() is .Some(key) {
+        let .Some(f) = p.frames.get_cloned(key) else { return false }
+        let (pc, _, _) = key
+        loop {
+            if p.left == 0 { return false }
+            p.left -= 1
+            let .Some(step) = w.steps.get_cloned(pc) else { return false }
+            let .Some(i) = m68k_read(im, w, pc) else { return false }
+            let next = pc + step.size
+            p.scratch.writes.clear()
+            match i.flow() {
+                .Next => if !m68k_apply_insn(mut f, mut p.scratch, i) { return false }
+                .Branch | .Jump => {
+                    if i.op is .Dbcc(_) && i.first is .Data(n) { f.regs[n] = M68kValue {} }
+                    if step.jump is .Some(to) {
+                        if !p.visit(w, pc, to, f) { return false }
+                    } else {
+                        if !w.complete.contains(pc) { return false }
+                        let .Some(targets) = w.candidates.get_view(pc) else { return false }
+                        for to in targets { if !p.visit(w, pc, to, f) { return false } }
+                    }
+                }
+                .Call => {
+                    if pc == p.at && !outputs.is_empty() {
+                        // The caller proof ends before the call. A back edge
+                        // across it would require its as-yet unverified effect.
+                        if step.falls && p.paths.contains(next) || !m68k_local_outputs(f, outputs) { return false }
+                        p.reached = true
+                        break
+                    }
+                    let to = if w.complete.contains(pc) {
+                        let .Some(targets) = w.candidates.get_view(pc) else { return false }
+                        if targets.is_empty() { return false }
+                        if targets.len() > 1 {
+                            for target in targets {
+                                let after = f.clone()
+                                if !p.invoke(im, w, saves, pc, target, mut after) || !p.visit(w, pc, next, after) { return false }
+                            }
+                            break
+                        }
+                        targets[0]
+                    } else if i.target() is .Some(direct) { direct }
+                    else if local.get_view(pc) is .Some(fact) {
+                        if p.guarded { p.required.insert(pc) }
+                        fact.target
+                    }
+                    else { return false }
+                    if !p.invoke(im, w, saves, pc, to, mut f) { return false }
+                }
+                _ => return false
+            }
+            if !step.falls || !p.paths.contains(next) || w.entries.contains(next) { break }
+            if w.incoming.contains(next) {
+                if !p.visit(w, pc, next, f) { return false }
+                break
+            }
+            pc = next
+        }
+    }
+    p.reached
+}
+
+priv fn m68k_caller_alias(im: raw.Image, w: M68kWalk, saves: M68kSaves, at: u64, bit: u8,
+                          local: Map<u64, M68kLocal>, mut left: u64) -> M68kAlias {
+    let p = M68kCaller { at, reg: 8 + bit.trailing_zeros(), left }
+    let proved = p.prove(im, w, saves, local)
+    left = p.left
+    if proved { .Disjoint } else if p.hit { .Hit } else { .Unknown }
+}
+
+priv fn m68k_caller_guard(im: raw.Image, w: M68kWalk, saves: M68kSaves, at: u64, bit: u8,
+                          local: Map<u64, M68kLocal>, mut left: u64) -> Option<(M68kA5Guard, Set<u64>)> {
+    let p = M68kCaller { at, reg: 8 + bit.trailing_zeros(), left, guarded: true }
+    let proved = p.prove(im, w, saves, local)
+    left = p.left
+    if !proved || p.writes.is_empty() && p.required.is_empty() { return .None }
+    .Some((M68kA5Guard { writes: move p.writes }, move p.required))
+}
+
+priv fn m68k_caller_outputs(im: raw.Image, w: M68kWalk, saves: M68kSaves, at: u64, writes: [M68kWrite]) -> bool {
+    let p = M68kCaller { at, reg: 0, left: MOST_M68K_PROOF_EDGES }
+    p.prove(im, w, saves, Map.new(), writes)
+}

@@ -1,0 +1,524 @@
+/// Recover register transfers from their uses. A reaching definition witnesses one destination;
+/// calling the set complete additionally requires accounting for every incoming path.
+namespace cfg
+
+/// A contiguous instruction need not have reached `at`: a return or the end of a map stops it.
+priv fn m68k_fall_into(w: M68kWalk, at: u64) -> Option<u64> {
+    let distance: u64 = 2
+    while distance <= m68k.MAX_BYTES && distance <= at {
+        if w.steps.get_cloned(at - distance) is .Some(step) {
+            if step.falls && step.size == distance { return .Some(at - distance) }
+            break
+        }
+        distance += 2
+    }
+    .None
+}
+
+priv fn m68k_read(im: raw.Image, w: M68kWalk, at: u64) -> Option<m68k.Insn> {
+    let step = w.steps.get_cloned(at)?
+    if step.bad { return .None }
+    m68k.decode(im.bytes_at(at)?[..step.size], 0, at)
+}
+
+/// A call is a barrier unless every known way through it preserves this register. Nothing
+/// about the bare-metal environment, or the register number, establishes a convention.
+priv fn m68k_keeps(im: raw.Image, w: M68kWalk, kept: Map<u64, u8>, at: u64, bit: u8) -> bool {
+    if (w.site_kept.get_cloned(at) ?? 0) & bit != 0 { return true }
+    if kept.is_empty() { return false }
+    if w.complete.contains(at) && w.candidates.get_view(at) is .Some(targets) {
+        for to in targets { if (kept.get_cloned(to) ?? 0) & bit == 0 { return false } }
+        return !targets.is_empty()
+    }
+    if m68k_read(im, w, at) is .Some(i) && i.target() is .Some(to) { return (kept.get_cloned(to) ?? 0) & bit != 0 }
+    false
+}
+
+/// Only a fixed read entirely within one immutable mapping can supply a pointer. In particular
+/// the address of a peripheral or RAM slot is not the value read from it.
+priv fn m68k_rom_pointer(im: raw.Image, i: m68k.Insn) -> Option<u32> {
+    if i.op != .Movea { return .None }
+    let addr = match i.first {
+        .Absolute { addr, .. } => addr
+        .Disp { base: .Pc(pc), offset } => pc.wrapping_add(offset.to_u32())
+        _ => return .None
+    }
+    if addr & 1 != 0 { return .None }
+    let bytes = im.bytes_at(addr.to_u64())?
+    if bytes.len() < i.size.to_u64() { return .None }
+    if i.size == 2 { return .Some(std.bytes.load_u16_be(bytes, 0).to_i16().to_u32()) }
+    .Some(std.bytes.load_u32_be(bytes, 0))
+}
+
+/// The wanted expression is An + offset, modulo 2^32. Follow exact changes only, not a
+/// partial write, a scaled value, or a memory access through the previous contents of An.
+priv fn m68k_prior_address(i: m68k.Insn, bit: u8, offset: u32) -> Option<(u8, u32)> {
+    if i.op == .Exg && i.first is .Address(a) && i.second is .Address(b) {
+        if 1u8 << a == bit { return .Some((1u8 << b, offset)) }
+        if 1u8 << b == bit { return .Some((1u8 << a, offset)) }
+    }
+    let .Address(dst) = i.second else { return .None }
+    if 1u8 << dst != bit { return .None }
+    match (i.op, i.first) {
+        (.Movea, .Address(n)) if i.size == 4 => .Some((1u8 << n, offset))
+        (.Lea, .Indirect(n)) => .Some((1u8 << n, offset))
+        (.Lea, .Disp { base: .Address(n), offset: d }) => .Some((1u8 << n, offset.wrapping_add(d.to_u32())))
+        (.Addq, .Imm(n)) | (.Adda, .Imm(n)) => .Some((bit, offset.wrapping_add(if i.size == 2 { n.to_i16().to_u32() } else { n.to_u32() })))
+        (.Subq, .Imm(n)) | (.Suba, .Imm(n)) => .Some((bit, offset.wrapping_sub(if i.size == 2 { n.to_i16().to_u32() } else { n.to_u32() })))
+        _ => .None
+    }
+}
+
+priv fn m68k_single_callee(im: raw.Image, w: M68kWalk, at: u64) -> Option<u64> {
+    if w.complete.contains(at) {
+        let targets = w.candidates.get_view(at)?
+        if targets.len() == 1 { return .Some(targets[0]) }
+        return .None
+    }
+    m68k_read(im, w, at)?.target()
+}
+
+/// The key includes the displacement: a loop which keeps changing an address cannot close
+/// like a loop which merely tests it. Running out of evidence never closes a transfer.
+priv const MOST_M68K_INPUTS: u64 = 2048
+
+/// Each earlier call through the very same expression requires its destination to
+/// preserve the register used at that point. Keep this obligation path-local: the
+/// first use of an address can still be witnessed when a later reuse cannot.
+@derive(Copy, Eq, Hash)
+priv struct M68kInput {
+    at: u64
+    bit: u8
+    offset: u32
+    preserve: u8 = 0
+    seeking_save: bool = false
+}
+
+/// Joint proofs never import a value from a caller. A saved-pointer hint
+/// additionally requires a local save of the actual JSR register on every path.
+@derive(Copy, Eq)
+priv enum M68kTraceKind { Ordinary, Joint, Saved, Frame }
+
+priv struct M68kInputs {
+    pending: Vec<M68kInput> = []
+    seen: Set<M68kInput> = Set.new()
+    targets: Vec<u64> = []
+    complete: bool = true
+    /// Only the non-discovering hint and exclusion passes populate this.
+    conditional: Map<u64, u8> = Map.new()
+    dependencies: Map<u64, u8> = Map.new()
+    kind: M68kTraceKind = .Ordinary
+    hints: bool = false
+    blocked: bool = false
+    obligations: Vec<(u64, u8)> = []
+    load: Option<u64> = .None
+    caller_edges: u64 = MOST_M68K_PROOF_EDGES
+    barriers: Vec<(u64, u8)> = []
+}
+
+/// A jump within the graph preserves the incoming register on each of its edges,
+/// even at a many-way switch. A call into another function is different: do not
+/// import arguments from sibling callees or let an incomplete call prove itself.
+priv fn M68kInputs.arrivals(mut inputs: M68kInputs, w: M68kWalk, sources: [u64], key: M68kInput, calls: bool) {
+    if inputs.pending.len() + sources.len() > MOST_M68K_INPUTS { inputs.complete = false; return }
+    for prev in sources {
+        if calls && w.candidates.get_view(prev) is .Some(to) && (!w.complete.contains(prev) || to.len() != 1) {
+            inputs.complete = false
+            continue
+        }
+        let prior = key
+        prior.at = prev
+        inputs.pending.push(prior)
+    }
+}
+
+priv fn M68kInputs.definition(mut inputs: M68kInputs, im: raw.Image, w: M68kWalk, kept: Map<u64, u8>, key: M68kInput, value: u32) {
+    let to = value.wrapping_add(key.offset).to_u64()
+    if key.preserve != 0 && (kept.get_cloned(to) ?? 0) & key.preserve != key.preserve { inputs.complete = false }
+    else if to & 1 == 0 && !w.extensions.contains(to) && !w.data.contains(to) && im.bytes_at(to).is_some() { inputs.targets.push(to) }
+    else { inputs.complete = false }
+}
+
+priv fn M68kInputs.replay(mut inputs: M68kInputs, im: raw.Image, w: M68kWalk, saves: M68kSaves, kept: Map<u64, u8>, key: M68kInput) -> bool {
+    if inputs.kind == .Saved { return false }
+    let .Some((start, v)) = m68k_replay(im, w, saves, key.at, key.bit) else { return false }
+    match v.origin {
+        .Number => inputs.definition(im, w, kept, key, v.delta.to_u32())
+        .Input(n) if n >= 8 && n < 15 => inputs.pending.push(M68kInput {
+            at: start, bit: 1u8 << (n - 8), offset: key.offset.wrapping_add(v.delta.to_u32()), ..key
+        })
+        _ => return false
+    }
+    true
+}
+
+priv fn m68k_saved_mask(i: m68k.Insn) -> u8 {
+    if i.size != 4 || i.second != .Predec(7) { return 0 }
+    match (i.op, i.first) {
+        (.Movem, .List(bits)) => (bits >> 8).to_u8()
+        (.Move, .Address(n)) => 1u8 << n
+        _ => 0
+    }
+}
+
+priv fn M68kInputs.through(mut inputs: M68kInputs, im: raw.Image, w: M68kWalk, saves: M68kSaves, kept: Map<u64, u8>, at: u64, key: M68kInput) {
+    let .Some(step) = w.steps.get_cloned(at) else { inputs.complete = false; return }
+    let bit = key.bit
+    let offset = key.offset
+    let prior = key
+    prior.at = at
+    if key.seeking_save {
+        if m68k_read(im, w, at) is .Some(i) && m68k_saved_mask(i) & bit != 0 { return }
+        if step.kills & bit != 0 { inputs.complete = false }
+        else { inputs.pending.push(prior) }
+        return
+    }
+    if step.call {
+        // A callee's spill summary cannot see an argument aimed exactly at
+        // its save area. A definite overlap rules out even a hint.
+        if inputs.hints && m68k_single_callee(im, w, at) is .Some(to) &&
+            (saves.restored.get_cloned(to) ?? 0) & bit != 0 && (saves.kept.get_cloned(to) ?? 0) & bit == 0 &&
+            (m68k_replay(im, w, saves, at, bit) is .Some((_, result)) && result.origin == .Unknown ||
+             m68k_has_spill(saves, to, bit) && m68k_caller_alias(im, w, saves, at, bit, Map.new(), mut inputs.caller_edges) == .Hit) {
+            inputs.complete = false
+            return
+        }
+        if (inputs.conditional.get_cloned(at) ?? 0) & bit != 0 {
+            if !inputs.hints { inputs.dependencies.insert(at, (inputs.dependencies.get_cloned(at) ?? 0) | bit) }
+        } else if !m68k_keeps(im, w, kept, at, bit) {
+            if !kept.is_empty() && m68k_single_callee(im, w, at) is .Some(to) && saves.effects.contains(to) &&
+                inputs.replay(im, w, saves, kept, prior) { return }
+            let unresolved = step.via != 0 && !w.complete.contains(at)
+            if inputs.kind != .Ordinary {
+                if inputs.kind == .Joint && !unresolved && !m68k_caller_candidate(im, w, saves, at, bit) {
+                    inputs.complete = false
+                    return
+                }
+                inputs.obligations.push((at, bit))
+                inputs.pending.push(prior)
+                return
+            }
+            if !inputs.hints && !kept.is_empty() {
+                // A loop can need the same-site obligation even if its input
+                // expression is unchanged: the spill depends on this caller.
+                if unresolved { inputs.blocked = true }
+                else if m68k_caller_candidate(im, w, saves, at, bit) {
+                    if m68k_caller_alias(im, w, saves, at, bit, Map.new(), mut inputs.caller_edges) == .Disjoint {
+                        inputs.pending.push(prior)
+                        return
+                    }
+                    inputs.blocked = true
+                }
+            }
+            // Repeated uses can form a loop with no individually provable first site.
+            // Trace through the call only under an obligation checked at every definition.
+            if !inputs.hints { inputs.barriers.push((at, bit)) }
+            if kept.is_empty() || step.via != bit || step.displacement.to_u32() != offset {
+                inputs.complete = false
+                return
+            }
+            prior.preserve |= bit
+        }
+        inputs.pending.push(prior)
+        return
+    }
+    if step.kills & bit == 0 { inputs.pending.push(prior); return }
+    let .Some(i) = m68k_read(im, w, at) else { inputs.complete = false; return }
+    let value = if i.address_constant() is .Some((_, v)) { Option.Some(v) } else { m68k_rom_pointer(im, i) }
+    if value is .Some(v) {
+        inputs.definition(im, w, kept, key, v)
+        if inputs.kind == .Frame && at < (inputs.load ?? std.u64.MAX) { inputs.load = .Some(at) }
+        if inputs.kind == .Saved {
+            prior.seeking_save = true
+            inputs.pending.push(prior)
+        }
+    } else if inputs.kind == .Saved { inputs.complete = false }
+    else if m68k_prior_address(i, bit, offset) is .Some((reg, delta)) && reg != 0x80 {
+        prior.bit = reg
+        prior.offset = delta
+        inputs.pending.push(prior)
+    } else if !inputs.replay(im, w, saves, kept, prior) { inputs.complete = false }
+}
+
+priv fn M68kInputs.trace(mut inputs: M68kInputs, im: raw.Image, w: M68kWalk, saves: M68kSaves, kept: Map<u64, u8>, site: u64, step: M68kStep) {
+    inputs.pending.clear()
+    inputs.seen.clear()
+    inputs.targets.clear()
+    inputs.barriers.clear()
+    inputs.dependencies.clear()
+    inputs.obligations.clear()
+    inputs.load = .None
+    inputs.caller_edges = MOST_M68K_PROOF_EDGES
+    inputs.complete = true
+    inputs.blocked = false
+    inputs.pending.push(M68kInput { at: site, bit: step.via, offset: step.displacement.to_u32() })
+    while (try inputs.pending.pop()).ok() is .Some(key) {
+        if inputs.kind != .Ordinary && !inputs.complete { return }
+        if inputs.seen.len() >= MOST_M68K_INPUTS { inputs.complete = false; break }
+        if !inputs.seen.insert(key) { continue }
+        let at = key.at
+        let entry = w.entries.contains(at)
+        if entry {
+            if inputs.kind != .Ordinary { inputs.complete = false; return }
+            // An explicit root admits unknown external inputs, even if also called.
+            if im.entries.contains(at) { inputs.complete = false }
+            if w.callers.get_view(at) is .Some(calls) { inputs.arrivals(w, calls.view_of(), key, true) }
+            else { inputs.complete = false }
+        }
+        let fall = m68k_fall_into(w, at)
+        if fall is .Some(prev) { inputs.through(im, w, saves, kept, prev, key) }
+        if w.incoming.get_view(at) is .Some(edges) { inputs.arrivals(w, edges.view_of(), key, false) }
+        else if !entry && fall.is_none() { inputs.complete = false }
+    }
+    inputs.targets.sort()
+    inputs.targets.dedup()
+}
+
+/// Collect local definitions independently of the summaries used to check
+/// the intervening calls. A cycle of uses without an actual load cannot be
+/// a witness. Keep explicit clobber and known-alias vetoes enabled.
+priv fn m68k_frame_link(im: raw.Image, w: M68kWalk, saves: M68kSaves, at: u64) -> Option<M68kFrameLink> {
+    let step = w.steps.get_cloned(at)?
+    if !step.call || step.via == 0 || step.via == 0x80 || w.complete.contains(at) || w.tables.contains(at) { return .None }
+    let prior = w.candidates.get_view(at)?
+    if prior.len() != 1 || !w.entries.contains(prior[0]) || w.steps.get_cloned(prior[0])?.bad { return .None }
+    let inputs = M68kInputs { kind: .Frame, hints: true }
+    inputs.trace(im, w, saves, saves.kept, at, step)
+    if !inputs.complete || inputs.targets.len() != 1 || inputs.targets[0] != prior[0] || inputs.obligations.is_empty() { return .None }
+    inputs.obligations.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    inputs.obligations.dedup()
+    .Some(M68kFrameLink { to: prior[0], definition: inputs.load?, needs_mask: move inputs.obligations })
+}
+
+/// A missing summary is not a license to ignore an explicit clobber. In an
+/// otherwise opaque callee, veto writes without a corresponding frame restore
+/// at every observed RTS. This negative check can never establish preservation.
+priv fn m68k_unmatched(im: raw.Image, w: M68kWalk, saves: M68kSaves, entry: u64) -> u8 {
+    let .Some(first) = m68k_read(im, w, entry) else { return 0x7f }
+    let save = if first.op == .Link { m68k_read(im, w, entry + first.len) ?? first } else { first }
+    let paired = m68k_saved_mask(save)
+    let writes: u8 = 0
+    let returned = false
+    let pending: Vec<u64> = [entry]
+    let seen: Set<u64> = Set.new()
+    while (try pending.pop()).ok() is .Some(pc) {
+        if !seen.insert(pc) { continue }
+        if seen.len() > MOST_M68K_INPUTS { return 0x7f }
+        let .Some(step) = w.steps.get_cloned(pc) else { continue }
+        if step.call {
+            if m68k_single_callee(im, w, pc) is .Some(to) && saves.returns.contains(to) {
+                writes |= ~(saves.restored.get_cloned(to) ?? 0)
+            }
+        } else { writes |= step.kills & 0x7f }
+        if step.falls { pending.push(pc + step.size) }
+        if step.jump is .Some(to) { pending.push(to) }
+        else if !step.call && w.candidates.get_view(pc) is .Some(targets) {
+            for to in targets { pending.push(to) }
+        } else if !step.falls && m68k_read(im, w, pc) is .Some(i) && i.op == .Rts {
+            returned = true
+            if paired != 0 && !m68k_frame_reload(im, w, pc, first, save) { paired = 0 }
+        }
+    }
+    if returned { writes & ~paired } else { 0x7f }
+}
+
+priv struct M68kLocal {
+    target: u64
+    obligations: Vec<(u64, u8)>
+}
+
+/// Cache the independent local definitions, not a previous site's conclusion.
+/// Many calls can have overlapping predecessor sets in a single routine.
+priv struct M68kJoint {
+    local: Map<u64, M68kLocal> = Map.new()
+    vetoes: Map<u64, u8> = Map.new()
+    pending: Vec<(u64, u8)> = []
+    seen: Set<u64> = Set.new()
+}
+
+/// In a loop calling through two different registers, neither site may have
+/// a separately provable first iteration. Establish the local definitions first,
+/// then check *every* crossing against the actual routine's preservation mask.
+/// No dependent site is published while these obligations are outstanding.
+priv fn M68kJoint.target(mut joint: M68kJoint, im: raw.Image, w: M68kWalk, saves: M68kSaves, kept: Map<u64, u8>, site: u64, kind: M68kTraceKind) -> Option<u64> {
+    let inputs = M68kInputs { kind, hints: kind == .Saved }
+    joint.pending.clear()
+    joint.seen.clear()
+    joint.pending.push((site, 0))
+    let uncertain = false
+    let left = MOST_M68K_PROOF_EDGES
+    let crossings: Vec<(u64, u8)> = []
+    while (try joint.pending.pop()).ok() is .Some((at, bit)) {
+        if kind == .Joint && bit != 0 && w.complete.contains(at) {
+            crossings.push((at, bit))
+            continue
+        }
+        let to = if m68k_single_callee(im, w, at) is .Some(direct) { direct }
+        else {
+            if !joint.local.contains(at) {
+                let step = w.steps.get_cloned(at)?
+                if !step.call || step.via == 0 || step.via == 0x80 || w.tables.contains(at) { return .None }
+                if kind == .Saved && step.displacement != 0 { return .None }
+                inputs.trace(im, w, saves, kept, at, step)
+                if !inputs.complete || inputs.targets.len() != 1 { return .None }
+                let target = inputs.targets[0]
+                if w.candidates.get_view(at) is .Some(old) && (old.len() != 1 || old[0] != target) { return .None }
+                joint.local.insert(at, M68kLocal { target, obligations: std.mem.take(mut inputs.obligations) })
+            }
+            let fact = joint.local.get_view(at)?
+            if joint.seen.insert(at) {
+                if fact.obligations.len() > left { return .None }
+                left -= fact.obligations.len()
+                for edge in fact.obligations { joint.pending.push(edge) }
+            }
+            fact.target
+        }
+        if !w.entries.contains(to) || w.steps.get_cloned(to)?.bad { return .None }
+        if bit == 0 || (kept.get_cloned(to) ?? 0) & bit != 0 { continue }
+        if kind == .Joint && m68k_has_spill(saves, to, bit) {
+            crossings.push((at, bit))
+            continue
+        }
+        if kind != .Saved || saves.returns.contains(to) { return .None }
+        if !joint.vetoes.contains(to) { joint.vetoes.insert(to, m68k_unmatched(im, w, saves, to)) }
+        if (joint.vetoes.get_cloned(to) ?? 0) & bit != 0 { return .None }
+        uncertain = true
+    }
+    // Only now is the entire local component known. Don't lend any target
+    // outside it to frame replay, or publish one if even one crossing fails.
+    for (at, bit) in crossings {
+        if m68k_caller_alias(im, w, saves, at, bit, joint.local, mut left) != .Disjoint { return .None }
+    }
+    if kind == .Saved && !uncertain { return .None }
+    .Some(joint.local.get_view(site)?.target)
+}
+
+priv fn m68k_register(im: raw.Image, w: M68kWalk, saves: M68kSaves, site: u64, step: M68kStep, mut inputs: M68kInputs) {
+    inputs.trace(im, w, saves, saves.kept, site, step)
+    if inputs.complete || !inputs.blocked || !step.call || saves.kept.is_empty() { return }
+    let joint = M68kJoint {}
+    if joint.target(im, w, saves, saves.kept, site, .Joint) is .Some(to) {
+        if !inputs.targets.is_empty() && (inputs.targets.len() != 1 || inputs.targets[0] != to) { return }
+        inputs.targets.clear()
+        inputs.targets.push(to)
+        inputs.complete = true
+    }
+}
+
+/// A matched save/reload can be uncertain because a store may alias the slot. After
+/// discovery, trace with those weaker masks. Only a unique, independently reached
+/// function can supply a mask for a subsequent call; no hint becomes a graph edge,
+/// and an arbitrary partial candidate list cannot bootstrap the chain.
+priv fn m68k_spill_hints(im: raw.Image, mut w: M68kWalk, saves: M68kSaves) {
+    let inputs = M68kInputs { hints: true }
+    for _ in 0..32u64 {
+        let before = inputs.conditional.len()
+        for k in 0..w.indirect.len() {
+            let at = w.indirect[k]
+            if w.complete.contains(at) || w.tables.contains(at) || inputs.conditional.contains(at) { continue }
+            let .Some(step) = w.steps.get_cloned(at) else { continue }
+            if !step.call || step.via == 0 || step.via == 0x80 { continue }
+            inputs.trace(im, w, saves, saves.restored, at, step)
+            if !inputs.complete || inputs.targets.len() != 1 { continue }
+            let to = inputs.targets[0]
+            if !w.entries.contains(to) || !(w.steps.get_cloned(to) is .Some(first) && !first.bad) { continue }
+            if w.candidates.get_view(at) is .Some(old) {
+                if old.len() != 1 || old[0] != to { continue }
+            } else { w.candidates.insert(at, [to]) }
+            inputs.conditional.insert(at, saves.restored.get_cloned(to) ?? 0)
+        }
+        if inputs.conditional.len() == before { break }
+    }
+    // The last tier has *no* callee summary on at least one crossing. It
+    // must never supply a mask to the spill pass or an edge to discovery.
+    let joint = M68kJoint {}
+    for k in 0..w.indirect.len() {
+        let at = w.indirect[k]
+        if w.candidates.contains(at) || w.tables.contains(at) { continue }
+        if joint.target(im, w, saves, saves.restored, at, .Saved) is .Some(to) {
+            w.candidates.insert(at, [to])
+            w.conditional.insert(at)
+        }
+    }
+}
+
+/// A hint may supply the question, never the answer. Require an independent
+/// derivation of the same singleton using only the explicitly guarded masks.
+priv fn m68k_trace_guard(mut inputs: M68kInputs, im: raw.Image, w: M68kWalk, saves: M68kSaves, at: u64, step: M68kStep, to: u64) -> bool {
+    inputs.trace(im, w, saves, saves.kept, at, step)
+    inputs.complete && inputs.targets.len() == 1 && inputs.targets[0] == to
+}
+
+priv fn m68k_merge_fixed(mut ranges: Vec<(u64, u64)>) {
+    ranges.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let n: u64 = 0
+    for k in 0..ranges.len() {
+        let (start, end) = ranges[k]
+        if n > 0 && ranges[n - 1].1 >= start {
+            let prev = ranges[n - 1]
+            ranges[n - 1] = (prev.0, std.num.max(prev.1, end))
+        } else { ranges[n] = (start, end); n += 1 }
+    }
+    ranges.truncate(n)
+}
+
+priv fn m68k_fixed_restore(saves: M68kSaves, to: u64) -> bool {
+    saves.kept.get_cloned(to) != saves.restored.get_cloned(to) &&
+        saves.effects.get_view(to) is .Some(e) && !e.unknown && e.writes.is_empty() && !e.fixed.is_empty()
+}
+
+/// Re-run a strict trace with just the register restores whose entire alias
+/// risk is a finite set of fixed-address writes. Do not change the graph,
+/// publish the stronger masks, or assume the ROM tells us where RAM ends.
+priv fn m68k_stack_exclusions(im: raw.Image, w: M68kWalk, saves: M68kSaves) -> Map<u64, Vec<(u64, u64)>> {
+    let result: Map<u64, Vec<(u64, u64)>> = Map.new()
+    let allowed: Set<u64> = Set.new()
+    for to in saves.effects.keys_view() {
+        if m68k_fixed_restore(saves, to) { allowed.insert(to) }
+    }
+    if allowed.is_empty() { return result }
+    let masks = saves.kept.clone()
+    let inputs = M68kInputs {}
+    let changed: Set<u64> = Set.new()
+    for _ in 0..32u64 {
+        let before = result.len()
+        for site in w.indirect {
+            if w.complete.contains(site) || w.tables.contains(site) || w.conditional.contains(site) || result.contains(site) { continue }
+            let .Some(step) = w.steps.get_cloned(site) else { continue }
+            if !step.call || step.via == 0 || step.via == 0x80 { continue }
+            let .Some(targets) = w.candidates.get_view(site) else { continue }
+            if targets.len() != 1 || !(w.steps.get_cloned(targets[0]) is .Some(dest) && !dest.bad) { continue }
+            changed.clear()
+            // A preceding use of this very pointer can be a loop obligation.
+            if allowed.contains(targets[0]) { changed.insert(targets[0]) }
+            let dependent = false
+            if w.barriers.get_view(site) is .Some(items) {
+                for (at, bit) in items {
+                    if (inputs.conditional.get_cloned(at) ?? 0) & bit != 0 { dependent = true }
+                    if m68k_single_callee(im, w, at) is .Some(to) && allowed.contains(to) { changed.insert(to) }
+                }
+            }
+            if changed.is_empty() && !dependent { continue }
+            for to in changed.items_view() { masks.insert(to, saves.restored.get_cloned(to) ?? 0) }
+            inputs.trace(im, w, saves, masks, site, step)
+            for to in changed.items_view() { masks.insert(to, saves.kept.get_cloned(to) ?? 0) }
+            if !inputs.complete || inputs.targets.len() != 1 || inputs.targets[0] != targets[0] { continue }
+            let ranges: Vec<(u64, u64)> = []
+            for to in changed.items_view() {
+                if saves.effects.get_view(to) is .Some(e) { for span in e.fixed { ranges.push(span) } }
+            }
+            // An earlier conditional target can supply only its strictly kept
+            // registers, and only under the union of the sites' conditions.
+            for at in inputs.dependencies.keys_view() {
+                if result.get_view(at) is .Some(prior) { for span in prior { ranges.push(span) } }
+            }
+            if ranges.is_empty() { continue }
+            m68k_merge_fixed(mut ranges)
+            if ranges.len() > 32 { continue }
+            result.insert(site, move ranges)
+            inputs.conditional.insert(site, saves.kept.get_cloned(targets[0]) ?? 0)
+        }
+        if before == result.len() { break }
+    }
+    result
+}
