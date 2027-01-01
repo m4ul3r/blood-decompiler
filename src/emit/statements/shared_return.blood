@@ -9,41 +9,192 @@ priv fn Printer.reads_same_variable(p: Printer, a: u32, c: u32) -> bool {
     names.any({ r => others.any({ t => p.plan.variable[t] == p.plan.variable[r] }) })
 }
 
-/// `if (skip) { return x; } work(); return x;` returns the same value either
-/// way, which is often one return in the code that the builder repeats. Both
-/// texts are the same program, so only the habits of authors can choose.
-/// Where one call or store is all that the test decides before that value,
-/// they write it under the test. Not so when the value is what the test asks
-/// about: `if (r != 0) { return r; }` is how they leave with what went
-/// wrong. Before a zero, a call on the other side is the other arm. More on
-/// either side, a store there, or another value behind a call there is too
-/// often a real early return. A call that the text does not show is no
-/// action to write under a test.
-priv fn share_return(mut p: Printer, mut tree: Vec<Tree>) {
-    if tree.len() < 3 || p.f.is_plain || p.f.marks_jumps || p.f.calls.any({ c => c.returns_twice }) { return }
-    let last = tree.len() - 1
-    let .Return(end) = tree[last] else { return }
-    if end == ir.NONE { return }
-    match tree[last - 1] {
-        .Eval(id) => if p.is_silent(id) { return }
-        .Store => ()
-        _ => return
+/// What a test asks: whether something is zero, whether it is not, or anything else.
+priv enum Question { IsZero, IsSet, Other }
+
+priv fn Printer.question(p: Printer, id: u32) -> Question {
+    let at = p.f.resolve(id)
+    let n = p.f.nodes[at]
+    if p.plan.is_named(at) { return .IsSet }
+    if n.op == .LogicalNot { return if p.plan.is_named(p.f.resolve(n.a)) { .IsZero } else { .Other } }
+    if n.op != .Eq && n.op != .Ne || !p.f.is_const(n.b, 0) || p.f.nodes[p.f.bare(n.a)].op == .And { return .Other }
+    if n.op == .Eq { .IsZero } else { .IsSet }
+}
+
+/// Whether `t` is the call with the result that `cond` asks about.
+pub fn Printer.is_result(p: Printer, t: Tree, cond: u32) -> bool {
+    t is .Assign { to, value } && p.spells_call(value) && p.plan.reads_of_use(p.f, cond).any({ r => p.plan.variable[r] == to })
+}
+
+/// Whether the statements before the first test in `list` make a call.
+priv fn Printer.calls_first(p: Printer, list: [Tree]) -> bool {
+    for t in list {
+        match t {
+            .Assign { value, .. } => if p.spells_call(value) { return true }
+            .Store { addr, value } => if p.spells_call(addr) || p.spells_call(value) { return true }
+            .Eval(id) => if !p.is_silent(id) { return true }
+            .Move | .Second => ()
+            _ => return false
+        }
     }
-    let .If { cond, yes, no } = tree[last - 2] else { return }
-    if !no.is_empty() || yes.is_empty() || yes.len() > 2 { return }
-    if yes.len() == 2 && !(yes[0] is .Eval(id) && !p.is_silent(id)) { return }
-    let .Return(early) = yes[yes.len() - 1] else { return }
-    if p.f.resolve(early) != p.f.resolve(end) { return }
-    if (yes.len() == 2 && !p.f.is_const(end, 0)) || p.reads_same_variable(end, cond) { return }
-    let .Some(exit) = (try tree.pop()).ok() else { return }
-    let .Some(work) = (try tree.pop()).ok() else { return }
-    let .Some(.If { yes: other, .. }) = (try tree.pop()).ok() else { return }
+    false
+}
+
+/// Whether the code goes on right behind the test of `cond` with what follows if it fails.
+priv fn Printer.falls_through(p: Printer, cond: u32) -> bool {
+    let test_node = p.f.resolve(cond)
+    for b in p.f.blocks {
+        let .Branch { cond: c, yes, no } = b.end else { continue }
+        let is_same = p.f.resolve(c) == test_node
+        if !is_same && !p.f.is_opposite(c, test_node) { continue }
+        let to = p.f.blocks[if is_same { no } else { yes }].addr
+        return to > b.addr && !(p.f.blocks.any { x => x.addr > b.addr && x.addr < to })
+    }
+    true
+}
+
+/// Whether `list` assigns a variable that the text for `id` reads.
+priv fn Printer.changes(p: Printer, list: [Tree], id: u32) -> bool {
+    let set: Vec<bool> = Vec.filled(p.names.len(), false)
+    find_assigned(list, mut set)
+    p.plan.reads_of_use(p.f, id).any { r => set[p.plan.variable[r]] }
+}
+
+/// What a statement works on.
+@derive(Copy, Eq)
+priv enum Target {
+    Variable(u32)
+    Memory(ir.Place)
+    Function(ir.Callee)
+}
+
+priv fn Printer.find_targets(p: Printer, list: [Tree], mut out: Vec<Target>) {
+    for t in list {
+        match t {
+            .Assign { to, value } => {
+                out.push(.Variable(to))
+                if p.f.node(value).op == .Call { out.push(.Function(p.f.calls[p.f.node(value).imm].callee)) }
+            }
+            .Move { to, .. } | .Second { to, .. } => out.push(.Variable(to))
+            .Store { addr, value } => out.push(.Memory(p.f.place(addr, p.f.node(value).bits)))
+            .Eval(id) => if !p.is_silent(id) { out.push(.Function(p.f.calls[p.f.node(id).imm].callee)) }
+            .If { yes, no, .. } => { p.find_targets(yes, mut out); p.find_targets(no, mut out) }
+            .Loop { body, .. } => p.find_targets(body, mut out)
+            .Switch { arms, .. } => for a in arms { p.find_targets(a.body, mut out) }
+            _ => ()
+        }
+    }
+}
+
+/// Whether authors write `if (cond) { first } else { second }` before `return end;`, rather than to return after `first` already. They
+/// do so for two ways to do the same. Otherwise, what the test asks about is returned at once: `if (r != 0) { log(r); return r; }`. So
+/// is a default that one store puts back.
+priv fn Printer.are_alternatives(p: Printer, cond: u32, first: [Tree], second: [Tree], end: u32) -> bool {
+    let ones: Vec<Target> = []
+    let others: Vec<Target> = []
+    p.find_targets(first, mut ones)
+    p.find_targets(second, mut others)
+    if ones.any({ t => others.contains(t) }) { return true }
+    if end != ir.NONE && p.reads_same_variable(end, cond) { return false }
+    let puts_back = first.len() == 1 && first[0] is .Store { value, .. } && p.f.node(value).is_fixed()
+    !puts_back || second.len() == 1 && !(second[0] is .If | .Loop | .Switch)
+}
+
+/// The place of the last statement at the top of `tree` that leaves before `to`, if that is `if (cond) { ...; return end; }`.
+priv fn Printer.last_way_out(p: Printer, tree: [Tree], to: u64, end: u32) -> Option<u64> {
+    let at = to
+    while at > 0 {
+        at -= 1
+        // A label or a jump at this level is no statement of the source.
+        if !(tree[at] is .If | .Loop | .Switch | .Assign | .Move | .Eval(_) | .Store) { return .None }
+        if !leaves_early(tree[at..at + 1]) { continue }
+        let .If { cond, yes, no } = tree[at] else { return .None }
+        if !no.is_empty() || yes.is_empty() || leaves_early(yes[..yes.len() - 1]) { return .None }
+        let .Return(early) = yes[yes.len() - 1] else { return .None }
+        if early == end { return .Some(at) }
+        if early == ir.NONE || end == ir.NONE { return .None }
+        if p.f.resolve(early) == p.f.resolve(end) { return .Some(at) }
+        // `if (x == 0) { return x; }` and a zero at the end are the same.
+        let known: Vec<(u32, u32)> = []
+        p.learn_from(cond, true, mut known)
+        return if known.any({ k => k.0 == p.f.resolve(early) && k.1 == p.f.resolve(end) }) { .Some(at) } else { .None }
+    }
+    .None
+}
+
+/// Takes what follows `at` off the end of `tree`, in order.
+pub fn take_rest(mut tree: Vec<Tree>, at: u64) -> Vec<Tree> {
+    let rest: Vec<Tree> = Vec.with_capacity(tree.len() - at)
+    while tree.len() > at && (try tree.pop()).ok() is .Some(t) { rest.push(t) }
+    rest.reverse()
+    rest
+}
+
+/// `if (skip) { return x; } work(); return x;` returns the same value either way, which is often one return in the code that the builder
+/// repeats. Both texts are the same program, so only the habits of authors can choose. They write the work under the test if the value
+/// has nothing to do with either. Not so when the value is what the test asks about: `if (r != 0) { return r; }` is how they leave with what
+/// went wrong, unless they compare it with something else. Then the order of the code helps: compilers expect that a call under a test is
+/// rarely made, and put that out of the way, but not what follows a `return`. For work on both sides, see `Printer.are_alternatives`.
+priv fn share_return(mut p: Printer, w: lift.World, mut tree: Vec<Tree>) {
+    if p.f.is_plain || p.f.marks_jumps || p.f.calls.any({ c => c.returns_twice }) { return }
+    while p.share_last_return(w, mut tree) { }
+}
+
+priv fn Printer.share_last_return(mut p: Printer, w: lift.World, mut tree: Vec<Tree>) -> bool {
+    if tree.is_empty() { return false }
+    let .Return(end) = tree[tree.len() - 1] else { return false }
+    if end == ir.NONE { return false }
+    let last = tree.len() - 1
+    let .Some(at) = p.last_way_out(tree, last, end) else { return false }
+    let .If { cond, yes, .. } = tree[at] else { return false }
+    let work = tree[at + 1..last]
+    if !(work.any { t => p.is_written(t) }) { return false }
+    if yes[..yes.len() - 1].any({ t => p.is_written(t) }) {
+        if !p.are_alternatives(cond, yes[..yes.len() - 1], work, end) { return false }
+    } else if p.reads_same_variable(end, cond) {
+        let is_rare = p.calls_first(work) && !p.falls_through(cond)
+        match p.question(cond) {
+            .IsZero => return false
+            .IsSet => if !is_rare && (p.calls_first(work) || p.changes(work, end) || at > 0 && p.is_result(tree[at - 1], cond)) { return false }
+            .Other => if p.changes(work, end) { return false }
+        }
+    } else {
+        let opens = !(tree[..at].any { t => p.is_written(t) })
+        let count = p.count_actions(work)
+        if p.changes(work, end) { if !p.goes_under(cond, count, opens) { return false } }
+        // It is done already.
+        else if opens && count > 1 && p.question(cond) is .IsSet && p.is_global(p.f.bare(p.f.node(cond).a)) { return false }
+    }
+    if at > 0 && p.tests_loop(tree[at - 1], cond) { return false }
+    let after = take_rest(mut tree, at + 1)
+    let .Some(exit) = (try after.pop()).ok() else { return false }
+    let .Some(.If { yes: other, .. }) = (try tree.pop()).ok() else { return false }
     other.truncate(other.len() - 1)
     if other.is_empty() {
-        let runs = opposite_of(mut p.f, p.plan, cond)
-        tree.push(.If { cond: runs, yes: [work], no: [] })
+        p.push_under(w, opposite_of(mut p.f, p.plan, cond), move after, mut tree)
     } else {
-        tree.push(.If { cond, yes: other, no: [work] })
+        p.push_arms(cond, move other, move after, mut tree)
     }
     tree.push(exit)
+    true
+}
+
+/// The same for two ways through a function without a result, which both end where its text does.
+priv fn share_end(mut p: Printer, mut tree: Vec<Tree>) {
+    if p.f.is_plain || p.f.marks_jumps || p.f.calls.any({ c => c.returns_twice }) { return }
+    let .Some(at) = p.last_way_out(tree, tree.len(), ir.NONE) else { return }
+    let .If { cond, yes, .. } = tree[at] else { return }
+    let first = yes[..yes.len() - 1]
+    if !(first.any { t => p.is_written(t) }) || !(tree[at + 1..].any { t => p.is_written(t) }) { return }
+    if !p.are_alternatives(cond, first, tree[at + 1..], ir.NONE) || (at > 0 && p.tests_loop(tree[at - 1], cond)) { return }
+    let after = take_rest(mut tree, at + 1)
+    let .Some(.If { yes: other, .. }) = (try tree.pop()).ok() else { return }
+    other.truncate(other.len() - 1)
+    p.push_arms(cond, move other, move after, mut tree)
+}
+
+/// Adds both ways to go on after the test of `cond` to `out`, the one first that the code has first.
+priv fn Printer.push_arms(mut p: Printer, cond: u32, move yes: Vec<Tree>, move no: Vec<Tree>, mut out: Vec<Tree>) {
+    if comes_first(p.f, p.plan, blocks_with_stores(p.f), yes, no) is .Some(false) { out.push(.If { cond: opposite_of(mut p.f, p.plan, cond), yes: no, no: yes }) }
+    else { out.push(.If { cond, yes, no }) }
 }

@@ -113,39 +113,61 @@ pub struct Builder {
     priv postponed: Set<u32>
     priv stuck: Set<u32>
     priv stays: Set<u32>
+    /// From which blocks the function can return, if the program can end in it. See `may_return`.
+    priv returning: Vec<bool>
+    /// See `comes_first`.
+    priv stores: Map<(u32, u32), u64>
 }
 
 /// The statements of `f`. A bare IR return alone does not rule out a hidden result.
 pub fn build(move f: ir.Func, move plan: Plan, move flow: Flow, void_result: bool = false) -> (Builder, Vec<Tree>) {
     let stays: Set<u32> = Set.new()
-    while may_postpone(f, flow, stays) {
-        let (b, tree) = build_with(f.clone(), plan.clone(), flow.clone(), void_result, stays.clone())
+    let returning = if f.is_plain || f.keeps_order { [] } else { may_return(f, flow) }
+    while may_postpone(f, flow, returning, stays) {
+        let (b, tree) = build_with(f.clone(), plan.clone(), flow.clone(), void_result, stays.clone(), returning.clone())
         if b.stuck.is_empty() { return (b, tree) }
         for to in b.stuck.items_view() { stays.insert(to) }
     }
-    build_with(move f, move plan, move flow, void_result, move stays)
+    build_with(move f, move plan, move flow, void_result, move stays, move returning)
+}
+
+/// From which blocks `f` can return. Empty if the program does not end in any block that several ways lead to.
+priv fn may_return(f: ir.Func, flow: Flow) -> Vec<bool> {
+    if !(flow.order.any { b => f.blocks[b].end is .Stop }) { return [] }
+    let out: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let work = [b for b in flow.order if !(f.blocks[b].end is .Stop) && f.blocks[b].end.targets().is_empty()]
+    while (try work.pop()).ok() is .Some(at) {
+        if out[at] { continue }
+        out[at] = true
+        for from in f.blocks[at].preds { work.push(from) }
+    }
+    if flow.order.any({ b => !out[b] && flow.forward[b] > 1 }) { out } else { [] }
 }
 
 /// Whether `Builder.comes_later` can be true for some block that is not in `stays`.
-priv fn may_postpone(f: ir.Func, flow: Flow, stays: Set<u32>) -> bool {
-    f.is_plain && (flow.order.any { from =>
-        f.blocks[from].end is .Branch { yes, no, .. } && (goes_past(f, flow, from, yes, no) && !stays.contains(no) || goes_past(f, flow, from, no, yes) && !stays.contains(yes))
+priv fn may_postpone(f: ir.Func, flow: Flow, returning: Vec<bool>, stays: Set<u32>) -> bool {
+    (f.is_plain || !returning.is_empty()) && (flow.order.any { from =>
+        f.blocks[from].end is .Branch { yes, no, .. }
+            && (goes_past(f, flow, returning, from, yes, no) && !stays.contains(no) || goes_past(f, flow, returning, from, no, yes) && !stays.contains(yes))
     })
 }
 
-/// Whether the last test of a condition, at the end of `from`, leads to the code right behind it at `next`, as other tests do, or past that
-/// to `to`.
-priv fn goes_past(f: ir.Func, flow: Flow, from: u32, next: u32, to: u32) -> bool {
-    flow.idom[to] == from && flow.forward[to] == 1 && flow.forward[next] > 1 && f.blocks[from].addr < f.blocks[next].addr && f.blocks[next].addr < f.blocks[to].addr
+/// Whether the last test of a condition, at the end of `from`, leads to the statement that depends on it at `next`, as other tests do, or
+/// past that to `to`. Without optimization, that statement is right behind the tests. In other code, it is clear if the program ends there.
+priv fn goes_past(f: ir.Func, flow: Flow, returning: Vec<bool>, from: u32, next: u32, to: u32) -> bool {
+    if flow.idom[to] != from || flow.forward[to] != 1 || flow.forward[next] < 2 { return false }
+    if !f.is_plain { return !returning.is_empty() && !returning[next] && returning[to] }
+    f.blocks[from].addr < f.blocks[next].addr && f.blocks[next].addr < f.blocks[to].addr
 }
 
-priv fn build_with(move f: ir.Func, move plan: Plan, move flow: Flow, void_result: bool, move stays: Set<u32>) -> (Builder, Vec<Tree>) {
+priv fn build_with(move f: ir.Func, move plan: Plan, move flow: Flow, void_result: bool, move stays: Set<u32>, move returning: Vec<bool>) -> (Builder, Vec<Tree>) {
     let count = f.blocks.len()
+    let stores = if f.is_plain { Map.new() } else { blocks_with_stores(f) }
     let b = Builder {
         f, plan, flow, held: Vec.filled(count, false), placed: Vec.filled(count, false),
         opened: Vec.filled(count, false), returns: [], frames: [], tasks: [], switches: [],
         pending: Map.new(), tails: Map.new(), brought: Set.new(), next_label: count.to_u32(),
-        postponed: Set.new(), stuck: Set.new(), stays,
+        postponed: Set.new(), stuck: Set.new(), stays, returning, stores,
     }
     for k in 0..count { b.returns.push(b.only_returns(k.to_u32(), void_result)) }
     let out: Vec<Piece> = []
@@ -485,7 +507,7 @@ priv fn Builder.copies(mut b: Builder, from: u32, to: u32, mut out: Vec<Piece>) 
         if b.f.is_plain { b.brought.insert((target, arg)) }
         // A variable that keeps its value can still be one of two choices.
         if b.plan.is_named(arg) && b.plan.variable[arg] == target && !b.plan.reads_local.contains(arg) { continue }
-        waiting.push((target, arg, ir.NONE))
+        waiting.push((target, b.settled(arg, from, to) ?? arg, ir.NONE))
     }
     while waiting.len() > 0 {
         let chosen = waiting.len()
@@ -510,6 +532,20 @@ priv fn Builder.copies(mut b: Builder, from: u32, to: u32, mut out: Vec<Piece>) 
         out.push(.One(if temporary != ir.NONE { .Move { to: target, from: temporary } } else { .Assign { to: target, value: arg } }))
         let _ = try waiting.remove(chosen)
     }
+}
+
+/// The only number that the tests on the way from `from` to `to` let by as `id`. After `if (x == 0)`, compilers copy `x` to where the source
+/// has a zero.
+priv fn Builder.settled(mut b: Builder, id: u32, from: u32, to: u32) -> Option<u32> {
+    if b.f.is_plain || b.f.keeps_order || b.f.nodes[id].is_fixed() { return .None }
+    let known = b.f.known_at(from)
+    if b.f.blocks[from].end is .Branch { cond, yes, no } && yes != no { known.push((b.f.resolve(cond), yes == to)) }
+    for (cond, holds) in known {
+        let n = b.f.nodes[cond]
+        if (n.op != .Eq && n.op != .Ne) || (n.op == .Eq) != holds || b.f.resolve(n.a) != id { continue }
+        if b.f.node(n.b).op == .Const { return .Some(b.f.resolve(n.b)) }
+    }
+    .None
 }
 
 priv fn Builder.reads_variable(b: Builder, id: u32, variable: u32) -> bool {
@@ -614,7 +650,7 @@ priv fn Builder.finish(mut b: Builder, block: u32, next: u32, mut out: Vec<Piece
                 let _ = std.mem.swap(mut first, mut second)
                 c = b.opposite(c)
             }
-            if b.f.is_plain && (first == next || second == next) {
+            if (b.f.is_plain || !b.returning.is_empty()) && (first == next || second == next) {
                 let to = if first == next { second } else { first }
                 if b.comes_later(block, to, next) { b.postpone(to, next) }
             }
@@ -635,11 +671,10 @@ priv fn Builder.finish(mut b: Builder, block: u32, next: u32, mut out: Vec<Piece
     }
 }
 
-/// Whether the code at `to`, where `from` leads alone, lies beyond what follows the statement around it. Without optimization, statements
-/// are in the code in their order, so that is no part of it: in `if (a || b) return; rest`, both tests lead to the return, and the second
-/// one to the rest as well.
+/// Whether the code at `to`, where `from` leads alone, comes after what follows the statement around it, and is no part of that. In
+/// `if (a || b) return; rest`, both tests lead to the return, and the second one to the rest as well. See `goes_past`.
 priv fn Builder.comes_later(b: Builder, from: u32, to: u32, next: u32) -> bool {
-    if !goes_past(b.f, b.flow, from, next, to) || b.held[to] || b.placed[to] || b.returns[to] || b.stays.contains(to) { return false }
+    if !goes_past(b.f, b.flow, b.returning, from, next, to) || b.held[to] || b.placed[to] || b.returns[to] || b.stays.contains(to) { return false }
     // A place that only leads on, as for a `goto`, can be anywhere.
     let leads_on = b.is_plain_end(to) || b.f.blocks[to].stmts.is_empty() && b.f.blocks[to].end is .Jump(end)
         && !(b.f.incoming(to, end).any { x => b.plan.live[b.f.phis[x.0].node] })
@@ -651,7 +686,7 @@ priv fn Builder.postpone(mut b: Builder, to: u32, next: u32) {
     let at = b.tasks.len()
     let last = next
     let found = at
-    while at > 0 && last != ir.NONE && b.f.blocks[last].addr < b.f.blocks[to].addr {
+    while at > 0 && last != ir.NONE && (last == next || b.f.is_plain && b.f.blocks[last].addr < b.f.blocks[to].addr) {
         at -= 1
         if b.tasks[at] is .Region(block, after) && block == last { found = at; last = after }
     }
@@ -1371,7 +1406,7 @@ priv fn Builder.implies(b: Builder, fact: u32, cond: u32) -> bool {
 }
 
 /// Whether control goes somewhere else after this statement, which has no others in it.
-priv fn Tree.is_jump(t: Tree) -> bool {
+pub fn Tree.is_jump(t: Tree) -> bool {
     match t { .Return(_) | .NoReturn(_) | .Trap(_) | .Break | .Continue | .Goto(_) | .Unresolved(_) => true, _ => false }
 }
 
@@ -1408,7 +1443,7 @@ priv fn Builder.return_labels(mut b: Builder, pieces: Vec<Piece>) {
     }
 }
 
-priv fn Builder.consume(mut b: Builder, to: u32) {
+pub fn Builder.consume(mut b: Builder, to: u32) {
     let count = b.pending.get_cloned(to) ?? 0
     if count > 1 { b.pending.insert(to, count - 1) } else { let _ = b.pending.remove(to) }
 }
@@ -1475,7 +1510,8 @@ priv fn Builder.shape(mut b: Builder, move pieces: Vec<Piece>) -> Vec<Tree> {
                     if tail.ok() is .Some(t) { out.push(t) }
                 } else {
                     // Not in the middle of a row of tests, where the last `else` belongs to all of them.
-                    if !(out.is_empty() && !around.is_empty() && !around[around.len() - 1].yes.is_empty()) { b.set_first(block, cond, mut yes, mut no, mut out) }
+                    let is_row = out.is_empty() && !around.is_empty() && !around[around.len() - 1].yes.is_empty() && b.assigns_like(around[around.len() - 1].yes, yes, no)
+                    if !is_row { b.set_first(block, cond, mut yes, mut no, mut out) }
                     b.push_if(cond, move yes, move no, mut out)
                 }
             }
@@ -1520,22 +1556,45 @@ priv fn Builder.set_first(b: Builder, block: u32, cond: u32, mut yes: Vec<Tree>,
     let .Branch { yes: to, no: other, .. } = b.f.blocks[block].end else { return }
     // See `finish`.
     if b.f.is_plain && b.f.blocks[other].addr < b.f.blocks[to].addr { let _ = std.mem.swap(mut to, mut other) }
-    if b.is_set_before(other, cond, no, yes) { b.take_first(mut no, mut yes, mut out) }
-    else if b.is_set_before(to, cond, yes, no) { b.take_first(mut yes, mut no, mut out) }
+    if b.is_set_before(b.f.blocks[other].preds.len() > 1, cond, no, yes) { b.take_first(mut no, mut yes, mut out) }
+    else if b.is_set_before(b.f.blocks[to].preds.len() > 1, cond, yes, no) { b.take_first(mut yes, mut no, mut out) }
 }
 
-/// Whether `arm`, on the way straight to `to`, does nothing but to set variables that neither `cond` nor the `rest` reads as they were.
-priv fn Builder.is_set_before(b: Builder, to: u32, cond: u32, arm: Vec<Tree>, rest: Vec<Tree>) -> bool {
-    if arm.is_empty() || rest.is_empty() || jumps(rest) || b.f.blocks[to].preds.len() < 2 { return false }
+/// The same for a statement after others that takes more than one branch, as with `a && b`.
+pub fn Builder.start_with_default(b: Builder, cond: u32, mut yes: Vec<Tree>, mut no: Vec<Tree>, mut out: Vec<Tree>) {
+    if out.is_empty() { return }
+    if b.is_set_before(false, cond, no, yes) { b.take_first(mut no, mut yes, mut out) }
+    else if b.is_set_before(false, cond, yes, no) { b.take_first(mut yes, mut no, mut out) }
+}
+
+/// Whether `list` gives a value to some variable that `yes` or `no` gives one to.
+priv fn Builder.assigns_like(b: Builder, list: Vec<Tree>, yes: Vec<Tree>, no: Vec<Tree>) -> bool {
+    let set: Vec<bool> = Vec.filled(b.plan.variables.len(), false)
+    let other = set.clone()
+    find_assigned(list, mut set)
+    find_assigned(yes, mut other)
+    find_assigned(no, mut other)
+    for k in 0..set.len() { if set[k] && other[k] { return true } }
+    false
+}
+
+/// Whether `arm` does nothing but to set variables that neither `cond` nor the `rest` reads as they were, and that without code of its own
+/// (`is_straight`), or to what authors start with.
+priv fn Builder.is_set_before(b: Builder, is_straight: bool, cond: u32, arm: Vec<Tree>, rest: Vec<Tree>) -> bool {
+    if rest.is_empty() || arm.all({ t => b.keeps_value(t) }) || jumps(rest) { return false }
     // Two values for the same variable are a choice, and neither of them comes first.
+    let is_one = rest.len() == 1 && rest[0] is .Assign
     if rest.len() == 1 && rest[0] is .Assign { value, .. } && (b.f.is_plain || b.f.node(value).is_fixed()) { return false }
-    arm.all { t => t is .Assign { to: x, value } && b.f.node(value).is_fixed() && !b.reads_variable(cond, x) && b.sets_anew(rest, x) is .Some(_) }
+    if !is_straight && (b.f.is_plain || b.f.marks_jumps || b.f.keeps_order) { return false }
+    arm.all { t => b.keeps_value(t) || t is .Assign { to: x, value } && b.f.node(value).is_fixed() && !b.reads_variable(cond, x) && b.sets_anew(rest, x) is .Some(_)
+        && (is_straight || b.f.is_const(value, 0) || is_one && b.f.as_const(value) is .Some(k) && ir.signed(k, b.f.node(value).bits) > 0) }
 }
 
 /// Moves what `arm` sets to `out`. If the `rest` starts with the same, once is enough.
 priv fn Builder.take_first(b: Builder, mut arm: Vec<Tree>, mut rest: Vec<Tree>, mut out: Vec<Tree>) {
     let set = std.mem.take(mut arm)
     for t in move set {
+        if b.keeps_value(t) { continue }
         if t is .Assign { to, value } && b.sets_anew(rest, to) is .Some(at) && rest[at] is .Assign { value: again, .. } && b.f.resolve(again) == b.f.resolve(value) { let _ = try rest.remove(at) }
         out.push(t)
     }
@@ -1686,6 +1745,7 @@ priv fn Builder.close_join(mut b: Builder, to: u32, mut out: Vec<Tree>) {
         }
         b.close_join(to, mut taken)
         if at_end { b.close_join(to, mut other) }
+        b.start_with_default(cond, mut taken, mut other, mut out)
         b.push_if(cond, move taken, move other, mut out)
         if at > out.len() { at = out.len() }
     }
@@ -1741,6 +1801,10 @@ pub fn Builder.push_if(mut b: Builder, test_node: u32, move left: Vec<Tree>, mov
     // Both paths meet after all, but this is no part of the statement around it.
     if yes.len() == 1 && yes[0] is .Pin { yes.clear(); no = pinned(move no) }
     if no.len() == 1 && no[0] is .Pin { no.clear(); yes = pinned(move yes) }
+    if !yes.is_empty() && !no.is_empty() {
+        let tail = b.take_tail(mut yes, mut no)
+        if !tail.is_empty() { b.push_if(cond, move yes, move no, mut out); out.append_move(move tail); return }
+    }
     let on_yes = b.guarded_cut(cond, no, yes)
     if on_yes || b.guarded_cut(cond, yes, no) {
         if !on_yes { let _ = std.mem.swap(mut yes, mut no); cond = b.opposite(cond) }
@@ -1835,6 +1899,11 @@ pub fn Builder.push_if(mut b: Builder, test_node: u32, move left: Vec<Tree>, mov
         let both = b.f.fresh(ir.Node { op: .LogicalAnd, bits: 1, a: cond, b: second, c: ir.NONE, imm: 0 })
         for t in move yes { if move t is .If { yes: body, .. } { out.push(.If { cond: both, yes: body, no: [] }) } }
         return
+    }
+    // What comes first in the code mostly does so in the source.
+    if !b.f.is_plain && !no.is_empty() && comes_first(b.f, b.plan, b.stores, yes, no) is .Some(false) {
+        let _ = std.mem.swap(mut yes, mut no)
+        cond = b.opposite(cond)
     }
     // A row of tests goes on in the `else`.
     if !b.f.is_plain && !no.is_empty() && yes.len() == 1 && yes[0] is .If { .. } && !(no.len() == 1 && no[0] is .If { .. }) {
