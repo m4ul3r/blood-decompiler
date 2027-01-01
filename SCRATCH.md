@@ -1465,7 +1465,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
     order of the code decides: GCC puts a call that depends on a test out of the way, and lets one behind an early return follow.
   - Comparisons in a row that leave with the same number are one test (`joined_exits`). A return says the number that a test has settled.
   - Of two ways, the one that comes first in the code does so in the text (`arm_order`). That is not so for two that both leave.
-  - Compilers copy what both ways end with. It is written once if one way has nothing else (`shared_tail`).
+  - Compilers copy what both ways end with. It is written once if one way has nothing else (`shared_tail`), also with tests in it. But the
+    same code under two tests in a row is there twice in sources, too: making one test of them won 2 functions and lost 14.
+  - What a search does with what it has found is a part of its loop if the function returns once the loop's own test fails (`Builder.
+    ends_at_first_test`): `while (p) { if (p->key == key) { work(p); return; } p = p->next; }`, and no `while (1)` with two ways out.
   - A zero that only one way sets is the value before the test (`Builder.start_with_default`). A negative number is mostly what
     an error returns and stays.
   - A choice between numbers at the end is two returns, also behind a call or a row of returns (`predicate_return`), and a number
