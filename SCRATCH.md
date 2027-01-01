@@ -1286,6 +1286,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   caller (`Lifter.written`): a function that ends with it returns nothing. Giving the register its value was tried,
   and changed results, arguments of calls through pointers and walks over the stack far beyond the loops that it
   repaired.
+- A return from an exception on 32-bit ARM has no model: `rfe`, `eret`, and what writes `pc` and sets the flags, as
+  `subs pc, lr, #4` and `movs pc, lr`. Its block ends as before, mostly with a return, and the text of the instruction
+  comes before that (`Lifter.arm32_jump`). It says what C cannot: the status of before the exception comes back with
+  the address, and the code goes on where the exception came in, not at a caller. So `unit` stops there and does not
+  return. `rfe` reads the register with the address of what it loads. U-Boot changes the mode with
+  `mov lr, pc; movs pc, lr` and goes on behind it, which is a jump with the same text.
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `src/cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
   Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
@@ -1793,9 +1799,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   with another number than a system's, and `svc`, `hvc` and `smc` without a model, nothing is counted: what they take
   is up to whoever answers. A function that only passes its parameters on to one of these has none. Nor is an argument
   on the stack counted where the size of what is read does not show, as for `xrstor`.
-- 32-bit ARM: a return from an exception (`rfe`, `eret`, `subs pc, lr, #4`) prints as a plain return, without the
-  status that it restores and without the register that `rfe` takes the address from. `bkpt` and `hlt` end the code,
-  also where a debugger answers them and the program goes on, as a C library for a Cortex-M does with `bkpt 0xab`.
+- 32-bit ARM: `bkpt` and `hlt` end the code, also where a debugger answers them and the program goes on, as a C
+  library for a Cortex-M does with `bkpt 0xab`.
+- 32-bit ARM: the loads of `ldm` with `^` and `pc`, which is how a handler that calls something returns from an
+  exception, are not followed. It is text as the other returns from exceptions, but the stack pointer is lost with it,
+  and the function gets a note about that.
 - 32-bit ARM: no model for NEON, `crc32` and the instructions for AES and SHA.
 - x86 has no model for these, either:
   - vectors: SM3, SM4, GFNI, AVX-VNNI in all variants, AVX-IFMA, AVX-NE-CONVERT and `maskmovdqu`.
