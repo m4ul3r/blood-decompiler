@@ -1586,6 +1586,16 @@ proves correct behavior. For timing and peak memory, run one input per process.
   it on. Words do not have that yet, so `static int f()` behind `int g() { return f(); }` can still end up without a result.
   The code can also contradict itself: no function returns a `float` on one path and a `double` on another. Only widths
   that it shows itself count for that (`Candidate.is_mixed`). The result of an unknown function is as wide as the others.
+- A check of the stack protector settles it for some of these. Compilers take `rax` or `x0` for it once nothing needs that
+  any more, so if they take others right before a return, the register has the result (`Lifter.spared_results`). In
+  21 programs and libraries of Ubuntu for x86-64 and ARM64, no function without a result did that on a way to `ret`, compared with
+  their debug information. Before a jump to another function some do, as the address can be in the register. What a
+  call left there is then also the result of that call (`World.note_spared`). The check does not show how wide a result is or
+  whether there is a second word, and on ARM64 only GCC's form (`subs`, then a cleared register) says something, since
+  Clang compares in `x8` and `x9`. i386 was not measured and is left alone. It says nothing about others that call the same
+  function: `void drop() { pass(); x = 9; }` and `int drop() { int n = pass(); x = 9; return n; }` are the same code. If only
+  such a check shows the result of `pass` and nothing in the file can call `drop`, that one returns nothing
+  (`World.ignores_guarded_result`). Any reference to it from code or data that the analysis does not see keeps the result.
 - Whoever uses a word also uses what others returned for it, so that goes down the chain (`World.pass_use`), up to a
   function that has made a number itself. It does not settle that a function has a word: on ARM, what a call leaves in
   `r0` is also where the next one finds its first argument (`World.shown_words`).
@@ -1802,6 +1812,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 
 ## Known gaps
 
+- On ARM64, a function that leaves its first argument in `x0` and has no check of the stack protector shows nothing at the
+  return, and a caller that goes on with `x0` only shows that the register was kept. GCC knows which registers a local function
+  leaves alone, so that is no proof of a result. `rm_escape` of mawk returns its argument like that and is shown as `void`.
 - A number that a call left still counts as an argument of the next one if only some of the ways there put a word in place:
   `int e(int a) { if (gi) d(); int r = ei(a); gi = 2; return r; }` is a `double` for x86-64 with `-O2` if `d` returns one.
 - Files without section headers: a static program has no dynamic table, so its stubs for functions that it picks when it
