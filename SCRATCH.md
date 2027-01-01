@@ -1219,18 +1219,20 @@ proves correct behavior. For timing and peak memory, run one input per process.
   Vector registers count with the number of bytes that the instruction takes from each (`x86.vector_read`): every one
   that it does not write, and the one that it writes if it is from before AVX, adds to what is there, or has a mask
   that leaves places as they were. A register combined with itself so that nothing of it is left, as in
-  `vpxorq zmm0, zmm0, zmm0`, is not read. The register that it names as its result gets `Unknown` like a general one.
-  With `Undef`, a function that ended in such an instruction returned nothing, or what another register happened to
-  hold. So what such an instruction leaves in `xmm0` or `xmm1` is judged like what one with a model leaves there, also
-  where it is only left over. An instruction for a single number reads that number alone, and writes it alone, with
-  `Lifter.set_scalar` as one with a model. What is above the number in the result comes as it is from where the
-  instruction takes it, or is cleared: by a load, and by AMD's products with four operands (`x86.above_number`). What
-  only comes from there is not read, so the register behind the result of `vcvtusi2sd` is a parameter only if the
-  function goes on to use what was above. A number of 16 bits counts as one of 32, since no result is that small: the
-  16 bits above it are written with it, and read where they come from. A `zmm` register makes the function follow the
-  upper halves of the `ymm` registers (`Survey.is_wide`), so the notes about them also say what no parameter and no
-  result shows of 64 bytes. For reading, a function that ends in such an instruction for whole registers returns a
-  `double` with those notes, as after `addps`: nothing says that what is above is a vector.
+  `vpxorq zmm0, zmm0, zmm0`, is not read, and the zeros or ones that come out are the one result that is known
+  (`x86.same_result`): assembly clears registers that way, and a cleared register is no result. Any other register
+  that it names as its result gets `Unknown` like a general one. With `Undef`, a function that ended in such an
+  instruction returned nothing, or what another register happened to hold. So what such an instruction leaves in
+  `xmm0` or `xmm1` is judged like what one with a model leaves there, also where it is only left over. An instruction
+  for a single number reads that number alone, and writes it alone, with `Lifter.set_scalar` as one with a model. What
+  is above the number in the result comes as it is from where the instruction takes it, or is cleared: by a load, and
+  by AMD's products with four operands (`x86.above_number`). What only comes from there is not read, so the register
+  behind the result of `vcvtusi2sd` is a parameter only if the function goes on to use what was above. A number of 16
+  bits counts as one of 32, since no result is that small: the 16 bits above it are written with it, and read where
+  they come from. A `zmm` register makes the function follow the upper halves of the `ymm` registers
+  (`Survey.is_wide`), so the notes about them also say what no parameter and no result shows of 64 bytes. For reading,
+  a function that nothing calls and that ends in such an instruction for whole registers returns the lower half as a
+  `double`, as after `addps`: nothing says that what is above is a vector. `unit` returns the register.
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `src/cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
   Clang jumps there on a condition, too. Then the first instruction of the thunk becomes a part of the function.
