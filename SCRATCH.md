@@ -1627,7 +1627,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `src/lift/inference/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
-  caller that nobody knows.
+  caller that nobody knows. The zero displacement of a long x86-64 alignment nop does not.
+- On x86-64, a caller that only jumps on at its start does not show that a result is unwanted unless its own callers are
+  all known, through any number of such jumps (`World.is_relayed_away`). One that sets an argument or calls something
+  first still counts as a caller that ignores the result, so `int f(int x) { return g(x + 1); }` can cost a hidden `g`
+  its result if nobody in the file uses it. The same code comes from functions without a result.
+- A named x86-64 function can end with another one whose other callers all ignore the result. If it also has a way out
+  that only leaves a word it has tested, up to four small callers of the other function are looked at, and the result
+  goes if none of them uses it or hands it on to somebody unknown (`World.ask_about_forwarded`).
 - A query by name analyzes the function with all that it leads to, as `unit` does, its callers (`World.find_callers`),
   and what else those call, but not what that leads to in turn: from a few callers, this is most of a large program. So
   the types that a caller has from further away are missing in the answer, and `decompile FILE` can show more. It can

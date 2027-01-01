@@ -1,0 +1,131 @@
+/// Functions that hand on a result without looking at it, for somebody that the analysis may not get to.
+namespace lift
+
+/// Whether all that the function at `from` does is jump somewhere else, with the registers as it got them.
+priv fn World.only_jumps(w: World, from: u64) -> bool {
+    let .Some(f) = w.image.function_at(from) else { return false }
+    let at = f.addr
+    while at - f.addr < f.size {
+        let .Some(code) = w.image.prefix(at, x86.MAX_LEN) else { return false }
+        let .Some(i) = (try x86.decode(w.tables, code, 0, at)).ok() else { return false }
+        match w.tables.name(i.name) {
+            "nop" | "endbr64" => at = i.end()
+            "jmp" => return i.operands[0] is .Target(_)
+            _ => return false
+        }
+    }
+    false
+}
+
+/// Whether the result of the function at `entry` goes to somebody unknown by way of functions that only jump on. Such a
+/// jump cannot use a result itself, so it does not show that nobody does: only those who call it can. A circle of
+/// jumps that nobody else enters shows nothing either.
+pub fn World.is_relayed_away(w: World, entry: u64) -> bool {
+    if w.image.machine != .X86 { return false }
+    let is_relayed = false
+    let is_observed = false
+    let seen: Set<u64> = Set.new()
+    seen.insert(entry)
+    let work: Vec<u64> = [entry]
+    while (try work.pop()).ok() is .Some(to) {
+        // Nothing is known to call this jump.
+        let .Some(callers) = w.direct_callers(to) else { return true }
+        for from in callers.view_of() {
+            if !w.only_jumps(from) { if from != entry { is_observed = true }; continue }
+            is_relayed = true
+            if !seen.insert(from) { continue }
+            if !w.sees_callers(from) { return true }
+            work.push(from)
+        }
+    }
+    is_relayed && !is_observed
+}
+
+/// Whether some way out of `f` only leaves a word that the code has needed for something else. If others leave what a
+/// call returned, that may be left over as well.
+priv fn leaves_spent_word(f: ir.Func) -> bool {
+    let used = f.needed(false, true, true)
+    let work: Vec<u32> = []
+    for b in f.blocks { if b.end is .Return { value, .. } { work.push(value) } }
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(raw) {
+        let at = f.bare(raw)
+        if at == ir.NONE || !seen.insert(at) { continue }
+        let n = f.nodes[at]
+        match n.op {
+            .Phi => for a in f.phis[n.imm].args { work.push(a) }
+            .Select => { work.push(n.b); work.push(n.c) }
+            .Call | .CallExtra | .Const => ()
+            _ => if used[at] { return true }
+        }
+    }
+    false
+}
+
+/// Whether the function at `addr` returns a word that nothing but its callers could show to be left over.
+priv fn World.may_leave_word(w: World, addr: u64) -> bool {
+    let .Some(last) = w.metadata(addr) else { return false }
+    let s: view abi.Signature = last.signature
+    s.result != .Void && !s.result.is_float() && !s.pair && s.place == 0 && !last.lifted.leaves.has(FIRST_WORD) && !w.declared.contains(addr) && !w.wants_word(addr)
+}
+
+/// A named function can seem to return a word only because one that it ends with does, and that one has other callers,
+/// which ignore it. Has these looked at if they are few, and if the named function itself shows that it may not mean to
+/// return anything. Until `World.settle_forwarded` has seen all of them, the word stays. Returns the functions in question.
+pub fn World.ask_about_forwarded(mut w: World, starts: Vec<u64>) -> Vec<u64> needs { std.tasks.Tasks, Progress } {
+    let targets: Vec<u64> = []
+    if w.image.machine != .X86 || w.mode != .Readable || w.scheduler.subjects.is_empty() { return targets }
+    let callers: Vec<u64> = []
+    for addr in starts {
+        if !w.may_leave_word(addr) { continue }
+        let .Some(last) = w.metadata(addr) else { continue }
+        if last.hands_on.words.is_empty() || !w.with_code(last, { f => leaves_spent_word(f) }) { continue }
+        for to in last.hands_on.words {
+            if targets.len() == MOST_QUESTIONS { break }
+            if targets.contains(to) || !w.may_leave_word(to) { continue }
+            let more = w.missing_callers(to, MOST_ASKED, MOST_READ)
+            // The rare paths of a function that are elsewhere are no function to look at.
+            if more.is_empty() || (more.any { from => w.image.function_at(from) is .Some(f) && f.is_part }) { continue }
+            targets.push(to)
+            callers.append_copy(more)
+        }
+    }
+    if targets.is_empty() { return targets }
+    for to in targets { w.scheduler.asked.insert(to); w.scheduler.questioned.insert(to) }
+    callers.sort()
+    callers.dedup()
+    w.ask_callers(callers)
+    targets
+}
+
+/// Lets go of the words that all callers have now shown to be left over.
+pub fn World.settle_forwarded(mut w: World, targets: Vec<u64>) {
+    for to in targets { if w.is_ignored(to) { w.scheduler.questioned.remove(to); w.mark_stale(to) } }
+}
+
+/// Whether all callers of the function at `entry` were analyzed, and none of them uses its word or hands it on to one that
+/// could. Nobody knows who calls a function by its address, so one of these has to show itself that it returns nothing.
+priv fn World.is_ignored(w: World, entry: u64) -> bool {
+    if !w.sees_callers(entry) || w.wants_word(entry) { return false }
+    let seen: Set<u64> = Set.new()
+    seen.insert(entry)
+    let work: Vec<u64> = [entry]
+    while (try work.pop()).ok() is .Some(to) {
+        let .Some(callers) = w.direct_callers(to) else { continue }
+        for from in callers.view_of() {
+            let .Some(last) = w.metadata(from) else { return false }
+            if !last.hands_on.words.contains(to) || !seen.insert(from) { continue }
+            if !w.sees_callers(from) {
+                if !w.with_code(last, { f => leaves_spent_word(f) }) { return false }
+                if w.mentions.get_view(from) is .Some(sites) {
+                    for site in sites.view_of() {
+                        if site == OUTSIDE { continue }
+                        if !(w.image.function_at(site) is .Some(f) && (f.addr == from || w.surveys.contains(f.addr))) { return false }
+                    }
+                }
+            }
+            work.push(from)
+        }
+    }
+    true
+}
