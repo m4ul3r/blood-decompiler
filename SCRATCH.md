@@ -246,9 +246,9 @@ Where many tasks look at a large value, each is told its hash, which the map kee
 (`watch.Map.for_large`): signatures, surveys, kept registers and debug records.
 A task's lookups are one run of bytes (`watch.Log`): every list of owners once, as ascending numbers, and after
 the lists one short number for each look that says which list it means and how many fields it skips. The
-index stores exactly these bytes, so a check reads a saved list as it lies there and builds nothing from it,
-and a group or a window of rows copies its list back as it came. Only bytes that are a list as `watch` writes
-one unpack at all (`sound`), so no reader checks its form again.
+index stores exactly these bytes, so unpacking a list is one copy and one pass over its form, a check builds
+nothing from it, and a group or a window of roots copies its list back as it came. Only bytes that are a list as
+`watch` writes one unpack at all (`sound`), so no reader checks its form again.
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
 undo. Results still take effect in order. An unchanged survey or an already registered edge need not be
