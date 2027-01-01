@@ -257,6 +257,11 @@ it made, and the index is removed and built again, as for a row that does not re
 never names such an owner. The image only counts after it was told that lists may be saved
 (`Image.expect_saved_lists`), which a run with an index does before it reads one. Until then such an owner stops the
 program.
+What the image says about a page of the file and about a function is the same for a whole run. It is packed once,
+when the watching starts (`Image.prepare`), and a check copies it. So nothing may change the bytes or a function of
+the image between that and the last check; what renames a function for the output puts the name back first. A run
+in which a function came or went in between stops. One that changed where it is would go unnoticed, as a changed
+byte of the file always did.
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
 undo. Results still take effect in order. An unchanged survey or an already registered edge need not be
