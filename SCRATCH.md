@@ -1531,6 +1531,20 @@ proves correct behavior. For timing and peak memory, run one input per process.
   cast of the whole sum where the function computes that anyway. It runs last, because building such a node again
   narrows it again, unless `recall` has found it. `src/emit/statements/tree` builds the test of a loop again after the plan is made, so it
   checks that the new one needs nothing else (`Builder.made_of`). `unit` keeps every cast. `tests/fixtures/casts.c` has the shapes.
+- A number with its highest bit set is the bits of a hash, a mask or an address more often than an amount below zero: the
+  source has `0x9e3779b9`, and `-0x61c88647` is the same to a compiler and says nothing to a reader. So a number of 32 or
+  64 bits with a sign is written as its bits if a minus leaves it at most one digit less, since the minus is a character
+  as well (`reads_as_bits` in `src/emit/expressions/expr`): from `-0x1000000` down, and from `-0x100000000000000LL`. C reads
+  such bits as a number without a sign, so they only stand alone where C converts them to the type with the sign anyway:
+  in what is assigned, stored or returned (`Printer.stored`), in an argument that a declaration converts, next to `==`
+  and `!=`, in a table, and where an address is made of them. A sum or a product with them has no sign in C and none
+  here, like one with a mask (`Printer.combined`), and what uses it as a number with a sign casts it:
+  `(int32_t)(a1 * 0xaaaaaaab)`. Everywhere else a cast keeps the sign, as in `a1 < (int32_t)0x811c9dc5`,
+  `case (int32_t)0x811c9dc5:` and the arguments of `unit`. That cast takes as much room as a digit, and so does the plus
+  that a minus would replace in a sum, so there the bits need all their digits: `a1 - 0x1120532` and `case -0x1120532:`
+  stay. Only the text is different. Each value has the type that it had, and a constant with bit 31 set still says that
+  the result of a function has a sign (`word_sign`). `bits_in_order`, `bits_as_cases`, `passes_bits` and `bits_in_tables`
+  in `tests/fixtures/casts.c` have the uses that depend on the sign.
 - Only a format of the C library says that `%d` reads an `int` (`src/emit/types/arguments` cuts those arguments). A function of the
   program may read a word there, and C leaves the upper half of the register open for an `int`, so its arguments stay
   as wide as the code made them (`wide_rest` in `tests/fixtures/casts.c`).

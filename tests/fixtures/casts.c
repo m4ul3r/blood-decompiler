@@ -92,3 +92,34 @@ APART long take_words(const char *format, ...) {
 }
 //@ long wide_rest i32 u32 long
 long wide_rest(int a, unsigned b, long c) { return take_words("%d %d %d %d %d", (long)a, (long)b, c, (long)(a + 1), (long)(unsigned)(c >> 3)); }
+
+// Numbers with their highest bit set, which the output writes as their bits. C reads `0x811c9dc5` as a number without a
+// sign, so what depends on the sign needs a cast there: an order, a case, a division, and a wider parameter.
+//@ i32 bits_in_order i32 i32 i64
+int bits_in_order(int x, int y, long long z) {
+    return (x < (int)0x811c9dc5) + (y <= (int)0x80000000) * 2 + (x > (int)0xfeedface) * 4 + (x == (int)0xdeadbeef) * 8 + (y != (int)0x9e3779b9) * 16
+        + (z < (long long)0xcbf29ce484222325) * 32 + (z >= (long long)0x8000000000000003) * 64 + (z == (long long)0x9e3779b97f4a7c15) * 128;
+}
+// Each of the eight numbers is a case, or none.
+//@ i32 bits_as_cases i32
+int bits_as_cases(int x) {
+    switch ((int)((x & 7) * 0x24924925u + 0x811c9dc5u)) {
+    case (int)0x811c9dc5: return 11;
+    case (int)0xa5aee6ea: return 12;
+    case (int)0xca41300f: return 13;
+    case (int)0xeed37934: return 14;
+    case 0x1365c259: return 15;
+    case 0x37f80b7e: return 16;
+    case (int)0x811c9dc8: return 17;
+    }
+    return x;
+}
+APART long long takes_bits(int a, long long b, unsigned c) { return a / 3 + b / 5 + c / 7; }
+//@ i64 passes_bits i32
+long long passes_bits(int x) { return takes_bits((int)0x9e3779b9, (long long)0x9e3779b97f4a7c15, 0x811c9dc5u) + takes_bits(x, x, (unsigned)0xfeedface); }
+//@ i64 bits_in_tables i32
+long long bits_in_tables(int k) {
+    static const int words[8] = { 0, 0x77073096, (int)0xee0e612c, (int)0x990951ba, 0x076dc419, 0x706af48f, (int)0xe963a535, (int)0x9e6495a3 };
+    static const long long wide[4] = { 1, (long long)0x8000000000000000, (long long)0xcbf29ce484222325, -5 };
+    return words[k & 7] / 16 + wide[(k >> 3) & 3] / 3;
+}
