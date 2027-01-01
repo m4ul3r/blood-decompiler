@@ -1153,7 +1153,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that such an instruction reads are in `arm64.Insn.read`, whole or by half, for every class that can come without a
   model: what it stores or hands over, and the address that it works at. `Lifter.arm64_unmodelled` counts them as read
   (`ir.Func.consumed`), so each is a parameter of that width, and a result that goes there is used. A new class without
-  a model needs a row there. `sp` is never among them.
+  a model needs a row there. `sp` is never among them. `arm32.Insn.read` and `Lifter.arm32_unmodelled` do the same for
+  A32 and T32, with whole registers: what goes to a coprocessor, to the status or to a vector, and the address of what
+  a coprocessor or the floating-point unit loads or stores.
 - `lwl` and `lwr`, or `swl` and `swr`, are one word at any address. The second can be anywhere later in the block if
   nothing in between uses the register or changes memory (`mips_partner`). `unit` reads and writes four bytes there,
   because a C compiler takes the address of a word for a multiple of four. Output for reading shows the word.
@@ -1196,11 +1198,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   gets `Undef`: a call for a hypervisor or an instruction that nobody knows would pass every register on to the next call.
   On ARM64, `hvc` and `smc` answer in `x0` to `x3`, so all four are results and none keeps what a call before it left.
   `x4` to `x17` keep their values, which the convention promises since version 1.1 unless a function answers there
-  too. Such an answer shows what went in.
+  too. Such an answer shows what went in. On 32-bit ARM they answer in `r0` to `r3`, and an `svc` without a model in
+  `r0` (`arm32.Insn.answers`): a C library asks a debugger that way, with the number of its request in `r0`.
   An unknown result stays in a contiguous list, but is not evidence for extending it across a missing word.
   In `fragments`, the comment behind `UNDEFINED` says which instruction it was (`Node.made_by`). What it reads from a
-  variable is in `ir.Func.consumed` and counts as used until the last `compact` before the text: otherwise parameters and
-  results that only such an instruction gets would be missing, or narrower than what it gets. An analysis that goes
+  variable is in `ir.Func.consumed` and counts as used until `emit.prepare` has settled what the function takes:
+  otherwise parameters and results that only such an instruction gets would be missing, or narrower than what it gets.
+  It goes before the loops are put back the way the source has them, since a register that only such an instruction
+  moves along is no variable of the output and must not decide how a loop is written. An analysis that goes
   through statements for the uses of a value has to look there as well. `x86.reads_first` has the instructions that read
   what they write. The registers that it names count in the same way (`Lifter.note_registers`): every register operand
   that it does not only write (`x86.reads_operand`), and base and index of an address, unless that counts from the stack
@@ -1681,8 +1686,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - What an instruction without a model reads from a vector or floating-point register counts only on MIPS, so after
   `fjcvtzs`, `fcmla` or `gf2p8mulb` the function has no parameter for it and callers drop the argument, with nothing
   but the instruction itself to say so. The same goes for what an x86 instruction reads without naming it (`wrmsr`,
-  the mask of `xsave`), for an argument on the stack that is not 1, 2, 4 or 8 bytes long (`fbld`), and for every
-  register on 32-bit ARM (`crc32w`, `vld1`, `vdup`), which has no table of what is read.
+  the mask of `xsave`), and for an argument on the stack that is not 1, 2, 4 or 8 bytes long (`fbld`).
+- 32-bit ARM: a return from an exception (`rfe`, `eret`, `subs pc, lr, #4`) prints as a plain return, without the
+  status that it restores and without the register that `rfe` takes the address from. `bkpt` and `hlt` end the code,
+  also where a debugger answers them and the program goes on, as a C library for a Cortex-M does with `bkpt 0xab`.
 - 32-bit ARM: no model for NEON, `crc32` and the instructions for AES and SHA.
 - x86 has no model for these, either:
   - vectors: SM3, SM4, GFNI, AVX-VNNI in all variants, AVX-IFMA, AVX-NE-CONVERT and `maskmovdqu`.
