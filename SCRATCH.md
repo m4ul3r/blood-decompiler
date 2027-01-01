@@ -1518,9 +1518,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   its own accesses, of more than a byte, and the second takes several of them at a time (`loses_element`): one variable
   for both is a pointer to bytes, in the signature as well, and whether the two were apart used to depend on whether the
   loop still needed the parameter for its test. Gone on means that the pointer can be a sum that counts from either of
-  the two, looking through every phi and `?:` (`walks_on`), at no more than 64 values. The sum adds a constant or an
-  index: a step that has a variable of its own (`p += stride`) or is taken off is not seen, and such a pointer shares
-  the variable as before. Two addresses that only meet stay one variable: CPython counts the uses of an object up in
+  the two, looking through every phi and `?:` (`walks_on`), at no more than 64 values. The sum adds a constant, also
+  one below 0, or an index: a step that has a variable of its own (`p += stride`, `p -= stride`) is not seen, nor is
+  a start that is itself a sum with a variable of its own (`q = p + n; p = q + 16`), and such a pointer shares the
+  variable as before. Two addresses that only meet stay one variable: CPython counts the uses of an object up in
   4 bytes through the parameter and down in 8 through whatever the function ends up with. So do anything narrower in
   the loop, bytes in front of it, no access at the start or by an index, and two sizes on either side, as the fields of
   a record have. `spread_word` in `tests/fixtures/calls.c` is the case, in ARM64 code whose loop counts its rounds.
