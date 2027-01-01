@@ -3263,13 +3263,88 @@ pub fn number_uses(f: ir.Func, live: Vec<bool>) -> Vec<bool> {
     out
 }
 
-/// Walk back from a direct call, in argument order. A register push can
-/// save a register or reserve space. Neither it nor an older stack write
-/// proves a suffix. A literal may precede a copied argument, as in (1, x).
-priv fn copied_arguments(t: x86.Tables, code: [x86.Insn], at: u64) -> u64 {
+/// How many stack words a direct call takes if its callee is known to read a fixed cdecl row.
+/// `later` allows a callee that removes words itself, such as the address for a structure, which
+/// is the first parameter then. The survey of this function waits for every direct callee.
+priv fn World.fixed_i386_words(w: World, i: x86.Insn, later: bool) -> Option<u64> {
+    let .Target(raw) = i.operands[0] else { return .None }
+    let removed = w.removed_by(i)
+    if i.size != 4 || i.asks_address() || removed < 0 || (!later && removed != 0) { return .None }
+    let to = w.image.target_of(raw)
+    let s = w.signature(to)?
+    if s.open || s.beyond || s.format != 0 || s.reads != 0 || s.forwards_rest || s.registers != 0 || (!later && s.place != 0) ||
+        !s.extra.is_empty() || w.locations.contains(to) || w.is_partial(to) { return .None }
+    let words: u64 = 0
+    for kind in s.params { words += w.convention.stack_words(w.convention.bits(kind)) }
+    // It takes off the words that it has no use for as well.
+    .Some(std.num.max(words, removed.to_u64() / 4))
+}
+
+/// Whether the `count` pushes before `at` copy words that lie in a row, without anything in between.
+/// Where `esp` is the base, every push moves the next source by itself.
+priv fn copies_i386_row(t: x86.Tables, code: [x86.Insn], at: u64, count: u64) -> bool {
+    if at < count { return false }
+    let .Mem(first) = code[at - 1].operands[0] else { return false }
+    if first.addr16 || first.index != x86.NO_REG { return false }
+    for k in 1..count {
+        let i = code[at - 1 - k]
+        let .Mem(m) = i.operands[0] else { return false }
+        let by = if first.base == x86.RSP { 0i64 } else { k.to_i64() * 4 }
+        if t.name(i.name) != "push" || m.addr16 || m.index != x86.NO_REG || m.base != first.base ||
+            m.seg != first.seg || m.disp != first.disp + by { return false }
+    }
+    true
+}
+
+/// Whether an operand names one of the `held` registers, or one that is not general.
+priv fn names_held(o: x86.Operand, held: u32) -> bool {
+    match o {
+        .Reg(r) => (r.class != .Gpr && r.class != .High) || (held >> r.num.to_u32()) & 1 != 0
+        .Mem(m) => (m.base < 8 && (held >> m.base.to_u32()) & 1 != 0) || (m.index < 8 && (held >> m.index.to_u32()) & 1 != 0)
+        _ => false
+    }
+}
+
+/// Follows through `i` which registers depend on the result of a call, one bit for each. `.None` if
+/// something else can depend on it then: memory, the flags or a register that `i` does not name.
+priv fn held_after(t: x86.Tables, i: x86.Insn, held: u32) -> Option<u32> {
+    let name: view str = t.name(i.name)
+    if name == "nop" { return .Some(held) }
+    if i.count == 0 || name.starts_with("f") || x86.implied_registers(name, i.count) & 0xff != 0 { return .None }
+    if i386_whole(i.operands[0]) is .Some(r) {
+        let bit = 1u32 << r.to_u32()
+        if name == "pop" || ((name == "xor" || name == "sub") && i.operands[1] == i.operands[0]) { return .Some(held & ~bit) }
+        if name == "mov" || name == "lea" || name == "movzx" || name == "movsx" {
+            return .Some(if names_held(i.operands[1], held) { held | bit } else { held & ~bit })
+        }
+    }
+    for o in i.operands { if names_held(o, held) { return .None } }
+    .Some(held)
+}
+
+/// How many words the pushes before the direct call at `at` copy for it, or 0 if that is not certain.
+/// Walks back from the call, in argument order. A register can be one of the words that the callee is
+/// known to read. Behind those, it can as well be saved, or only reserve space, and proves nothing.
+/// A literal may precede a copied argument, as in (1, x).
+priv fn copied_arguments(l: Lifter, w: World, code: [x86.Insn], at: u64) -> u64 {
+    let t: view x86.Tables = w.tables
+    if at == 0 { return 0 }
+    let last: view str = t.name(code[at - 1].name)
+    if last != "push" && last != "mov" { return 0 }
+    let .Some(fixed) = w.fixed_i386_words(code[at], false) else { return 0 }
     let count: u64 = 0
     let copied: u64 = 0
-    let k = at
+    // A compiler may save a register above the row after pushing it. A word that this could have
+    // replaced does not count.
+    let top = at
+    let limit = MOST_ON_STACK
+    while top > 0 && t.name(code[top - 1].name) == "mov" {
+        let .Mem(m) = code[top - 1].operands[0] else { break }
+        if m.addr16 || m.base != x86.RSP || m.index != x86.NO_REG || m.disp < 4 { return 0 }
+        limit = std.num.min(limit, m.disp.to_u64() / 4)
+        top -= 1
+    }
+    let k = top
     while k > 0 && count < MOST_ON_STACK {
         k -= 1
         let i = code[k]
@@ -3280,36 +3355,87 @@ priv fn copied_arguments(t: x86.Tables, code: [x86.Insn], at: u64) -> u64 {
         match i.operands[0] {
             .Mem(_) => copied = count
             .Imm => ()
+            .Reg(r) if count <= fixed && r.class == .Gpr && r.num != x86.RSP => ()
             _ => break
         }
     }
-    if copied == 0 { return 0 }
-    // In outer(inner(x), y), y may already have been pushed. Count
-    // only words released before another push or call; alignment space
-    // can bound a copy but never supplies one.
-    let released: u64 = 0
+    if copied <= fixed || copied > limit { return 0 }
+    // A saved word can come back through a frame pointer or a copy of it as well. So all registers
+    // are compared in the coordinates of esp, as they are at this call. This does not count as a read.
+    let state = l.frames[l.block]
+    for r in 0..8u64 {
+        let id = l.defs[l.block.to_u64() * l.width + r]
+        if id != ir.NONE { state[r] = frame_offset(l.f, id) ?? UNKNOWN }
+    }
+    let known = state[x86.RSP] != UNKNOWN
+    if !known { state[x86.RSP] = 0 }
+    let start = state[x86.RSP]
+    step_i386(t, code[at], mut state)
+    let end = start + copied.to_i64() * 4
+    let prefix = start + fixed.to_i64() * 4
+    // How many words of the prefix have been replaced for the next call, and whether that is a
+    // different call for certain, not one that takes the result of this one: in outer(inner(x), y),
+    // y can already be on the stack, and outer need not read it.
+    let fresh: u64 = 0
+    let results = 1u32 << x86.RAX.to_u32() | 1u32 << x86.RDX.to_u32()
+    let held = Option<u32>.Some(results)
+    let scratch = x86.NO_REG
+    let reused = false
     for j in at + 1..code.len() {
         let i = code[j]
         let name: view str = t.name(i.name)
-        if name == "call" || name == "popf" || name == "popa" { break }
-        // A load followed by an esp adjustment can restore a saved
-        // value just like a pop. Require the remaining copies to stay
-        // untouched, even when cleanup happens in several steps.
+        let sp = state[x86.RSP]
+        // Another call may only take the words that were replaced, and nothing behind the prefix.
+        if name == "call" {
+            if fresh == 0 || w.fixed_i386_words(i, true) != .Some(fresh) { break }
+            if !reused && !copies_i386_row(t, code, top, copied) { break }
+            reused = true
+            fresh = 0
+            held = .Some((held ?? 0) | results)
+            step_i386(t, i, mut state, w.removed_by(i))
+            continue
+        }
+        if name == "popf" || name == "popa" || name == "ret" { break }
+        if name == "mov" && i.operands[0] is .Mem(m) && !m.addr16 && m.base == x86.RSP && m.index == x86.NO_REG &&
+            i.size == 4 && m.size == 4 && m.disp == 4 * fresh.to_i64() && sp + m.disp + 4 <= prefix {
+            if held is .Some(all) && !names_held(i.operands[1], all) { fresh += 1; continue }
+            break
+        }
+        // A load followed by an esp adjustment can restore a saved value just like a pop, also
+        // after a part of the words is gone.
         if name != "lea" && name != "nop" {
             for operand in i.operands {
-                if operand is .Mem(m) && m.base == x86.RSP &&
-                    (m.index != x86.NO_REG || (m.disp < (copied * 4 - released).to_i64() &&
-                    m.disp > -m.size.to_i64())) { return 0 }
+                let .Mem(m) = operand else { continue }
+                if m.base >= 8 || state[m.base] == UNKNOWN { continue }
+                let place = state[m.base] + m.disp
+                if (!known && m.base != x86.RSP) || m.index != x86.NO_REG || (place < end && place + m.size.to_i64() > sp) { return 0 }
             }
         }
-        // A pop can restore a live value. Only count a discard into
-        // scratch ecx at return; even edx can carry a high result.
-        if name == "pop" && (i386_whole(i.operands[0]) != .Some(x86.RCX) ||
-            j + 1 >= code.len() || t.name(code[j + 1].name) != "ret") { break }
-        let .Some(delta) = stack_change_i386(t, i) else { break }
-        if delta < 0 { break }
-        released += delta.to_u64()
-        if released >= copied * 4 { return copied }
+        if name == "pop" {
+            let .Some(r) = i386_whole(i.operands[0]) else { break }
+            if j + 1 >= code.len() { break }
+            let next: view str = t.name(code[j + 1].name)
+            // At the end, ecx holds nothing that anyone wants. Even edx can be half of a result.
+            if r == x86.RCX && next == "ret" && fresh == 0 && sp + 4 >= end { return copied }
+            // Any other pop can restore a value, unless a push takes the place again right away. That
+            // only shows that the space is used again, so it never counts for a word behind the prefix.
+            if sp + 4 > prefix || fresh != 0 || next != "push" ||
+                (r != x86.RAX && r != x86.RCX && r != x86.RDX) { break }
+            scratch = r
+        } else if name == "push" {
+            if i.size != 4 || sp < start + 4 || sp > prefix { break }
+            let .Some(all) = held else { break }
+            if names_held(i.operands[0], all) || (scratch != x86.NO_REG && names_held(i.operands[0], 1u32 << scratch.to_u32())) { break }
+            scratch = x86.NO_REG
+            fresh += 1
+        } else {
+            let .Some(delta) = stack_change_i386(t, i) else { break }
+            if delta < 0 || (fresh != 0 && delta != 0) { break }
+            if sp + delta >= end { return copied }
+        }
+        if name != "push" && held is .Some(all) { held = held_after(t, i, all) }
+        step_i386(t, i, mut state)
+        if state[x86.RSP] == UNKNOWN { break }
     }
     0
 }
@@ -4089,7 +4215,7 @@ priv fn Lifter.note_registers(mut l: Lifter, i: x86.Insn, name: str) {
             _ => ()
         }
     }
-    let unnamed = x86.implied_reads(i, name)
+    let unnamed = l.unnamed_reads(i, name)
     for num in 0..l.convention.registers.to_u8() {
         let bytes = ((unnamed >> (4 * num.to_u64())) & 0xf).to_u8()
         if bytes == 0 { continue }
@@ -4098,6 +4224,25 @@ priv fn Lifter.note_registers(mut l: Lifter, i: x86.Insn, name: str) {
     }
     let vectors = x86.implied_vectors(name, i)
     for num in 0..l.convention.vectors { if (vectors >> num) & 1 != 0 { l.note_vector(num, 16) } }
+}
+
+/// How many bytes of each general register `i`, which has no model, reads without naming it, as `x86.implied_reads`
+/// has them. An instruction that a number in `eax` tells what to do also reads what the request with that number takes.
+/// Where the number is not known, or no request has it, the instruction can ask for any of them. Then each of `rbx`,
+/// `rcx` and `rdx` counts that the function has put something into, or that the convention passes an argument in: an
+/// argument too many does no harm. One that is neither would be a register that every caller has to set.
+priv fn Lifter.unnamed_reads(mut l: Lifter, i: x86.Insn, name: str) -> u64 {
+    let always = x86.implied_reads(i, name)
+    if !x86.takes_requests(name) { return always }
+    let number = l.reg(x86.Reg { class: .Gpr, num: x86.RAX, size: 4 })
+    if l.f.as_const(number) is .Some(n) && x86.request_reads(i, name, n) is .Some(more) { return always | more }
+    let reads = always
+    for num in [x86.RBX, x86.RCX, x86.RDX] {
+        let given = l.f.node(l.read_in(l.block, num.to_u32()))
+        let is_untouched = given.op == .Input && given.imm == num.to_u64()
+        if !is_untouched || l.convention.int_index(num.to_u64()) is .Some(_) { reads |= (l.convention.word.to_u64() / 8) << (4 * num.to_u64()) }
+    }
+    reads
 }
 
 /// Counts the first `bytes` of vector register `num` as read by an instruction without a model. The registers that came
@@ -4325,6 +4470,8 @@ priv fn use_of(f: ir.Func, users: Vec<Vec<u32>>, id: u32) -> Use {
     let is_argument = false
     while (try work.pop()).ok() is .Some(at) {
         if !seen.insert(at) { continue }
+        // What reads a part of something unknown reads that value.
+        if f.nodes[at].op == .Unknown { f.push_parts(at, mut work) }
         for u in users[at] {
             if u == ir.NONE { return .Certain }
             match f.nodes[u].op {
