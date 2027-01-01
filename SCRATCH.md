@@ -1428,7 +1428,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   memory twice can be a bug that has to show. `src/emit/variables/forward` replaces loads from the own stack by a
   number or a parameter that was stored there. None of this applies to `unit` (`Func.keeps_order`).
 - Readable output (`decompile`, `fragments`) may guess where `unit` may not: `src/emit/statements/loops` moves the test of a turned
-  loop back to its start and counts what walks along an array, `src/lift/inference/endings` finds results that are only left
+  loop back to its start and counts what walks along an array, or counts the rounds next to a pointer that the loop keeps
+  (`count_first`: only if that test can go to the top, never from an end that the loop computes, and with a count as wide as an
+  address only if the loop reads or writes through the pointer), `src/lift/inference/endings` finds results that are only left
   over, `src/emit/types/arguments` finds parameters that are only an `int` or a `bool`, and `src/emit/variables/objects` splits the stack
   into variables. All of this is off if `World.is_exact`.
 - Readable output leaves out casts that C makes unnecessary. Arithmetic below `int` keeps the bits above
