@@ -1195,6 +1195,14 @@ proves correct behavior. For timing and peak memory, run one input per process.
   into one more `if` until `Builder.shape` is done, and thousands of blocks are nothing special for a generated lexer. So
   `Builder.place`, `shape`, `Printer.statements` and `World.meaningful_bits` have lists of what is left to do instead of
   calling themselves. What does call itself goes only as deep as the C that comes out.
+- A pointer in a variable on the stack is any address that the function stores there, so a walk down from a pointer
+  (`ways_down` for `descents`) gets from each load of such a variable to every value of it. To push all the values for
+  each load takes loads times values steps: a function of 10,000 instructions with 15,681 values in 1,971 such variables,
+  up to 418 in one, pushed 1,000 million of them in each call of `descents`, and whoever waited for that function spent
+  four fifths of its instructions there. A walk looks at each value of a variable once now. The loads of a variable share
+  how far down its list the walk is (`lift.Web`), and the walk still finds everything in the order of the pushes, so
+  `descents` returns the same pairs in the same order. There is one walk for each value that steps down from a pointer
+  and for each limit of a loop, as before, so the whole still grows with their number times what a walk reaches.
 - Instructions are recognized by their name, except those with an EVEX prefix: masks, rounding and
   512 bits do not show in the name, so `Lifter.insn` turns them away first. AVX-512 is decoded but
   has no model, because neither this CPU nor QEMU can run it to check one.
