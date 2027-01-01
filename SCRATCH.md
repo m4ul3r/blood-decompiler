@@ -1433,14 +1433,18 @@ proves correct behavior. For timing and peak memory, run one input per process.
   address only if the loop reads or writes through the pointer), `src/lift/inference/endings` finds results that are only left
   over, `src/emit/types/arguments` finds parameters that are only an `int` or a `bool`, and `src/emit/variables/objects` splits the stack
   into variables. All of this is off if `World.is_exact`.
-- A pointer is declared by all the loads and stores of its variable together (`element_of` in `src/emit/types/types`), and a value
-  that goes around a loop shares its variable with what flows into it (`Plan.share_variables`). A compiler that reads several
-  numbers of an array at a time often moves the register of the parameter itself along. So a parameter keeps a variable of
-  its own where it has elements of one size by its own accesses and the pointer that goes on from it takes several of them
-  at a time (`loses_element`): one variable for both is a pointer to bytes, in the signature as well, and whether the two
-  were apart used to depend on whether the loop still needed the parameter for its test. Anything narrower in the loop,
-  bytes in front of it, and two sizes on either side stay one variable, as the fields of a record do. `spread_word` in
-  `tests/fixtures/calls.c` is the case, in ARM64 code whose loop counts its rounds.
+- A pointer is declared by all the loads and stores of its variable together (`element_of` in `src/emit/types/types`), and a phi
+  shares its variable with what flows into it (`Plan.share_variables`). A compiler that reads several numbers of an array
+  at a time often moves the register of the parameter itself along. So what a function was given, with all that shares
+  its variable by then, stays apart from a pointer that has gone on from it where the first has elements of one size by
+  its own accesses, of more than a byte, and the second takes several of them at a time (`loses_element`): one variable
+  for both is a pointer to bytes, in the signature as well, and whether the two were apart used to depend on whether the
+  loop still needed the parameter for its test. Gone on means that the pointer can be a sum that counts from either of
+  the two, looking through every phi and `?:` (`walks_on`). Two addresses that only meet stay one variable: CPython
+  counts the uses of an object up in 4 bytes through the parameter and down in 8 through whatever the function ends
+  up with. So do anything narrower in the loop, bytes in front of it, no access at the start or by an index, and two
+  sizes on either side, as the fields of a record have. `spread_word` in `tests/fixtures/calls.c` is the case, in
+  ARM64 code whose loop counts its rounds.
 - Readable output leaves out casts that C makes unnecessary. Arithmetic below `int` keeps the bits above
   its type until a store, a comparison or a wider use cuts them (`Expr.over`), and an argument is not cast to the type
   that the declaration of the callee or of a helper converts it to. `ir.Func.reuse_wide` makes the low bits of a sum a
