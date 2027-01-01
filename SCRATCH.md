@@ -1152,9 +1152,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
 - What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
   drop the argument, and nothing there would say so. System calls are left out: how many arguments they have depends on the
-  number, so callers of functions such as `munmap` in a static program still drop them. On ARM64 the register that `sys`
-  or `msr nzcv` hands to the system counts as read, like the two sources of `crc32` (`ir.Func.consumed`), so it is a
-  parameter, and a result that goes there is used.
+  number, so callers of functions such as `munmap` in a static program still drop them. On ARM64 the general registers
+  that such an instruction reads are in `arm64.Insn.read`, whole or by half, for every class that can come without a
+  model: what it stores or hands over, and the address that it works at. `Lifter.arm64_unmodelled` counts them as read
+  (`ir.Func.consumed`), so each is a parameter of that width, and a result that goes there is used. A new class without
+  a model needs a row there. `sp` is never among them.
 - `lwl` and `lwr`, or `swl` and `swr`, are one word at any address. The second can be anywhere later in the block if
   nothing in between uses the register or changes memory (`mips_partner`). `unit` reads and writes four bytes there,
   because a C compiler takes the address of a word for a multiple of four. Output for reading shows the word.
@@ -1203,7 +1205,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   variable is in `ir.Func.consumed` and counts as used until the last `compact` before the text: otherwise parameters and
   results that only such an instruction gets would be missing, or narrower than what it gets. An analysis that goes
   through statements for the uses of a value has to look there as well. `x86.reads_first` has the instructions that read
-  what they write. If such an instruction reads an address on the stack, its result can be that address, so what it leads
+  what they write. The registers that it names count in the same way (`Lifter.note_registers`): every register operand
+  that it does not only write (`x86.reads_operand`), and base and index of an address, unless that counts from the stack
+  pointer. An argument on the stack that nothing else in the function looks at has no variable, so a load of it stands
+  for the read. If such an instruction reads an address on the stack, its result can be that address, so what it leads
   to stays in memory (`Lifter.let_out`).
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `src/cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
@@ -1236,6 +1241,60 @@ proves correct behavior. For timing and peak memory, run one input per process.
   arguments with separate instructions. The value only counts if the function computed it for nothing else,
   or if callers set the register and nothing else explains the room. While calls are guessed, something
   undefined stands for the rest (`Lifter.reserve`). Loads still find the register.
+- A Cortex-M processor enters the handlers of exceptions and interrupts through its vector table, with no
+  arguments and for no result. `src/image/elf/vectors` reads the table at the start of a section that is in the
+  file, whatever it is called, and up to its end, or at the start of a segment where no such section begins: a
+  word for the stack that is neither code nor in memory which is only read (it can be odd, the processor drops
+  the two lowest bits, but something has to be left), the reset handler, and then words that are zero or an odd
+  address of code, at least 16 in all, with the slots for NMI and HardFault filled and zero in 8, 9, 10 and 13,
+  which ARM keeps for later. So the tables of ChibiOS and NuttX, which have a handler there, are not read. Slot 7
+  can hold anything, as the checksum that tools for NXP processors write. `Image.vectors` has what the slots lead
+  to, without the one for a supervisor call: code sets registers for that on purpose. Nothing is declared from
+  them. Text to read asks `World.is_vectored` where inference decides:
+  each place with the address is a slot, no other function has a `b` or `bl` there, nothing declares the
+  function, it is not `main`, and no caller is known at that moment, whatever leads there (a call, a jump, code
+  that runs into it, an address that code loads from the table). Then a register that the code only hands on is
+  no parameter (`shown_parameters` is 0), so a call through a pointer passes nothing that nobody set, and the
+  result is void, also if a value or what a call left is still in `r0`. It stays a result if it is the only use
+  of something that the function loaded from memory (`World.returns_for_nobody`): reading from a device can do
+  something, and without a result the text would not read it. What the code really reads, in a register or in
+  what the processor pushed, stays a parameter as for any other function. The first caller that turns up has the
+  function analyzed again (`World.add_caller`); if that caller sets and uses nothing, fewer guessed parameters
+  can remain than without the table, with the usual note. A unit never asks: it keeps every register that the
+  code hands on or leaves. Code gets to such a handler without a mention of its address: it runs into it from
+  the function before, or loads what the slot holds and goes there, and it can make the address of the slot in
+  any way (a word, `mov.w` with a displacement, `movw`, a word in other data). Only lifting a function shows
+  that. So if somebody asks for single functions and one of them is still such a handler when the first
+  learning has settled, `World.ask_who_enters` has every function that is not analyzed yet looked at, the rare
+  paths of functions among them, as limited witnesses of their own kind (`Scheduler.entry_witnesses`): they
+  only count for these handlers (`Scheduler.entered`) and for each other (`World.has_a_say`), because the same
+  ways lead to any other function, and nobody has asked who gets to those. `World.find_callers` is as it is
+  without a table. The step comes after the other questions of `World.learn_using`, which pick a few callers
+  among the functions that are not analyzed: it leaves none, and its witnesses answer nothing else, so a
+  question after it would find nobody. No input is known where an earlier place changes any text, and no test
+  has that. It does not touch `asked`, so the number of questions that `World.ask_about_seconds` may ask
+  stays as it was. A handler that a chosen function already enters is not asked about: it has a caller, so it
+  gets what any function gets if somebody asks for it and for some of its callers, with or without a table,
+  and can have fewer parameters than in the whole file, with the usual note. All functions are analyzed after
+  the step, so a witness
+  that this step adds knows what it was called with, and does not take the registers that it only hands on
+  for leftovers (`World.has_unseen_callers`); a witness that was there before stays as it was for the
+  function that it was looked at for. The handler has the parameters and the calls that the whole file
+  has for it; types of variables and of other functions can still differ, as for any function that is asked
+  for alone, and what it returns can be wider where only another function's callers show how wide that is:
+  the witnesses say nothing about a function that the handler calls. The witnesses are forgotten when the
+  learning is done, but not what they told each other. So if the same `World` learns again, a function among
+  them that somebody asks for then has the registers that the others showed it to get, where a new `World`
+  has a note. `bloodcomp ir FILE h1 h2` learns once for each function it names (`src/project/ssa`), and has
+  the rest of the file analyzed again for each one that is still such a handler.
+  Two things still get from these witnesses to other functions, and no input shows either: what one
+  of them writes to a slot of the linker's table counts for everybody (so `World.slots_in_doubt` says nothing
+  on this path), and a witness that `World.find_callers` found is analyzed again when one that it calls turns
+  out to have a signature. That costs about what the whole file costs, and nothing for a selection without
+  such a handler. Nothing watches a run for single functions, so a function that ends the program while it is
+  analyzed ends such a query, too, where the whole file leaves it out with a notice. FreeRTOS compares the
+  slots for SVC and PendSV with its handlers, so the address of those two is elsewhere, too, and they stay as
+  they were. The table adds no functions.
 - AAPCS32 has all arguments without a name in one array, so `src/lift/calls/register_save` recognizes a variadic function
   by where that is and not by its prologue: the function saves the other registers right below the arguments
   on the stack, and takes the address of the first one. A structure that arrives in registers and on the
@@ -1621,10 +1680,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   calculations in order with a call that sets the direction of rounding, like `fesetround`, and there is no note.
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
   `cpy`/`set`, `crc32`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
-  middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes. A register that an instruction without
-  a model reads is only a parameter for `sys`, `msr nzcv` and the ones with two sources such as `crc32`: after
-  `stg x0, [x1]` or `setp` callers drop the argument, as they do on x86 after `ptwrite rdi`, with nothing but the
-  instruction itself to say so.
+  middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
+- What an instruction without a model reads from a vector or floating-point register counts only on MIPS, so after
+  `fjcvtzs`, `fcmla` or `gf2p8mulb` the function has no parameter for it and callers drop the argument, with nothing
+  but the instruction itself to say so. The same goes for what an x86 instruction reads without naming it (`wrmsr`,
+  the mask of `xsave`), for an argument on the stack that is not 1, 2, 4 or 8 bytes long (`fbld`), and for every
+  register on 32-bit ARM (`crc32w`, `vld1`, `vdup`), which has no table of what is read.
 - 32-bit ARM: no model for NEON, `crc32` and the instructions for AES and SHA.
 - x86 has no model for these, either:
   - vectors: SM3, SM4, GFNI, AVX-VNNI in all variants, AVX-IFMA, AVX-NE-CONVERT and `maskmovdqu`.
