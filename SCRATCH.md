@@ -101,10 +101,13 @@ or computed across all rounds and how many bodies needed new type inputs. `roots
 not lifted functions. It shows how many came from unchanged groups, how many needed individual checks and
 whether the scheduler could reuse the order of waits. The surveys and reports reused in groups are part
 of the study count, not extra work. If it restored the previous analysis instead, it says so.
-`cached IR` counts reused study reports whose graphs were left packed. `opened` counts graphs installed
-for subsequent use. Temporary reads by parallel tasks are counted separately and can include the same
-graph more than once. `retired packed` counts final graphs skipped at printing, not intermediate reports
-that a later round replaced.
+`not saved` appears after the computed studies only if some could not be saved, because the next run would
+not read from their bytes what this one went on with. Those are computed again in every run. The results
+are right, but it is a fault: report it.
+`cached IR` counts reused study reports whose function bodies were left packed: the code, and whatever else
+the brief of a function does not have. `opened` counts bodies unpacked for subsequent use. Temporary reads
+by parallel tasks are counted separately and can include the same body more than once. `retired packed`
+counts final bodies skipped at printing, not intermediate reports that a later round replaced.
 `study packs` counts the packs selected for the current loader assumptions, before inspecting their contents.
 `study decompression` counts successful control and payload inflations and the bytes they produced, not
 compressed file sizes. Logical bytes count the studies in accepted packs before compression. Repeated
@@ -112,6 +115,8 @@ private graph reads can inflate the same bytes more than once. Uncompressed memb
 `row checks` counts functions checked together and individual proof pages fetched when a group could not
 be reused. The same page can be requested in two print batches. `body-only inputs` counts individual
 observations proved by body identity and their direct arguments without replaying a table log.
+`pointer votes` counts what functions with unchanged inputs showed about pointers before: the votes that
+a solver had to read again, and those that stayed packed. What a call passes is always read and is in neither.
 `propagation` counts components reused and computed, not functions or time saved. A pointer component
 has transfers and evidence for a number, access extent or pointer. A record component includes all
 candidate relations, even rejected ones, or an independent declaration or caller-witnessed object.
@@ -237,6 +242,8 @@ even if they were not functions before: a new split part can change its callers 
 Each wave sees a single snapshot, even when the results are applied one by one. Changing when a function
 ran does not change what another function reads from its finished body. Maps record the lookups a task
 makes, including missing entries (`src/watch/`).
+Where many tasks look at a large value, each is told its hash, which the map keeps until the value changes
+(`watch.Map.for_large`): signatures, surveys, kept registers and debug records.
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
 undo. Results still take effect in order. An unchanged survey or an already registered edge need not be
@@ -257,9 +264,14 @@ by a quarter of the study budget for one run.
 On a long chain of invalidations it keeps track of which callees still hold a caller back. A new call can
 change that order. The final pass checks every selected function on entry and after learning new callees;
 between rounds it rechecks unresolved functions and looks for changes to the contracts the others used.
-A checked study can supply its contract without reconstructing its SSA graph. The same full-body
-fingerprint applies either way. When a task needs a callee's graph it can open it privately; between
-waves a pass can open just the graphs it needs. Even a graph left packed is removed at its original
+A checked study can supply its contract without reconstructing its SSA graph, and without unpacking most
+of what the analysis found. Each finished function has a brief: the fields that others ask about without
+looking at its code. They are the first bytes of the saved value, so nothing else of it is read. The rest
+stays packed, and so do the jumps of the function, until a pass opens the body or the function is lifted
+again. The same full-body fingerprint applies either way. A study is saved only if its bytes read back as
+what the run goes on with and start with the brief; otherwise the next run studies the function again.
+When a task needs a callee's graph or another field it can read it privately; between waves a pass can
+open just the bodies it needs. Even a body left packed is removed at its original
 place in the print batch, so later lookups see the same callees as in a fresh analysis.
 Each function's index rows likewise keep a record of the lookups made while describing and printing it.
 Small windows of neighboring functions also have a joint check. The check includes the ordered entry
@@ -272,6 +284,8 @@ edge need not invalidate a worklist that never used it. Otherwise the current tr
 parts of the graph can be checked separately. Fields stay with their bases and displaced words of one
 stack stay together. The order of conflicting evidence matters: removing a number can change the order
 in which pointers from a different group are considered. Caller agreement is always checked again.
+So a body's votes are saved in two parts. Only what callers pass is read every time. The rest stays packed
+while the whole answer holds, and comes back in the order in which the body showed it once a solver runs.
 Inside a large group, compare incoming transfers and the votes left after removing numbers. A lost
 edge changes its former recipient. Follow changes to their consumers, then replay their current
 sources too: a pointer can reach a result before a later structure vote shuts off that path. A
@@ -853,7 +867,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`leaves_lifted`), and an instruction without a model on a way that goes on. The same goes for a call, a system call or a trap at the end of a function
   (`cfg.Block.is_unsure`), without a note: most of them do not come back. The call itself leaves nothing in the link register,
   and one through a stub of the linker leaves nothing in `x16` and `x17`, or in `r12` on 32-bit ARM, which the stub
-  may write. `tests/fixtures/kept.c` has the round trips.
+  may write. `tests/fixtures/kept.c` has the round trips. On ARM64, an instruction without a model does not end this
+  for the scratch registers that it cannot write (`kept_scratch`), if it has a definite destination, as `crc32`, or is
+  for the system alone (`arm64.Insn.only_changes_system`): `sys`, `sysl`, the flags as a number (`mrs nzcv`, `msr nzcv`),
+  and `msr` of a field of the processor state with a number. `msr spsel` is none of them, since `sp` is another
+  register behind it.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
   into the same function, and a note says so. The width of a byte, a shift and a mask limit the index, but are no
   check: compilers leave out entries for values that do not occur. If a table has no entry for the lowest of those that are left, it
@@ -958,6 +976,12 @@ proves correct behavior. For timing and peak memory, run one input per process.
   for one that never returns ends each of its callers at the call, without a note. A function that takes the stack
   pointer from memory elsewhere on every way out does not return to its caller either (`Lifter.switches_stack`), as
   `longjmp`, unless it keeps the place of its own stack, as a switch between threads does, or takes its way back along.
+  Functions that call or jump to each other wherever they would return do not come back either, since each of them
+  only could after another one did. No analysis of one of them shows that while each still waits for the others, so
+  `World.close_circles` takes the largest such set once nothing else changes (`WayBack.Through`), and has its members
+  and their callers analyzed again. A member with a return of its own, or with a way that the code does not show, keeps
+  all that need it returning. A jump to a function that never returns is no return: a preserved register that only
+  changes on that way gets no note (`Lifter.changes_preserved`).
 - One word on the stack, right where the stack pointer is, only counts as padding if a `push` put it there. After a `mov`, it
   is an argument if all registers are in use for the call. If not, there is a note, since Clang stores a parameter that
   nothing needs in the same place at `-O0`, with the same code.
@@ -1123,7 +1147,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
 - What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
   drop the argument, and nothing there would say so. System calls are left out: how many arguments they have depends on the
-  number, so callers of functions such as `munmap` in a static program still drop them.
+  number, so callers of functions such as `munmap` in a static program still drop them. On ARM64 the general registers
+  that such an instruction reads are in `arm64.Insn.read`, whole or by half, for every class that can come without a
+  model: what it stores or hands over, and the address that it works at. `Lifter.arm64_unmodelled` counts them as read
+  (`ir.Func.consumed`), so each is a parameter of that width, and a result that goes there is used. A new class without
+  a model needs a row there. `sp` is never among them.
 - `lwl` and `lwr`, or `swl` and `swr`, are one word at any address. The second can be anywhere later in the block if
   nothing in between uses the register or changes memory (`mips_partner`). `unit` reads and writes four bytes there,
   because a C compiler takes the address of a word for a multiple of four. Output for reading shows the word.
@@ -1172,7 +1200,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   variable is in `ir.Func.consumed` and counts as used until the last `compact` before the text: otherwise parameters and
   results that only such an instruction gets would be missing, or narrower than what it gets. An analysis that goes
   through statements for the uses of a value has to look there as well. `x86.reads_first` has the instructions that read
-  what they write. If such an instruction reads an address on the stack, its result can be that address, so what it leads
+  what they write. The registers that it names count in the same way (`Lifter.note_registers`): every register operand
+  that it does not only write (`x86.reads_operand`), and base and index of an address, unless that counts from the stack
+  pointer. An argument on the stack that nothing else in the function looks at has no variable, so a load of it stands
+  for the read. If such an instruction reads an address on the stack, its result can be that address, so what it leads
   to stays in memory (`Lifter.let_out`).
 - On x86, a call that puts a register in the place of its return address and returns is a jump through that register.
   `src/cfg/thunks` follows this also at calls and jumps to such code, and when the return itself goes through a jump.
@@ -1191,9 +1222,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   functions are, the place looks like the start of the next one, so what counts is which piece has the call. One thing can
   still go wrong, with a note too many: the place calls a function that never returns, and that one is analyzed first
   because it leads back.
-- Of SVE and SME, ARM64 decodes what works on general registers alone (`arm64.Class.Scalable`: `cntd`,
-  `rdvl`, `addvl`, `smstart`, `smstop`, `ldr` and `str` of `za`), because code without vectors has those
-  too, as the unwinder in libgcc. They have no model, so each prints as `UNMODELLED` where it is.
+- Of SVE and SME, ARM64 decodes what code needs that computes with no vector (`arm64.Class.Scalable`: `cntd`,
+  `rdvl`, `addvl`, `smstart`, `smstop`, and `ldr` and `str` of a row of `za` or of a whole `z`, `p` or `zt0`
+  register), because code without vectors has those too, as the unwinder in libgcc or a kernel that saves what a
+  thread has. They have no model, so each prints as `UNMODELLED` where it is. Nothing says how long such a register
+  is, so a store below its base can be anywhere under that (`arm64.Insn.whole_offset`).
 - C cannot switch stacks. Where Cortex-M code copies an incoming pointer to `sp` and then reloads all of
   `r4` to `r11` from another one, `src/lift/arm32/context` has the new registers written to `cortex_m_sp`,
   `cortex_m_lr` and `cortex_m_r[0..12]`, and leaves the C frame alone. Any other such move of `sp` keeps
@@ -1454,7 +1487,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - An ARM64 receiver with a call that nobody knows can still ignore a middle argument word, if every
   first call on the way from its entry gets a new value there and nothing reads the old one, not even
   for a copy (`replaced_middle_words`). For reading, a caller's word that only an earlier direct call
-  left there is then 0 (`unprepared_clobber`). A word that reaches such a call unchanged stays, also if
+  left there is then 0 (`unprepared_clobber`): on each way it comes from a call that is analyzed as a
+  whole and does not keep the register. A word that reaches such a call unchanged stays, also if
   the receiver writes over it later.
 - An ARM64 exception handler can keep a preserved register in `ELR` instead of on the stack. `msr` and
   `mrs` of the same `ELR` in one block, with only integer work between them, give back all 64 bits, so
@@ -1642,6 +1676,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - ARM64: no model for SVE, SME, `fcmla`, products of matrices and dot products beyond v8.2, memory tags,
   `cpy`/`set`, `crc32`, and flags as a number (`mrs nzcv`). Assembly that jumps from one function into the
   middle of another (AES and SHA-3 in OpenSSL) comes out in pieces, with notes.
+- What an instruction without a model reads from a vector or floating-point register counts only on MIPS, so after
+  `fjcvtzs`, `fcmla` or `gf2p8mulb` the function has no parameter for it and callers drop the argument, with nothing
+  but the instruction itself to say so. The same goes for what an x86 instruction reads without naming it (`wrmsr`,
+  the mask of `xsave`), for an argument on the stack that is not 1, 2, 4 or 8 bytes long (`fbld`), and for every
+  register on 32-bit ARM (`crc32w`, `vld1`, `vdup`), which has no table of what is read.
 - 32-bit ARM: no model for NEON, `crc32` and the instructions for AES and SHA.
 - x86 has no model for these, either:
   - vectors: SM3, SM4, GFNI, AVX-VNNI in all variants, AVX-IFMA, AVX-NE-CONVERT and `maskmovdqu`.
@@ -1867,6 +1906,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that is another variable, there is no note.
 - A project refresh still reads and authenticates the eligible study packs, even those it never
   decompresses. Each refresh reconstructs the current world and checks ordered results and local inputs.
+  It reads what every call passes, and of each study's report what the scheduler and `World.apply` take: the
+  brief of the function, its notes and its direct calls. Applying those to the world is repeated in every run.
   A forward refresh still opens the three answer sections. On a miss it can need a whole component
   history, even for a local edit. Changed record or width
   contributions can require rejoining the observations. Numeric and extent propagation can still span
