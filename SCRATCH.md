@@ -882,7 +882,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   for the scratch registers that it cannot write (`kept_scratch`), if it has a definite destination, as `crc32`, or is
   for the system alone (`arm64.Insn.only_changes_system`): `sys`, `sysl`, the flags as a number (`mrs nzcv`, `msr nzcv`),
   and `msr` of a field of the processor state with a number. `msr spsel` is none of them, since `sp` is another
-  register behind it.
+  register behind it. Nor does one that names all it writes (`arm64.Insn.only_writes_named`): the instructions on
+  vectors and on single numbers, `fjcvtzs`, the ordered loads and stores of vector registers, and what SVE and SME have
+  outside of vectors, apart from `addvl` and `addpl` to `sp`. A function with only such instructions without a model
+  also leaves the vector registers alone that have their input at every exit, each half on its own, and the two
+  registers for results. `x0` only counts together with `x1`: a function that changes `x1` and not `x0` may return
+  two words, of which the first is what came in, and its callers take both from the call. Hand-written helpers that
+  move an address in `x1` are of that kind.
 - Jump tables: the check closest to the jump wins. Without one, entries count as long as they lead
   into the same function, and a note says so. The width of a byte, a shift and a mask limit the index, but are no
   check: compilers leave out entries for values that do not occur. If a table has no entry for the lowest of those that are left, it
