@@ -101,9 +101,9 @@ Order, repeated requests and empty answers are preserved. An invalid pair fails 
 `current`, `stale`, `damaged`, `unavailable` or, with `--no-cache`, `disabled`. A valid index shows the generation,
 revision, completeness and how many function rows were rewritten. It also shows how many studies were reused
 or computed across all rounds and how many bodies needed new type inputs. `roots` counts entry decisions,
-not lifted functions. It shows how many came from unchanged groups, how many needed individual checks and
-whether the scheduler could reuse the order of waits. The surveys and reports reused in groups are part
-of the study count, not extra work. If it restored the previous analysis instead, it says so.
+not lifted functions. It shows how many came from unchanged groups and how many needed individual checks.
+The surveys and reports reused in groups are part of the study count, not extra work. If it restored the previous
+analysis instead, it says so.
 `not saved` appears after the computed studies only if some could not be saved, because the next run would
 not read from their bytes what this one went on with. Those are computed again in every run. The results
 are right, but it is a fault: report it.
@@ -239,9 +239,12 @@ none are kept. A different mapping or other global assumption rules out this sho
 journal and its checkpoints have no such limit.
 
 For new inputs the scheduler checks groups of root addresses against what made them eligible last time.
-Changed groups are decided again, not just the function an edit names. With the same ordered roots and
-calls, it can use the earlier wait order without traversing the graph. It checks targets outside the roots
-even if they were not functions before: a new split part can change its callers without moving the call.
+Changed groups are decided again, not just the function an edit names. Who calls whom, who waits for whom and the
+order that follows are built from the surveys in every run and never kept. A hash over the roots and their calls
+can say that a kept order was made from the same calls, not that it is the order which they give: an index that
+named a caller which does not exist changed the answers without a sign. Only building the order shows that, and
+carrying it in the index cost about what the walk over the calls costs. The scheduler looks at what the roots call
+outside of themselves before anybody waits: a new split part can change its callers without moving the call.
 Each wave sees a single snapshot, even when the results are applied one by one. Changing when a function
 ran does not change what another function reads from its finished body. Maps record the lookups a task
 makes, including missing entries (`src/watch/`).
