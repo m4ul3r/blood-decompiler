@@ -40,6 +40,40 @@ priv fn m68k_replay_test(flags: M68kReplayFlags, cc: u8) -> Option<bool> {
     .Some(if cc & 1 == 0 { !odd } else { odd })
 }
 
+priv fn m68k_replay_status_bit(op: m68k.Op, old: Option<bool>, bit: bool) -> Option<bool> {
+    match op {
+        .Move => .Some(bit)
+        .Andi if !bit => .Some(false)
+        .Ori if bit => .Some(true)
+        .Eori if bit => { let value = old?; .Some(!value) }
+        _ => old
+    }
+}
+
+/// A full SR write can continue normally only from supervisor mode. Keep
+/// tracking the same A7 only if the operation also leaves S set.
+priv fn m68k_replay_status(i: m68k.Insn, mut flags: M68kReplayFlags) -> bool {
+    let .Imm(bits) = i.first else { return false }
+    let keep_ls = match i.op {
+        .Move => false
+        .Andi => bits & 5 == 5
+        .Ori | .Eori => bits & 5 == 0
+        _ => return false
+    }
+    if i.second == .Sr {
+        if m68k_replay_status_bit(i.op, .Some(true), bits & 0x2000 != 0) != .Some(true) { return false }
+    } else if i.second != .Ccr { return false }
+    flags = M68kReplayFlags {
+        x: m68k_replay_status_bit(i.op, flags.x, bits & 16 != 0),
+        n: m68k_replay_status_bit(i.op, flags.n, bits & 8 != 0),
+        z: m68k_replay_status_bit(i.op, flags.z, bits & 4 != 0),
+        v: m68k_replay_status_bit(i.op, flags.v, bits & 2 != 0),
+        c: m68k_replay_status_bit(i.op, flags.c, bits & 1 != 0),
+        ls: if keep_ls { flags.ls } else { .None }
+    }
+    true
+}
+
 priv fn m68k_replay_mask(size: u8) -> u32 {
     match size { 1 => 0xff, 2 => 0xffff, 4 => 0xffff_ffff, _ => 0 }
 }
@@ -173,19 +207,74 @@ priv fn m68k_replay_bitwise(op: m68k.Op, src: M68kValue, dst: M68kValue) -> M68k
         .Not => { known = left; ~a }
         _ => a ^ b
     }
+    m68k_replay_known_bits(bits, known)
+}
+
+priv fn m68k_replay_known_bits(bits: u32, known: u32) -> M68kValue {
     if known == 0xffff_ffff { return m68k_replay_bits(bits) }
     if known & 0xffff == 0xffff { return m68k_replay_bits(bits, 2) }
     if known & 0xff == 0xff { return m68k_replay_bits(bits, 1) }
     M68kValue {}
 }
 
+priv fn m68k_replay_shift_count(i: m68k.Insn, src: M68kValue) -> Option<u64> {
+    if i.second == .None { return .Some(1) }
+    .Some((m68k_replay_number(src, 1)? & 63).to_u64())
+}
+
+/// Rotate the known-bit mask with the data. An unknown incoming X need
+/// not hide the outgoing X, the sign, or every low byte of the result.
+priv fn m68k_replay_rotate(i: m68k.Insn, src: M68kValue, dst: M68kValue, mut flags: M68kReplayFlags) -> M68kValue {
+    let extend = i.op is .Roxl | .Roxr
+    let left = i.op is .Rol | .Roxl
+    let mask = m68k_replay_mask(i.size).to_u64()
+    let top = mask + 1
+    let sign = top >> 1
+    let ring = if extend { mask | top } else { mask }
+    let known = m68k_replay_mask(m68k_index_width(dst)).to_u64() & mask
+    let bits = dst.delta.to_u64() & known
+    if extend && flags.x is .Some(x) {
+        known |= top
+        if x { bits |= top }
+    }
+    flags = M68kReplayFlags { x: flags.x, v: .Some(false) }
+    let .Some(n) = m68k_replay_shift_count(i, src) else {
+        // Every position is reachable. A uniform ring is unchanged; only
+        // plain RO of all ones can still have two possible carries (n=0).
+        if known == ring && (bits == 0 || bits == ring) {
+            m68k_replay_nz((bits & mask).to_u32(), i.size, mut flags)
+            if extend || bits == 0 { flags.c = .Some(bits != 0) }
+            return dst
+        }
+        if extend { flags.x = .None }
+        // At most one set bit can disappear into X.
+        if bits != 0 && (!extend || bits.popcount() > 1) { flags.z = .Some(false) }
+        return M68kValue {}
+    }
+    let width = i.size.to_u64() * 8 + (if extend { 1u64 } else { 0u64 })
+    let by = n % width
+    if by != 0 {
+        let up = if left { by } else { width - by }
+        let down = width - up
+        bits = (bits << up) | (bits >> down)
+        known = (known << up) | (known >> down)
+    }
+    let out = if extend { top } else if left { 1u64 } else { sign }
+    if !extend && n == 0 { flags.c = .Some(false) }
+    else if known & out != 0 { flags.c = .Some(bits & out != 0) }
+    if extend { flags.x = flags.c }
+    if known & sign != 0 { flags.n = .Some(bits & sign != 0) }
+    if bits & mask != 0 || known & mask == mask { flags.z = .Some(bits & mask == 0) }
+    if by == 0 { return dst }
+    let value = m68k_replay_known_bits(bits.to_u32(), (known & mask).to_u32())
+    m68k_replay_merge(value, dst, i.size)
+}
+
 priv fn m68k_replay_shift(i: m68k.Insn, src: M68kValue, dst: M68kValue, mut flags: M68kReplayFlags) -> M68kValue {
-    let count = if i.second == .None { Option<u32>.Some(1) } else { m68k_replay_number(src, 1) }
     let old_x = flags.x
     flags = M68kReplayFlags {}
     if i.op != .Asl { flags.v = .Some(false) }
-    let .Some(k) = count else { return M68kValue {} }
-    let n = (k & 63).to_u64()
+    let .Some(n) = m68k_replay_shift_count(i, src) else { return M68kValue {} }
     if n == 0 {
         flags.x = old_x
         m68k_replay_logic(dst, i.size, mut flags)
@@ -254,6 +343,10 @@ priv fn m68k_replay_alu(i: m68k.Insn, src: M68kValue, dst: M68kValue, bounds: ra
             dst
         }
         .Tst => { m68k_replay_logic(dst, i.size, mut flags); dst }
+        .Scc(cc) => {
+            let .Some(set) = m68k_replay_test(flags, cc) else { return .Some(M68kValue {}) }
+            m68k_replay_merge(m68k_replay_bits(if set { 0xff } else { 0 }), dst, 1)
+        }
         .Btst | .Bchg | .Bclr | .Bset => {
             // A bit test changes only Z. A relation between the previous
             // Z and C is no longer a valid reason to prune BHI or BLS.
@@ -287,6 +380,7 @@ priv fn m68k_replay_alu(i: m68k.Insn, src: M68kValue, dst: M68kValue, bounds: ra
             value
         }
         .Asl | .Asr | .Lsl | .Lsr => m68k_replay_shift(i, src, dst, mut flags)
+        .Rol | .Ror | .Roxl | .Roxr => m68k_replay_rotate(i, src, dst, mut flags)
         .Divu => return m68k_replay_divu(src, dst, mut flags)
         _ => return .None
     }
