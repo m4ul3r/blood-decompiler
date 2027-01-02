@@ -17,18 +17,100 @@ priv fn has_frame_pointer(w: World, g: cfg.Graph) -> bool {
     false
 }
 
-/// Whether the code puts the address of something in the frame straight into one of the first two registers for arguments. Without
-/// optimization, GCC nearly always gets it into another register first. Clang does this as well, but has all parameters above the
-/// variables, so a parameter below one of them was put there by an optimizer.
+/// A direct argument address, or an address prepared even before the
+/// member is initialized, is evidence against an ordinary parameter home.
+/// The latter also covers a pointer sent on the stack or via a global.
 priv fn fills_arguments(w: World, g: cfg.Graph) -> bool {
     if w.convention.style != .SystemV { return false }
     for b in g.blocks {
+        let prepared: i64 = 0
         for i in b.x86_code() ?? [] {
-            if w.tables.name(i.name) == "lea" && gpr64(i.operands[0]) is .Some(to) && (w.convention.int_index(to) ?? 2) < 2
-                && i.operands[1] is .Mem(m) && m.base == x86.RBP && m.index == x86.NO_REG && m.disp < 0 { return true }
+            let name = w.tables.name(i.name)
+            if name == "call" { prepared = 0 }
+            if name == "lea" && gpr64(i.operands[0]) is .Some(to) && i.operands[1] is .Mem(m)
+                && m.base == x86.RBP && m.index == x86.NO_REG && m.disp < 0 {
+                if (w.convention.int_index(to) ?? 2) < 2 { return true }
+                prepared = m.disp
+            }
+            if prepared < 0 && name == "mov" && i.operands[0] is .Mem(m) && m.base == x86.RBP &&
+                m.index == x86.NO_REG && m.disp == prepared { return true }
         }
     }
     false
+}
+
+/// With stack protection Clang can fold both steps into one lea even at
+/// -O0. It puts the protected object between the parameter homes and the
+/// cookie. Require initialization at *both* edges of the proposed prefix
+/// before the call, and reject a separate use of that space.
+priv fn protected_prefix(w: World, l: Lifter, o: Outgoing, passed: Vec<(u64, u32)>) -> Option<(i64, i64)> {
+    let c: view abi.Convention = w.convention
+    if c.style != .SystemV { return .None }
+    let f: view ir.Func = l.f
+    let entry = if f.blocks[0].end is .Jump(next) && f.blocks[0].stmts.is_empty() { next } else { 0u32 }
+    let code: view Vec<ir.Stmt> = f.blocks[entry].stmts
+    let guard = Option<i64>.None
+    let bottom = std.i64.MIN
+    let first = 0u64
+    for i in 0..code.len() {
+        let .Store { addr, value } = code[i] else { if guard.is_some() { break }; continue }
+        let v = f.node(value)
+        if v.op == .Canary { guard = frame_offset(f, addr); first = i + 1; continue }
+        if guard.is_none() { continue }
+        let input = f.nodes[f.bare(value)]
+        if input.op != .Input || (c.int_index(input.imm).is_none() &&
+            !(input.imm >= XMM_LOW.to_u64() && input.imm < XMM_LOW.to_u64() + c.float_count)) { break }
+        bottom = std.num.max(bottom, frame_offset(f, addr)? + (v.bits / 8).to_i64())
+        first = i + 1
+    }
+    let top = guard?
+    if bottom >= top || top >= 0 { return .None }
+    let last = first
+    while last < code.len() && !(code[last] is .Call) { last += 1 }
+    if last == code.len() { return .None }
+    let .Call(id) = code[last] else { return .None }
+    let call = f.node(id).imm
+    let end = top
+    for (index, arg) in passed {
+        if index != call { continue }
+        if frame_offset(f, arg) is .Some(at) && at >= bottom && at < end { end = at }
+    }
+    // Stack arguments are still stores at this point, not call operands.
+    if !stays_inside(w, f.calls[call].callee) {
+        for i in first..last {
+            if code[i] is .Store { addr, value } && frame_offset(f, value) is .Some(at) && at >= bottom && at < end &&
+                frame_offset(f, addr) is .Some(slot) && o.words.contains((ir.NONE, slot)) { end = at }
+        }
+    }
+    if end == top || end == bottom { return .None }
+    // With no homes there is no lower bound. Only take the other half
+    // of a single 16-byte copy spanning the escaped address.
+    if bottom == std.i64.MIN {
+        for i in first..last {
+            if code[i] is .Store { addr, value } && frame_offset(f, addr) == .Some(end - 8) && l.whole_copies.contains(value) &&
+                i + 1 < last && code[i + 1] is .Store { addr: next, .. } && frame_offset(f, next) == .Some(end) {
+                return .Some((end - 8, end))
+            }
+        }
+        return .None
+    }
+    let low = false
+    let high = false
+    for i in first..last {
+        match code[i] {
+            .Load(raw) => {
+                let v = f.node(raw)
+                if v.op == .Load && frame_offset(f, v.a) is .Some(at) && at >= bottom && at < end { return .None }
+            }
+            .Store { addr, value } => if frame_offset(f, addr) is .Some(at) {
+                let stop = at + (f.node(value).bits / 8).to_i64()
+                if at == bottom { low = true }
+                if at < end && stop >= end { high = true }
+            }
+            _ => return .None
+        }
+    }
+    if low && high { .Some((bottom, end)) } else { .None }
 }
 
 /// Notes that an instruction adds `by` to `value`, for `Lifter.add_parts`.
