@@ -1,0 +1,264 @@
+/// Shows whether x86-64 code that uses all registers that calls preserve had one left for a value on the stack.
+///
+/// That a function uses all of them somewhere does not mean that they are in use everywhere. Saving one is already paid for,
+/// so a compiler does not put a value on the stack as long as one holds nothing, and does not read a value from there that
+/// it still has in one. It also finds what it puts there itself by the stack or frame pointer, and only goes by the address of
+/// an object to get to a part of that.
+namespace lift
+
+/// What one instruction does with those registers and with the stack.
+priv struct PressureStep {
+    addr: u64
+    is_call: bool
+    /// General registers, a bit for each: those that it reads, those of which nothing is left after it, all that it
+    /// may write, and those that the code still reads after it.
+    needed: u64
+    replaced: u64
+    written: u64
+    live: u64
+    /// The register that it puts on the stack as a whole.
+    saved: Option<u64>
+    /// What it works on, in bytes from the stack pointer on entry. `size` is 0 if that is not on the stack or not known.
+    at: i64
+    size: i64
+    reads: bool
+    writes: bool
+    /// It gets there from the address of something else on the stack.
+    is_part: bool
+    /// It stores a general register or a number that it has in itself.
+    is_word: bool
+    /// The registers that hold the same as what it stores, and the one that this comes from.
+    same: u64
+    source: Option<u64>
+    /// The registers in use since that value was made.
+    since: u64
+}
+
+priv fn PressureStep.touches(s: PressureStep, at: i64, size: i64) -> bool { s.size > 0 && s.at < at + size && at < s.at + s.size }
+
+priv fn PressureStep.replaces(s: PressureStep, at: i64, size: i64) -> bool { s.writes && !s.reads && s.at <= at && s.at + s.size >= at + size }
+
+/// The instructions of each block of the function in the IR, and the registers that calls preserve.
+pub struct Pressure { priv steps: Vec<Vec<PressureStep>>, priv preserved: u64 }
+
+/// The general registers that `i` reads.
+priv fn needed_registers(i: x86.Insn, name: str) -> u64 {
+    if name == "nop" || name == "endbr64" { return 0 }
+    // This clears it.
+    if (name == "xor" || name == "sub") && i.operands[0] == i.operands[1] { return 0 }
+    let out: u64 = if name == "leave" || name == "enter" { 1 << x86.RBP.to_u64() } else { 0 }
+    for n in 0..4u64 {
+        match i.operands[n] {
+            .Reg(r) => if (r.class == .Gpr || r.class == .High) && r.num < 16 && x86.reads_operand(name, i.count, n) { out |= 1u64 << r.num.to_u64() }
+            .Mem(m) => {
+                if m.base < 16 { out |= 1u64 << m.base.to_u64() }
+                if m.index < 16 && m.vector_index == 0 { out |= 1u64 << m.index.to_u64() }
+            }
+            _ => ()
+        }
+    }
+    let implied = x86.implied_reads(i, name)
+    for r in 0..16u64 { if (implied >> (4 * r)) & 0xf != 0 { out |= 1u64 << r } }
+    out
+}
+
+/// The general registers of which `i` leaves nothing.
+priv fn replaced_registers(i: x86.Insn, name: str) -> u64 {
+    let out: u64 = 0
+    for n in 0..x86.written_operands(name) {
+        if n == 0 && x86.keeps_first(name, i.count) { continue }
+        if i.operands[n] is .Reg(r) && r.class == .Gpr && r.num < 16 && r.size >= 4 { out |= 1u64 << r.num.to_u64() }
+    }
+    out
+}
+
+priv fn steps_of(t: x86.Tables, code: [x86.Insn], start: [i64; 32], preserved: u64) -> Vec<PressureStep> {
+    let out: Vec<PressureStep> = Vec.with_capacity(code.len())
+    let state = start
+    // Registers with the same number hold the same, in all 64 bits or in the lower half.
+    let whole: [u64; 16] = [0; 16]
+    let low: [u64; 16] = [0; 16]
+    let fresh: u64 = 16
+    for r in 0..16u64 { whole[r] = r; low[r] = r }
+    for i in code {
+        let name: view str = t.name(i.name)
+        let written = written_registers(t, i) & 0xffff
+        let s = PressureStep { addr: i.addr, is_call: name == "call", needed: needed_registers(i, name), replaced: replaced_registers(i, name), written, live: 0, saved: .None, at: 0, size: 0, reads: false, writes: false, is_part: false, is_word: false, same: 0, source: .None, since: 0 }
+        if name == "push" { s.saved = gpr64(i.operands[0]) }
+        if name != "lea" && name != "nop" {
+            for n in 0..4u64 {
+                let .Mem(m) = i.operands[n] else { continue }
+                if m.base >= 16 || m.index != x86.NO_REG || m.seg == x86.SEG_FS || m.seg == x86.SEG_GS || state[m.base] == UNKNOWN { continue }
+                s.at = state[m.base] + m.disp
+                s.size = if m.size > 0 { m.size.to_i64() } else { 8 }
+                s.writes = n < x86.written_operands(name) && !(n == 0 && x86.keeps_first(name, i.count))
+                s.is_part = m.base != x86.RSP && m.base != x86.RBP
+                s.reads = !s.writes || x86.reads_first(name, i.count)
+                if !s.writes || name != "mov" { continue }
+                s.is_word = true
+                let .Reg(from) = i.operands[1] else { continue }
+                if from.class != .Gpr || from.num >= 16 { s.is_word = from.class == .High; continue }
+                s.source = .Some(from.num.to_u64())
+                if from.size == 8 { s.saved = s.source }
+                for r in 0..16u64 {
+                    let is_same = if from.size == 8 { whole[r] == whole[from.num] } else { from.size == 4 && low[r] == low[from.num] }
+                    if is_same && (preserved >> r) & 1 != 0 { s.same |= 1u64 << r }
+                }
+            }
+        }
+        out.push(s)
+        let copied: Option<(u64, u64)> = .None
+        if name == "mov" && i.operands[0] is .Reg(to) && i.operands[1] is .Reg(from) && to.class == .Gpr && from.class == .Gpr && to.size >= 4 {
+            copied = .Some((if to.size == 8 { whole[from.num] } else { fresh }, low[from.num]))
+            fresh += 1
+        }
+        for r in 0..16u64 {
+            if (written >> r) & 1 == 0 && !(name == "call" && is_volatile(r)) { continue }
+            whole[r] = fresh
+            low[r] = fresh
+            fresh += 1
+        }
+        if copied is .Some((all, half)) && i.operands[0] is .Reg(to) { whole[to.num] = all; low[to.num] = half }
+        step(t, i, mut state)
+    }
+    out
+}
+
+/// Saving what a register has for the caller is no use of it: the compiler decides where that happens.
+priv fn forget_saves(f: ir.Func, mut steps: Vec<Vec<PressureStep>>, preserved: u64) {
+    // The registers that the function may have written before each block.
+    let before: Vec<u64> = Vec.filled(steps.len(), 0)
+    let seen: Vec<bool> = Vec.filled(steps.len(), false)
+    let work: Vec<u32> = [0]
+    while (try work.pop()).ok() is .Some(b) {
+        seen[b] = true
+        let written = before[b]
+        for s in steps[b] { written |= s.written }
+        for to in f.blocks[b].end.targets() {
+            if seen[to] && written & ~before[to] == 0 { continue }
+            before[to] |= written
+            work.push(to)
+        }
+    }
+    for b in 0..steps.len() {
+        let written = before[b]
+        for k in 0..steps[b].len() {
+            if steps[b][k].saved is .Some(r) && ((preserved & ~written) >> r) & 1 != 0 { steps[b][k].needed &= ~(1u64 << r) }
+            written |= steps[b][k].written
+        }
+    }
+}
+
+/// What `l` was lifted from, which is `g`.
+pub fn Pressure.new(w: World, g: cfg.Graph, l: Lifter) -> Pressure {
+    let f: view ir.Func = l.f
+    let preserved = w.convention.preserved & 0xffff
+    let steps: Vec<Vec<PressureStep>> = Vec.with_capacity(f.blocks.len())
+    for b in 0..f.blocks.len() {
+        if b == 0 || b > g.blocks.len() { steps.push([]); continue }
+        steps.push(steps_of(w.tables, g.blocks[b - 1].x86_code() ?? [], l.frames[b], preserved))
+    }
+    forget_saves(f, mut steps, preserved)
+    // What the code reads before it writes it again, at the end of each block.
+    let after: Vec<u64> = Vec.filled(f.blocks.len(), 0)
+    let waits: Vec<bool> = Vec.filled(f.blocks.len(), true)
+    let work = [b.to_u32() for b in 0..f.blocks.len()]
+    while (try work.pop()).ok() is .Some(b) {
+        waits[b] = false
+        let live = after[b]
+        let at = steps[b].len()
+        while at > 0 {
+            at -= 1
+            steps[b][at].live = live
+            live = (live & ~steps[b][at].replaced) | steps[b][at].needed
+        }
+        for p in f.blocks[b].preds {
+            if live & ~after[p] == 0 { continue }
+            after[p] |= live
+            if !waits[p] { waits[p] = true; work.push(p) }
+        }
+    }
+    // A register that had something else when the value was made could not take it, even if it is free by the time of the store.
+    for b in 0..steps.len() {
+        for k in 0..steps[b].len() {
+            let .Some(from) = steps[b][k].source else { continue }
+            let at = k
+            let since: u64 = 0
+            while at > 0 {
+                at -= 1
+                let s: view PressureStep = steps[b][at]
+                since |= s.live | s.written
+                if (s.written >> from) & 1 != 0 || (s.is_call && is_volatile(from)) { break }
+            }
+            steps[b][k].since = since
+        }
+    }
+    Pressure { steps, preserved }
+}
+
+/// Whether the value that the function stores at `at` and reads there later did not have to be on the stack: some register holds
+/// nothing all that time, or holds the value itself. That is also so if the place is a part of something. This is not for
+/// numbers that come from a vector register.
+pub fn Pressure.had_room(p: Pressure, f: ir.Func, at: i64, size: i64) -> bool {
+    // The blocks at whose end the place has something that the code still reads.
+    let after: Vec<bool> = Vec.filled(p.steps.len(), false)
+    let done: Vec<bool> = Vec.filled(p.steps.len(), false)
+    let work = [b.to_u32() for b in 0..p.steps.len() if p.steps[b].any { s => s.reads && s.touches(at, size) }]
+    let busy: u64 = 0
+    let before: u64 = 0
+    let written: u64 = 0
+    let steady = p.preserved
+    let same = p.preserved
+    let is_stored = false
+    while (try work.pop()).ok() is .Some(b) {
+        if done[b] && after[b] { continue }
+        let is_live = after[b]
+        done[b] = true
+        let k = p.steps[b].len()
+        while k > 0 {
+            k -= 1
+            let s: view PressureStep = p.steps[b][k]
+            if s.is_part && s.touches(at, size) { return true }
+            if is_live {
+                busy |= s.live | s.written
+                written |= s.written
+                steady &= s.live
+                if s.writes && s.touches(at, size) {
+                    if !s.is_word { return false }
+                    is_stored = true
+                    same &= s.same
+                    before |= s.since
+                }
+            }
+            if s.touches(at, size) {
+                if s.reads { is_live = true } else if s.replaces(at, size) { is_live = false }
+            }
+        }
+        if !is_live { continue }
+        for from in f.blocks[b].preds { if !after[from] { after[from] = true; done[from] = false; work.push(from) } }
+    }
+    is_stored && (p.preserved & ~(busy | before) != 0 || same & ~busy != 0 || same & steady & ~written != 0)
+}
+
+/// The same for what `block` stores at `at` and nobody reads: whether some register holds nothing from there until the calls among
+/// `known`, or until something else goes there.
+pub fn Pressure.has_room_until(p: Pressure, f: ir.Func, block: u32, at: i64, size: i64, known: Set<u64>) -> bool {
+    let start = for k in 0..p.steps[block].len() { if p.steps[block][k].replaces(at, size) { break k } } else { return false }
+    let store: view PressureStep = p.steps[block][start]
+    if store.is_part { return true }
+    let busy = store.since & ~store.same
+    let is_shown = false
+    let seen: Vec<bool> = Vec.filled(p.steps.len(), false)
+    let work: Vec<(u32, u64)> = [(block, start)]
+    while (try work.pop()).ok() is .Some((b, from)) {
+        let is_over = for k in from..p.steps[b].len() {
+            let s: view PressureStep = p.steps[b][k]
+            if s.replaces(at, size) && !(b == block && k == start) { break true }
+            busy |= s.live | s.written
+            if known.contains(s.addr) { is_shown = true; break true }
+        } else { false }
+        if is_over { continue }
+        for to in f.blocks[b].end.targets() { if !seen[to] { seen[to] = true; work.push((to, 0)) } }
+    }
+    is_shown && p.preserved & ~busy != 0
+}
