@@ -1192,8 +1192,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   with the names of its callees (`World.find_late_calls`), or the call would only pass what is in registers.
 - Under O32 a result is in `v0` or in `$f0`, never in both. Clang leaves the global pointer or an unused zero in `v0`, so
   if a function has written both for nobody, the later one counts (`Lifter.float_lead`).
-- What an instruction without a model reads is a parameter on MIPS, too (`Lifted.unmodelled`). Otherwise callers would
-  drop the argument, and nothing there would say so. System calls are left out: how many arguments they have depends on the
+- What an instruction without a model reads is a parameter on MIPS, too. `ir.Func.consumed` keeps the loads behind
+  those registers live while stack slots are found. Otherwise a caller can lose an argument on the stack to what
+  looks like a field before a returned structure. System calls are left out: how many arguments they have depends on the
   number, so callers of functions such as `munmap` in a static program still drop them. On ARM64 the general registers
   that such an instruction reads are in `arm64.Insn.read`, whole or by half, for every class that can come without a
   model: what it stores or hands over, and the address that it works at. `Lifter.arm64_unmodelled` counts them as read
@@ -1201,8 +1202,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
   a model needs a row there. `sp` is never among them. `arm32.Insn.read` and `Lifter.arm32_unmodelled` do the same for
   A32 and T32, with whole registers: what goes to a coprocessor, to the status or to a vector, and the address of what
   a coprocessor or the floating-point unit loads or stores.
-- `lwl` and `lwr`, or `swl` and `swr`, are one word at any address. The second can be anywhere later in the block if
-  nothing in between uses the register or changes memory (`mips_partner`). `unit` reads and writes four bytes there,
+- `lwl` and `lwr`, or `swl` and `swr`, are one word at any address. Between the halves of a store there can be
+  another store to separate bytes at the same base, as for the tail of a structure (`mips_partner`).
+  `unit` reads and writes four bytes there,
   because a C compiler takes the address of a word for a multiple of four. Output for reading shows the word.
 - Nodes that nothing needs become 0, so nothing may find them by their old content (`Func.forget`).
 - Code adds numbers near the ends of the 64-bit range to addresses, for example to check a length. The offset of a `.Frame`
