@@ -1832,9 +1832,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   leaves alone, so that is no proof of a result. `rm_escape` of mawk returns its argument like that and is shown as `void`.
 - A number that a call left still counts as an argument of the next one if only some of the ways there put a word in place:
   `int e(int a) { if (gi) d(); int r = ei(a); gi = 2; return r; }` is a `double` for x86-64 with `-O2` if `d` returns one.
-- A field before the one whose address is passed can still become a separate variable in unoptimized code, when every
-  call-preserved register is in use, when no register for a floating-point field survives a call (Linux x86-64 and i386),
-  or when only some paths store or read it (`src/lift/members`). In these cases the output can lose effects without a note.
+- A field before the one whose address is passed can still become a separate variable if the compiler forms the address
+  in one step and nothing shows where the object starts. An integer field can look like a private spill when every
+  call-preserved register is busy, or only some paths store or read it. A floating-point field can be missed if the slot
+  also holds an integer. In these cases the output can lose effects without a note (`src/lift/members`, #513).
 - Files without section headers: a static program has no dynamic table, so its stubs for functions that it picks when it
   starts have no names. If such a file has constants in the same segment as its code and no `.fini` of the linker before
   them, they count as code. `.gcc_except_table` and `.ARM.extab` count as constants of the program.
