@@ -1326,8 +1326,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   (`Lifter.written`), and for reading it is no result while it is in the register that the access left it in
   (`Lifter.advanced`). The sum has a node of its own for that: the same sum by an instruction is a result, and so is
   the moved address once the function puts it into another register. A unit returns it, since a caller can go on
-  with it. Where the step gives back what an instruction has taken off before, the register holds what was there
-  before that, and that keeps its node: a copy of the variable of a loop would be a second variable. A load or store
+  with it. What such an access goes on from in a register was put there for it (`Lifter.moved_from`). The sums that
+  the accesses make of it look like a loop that adds up numbers, which only a result explains, and are none: so they
+  do not show that it was computed for a return. Where the step gives back what an instruction has taken off before,
+  the register holds what was there before that, and that keeps its node: a copy of the variable of a loop would be
+  a second variable. A load or store
   on vectors in the stack of the caller leaves an address that nobody knows, in the lifter and in the pass over the
   stack before it (`step_arm32`, `arm32_forget_walks`): helpers written by hand walk over what their caller has put
   there, and a pointer that moves on among the arguments is what a list of variable arguments looks like. With the
@@ -1909,9 +1912,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   reading. Nothing in such a function tells it from the many that return nothing, and only a call through a pointer
   uses what it returns. A caller in the file that goes on with the register makes it a result. In `unit`, the
   function returns the address, with what is in `r1` as a second word, and so do the many functions of assembly that
-  end with such a store and return nothing. What a function computes from a moved address and leaves in `r0` is a
-  result for reading, too: the loops over rows of dav1d put the address at the start of the next row, and come out
-  with a result that they do not have.
+  end with such a store and return nothing. What a function computes for the next such access and leaves in `r0` is
+  still a result for reading where every way out leaves it there and nobody in the file calls the function, as for
+  any loop: a loop over rows that adds the rest of a row behind the last store of each, with one way out, comes out
+  with a result that it does not have.
 - What an instruction takes that is asked by a number is only counted for `rbx`, `rcx` and `rdx` of `encls`, `enclu`,
   `enclv`, `getsec` and `pconfig`. What an enclave and its host hand each other in other registers is not, nor what
   tboot leaves in `esi` and `edi` for the module that ENTERACCS starts, nor what `tdcall` and `seamcall` hand over
