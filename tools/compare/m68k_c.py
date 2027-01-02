@@ -316,12 +316,20 @@ struct observation {
     uint32_t pc, address, value, expected;
 };
 
+struct transfer {
+    uint32_t address;
+    unsigned bytes;
+    bool write;
+};
+
 struct probe {
     unsigned char stack[STACK_BYTES];
     unsigned accesses;
     const struct observation *next;
     size_t left;
     uint32_t lookup, offset, window;
+    const struct transfer *traffic;
+    size_t transfers;
 };
 
 static void observe(void *user, enum m68k_observation kind, uint32_t pc,
@@ -344,9 +352,20 @@ static uint32_t probe_address(const struct probe *p, uint32_t address) {
     return i < STACK_BYTES ? STACK + i : address & 0xffffffu;
 }
 
+static void probe_access(struct probe *p, uint32_t address, unsigned bytes, bool write) {
+    unsigned i = p->accesses++;
+    if (!p->traffic) return;
+    if (i >= p->transfers || p->traffic[i].address != address ||
+        p->traffic[i].bytes != bytes || p->traffic[i].write != write) {
+        fprintf(stderr, "entry %#x access %u: unexpected %s of %u bytes at %#x\n",
+                entry, i + 1, write ? "write" : "read", bytes, address);
+        exit(1);
+    }
+}
+
 static uint32_t probe_read(void *user, uint32_t address, unsigned bytes) {
     struct probe *p = user;
-    ++p->accesses;
+    probe_access(p, address, bytes, false);
     if (entry == SELECTOR_PC && p->accesses == 3) {
         if (address != p->lookup || bytes != 2 || p->left) {
             fprintf(stderr, "selector: wrong or premature table read at %#x, expected %#x\n", address, p->lookup);
@@ -354,12 +373,14 @@ static uint32_t probe_read(void *user, uint32_t address, unsigned bytes) {
         }
         return p->offset;
     }
-    return guest_read(p->stack, probe_address(p, address), bytes);
+    uint32_t value = guest_read(p->stack, probe_address(p, address), bytes);
+    // Only the low byte of a byte transfer is meaningful.
+    return entry == BYTE_PC && bytes == 1 ? value | 0xdeadbe00u : value;
 }
 
 static void probe_write(void *user, uint32_t address, unsigned bytes, uint32_t value) {
     struct probe *p = user;
-    ++p->accesses;
+    probe_access(p, address, bytes, true);
     guest_write(p->stack, probe_address(p, address), bytes, value);
 }
 
@@ -561,7 +582,61 @@ static void check_words(int enabled, uint16_t first, uint16_t second,
     }
 }
 
+static void check_bytes(bool enabled) {
+    const uint32_t cell = STACK - 8, odd = cell + 1 + 0x2000000u, mirror = cell + 0x3000000u;
+    const uint32_t sp = cell + STACK_BYTES - 4;
+    const struct transfer traffic[] = {
+        {cell, 1, false}, {odd, 1, false}, {cell, 2, false}, {cell, 4, false},
+        {cell + 2, 1, false}, {cell, 1, true}, {mirror, 1, false}, {sp, 4, false}
+    };
+    const struct observation events[] = {
+        {1, M68K_BYTE, BYTE_PC, cell, 0xff, 0xff},
+        {2, M68K_BYTE, BYTE_PC + 2, odd, 0, 0},
+        {7, M68K_BAD_BYTE, BYTE_PC + 14, mirror, 0x52, 0xff}
+    };
+    struct probe p = {.traffic = traffic, .transfers = sizeof traffic / sizeof *traffic};
+    struct m68k_state s = probe_start(&p, BYTE_PC, events, enabled && BYTE_PROFILE ? 3 : 0);
+    if (enabled) s.observe = observe;  // No events allowed without a profile.
+    p.window = cell;
+    put_be(p.stack, 4, 0xff0081abu);
+    put_be(p.stack + STACK_BYTES - 4, 4, RETURN_PC);
+    s.a[0] = cell;
+    s.a[1] = odd;
+    s.a[2] = mirror;
+    s.a[7] = sp;
+    s.d[1] = 0x12345678u;
+    s.d[5] = 0x52;
+    if (m68k_run(&s, RETURN_PC, 1) != M68K_DONE || p.left || p.accesses != p.transfers ||
+        s.a[7] != sp + 4 || s.d[0] != 0xff || s.d[1] != 0x12345600u || s.d[2] != 0xff00 ||
+        s.d[3] != 0xff0081abu || s.d[4] != 0x81 || s.d[6] != 0x52 || s.sr || s.undefined_ccr ||
+        guest_read(p.stack, STACK, 4) != 0x520081abu) {
+        fprintf(stderr, "byte observations (observer=%d): pc=%#x accesses=%u missing=%zu\n",
+                enabled, s.pc, p.accesses, p.left);
+        exit(1);
+    }
+}
+
+static void check_a5_alias(void) {
+    const uint32_t cell = STACK - 8, mirror = cell + 0x1000000u, sp = cell + STACK_BYTES - 4;
+    const struct transfer traffic[] = {{cell, 4, true}, {mirror, 4, false}, {sp, 4, false}};
+    struct probe p = {.traffic = traffic, .transfers = sizeof traffic / sizeof *traffic};
+    struct m68k_state s = probe_start(&p, A5_ALIAS_PC, NULL, 0);
+    s.observe = observe;  // Neither access is a byte read.
+    p.window = cell;
+    put_be(p.stack + STACK_BYTES - 4, 4, RETURN_PC);
+    s.a[0] = mirror;
+    s.a[5] = STACK + 4;
+    s.a[7] = sp;
+    s.d[0] = 0x12345678u;
+    if (m68k_run(&s, RETURN_PC, 1) != M68K_DONE || p.accesses != p.transfers ||
+        s.a[7] != sp + 4 || s.d[1] != 0x12345678u || guest_read(p.stack, STACK, 4) != s.d[1]) {
+        fprintf(stderr, "A5 RAM alias: pc=%#x accesses=%u D1=%#x\n", s.pc, p.accesses, s.d[1]);
+        exit(1);
+    }
+}
+
 static void observation_checks(void) {
+    check_a5_alias();
     check_nested_slots(3);
     check_nested_slots(2);
     check_unmatched_reload();
@@ -571,6 +646,7 @@ static void observation_checks(void) {
         check_wrapped_slots(true, enabled, true);
         check_spill(enabled, 0);
         check_spill(enabled, 1);
+        check_bytes(enabled);
         check_words(enabled, 2, 3, M68K_WORD, M68K_WORD);
         check_words(enabled, 1, 4, M68K_BAD_WORD, M68K_BAD_WORD);
         check_words(enabled, 6, 0, M68K_BAD_WORD, M68K_WORD);
@@ -612,6 +688,14 @@ def native(args, folder, image, inputs, extra_roots, fixture_pcs):
     fixture_pcs['WORD_PC'] = CODE + len(image)
     image.extend(bytes.fromhex('b348 4e75'))
     extra_roots.extend((fixture_pcs['SPILL_PC'], fixture_pcs['WORD_PC']))
+    # Read two profiled bytes, a word, a long and an unprofiled byte.
+    # Write D5.B through A0, then reread that cell through its A2 mirror.
+    fixture_pcs['BYTE_PC'] = CODE + len(image)
+    image.extend(bytes.fromhex('1010 1211 3410 2610 1828 0002 1085 1c12 4e75'))
+    # MOVE.L D0,-12(A5); MOVE.L (A0),D1; RTS. A0 is a physical alias.
+    fixture_pcs['A5_ALIAS_PC'] = CODE + len(image)
+    image.extend(bytes.fromhex('2b40 fff4 2210 4e75'))
+    extra_roots.extend((fixture_pcs['BYTE_PC'], fixture_pcs['A5_ALIAS_PC']))
     # Save A2; replace and restore a byte and a word; pop A2; write again.
     fixture_pcs['WRAPPED_PC'] = CODE + len(image)
     image.extend(bytes.fromhex('2f0a 10bc 00aa 10bc 0044 32bc bbcc 32bc 3344 245f 10bc 0055 4e75'))
@@ -643,6 +727,9 @@ def native(args, folder, image, inputs, extra_roots, fixture_pcs):
         # With --a5-profile the first cell's mirror constrains the selector.
         # Slot +4 is still inside the table even though this bound excludes it.
         command.extend(['--word', f'{STACK + 0x1000000:#x}:2:2', '--word', f'{STACK + 2:#x}:3:1'])
+    if args.byte_profile:
+        # Two adjacent bytes below both word cells and the declared stack.
+        command.extend(['--byte', f'{STACK - 8 + 0x1000000:#x}:255', '--byte', f'{STACK - 7:#x}:0'])
     modes = MODES if args.mode == 'all' else (args.mode,)
     if args.mode != 'unit':
         listing = subprocess.check_output([*command, 'funcs', path], text=True, timeout=60)
@@ -657,6 +744,7 @@ def native(args, folder, image, inputs, extra_roots, fixture_pcs):
             if mode != 'unit':
                 f.write(adapter(mode, source, expected))
             f.write(f'\n#define WORD_PROFILE {int(args.word_profile)}\n')
+            f.write(f'#define BYTE_PROFILE {int(args.byte_profile)}\n')
             for name, pc in fixture_pcs.items():
                 f.write(f'\n#define {name} {pc:#x}u\n')
             f.write(f'\n#define CODE {CODE}u\n#define IMAGE_SIZE {len(image)}u\n#define RETURN_PC {RETURN}u\n'
@@ -736,6 +824,7 @@ def main():
     parser.add_argument('--stack-profile', action='store_true', help='declare the synthetic stack bounds to the tool')
     parser.add_argument('--a5-profile', action='store_true', help='declare the synthetic scratch base, including a deliberately relocated case')
     parser.add_argument('--word-profile', action='store_true', help='check declared word bounds and their 24-bit mirrors')
+    parser.add_argument('--byte-profile', action='store_true', help='check declared byte reads and their 24-bit mirrors')
     parser.add_argument('--all', action='store_true', help='run all operands, not two samples per opcode/width')
     args = parser.parse_args()
     try:
