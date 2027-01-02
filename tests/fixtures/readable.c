@@ -118,6 +118,15 @@ int64_t grows_from_first(int64_t x, int64_t *mem) {
     return v;
 }
 
+// Here, a call does that, and the way out before the loop returns something else.
+//@ i32 grows_by_calls i32 i32*
+int32_t grows_by_calls(int32_t x, int32_t *mem) {
+    int32_t left = (x & 7) - 2, s = 0;
+    if (left <= 0) return left;
+    do { s = weigh(s, mem[left], x); } while (--left);
+    return s;
+}
+
 // Asked to, compilers clear all registers that callers do not expect to keep before a function returns, except for the one with the
 // result. So there is one, although the only caller here does not look at it, and a call has left it there.
 #if defined(__x86_64__) || defined(__aarch64__)
