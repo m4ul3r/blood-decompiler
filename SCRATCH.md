@@ -1669,6 +1669,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   that stay: what a check of the stack protector has spared, and a copy of a register that is still as it was. Whoever looks
   at the copy could have looked at that one, so only the return explains it (`may_set` in `tests/fixtures/i386.c`, which
   `tools/climb.py` checks).
+  Different things on different ways are left over even if nobody calls the function (on ARM64, that was right for all 60
+  functions in nine programs that it decided), but not if they belong together: one is made of another one, of what a test has shown to be equal
+  to it, or several are made of the same number (`is_related`). A variable that grows in a loop with a way out before it looks like that,
+  and on ARM64 each way has a `ret` of its own, so nothing joins the two.
   On ARM64, so does what the first argument makes way for, without a call that needs the register (`Lifted.frees_result`). On 32-bit
   ARM, that says nothing: of 38 functions in DecBench that it would give a result, 32 have none.
   The code can also contradict itself: no function returns a `float` on one path and a `double` on another. Only widths

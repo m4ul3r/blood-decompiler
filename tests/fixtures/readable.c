@@ -98,3 +98,22 @@ int32_t reads_after_a_step(int32_t a, int32_t b) {
     register int32_t s = change(b--);
     return b * 5 < s ? r + b : r - s;
 }
+
+// What a loop goes on with is the result on the way out before it, too. On ARM64, each way has a `ret` of its own, so nothing joins
+// the two in the register for results. The code also needs both for something else.
+//@ i64 grows i64 i64*
+int64_t grows(int64_t x, int64_t *mem) {
+    int64_t v = x + 7;
+    if (v & mem[0] & 1) { mem[1] = v; return v; }
+    for (int32_t i = 0; i < 8; i++) { v += mem[i] & v; mem[i] = v; }
+    return v;
+}
+
+// The same, and after the test the compiler goes on with what it has found to be equal.
+//@ i64 grows_from_first i64 i64*
+int64_t grows_from_first(int64_t x, int64_t *mem) {
+    int64_t v = x + 7;
+    if (v != mem[0]) { mem[1] = v; return v; }
+    for (int32_t i = 0; i < 8; i++) { v += mem[i] & v; mem[i] = v; }
+    return v;
+}
