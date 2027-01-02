@@ -695,6 +695,12 @@ word wrap or an unknown long index, and invalidate every overlapping
 RAM fact, including pointers starting before that span. These bounds
 do not establish actual index values or the size of a declared object.
 
+Account for pending alternatives within the current invocation; a
+suspended caller cannot consume the callee's branch allowance. The
+shared instruction limit and maximum call depth still apply. A read-only
+scan can lose the moving pointer on an unknown exit but must preserve
+an exact cursor while each probe decides the next iteration.
+
 For a decimal formatter the precision cap is local, not an output bound.
 Track the carry byte, point, directional padding loops and counted copy.
 The count passed to a DBF loop entered at its test is the low word of
@@ -703,6 +709,17 @@ copy bound. Under ordered scratch pointers, a single sign contributes to
 the result and the full destination span but not to that copy. A stack
 window between direct frame references is not proof that every path
 stays inside it. Keep this evidence separate from register preservation.
+
+In a signed threshold loop the zero after the positive powers of ten
+does not stop a negative input. Follow only the decoded stride within
+the same mapping. A later read of the signed minimum bounds the stores
+even if the chunk is reloaded each time. It is not an extension of the
+table. Check the whole resulting range of stack cursors, not just one
+possible length or the final copy count.
+
+For directly attributable TST.W reads a zero maximum fixes the whole
+word. Neither lane may overlap a write. This proof sits between coherent
+RAM and explicit byte values. A test of a different width cannot use it.
 
 Only a further pass may consume explicit `--byte` values at directly
 attributable byte tests. Keep sampled bytes separate from all written

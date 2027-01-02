@@ -721,7 +721,68 @@ static void check_copy_window(unsigned places, bool enabled) {
     }
 }
 
+static void check_threshold(bool enabled, uint32_t chunk, unsigned zeros, unsigned flags, bool resume) {
+    // Negative: stop at the first store, before following an unbounded scan.
+    const bool negative = chunk >> 31;
+    const uint32_t stop = negative ? THRESHOLD_PC + 4 : RETURN_PC;
+    const uint32_t slot = STACK + 12, dest = STACK + 20, sp = STACK + STACK_BYTES - 4;
+    struct transfer traffic[9];
+    struct observation events[3];
+    unsigned n = 0;
+    for (unsigned i = 0; i <= zeros; ++i) {
+        if (i) traffic[n++] = (struct transfer){dest + i - 1, 1, true};
+        traffic[n++] = (struct transfer){slot, 4, false};
+        traffic[n++] = (struct transfer){THRESHOLD_TABLE + 4 * i, 4, false};
+        events[i] = (struct observation){n, negative ? M68K_NEGATIVE_CHUNK : M68K_THRESHOLD,
+                                         THRESHOLD_CMP, THRESHOLD_TABLE, chunk, 2};
+    }
+    if (!negative) traffic[n++] = (struct transfer){sp, 4, false};
+    struct probe p = {.traffic = traffic, .transfers = n};
+    struct m68k_state s = probe_start(&p, THRESHOLD_PC, events, enabled && !resume ? zeros + 1 : 0);
+    put_be(p.stack + (slot - STACK), 4, resume ? 0 : chunk);
+    put_be(p.stack + STACK_BYTES - 4, 4, RETURN_PC);
+    s.a[6] = slot + 12;
+    s.a[1] = dest;
+    s.d[4] = ~chunk;
+    s.sr = 0x271f;
+    if (resume) {
+        // Attach only after the first comparison. Change the frame slot
+        // while stopped: subsequent events must use the fresh MOVE.L.
+        if (m68k_run(&s, THRESHOLD_PC + 4, 4) != M68K_DONE || p.accesses != 2 || s.d[4]) {
+            fprintf(stderr, "threshold pause: pc=%#x accesses=%u\n", s.pc, p.accesses);
+            exit(1);
+        }
+        put_be(p.stack + (slot - STACK), 4, chunk);
+        p.next = events + 1;
+        p.left = zeros;
+        s.observe = observe;
+    }
+    if (m68k_run(&s, stop, 16) != M68K_DONE || s.pc != stop || p.left || p.accesses != n ||
+        s.d[4] != chunk || s.d[1] != zeros || s.a[1] != dest + zeros || s.a[7] != sp + (negative ? 0 : 4) ||
+        s.sr != (0x2700u | flags) || s.undefined_ccr ||
+        (zeros && guest_read(p.stack, dest, zeros) != (zeros == 1 ? 0x30u : 0x3030u))) {
+        fprintf(stderr, "threshold (chunk=%#x observer=%d): pc=%#x accesses=%u missing=%zu sr=%#x\n",
+                chunk, enabled, s.pc, p.accesses, p.left, s.sr);
+        exit(1);
+    }
+}
+
+static void check_threshold_bypass(void) {
+    // Enter the BLT with inherited flags and no preceding comparison.
+    struct probe p = {0};
+    struct m68k_state s = probe_start(&p, THRESHOLD_BLT, NULL, 0);
+    s.observe = observe;
+    s.sr = M68K_Z;
+    put_be(p.stack + STACK_BYTES - 4, 4, RETURN_PC);
+    if (m68k_run(&s, RETURN_PC, 2) != M68K_DONE || p.accesses != 1 || s.sr != M68K_Z) {
+        fprintf(stderr, "threshold bypass: pc=%#x accesses=%u sr=%#x\n", s.pc, p.accesses, s.sr);
+        exit(1);
+    }
+}
+
 static void observation_checks(void) {
+    check_threshold_bypass();
+    check_threshold(true, 7, 1, 0, true);
     check_poll(POLL_BEQ_PC, false);
     check_poll(POLL_BEQ_PC, true);
     check_poll(POLL_BNE_PC, false);
@@ -732,6 +793,9 @@ static void observation_checks(void) {
     check_unmatched_reload();
     check_wrapped_slots(true, true, false);
     for (int enabled = 0; enabled <= 1; ++enabled) {
+        check_threshold(enabled, 7, 1, 0, false);
+        check_threshold(enabled, 0, 2, M68K_Z, false);
+        check_threshold(enabled, 0x80000000u, 0, M68K_V, false);
         check_copy_window(2, enabled);
         check_copy_window(3, enabled);
         check_wrapped_slots(false, enabled, true);
@@ -819,6 +883,21 @@ def native(args, folder, image, inputs, extra_roots, fixture_pcs):
     image.extend(bytes.fromhex('4eba 0016 2004 d0ae fff8 4fef 000c 4cee 0830 ffe0 4e5e 4e75'))
     fixture_pcs['COPY_HELPER'] = CODE + len(image)
     image.extend(bytes.fromhex('226f 0004 206f 0008 222f 000c 2009 6002 12d8 51c9 fffc 4e75'))
+    # D1 counts leading zeros written via A1. Compare -12(A6) in D4
+    # against the indexed table [10, 1, 0]. A second loop admits direct
+    # entry to BLT via BEQ, so that branch is separately dispatchable.
+    threshold = fixture_pcs['THRESHOLD_PC'] = CODE + len(image)
+    extra_roots.append(threshold)
+    prefix = bytes.fromhex('7200 6006 12fc 0030 5281 2641 280b e584 2644 41fa 000e 282e fff4')
+    fixture_pcs['THRESHOLD_CMP'] = threshold + len(prefix)
+    loop = prefix + bytes.fromhex('b8b0 b800 6de4 4e75')
+    fixture_pcs['THRESHOLD_TABLE'] = threshold + len(loop)
+    scan = loop + struct.pack('>III', 10, 1, 0)
+    image.extend(scan)
+    bypass = CODE + len(image)
+    extra_roots.append(bypass)
+    fixture_pcs['THRESHOLD_BLT'] = bypass + 2 + len(loop) - 4
+    image.extend(bytes.fromhex('671e') + scan)
     for code, sr, result, vector in PROBES:
         pc = CODE + len(image)
         extra_roots.append(pc)

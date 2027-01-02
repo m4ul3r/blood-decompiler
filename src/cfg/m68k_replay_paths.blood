@@ -9,6 +9,7 @@ pub struct M68kByteUse { pub pc: u64, pub address: u64, pub value: u8 }
 priv fn m68k_meet_return(mut f: M68kReplayPath, other: M68kReplayPath) -> bool {
     if f.pc != other.pc || f.regs[15] != other.regs[15] || f.saves != other.saves { return false }
     f.defined = f.defined && other.defined
+    f.arguments_clobbered = f.arguments_clobbered || other.arguments_clobbered
     for n in 0..15 {
         if f.regs[n] != other.regs[n] { f.regs[n] = M68kValue {} }
     }
@@ -35,15 +36,10 @@ priv fn m68k_replay_same_stack(a: M68kReplayMemory, b: M68kReplayMemory) -> bool
     true
 }
 
-/// Let an earlier arm catch up before interpreting a shared suffix.
-/// Only consider alternatives from this invocation above its queue
-/// floor. An unjoined selector leaf can still have deeper paths open.
+/// Merge arrivals before switching to an earlier arm. In particular a
+/// search may exit to the same instruction on every pass. Leaving one
+/// waiting state per index can overflow the queue before any exit runs.
 priv fn m68k_replay_frontier(mut f: M68kReplayPath, mut pending: Vec<M68kReplayPath>, floor: u64) {
-    let join = f.pc
-    for k in floor..pending.len() {
-        if pending[k].calls.len() == f.calls.len() && pending[k].pc < f.pc { std.mem.swap(mut f, mut pending[k]) }
-    }
-    if join != f.pc { return }
     let k = pending.len()
     while k > floor {
         k -= 1
@@ -53,18 +49,33 @@ priv fn m68k_replay_frontier(mut f: M68kReplayPath, mut pending: Vec<M68kReplayP
         let .Some(last) = pending.try_pop() else { return }
         if k < pending.len() { pending[k] = move last }
     }
+    for j in floor..pending.len() {
+        if pending[j].calls.len() == f.calls.len() && pending[j].pc < f.pc { std.mem.swap(mut f, mut pending[j]) }
+    }
 }
 
-/// Only use declarations at directly attributable byte tests. The independently
-/// decoded address and width are part of the condition. Word reads cannot
-/// supply byte tests, and a write to a sampled byte defeats the certificate.
-priv fn m68k_replay_byte(mut p: M68kReplayPass, im: raw.Image, i: m68k.Insn, at: M68kValue,
-                          value: M68kValue) -> M68kValue {
-    if i.op != .Tst || i.size != 1 || at.hint || at.origin != .Number ||
+/// Only use declarations at directly attributable tests of the specified
+/// width. A zero maximum is the sole word contract with a unique value.
+priv fn m68k_replay_sample(mut p: M68kReplayPass, im: raw.Image, w: M68kWalk, i: m68k.Insn, at: M68kValue,
+                            value: M68kValue) -> M68kValue {
+    if at.hint || at.origin != .Number ||
         !(i.first is .Disp { base: .Address(5), .. } | .Indirect(5) | .Absolute { .. }) { return value }
     let .Some(base) = p.report.base else { return value }
     let address = at.delta.to_u32().to_u64() & 0xff_ffff
-    if (address + 0x8000).wrapping_sub(base) & 0xff_ffff >= 0x10000 { return value }
+    if ((address + 0x8000).wrapping_sub(base) & 0xff_ffff) + i.size.to_u64() > 0x10000 { return value }
+    if i.size == 2 {
+        if !p.words || address & 1 != 0 || w.steps.get_cloned(i.addr + i.len) is .Some(step) && step.jump == .Some(i.addr) {
+            return value
+        }
+        let .Some(b) = im.word_bound(address) else { return value }
+        if b.maximum != 0 { return value }
+        let sample = M68kWordUse { pc: i.addr, address, maximum: b.maximum, stride: b.stride }
+        if !p.report.word_reads.contains(sample) {
+            if p.report.word_reads.len() == 32 { return value }
+            p.report.word_reads.push(sample)
+        }
+        return m68k_replay_bits(0, 2)
+    }
     if p.bytes && im.byte_value(address) is .Some(b) {
         let sample = M68kByteUse { pc: i.addr, address, value: b.value }
         if !p.report.reads.contains(sample) {
@@ -77,6 +88,13 @@ priv fn m68k_replay_byte(mut p: M68kReplayPass, im: raw.Image, i: m68k.Insn, at:
     value
 }
 
+/// Nested calls finish before their caller's next alternative. Charge
+/// only the outstanding paths in this invocation. Depth and the shared
+/// instruction budget still bound total memory and work.
+priv fn m68k_can_fork(p: M68kReplayPass, count: u64) -> bool {
+    p.pending.len() - p.floor + count <= 32
+}
+
 /// A small mask can feed a scaled address. Enumerate every submask, not
 /// only the endpoints. Unknown higher lanes remain unknown, including after
 /// a word operation. Each successor has its own logical condition codes.
@@ -87,7 +105,7 @@ priv fn m68k_mask_paths(mut p: M68kReplayPass, mut f: M68kReplayPath, i: m68k.In
     let mask = bits.to_u32()
     if mask == 0 || mask.popcount() > 3 || m68k_replay_number(f.regs[reg], i.size).is_some() { return false }
     let count = 1u64 << mask.popcount().to_u64()
-    if p.pending.len() + count > 32 { return false }
+    if !m68k_can_fork(p, count - 1) { return false }
     let old = f.regs[reg]
     let choice = mask
     while choice != 0 {
@@ -111,7 +129,7 @@ priv fn m68k_replay_table(mut p: M68kReplayPass, mut f: M68kReplayPath, w: M68kW
     let .Some(tables) = w.tables.get_view(pc) else { return false }
     if tables.is_empty() || tables.any({ t => !t.complete || t.state_word.is_some() }) { return false }
     let .Some(targets) = w.candidates.get_view(pc) else { return false }
-    if targets.is_empty() || p.pending.len() + targets.len() > 33 { return false }
+    if targets.is_empty() || !m68k_can_fork(p, targets.len() - 1) { return false }
     for k in 1..targets.len() {
         let other = f.clone()
         other.pc = targets[k]
@@ -121,12 +139,23 @@ priv fn m68k_replay_table(mut p: M68kReplayPass, mut f: M68kReplayPath, w: M68kW
     true
 }
 
-priv fn m68k_ram_certificate(mut r: M68kReplay, bytes: bool) -> bool {
-    if r.writes.is_empty() || bytes != !r.reads.is_empty() { return false }
-    m68k_merge_fixed(mut r.writes)
+/// Check the sampled lanes even if the sample excluded the goal. A
+/// contradictory profile cannot establish which path was excluded.
+priv fn m68k_samples_intact(r: M68kReplay) -> bool {
     for sample in r.reads {
         for (lo, hi) in r.writes { if lo <= sample.address && sample.address < hi { return false } }
     }
+    for sample in r.word_reads {
+        for (lo, hi) in r.writes { if lo < sample.address + 2 && sample.address < hi { return false } }
+    }
+    true
+}
+
+priv fn m68k_ram_certificate(mut r: M68kReplay, words: bool, bytes: bool) -> bool {
+    if r.writes.is_empty() || bytes != !r.reads.is_empty() { return false }
+    if !bytes && words != !r.word_reads.is_empty() { return false }
+    m68k_merge_fixed(mut r.writes)
+    r.word_reads.sort_by { a, b => if a.pc == b.pc { a.address.cmp(b.address) } else { a.pc.cmp(b.pc) } }
     r.reads.sort_by { a, b => if a.pc == b.pc { a.address.cmp(b.address) } else { a.pc.cmp(b.pc) } }
     true
 }

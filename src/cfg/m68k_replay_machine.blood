@@ -20,6 +20,9 @@ priv struct M68kReplayPath {
     before: [M68kValue; 16] = [M68kValue {}; 16]
     flags: M68kReplayFlags = M68kReplayFlags {}
     memory: M68kReplayMemory = M68kReplayMemory {}
+    /// Only stack-only replay can continue past an arbitrary caller store.
+    /// Those paths stay separate; RAM replay stops before a possible join.
+    arguments_clobbered: bool = false
     ram: M68kReplayRam = M68kReplayRam {}
     calls: Vec<M68kActivation> = []
     /// LINK and long address-register pushes in descending allocation order.
@@ -70,6 +73,9 @@ priv fn m68k_replay_output(mut spans: Vec<(u64, u64)>, first: u64, last: u64) ->
 /// we need a footprint for every store and must protect every return PC.
 priv fn m68k_replay_write(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image,
                            at: M68kValue, size: u8, value: M68kValue) -> bool {
+    if !at.hint && at.origin is .StackWindow(_) {
+        return m68k_stack_cover(mut p, mut f, im, at, size.to_u64())
+    }
     if at.hint || at.origin != .Input(15) {
         if p.report.base is .Some(base) && !at.hint && at.origin is .Window(high) {
             if m68k_ram_forget(mut p, mut f, im, base, at.delta.to_u32().to_u64(), high.to_u64() + size.to_u64()) { return true }
@@ -82,8 +88,18 @@ priv fn m68k_replay_write(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.
             p.reason = "cannot exclude or bound RAM write at 0x${elf.hex(addr)}"
             return false
         }
-        if !f.calls.is_empty() { p.reason = "store outside the proven stack"; return false }
-        if p.report.base.is_some() { p.reason = "unknown caller write in RAM replay"; return false }
+        if !f.calls.is_empty() || p.report.base.is_some() {
+            if !at.hint && at.origin is .Argument(by) {
+                p.reason = "$size-byte store through argument at entry SP+$by"
+                if at.delta != 0 { p.reason.push(" (pointer offset ${at.delta})") }
+                p.reason.push("; need a bounded output disjoint from saved registers and return PCs")
+            } else if !at.hint && at.origin is .Scan(pc) {
+                p.reason = "$size-byte store through scan at 0x${elf.hex(pc.to_u64())}; no proven zero record at stride ${at.delta}"
+            } else if !f.calls.is_empty() { p.reason = "store outside the proven stack" }
+            else { p.reason = "unknown caller write in RAM replay" }
+            return false
+        }
+        f.arguments_clobbered = true
         f.memory = M68kReplayMemory {}
         return true
     }
@@ -169,6 +185,12 @@ priv fn M68kReplayPath.finish_access(mut f: M68kReplayPath, mut p: M68kReplayPas
 }
 
 priv fn m68k_replay_operand(f: M68kReplayPath, im: raw.Image, at: M68kValue, size: u8) -> M68kValue {
+    // Describe an intact incoming longword, not its contents or a range.
+    // Skip the entry return PC. Nested arguments below entry SP must still
+    // come from actual stores, and PC validation uses the exact load only.
+    if size == 4 && !at.hint && at.origin == .Input(15) && at.delta >= 4 && at.delta & 1 == 0 && !f.arguments_clobbered {
+        return M68kValue { origin: .Argument(at.delta) }
+    }
     if at.origin == .Number && !at.hint && !f.ram.cells.is_empty() {
         let v = m68k_ram_load(f.ram, at.delta.to_u32().to_u64(), size)
         if v.origin != .Unknown { return v }
@@ -280,7 +302,9 @@ priv fn m68k_replay_insn(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.I
     let .Some(at) = f.address(mut p, op, i.size) else { return false }
     let dst = if i.op is .Move | .Movea && m68k_proof_reg(op).is_none() { M68kValue {} }
         else { f.value(im, op, at, i.size) }
-    if p.report.base.is_some() && i.op == .Tst && i.size == 1 { dst = m68k_replay_byte(mut p, im, i, at, dst) }
+    if p.report.base.is_some() && i.op == .Tst && (i.size == 1 || i.size == 2 && p.words) {
+        dst = m68k_replay_sample(mut p, im, w, i, at, dst)
+    }
     let value = match i.op {
         .Move | .Moveq => m68k_replay_move(src, dst, i.size, mut f.flags)
         .Movea => m68k_replay_extended(src, i.size)
@@ -289,6 +313,9 @@ priv fn m68k_replay_insn(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.I
             let sub = i.op is .Suba | .Subq
             if !sub && i.size == 2 && !src.hint && src.origin is .WordSpan(high) {
                 m68k_index_window(dst, high, 0)
+            } else if !sub && amount.origin is .Window(high) && !amount.hint &&
+                m68k_stack_window(dst, amount.delta.to_i64(), high.to_u64()) is .Some(after) {
+                after
             } else if amount.origin == .Number { m68k_replay_plus(dst, if sub { -amount.delta.to_i64() } else { amount.delta.to_i64() }) }
             else if !sub && dst.origin == .Number { m68k_replay_plus(amount, dst.delta.to_i64()) }
             else { M68kValue {} }
@@ -313,7 +340,15 @@ priv fn m68k_replay_insn(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.I
                 if depth != 0 { f.calls[depth - 1].bounded_index = true }
             }
             if !f.assign(mut p, reg, value) { return false }
-        } else if !m68k_replay_write(mut p, mut f, im, at, i.size, value) { return false }
+        } else if !m68k_replay_write(mut p, mut f, im, at, i.size, value) {
+            if at.origin == .Unknown && op is .Index { reg, long, .. } &&
+                m68k_replay_number(f.regs[reg], if long { 4 } else { 2 }).is_none() {
+                let name = if reg < 8 { "d$reg" } else { "a${reg - 8}" }
+                let width = if long { "l" } else { "w" }
+                p.reason = "cannot bound ${i.size}-byte store indexed by ${name}.$width"
+            }
+            return false
+        }
         if op == .Predec(7) && i.op == .Move && i.size == 4 && i.first is .Address(_) {
             f.saves.push((at.delta, at.delta + 4))
         }

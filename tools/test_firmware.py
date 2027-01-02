@@ -154,6 +154,32 @@ class Coverage(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(stop, None)
 
+    def test_excluded_byte_path_reports_the_unsampled_blocker_but_never_scores_it(self):
+        rom = image('4a15 6604 6106 4e92 4e75 4e71 4250 4e75')
+        stop = dict(pc='0x6', reason='no witnessed caller path', calls=[])
+        other = dict(pc='0xc', reason='unknown store', calls=['0x4'])
+        guard = dict(crossings=[dict(call='0x4', callee='0xc', register='a2')],
+                     replay_stop=stop, without_bytes=other)
+        stack = (0x100, 0x200)
+        values = fw.byte_values(['128:1'], rom, stack, None)
+
+        def check(frame, samples=values):
+            rows = [row(0, text='tst.b (a5)', entry=True), row(2, 'branch', 'bne.b $8', target=8),
+                    row(4, 'call', 'bsr.b $c', target=12),
+                    dict(row(6, 'call', 'jsr (a2)'), candidates=['0x8'], frame_guard=frame),
+                    row(8, 'return', 'rts', entry=True), row(12, text='clr.w (a0)', entry=True), row(14, 'return', 'rts')]
+            return fw.parse(map(json.dumps, rows), rom, stack, 128, None, samples)
+
+        result = fw.measure(rom, check(guard), None, None, stack, 128, None, values)
+        self.assertEqual(result['indirect'][0]['frame_guard'], guard)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_bytes'], 0)
+        for bad in [dict(guard, replay_stop=other), dict(guard, without_bytes=dict(other, calls=['0xc'])),
+                    dict(guard, without_bytes=stop), dict(guard, replay_stop=dict(stop, pc='0x4'))]:
+            with self.assertRaises(ValueError):
+                check(bad)
+        with self.assertRaises(ValueError):
+            check(guard, None)
+
     def test_frame_guard_cycles_need_local_definitions_at_every_member(self):
         # lea $12(pc),a2; lea $14(pc),a3; loop: jsr (a2); jsr (a3); bne.s loop; jsr (a2); rts; rts; rts
         rom = image('45fa 0010 47fa 000e 4e92 4e93 66fa 4e92 4e75 4e75 4e75')
@@ -424,6 +450,41 @@ class Coverage(unittest.TestCase):
                 row(8, 'branch', 'bne.b $2', target=2), row(10, 'return', 'rts'), row(12, 'return', 'rts', entry=True)]
         with self.assertRaisesRegex(ValueError, 'cyclic stack replay'):
             fw.parse(map(json.dumps, rows), rom, (0x100, 0x104))
+
+    def test_replay_word_tests_keep_their_width_disjoint_bytes_and_grade(self):
+        rom = image('4a6d 0008 4a15 6104 4e92 4e75 4e75')
+        stack = (0x100, 0x110)
+        words = fw.word_bounds(['0x1000088:0:2'], rom, stack)
+        values = fw.byte_values(['0x80:1'], rom, stack, words)
+        read = dict(pc='0x0', address='0x88', maximum=0, stride=2)
+        proof = dict(entry='0x0', steps=8, depth=4, base='0x80', visits=1, reads=[], word_reads=[read],
+                     writes=[dict(address='0x90', size=1)], crossings=[dict(call='0x6', callee='0xc', depth=4, outputs=[])])
+
+        def check(r=proof, grade='word_resolved', bounds=words, code=rom):
+            rows = [row(0, text='tst.w 8(a5)', size=4, entry=True), row(4, text='tst.b (a5)'),
+                    row(6, 'call', 'bsr.b $c', target=12),
+                    dict(row(8, 'call', 'jsr (a2)'), candidates=['0xa'], ram_replay=r, **{grade: True}),
+                    row(10, 'return', 'rts', entry=True), row(12, 'return', 'rts', entry=True)]
+            return fw.parse(map(json.dumps, rows), code, stack, 128, bounds, values)
+
+        result = fw.measure(rom, check(), None, None, stack, 128, words, values)
+        self.assertEqual(result['indirect'][0]['ram_replay'], proof)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_profile'], 0)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_words'], 1)
+        both = dict(proof, reads=[dict(pc='0x4', address='0x80', value=1)])
+        sites = check(both, 'byte_resolved')
+        scores = fw.measure(rom, sites, None, None, stack, 128, words, values)['totals']
+        self.assertEqual(scores['resolved_indirect_calls_under_words'], 0)
+        self.assertEqual(scores['resolved_indirect_calls_under_bytes'], 1)
+        with self.assertRaises(ValueError):
+            fw.measure(rom, sites, None, None, stack, 128, None, values)
+        for bad in [dict(grade='ram_resolved'), dict(r=both), dict(bounds=None),
+                    dict(code=image('4a2d 0008 4a15 6104 4e92 4e75 4e75')),
+                    dict(r=dict(proof, word_reads=[dict(read, maximum=2)]),
+                         bounds=fw.word_bounds(['0x88:2:2'], rom, stack)),
+                    *(dict(r=dict(proof, writes=[dict(address=hex(a), size=1)])) for a in (0x88, 0x89))]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(**bad)
 
     def test_ram_replay_checks_circular_window_samples_and_original_instruction(self):
         # Caller tests d16(A5); its callee tests (A5), abs.W and abs.L.

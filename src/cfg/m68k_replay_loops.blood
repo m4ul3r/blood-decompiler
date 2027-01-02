@@ -4,9 +4,26 @@
 /// may only lose facts. This analysis does not establish termination.
 namespace cfg
 
-/// Do not widen counted copies or indexed stores. A conditional back
-/// edge is eligible around a register shift or arithmetic calls with
-/// checked summaries. Every iteration must restore the head's stack.
+/// Registers contributing to a test's memory address, not its compared
+/// value. CMPI and BTST read their second operand without storing to it.
+/// For CMPM the first postincrement already identifies a moving address.
+priv fn m68k_scan_regs(i: m68k.Insn) -> Option<u16> {
+    let ea = match i.op {
+        .Tst | .Cmp | .Cmpa | .Cmpm => i.first
+        .Cmpi | .Btst => i.second
+        _ => return .None
+    }
+    .Some(match ea {
+        .Indirect(n) | .Postinc(n) | .Predec(n) | .Disp { base: .Address(n), .. } => 0x100u16 << n.to_u16()
+        .Index { base: .Address(n), reg, .. } => (0x100u16 << n.to_u16()) | (1u16 << reg.to_u16())
+        .Index { reg, .. } => 1u16 << reg.to_u16()
+        _ => 0
+    })
+}
+
+/// Do not widen counted copies or indexed stores. In the caller a scan
+/// may change the registers feeding a read, never memory. A stationary
+/// TST/Bcc pair still needs the separate status-cell proof.
 priv fn m68k_replay_loop_shape(im: raw.Image, w: M68kWalk, head: u64, end: m68k.Insn, outer: bool) -> Option<u64> {
     let back = end.addr
     if back <= head || back - head > 256 { return .None }
@@ -15,6 +32,9 @@ priv fn m68k_replay_loop_shape(im: raw.Image, w: M68kWalk, head: u64, end: m68k.
     let called = false
     let shifted = false
     let early_exit = false
+    let probes: u16 = 0
+    let changes: u16 = 0
+    let needs_scan = false
     while pc < back {
         let i = m68k_stream_next(im, w, mut pc)?
         if i.op is .Bcc(_) | .Bra {
@@ -29,19 +49,31 @@ priv fn m68k_replay_loop_shape(im: raw.Image, w: M68kWalk, head: u64, end: m68k.
             if outer || i.target().is_none() || end.op == .Bra { return .None }
             called = true
         } else {
+            let kills = i.address_kills()
+            if i.flow() != .Next || kills & M68K_A5_BIT != 0 || i.op is .Pea | .Movem | .Link | .Unlk | .Exg ||
+                i.second == .Address(7) { return .None }
             if outer {
                 let dest = if i.second == .None { i.first } else { i.second }
-                if !(dest is .Data(_) | .Address(_)) || i.first is .Predec(_) | .Postinc(_) { return .None }
+                let plain = dest is .Data(_) | .Address(_) && !(i.first is .Predec(_) | .Postinc(_))
+                changes |= (kills & 0x7f).to_u16() << 8
+                if m68k_scan_regs(i) is .Some(regs) {
+                    if i.first is .Predec(7) | .Postinc(7) || i.second is .Predec(7) | .Postinc(7) { return .None }
+                    probes |= regs
+                    if !plain { needs_scan = true }
+                    continue
+                }
+                if !plain { return .None }
+                if dest is .Data(n) { changes |= 1u16 << n.to_u16() }
             }
             if i.op is .Asl | .Asr | .Lsl | .Lsr && i.second is .Data(_) { shifted = true }
-            if i.flow() != .Next || i.address_kills() & M68K_A5_BIT != 0 || i.op is .Pea | .Movem | .Link | .Unlk | .Exg ||
-                i.second == .Address(7) || i.first is .Predec(_) | .Postinc(7) ||
+            if i.first is .Predec(_) | .Postinc(7) ||
                 i.second is .Postinc(_) | .Index { .. } || i.second is .Predec(n) && n != 7 ||
                 i.second == .None && i.first is .Postinc(_) { return .None }
             if i.second == .None && i.first is .Index { .. } && i.op != .Tst { return .None }
         }
     }
-    if pc != back || end.op != .Bra && !called && !shifted && !early_exit { return .None }
+    let scan = probes & changes != 0
+    if pc != back || !scan && (needs_scan || end.op != .Bra && !called && !shifted && !early_exit) { return .None }
     exit
 }
 
@@ -67,6 +99,8 @@ priv fn m68k_close_replay_loop(mut p: M68kReplayPass, mut f: M68kReplayPath, im:
     let done: Option<M68kReplayPath> = if end.op == .Bra { .None } else { .Some(f.clone()) }
     f.pc = head
     let paths: Vec<M68kReplayPath> = []
+    let exact = f.calls.is_empty() && end.op == .Bra
+    let probed = false
     for _ in 0..16u64 {
         let changed = false
         paths.push(f.clone())
@@ -84,6 +118,15 @@ priv fn m68k_close_replay_loop(mut p: M68kReplayPass, mut f: M68kReplayPath, im:
                 if pc < head || pc > back || p.report.steps >= limit { return false }
                 p.report.steps += 1
                 if pc == back {
+                    // A fully decided pass over known cells has no alternate
+                    // exit. Follow it exactly under the instruction budget.
+                    // At the first fork keep both arms and meet all later
+                    // back edges, including the cursor, index and CCR.
+                    if exact && probed {
+                        state.pc = head
+                        probed = false
+                        continue
+                    }
                     let take = m68k_replay_branch(mut state, end)
                     if take != .Some(false) {
                         state.pc = head
@@ -99,6 +142,7 @@ priv fn m68k_close_replay_loop(mut p: M68kReplayPass, mut f: M68kReplayPath, im:
                     let .Some(to) = i.target() else { return false }
                     let take = m68k_replay_branch(mut state, i)
                     if take.is_none() {
+                        exact = false
                         if paths.len() >= 16 { return false }
                         let other = state.clone()
                         other.pc = to
@@ -113,6 +157,7 @@ priv fn m68k_close_replay_loop(mut p: M68kReplayPass, mut f: M68kReplayPath, im:
                         m68k_replay_summary(mut p, mut state, im, w, saves, to, r, pc + i.len) != .Some(true) ||
                         state.regs[13] != f.regs[13] { return false }
                 } else {
+                    if exact && (m68k_scan_regs(i) ?? 0) != 0 { probed = true }
                     if !m68k_replay_insn(mut p, mut state, im, w, i) { return false }
                     state.pc = pc + i.len
                 }

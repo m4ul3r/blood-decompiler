@@ -109,6 +109,12 @@ carry byte, the point and the final byte. `next_wide_slot` is a neighboring
 direct reference, not proof of the caller's buffer size. These bounds do
 not by themselves prove that normalization fits or resolve a call.
 
+`fixed_decimal.thresholds` lists signed comparisons used to pad a digit
+chunk. The terminating zero only bounds nonnegative chunks. If a later
+mapped read reaches `INT32_MIN`, `signed_max_bytes` gives a separate
+bound for all signed values. That read can be outside the decimal table,
+even in code. A null bound means the analysis found no such stop.
+
 If the board's stack allocation is known, pass `--stack LOW:HIGH` to bloodcomp or
 `tools/firmware.py`. This declares that **all live stack bytes** lie in that interval,
 including LOW but excluding HIGH. The endpoints must be even, the interval at least
@@ -127,6 +133,12 @@ use SP just before the earlier call as zero. The proof applies only at
 the listed site. It is not a calling convention or a whole-stack bound.
 If replay stops, `frame_guard.replay_stop` identifies the instruction,
 active call chain and reason. A stopped proof is not a witnessed overwrite.
+An offset such as `entry SP+4` names the slot supplying a pointer, not
+the pointed-to object. If `--byte` excludes the goal, `without_bytes`
+retains the earlier blocker on the path without those assumptions.
+For a moving zero-byte search, replay can use a previously established
+terminator at the correct record stride. It covers every possible earlier
+match. Otherwise a later store can report the scan PC and missing bound.
 `profile_return` rows in `stack` show which invocations gained a return
 effect under the declared profile. Their `depth`, like `normal_return.depth`,
 starts **after** the return PC is pushed. Proving a call's target does not
@@ -174,6 +186,10 @@ Repeat for separate words. Use even guest addresses, `MAX` at most 32767
 and divisible by `STRIDE` (1 or 2). Mirrored duplicates and aliases of ROM
 or the declared stack are rejected. These are assumptions about each
 16-bit read, **not** values inferred from initialization.
+RAM replay can use a zero maximum at a matching `TST.W` through A5
+or an absolute address. `word_reads` records those checks. Both physical
+bytes must stay disjoint from the writes, including through mirrors.
+Word-only replays count at the `--word` tier, not at the A5 tier.
 
 An indexed call needs bounds covering every selector source under `--a5`.
 For a counted loop the analysis must still check the induction, each
@@ -227,6 +243,9 @@ A selector read can produce both a selector event and a word event:
 an in-table offset can still violate a narrower declared input bound.
 `M68K_BYTE` and `M68K_BAD_BYTE` compare a sampled byte with its declared
 value. They retain the logical address, even on a physical mirror.
+`M68K_THRESHOLD` and `M68K_NEGATIVE_CHUNK` report the table base,
+raw chunk bits and nonnegative padding limit at the comparison. A negative
+chunk defeats that particular limit; it does not prove an overrun.
 At a recognized decimal copy, `M68K_COPY_WINDOW` or `M68K_BAD_COPY_WINDOW`
 reports the computed source, full count before word truncation, and scratch
 capacity. This does not check destination storage or change the copy.
