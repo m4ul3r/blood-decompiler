@@ -98,3 +98,60 @@ int32_t reads_after_a_step(int32_t a, int32_t b) {
     register int32_t s = change(b--);
     return b * 5 < s ? r + b : r - s;
 }
+
+// What a loop goes on with is the result on the way out before it, too. On ARM64, each way has a `ret` of its own, so nothing joins
+// the two in the register for results. The code also needs both for something else.
+//@ i64 grows i64 i64*
+int64_t grows(int64_t x, int64_t *mem) {
+    int64_t v = x + 7;
+    if (v & mem[0] & 1) { mem[1] = v; return v; }
+    for (int32_t i = 0; i < 8; i++) { v += mem[i] & v; mem[i] = v; }
+    return v;
+}
+
+// The same, and after the test the compiler goes on with what it has found to be equal.
+//@ i64 grows_from_first i64 i64*
+int64_t grows_from_first(int64_t x, int64_t *mem) {
+    int64_t v = x + 7;
+    if (v != mem[0]) { mem[1] = v; return v; }
+    for (int32_t i = 0; i < 8; i++) { v += mem[i] & v; mem[i] = v; }
+    return v;
+}
+
+// Here, a call does that, and the way out before the loop returns something else.
+//@ i32 grows_by_calls i32 i32*
+int32_t grows_by_calls(int32_t x, int32_t *mem) {
+    int32_t left = (x & 7) - 2, s = 0;
+    if (left <= 0) return left;
+    do { s = weigh(s, mem[left], x); } while (--left);
+    return s;
+}
+
+// Asked to, compilers clear all registers that callers do not expect to keep before a function returns, except for the one with the
+// result. So there is one, although the only caller here does not look at it, and a call has left it there.
+#if defined(__x86_64__) || defined(__aarch64__)
+#define CLEARS __attribute__((noinline, zero_call_used_regs("all")))
+#else
+#define CLEARS __attribute__((noinline))
+#endif
+
+//@ i32 clears_the_rest i32 i32*
+CLEARS int32_t clears_the_rest(int32_t x, int32_t *mem) {
+    int32_t r = change(x);
+    mem[1] = 7;
+    return r;
+}
+
+// A zero can be the result. Then the code puts it there before the others are cleared, and not together with them.
+//@ i32 clears_all_but_a_zero i32 i32*
+CLEARS int32_t clears_all_but_a_zero(int32_t x, int32_t *mem) {
+    if (x > 5) mem[1] = x; else mem[2] = change(x);
+    return 0;
+}
+
+//@ void ignores_what_is_left i32 i32*
+void ignores_what_is_left(int32_t x, int32_t *mem) {
+    clears_the_rest(x, mem);
+    clears_all_but_a_zero(x, mem + 4);
+    mem[2] = 9;
+}

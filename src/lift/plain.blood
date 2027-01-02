@@ -7,7 +7,9 @@ namespace lift
 /// Whether `raw`, which has all of the stack as memory, uses a parameter straight from the register that it comes in.
 /// Without optimization, the first thing to happen to a parameter is that it goes on the stack.
 priv fn uses_parameters(c: abi.Convention, raw: ir.Func) -> bool {
-    let live = raw.live()
+    // At the end, the register for the second word of a result can have anything in it. Clang moves narrow parameters through it, which
+    // keeps the rest of what it had.
+    let live = raw.needed(true, true, false)
     let used: Vec<u32> = []
     for i in 0..raw.nodes.len() {
         if !live[i] || raw.resolve(i.to_u32()) != i.to_u32() { continue }
@@ -32,27 +34,93 @@ priv fn uses_parameters(c: abi.Convention, raw: ir.Func) -> bool {
     false
 }
 
-/// Whether `raw` loads something from its own stack that it has just read from or written to the same place, and so still
-/// has in a register. Anywhere else, the program itself can ask for that: a device has something new each time.
-priv fn reloads(raw: ir.Func) -> bool {
-    // Everything goes through memory on its way to and from the x87 unit.
-    for n in raw.nodes { if n.bits == 80 { return false } }
-    loads_again(raw, raw.live())
+/// Where code without optimization puts a parameter at first, and how many bits of it. That is as much as the source declares, whatever
+/// the function reads of it later.
+@derive(Copy)
+priv struct FirstHome { register: u64, bits: u8, at: i64 }
+
+/// The homes in `raw`, which has all of the stack as memory. `pushes` are the places that a push has filled: that also makes room.
+priv fn parameter_homes(c: abi.Convention, raw: ir.Func, pushes: Set<i64>) -> Vec<FirstHome> {
+    let out: Vec<FirstHome> = []
+    // Where the upper halves of the registers for numbers go.
+    let upper: Map<u64, i64> = Map.new()
+    let start = if raw.blocks[0].stmts.is_empty() && raw.blocks[0].end is .Jump(to) { to } else { 0 }
+    for s in raw.blocks[start].stmts {
+        if s is .Call(_) | .Asm(_) { break }
+        let .Store { addr, value } = s else { continue }
+        let .Some(at) = frame_offset(raw, addr) else { break }
+        let n = raw.node(value)
+        let from = if n.op == .Trunc { raw.node(n.a) } else { n }
+        if from.op == .Input && from.imm >= XMM_HIGH.to_u64() && from.imm < XMM_HIGH.to_u64() + c.float_count { upper.insert(from.imm - XMM_HIGH.to_u64(), at) }
+        let is_parameter = c.int_index(from.imm).is_some() || (!c.is_narrow() && from.imm >= XMM_LOW.to_u64() && from.imm < XMM_LOW.to_u64() + c.float_count)
+        if at >= 0 || pushes.contains(at) || from.op != .Input || !is_parameter || out.any({ h => h.register == from.imm }) { continue }
+        out.push(FirstHome { register: from.imm, bits: n.bits, at })
+    }
+    // With a list, a function for ARM64 also saves all of each register for numbers that no parameter is in, up to the last one.
+    let next = c.float_count
+    let above = std.i64.MIN
+    while next > 0 && out.find({ h => h.register == XMM_LOW.to_u64() + next - 1 }) is .Some(h) {
+        if upper.get_cloned(next - 1) != .Some(h.at + 8) || next < c.float_count && above != h.at + 16 { break }
+        above = h.at
+        next -= 1
+    }
+    out.retain { h => h.register < XMM_LOW.to_u64() + next || c.int_index(h.register).is_some() }
+    // Every parameter has one, from the first on.
+    let count: u64 = 0
+    while out.any({ h => c.int_index(h.register) == .Some(count) }) { count += 1 }
+    out.retain { h => c.int_index(h.register) is .Some(k) && k < count || c.int_index(h.register).is_none() }
+    // What a function with a list saves, and what a push of several registers does, is one word above the other.
+    let places: Vec<i64> = [std.i64.MIN]
+    for k in 0..count { for h in out { if c.int_index(h.register) == .Some(k) { places.push(h.at) } } }
+    let last = count
+    while last > 1 && places[last] == places[last - 1] + c.bytes().to_i64() { last -= 1 }
+    let is_last = count == c.int_count && (last < count || (c.is_in_a_row() && places[last] == -c.bytes().to_i64()))
+    let is_row = is_last || count > 1 && last == 1 && c.is_narrow()
+    if is_row { out.retain { h => c.int_index(h.register) is .Some(k) && k + 1 < last || c.int_index(h.register).is_none() } }
+    out
 }
 
-/// The same for a function that only clears the x87 unit before it returns, as with `-fzero-call-used-regs`. Nothing has a
-/// use for those zeros, and they do not go through memory.
-priv fn reloads_and_clears(raw: ir.Func) -> bool {
-    if !(raw.nodes.any { n => n.bits == 80 }) { return false }
-    let live = raw.live()
+/// Whether nothing reads one of the `homes` again. Only code without optimization saves something for nothing. But it can also be a field
+/// of a structure, and whoever gets the address of a later one can go back to it.
+priv fn has_unread_home(raw: ir.Func, uses: Uses, homes: Vec<FirstHome>) -> bool {
+    let loads: Vec<(i64, i64)> = []
     for i in 0..raw.nodes.len() {
         let n = raw.nodes[i]
-        if n.bits == 80 && (live[i] || n.op != .FloatCast || raw.as_const(n.a) != .Some(0)) { return false }
+        if n.op == .Load && raw.resolve(i.to_u32()) == i.to_u32() && frame_offset(raw, n.a) is .Some(at) { loads.push((at, at + (n.bits / 8).to_i64())) }
     }
-    loads_again(raw, live)
+    homes.any { h => !(loads.any { l => l.0 < h.at + (h.bits / 8).to_i64() && h.at < l.1 }) && !is_exposed(uses.escapes, [], h.at, (h.bits / 8).to_i64())
+        && !(uses.escapes.any { e => e.offset > h.at && e.offset < 0 }) }
 }
 
-priv fn loads_again(raw: ir.Func, live: Vec<bool>) -> bool {
+/// Whether a parameter is read from its home in `homes`, although hardly any register is saved that could keep it instead. Besides the
+/// frame pointer and the return address, code without optimization only needs one for a moment.
+priv fn reads_home(c: abi.Convention, raw: ir.Func, slots: Vec<Slot>, homes: Vec<FirstHome>) -> bool {
+    let saved: u64 = 0
+    for s in slots { if s.saved { saved += 1 } }
+    if saved > 2 { return false }
+    let passed = passed_on_stack(c, raw)
+    for i in 0..raw.nodes.len() {
+        let n = raw.nodes[i]
+        if n.op != .Load || raw.resolve(i.to_u32()) != i.to_u32() || passed.contains(i.to_u32()) { continue }
+        if frame_offset(raw, n.a) is .Some(at) && homes.any({ h => h.at == at }) && slots.any({ s => s.offset == at && !s.saved }) { return true }
+    }
+    false
+}
+
+/// What the calls in `raw` find on the stack. No instruction there loads it.
+priv fn passed_on_stack(c: abi.Convention, raw: ir.Func) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for call in raw.calls { for k in 0..call.args.len() { if k >= c.int_count { out.insert(raw.bare(call.args[k])) } } }
+    out
+}
+
+/// Whether `raw` loads something from its own stack that it has just read from or written to the same place, and so still
+/// has in a register. Anywhere else, the program itself can ask for that: a device has something new each time.
+priv fn reloads(c: abi.Convention, raw: ir.Func) -> bool {
+    let live = raw.live()
+    // Everything goes through memory on its way to and from the x87 unit. Clearing that at the end moves nothing.
+    for i in 0..live.len() { if live[i] && raw.nodes[i].bits == 80 { return false } }
+    let passed = passed_on_stack(c, raw)
     // Where these places are, and how many bits they have.
     let known: Set<(i64, u8)> = Set.new()
     for b in 0..raw.blocks.len() {
@@ -61,7 +129,7 @@ priv fn loads_again(raw: ir.Func, live: Vec<bool>) -> bool {
             match s {
                 .Load(raw_id) => {
                     let id = raw.resolve(raw_id)
-                    if !live[id] || raw.nodes[id].op != .Load { continue }
+                    if !live[id] || raw.nodes[id].op != .Load || passed.contains(id) { continue }
                     let .Some(at) = frame_offset(raw, raw.nodes[id].a) else { continue }
                     // What the caller put on the stack never was in a register.
                     if at < 0 && !known.insert((at, raw.nodes[id].bits)) { return true }
@@ -361,8 +429,9 @@ priv fn rounding_homes(raw: ir.Func) -> Set<i64> {
     }
 }
 
-/// The addresses of the blocks that stand for a jump in the source. GCC has an instruction that does nothing there, and a
-/// block with just a jump only leads around others. With Clang, it is one if it comes right after the test.
+/// The addresses of the blocks that stand for a jump in the source. GCC has an instruction that does nothing there, and a block with just a
+/// jump only leads around others. It also marks the closing brace like that, so where the function returns right behind it, this is only a
+/// `return` of the source if there is another one. With Clang, it is one if it comes right after the test.
 priv fn jump_blocks(w: World, g: cfg.Graph, is_clang: bool) -> Set<u64> {
     let out: Set<u64> = Set.new()
     if is_clang {
@@ -377,8 +446,10 @@ priv fn jump_blocks(w: World, g: cfg.Graph, is_clang: bool) -> Set<u64> {
         }
         return out
     }
+    let returns: u64 = 0
+    for b in g.blocks { if b.exit is .Return { returns += 1 } }
     for b in g.blocks {
-        let count = match b.exit { .Next(_) => b.count(), .Jump(_) if b.count() > 0 => b.count() - 1, _ => continue }
+        let count = match b.exit { .Next(_) => b.count(), .Jump(_) if b.count() > 0 => b.count() - 1, .Return if b.count() > 1 && returns > 1 => 1, _ => continue }
         let is_idle = count > 0
         for k in 0..count { if step_at(w, b, k) != .Nothing { is_idle = false; break } }
         if is_idle { let _ = out.insert(b.start) }
@@ -398,19 +469,31 @@ priv fn has_idle_code(w: World, g: cfg.Graph) -> bool {
     false
 }
 
+/// Whether the last thing on each way to a return is a call.
+priv fn ends_with_calls(f: ir.Func) -> bool {
+    let seen: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let work = [b.to_u32() for b in 0..f.blocks.len() if f.blocks[b].end is .Return]
+    while (try work.pop()).ok() is .Some(at) {
+        if seen[at] { continue }
+        seen[at] = true
+        let stmts: view Vec<ir.Stmt> = f.blocks[at].stmts
+        if stmts.is_empty() {
+            if f.blocks[at].preds.is_empty() { return false }
+            for p in f.blocks[at].preds { if !(f.blocks[p].end is .Jump(_)) { return false }; work.push(p) }
+        } else if !(stmts[stmts.len() - 1] is .Call(_)) { return false }
+    }
+    true
+}
+
 /// Whether a test leads straight to a return, and nothing on that way fills the register for results. Without
 /// optimization, that is the last thing that `return x` does.
 pub fn Lifter.skips_result(l: Lifter) -> bool {
-    for b in 0..l.f.blocks.len() {
-        if !(l.f.blocks[b].end is .Return) { continue }
-        let at = b.to_u32()
-        // Checks of the stack protector and empty blocks may lie in between.
-        for _ in 0..4u64 {
-            if l.trails[at][FIRST_WORD].first != .Untouched || l.trails[at][FIRST_NUMBER].first != .Untouched { break }
-            for p in l.f.blocks[at].preds { if l.f.blocks[p].end is .Branch { return true } }
-            if l.f.blocks[at].preds.len() != 1 { break }
-            at = l.f.blocks[at].preds[0]
-        }
+    let seen: Vec<bool> = Vec.filled(l.f.blocks.len(), false)
+    let work = [b.to_u32() for b in 0..l.f.blocks.len() if l.f.blocks[b].end is .Return]
+    while (try work.pop()).ok() is .Some(at) {
+        if seen[at] || l.trails[at][FIRST_WORD].first != .Untouched || l.trails[at][FIRST_NUMBER].first != .Untouched { continue }
+        seen[at] = true
+        for p in l.f.blocks[at].preds { if l.f.blocks[p].end is .Branch { return true }; work.push(p) }
     }
     false
 }

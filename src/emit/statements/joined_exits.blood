@@ -1,0 +1,141 @@
+/// Two tests in a row that leave with the same.
+namespace emit
+
+/// Whether `id` compares a value with another one, which takes no call and looks at more than some of its bits.
+priv fn Printer.compares(p: Printer, id: u32) -> bool {
+    let at = p.f.resolve(id)
+    let n = p.f.nodes[at]
+    !p.plan.is_named(at) && n.op.is_comparison() && p.f.nodes[p.f.bare(n.a)].op != .And && !p.spells_call(at)
+}
+
+/// The same for a row of such tests, which can look at bits as well.
+priv fn Printer.compares_all(p: Printer, id: u32) -> bool {
+    let at = p.f.resolve(id)
+    let n = p.f.nodes[at]
+    if p.plan.is_named(at) { return false }
+    if n.op == .LogicalOr { return n.c == ir.NONE && p.compares_all(n.a) && p.compares_all(n.b) }
+    n.op.is_comparison() && !p.spells_call(at)
+}
+
+/// What `t` leaves with if that is a constant or nothing, and the condition for it.
+priv fn Printer.exit_of(p: Printer, t: Tree) -> Option<(u32, u32)> {
+    let .If { cond, yes, no } = t else { return .None }
+    if !no.is_empty() || yes.len() != 1 { return .None }
+    let .Return(id) = yes[0] else { return .None }
+    if id == ir.NONE || p.f.node(id).is_fixed() { .Some((cond, p.f.resolve(id))) } else { .None }
+}
+
+/// Writes `if (a == 0) { return 0; } if (b < 3) { return 0; }` as one test. In optimized code, the two look the same, and authors mostly
+/// write one condition for comparisons like these. What they have checked before they call something has a test of its own. With `loads`,
+/// the second one can be about a value that is only read there: `if (a == 0 || (b = a->next) == 0)`.
+pub fn Printer.join_exits(mut p: Printer, mut list: Vec<Tree>, loads: bool) {
+    if p.f.is_plain || p.f.marks_jumps { return }
+    for i in 0..list.len() {
+        match list[i] { .If | .Loop | .Switch => (), _ => continue }
+        match move std.mem.replace(mut list[i], Tree.Break) {
+            .If { cond, yes, no } => {
+                p.join_exits(mut yes, loads)
+                p.join_exits(mut no, loads)
+                list[i] = .If { cond, yes, no }
+            }
+            .Loop { check, cond, index, guard, init, step, body } => {
+                p.join_exits(mut body, loads)
+                list[i] = .Loop { check, cond, index, guard, init, step, body }
+            }
+            .Switch { value, arms } => {
+                for a in mut arms { p.join_exits(mut a.body, loads) }
+                list[i] = .Switch { value, arms }
+            }
+            other => list[i] = other
+        }
+    }
+    let at: u64 = 0
+    // The condition that the last step has made.
+    let joined = ir.NONE
+    while at + 1 < list.len() {
+        let here = at
+        at += 1
+        let .Some((first, exit)) = p.exit_of(list[here]) else { continue }
+        if first != joined && !p.compares(first) && !(p.f.node(first).op == .LogicalOr && p.compares_all(first)) { continue }
+        let (to, value) = if loads && list[here + 1] is .Assign { to: x, value: v } && !p.spells_call(v) && !p.edited.contains(x.to_u64()) && p.types[x].sort != .Float { (x, v) } else { (ir.NONE, ir.NONE) }
+        let next = if value == ir.NONE { here + 1 } else { here + 2 }
+        if next >= list.len() { continue }
+        let .Some((second, other)) = p.exit_of(list[next]) else { continue }
+        if other != exit || !p.compares(second) || (value != ir.NONE && !p.tests_first(second, to)) { continue }
+        joined = p.f.fresh(ir.Node { op: .LogicalOr, bits: 1, a: first, b: second, c: value, imm: if value == ir.NONE { 0 } else { to.to_u64() } })
+        let rest: Vec<Tree> = []
+        while list.len() > next + 1 && (try list.pop()).ok() is .Some(t) { rest.push(t) }
+        list.truncate(here)
+        list.push(.If { cond: joined, yes: [.Return(exit)], no: [] })
+        while (try rest.pop()).ok() is .Some(t) { list.push(t) }
+        at = here
+    }
+}
+
+/// Notes the values that are known to be a certain number if `cond` came out as `holds`.
+pub fn Printer.learn_from(p: Printer, cond: u32, holds: bool, mut known: Vec<(u32, u32)>) {
+    let at = p.f.resolve(cond)
+    let n = p.f.nodes[at]
+    if p.plan.is_named(at) { return }
+    match n.op {
+        .LogicalNot => p.learn_from(n.a, !holds, mut known)
+        .LogicalAnd | .LogicalOr => if (n.op == .LogicalAnd) == holds { p.learn_from(n.a, holds, mut known); p.learn_from(n.b, holds, mut known) }
+        .Eq | .Ne => if (n.op == .Eq) == holds && p.f.node(n.b).op == .Const { known.push((p.f.resolve(n.a), p.f.resolve(n.b))) }
+        _ => ()
+    }
+}
+
+/// The number that `id` is known to be.
+priv fn Printer.settled(mut p: Printer, id: u32, known: Vec<(u32, u32)>) -> Option<u32> {
+    let at = p.f.resolve(id)
+    for (x, number) in known { if x == at { return .Some(number) } }
+    let n = p.f.nodes[at]
+    match n.op {
+        .Zext => .Some(p.f.zext(n.bits, p.settled(n.a, known)?))
+        .Sext => .Some(p.f.sext(n.bits, p.settled(n.a, known)?))
+        .Trunc => .Some(p.f.trunc(n.bits, p.settled(n.a, known)?))
+        _ => .None
+    }
+}
+
+/// Whether other code can jump into `t`, past the tests before it.
+priv fn has_entry(t: Tree) -> bool {
+    match t {
+        .Label(_) => true
+        .If { yes, no, .. } => yes.any(has_entry) || no.any(has_entry)
+        .Loop { body, .. } => body.any(has_entry)
+        .Switch { arms, .. } => arms.any { a => a.body.any(has_entry) }
+        _ => false
+    }
+}
+
+/// Writes `if (x == 0) { return x; }` with the number, which takes no code there. The same goes for what an earlier test has settled.
+pub fn Printer.settle_returns(mut p: Printer, mut list: Vec<Tree>, move known: Vec<(u32, u32)> = []) {
+    for i in 0..list.len() {
+        if !known.is_empty() && has_entry(list[i]) { known = [] }
+        match list[i] {
+            .Return(id) => { if id != ir.NONE && !known.is_empty() && p.settled(id, known) is .Some(number) { list[i] = .Return(number) }; continue }
+            .If | .Loop | .Switch => ()
+            _ => continue
+        }
+        match move std.mem.replace(mut list[i], Tree.Break) {
+            .If { cond, yes, no } => {
+                let (then, other) = (known.clone(), known.clone())
+                p.learn_from(cond, true, mut then)
+                p.learn_from(cond, false, mut other)
+                p.settle_returns(mut yes, move then)
+                if no.is_empty() && !yes.is_empty() && yes[yes.len() - 1].is_jump() { known = other } else { p.settle_returns(mut no, move other) }
+                list[i] = .If { cond, yes, no }
+            }
+            .Loop { check, cond, index, guard, init, step, body } => {
+                p.settle_returns(mut body, known.clone())
+                list[i] = .Loop { check, cond, index, guard, init, step, body }
+            }
+            .Switch { value, arms } => {
+                for a in mut arms { p.settle_returns(mut a.body, known.clone()) }
+                list[i] = .Switch { value, arms }
+            }
+            other => list[i] = other
+        }
+    }
+}

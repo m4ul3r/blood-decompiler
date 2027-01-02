@@ -84,6 +84,15 @@ pub struct Lifted {
     pub returns_past: bool = false
     /// It can come back to its caller from a place in its own middle that it calls. See `World.ending_inside`.
     pub returns_inside: bool = false
+    /// What the last call left is returned. Without optimization, GCC marks the closing brace behind a last statement that is not `return`,
+    /// and there is no mark anywhere.
+    pub returns_last: bool
+    /// On ARM64, the first argument makes way for something else in the register that it came in, and no call needs that one. On 32-bit
+    /// ARM, compilers also do that in functions without a result.
+    pub frees_result: bool
+    /// At some return, the register for the first word holds something that only the return explains, although instructions have looked at it:
+    /// a copy of another one that is still as it was, or what a check of the stack protector has spared (`spared_results`).
+    pub shows_word: bool
     pub f: ir.Func
     pub slots: Vec<Slot>
     /// Synthetic tails retained as negative result evidence until the shape is known.
@@ -204,6 +213,11 @@ pub struct BriefLifted {
     pub is_addressed: bool
     pub returns_past: bool
     pub returns_inside: bool
+    pub returns_last: bool
+    /// See `Lifted.frees_result`.
+    pub frees_result: bool
+    /// See `Lifted.shows_word`.
+    pub shows_word: bool
 }
 
 /// A copy of what `BriefLifted` has of `l`.
@@ -216,7 +230,7 @@ pub fn BriefLifted.of(l: Lifted) -> BriefLifted {
         passes_on: l.passes_on, stop_needs: l.stop_needs.clone(), kept: l.kept.clone(), leaves: l.leaves, may_leave: l.may_leave,
         puts_number: l.puts_number, puts_second: l.puts_second, resumes: l.resumes, handed_numbers: l.handed_numbers.clone(),
         extended: l.extended, variadic: l.variadic, before_list: l.before_list, reads_list: l.reads_list,
-        is_addressed: l.is_addressed, returns_past: l.returns_past, returns_inside: l.returns_inside
+        is_addressed: l.is_addressed, returns_past: l.returns_past, returns_inside: l.returns_inside, returns_last: l.returns_last, frees_result: l.frees_result, shows_word: l.shows_word
     }
 }
 
@@ -618,6 +632,7 @@ priv fn translate(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgoing, 
 priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgoing, j: Jumps, survey: Survey, move registers: RegisterStack, trusts_loops: bool) -> Lifter {
     let l = Lifter.new(skeleton(g), slots.clone(), frame_offsets(w, g), w.convention)
     l.track_homes = !w.mode.is_exact()
+    l.f.trace.is_on = w.traces
     l.trusts_loops = trusts_loops
     l.outgoing = outgoing.clone()
     l.copied = j.copied.clone()
@@ -652,6 +667,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         l.unread = ALL_READ
         l.touches = 0
         l.written_here = 0
+        l.cleared = 0
         l.comes_with_flags = [false; 6]
         l.has_place = false
         l.pushed.clear()
@@ -693,14 +709,16 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
             .Arm32 => {
                 let code = b.arm32_code() ?? []
                 l.arm32_body(w, code[..body])
-                if body < last { l.is_returning = b.exit is .Return; l.arm32_jump(w, code[body]) }
+                if body < last { l.is_returning = b.exit is .Return; l.trace(code[body].addr); l.arm32_jump(w, code[body]) }
             }
             .Mips32 => l.mips_block(w, b.mips_code() ?? [], b.exit)
         }
         let untouched = if !w.mode.is_exact() { l.untouched_numbers() } else { 0u32 }
         l.read_words = 0
         l.read_flags = 0
+        l.trace(if body < last { b.last_addr() } else { 0 })
         let end = l.end_of(w, g, n, j)
+        l.trace_way(end)
         if end is .Return || end is .Unknown(_) { 
             let link = match w.image.machine { .Arm64 => l.read_in(block, 30), .Arm32 => l.read_in(block, arm32.LR.to_u32()), _ => ir.NONE }
             l.last_tops.push((l.read_in(block, l.convention.stack_pointer), link))
@@ -728,6 +746,7 @@ priv fn translate_with(w: World, g: cfg.Graph, slots: Vec<Slot>, outgoing: Outgo
         }
     }
     l.f.lift_block(ir.NONE)
+    l.trace_copies()
     for (unset, value) in l.stand_ins.clone() { l.f.replace(unset, value) }
     l.arm32_forget_walks()
     l.count_open_reads()
@@ -944,9 +963,13 @@ priv fn Lifter.number_left(mut l: Lifter, k: u32) -> u32 {
 }
 
 priv fn Lifter.return_end(mut l: Lifter, terminal: bool = false) -> ir.End {
-    if l.wipes_result() { l.wiped = true }
     let trails = l.trails[l.block]
     l.ignore_wiped(mut trails)
+    if l.wipes_result() { l.wiped = true } else if l.wipes_all_else() {
+        trails[FIRST_WORD].leave(.Yes)
+        // Calls came before that.
+        trails[FIRST_WORD].is_passed = false
+    }
     // A cold trap cannot contribute to the caller's surviving register state.
     if !terminal { l.record_exit() }
     l.leave_control()
@@ -1158,11 +1181,13 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let cursor = if w.convention.style == .Aapcs32 { arm_cursor(g, first.f) } else { Option<i64>.None }
         let candidate = if w.convention.is_o32() || cursor.is_some() { saved_row(w.convention, first.f) } else { saved }
         // For i386, every argument of a call goes on the stack and comes from there again.
-        let has_reloads = w.image.machine != .I386 && reloads(first.f)
+        let has_reloads = w.image.machine != .I386 && reloads(w.convention, first.f)
         let way: Keeping = if as_written { .Memory } else if has_reloads { .Both } else { .Registers }
         let uses = slot_uses(w, first.f, way)
         let results_at_sp = restore_stack_results(mut first, uses)
         if !results_at_sp.is_empty() { uses = slot_uses(w, first.f, way) }
+        let homes = if w.mode.is_exact() || w.image.machine == .I386 { [] } else { parameter_homes(w.convention, first.f, first.pushes) }
+        let is_unread = has_unread_home(first.f, uses, homes)
         let given = if w.has_callers(f.addr) { w.shown_parameters(f.addr) } else { 0 }
         let gives_places = !first.f.calls.is_empty() && !uses.escapes.is_empty()
         let may_have_members = !as_written && gives_places && (uses.escapes.any { e => e.offset <= 0 })
@@ -1173,22 +1198,22 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let may_be_plain = !uses_parameters(w.convention, first.f)
         // Without optimization, what the code does with its variables says nothing about them, but how it gets their addresses does.
         let shows_parts = gives_places && (as_written || may_be_plain || has_frame_pointer(w, g))
-        let clears = may_be_plain && gives_places && !has_reloads && w.image.machine == .X86 && reloads_and_clears(first.f)
         if may_have_members && !(may_be_plain && has_reloads) {
             let keeps_frame = may_be_plain && lowest_below_frame(w, g, first.f).is_some() && !fills_arguments(w, g)
-            outgoing.members = find_members(w, g, j, first, outgoing, uses, passed, lists, may_be_plain, keeps_frame, clears)
+            outgoing.members = find_members(w, g, j, first, outgoing, uses, passed, lists, may_be_plain, keeps_frame)
         }
-        if shows_parts && (has_reloads || clears || !first.whole_copies.is_empty()) && lists.is_empty() && first.steps.is_empty()
+        if shows_parts && (has_reloads || !first.whole_copies.is_empty()) && lists.is_empty() && first.steps.is_empty()
             && protected_prefix(w, first, outgoing, passed) is .Some(pair) && !outgoing.members.contains(pair) { outgoing.members.push(pair) }
         if shows_parts { first.add_parts(w, passed, lists, mut outgoing) }
         if !w.mode.is_exact() { outgoing.keep_fields(w.convention, first.f, first.tops, given) }
         for (from, _) in outgoing.members { uses.escapes.push(Escape { offset: from, both_ways: false }) }
         let slots = find_slots(w, first.f, [], first.private, move uses)
+        let stays_home = reads_home(w.convention, first.f, slots, homes)
         outgoing.results_at_sp = results_at_sp
         outgoing.filled = filled.clone()
         let is_plain = as_written || (!w.mode.is_exact() && may_be_plain && !first.jumps_by_variable())
         outgoing.numbers = numbers.clone()
-        let is_reloading = is_plain && has_reloads
+        let is_reloading = is_plain && (has_reloads || is_unread || stays_home || ends_idle(w, g) || w.image.machine != .Arm32 && has_idle_code(w, g))
         let habits = if as_written { find_habits(w, g, first.f) } else { Habits {} }
         // Where the list starts as long as all variables are in memory. On i386, that is where all parameters are anyway, and the list is found
         // without this.
@@ -1537,6 +1562,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let uses_numbers = w.convention.style == .Aapcs32 && (gets_numbers(w.convention, l.f) || float_lead > 0)
         if is_plain && is_later && written_list is .Some(_) && !uses_numbers { variadic = written_list; reads_list = true }
         let ends_empty = l.wiped || ends_idle(w, g) || (is_plain && l.skips_result())
+        let returns_last = is_plain && !ends_empty && w.facts.marks_ends && !l.uses_result && !has_idle_code(w, g) && ends_with_calls(l.f)
         let popped: Set<u32> = Set.new()
         for id in l.popped.items_view() { if l.f.nodes[id].op != .Phi || l.f.node(id).op == .Input { popped.insert(l.f.resolve(id)) } }
         let advanced: Set<(u32, u32)> = Set.new()
@@ -1558,6 +1584,7 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         for id in l.moved.items_view() { moved.insert(l.f.resolve(id)) }
         l.f.late_results = l.late_results(habits)
         l.f.is_plain = as_written
+        if is_plain { l.f.saved = [(h.register, h.bits) for h in homes] }
         l.f.jumps = habits.jumps
         l.f.marks_jumps = habits.is_gcc || habits.is_clang
         l.f.tests_last = habits.is_gcc
@@ -1565,7 +1592,8 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         for to in w.called_by(l.f) { if !callees.contains(to) { callees.push(to) } }
         let imports = if w.image.machine == .X86 || w.image.machine == .I386 || w.has_one_result() { w.unknown_imports(l.f) } else { [] }
         let (direct, passed) = l.leaves(.Yes, true)
-        let leaves = w.evidence(l.f, direct, passed, l.leaves(.Yes, false).0, l.leaves_both())
+        let copies = l.leaves(.Yes, false).0
+        let leaves = w.evidence(l.f, direct, passed, copies, l.leaves_both())
         // Settling the graph can hide a comparison, a narrowing move, or the difference between a restore and a call that preserves r1.
         let writes_pair = leaves[FIRST_WORD] && leaves[SECOND_WORD] && !l.f.calls.is_empty()
         let high_evidence = if w.convention.style == .Aapcs32 && !w.mode.is_exact() && !w.pairs.contains(f.addr)
@@ -1588,15 +1616,18 @@ pub fn World.lift(w: World, f: elf.Function, mut j: Jumps, as_written: bool) -> 
         let unmodelled = l.f.inputs_of(l.unmodelled_reads)
         let spares_x0 = w.mode == .Fragments && w.image.machine == .Arm64 && is_whole && survey.written & 1 == 0 &&
             survey.written & 0xfe != 0 && l.f.calls.is_empty() && l.spares_x0()
+        let frees_result = w.image.machine == .Arm64 && l.moves_first && !is_plain && l.f.calls.is_empty() && survey.written & (1u64 << l.convention.result) != 0
+        let spared_results: Vec<u32> = if w.mode.is_exact() { [] } else { l.spared_results() }
+        let shows_word = copies[FIRST_WORD] || !spared_results.is_empty()
         let done = Lifted {
-            spared_results: if w.mode.is_exact() { [] } else { l.spared_results() },
+            spared_results,
             adjacent_defaults, terminal_tails, cut_inputs: l.cut_inputs, high_evidence, writes_pair,
             stored_lanes: std.mem.take(mut l.stored_lanes),
             f: l.f, unmodelled, slots, kept, float_lead,
             leaves: result_registers(leaves), may_leave: result_registers(l.leaves(.Maybe, true).0),
-            puts_number: direct[FIRST_NUMBER], puts_second: direct[FIRST_NUMBER + 1] && l.convention.style == .SystemV, puts_word: l.puts_word(), ends_empty, is_plain, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, whole_results, table_entries, popped, advanced, moved_from, saves: l.saves, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, rounds_address: l.rounds_address, flagged, moved, variadic, before_list, reads_list, is_addressed, problems,
+            puts_number: direct[FIRST_NUMBER], puts_second: direct[FIRST_NUMBER + 1] && l.convention.style == .SystemV, puts_word: l.puts_word(), ends_empty, is_plain, returns_last, returns_singles: l.returns_singles, halves: l.halves, wide_numbers, whole_results, table_entries, popped, advanced, moved_from, saves: l.saves, passed_flags: l.passed_flags, extended: l.registers.returns, deepest: l.deepest, alignment: l.alignment, rounds_address: l.rounds_address, flagged, moved, variadic, before_list, reads_list, is_addressed, problems,
             survey, callees, imports, used: trimmed.used, dropped: trimmed.dropped || l.hides_push, trusted: trimmed.trusted, drops_numbers: trimmed.drops_numbers, hands_over: l.hands_over, open_jumps: l.open_jumps, left: l.left, is_open: leaves_lifted(g) || runs_on, switches_stack: !resumes && l.switches_stack(), registers: 0, relied_on: l.relied_on, models: w.models_of(l.f), holds_back: trimmed.holds_back, passes_on,
-            is_wide, spares_x0, resumes, clobbered, returns_past,
+            is_wide, spares_x0, frees_result, shows_word, resumes, clobbered, returns_past,
             holds_numbers: trimmed.holds_numbers, holds_from_pointers: trimmed.holds_from_pointers, sets_and_jumps,
         }
         let has_return = w.returns(done)

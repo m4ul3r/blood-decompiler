@@ -1,0 +1,115 @@
+/// Tests of what a call returns that only happen after another test, as in `if (a && (n = read(b)) != 0)`.
+namespace emit
+
+/// The call that `value` is the result of, apart from conversions.
+pub fn Printer.call_behind(p: Printer, value: u32) -> u32 {
+    let at = p.f.resolve(value)
+    while p.f.nodes[at].op is .Zext | .Sext | .Trunc {
+        at = p.f.resolve(p.f.nodes[at].a)
+        if p.plan.is_named(at) { return ir.NONE }
+    }
+    if p.f.nodes[at].op == .Call { at } else { ir.NONE }
+}
+
+/// Whether the first thing that `cond` does is to test variable `to`. Then that can be assigned right there.
+pub fn Printer.tests_first(p: Printer, cond: u32, to: u32) -> bool {
+    let at = p.f.resolve(cond)
+    while !p.plan.is_named(at) && (p.f.nodes[at].op is .LogicalAnd | .LogicalOr | .LogicalNot) { at = p.f.resolve(p.f.nodes[at].a) }
+    if !p.plan.is_named(at) {
+        let n = p.f.nodes[at]
+        if !n.op.is_comparison() { return false }
+        at = if p.f.as_const(n.b) is .Some(_) { p.f.resolve(n.a) } else if p.f.as_const(n.a) is .Some(_) { p.f.resolve(n.b) } else { return false }
+        while !p.plan.is_named(at) && (p.f.nodes[at].op is .Zext | .Sext | .Trunc) { at = p.f.resolve(p.f.nodes[at].a) }
+    }
+    p.plan.is_named(at) && p.plan.variable[at] == to && !p.plan.steps.contains(at)
+}
+
+/// Whether code without optimization has `||` in front of the test of what `call` returns. An earlier test that decides everything then
+/// goes to the place right after the last one. Had the source one `if` inside of another, the body of the inner one would be there. That
+/// does not show if all that is in there is a jump, as for `return;`.
+priv fn follows_or(f: ir.Func, call: u32) -> bool {
+    let at = for i in 0..f.blocks.len() { if f.blocks[i].stmts.any({ s => s is .Call(id) && f.resolve(id) == call }) { break i } } else { return false }
+    if f.blocks[at].preds.len() != 1 { return false }
+    let .Branch { yes: first, no: second, .. } = f.blocks[f.blocks[at].preds[0]].end else { return false }
+    let shared = if first.to_u64() == at { second } else { first }
+    for _ in 0..f.blocks.len() {
+        let .Branch { yes, no, .. } = f.blocks[at].end else { return false }
+        if yes != shared && no != shared { return false }
+        let other = if yes == shared { no } else { yes }
+        let (here, there, last) = (f.blocks[shared].addr, f.blocks[other].addr, f.blocks[at].addr)
+        if here > last && (there <= last || here < there) { return true }
+        if f.blocks[other].preds.len() != 1 { return false }
+        at = other.to_u64()
+    }
+    false
+}
+
+/// What the only two statements in `list` are if the first one assigns the result of a call that the second one tests.
+pub fn Printer.assigned_test(p: Printer, w: lift.World, list: Vec<Tree>) -> Option<(u32, u32)> {
+    if list.len() != 2 { return .None }
+    let .Assign { to, value } = list[0] else { return .None }
+    let .If { cond, yes, no } = list[1] else { return .None }
+    if !no.is_empty() || !p.plan.is_named(value) || p.plan.variable[value] != to || p.edited.contains(to.to_u64()) || !p.tests_first(cond, to) { return .None }
+    let id = p.call_behind(value)
+    if id == ir.NONE || p.has_parts(w, id) || p.types[to].sort == .Float { return .None }
+    let call: view ir.Call = p.f.calls[p.f.nodes[id].imm]
+    // C does not allow `setjmp` in there, and a reader should not have to look for a call that goes on somewhere else.
+    let resumes = w.callee_in(p.f, call) is .Some(at) && w.resuming.contains(w.image.target_of(at))
+    if call.guard != ir.NONE || call.returns_twice || resumes { return .None }
+    .Some((to, value))
+}
+
+/// Whether all that `list` does is to test what calls return, one after the other, and then to go to `to`.
+priv fn Printer.only_tests(p: Printer, w: lift.World, list: Vec<Tree>, to: u32) -> bool {
+    if list.len() == 1 && list[0] is .Goto(dest) { return dest == to }
+    if list.is_empty() { return false }
+    let .If { yes, no, .. } = list[list.len() - 1] else { return false }
+    no.is_empty() && (list.len() == 1 || p.assigned_test(w, list).is_some()) && p.only_tests(w, yes, to)
+}
+
+/// Whether the source has the call and the test in `list`, which are for variable `to`, in the test that comes before them. Most authors
+/// have a statement for the call instead. What tells is the order of unoptimized code, and how they leave when there is nothing to work
+/// with: `if (n == 0 && (p = first(q)) == 0) return 0;`.
+priv fn Printer.is_part_of(p: Printer, before: u32, list: Vec<Tree>, to: u32, value: u32) -> bool {
+    let .If { cond, yes, .. } = list[1] else { return false }
+    if p.f.is_plain { return !(yes.all { t => t is .Return(ir.NONE) | .Goto(_) | .Pin }) && follows_or(p.f, p.call_behind(value)) }
+    let n = p.f.node(cond)
+    if n.op != .Eq || !p.f.is_const(n.b, 0) || yes.len() != 1 { return false }
+    yes[0] is .Return(id) && id != ir.NONE && !([before, id].any { x => p.plan.reads_of_use(p.f, x).any { r => p.plan.variable[r] == to } })
+}
+
+/// Writes `if (a) { n = read(b); if (n != 0) { .. } }` as one test where that is what the source has, see `Printer.is_part_of`, or if that
+/// saves a jump: several tests that lead to the same code are one. The assignment is in the `&&`, see `assigned_between`.
+pub fn Printer.join_tests(mut p: Printer, w: lift.World, mut list: Vec<Tree>, in_row: bool = false) {
+    for i in 0..list.len() {
+        match list[i] { .If | .Loop | .Switch => (), _ => continue }
+        match move std.mem.replace(mut list[i], Tree.Break) {
+            .If { cond, yes, no } => {
+                let next = for t in list[i + 1..] { if t is .Label(to) { break to } } else { ir.NONE }
+                let saves_jump = in_row || no.is_empty() && next != ir.NONE && p.only_tests(w, yes, next)
+                p.join_tests(w, mut yes, saves_jump)
+                p.join_tests(w, mut no)
+                if no.is_empty() && p.assigned_test(w, yes) is .Some((to, value)) && (saves_jump || p.is_part_of(cond, yes, to, value))
+                    && (try yes.pop()).ok() is .Some(.If { cond: second, yes: body, .. }) {
+                    cond = p.f.fresh(ir.Node { op: .LogicalAnd, bits: 1, a: cond, b: second, c: value, imm: to.to_u64() })
+                    yes = body
+                }
+                list[i] = .If { cond, yes, no }
+            }
+            .Loop { check, cond, index, guard, init, step, body } => {
+                p.join_tests(w, mut body)
+                list[i] = .Loop { check, cond, index, guard, init, step, body }
+            }
+            .Switch { value, arms } => {
+                for a in mut arms { p.join_tests(w, mut a.body) }
+                list[i] = .Switch { value, arms }
+            }
+            other => list[i] = other
+        }
+    }
+}
+
+/// The variable that gets a value between the two sides of the `&&` or `||` in `n`, and that value.
+pub fn assigned_between(n: ir.Node) -> Option<(u32, u32)> {
+    if (n.op is .LogicalAnd | .LogicalOr) && n.c != ir.NONE { .Some((n.imm.to_u32(), n.c)) } else { .None }
+}

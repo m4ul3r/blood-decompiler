@@ -7,6 +7,8 @@ pub struct NarrowResult {
     pub bits: u8
     /// A masked integer or an ambiguous partial write needs a matching reader.
     pub needs_reader: bool
+    /// Some return leaves what the register had above the byte, and it is known that this means nothing. No `int` comes out like that.
+    pub is_stale: bool
 }
 
 /// A predicate occupies a byte at the call boundary, not just one bit.
@@ -17,9 +19,22 @@ pub fn NarrowResult.observed(r: NarrowResult, used: u64) -> Option<Type> {
     .Some(uint_type(r.bits))
 }
 
+/// Whether the condition or number `id` is calculated from the value `from`, or from what is loaded with it.
+priv fn is_made_from(f: ir.Func, id: u32, from: u32) -> bool {
+    let (whole, bare) = (f.resolve(from), f.bare(from))
+    let work: Vec<u32> = [f.resolve(id)]
+    let seen: Set<u32> = Set.new()
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        if at == whole || at == bare { return true }
+        if f.nodes[at].op.is_pure() || f.nodes[at].op == .Load { for a in f.operands(at) { if a != ir.NONE { work.push(f.resolve(a)) } } }
+    }
+    false
+}
+
 /// Check every alternative, including values that meet before the return.
 /// Constants can agree with a width, but cannot establish one by themselves.
-priv fn narrow_candidate(f: ir.Func, is_x86: bool) -> Option<NarrowResult> {
+priv fn narrow_candidate(f: ir.Func, is_x86: bool, takes_arguments: |u64| -> bool) -> Option<NarrowResult> {
     let work: Vec<u32> = []
     for b in f.blocks {
         if b.end is .Return { value, .. } {
@@ -33,6 +48,10 @@ priv fn narrow_candidate(f: ir.Func, is_x86: bool) -> Option<NarrowResult> {
     let has_condition = false
     let is_boolean = true
     let needs_reader = false
+    let is_stale = false
+    // The rest of an argument can also be the other fields of a small structure, but not next to a whole 0 or 1.
+    let is_partial_argument = false
+    let has_constant = false
     let largest: u64 = 0
     while (try work.pop()).ok() is .Some(raw) {
         let id = f.resolve(raw)
@@ -43,19 +62,25 @@ priv fn narrow_candidate(f: ir.Func, is_x86: bool) -> Option<NarrowResult> {
             .Phi => for arg in f.phis[n.imm].args { work.push(arg) }
             .Select => { work.push(n.b); work.push(n.c) }
             .Zext => work.push(n.a)
-            .Const => if n.imm > largest { largest = n.imm }
+            .Const => { has_constant = true; if n.imm > largest { largest = n.imm } }
             .Insert => {
                 let bits = f.node(n.b).bits
                 if !is_x86 || n.imm != 0 || (bits != 8 && bits != 16) || (width != 0 && width != bits) { return .None }
                 width = bits
                 // A reserved low field, another partial write, or a fixed tag
-                // is evidence of packing, not a stale register.
+                // is evidence of packing, not a stale register. What the byte
+                // was made from is stale, whatever it is.
                 let base = f.node(n.a)
-                if base.is_fixed() || base.op == .Insert || (f.possible_bits(n.a, 4) & ir.mask(bits)) == 0 { return .None }
+                let is_source = is_made_from(f, n.b, n.a)
+                if base.is_fixed() || base.op == .Insert || (!is_source && (f.possible_bits(n.a, 4) & ir.mask(bits)) == 0) { return .None }
                 // Without a reader, only discard a temporary that already had
                 // another purpose, e.g. computing an earlier branch condition.
                 if effects.len() == 0 { effects = f.needed(false, false, false) }
-                if !effects[f.resolve(n.a)] || f.nodes[f.bare(n.a)].op == .Input { needs_reader = true }
+                let bare = f.nodes[f.bare(n.a)]
+                if bare.op == .Undef || (bare.op == .Input && !takes_arguments(bare.imm)) { is_stale = true }
+                else if bare.op == .Input { is_partial_argument = true }
+                else if is_source || effects[f.resolve(n.a)] { is_stale = true }
+                else { needs_reader = true }
                 work.push(n.b)
             }
             _ if n.bits == 1 => has_condition = true
@@ -67,11 +92,12 @@ priv fn narrow_candidate(f: ir.Func, is_x86: bool) -> Option<NarrowResult> {
             _ => return .None
         }
     }
-    if has_condition && is_boolean && largest <= 1 && width <= 8 { return .Some(NarrowResult { bits: 1, needs_reader }) }
+    if is_partial_argument { if has_constant { is_stale = true } else { needs_reader = true } }
+    if has_condition && is_boolean && largest <= 1 && width <= 8 { return .Some(NarrowResult { bits: 1, needs_reader, is_stale }) }
     // Nothing but 0 and 1, which an `int` can be as well. Those who read it look at more than a byte of that.
-    if width == 0 && is_boolean && largest == 1 && is_x86 { return .Some(NarrowResult { bits: 1, needs_reader: true }) }
+    if width == 0 && is_boolean && largest == 1 && is_x86 { return .Some(NarrowResult { bits: 1, needs_reader: true, is_stale }) }
     if width == 0 || largest > ir.mask(width) { return .None }
-    .Some(NarrowResult { bits: width, needs_reader: true })
+    .Some(NarrowResult { bits: width, needs_reader: true, is_stale })
 }
 
 /// Only observations local to the finished graph. In particular, the same
@@ -84,10 +110,13 @@ pub struct BodyInputs {
     forwarded: Vec<u64>
     full: Vec<(u64, u64)>
     local: Vec<(u64, u64)>
+    /// See `ir.Func.returned_calls`. Only with one of those, `apart` has the uses that are not for the function's own result.
+    returned: Vec<u64>
+    apart: Vec<(u64, u64)>
 }
 
 priv fn return_candidate(w: lift.World, f: ir.Func) -> Option<NarrowResult> {
-    narrow_candidate(f, w.image.machine == .X86 || w.image.machine == .I386)
+    narrow_candidate(f, w.image.machine == .X86 || w.image.machine == .I386, { register => register >= lift.SLOTS.to_u64() || w.image.machine == .I386 || w.convention.int_index(register).is_some() })
 }
 
 priv fn forwarded_targets(f: ir.Func) -> Vec<u64> {
@@ -102,12 +131,12 @@ priv fn forwarded_targets(f: ir.Func) -> Vec<u64> {
 
 /// On the uncached path, demand is only needed if the body calls a current
 /// candidate or forwarder. A reusable observation must include any target.
-priv fn call_demands(f: ir.Func, include_forwarded: bool, wanted: |u64| -> bool, record: |u64, u64| -> ()) {
+priv fn call_demands(f: ir.Func, returned: ir.Returned, wanted: |u64| -> bool, record: |u64, u64| -> ()) {
     let bits: Vec<u64> = []
     for call in f.calls {
         let .Direct(to) = call.callee else { continue }
         if call.node == ir.NONE || !wanted(to) { continue }
-        if bits.is_empty() { bits = ir.demanded(f, [], include_forwarded) }
+        if bits.is_empty() { bits = ir.demanded(f, [], returned) }
         let used = bits[f.resolve(call.node)]
         if used != 0 { record(to, used) }
     }
@@ -119,11 +148,14 @@ pub fn body_inputs(w: lift.World, done: lift.Finished) -> BodyInputs {
     let forwarded = forwarded_targets(f)
     let full: Vec<(u64, u64)> = []
     let local: Vec<(u64, u64)> = []
-    call_demands(f, true, { _ => true }, { to, used => full.push((to, used)) })
+    call_demands(f, .All, { _ => true }, { to, used => full.push((to, used)) })
     if !forwarded.is_empty() {
-        call_demands(f, false, { _ => true }, { to, used => local.push((to, used)) })
+        call_demands(f, .ButForwarded, { _ => true }, { to, used => local.push((to, used)) })
     }
-    BodyInputs { candidate, forwarded, full, local, frame_args: frame_arguments(f), returns_call: returned_call(f) }
+    let returned = f.returned_calls()
+    let apart: Vec<(u64, u64)> = []
+    if !returned.is_empty() { call_demands(f, .Nothing, { _ => true }, { to, used => apart.push((to, used)) }) }
+    BodyInputs { candidate, forwarded, full, local, returned, apart, frame_args: frame_arguments(f), returns_call: returned_call(f) }
 }
 
 pub fn narrow_results(w: lift.World) -> Map<u64, Type> { narrow_using(w, .None) }
@@ -182,7 +214,7 @@ priv fn narrow_using(w: lift.World, facts: Option<view Map<u64, BodyInputs>>) ->
         } else {
             w.with_code(done, { f =>
                 if !f.calls.is_empty() {
-                    call_demands(f, !edges.contains(addr), { to => choices.contains(to) || edges.contains(to) }, { to, used => add_demand(mut uses, to, used) })
+                    call_demands(f, if edges.contains(addr) { .ButForwarded } else { .All }, { to => choices.contains(to) || edges.contains(to) }, { to, used => add_demand(mut uses, to, used) })
                 }
             })
         }
@@ -199,10 +231,45 @@ priv fn narrow_using(w: lift.World, facts: Option<view Map<u64, BodyInputs>>) ->
             if edges.contains(to) { work.push(to) }
         }
     }
+    let has_stale = for r in choices.values_view() { if r.is_stale && !r.needs_reader { break true } } else { false }
+    let calculated = if has_stale { calculated_uses(w, facts) } else { Map.new() }
     choices.for_each { addr, r =>
-        if r.observed(uses.get_cloned(addr) ?? 0) is .Some(t) { out.insert(addr, t) }
+        let all: view Map<u64, u64> = if r.is_stale && !r.needs_reader { calculated } else { uses }
+        if r.observed(all.get_cloned(addr) ?? 0) is .Some(t) { out.insert(addr, t) }
     }
     out
+}
+
+/// Which bits of each function's result some caller calculates with. To hand it on is no use of its own: if a register cannot
+/// have come from an `int`, nor does a copy of it.
+priv fn calculated_uses(w: lift.World, facts: Option<view Map<u64, BodyInputs>>) -> Map<u64, u64> {
+    let uses: Map<u64, u64> = Map.new()
+    let edges: Map<u64, Vec<u64>> = Map.new()
+    w.each_metadata { addr, done =>
+        if facts is .Some(saved) {
+            let .Some(inputs) = saved.get_view(addr) else { return }
+            for (to, used) in (if inputs.returned.is_empty() { inputs.full } else { inputs.apart }) { add_demand(mut uses, to, used) }
+            if !inputs.returned.is_empty() { edges.insert(addr, inputs.returned.clone()) }
+        } else {
+            w.with_code(done, { f =>
+                if f.calls.is_empty() { return }
+                let returned = f.returned_calls()
+                call_demands(f, if returned.is_empty() { .All } else { .Nothing }, { _ => true }, { to, used => add_demand(mut uses, to, used) })
+                if !returned.is_empty() { edges.insert(addr, move returned) }
+            })
+        }
+    }
+    let work = [addr for addr in edges.keys_view() if uses.contains(addr)]
+    while (try work.pop()).ok() is .Some(addr) {
+        let bits = uses.get_cloned(addr) ?? 0
+        for to in edges.get_cloned(addr) ?? [] {
+            let was = uses.get_cloned(to) ?? 0
+            if (was | bits) == was { continue }
+            uses.insert(to, was | bits)
+            if edges.contains(to) { work.push(to) }
+        }
+    }
+    uses
 }
 
 /// Drop the unused part before planning expressions. In particular, converting

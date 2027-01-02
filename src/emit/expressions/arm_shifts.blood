@@ -1,75 +1,6 @@
 /// Readable ARM shift expressions.
 namespace emit
 
-/// A defined CLZ reaches the word width only for zero. After a logical
-/// shift by log2(width) just that bit remains. Require the whole choice
-/// from Lifter.leading_zeros, not a scan with an undefined zero case.
-priv fn clz_test(f: ir.Func, shift: ir.Node) -> Option<u32> {
-    let bits = shift.bits
-    if shift.op != .Shr || (bits != 32 && bits != 64) || !f.is_const(shift.b, if bits == 32 { 5 } else { 6 }) { return .None }
-    let count = f.node(shift.a)
-    if count.op != .Select || count.bits != bits || !f.is_const(count.b, bits.to_u64()) || f.node(count.b).bits != bits { return .None }
-    let rest = f.node(count.c)
-    if rest.op != .Sub || rest.bits != bits || !f.is_const(rest.a, bits.to_u64() - 1) || f.node(rest.a).bits != bits { return .None }
-    let scan = f.node(rest.b)
-    if scan.op != .HighBit || scan.bits != bits || f.node(scan.a).bits != bits { return .None }
-    let check = f.node(count.a)
-    if check.op != .Eq || check.bits != 1 || f.node(check.a).bits != f.node(check.b).bits { return .None }
-    let tested = f.resolve(check.a)
-
-    // Func.equality moves a constant across the comparison and can
-    // compare a byte or halfword before extension. The compared value
-    // must make the counted word zero modulo its full width.
-    let base = f.resolve(scan.a)
-    let expected: u64 = 0
-    let word = f.nodes[base]
-    if base != tested && (word.op is .Add | .Sub) {
-        let by = f.as_const(word.b)?
-        if f.node(word.b).bits != bits || f.node(word.a).bits != bits { return .None }
-        expected = if word.op == .Add { (0u64).wrapping_sub(by) & ir.mask(bits) } else { by }
-        base = f.resolve(word.a)
-    }
-    let k = f.as_const(check.b)?
-    let x = f.nodes[base]
-    if base != tested && (x.op is .Zext | .Sext) {
-        base = f.resolve(x.a)
-        let narrow = f.nodes[base].bits
-        if narrow >= bits { return .None }
-        if x.op == .Sext { k = ir.signed(k, narrow).to_u64() & ir.mask(bits) }
-    }
-    if base != tested || k != expected { return .None }
-    .Some(f.resolve(count.a))
-}
-
-/// Check the straight-line return once, even if its value is also inlined
-/// into many stores. Only the displayed expression changes.
-priv fn clz_spelling(mut f: ir.Func, plan: Plan, mut spellings: Map<u32, u32>) {
-    let .Return { value, .. } = f.blocks[0].end else { return }
-    if value == ir.NONE { return }
-    let id = f.resolve(value)
-    let shift = f.nodes[id]
-    let .Some(guard) = clz_test(f, shift) else { return }
-    // This spelling is for a direct result, not a snapshot saved across
-    // a call. A call producing the tested word or preceding its load is fine.
-    if !f.calls.is_empty() {
-        let source = f.resolve(f.node(guard).a)
-        let stmts: view Vec<ir.Stmt> = f.blocks[0].stmts
-        for i in 0..stmts.len() {
-            match stmts[stmts.len() - 1 - i] {
-                .Load(raw) | .Call(raw) if f.resolve(raw) == source => break
-                .Call(_) => return
-                _ => ()
-            }
-        }
-    }
-    // A shared count can outlive its input's variable. Read that name,
-    // never a second copy of the original call or load.
-    let predicate = if plan.is_named(f.resolve(shift.a)) {
-        f.fresh(ir.Node { op: .Eq, bits: 1, b: f.node(shift.a).b, ..shift })
-    } else { guard }
-    spellings.insert(id, f.fresh(ir.Node { op: .Zext, bits: shift.bits, a: predicate, b: ir.NONE, c: ir.NONE, imm: 0 }))
-}
-
 /// Register shifts on ARM take an eight-bit count. The lifter cannot rule
 /// out counts >= 32 while the loop phis still have missing inputs.
 /// Follow only a single value, with constants on the side. Evaluate the
@@ -391,12 +322,14 @@ priv fn tested_before(f: ir.Func, flow: Flow, block: u32) -> Vec<Stretch> {
 priv fn is_within(f: ir.Func, known: Vec<Stretch>, goal: Stretch) -> bool {
     let most = ir.mask(f.nodes[goal.value].bits)
     let left = Stretch { value: goal.value, first: 0, last: most }
+    // Memory can change between two loads.
+    let quiet: Set<u32> = Set.new()
     // One that goes around the end may only fit after another has taken numbers away, so ask them all
     // again until nothing changes. Each can take numbers away once.
     for _ in 0..=known.len() {
         let before = left
         for s in known {
-            if same(f, s.value, goal.value, false, 0) && common_stretch(left, s.first, s.last, most) is .Some(less) { left = less }
+            if same(f, s.value, goal.value, quiet, 0) && common_stretch(left, s.first, s.last, most) is .Some(less) { left = less }
         }
         if left.first == before.first && left.last == before.last { break }
     }
@@ -467,6 +400,35 @@ priv fn uncut_count(p: Printer, n: ir.Node) -> Option<ir.Node> {
     .Some(ir.Node { a: mask.a, ..widened })
 }
 
+/// The shift that the choice `id` belongs to, and its count, if it only stands for what 32-bit ARM makes of counts above 31.
+/// ASR saturates its count; LSL and LSR select a zero result, sometimes already cut to the width of a store.
+pub fn guarded_shift(f: ir.Func, id: u32) -> Option<(u32, u32)> {
+    let n = f.node(id)
+    if n.op != .Select { return .None }
+    let far = f.node(n.a)
+    if far.op != .Ult || !f.is_const(far.a, 31) { return .None }
+    let moved = f.resolve(n.c)
+    let result = f.is_const(n.b, 0)
+    if result && f.nodes[moved].op == .Trunc { moved = f.resolve(f.nodes[moved].a) }
+    if result {
+        if !(f.nodes[moved].op is .Shl | .Shr) || f.nodes[moved].bits != 32 { return .None }
+    } else if !f.is_const(n.b, 31) || n.bits != 32 { return .None }
+    let low = f.node(if result { f.nodes[moved].b } else { moved })
+    let mask = if low.op == .Zext { f.node(low.a) } else { low }
+    if mask.op != .And || !f.is_const(mask.b, 31) || f.resolve(mask.a) != f.resolve(far.b) { return .None }
+    .Some((moved, far.b))
+}
+
+/// The comparisons of such choices.
+pub fn shift_guards(f: ir.Func) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        if f.forward[i] == id && f.nodes[i].op == .Select && guarded_shift(f, id).is_some() { out.insert(f.resolve(f.nodes[i].a)) }
+    }
+    out
+}
+
 /// Mark the choice, never the underlying comparison: it can be shared
 /// with flags or an unguarded use after the loop. The planner's point is
 /// the actual assignment or a common dominator of every inline use,
@@ -475,26 +437,12 @@ priv fn arm_near_shifts(f: ir.Func, flow: Flow, order: Vec<u32>, p: Planner) -> 
     let near: Set<u32> = Set.new()
     let tested: Map<u32, Vec<Stretch>> = Map.new()
     for id in order {
-        let n = f.nodes[id]
-        if n.op != .Select || p.evaluated[id].block == ir.NONE { continue }
-        let far = f.node(n.a)
-        if far.op != .Ult || !f.is_const(far.a, 31) { continue }
-        // ASR saturates its count; LSL and LSR select a zero result,
-        // sometimes already cut to the width of a store.
-        let moved = f.resolve(n.c)
-        let result = f.is_const(n.b, 0)
-        if result && f.nodes[moved].op == .Trunc { moved = f.resolve(f.nodes[moved].a) }
-        let op = f.nodes[moved].op
-        if result {
-            if !(op is .Shl | .Shr) || f.nodes[moved].bits != 32 { continue }
-        } else if !f.is_const(n.b, 31) || n.bits != 32 { continue }
-        let low = f.node(if result { f.nodes[moved].b } else { moved })
-        let mask = if low.op == .Zext { f.node(low.a) } else { low }
-        if mask.op != .And || !f.is_const(mask.b, 31) || f.resolve(mask.a) != f.resolve(far.b) { continue }
         let at = p.evaluated[id].block
-        if near_in_loop(f, flow, p, at, far.b) || near_by_tests(f, flow, at, far.b, mut tested) {
+        if at == ir.NONE { continue }
+        let .Some((moved, count)) = guarded_shift(f, id) else { continue }
+        if near_in_loop(f, flow, p, at, count) || near_by_tests(f, flow, at, count, mut tested) {
             near.insert(id)
-            if op == .Shl { near.insert(moved) }
+            if f.nodes[moved].op == .Shl { near.insert(moved) }
         }
     }
     near
