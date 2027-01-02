@@ -1,0 +1,203 @@
+/// Finds objects on the stack of unoptimized code of which it only passes on the address of a later part.
+///
+/// What such code stores and loads again says nothing about that, see `find_members`: it does so with everything. But it also works
+/// out `&item.link` in two steps, first the address of `item`, then that of the member. Optimized code has just one number
+/// for both. Variables that lie below another by chance never get there in this way.
+namespace lift
+
+/// Whether the function sets up a frame pointer, as code without optimization does unless it is told not to.
+priv fn has_frame_pointer(w: World, g: cfg.Graph) -> bool {
+    let .Some(first) = g.index.get_cloned(g.entry) else { return false }
+    let size = w.convention.bytes()
+    for i in g.blocks[first].x86_code() ?? [] {
+        if w.tables.name(i.name) != "mov" { continue }
+        if i.operands[0] is .Reg(to) && i.operands[1] is .Reg(from) && to.class == .Gpr && from.class == .Gpr
+            && to.num == x86.RBP && from.num == x86.RSP && to.size.to_u64() == size { return true }
+    }
+    false
+}
+
+/// A direct argument address, or an address prepared even before the
+/// member is initialized, is evidence against an ordinary parameter home.
+/// The latter also covers a pointer sent on the stack or via a global.
+priv fn fills_arguments(w: World, g: cfg.Graph) -> bool {
+    if w.convention.style != .SystemV { return false }
+    for b in g.blocks {
+        let prepared: i64 = 0
+        for i in b.x86_code() ?? [] {
+            let name = w.tables.name(i.name)
+            if name == "call" { prepared = 0 }
+            if name == "lea" && gpr64(i.operands[0]) is .Some(to) && i.operands[1] is .Mem(m)
+                && m.base == x86.RBP && m.index == x86.NO_REG && m.disp < 0 {
+                if (w.convention.int_index(to) ?? 2) < 2 { return true }
+                prepared = m.disp
+            }
+            if prepared < 0 && name == "mov" && i.operands[0] is .Mem(m) && m.base == x86.RBP &&
+                m.index == x86.NO_REG && m.disp == prepared { return true }
+        }
+    }
+    false
+}
+
+/// With stack protection Clang can fold both steps into one lea even at
+/// -O0. It puts the protected object between the parameter homes and the
+/// cookie. Require initialization at *both* edges of the proposed prefix
+/// before the call, and reject a separate use of that space.
+priv fn protected_prefix(w: World, l: Lifter, o: Outgoing, passed: Vec<(u64, u32)>) -> Option<(i64, i64)> {
+    let c: view abi.Convention = w.convention
+    if c.style != .SystemV { return .None }
+    let f: view ir.Func = l.f
+    let entry = if f.blocks[0].end is .Jump(next) && f.blocks[0].stmts.is_empty() { next } else { 0u32 }
+    let code: view Vec<ir.Stmt> = f.blocks[entry].stmts
+    let guard = Option<i64>.None
+    let bottom = std.i64.MIN
+    let first = 0u64
+    for i in 0..code.len() {
+        let .Store { addr, value } = code[i] else { if guard.is_some() { break }; continue }
+        let v = f.node(value)
+        if v.op == .Canary { guard = frame_offset(f, addr); first = i + 1; continue }
+        if guard.is_none() { continue }
+        let input = f.nodes[f.bare(value)]
+        if input.op != .Input || (c.int_index(input.imm).is_none() &&
+            !(input.imm >= XMM_LOW.to_u64() && input.imm < XMM_LOW.to_u64() + c.float_count)) { break }
+        bottom = std.num.max(bottom, frame_offset(f, addr)? + (v.bits / 8).to_i64())
+        first = i + 1
+    }
+    let top = guard?
+    if bottom >= top || top >= 0 { return .None }
+    let last = first
+    while last < code.len() && !(code[last] is .Call) { last += 1 }
+    if last == code.len() { return .None }
+    let .Call(id) = code[last] else { return .None }
+    let call = f.node(id).imm
+    let end = top
+    for (index, arg) in passed {
+        if index != call { continue }
+        if frame_offset(f, arg) is .Some(at) && at >= bottom && at < end { end = at }
+    }
+    // Stack arguments are still stores at this point, not call operands.
+    if !stays_inside(w, f.calls[call].callee) {
+        for i in first..last {
+            if code[i] is .Store { addr, value } && frame_offset(f, value) is .Some(at) && at >= bottom && at < end &&
+                frame_offset(f, addr) is .Some(slot) && o.words.contains((ir.NONE, slot)) { end = at }
+        }
+    }
+    if end == top || end == bottom { return .None }
+    // With no homes there is no lower bound. Only take the other half
+    // of a single 16-byte copy spanning the escaped address.
+    if bottom == std.i64.MIN {
+        for i in first..last {
+            if code[i] is .Store { addr, value } && frame_offset(f, addr) == .Some(end - 8) && l.whole_copies.contains(value) &&
+                i + 1 < last && code[i + 1] is .Store { addr: next, .. } && frame_offset(f, next) == .Some(end) {
+                return .Some((end - 8, end))
+            }
+        }
+        return .None
+    }
+    let low = false
+    let high = false
+    for i in first..last {
+        match code[i] {
+            .Load(raw) => {
+                let v = f.node(raw)
+                if v.op == .Load && frame_offset(f, v.a) is .Some(at) && at >= bottom && at < end { return .None }
+            }
+            .Store { addr, value } => if frame_offset(f, addr) is .Some(at) {
+                let stop = at + (f.node(value).bits / 8).to_i64()
+                if at == bottom { low = true }
+                if at < end && stop >= end { high = true }
+            }
+            _ => return .None
+        }
+    }
+    if low && high { .Some((bottom, end)) } else { .None }
+}
+
+/// Notes that an instruction adds `by` to `value`, for `Lifter.add_parts`.
+pub fn Lifter.note_step(mut l: Lifter, value: u32, by: i64) {
+    // Only loops that are not complete yet hide that it is an address on the stack.
+    if by > 0 && l.f.node(value).op is .Frame | .Phi { l.steps.push((value, by)) }
+}
+
+/// The same for `add` and, if it `subtracts`, `sub`, where `value` is what the register has before.
+pub fn Lifter.note_added(mut l: Lifter, i: x86.Insn, value: u32, subtracts: bool) {
+    if i.operands[0] is .Reg(r) && r.num != x86.RSP && r.size == l.convention.word / 8 && i.operands[1] is .Imm { value: by, .. } { l.note_step(value, if subtracts { -by } else { by }) }
+}
+
+/// Where the object starts of which `steps` lead to `end`. A member of a member can take several of them.
+priv fn start_of(steps: Vec<(i64, i64)>, end: i64) -> i64 {
+    let start = end
+    while steps.find({ s => s.1 == start }) is .Some(step) { start = step.0 }
+    start
+}
+
+/// The places on the stack that the function passes to somebody unknown or stores somewhere, also with an index. An address in a
+/// variable only counts where that goes, unless somebody else can read the variable.
+priv fn places_given(w: World, f: ir.Func, steps: Vec<(i64, i64)>, o: Outgoing, passed: Vec<(u64, u32)>, lists: Set<i64>) -> Set<i64> {
+    let work: Vec<(u32, i64)> = [(value, 0) for (_, value) in passed]
+    let held: Map<i64, Vec<u32>> = Map.new()
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for s in f.blocks[b].stmts {
+            let .Store { addr, value } = s else { continue }
+            // The fields of a `va_list` lead to the saved registers, and functions of the library stay in the object that they get.
+            if frame_offset(f, addr) is .Some(at) {
+                if lists.contains(at) || (f.calls.any { c => stays_inside(w, c.callee) && o.written.contains((c.addr, at)) }) { continue }
+                // What nothing reads can be an argument.
+                if !o.words.contains((ir.NONE, at)) { held.push_entry(at, value); continue }
+            }
+            work.push((value, 0))
+        }
+    }
+    let out = Set<i64>.new()
+    let visits: Map<u32, u64> = Map.new()
+    let seen: Set<(u32, i64)> = Set.new()
+    while (try work.pop()).ok() is .Some((raw, by)) {
+        if raw == ir.NONE { continue }
+        let id = f.resolve(raw)
+        let n = f.nodes[id]
+        if n.op == .Frame {
+            let end = n.imm.to_i64().wrapping_add(by)
+            if !out.insert(end) { continue }
+            // Whoever has that can also read the variables from there on.
+            let start = start_of(steps, end)
+            for at in held.keys() { if at >= start { for value in held.get_cloned(at) ?? [] { work.push((value, 0)) } } }
+            continue
+        }
+        if !(n.op is .Phi | .Select | .Add | .Load) { continue }
+        // See `frames_among`.
+        let count = visits.get_cloned(id) ?? 0
+        if count == MOST_VISITS || !seen.insert((id, by)) { continue }
+        visits.insert(id, count + 1)
+        match n.op {
+            .Phi => for a in f.phis[n.imm].args { work.push((a, by)) }
+            .Select => { work.push((n.b, by)); work.push((n.c, by)) }
+            .Load => if frame_offset(f, n.a) is .Some(at) { for value in held.get_cloned(at) ?? [] { work.push((value, by)) } }
+            _ => if f.as_const(n.b) is .Some(k) { work.push((n.a, by.wrapping_add(ir.signed(k, n.bits)))) } else { work.push((n.a, by)); work.push((n.b, by)) }
+        }
+    }
+    out
+}
+
+/// Adds the objects that the steps in `l` show to `Outgoing.members`. Another translation can show more of them, when a pointer to an
+/// object is no longer in memory itself. `passed` is from `passed_values`.
+pub fn Lifter.add_parts(mut l: Lifter, w: World, passed: Vec<(u64, u32)>, lists: Set<i64>, mut o: Outgoing) {
+    let steps: Vec<(i64, i64)> = []
+    for (value, by) in l.steps {
+        let .Some(from) = frame_offset(l.f, value) else { continue }
+        let to = from.saturating_add(by)
+        // Where the frame ends, every object does. Every step has to go up, or `start_of` would not end.
+        if to > from && (to <= 0 || from >= l.convention.stack_start) && !steps.contains((from, to)) { steps.push((from, to)) }
+    }
+    if steps.is_empty() { return }
+    let is_new = false
+    for end in places_given(w, l.f, steps, o, passed, lists).items() {
+        let start = start_of(steps, end)
+        if start == end || (o.members.any { m => m.1 == end && m.0 <= start }) { continue }
+        o.members.retain { m => m.1 != end }
+        o.members.push((start, end))
+        is_new = true
+    }
+    if is_new { o.members.sort(); l.f.members = o.members.clone() }
+}
