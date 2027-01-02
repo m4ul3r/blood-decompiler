@@ -120,6 +120,14 @@ def fixtures(image):
     add('signed minimum fill', f'207c {STACK:08x} 203c 80000000 6004 10fc 0001 5380 6cf8 4e75')
     add('fill and search', f'207c {STACK:08x} 2248 7002 6004 10fc 007f 5380 6cf8 4210 7cff'
                            ' 4a11 6708 5246 43e9 0002 60f4 4e75')
+    # Enter at DBF: copy exactly three bytes, retaining the high word of D1.
+    add('copy with a dirty upper word', f'227c {STACK:08x} 22bc 5544 3322 41e9 000a 223c abcd 0003'
+                                        ' 6002 10d9 51c9 fffc 4e75')
+    # A carry skips the separator, resets two digits and reaches the marker.
+    add('backward byte propagation', f'207c {STACK:08x} 20bc 2039 2e39 43e8 0004'
+                                     ' 0c21 002e 6602 5389 5211 1611 0c03 0039 6f06 12bc 0030 60e8 4e75')
+    # Shift an extended selector, then use its low word for a word store.
+    add('scaled word store', f'207c {STACK:08x} 7403 48c2 e782 3602 31bc 1234 3000 4e75')
     # CMP sets all four flags, then BTST replaces Z only. A grouped compare
     # must not erase that intervening write or change the following BEQ.
     add('mixed flag producers', '7002 7201 6002 4e71 b081 0800 0000 6702 747f 4e75')

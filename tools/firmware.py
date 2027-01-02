@@ -49,7 +49,8 @@ StackCrossing = namedtuple('StackCrossing', 'call callee depth outputs')
 A5Guard = namedtuple('A5Guard', 'writes fixed ram')
 A5Write = namedtuple('A5Write', 'call offset size base assumed')
 FrameGuard = namedtuple('FrameGuard', 'crossings stream definition stop without_bytes')
-ReplayStop = namedtuple('ReplayStop', 'pc reason calls polls need if_first_exit')
+ReplayStop = namedtuple('ReplayStop', 'pc reason calls polls need following')
+NextStop = namedtuple('NextStop', 'pc reason calls offsets checked')
 WordBound = namedtuple('WordBound', 'address maximum stride')
 WordRead = namedtuple('WordRead', 'pc address maximum stride')
 WordGuard = namedtuple('WordGuard', 'reads exclusions')
@@ -964,22 +965,72 @@ def check_replay_need(image, sites, stop, stack, a5):
         raise ValueError('search limit disagrees with RAM, stack, ROM or write width')
 
 
+def check_trial_bounds(image, sites, checked, a5):
+    """Verify the reported operand widths. These are partial observations, not edges."""
+    last = -1
+    for item in checked:
+        if not isinstance(item, dict) or item.keys() != {'kind', 'pc', 'min', 'max'}:
+            raise ValueError('expected a trial operation and inclusive bounds')
+        at = address(item['pc'])
+        low, high = item['min'], item['max']
+        if (not decoded(sites, at) or at <= last or type(low) is not int or type(high) is not int
+                or not 0 <= low <= high <= 65535):
+            raise ValueError('invalid or unordered trial bound')
+        last = at
+        site = sites[at]
+        code = image.code(at)[:site.size]
+        word = int.from_bytes(code[:2], 'big')
+        if item['kind'] == 'copy_bytes':
+            body = at - 2
+            if (site.flow != 'branch' or site.target != body or site.size != 4 or word & 0xfff8 != 0x51c8
+                    or int.from_bytes(code[2:], 'big', signed=True) != -4 or not decoded(sites, body) or sites[body].size != 2
+                    or sites[body].flow != 'next' or image.available(body) <= 2):
+                raise ValueError('expected DBF back to a byte copy')
+            move = int.from_bytes(image.code(body)[:2], 'big')
+            src, dst = move & 7, (move >> 9) & 7
+            if move & 0xf1f8 != 0x10d8 or 7 in (src, dst) or src == dst:
+                raise ValueError('expected two distinct postincrement copy cursors')
+        elif item['kind'] == 'word_index':
+            if (a5 is None or a5 % 2 or high > 32767 or site.flow != 'next' or site.size < 4
+                    or word & 0xf1c0 != 0x3180 or code[-2] & 0x8f):
+                raise ValueError('expected a MOVE.W store with a nonnegative Dn.W index')
+        else:
+            raise ValueError('unknown trial operation')
+
+
 def parse_replay_stop(s):
-    if (not isinstance(s, dict) or s.keys() - {'polls', 'need', 'if_first_exit'} != {'pc', 'reason', 'calls'}
+    if (not isinstance(s, dict) or s.keys() - {'polls', 'need', 'if_first_exit', 'if_argument_disjoint'} != {'pc', 'reason', 'calls'}
             or not isinstance(s['reason'], str) or not s['reason'] or not isinstance(s['calls'], list)):
         raise ValueError('expected replay stop PC, reason and call chain')
     need = s.get('need')
     if 'need' in s and not isinstance(need, dict):
         raise ValueError('expected a structured replay obligation')
     following = None
-    if 'if_first_exit' in s:
-        item = s['if_first_exit']
-        if (not need or need.get('kind') not in ('padding', 'record') or not isinstance(item, dict)
-                or item.keys() != {'pc', 'reason', 'calls'}):
-            raise ValueError('expected a separate stop after an undecided loop')
-        following = parse_replay_stop(item)
+    alternatives = s.keys() & {'if_first_exit', 'if_argument_disjoint'}
+    if alternatives:
+        argument = bool(need and need.get('kind') == 'argument')
+        field = 'if_argument_disjoint' if argument else 'if_first_exit'
+        if alternatives != {field} or not need or need.get('kind') not in ('argument', 'padding', 'record'):
+            raise ValueError('expected a single alternative matching the unresolved obligation')
+        item = s[field]
+        fields = {'pc', 'reason', 'calls'}
+        if argument:
+            fields.add('offsets')
+        if (not isinstance(item, dict) or item.keys() - {'checked'} != fields or not isinstance(item['reason'], str)
+                or not item['reason'] or not isinstance(item['calls'], list)):
+            raise ValueError('expected a separate failure in the diagnostic replay')
+        offsets = item.get('offsets')
+        if argument:
+            if (not isinstance(offsets, list) or len(offsets) != 2 or any(type(x) is not int for x in offsets)
+                    or type(need.get('offset')) is not int or type(need.get('width')) is not int
+                    or not -65536 <= offsets[0] <= need['offset'] < need['offset'] + need['width'] <= offsets[1] <= 65540):
+                raise ValueError('expected output offsets covering the first argument write')
+        checked = item.get('checked', ())
+        if 'checked' in item and (not isinstance(checked, list) or not 1 <= len(checked) <= 32):
+            raise ValueError('expected a nonempty, bounded trial observation list')
+        following = NextStop(address(item['pc']), item['reason'], tuple(map(address, item['calls'])), offsets, checked)
         if following.pc == address(s['pc']):
-            raise ValueError('expected a different stop after the immediate exit')
+            raise ValueError('expected a different stop in the diagnostic replay')
     return ReplayStop(address(s['pc']), s['reason'], tuple(map(address, s['calls'])), parse_polls(s), need, following)
 
 
@@ -1019,9 +1070,11 @@ def check_frame_guard(image, sites, pc, dependencies, stack, a5):
             continue
         if stop.need is not None:
             check_replay_need(image, sites, stop, stack, a5)
-        if stop.if_first_exit and not decoded(sites, stop.if_first_exit.pc):
-            raise ValueError('expected a decoded first-exit stop')
-        for s in (stop, stop.if_first_exit):
+        if stop.following and not decoded(sites, stop.following.pc):
+            raise ValueError('expected a decoded diagnostic replay stop')
+        if stop.following:
+            check_trial_bounds(image, sites, stop.following.checked, a5)
+        for s in (stop, stop.following):
             if s and any(at not in sites or sites[at].flow != 'call' for at in s.calls):
                 raise ValueError('replay stop chain contains a non-call')
     for call, callee, _ in site.frame_guard.crossings:
@@ -1524,9 +1577,15 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None, byte_v
                             frame[field] = dict(pc=hex(stop.pc), reason=stop.reason, calls=list(map(hex, stop.calls)))
                             if stop.need:
                                 frame[field]['need'] = stop.need
-                            if follow := stop.if_first_exit:
-                                frame[field]['if_first_exit'] = dict(pc=hex(follow.pc), reason=follow.reason,
-                                                                     calls=list(map(hex, follow.calls)))
+                            if follow := stop.following:
+                                extra = dict(pc=hex(follow.pc), reason=follow.reason, calls=list(map(hex, follow.calls)))
+                                if follow.checked:
+                                    extra['checked'] = follow.checked
+                                if follow.offsets is not None:
+                                    extra['offsets'] = follow.offsets
+                                    frame[field]['if_argument_disjoint'] = extra
+                                else:
+                                    frame[field]['if_first_exit'] = extra
                             if stop.polls:
                                 check_replay_io(image, stack, a5, words, byte_values, stop.polls)
                                 frame[field]['polls'] = poll_evidence(stop.polls)

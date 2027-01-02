@@ -90,6 +90,17 @@ priv fn m68k_replay_write(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.
         }
         if !f.calls.is_empty() || p.report.base.is_some() {
             if !at.hint && at.origin is .Argument(by) {
+                if p.output_slot == .Some(by) {
+                    p.exploring = true
+                    // Diagnostic only: grant separation from live stack,
+                    // ROM and sampled inputs to just this argument. Other
+                    // RAM might alias it. Never forward an output value.
+                    let end = at.delta + size.to_i32()
+                    let (lo, hi) = p.output_span ?? (at.delta, end)
+                    p.output_span = .Some((std.num.min(lo, at.delta), std.num.max(hi, end)))
+                    f.ram.cells.clear()
+                    return true
+                }
                 p.need = .Some(.Argument { entry: p.report.entry, slot: by, offset: at.delta, width: size, low: f.regs[15].delta })
                 p.reason = "$size-byte store through argument at entry SP+$by"
                 if at.delta != 0 { p.reason.push(" (pointer offset ${at.delta})") }
@@ -202,7 +213,7 @@ priv fn m68k_replay_operand(f: M68kReplayPath, im: raw.Image, at: M68kValue, siz
     if size == 2 {
         let saved = m68k_replay_load(f.memory, im, m68k_replay_plus(at, -2), 4)
         if saved.origin is .SignedSpan(_) | .WordSpan(_) && m68k_word_maximum(saved) is .Some(top) {
-            return M68kValue { origin: .WordSpan(top.to_u16()), delta: saved.delta }
+            return M68kValue { origin: .WordSpan(top.to_u16()), ..saved }
         }
     }
     // A MOVEM.L spill can have an unknown high half and a known index
@@ -250,6 +261,7 @@ priv fn M68kReplayPath.multiple(mut f: M68kReplayPath, mut p: M68kReplayPass, im
                 f.regs[n] = m68k_replay_extended(m68k_replay_operand(f, im, at, i.size), i.size)
             }
         } else {
+            if i.size == 4 { m68k_name_cursor(mut p, mut f.regs[n]) }
             let value = if op is .Predec(r) && n == 8 + r { old } else { f.regs[n] }
             if !m68k_replay_write(mut p, mut f, im, at, i.size, value) { return false }
         }
@@ -289,6 +301,9 @@ priv fn m68k_replay_insn(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.I
         return m68k_replay_sp(mut p, mut f, m68k_replay_plus(old, 4))
     }
     if i.op is .Lea | .Pea {
+        if i.first is .Disp { base: .Address(reg), .. } | .Indirect(reg) | .Index { base: .Address(reg), .. } {
+            m68k_name_cursor(mut p, mut f.regs[8 + reg])
+        }
         let value = m68k_replay_address(f, i.first)
         if i.op == .Pea {
             let sp = m68k_replay_plus(f.regs[15], -4)
@@ -302,6 +317,7 @@ priv fn m68k_replay_insn(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.I
     let unary = i.second == .None
     let src = M68kValue {}
     if !unary {
+        if i.size == 4 && m68k_proof_reg(i.first) is .Some(n) { m68k_name_cursor(mut p, mut f.regs[n]) }
         let .Some(at) = f.address(mut p, i.first, i.size) else { return false }
         src = f.value(im, i.first, at, i.size)
         if !f.finish_access(mut p, i.first, i.size) { return false }
@@ -314,6 +330,12 @@ priv fn m68k_replay_insn(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.I
         dst = m68k_replay_sample(mut p, im, w, i, at, dst)
     }
     let value = match i.op {
+        .Move if m68k_proof_reg(op).is_none() => {
+            // Memory consumes the selected lanes directly. Merging with
+            // a fictitious old register would erase a bounded byte.
+            m68k_replay_logic(src, i.size, mut f.flags)
+            src
+        }
         .Move | .Moveq => m68k_replay_move(src, dst, i.size, mut f.flags)
         .Movea => m68k_replay_extended(src, i.size)
         .Adda | .Suba | .Addq | .Subq if op is .Address(_) => {
@@ -346,13 +368,14 @@ priv fn m68k_replay_insn(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.I
     }
     if !(i.op is .Cmp | .Cmpa | .Cmpi | .Cmpm | .Tst | .Btst) {
         if m68k_proof_reg(op) is .Some(reg) {
-            if reg < 8 && value.origin == .Unknown && p.report.base.is_some() &&
-                m68k_replay_range(i, src, dst) is .Some(range) {
+            // The size of a byte input does not depend on knowing its
+            // address. A stack-only proof can use its range, not its value.
+            if reg < 8 && value.origin == .Unknown && m68k_replay_range(i, src, dst) is .Some(range) {
                 value = range
                 let depth = f.calls.len()
                 // Transporting a bounded word through the argument list
                 // is not a reason to merge its new caller's alternatives.
-                if depth != 0 && i.size == 1 { f.calls[depth - 1].bounded_index = true }
+                if depth != 0 && i.size == 1 && p.report.base.is_some() { f.calls[depth - 1].bounded_index = true }
             }
             if !f.assign(mut p, reg, value) { return false }
         } else if !m68k_replay_write(mut p, mut f, im, at, i.size, value) {
@@ -363,6 +386,15 @@ priv fn m68k_replay_insn(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.I
                 p.reason = "cannot bound ${i.size}-byte store indexed by ${name}.$width"
             }
             return false
+        } else if p.report.base.is_some() && op is .Index { reg, long, .. } {
+            // A bounded selector can also arrive in a stack argument.
+            // It is the indexed use, not the transport of the word, that
+            // makes it useful to join alternative continuations here.
+            if at.origin is .Window(_) && !f.calls.is_empty() { f.calls[f.calls.len() - 1].bounded_index = true }
+            if p.exploring && i.op == .Move && i.size == 2 && !long && reg < 8 && at.origin is .Window(_) | .Number &&
+                m68k_word_maximum(f.regs[reg]) is .Some(hi) && hi <= 0x7fff {
+                m68k_trial_bound(mut p, i.addr, false, m68k_word_minimum(f.regs[reg]).to_u16(), hi.to_u16())
+            }
         }
         if op == .Predec(7) && i.op == .Move && i.size == 4 && i.first is .Address(_) {
             f.saves.push((at.delta, at.delta + 4))

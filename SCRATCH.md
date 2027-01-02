@@ -709,9 +709,13 @@ of the cursor. A contiguous RAM write interval is not one fact per byte.
 
 For an unresolved moving store report the local separation requirement,
 not an assumed array size. Replaying a fresh prefix with an immediate exit
-at an undecided probe or fill can expose an independent obstacle. Only a
-different stop may escape this experiment. Do not reuse its path state,
+at an undecided probe or fill can expose an independent obstacle. Retain
+only a different stop and the local bounds checked in the trial. Do not reuse its path state,
 pending branches, return facts or instruction allowance for a real proof.
+For a store through an incoming pointer, the independent question can
+instead grant separation from the stack, ROM and sampled inputs. Discard
+RAM facts that might alias it. The observed prefix of output offsets
+does not establish the size of the object or any callee-wide effect.
 
 For a decimal formatter the precision cap is local, not an output bound.
 Track the carry byte, point, directional padding loops and counted copy.
@@ -721,6 +725,23 @@ copy bound. Under ordered scratch pointers, a single sign contributes to
 the result and the full destination span but not to that copy. A stack
 window between direct frame references is not proof that every path
 stays inside it. Keep this evidence separate from register preservation.
+
+Copies of one ranged stack cursor have a common unknown displacement,
+not independently chosen endpoints. Only a full copy or a fixed offset
+keeps that identity. A backward update can establish a one-sided order
+if an intact earlier byte stops propagation and cannot itself be skipped.
+This can bound the difference without making either pointer concrete.
+A separately bounded low word is enough for DBF itself, but its unknown
+high word stays unknown on exit.
+
+For a conditional selector update, the arm with no index can still have
+the original sentinel. Do not forget the sentinel and the selected index
+at the same join before the default test. Word indexing and long indexing
+require separate checks, especially after extending and scaling a selector.
+Retain the scale through an intact byte lane only if the whole interval
+survives narrowing. A word reload cannot use that lane as a complete
+index. If two fields come from one small selection, consider each possible
+value once rather than combining unrelated choices of its fields.
 
 Use a signed long interval for a count only after a full-width definition
 or comparison. A partial word cannot supply a long count. At a bounded

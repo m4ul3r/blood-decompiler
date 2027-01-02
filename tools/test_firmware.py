@@ -214,6 +214,26 @@ class Coverage(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(need, base=None)
 
+    def test_trial_observations_use_actual_copy_and_index_widths_not_the_listing_text(self):
+        # A byte-copy DBF; a word store through D2.W; another store through D2.L.
+        rom = image('10d9 51c9 fffc 3180 2000 3180 2800 4e75')
+        rows = [row(0, text='move.b (a1)+,(a0)+', entry=True), row(2, 'branch', 'dbf d1,$0', 4, 0),
+                row(6, text='move.w d0,0(a0,d2.w)', size=4), row(10, text='move.w d0,0(a0,d2.w)', size=4),
+                row(14, 'return', 'rts')]
+        sites = parse(rom, *rows)
+        copy = dict(kind='copy_bytes', pc='0x2', min=1, max=6)
+        index = dict(kind='word_index', pc='0x6', min=0, max=4)
+        fw.check_trial_bounds(rom, sites, [copy, index], 0x2000)
+        for bad in [[index, copy], [copy, copy], [dict(copy, max=65536)], [dict(index, max=32768)],
+                    [dict(index, pc='0xa')], [dict(index, pc='0x2')], [dict(copy, pc='0x6')],
+                    [dict(copy, min=-1)], [dict(index, max=True)], [dict(copy, resolved=True)]]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fw.check_trial_bounds(rom, sites, bad, 0x2000)
+        with self.assertRaises(ValueError):
+            fw.check_trial_bounds(image('10d8 51c9 fffc 3180 2000 3180 2800 4e75'), sites, [copy], 0x2000)
+        with self.assertRaises(ValueError):
+            fw.check_trial_bounds(rom, sites, [index], None)
+
     def test_local_padding_room_and_incoming_pointer_are_distinct_non_scoring_obligations(self):
         rom = image('6104 4e92 4e75 6004 12fc 0030 5382 6cf8 4210 4e75')
         stack = (0x100, 0x200)
@@ -240,6 +260,33 @@ class Coverage(unittest.TestCase):
                     dict(arg, offset=False), dict(arg, slot=2), dict(arg, sp=-7), dict(arg, width=3)]:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 check(bad)
+
+    def test_argument_diagnostic_covers_its_original_write_and_never_proves_a_target(self):
+        rom = image('6104 4e92 4e75 3140 fffe 4214 4e75')
+        need = dict(kind='argument', entry='0x0', slot=4, offset=-2, width=2, sp=-8)
+        follow = dict(pc='0xa', reason='unknown destination', calls=['0x0'], offsets=[-2, 3])
+        stack = (0x100, 0x200)
+
+        def check(**other):
+            stop = dict(pc='0x6', reason='argument', calls=['0x0'], need=need, **other)
+            guard = dict(crossings=[dict(call='0x0', callee='0x6', register='a2')], replay_stop=stop)
+            rows = [row(0, 'call', 'bsr.b $6', target=6, entry=True),
+                    dict(row(2, 'call', 'jsr (a2)'), candidates=['0x4'], frame_guard=guard),
+                    row(4, 'return', 'rts', entry=True), row(6, text='move.w d0,-2(a0)', size=4, entry=True),
+                    row(10, text='clr.b (a4)'), row(12, 'return', 'rts')]
+            return fw.parse(map(json.dumps, rows), rom, stack)
+
+        result = fw.measure(rom, check(if_argument_disjoint=follow), None, None, stack)
+        self.assertEqual(result['indirect'][0]['frame_guard']['replay_stop']['if_argument_disjoint'], follow)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_stack'], 0)
+        for bad in [dict(follow, offsets=x) for x in (None, [], [-1, 0], [-2, -1], [-2, True], [-65537, 3])] + [
+                dict(follow, pc='0x6'), dict(follow, pc='0x8'), dict(follow, calls=['0xa']), dict(follow, complete=True)]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(if_argument_disjoint=bad)
+        with self.assertRaises(ValueError):
+            check(if_first_exit=follow)
+        with self.assertRaises(ValueError):
+            check(if_argument_disjoint=follow, if_first_exit=follow)
 
     def test_conditional_input_limit_is_the_last_count_before_the_next_chunk(self):
         # A selected slot load and a signed fill, width five and four chunks.

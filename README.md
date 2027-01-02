@@ -170,8 +170,20 @@ not rule out earlier matches.
 
 When present, `if_first_exit` gives a **different failure** from a fresh
 replay in which undecided arrivals at that one loop exit immediately.
-It never supplies a target, return effect or score. Its absence does not
-mean the rest of the path is proved.
+`if_argument_disjoint` asks instead what would still fail if writes
+through that one incoming pointer missed the live stack, ROM and sampled
+inputs. Other RAM values are forgotten. `offsets` encloses the writes
+seen before the new stop, relative to the argument value, with an
+exclusive upper endpoint. It is **not** a buffer size. Neither experiment
+supplies a target, return effect or score. Absence of a second stop does
+not mean the rest of the path is proved.
+
+`checked` inside an experiment lists up to 32 local bounds inspected
+before it stopped. `copy_bytes` counts the remaining bytes at a DBF
+test, not any store before the first test. `word_index` gives the byte
+index in Dn.W for a word store, not the address of that store. Both
+endpoints are inclusive. The ranges cover only the checks already made;
+they do not certify every path through the instruction.
 
 `profile_return` rows in `stack` show which invocations gained a return
 effect under the declared profile. Their `depth`, like `normal_return.depth`,
