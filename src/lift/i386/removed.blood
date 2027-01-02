@@ -280,7 +280,8 @@ pub fn World.find_removed(w: World, mut g: cfg.Graph) {
 
 /// The same for Windows, where most functions of other files take all of their arguments. Code that has room for the arguments of every
 /// call in its frame makes that room again behind such a call. This only counts if the stack pointer is back where it was at each
-/// return with it, and is not without it: the code can also make room for something else.
+/// return with it, and is not without it: the code can also make room for something else. As that only says how much all calls take
+/// together, one of them also has to get the address of a local variable that the code then looks at again, see `World.looks_again`.
 priv fn World.find_restored(w: World, mut g: cfg.Graph) {
     let calls: Vec<(u64, u64, u8)> = []
     for b in 0..g.blocks.len() {
@@ -288,13 +289,63 @@ priv fn World.find_restored(w: World, mut g: cfg.Graph) {
         // Behind the last room that was made again. A push before that is not for a later call.
         let start: u64 = 0
         for k in 0..code.len() {
-            if w.behind(code[k]) == .Unknown && w.room_restored(g, b, start, k) is .Some((size, end)) { calls.push((b, k, size)); start = end }
+            if w.behind(code[k]) != .Unknown { continue }
+            if w.room_restored(g, b, start, k) is .Some((size, end)) { calls.push((b, k, size)); start = end; continue }
+            // That one could have taken what is missing. Then it is not certain which call did.
+            if !(g.blocks[b].exit is .Stop) && w.has_pushed(code, start, k) && !w.drops_next(code, k + 1) { return }
         }
     }
     if calls.is_empty() || w.is_balanced(g, false) { return }
     for (b, k, size) in calls { g.blocks[b].edit_x86 { xs => xs[k].removes = size } }
-    if w.is_balanced(g, false) { return }
+    if w.is_balanced(g, false) && w.looks_again(g, calls) { return }
     for (b, k, _) in calls { g.blocks[b].edit_x86 { xs => xs[k].removes = 0 } }
+}
+
+/// Whether one of `calls` has the address of a place in the frame among the words that it takes off the stack, and the code then reads
+/// that place, or one further up in the frame, by the stack pointer, or works out its address. With another stack pointer, this would
+/// be another place than the callee got.
+priv fn World.looks_again(w: World, g: cfg.Graph, calls: Vec<(u64, u64, u8)>) -> bool {
+    let states = frame_offsets(w, g)
+    for (b, k, size) in calls {
+        let code = g.blocks[b].x86_code() ?? []
+        let state = states[b + 1]
+        // The addresses in the frame that the block has stored there, by place.
+        let held: Map<i64, i64> = Map.new()
+        for m in 0..k {
+            let i = code[m]
+            if w.tables.name(i.name) == "mov" && i.operands[0] is .Mem(to) && to.base == x86.RSP && to.index == x86.NO_REG && state[x86.RSP] != UNKNOWN {
+                let at = state[x86.RSP] + to.disp
+                let _ = held.remove(at)
+                if i386_whole(i.operands[1]) is .Some(r) && state[r] != UNKNOWN && state[r] < 0 { held.insert(at, state[r]) }
+            }
+            step_i386(w.tables, i, mut state, w.removed_by(i))
+        }
+        let top = state[x86.RSP]
+        if top == UNKNOWN { continue }
+        let lowest: i64 = 0
+        for at in held.keys() { if at >= top && at < top + size.to_i64() { lowest = std.num.min(lowest, held.get_cloned(at) ?? 0) } }
+        if lowest == 0 { continue }
+        step_i386(w.tables, code[k], mut state, size.to_i64())
+        let seen: Vec<bool> = Vec.filled(g.blocks.len(), false)
+        let work: Vec<(u64, u64, [i64; 32])> = [(b, k + 1, state)]
+        while (try work.pop()).ok() is .Some((at, start, before)) {
+            let state = before
+            for i in (g.blocks[at].x86_code() ?? [])[start..] {
+                let name: view str = w.tables.name(i.name)
+                for n in 0..4u64 {
+                    let .Mem(place) = i.operands[n] else { continue }
+                    if place.base != x86.RSP || state[x86.RSP] == UNKNOWN || !(name == "lea" || x86.reads_operand(name, i.count, n)) { continue }
+                    let from = state[x86.RSP] + place.disp
+                    if from >= lowest && from < 0 { return true }
+                }
+                step_i386(w.tables, i, mut state, w.removed_by(i))
+            }
+            for to in g.blocks[at].exit.targets() {
+                if g.index.get_cloned(to) is .Some(next) && !seen[next] { seen[next] = true; work.push((next.to_u64(), 0, states[next.to_u64() + 1])) }
+            }
+        }
+    }
+    false
 }
 
 /// How far the code lowers the stack pointer behind call `k` of block `at`, before anything else moves it, and the instruction after
@@ -302,13 +353,7 @@ priv fn World.find_restored(w: World, mut g: cfg.Graph) {
 /// shorter to push a register that the call has left with nothing in it.
 priv fn World.room_restored(w: World, g: cfg.Graph, at: u64, start: u64, k: u64) -> Option<(u8, u64)> {
     let code = g.blocks[at].x86_code() ?? []
-    let before = k
-    while before > start {
-        before -= 1
-        let name: view str = w.tables.name(code[before].name)
-        if name == "push" { return .None }
-        if name == "call" || moves_stack_i386(w.tables, code[before]) { break }
-    }
+    if w.has_pushed(code, start, k) { return .None }
     let written: u64 = 0
     for m in k + 1..code.len() {
         let i = code[m]
@@ -331,15 +376,39 @@ priv fn World.room_restored(w: World, g: cfg.Graph, at: u64, start: u64, k: u64)
     .None
 }
 
+/// Whether the code pushes something for call `k`, as far as that shows from `start` on.
+priv fn World.has_pushed(w: World, code: [x86.Insn], start: u64, k: u64) -> bool {
+    let at = k
+    while at > start {
+        at -= 1
+        let name: view str = w.tables.name(code[at].name)
+        if name == "push" { return true }
+        if name == "call" || moves_stack_i386(w.tables, code[at]) { return false }
+    }
+    false
+}
+
+/// Whether the code raises the stack pointer before anything else moves it, as it does to drop what it has pushed for a call.
+priv fn World.drops_next(w: World, code: [x86.Insn], start: u64) -> bool {
+    for i in code[start..] {
+        if w.tables.name(i.name) == "call" { return false }
+        if moves_stack_i386(w.tables, i) { return (stack_change_i386(w.tables, i) ?? 0) > 0 }
+    }
+    false
+}
+
 priv fn is_volatile_i386(r: u8) -> bool { r == x86.RAX || r == x86.RCX || r == x86.RDX }
 
 /// Whether nothing has a use for the `size` bytes that are pushed before instruction `from` of block `at`: on each way, the code drops
-/// them or writes something else on top of the stack before the next call, which could take them as arguments.
+/// them or writes something else to each word before the next call, which could take them as arguments.
 priv fn World.is_unused_push(w: World, g: cfg.Graph, at: u64, from: u64, size: i64) -> bool {
-    let seen: Set<u64> = Set.new()
-    let work: Vec<(u64, u64)> = [(at, from)]
-    while (try work.pop()).ok() is .Some((b, start)) {
+    let seen: Set<(u64, u64)> = Set.new()
+    // With a bit for each word that the code has written since.
+    let work: Vec<(u64, u64, u64)> = [(at, from, 0)]
+    let all: u64 = if size == 8 { 3 } else { 1 }
+    while (try work.pop()).ok() is .Some((b, start, before)) {
         let code = g.blocks[b].x86_code() ?? []
+        let written = before
         let is_over = for m in start..code.len() {
             let i = code[m]
             let name: view str = w.tables.name(i.name)
@@ -349,14 +418,17 @@ priv fn World.is_unused_push(w: World, g: cfg.Graph, at: u64, from: u64, size: i
                 if place.base != x86.RSP || (name == "mov" && n == 0) { continue }
                 if place.index != x86.NO_REG || place.disp < size { return false }
             }
-            if name == "mov" && i.operands[0] is .Mem(place) && place.base == x86.RSP && place.index == x86.NO_REG && place.disp == 0 && place.size == 4 { break true }
+            if name == "mov" && i.operands[0] is .Mem(place) && place.base == x86.RSP && place.index == x86.NO_REG && place.size == 4 {
+                if place.disp == 0 { written |= 1 } else if place.disp == 4 { written |= 2 }
+                if written & all == all { break true }
+            }
             if !moves_stack_i386(w.tables, i) { continue }
             // Without a number, this is the end of a function that has the frame in ebp.
             if (stack_change_i386(w.tables, i) ?? size) < size { return false }
             break true
         } else { false }
         if is_over { continue }
-        for to in g.blocks[b].exit.targets() { if g.index.get_cloned(to) is .Some(next) && seen.insert(next.to_u64()) { work.push((next.to_u64(), 0)) } }
+        for to in g.blocks[b].exit.targets() { if g.index.get_cloned(to) is .Some(next) && seen.insert((next.to_u64(), written)) { work.push((next.to_u64(), 0, written)) } }
     }
     true
 }
@@ -370,7 +442,7 @@ pub fn World.has_doubtful_stack(w: World, g: cfg.Graph) -> bool {
     let is_i386 = w.image.machine == .I386
     for b in g.blocks {
         for i in b.x86_code() ?? [] {
-            if if is_i386 { i.may_remove || (w.image.format == .Pe && i.removes == 0 && w.behind(i) == .Unknown) } else { w.calls_remover(i) } { return true }
+            if if is_i386 { i.may_remove || (w.image.format == .Pe && w.behind(i) == .Unknown) } else { w.calls_remover(i) } { return true }
         }
     }
     false
