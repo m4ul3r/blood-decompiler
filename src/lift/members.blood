@@ -5,6 +5,9 @@
 /// not load a number that it knows, and only keeps a value on the stack during a call if no register is left for it. Where one
 /// of these seems to happen right below such an address, somebody else looks at that place.
 ///
+/// If calls preserve no register for numbers, a number before such an address looks the same whether it is a field or not,
+/// so it counts as one.
+///
 /// Taking too much for a field keeps a variable in memory, where it has the same value. The other way round, the output
 /// would lose what the callee reads or writes.
 namespace lift
@@ -245,7 +248,7 @@ priv fn is_word(c: abi.Convention, f: ir.Func, id: u32, written: u64, has_extend
     let n = f.node(id)
     while n.op is .Trunc | .Zext | .Sext { n = f.node(n.a) }
     match n.op {
-        .Input => n.imm < 64
+        .Input => n.imm < XMM_LOW.to_u64()
         .Call | .Sub | .Mul | .And | .Or | .Xor | .Shl | .Shr | .Sar | .Neg | .Not | .Address | .Frame => true
         .Add => is_word_part(f, n.a) || is_word_part(f, n.b)
         _ => n.op.is_comparison()
@@ -253,6 +256,42 @@ priv fn is_word(c: abi.Convention, f: ir.Func, id: u32, written: u64, has_extend
 }
 
 priv fn is_word_part(f: ir.Func, id: u32) -> bool { f.node(id).op is .Const | .Address | .Frame | .Mul | .Shl | .Zext | .Sext }
+
+/// Whether a caller can have put an argument into `variable`, if that is a register.
+priv fn may_be_given(c: abi.Convention, variable: u64) -> bool {
+    if variable < XMM_LOW.to_u64() { return c.int_index(variable).is_some() }
+    if variable >= XMM_HIGH.to_u64() { return true }
+    let k = variable - XMM_LOW.to_u64()
+    k >= c.first_number() && k < c.first_number() + c.float_count
+}
+
+/// Whether all registers for numbers that calls preserve are in use, or there are none. `written` is from `Survey.written`.
+priv fn loses_numbers(c: abi.Convention, written: u64) -> bool { c.vectors > 0 && c.preserved_halves & ~(written >> 32) & 0xffff_ffff == 0 }
+
+/// The values that were in registers for numbers as such: arithmetic uses or makes them, or they come or go in one of
+/// the registers that the convention has for them.
+priv struct KeptNumbers { used: Vec<bool>, moved: Set<u32> }
+
+priv fn KeptNumbers.new(f: ir.Func, live: Vec<bool>) -> KeptNumbers {
+    let moved: Set<u32> = Set.new()
+    for call in f.calls { for v in call.floats { if v != ir.NONE { moved.insert(f.resolve(v)) } } }
+    for b in f.blocks { if b.end is .Return { float, .. } && float != ir.NONE { moved.insert(f.resolve(float)) } }
+    KeptNumbers { used: number_uses(f, live), moved }
+}
+
+priv fn KeptNumbers.has(s: KeptNumbers, f: ir.Func, raw: u32) -> bool {
+    let id = f.resolve(raw)
+    loop {
+        if s.used[id] || s.moved.contains(id) { return true }
+        let n = f.nodes[id]
+        match n.op {
+            .Input => return n.imm >= XMM_LOW.to_u64() && n.imm < X87.to_u64()
+            .CallExtra => return ir.extra_of(n).number().is_some()
+            .Trunc | .Zext => id = f.resolve(n.a)
+            _ => return n.op.is_float()
+        }
+    }
+}
 
 /// The blocks from which the function can still return, or all of them if it never does.
 priv fn can_return(f: ir.Func) -> Vec<bool> {
@@ -372,7 +411,7 @@ priv fn find_members(w: World, g: cfg.Graph, j: Jumps, l: Lifter, o: Outgoing, u
                         if spare.remove((b.to_u32(), at, f.resolve(value))) { continue }
                         let v = f.node(value)
                         if is_kept(c, v) || is_return_address(c, v) || v.op is .Undef | .Unknown { continue }
-                        if v.op == .Input && v.imm < 64 && c.int_index(v.imm).is_none() { continue }
+                        if v.op == .Input && !may_be_given(c, v.imm) { continue }
                         // `va_start` stores that, and a list is a variable of its own.
                         if v.op == .Frame && v.imm.to_i64() >= c.stack_start && c.has_list_pointer() { continue }
                         // No program stores where the linker keeps what it needs for a variable of threads.
@@ -436,16 +475,38 @@ priv fn find_members(w: World, g: cfg.Graph, j: Jumps, l: Lifter, o: Outgoing, u
     let found: Map<i64, i64> = Map.new()
     let returns = can_return(f)
     let has_spare = has_spare_register(c, l.survey.written)
+    // Where the function uses all of them, its code can still show that one was free.
+    let pressure: Option<Pressure> = if has_spare || w.image.machine != .X86 || kept.is_empty() { .None } else { .Some(Pressure.new(w, g, l)) }
+    let numbers: Option<KeptNumbers> = if loses_numbers(c, l.survey.written) && !kept.is_empty() { .Some(KeptNumbers.new(f, live)) } else { .None }
+    // The calls that can look at what is below each address.
+    let informed: Map<i64, Set<u64>> = Map.new()
     for s in kept {
         if s.is_read || !s.is_shown || s.is_passed { continue }
         // Without optimization, functions also store the parameters that they have no use for.
         if is_plain && keeps_frame && f.node(s.value).op == .Input { continue }
         // Compilers keep a value during a call that never returns, if they do not know that. When they run out of registers,
         // they also leave behind the store of a value that they no longer need.
-        if (!returns[s.block] || !has_spare) && f.as_const(s.value).is_none() { continue }
+        if f.as_const(s.value).is_none() {
+            if !returns[s.block] { continue }
+            if !has_spare && !(numbers is .Some(known) && known.has(f, s.value)) {
+                if !informed.contains(s.end) {
+                    let calls: Set<u64> = Set.new()
+                    if frame.given.get_view(s.end) is .Some(gift) {
+                        for b in 0..events.len() { for e in events[b] { if e is .Call(index, stmt) && gift.is_known(b.to_u32(), stmt) { calls.insert(f.calls[index].addr) } } }
+                    }
+                    informed.insert(s.end, move calls)
+                }
+                if !(pressure is .Some(p) && informed.get_view(s.end) is .Some(calls) && p.has_room_until(f, s.block, s.at, s.size, calls)) { continue }
+            }
+        }
         frame.note(u, s.at, s.size, mut found)
     }
-    let is_spare = !(is_plain && keeps_frame) && has_spare
+    let is_optimized = !(is_plain && keeps_frame)
+    let is_spare = is_optimized && (has_spare || pressure.is_some())
+    let rooms: Map<(i64, i64), bool> = Map.new()
+    // Numbers that could be fields.
+    let alike: Vec<(i64, i64)> = []
+    let bytes = c.bytes().to_i64()
     let has_extended = f.nodes.any { n => n.bits == 80 }
     let places: Vec<u32> = []
     if is_spare { for a in again { if a.is_late { places.push(a.block); for s in a.sources { places.push(kept[s].block) } } } }
@@ -453,13 +514,32 @@ priv fn find_members(w: World, g: cfg.Graph, j: Jumps, l: Lifter, o: Outgoing, u
     let users = if has_spare || again.is_empty() { Vec<Vec<u32>>.new() } else { f.users(live) }
     for a in again {
         if !a.is_late || (a.sources.any { s => kept[s].at > a.at || kept[s].at + kept[s].size < a.at + a.size }) { continue }
+        if is_optimized && numbers is .Some(known) && (known.has(f, a.id) || (a.sources.any { s => known.has(f, kept[s].value) })) {
+            // A place that also has other values is one where the compiler keeps what it has no register for.
+            let is_mixed = kept.any { s => s.at < a.at + a.size && a.at < s.at + s.size && (s.at != a.at || s.size != a.size
+                || (f.as_const(s.value).is_none() && !known.has(f, s.value) && is_word(c, f, s.value, l.survey.written, has_extended))) }
+            if !is_mixed { alike.push((a.at, a.size)) }
+            continue
+        }
+        let had_room = has_spare
+        if pressure is .Some(p) {
+            had_room = rooms.get_cloned((a.at, a.size)) ?? p.had_room(f, a.at, a.size)
+            rooms.insert((a.at, a.size), had_room)
+        }
         let first = f.as_const(kept[a.sources[0]].value)
         // Without a register left, a number can also be there to be copied, as a part of a structure. No compiler tests what it knows.
         let is_known = first.is_some() && (a.sources.all { s => f.as_const(kept[s].value) == first && kept[s].at == a.at })
-            && (has_spare || (users[a.id].any { u => u != ir.NONE && f.nodes[u].op.is_comparison() }))
+            && (had_room || (users[a.id].any { u => u != ir.NONE && f.nodes[u].op.is_comparison() }))
         // Saving a register costs one store and one load, so a value that needs at least as many gets one.
-        let is_cheap = is_spare && always.contains(a.block) && (a.sources.all { s => always.contains(kept[s].block) && is_word(c, f, kept[s].value, l.survey.written, has_extended) })
+        let is_cheap = is_spare && had_room && always.contains(a.block) && (a.sources.all { s => always.contains(kept[s].block) && (pressure.is_some() || is_word(c, f, kept[s].value, l.survey.written, has_extended)) })
         if is_known || is_cheap { frame.note(u, a.at, a.size, mut found) }
+    }
+    // Nothing tells a number that is a field from one that is only kept during the call. In memory, both are right. With a place
+    // for something else in between, it is no field.
+    alike.sort()
+    while (try alike.pop()).ok() is .Some((at, size)) {
+        let end = frame.above(u, at, size) ?? continue
+        if (at + size + bytes - 1) & -bytes >= (found.get_cloned(end) ?? end) { frame.note(u, at, size, mut found) }
     }
     // What the function reads after that and never writes, somebody else has written there.
     for b in 0..events.len() {
