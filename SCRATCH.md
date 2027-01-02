@@ -2119,13 +2119,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the call shows which it is (`ir.Call.long_double`). A format that only shows once the whole function is lifted has
   the function lifted again, since it says how many words each argument has.
 - On i386, functions that take their arguments off the stack (`ret N`) are known if they are in the same file, and so are
-  `div`, `ldiv`, `lldiv` and `imaxdiv` (`src/lift/i386/removed.blood`). After other imports, and after calls through a
-  pointer, the code around the call tells whether four bytes are gone: the stack pointer is a multiple of 16 before the
-  next call, and back where it was at the end (`World.find_removed`). If nothing tells, it is taken to be where cdecl
-  leaves it. A unit makes such a call safe for both, and `fragments` do if it passes an address on the stack first. In
-  code that does not keep the stack at multiples of 16, only the end of the function tells. If that does not fit, there
-  is a note. `stdcall` and `fastcall`
-  functions with more than one word on the stack are plain C functions in the output, which leave it there.
+  `div`, `ldiv`, `lldiv` and `imaxdiv` (`src/lift/i386/removed.blood`). On Windows a caller can pass a local's address
+  in the space it set aside for arguments and make that space again after the call. When the caller uses the local again
+  and only this reading balances the stack at each return, the local is still at the address the callee was given.
+  Elsewhere, after other imports and calls through a pointer, the code around the call tells whether four bytes are gone:
+  the stack pointer is a multiple of 16 before the next call and back where it was at the end (`World.find_removed`).
+  If nothing tells, it is taken to be where `cdecl` leaves it. A unit makes such a call safe for both, and `fragments`
+  do if it passes an address on the stack first. In code that does not keep the stack at multiples of 16, only the end
+  of the function tells. If that does not fit, there is a note. `stdcall` and `fastcall` functions with more than one
+  word on the stack are plain C functions in the output, which leave it there.
 - What a call leaves in a second register is lost, without a note, if only a call through a pointer takes it from there, as
   in `adder(w.a + w.b, w.c)` right after `w = make(x, y)` on ARM64, or if a function returns what one behind a pointer
   returned and nothing shows that it is two words. `tests/fixtures/i386.c` has such functions for i386 only.
