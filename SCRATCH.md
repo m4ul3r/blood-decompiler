@@ -675,8 +675,34 @@ Union all output ranges but intersect returned bytes, registers and flags
 before the next outer call. A bounded mask must cover every submask.
 For a loop-carried call, compute the actual target at each visit and
 verify the return before continuing. The call cannot justify itself.
-Unknown stores, polling without a proved exit and exhausted bounds stop
-the proof. The reported stop is a limit, not a claim about the hardware.
+Unknown stores and exhausted bounds stop the proof. A side-effect-free
+status test with a sole EQ/NE back edge has one possible exit condition.
+Check the state there without assuming that the exit ever occurs. Never
+forward any byte of a polled cell, including aliases through other widths.
+Fixed outputs outside the data window can be excluded from the stack but
+cannot supply inputs. Reuse register-only arithmetic summaries without
+guessing numeric results or the CCR. These are facts about normal returns,
+not a model of interrupt delivery.
+Close small counter loops only when rechecking every possible back edge
+stops weakening the head. Union all writes and intersect returning facts
+even when the trip count is unknown. Leave moving stores to instruction
+replay. For a bounded digit stream, check the actual destination against
+live saves, stacked PCs and the reread pointer, and retain every possible
+length rather than assuming a typical number of digits.
+After a zero-extended byte, a shifted or scaled word can bound a
+nonnegative index. Keep the full possible span, including gaps. Reject
+word wrap or an unknown long index, and invalidate every overlapping
+RAM fact, including pointers starting before that span. These bounds
+do not establish actual index values or the size of a declared object.
+
+For a decimal formatter the precision cap is local, not an output bound.
+Track the carry byte, point, directional padding loops and counted copy.
+The count passed to a DBF loop entered at its test is the low word of
+the cursor difference plus one. Require no truncation before deriving a
+copy bound. Under ordered scratch pointers, a single sign contributes to
+the result and the full destination span but not to that copy. A stack
+window between direct frame references is not proof that every path
+stays inside it. Keep this evidence separate from register preservation.
 
 Only a further pass may consume explicit `--byte` values at directly
 attributable byte tests. Keep sampled bytes separate from all written

@@ -1,0 +1,214 @@
+/// A service routine can write both ordinary RAM and fixed output ports.
+/// Neither a device address nor a RAM displacement establishes separation
+/// from the stack. Only coherent, non-polled RAM can supply a later load.
+namespace cfg
+
+priv fn m68k_outside_ram(base: u64, address: u64) -> bool {
+    ((address + 0x8000).wrapping_sub(base) & (M68K_RAM_BUS - 1)) >= 0x1_0000
+}
+
+priv fn m68k_replay_bus(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image,
+                         base: u64, address: u64, size: u8, value: M68kValue) -> bool {
+    let start = address & (M68K_RAM_BUS - 1)
+    if !m68k_outside_ram(base, start) {
+        let stored = if m68k_poll_alias(p.catalog, start, size) { M68kValue {} } else { value }
+        return m68k_ram_store(mut f.ram, im, base, address, size, stored, mut p.report.writes)
+    }
+    let end = start + size.to_u64()
+    if end > M68K_RAM_BUS || size > 1 && start & 1 != 0 ||
+        !p.bounds.misses(start, end) || !im.misses_rom(start, end) { return false }
+    for byte in start..end {
+        if !m68k_outside_ram(base, byte) || im.byte_value(byte).is_some() || im.word_bound(byte & ~1u64).is_some() { return false }
+    }
+    m68k_ram_span(mut p.report.fixed, start, end)
+}
+
+/// Summarized writes are may-writes. Forget every overlapping fact even
+/// if the same value is present on a particular path through the callee.
+priv fn m68k_forget_effect(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image, base: u64,
+                            start: u64, count: u64) -> bool {
+    if count > MOST_M68K_RAM_BYTES { return false }
+    if !m68k_outside_ram(base, start) { return m68k_ram_forget(mut p, mut f, im, base, start, count) }
+    for off in 0..count {
+        if !m68k_replay_bus(mut p, mut f, im, base, start + off, 1, M68kValue {}) { return false }
+    }
+    true
+}
+
+/// Supply only intact constants from the actual caller, rebased to its
+/// current SP. Indexing through an unknown input is still a barrier.
+priv fn m68k_replay_indexed(mut p: M68kReplayPass, f: M68kReplayPath, im: raw.Image, w: M68kWalk,
+                            saves: M68kSaves, to: u64) -> Option<M68kEffect> {
+    if p.specializations >= 64 { return .None }
+    let caller = m68k_index_blank()
+    for k in 0..caller.spills.len() {
+        let by = 4 * k.to_i64()
+        let at = m68k_replay_plus(f.regs[15], by)
+        if at.origin != .Input(15) || at.delta > -4 { break }
+        let v = m68k_replay_operand(f, im, at, 4)
+        if m68k_index_width(v) == 0 { continue }
+        caller.spills[caller.count] = M68kSpill { at: by.to_i32(), value: v }
+        caller.count += 1
+    }
+    if caller.count == 0 { return .None }
+    p.specializations += 1
+    let left = MOST_M68K_PROOF_EDGES
+    let effect = m68k_index_effect(im, w, saves.effects, to, caller, 1, mut left)?
+    if effect.pop != 0 || effect.writes.is_empty() || !effect.fixed.is_empty() { return .None }
+    .Some(move effect)
+}
+
+/// A conditional frame summary is not a callee-wide fact. Bind every
+/// pointer before invalidating any caller bytes. An output must be in
+/// checked RAM or above this invocation's incoming PC, disjoint from all
+/// outstanding saves and return addresses. No unresolved edge is allowed.
+priv fn m68k_replay_frame(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image, base: u64,
+                          e: M68kEffect, next: u64) -> Option<bool> {
+    if e.conditional_edge || e.variable_depth || e.stream || e.unknown || e.below_sp ||
+        e.pop != 0 || !e.fixed.is_empty() || e.writes.is_empty() { return .None }
+    let top = f.regs[15]
+    let outputs: Vec<M68kValue> = Vec.with_capacity(e.writes.len())
+    for write in e.writes {
+        let v = write.address
+        if v.hint || write.width <= 0 || write.width.to_u64() > MOST_M68K_RAM_BYTES { return .None }
+        let ptr = match v.origin {
+            .Input(13) => f.regs[13]
+            .Argument(by) if by >= 4 => m68k_replay_load(f.memory, im, m68k_replay_plus(top, by.to_i64() - 4), 4)
+            _ => return .None
+        }
+        let at = m68k_replay_plus(ptr, v.delta.to_i64())
+        if at.hint { return .None }
+        if at.origin == .Input(15) {
+            if at.delta < top.delta || at.delta + write.width > 0 { return .None }
+        } else if at.origin != .Number { return .None }
+        outputs.push(at)
+    }
+    for k in 0..outputs.len() {
+        let at = outputs[k]
+        let count = e.writes[k].width.to_u64()
+        if at.origin == .Number {
+            if !m68k_forget_effect(mut p, mut f, im, base, at.delta.to_u32().to_u64(), count) { return .Some(false) }
+        } else {
+            if f.calls.is_empty() {
+                let lo = (at.delta - top.delta).to_u64()
+                if !m68k_replay_output(mut p.report.crossings[f.crossing].outputs, lo, lo + count) { return .Some(false) }
+            }
+            for off in 0..count {
+                if !m68k_replay_write(mut p, mut f, im, m68k_replay_plus(at, off.to_i64()), 1, M68kValue {}) { return .Some(false) }
+            }
+        }
+    }
+    let kept = m68k_frame_mask(e).to_u16() << 8
+    for n in 0..8u8 {
+        if e.regs[n] == (M68kValue { origin: .Input(n) }) { kept |= 1u16 << n.to_u16() }
+    }
+    let r = M68kReturn { kept, pop: 0, depth: (-e.lowest_sp).to_u64() }
+    m68k_replay_finish(mut p, mut f, r, next)
+}
+
+/// No helper is recognized by name. Only consume a strict summary with
+/// no unaccounted writes. Leave routines that generate addresses, forward
+/// RAM cells, or produce a variable stack to the instruction interpreter.
+priv fn m68k_replay_summary(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image, w: M68kWalk, saves: M68kSaves,
+                            to: u64, r: M68kReturn, next: u64) -> Option<bool> {
+    let e = saves.effects.get_view(to)?
+    if e.below_sp { return .None }
+    let kept = r.kept
+    if e.unknown {
+        let base = p.report.base?
+        if r.pop != 0 || !e.fixed.is_empty() || (saves.restored.get_cloned(to) ?? 0) & ~(kept >> 8).to_u8() == 0 { return .None }
+        let indexed = m68k_replay_indexed(mut p, f, im, w, saves, to)?
+        if indexed.variable_depth || (-indexed.lowest_sp).to_u64() > r.depth { return .None }
+        for write in indexed.writes {
+            let at = m68k_global_address(base, write.address.delta)
+            if !m68k_forget_effect(mut p, mut f, im, base, at, write.width.to_u64()) { return .Some(false) }
+        }
+        // A numeric index can itself be saved around a nested writer.
+        // The specialized proof has checked every store against A5, so
+        // its intact Dn saves are just as usable as its An saves.
+        for n in 0..15u8 {
+            if indexed.regs[n] == (M68kValue { origin: .Input(n) }) { kept |= 1u16 << n.to_u16() }
+        }
+    } else if r.pop == 0 {
+        if e.writes.is_empty() && e.fixed.is_empty() {
+            // Register arithmetic can contain data-dependent normalization
+            // loops. Its output bits and CCR are not needed for a frame proof.
+            if r.depth == 0 || kept & 0x7f00 != 0x7f00 { return .None }
+        } else {
+            let base = p.report.base?
+            if !m68k_only_a5(e) || !e.fixed.any({ span => m68k_outside_ram(base, span.0) }) { return .None }
+            for write in e.writes {
+                let at = m68k_global_address(base, write.address.delta)
+                if !m68k_forget_effect(mut p, mut f, im, base, at, write.width.to_u64()) { return .Some(false) }
+            }
+            for (lo, hi) in e.fixed {
+                if !m68k_forget_effect(mut p, mut f, im, base, lo, hi - lo) { return .Some(false) }
+            }
+            // The whole footprint is disjoint from live slots. This
+            // discharges the same spill condition for both Dn and An.
+            for n in 0..15u8 {
+                let v = e.regs[n]
+                if v.origin == .Input(n) && v.delta == 0 { kept |= 1u16 << n.to_u16() }
+            }
+        }
+    } else {
+        // An arithmetic helper may move the stacked PC over arguments.
+        // Only the discarded part may be written, never a surrounding save.
+        if !e.fixed.is_empty() { return .None }
+        for write in e.writes {
+            let v = write.address
+            if v.hint || v.origin != .Input(15) || v.delta < 4 || v.delta + write.width > 4 + e.pop { return .Some(false) }
+            let at = f.regs[15].delta + v.delta - 4
+            for (lo, hi) in f.saves { if lo < at + write.width && at < hi { return .Some(false) } }
+            if f.calls.is_empty() && !m68k_replay_output(mut p.report.crossings[f.crossing].outputs,
+                (v.delta - 4).to_u64(), (v.delta - 4 + write.width).to_u64()) { return .Some(false) }
+        }
+    }
+    m68k_replay_finish(mut p, mut f, M68kReturn { kept, ..r }, next)
+}
+
+priv fn m68k_replay_finish(mut p: M68kReplayPass, mut f: M68kReplayPath, r: M68kReturn, next: u64) -> Option<bool> {
+    let top = f.regs[15]
+    if !m68k_replay_sp(mut p, mut f, m68k_replay_plus(top, -4 - r.depth.to_i64())) ||
+        !m68k_replay_sp(mut p, mut f, m68k_replay_plus(top, r.pop.to_i64())) { return .Some(false) }
+    if f.calls.is_empty() {
+        p.report.crossings[f.crossing].depth = std.num.max(p.report.crossings[f.crossing].depth, 4 + r.depth)
+        p.report.crossings[f.crossing].kept &= r.kept
+        p.report.crossings[f.crossing].returned = true
+    }
+    for n in 0..15u16 {
+        if r.kept & (1u16 << n) == 0 { f.regs[n] = M68kValue {} }
+    }
+    f.flags = M68kReplayFlags {}
+    f.pc = next
+    .Some(true)
+}
+
+/// The digit values need not be known. Forget the complete output and
+/// keep every possible length, including the empty string. Never use an
+/// argument pointing into an active save or a nested return PC.
+priv fn m68k_replay_digits(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image,
+                           digits: M68kDigitReturn, next: u64) -> Option<bool> {
+    let top = f.regs[15]
+    let arg = m68k_replay_plus(top, digits.argument.to_i64() - 4)
+    let dst = m68k_replay_load(f.memory, im, arg, 4)
+    if dst.hint || dst.origin != .Input(15) || dst.delta < top.delta ||
+        dst.delta < arg.delta + 4 && dst.delta + digits.width > arg.delta ||
+        p.pending.len() + digits.width.to_u64() > 32 { return .None }
+    if !m68k_replay_sp(mut p, mut f, m68k_replay_plus(top, -4 - digits.depth.to_i64())) ||
+        !m68k_replay_sp(mut p, mut f, top) { return .Some(false) }
+    for k in 0..digits.width {
+        let at = m68k_replay_plus(dst, k.to_i64())
+        if !m68k_replay_write(mut p, mut f, im, at, 1, M68kValue {}) { return .Some(false) }
+    }
+    for n in 1..15u16 { if digits.kept & (1u16 << n) == 0 { f.regs[n] = M68kValue {} } }
+    f.flags = M68kReplayFlags {}
+    f.pc = next
+    for n in 1..digits.width {
+        let other = f.clone()
+        other.regs[0] = m68k_replay_bits(n.to_u32())
+        p.pending.push(move other)
+    }
+    f.regs[0] = m68k_replay_bits(0)
+    .Some(true)
+}

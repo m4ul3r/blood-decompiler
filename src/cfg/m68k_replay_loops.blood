@@ -1,0 +1,128 @@
+/// A data-dependent counter need not have a known trip count for writes
+/// through invariant addresses to be bounded. At a backward branch, try
+/// to close a small forward-only body with one exit. The loop head
+/// may only lose facts. This analysis does not establish termination.
+namespace cfg
+
+/// Do not widen counted copies or indexed stores. A conditional back
+/// edge is eligible around a register shift or arithmetic calls with
+/// checked summaries. Every iteration must restore the head's stack.
+priv fn m68k_replay_loop_shape(im: raw.Image, w: M68kWalk, head: u64, end: m68k.Insn, outer: bool) -> Option<u64> {
+    let back = end.addr
+    if back <= head || back - head > 256 { return .None }
+    let pc = head
+    let exit: Option<u64> = if end.op == .Bra { .None } else { .Some(back + end.len) }
+    let called = false
+    let shifted = false
+    let early_exit = false
+    while pc < back {
+        let i = m68k_stream_next(im, w, mut pc)?
+        if i.op is .Bcc(_) | .Bra {
+            let to = i.target()?
+            if to <= i.addr { return .None }
+            if to > back {
+                if exit.is_some() && exit != .Some(to) || w.steps.get_cloned(to)?.bad { return .None }
+                exit = .Some(to)
+                early_exit = true
+            }
+        } else if i.flow() == .Call {
+            if outer || i.target().is_none() || end.op == .Bra { return .None }
+            called = true
+        } else {
+            if outer {
+                let dest = if i.second == .None { i.first } else { i.second }
+                if !(dest is .Data(_) | .Address(_)) || i.first is .Predec(_) | .Postinc(_) { return .None }
+            }
+            if i.op is .Asl | .Asr | .Lsl | .Lsr && i.second is .Data(_) { shifted = true }
+            if i.flow() != .Next || i.address_kills() & M68K_A5_BIT != 0 || i.op is .Pea | .Movem | .Link | .Unlk | .Exg ||
+                i.second == .Address(7) || i.first is .Predec(_) | .Postinc(7) ||
+                i.second is .Postinc(_) | .Index { .. } || i.second is .Predec(n) && n != 7 ||
+                i.second == .None && i.first is .Postinc(_) { return .None }
+            if i.second == .None && i.first is .Index { .. } && i.op != .Tst { return .None }
+        }
+    }
+    if pc != back || end.op != .Bra && !called && !shifted && !early_exit { return .None }
+    exit
+}
+
+/// Intersect register and memory facts from the back edge with the initial
+/// head. Memory meets remove facts, never replace them. Entry and exit
+/// snapshots always refer to the same pending invocation and stack depth.
+priv fn m68k_loop_weaken(mut head: M68kReplayPath, edge: M68kReplayPath) -> Option<bool> {
+    let memory = head.memory.cells.len() + head.ram.cells.len()
+    let changed = for n in 0..15 {
+        if head.regs[n].origin != .Unknown && head.regs[n] != edge.regs[n] { break true }
+    } else { false }
+    let lost_flags = head.flags != (M68kReplayFlags {}) && head.flags != edge.flags
+    if !m68k_meet_return(mut head, edge) { return .None }
+    .Some(changed || lost_flags || memory != head.memory.cells.len() + head.ram.cells.len())
+}
+
+priv fn m68k_close_replay_loop(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image,
+                                w: M68kWalk, saves: M68kSaves, head: u64, end: m68k.Insn, exit: u64, limit: u64) -> bool {
+    let back = end.addr
+    // For Bcc the first visit itself can exit. Do not omit that state
+    // even if the condition becomes known on a subsequent iteration.
+    f.pc = exit
+    let done: Option<M68kReplayPath> = if end.op == .Bra { .None } else { .Some(f.clone()) }
+    f.pc = head
+    let paths: Vec<M68kReplayPath> = []
+    for _ in 0..16u64 {
+        let changed = false
+        paths.push(f.clone())
+        while paths.try_pop() is .Some(branch) {
+            let state = move branch
+            loop {
+                let pc = state.pc
+                if pc == exit {
+                    if done is .Some(old) {
+                        if !m68k_meet_return(mut state, old) { return false }
+                    }
+                    done = .Some(move state)
+                    break
+                }
+                if pc < head || pc > back || p.report.steps >= limit { return false }
+                p.report.steps += 1
+                if pc == back {
+                    let take = m68k_replay_branch(mut state, end)
+                    if take != .Some(false) {
+                        state.pc = head
+                        let .Some(loss) = m68k_loop_weaken(mut f, state) else { return false }
+                        changed = changed || loss
+                    }
+                    if take == .Some(true) { break }
+                    state.pc = exit
+                    continue
+                }
+                let .Some(i) = m68k_read(im, w, pc) else { return false }
+                if i.op is .Bcc(_) | .Bra {
+                    let .Some(to) = i.target() else { return false }
+                    let take = m68k_replay_branch(mut state, i)
+                    if take.is_none() {
+                        if paths.len() >= 16 { return false }
+                        let other = state.clone()
+                        other.pc = to
+                        paths.push(move other)
+                    }
+                    state.pc = if take == .Some(true) { to } else { pc + i.len }
+                } else if i.flow() == .Call {
+                    let .Some(to) = i.target() else { return false }
+                    let .Some(r) = saves.returns.get_cloned(to) else { return false }
+                    let .Some(e) = saves.effects.get_view(to) else { return false }
+                    if e.unknown || !e.fixed.is_empty() || r.pop == 0 && !e.writes.is_empty() ||
+                        m68k_replay_summary(mut p, mut state, im, w, saves, to, r, pc + i.len) != .Some(true) ||
+                        state.regs[13] != f.regs[13] { return false }
+                } else {
+                    if !m68k_replay_insn(mut p, mut state, im, w, i) { return false }
+                    state.pc = pc + i.len
+                }
+            }
+        }
+        if !changed {
+            let .Some(out) = done else { return false }
+            f = move out
+            return true
+        }
+    }
+    false
+}

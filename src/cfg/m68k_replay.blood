@@ -24,6 +24,13 @@ pub struct M68kReplay {
     /// Canonical half-open physical intervals, never guest stack bytes.
     pub writes: Vec<(u64, u64)> = []
     pub reads: Vec<M68kByteUse> = []
+    /// Physical write exclusions outside the data window, never forwarded.
+    pub fixed: Vec<(u64, u64)> = []
+    pub polls: Vec<M68kPoll> = []
+    /// One checked LEA and the actual visit counts for a loop with
+    /// mutually reachable register calls. Empty for an individual proof.
+    pub definition: u64 = 0
+    pub joint: Vec<(u64, u64)> = []
 }
 
 /// A checked invocation can be a crossing of a later target proof, or
@@ -38,6 +45,7 @@ pub struct M68kReplayStop {
     pub pc: u64
     pub reason: str
     pub calls: Vec<u64>
+    pub polls: Vec<M68kPoll> = []
 }
 
 priv struct M68kReplayPass {
@@ -52,6 +60,8 @@ priv struct M68kReplayPass {
     through: bool = false
     blocked_by: Option<u64> = .None
     reason: str = ""
+    catalog: M68kPolls = M68kPolls {}
+    specializations: u64 = 0
 }
 
 /// The actual instruction must select this address. A singleton in the
@@ -70,7 +80,9 @@ priv fn M68kReplayPass.invoke(mut p: M68kReplayPass, mut f: M68kReplayPath, im: 
         let .Some(targets) = w.candidates.get_view(i.addr) else { return false }
         // The current operand has already been checked at this visit.
         // A self-crossing is never evidence for the next iteration.
-        if targets.len() != 1 || targets[0] != to || !(w.complete.contains(i.addr) || prior.contains(i.addr) || i.addr == p.site) {
+        let witnessed = if p.report.joint.is_empty() { i.addr == p.site }
+            else { f.calls.is_empty() && f.defined && to == p.target && m68k_group_visit(mut p.report, i.addr) }
+        if targets.len() != 1 || targets[0] != to || !(w.complete.contains(i.addr) || prior.contains(i.addr) || witnessed) {
             p.reason = "unproven earlier call"
             p.blocked_by = .Some(i.addr)
             return false
@@ -86,28 +98,15 @@ priv fn M68kReplayPass.invoke(mut p: M68kReplayPass, mut f: M68kReplayPath, im: 
         f.crossing = index
         f.before = f.regs
     }
-    // Some arithmetic helpers return over their arguments, moving the
-    // stacked PC in the process. They cannot use the matching RTS rule.
-    if saves.returns.get_cloned(to) is .Some(r) && r.pop != 0 {
-        let .Some(e) = saves.effects.get_view(to) else { return false }
-        if e.unknown || e.below_sp || !e.fixed.is_empty() { return false }
-        let top = f.regs[15]
-        if f.calls.is_empty() { p.report.crossings[f.crossing].depth = 4 + r.depth }
-        for write in e.writes {
-            let v = write.address
-            if v.hint || v.origin != .Input(15) || v.delta < 4 || v.delta + write.width > 4 + e.pop { return false }
-            let at = top.delta + v.delta - 4
-            for (lo, hi) in f.saves { if lo < at + write.width && at < hi { return false } }
-            if f.calls.is_empty() && !m68k_replay_output(mut p.report.crossings[f.crossing].outputs,
-                (v.delta - 4).to_u64(), (v.delta - 4 + write.width).to_u64()) { return false }
-        }
-        if !m68k_replay_sp(mut p, mut f, m68k_replay_plus(top, -4 - r.depth.to_i64())) ||
-            !m68k_replay_sp(mut p, mut f, m68k_replay_plus(top, r.pop.to_i64())) { return false }
-        for n in 0..15u16 { if r.kept & (1u16 << n) == 0 { f.regs[n] = M68kValue {} } }
-        f.flags = M68kReplayFlags {}
-        f.pc = next
-        return true
+    if saves.returns.get_cloned(to) is .Some(r) &&
+        m68k_replay_summary(mut p, mut f, im, w, saves, to, r, next) is .Some(verified) {
+        return verified
     }
+    if p.report.base is .Some(base) && i.target().is_some() && saves.frames.get_view(to) is .Some(frame) &&
+        m68k_replay_frame(mut p, mut f, im, base, frame, next) is .Some(verified) { return verified }
+    if !f.calls.is_empty() && !saves.returns.contains(to) && m68k_read(im, w, to) is .Some(first) &&
+        first.second == .Predec(7) && m68k_digit_return(im, w, to) is .Some(digits) &&
+        m68k_replay_digits(mut p, mut f, im, digits, next) is .Some(verified) { return verified }
     let sp = m68k_replay_plus(f.regs[15], -4)
     if !m68k_replay_sp(mut p, mut f, sp) { return false }
     let resume = M68kValue { origin: .Resume(next.to_u32()) }
@@ -134,6 +133,11 @@ priv fn M68kReplayPass.resume(mut p: M68kReplayPass, mut f: M68kReplayPath, im: 
         }
         p.report.crossings[f.crossing].kept = kept
         p.report.crossings[f.crossing].returned = true
+    } else if call.bounded_index {
+        // The parent's next arm must account for the union, not a
+        // separate suffix for every value of the child's selector.
+        let parent = f.calls.len() - 1
+        f.calls[parent].bounded_index = true
     }
     if !m68k_replay_sp(mut p, mut f, m68k_replay_plus(sp, 4)) { return false }
     f.pc = call.resume
@@ -156,13 +160,37 @@ priv fn m68k_replay_branch(mut f: M68kReplayPath, i: m68k.Insn) -> Option<bool> 
     .Some(true)
 }
 
-/// Only the outer caller can discard paths not reaching the goal. Inside
-/// any invocation *all* branches, including loops, must reach a checked RTS.
+/// The busy iterations of a certified TST/Bcc pair have no register,
+/// stack or memory writes. Only executions taking the exit can reach a
+/// later call. Their last sample fixes Z, not the number of iterations.
+priv fn M68kReplayPass.poll(mut p: M68kReplayPass, mut f: M68kReplayPath, w: M68kWalk,
+                           i: m68k.Insn, status: M68kPoll, limit: u64) -> bool {
+    let at = m68k_replay_address(f, i.first)
+    if at.hint || at.origin != .Number || at.delta.to_u32().to_u64() & (M68K_RAM_BUS - 1) != status.address { return false }
+    let .Some(branch) = w.steps.get_cloned(status.branch) else { return false }
+    if p.report.steps >= limit { p.reason = "instruction limit"; return false }
+    p.report.steps += 1
+    if !p.report.polls.contains(status) {
+        if p.report.polls.len() >= 32 { p.reason = "too many distinct status cells"; return false }
+        p.report.polls.push(status)
+        p.report.polls.sort_by { a, b => a.pc.cmp(b.pc) }
+    }
+    m68k_poll_flags(mut f.flags, status.zero)
+    f.pc = status.branch + branch.size
+    true
+}
+
+/// Discard paths outside the caller's predecessor set only at the outer
+/// level. Inside calls account for every possible normal continuation.
 priv fn M68kReplayPass.run(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image, w: M68kWalk,
-                           saves: M68kSaves, prior: Set<u64>, limit: u64, inside: bool) -> bool {
+                           saves: M68kSaves, prior: Set<u64>, limit: u64, depth: u64, floor: u64) -> bool {
     loop {
+        if f.calls.len() == depth && (depth == 0 || f.calls[depth - 1].bounded_index) &&
+            p.report.base.is_some() && p.pending.len() > floor && w.incoming.contains(f.pc) {
+            m68k_replay_frontier(mut f, mut p.pending, floor)
+        }
         let pc = f.pc
-        if f.calls.is_empty() && (inside || !p.paths.contains(pc)) { return true }
+        if f.calls.len() < depth || f.calls.is_empty() && !p.paths.contains(pc) { return true }
         if p.report.base is .Some(base) && f.regs[13] != m68k_replay_bits(base.to_u32()) {
             p.reason = "A5 changed within RAM replay"
             return false
@@ -183,22 +211,47 @@ priv fn M68kReplayPass.run(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw
         match i.flow() {
             .Next => {
                 if !falls { return false }
+                if f.calls.is_empty() && !p.report.joint.is_empty() && pc == p.report.definition { f.defined = true }
+                if i.op == .Tst && p.catalog.tests.get_cloned(pc) is .Some(status) {
+                    if !p.poll(mut f, w, i, status, limit) { return false }
+                    continue
+                }
                 if m68k_mask_paths(mut p, mut f, i, next) { continue }
-                if !m68k_replay_insn(mut p, mut f, im, i) { return false }
+                if !m68k_replay_insn(mut p, mut f, im, w, i) { return false }
                 f.pc = next
             }
             .Call => {
+                let entering = f.calls.len() == depth
                 if !falls || !p.invoke(mut f, im, w, saves, prior, i, next) { return false }
-                if !inside && !f.calls.is_empty() && p.report.base.is_some() { return true }
+                if entering && f.calls.len() > depth && p.report.base.is_some() {
+                    if depth == 0 { return true }
+                    // A frameless leaf can be a selector returning one of
+                    // several pointers. Keep these choices separate until
+                    // its parent has consumed the individual addresses.
+                    if !(saves.returns.get_cloned(f.pc) is .Some(r) && r.depth == 0) { return true }
+                }
             }
             .Return => if i.op != .Rts || !p.resume(mut f, im) { return false }
             .Jump | .Branch => {
                 let take = m68k_replay_branch(mut f, i)
                 if take != .Some(true) && !falls { return false }
                 if take == .Some(false) { f.pc = next; continue }
-                let .Some(to) = m68k_replay_dest(f, i) else { p.reason = "unknown branch target"; return false }
+                let .Some(to) = m68k_replay_dest(f, i) else {
+                    if i.op == .Jmp && m68k_replay_table(mut p, mut f, w) { continue }
+                    p.reason = "unknown branch target"
+                    return false
+                }
                 if i.target().is_none() && !(w.complete.contains(pc) &&
                     w.candidates.get_view(pc) is .Some(targets) && targets.contains(to)) { return false }
+                if (i.op == .Bra || take.is_none() && i.op is .Bcc(_)) && to < pc &&
+                    p.report.base.is_some() &&
+                    m68k_replay_loop_shape(im, w, to, i, f.calls.is_empty()) is .Some(exit) {
+                    if !m68k_close_replay_loop(mut p, mut f, im, w, saves, to, i, exit, limit) {
+                        if p.reason.is_empty() { p.reason = "loop has no stable returning state" }
+                        return false
+                    }
+                    continue
+                }
                 if i.op is .Bcc(_) && to < pc && m68k_fall_into(w, pc) == .Some(to) && m68k_read(im, w, to) is .Some(poll) &&
                     poll.op == .Tst && !(poll.first is .Postinc(_) | .Predec(_)) {
                     p.reason = "polling loop has no proven exit"
@@ -218,18 +271,19 @@ priv fn M68kReplayPass.run(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw
     }
 }
 
-/// Finish all alternatives of one outer call before continuing the
-/// caller. A second dispatch must not multiply the previous one's paths.
+/// Finish all alternatives of a call before resuming its caller. Nested
+/// calls may see different inputs each time. Join their normal returns,
+/// not the inputs of independently reached invocations.
 priv fn M68kReplayPass.path(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image, w: M68kWalk,
-                            saves: M68kSaves, prior: Set<u64>, limit: u64) -> bool {
+                            saves: M68kSaves, prior: Set<u64>, limit: u64, depth: u64 = 0, floor: u64 = 0) -> bool {
     loop {
-        if !p.run(mut f, im, w, saves, prior, limit, false) { return false }
-        if f.calls.is_empty() { return true }
+        if !p.run(mut f, im, w, saves, prior, limit, depth, floor) { return false }
+        if f.calls.len() <= depth { return true }
         let mark = p.pending.len()
-        if !p.run(mut f, im, w, saves, prior, limit, true) { return false }
+        if !p.path(mut f, im, w, saves, prior, limit, depth + 1, mark) { return false }
         while p.pending.len() > mark {
             let .Some(other) = p.pending.try_pop() else { return false }
-            if !p.run(mut other, im, w, saves, prior, limit, true) { f = move other; return false }
+            if !p.path(mut other, im, w, saves, prior, limit, depth + 1, mark) { f = move other; return false }
             if !m68k_meet_return(mut f, other) { p.reason = "incompatible returning frames"; return false }
         }
     }
@@ -248,11 +302,19 @@ priv fn M68kReplayPass.prove(mut p: M68kReplayPass, im: raw.Image, w: M68kWalk, 
             if p.unbound is .Some((pc, address)) {
                 reason.push("; unknown byte at 0x${elf.hex(address)} tested at 0x${elf.hex(pc)}")
             }
-            return .Some(M68kReplayStop { pc: f.pc, reason, calls: [c.call for c in f.calls] })
+            return .Some(M68kReplayStop { pc: f.pc, reason, calls: [c.call for c in f.calls], polls: std.mem.take(mut p.report.polls) })
         }
     }
     if p.report.visits == 0 || !return_only && !p.report.crossings.any({ c => c.call != p.site }) {
         return .Some(M68kReplayStop { pc: p.site, reason: "no witnessed caller path", calls: [] })
+    }
+    if !p.report.joint.is_empty() {
+        let n: u64 = 0
+        for k in 0..p.report.joint.len() {
+            let member = p.report.joint[k]
+            if member.1 != 0 { p.report.joint[n] = member; n += 1 }
+        }
+        p.report.joint.truncate(if n > 1 { n } else { 0 })
     }
     if p.report.base.is_some() && !m68k_ram_certificate(mut p.report, p.bytes) {
         return .Some(M68kReplayStop { pc: p.site, reason: "no consistent RAM footprint for this profile", calls: [] })
@@ -296,6 +358,17 @@ priv struct M68kReplayTier {
     bytes: bool = false
     prior: Set<u64> = Set.new()
     proofs: M68kReturnProofs = M68kReturnProofs {}
+    catalog: M68kPolls = M68kPolls {}
+}
+
+/// The catalog is immutable during a proof. Lend the same maps to each
+/// pass, including independent prefix checks, without per-site copies.
+priv fn M68kReplayTier.check(mut t: M68kReplayTier, mut p: M68kReplayPass, im: raw.Image, w: M68kWalk,
+                            saves: M68kSaves, limit: u64, return_only: bool = false) -> Option<M68kReplayStop> {
+    std.mem.swap(mut t.catalog, mut p.catalog)
+    let stop = p.prove(im, w, saves, t.prior, limit, return_only)
+    std.mem.swap(mut t.catalog, mut p.catalog)
+    move stop
 }
 
 priv fn M68kReplayTier.solve(mut t: M68kReplayTier, im: raw.Image, w: M68kWalk, saves: M68kSaves, a5: M68kA5,
@@ -309,6 +382,7 @@ priv fn M68kReplayTier.solve(mut t: M68kReplayTier, im: raw.Image, w: M68kWalk, 
     let left = 16 * limit
     while sites.try_pop() is .Some(at) {
         if left == 0 { break }
+        if !guards.contains(at) { continue }
         let .Some(targets) = w.candidates.get_view(at) else { continue }
         let .Some((entry, paths, repeats)) = m68k_replay_paths(w, at) else {
             if guards.index_of_opt(at) is .Some(k) {
@@ -327,7 +401,11 @@ priv fn M68kReplayTier.solve(mut t: M68kReplayTier, im: raw.Image, w: M68kWalk, 
         if t.base.is_some() && a5.base(entry) != t.base { continue }
         let p = M68kReplayPass { site: at, target: targets[0], bounds: t.bounds, paths, through: repeats,
             bytes: t.bytes, report: M68kReplay { entry, base: t.base } }
-        let stop = p.prove(im, w, saves, t.prior, std.num.min(left, limit))
+        if repeats && t.base.is_some() { m68k_replay_group(im, w, guards, mut p) }
+        // One shared traversal spends the members' combined allocations.
+        // The tier budget still charges every executed instruction once.
+        let budget = limit * std.num.max(1, p.report.joint.len())
+        let stop = t.check(mut p, im, w, saves, std.num.min(left, budget))
         left -= p.report.steps
         if stop.is_some() {
             // A later failure says nothing about earlier invocations. Keep
@@ -348,6 +426,15 @@ priv fn M68kReplayTier.solve(mut t: M68kReplayTier, im: raw.Image, w: M68kWalk, 
             p.publish(saves, mut returns, mut t.proofs)
             if !repeats { probes.insert(at, targets[0]) }
             t.prior.insert(at)
+            for (member, visits) in p.report.joint {
+                if member == at { continue }
+                let peer = p.report.clone()
+                peer.visits = visits
+                let _ = guards.remove(member)
+                t.prior.insert(member)
+                result.insert(member, move peer)
+                if waiting.remove(member) is .Some(again) { for dependent in again { sites.push(dependent) } }
+            }
             result.insert(at, move p.report)
             if waiting.remove(at) is .Some(again) { for dependent in again { sites.push(dependent) } }
         }
@@ -362,7 +449,7 @@ priv fn M68kReplayTier.solve(mut t: M68kReplayTier, im: raw.Image, w: M68kWalk, 
         if repeats || t.base.is_some() && a5.base(entry) != t.base { continue }
         let p = M68kReplayPass { site: at, target, bounds: t.bounds, paths, through: true,
             bytes: t.bytes, report: M68kReplay { entry, base: t.base } }
-        let complete = p.prove(im, w, saves, t.prior, std.num.min(left, limit), true).is_none()
+        let complete = t.check(mut p, im, w, saves, std.num.min(left, limit), true).is_none()
         left -= p.report.steps
         if complete {
             p.publish(saves, mut returns, mut t.proofs, true)
@@ -374,12 +461,13 @@ priv fn M68kReplayTier.solve(mut t: M68kReplayTier, im: raw.Image, w: M68kWalk, 
 priv fn m68k_replays(im: raw.Image, w: M68kWalk, saves: M68kSaves, a5: M68kA5,
                      fixed: Map<u64, Vec<(u64, u64)>>, qualified: Map<u64, M68kA5Guard>,
                      mut guards: Map<u64, M68kFrameGuard>, mut returns: Map<u64, (u64, M68kReturn)>)
-                     -> (Map<u64, M68kReplay>, Map<u64, M68kReplay>, M68kReturnProofs) {
-    let .Some(bounds) = im.stack else { return (Map.new(), Map.new(), M68kReturnProofs {}) }
+                     -> (Map<u64, M68kReplay>, Map<u64, M68kReplay>, M68kReturnProofs, Map<u64, M68kPoll>) {
+    let .Some(bounds) = im.stack else { return (Map.new(), Map.new(), M68kReturnProofs {}, Map.new()) }
     let tier = M68kReplayTier { bounds }
     let stack = Map.new<u64, M68kReplay>()
     let ram = Map.new<u64, M68kReplay>()
     tier.solve(im, w, saves, a5, mut guards, mut returns, mut stack)
+    tier.catalog = m68k_polls(im, w, a5)
     if im.a5 is .Some(base) && base & 1 == 0 && !guards.is_empty() {
         for at in fixed.keys_view() {
             if fixed.get_view(at) is .Some(spans) && bounds.excludes(spans.view_of()) { tier.prior.insert(at) }
@@ -394,5 +482,5 @@ priv fn m68k_replays(im: raw.Image, w: M68kWalk, saves: M68kSaves, a5: M68kA5,
             tier.solve(im, w, saves, a5, mut guards, mut returns, mut ram)
         }
     }
-    (move stack, move ram, move tier.proofs)
+    (move stack, move ram, move tier.proofs, move tier.catalog.tests)
 }

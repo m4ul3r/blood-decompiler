@@ -330,6 +330,7 @@ struct probe {
     uint32_t lookup, offset, window;
     const struct transfer *traffic;
     size_t transfers;
+    const uint16_t *samples;
 };
 
 static void observe(void *user, enum m68k_observation kind, uint32_t pc,
@@ -366,6 +367,8 @@ static void probe_access(struct probe *p, uint32_t address, unsigned bytes, bool
 static uint32_t probe_read(void *user, uint32_t address, unsigned bytes) {
     struct probe *p = user;
     probe_access(p, address, bytes, false);
+    // The status port returns a fresh word, not the value used to arm it.
+    if (p->samples && address == POLL_ADDR) return 0xdead0000u | *p->samples++;
     if (entry == SELECTOR_PC && p->accesses == 3) {
         if (address != p->lookup || bytes != 2 || p->left) {
             fprintf(stderr, "selector: wrong or premature table read at %#x, expected %#x\n", address, p->lookup);
@@ -635,13 +638,102 @@ static void check_a5_alias(void) {
     }
 }
 
+static void check_poll(uint32_t start, bool completes) {
+    const bool beq = start == POLL_BEQ_PC;
+    const uint32_t callback = start + 10, test = start + 26;
+    const uint32_t sp = POLL_ADDR + STACK_BYTES - 4;
+    const struct transfer traffic[] = {
+        {sp - 4, 4, true}, {sp - 8, 4, true}, {POLL_ADDR, 2, true},
+        {POLL_ADDR, 2, false}, {POLL_ADDR, 2, false}, {POLL_ADDR, 2, false},
+        {sp - 8, 4, false}, {sp - 4, 4, false},
+        {sp - 4, 4, true}, {sp - 4, 4, false}, {sp, 4, false}
+    };
+    // A negative word with a zero low byte distinguishes N from Z. Keep
+    // the third sample busy in the runs where the device never responds.
+    const uint16_t armed = beq ? 0 : 1;
+    const uint16_t samples[] = {armed, beq ? 0 : 0x8000, completes ? (beq ? 0x8000 : 0) : armed};
+    struct probe p = {.traffic = traffic, .transfers = sizeof traffic / sizeof *traffic, .samples = samples};
+    struct m68k_state s = probe_start(&p, start, NULL, 0);
+    p.window = POLL_ADDR;
+    put_be(p.stack + STACK_BYTES - 4, 4, RETURN_PC);
+    s.a[5] = STACK + 4;
+    s.a[7] = sp;
+    s.d[0] = 0x11223344u;
+    s.d[1] = 0x55667788u;
+    s.sr = 0x271f;
+    // Caller, callee prologue and two turns. Resume at TST, not the store.
+    if (m68k_run(&s, RETURN_PC, 4) != M68K_LIMIT || s.pc != test || p.accesses != 5 ||
+        p.stack[0] || p.stack[1] != armed || s.a[7] != sp - 8 || s.a[2] != s.d[0] || s.a[3] ||
+        s.sr != (0x2710u | (beq ? M68K_Z : M68K_N)) || s.undefined_ccr) {
+        fprintf(stderr, "poll %#x stop: pc=%#x accesses=%u sr=%#x\n", start, s.pc, p.accesses, s.sr);
+        exit(1);
+    }
+    // Attach the observer just for the next sample. No profile covers it.
+    s.observe = observe;
+    const uint16_t sr = 0x2710u | (!samples[2] ? M68K_Z : samples[2] & 0x8000 ? M68K_N : 0);
+    if (m68k_run(&s, RETURN_PC, 1) != M68K_LIMIT || s.pc != (completes ? test + 8 : test) ||
+        p.accesses != 6 || s.a[7] != sp - 8 || s.a[2] != 0x11223344u || s.a[3] ||
+        s.sr != sr || s.undefined_ccr) {
+        fprintf(stderr, "poll %#x resume (completion=%d): pc=%#x accesses=%u sr=%#x\n",
+                start, completes, s.pc, p.accesses, s.sr);
+        exit(1);
+    }
+    if (!completes) return;
+    s.observe = NULL;
+    // Only a real exit may reload A2, return, call through A2 and finish.
+    if (m68k_run(&s, RETURN_PC, 4) != M68K_DONE || s.pc != RETURN_PC || p.accesses != p.transfers ||
+        s.a[7] != sp + 4 || s.a[2] != callback || s.a[3] != 0x55667788u ||
+        s.d[0] != 0x11223344u || s.d[1] != 0x55667788u || s.sr != sr || s.undefined_ccr) {
+        fprintf(stderr, "poll %#x return: pc=%#x accesses=%u A2=%#x A3=%#x sr=%#x\n",
+                start, s.pc, p.accesses, s.a[2], s.a[3], s.sr);
+        exit(1);
+    }
+}
+
+static void copy_observation(void *user, enum m68k_observation kind, uint32_t pc,
+                             uint32_t address, uint32_t value, uint32_t expected) {
+    if (kind == M68K_COPY_WINDOW || kind == M68K_BAD_COPY_WINDOW)
+        observe(user, kind, pc, address, value, expected);
+}
+
+static void check_copy_window(unsigned places, bool enabled) {
+    // Stop at the copy helper. Even the failing case must still push the
+    // real caller arguments and return PC, with no additional bus reads.
+    const uint32_t sp = STACK + STACK_BYTES - 8, first = sp - 4 - 20 + 1;
+    const uint32_t n = places + 1;
+    const struct observation event = {
+        20 + places, places <= 2 ? M68K_COPY_WINDOW : M68K_BAD_COPY_WINDOW,
+        COPY_CALL, first, n, 4
+    };
+    struct probe p = {0};
+    struct m68k_state s = probe_start(&p, COPY_START, &event, enabled);
+    s.observe = enabled ? copy_observation : NULL;
+    s.a[7] = sp;
+    s.d[2] = places;
+    put_be(p.stack + STACK_BYTES - 4, 4, 0x12345678u);
+    if (m68k_run(&s, COPY_HELPER, 32) != M68K_DONE || p.left || p.accesses != event.after ||
+        s.a[7] != sp - 52 || guest_read(p.stack, s.a[7], 4) != COPY_CALL + 4 ||
+        guest_read(p.stack, s.a[7] + 4, 4) != 0x12345678u ||
+        guest_read(p.stack, s.a[7] + 8, 4) != first || guest_read(p.stack, s.a[7] + 12, 4) != n) {
+        fprintf(stderr, "copy window (places=%u, observer=%d): pc=%#x accesses=%u missing=%zu\n",
+                places, enabled, s.pc, p.accesses, p.left);
+        exit(1);
+    }
+}
+
 static void observation_checks(void) {
+    check_poll(POLL_BEQ_PC, false);
+    check_poll(POLL_BEQ_PC, true);
+    check_poll(POLL_BNE_PC, false);
+    check_poll(POLL_BNE_PC, true);
     check_a5_alias();
     check_nested_slots(3);
     check_nested_slots(2);
     check_unmatched_reload();
     check_wrapped_slots(true, true, false);
     for (int enabled = 0; enabled <= 1; ++enabled) {
+        check_copy_window(2, enabled);
+        check_copy_window(3, enabled);
         check_wrapped_slots(false, enabled, true);
         check_wrapped_slots(true, enabled, true);
         check_spill(enabled, 0);
@@ -705,6 +797,28 @@ def native(args, folder, image, inputs, extra_roots, fixture_pcs):
     image.extend(bytes.fromhex('48e7 8022 610c 22bc aabb ccdd 4cdf 4401 4e75'
                                ' 4e56 0000 10bc 0044 16bc 0044 4e5e 4e75'))
     extra_roots.extend((fixture_pcs['WRAPPED_PC'], fixture_pcs['NESTED_PC']))
+    # Keep the status word below the stack and outside both read profiles.
+    # LEA callback,A2; BSR poll; JSR (A2); RTS. Callback: MOVEA.L D1,A3; RTS.
+    # Poll saves and clobbers A2, arms the port once, then TST.W / Bcc.S
+    # repeatedly samples it before restoring A2 and returning.
+    status = fixture_pcs['POLL_ADDR'] = STACK - 4
+    for name, arm, branch in [('POLL_BEQ_PC', 0, '67f8'), ('POLL_BNE_PC', 1, '66f8')]:
+        start = fixture_pcs[name] = CODE + len(image)
+        extra_roots.extend((start, start + 10))
+        image.extend(bytes.fromhex('45fa 0008 6108 4e92 4e75 2641 4e75 2f0a 2440'
+                                   f' 33fc {arm:04x} {status:08x} 4a79 {status:08x} {branch} 245f 4e75'))
+    # A four-byte scratch window. Reserve the first byte for rounding,
+    # store a point and pad through the inclusive limit in A0.
+    fixture_pcs['COPY_START'] = CODE + len(image)
+    extra_roots.append(fixture_pcs['COPY_START'])
+    image.extend(bytes.fromhex('4e56 ffec 48e7 0c10 2a2e 0008 42ae fff8 4a00 670c'
+                               ' 2045 10fc 002d 2a08 52ae fff8 47ee ffec 16fc 0020 2d4b fff4'
+                               ' 2d4b fff0 16fc 002e 2242 d3ee fff0 2049 6004 16fc 0030 b7c8 63f8'
+                               ' 2648 4213 280b 98ae fff4 2004 5280 2f00 2f2e fff4 2f05'))
+    fixture_pcs['COPY_CALL'] = CODE + len(image)
+    image.extend(bytes.fromhex('4eba 0016 2004 d0ae fff8 4fef 000c 4cee 0830 ffe0 4e5e 4e75'))
+    fixture_pcs['COPY_HELPER'] = CODE + len(image)
+    image.extend(bytes.fromhex('226f 0004 206f 0008 222f 000c 2009 6002 12d8 51c9 fffc 4e75'))
     for code, sr, result, vector in PROBES:
         pc = CODE + len(image)
         extra_roots.append(pc)

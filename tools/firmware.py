@@ -42,12 +42,13 @@ MAX_SIZE = 10  # MOVE.L with two absolute long addresses
 Site = namedtuple('Site', 'size entry flow target mnemonic candidates complete tables conditional barriers '
                           'stack_exclusions a5_guard frame_guard word_guard stack_replay ram_replay')
 StackReplay = namedtuple('StackReplay', 'entry depth steps crossings bounds')
-RamReplay = namedtuple('RamReplay', StackReplay._fields + ('base', 'writes', 'reads', 'visits'))
+RamReplay = namedtuple('RamReplay', StackReplay._fields + ('base', 'writes', 'reads', 'visits', 'polls', 'fixed', 'joint'))
+Poll = namedtuple('Poll', 'pc branch address size zero')
 StackCrossing = namedtuple('StackCrossing', 'call callee depth outputs')
 A5Guard = namedtuple('A5Guard', 'writes fixed ram')
 A5Write = namedtuple('A5Write', 'call offset size base assumed')
 FrameGuard = namedtuple('FrameGuard', 'crossings stream definition stop')
-ReplayStop = namedtuple('ReplayStop', 'pc reason calls')
+ReplayStop = namedtuple('ReplayStop', 'pc reason calls polls')
 WordBound = namedtuple('WordBound', 'address maximum stride')
 WordRead = namedtuple('WordRead', 'pc address maximum stride')
 WordGuard = namedtuple('WordGuard', 'reads exclusions')
@@ -467,7 +468,8 @@ def parse_replay(value, stack, *, ram=False):
     fields = {'entry', 'depth', 'steps', 'crossings'}
     if ram:
         fields.update(('base', 'writes', 'reads', 'visits'))
-    if (not isinstance(value, dict) or value.keys() != fields
+    optional = {'polls', 'fixed', 'joint'} if ram else set()
+    if (not isinstance(value, dict) or value.keys() - optional != fields
             or not isinstance(value['crossings'], list) or not value['crossings']):
         raise ValueError('expected replay entry, depth, steps, nonempty crossings and matching profile fields')
     depth, steps = value['depth'], value['steps']
@@ -503,6 +505,72 @@ def check_byte_contract(read, values):
         raise ValueError(f'byte read at {read.pc:#x} disagrees with --byte')
 
 
+def parse_polls(value):
+    if 'polls' not in value:
+        return ()
+    if not isinstance(value['polls'], list) or not value['polls']:
+        raise ValueError('expected nonempty replay polls')
+    polls = []
+    for item in value['polls']:
+        if (not isinstance(item, dict) or item.keys() != {'pc', 'branch', 'address', 'size', 'zero'}
+                or type(item['size']) is not int or item['size'] not in (1, 2, 4)
+                or type(item['zero']) is not bool):
+            raise ValueError('expected poll test PC, branch PC, address, size and exit zero flag')
+        poll = Poll(address(item['pc']), address(item['branch']), address(item['address']), item['size'], item['zero'])
+        if polls and poll.pc <= polls[-1].pc:
+            raise ValueError('expected sorted, distinct poll PCs')
+        polls.append(poll)
+    return tuple(polls)
+
+
+def in_a5_window(base, start, end):
+    # Translate the bottom of the circular d16(A5) window to zero. A bus
+    # wrap must already have been split into two ordinary physical ranges.
+    return end <= 1 << 24 and ((start - base + 0x8000) & 0xffffff) + (end - start) <= 0x10000
+
+
+def check_replay_io(image, stack, a5, words, values, polls, fixed=()):
+    # Neither a status test nor a fixed output supplies an ordinary RAM fact.
+    if stack is None or a5 is None or a5 % 2:
+        raise ValueError('replay I/O requires --stack and an even --a5')
+
+    def check_range(start, end):
+        if (end > 1 << 24 or last_alias_end(*stack, end) > start
+                or any(last_alias_end(addr, addr + size, end) > start for _, addr, size in image.maps)
+                or words and any(addr < end and addr + 2 > start for addr in words)
+                or values and any(start <= addr < end for addr in values)):
+            raise ValueError('expected physical replay I/O disjoint from ROM, stack, word and byte profiles')
+
+    for start, end in fixed:
+        check_range(start, end)
+        if last_alias_end(a5 - 0x8000, a5 + 0x8000, end) > start:
+            raise ValueError('fixed replay writes must be outside the A5 window')
+    for poll in polls:
+        start = poll.address
+        end = start + poll.size
+        check_range(start, end)
+        if poll.size > 1 and start % 2 or not in_a5_window(a5, start, end):
+            raise ValueError('expected aligned poll inside the A5 window')
+
+
+def parse_joint(value, steps):
+    if (not isinstance(value, dict) or value.keys() != {'definition', 'members'}
+            or not isinstance(value['members'], list) or not 2 <= len(value['members']) <= 8):
+        raise ValueError('expected a joint loop definition and two to eight members')
+    members = []
+    for item in value['members']:
+        if (not isinstance(item, dict) or item.keys() != {'call', 'visits'}
+                or type(item['visits']) is not int or item['visits'] <= 0):
+            raise ValueError('joint loop requires a positive visit count at each member')
+        at = address(item['call'])
+        if members and at <= members[-1][0]:
+            raise ValueError('expected sorted, distinct joint calls')
+        members.append((at, item['visits']))
+    if sum(n for _, n in members) > steps:
+        raise ValueError('joint loop visits exceed steps')
+    return address(value['definition']), tuple(members)
+
+
 def parse_ram_replay(value, image, stack, a5, values):
     replay = parse_replay(value, stack, ram=True)
     base = address(value['base'])
@@ -512,16 +580,11 @@ def parse_ram_replay(value, image, stack, a5, values):
     if type(visits) is not int or not 0 < visits <= replay.steps:
         raise ValueError('expected positive RAM replay visits within the step count')
 
-    # Translate the bottom of the circular d16(A5) window to zero. A bus
-    # wrap must already have been split into two ordinary physical ranges.
-    def in_window(start, end):
-        return end <= 1 << 24 and ((start - base + 0x8000) & 0xffffff) + (end - start) <= 0x10000
-
     writes = parse_exclusions(value['writes'])
     if not stack_disjoint(stack, writes):
         raise ValueError('RAM replay writes overlap --stack')
     for start, end in writes:
-        if (not in_window(start, end)
+        if (not in_a5_window(base, start, end)
                 or any(last_alias_end(addr, addr + size, end) > start for _, addr, size in image.maps)):
             raise ValueError('expected physical non-ROM writes in the A5 window')
     if not isinstance(value['reads'], list):
@@ -534,30 +597,54 @@ def parse_ram_replay(value, image, stack, a5, values):
         read = ByteRead(address(item['pc']), address(item['address']), item['value'])
         if reads and read[:2] <= reads[-1][:2]:
             raise ValueError('expected sorted, distinct byte reads')
-        if not in_window(read.address, read.address + 1) or any(lo <= read.address < hi for lo, hi in writes):
+        if not in_a5_window(base, read.address, read.address + 1) or any(lo <= read.address < hi for lo, hi in writes):
             raise ValueError('expected physical byte reads in the A5 window disjoint from replay writes')
         check_byte_contract(read, values)
         reads.append(read)
-    return RamReplay(*replay, base, writes, tuple(reads), visits)
+    fixed = parse_exclusions(value['fixed']) if 'fixed' in value else ()
+    joint = parse_joint(value['joint'], replay.steps) if 'joint' in value else None
+    return RamReplay(*replay, base, writes, tuple(reads), visits, parse_polls(value), fixed, joint)
 
 
-def check_byte_instruction(image, sites, read, base):
-    """Authenticate the TST.B effective address independently of the listing text."""
+def check_test_instruction(image, sites, read, base, size):
+    """Authenticate TST size and effective address independently of the listing text."""
     site = sites.get(read.pc)
     if not site or site.flow != 'next' or site.mnemonic != 'tst':
-        raise ValueError(f'byte read at {read.pc:#x} is not a decoded test')
+        raise ValueError(f'read at {read.pc:#x} is not a decoded test')
     code = image.code(read.pc)
     op = int.from_bytes(code[:2], 'big')
-    if (op, site.size) == (0x4a15, 2):  # (A5)
+    if op & 0xffc0 != (0x4a00, 0x4a40, 0x4a80)[size >> 1]:
+        raise ValueError(f'read at {read.pc:#x} disagrees with the TST size or opcode')
+    mode = op & 0x3f
+    if (mode, site.size) == (0x15, 2):  # (A5)
         addr = base
-    elif (op, site.size) == (0x4a2d, 4):  # d16(A5)
+    elif (mode, site.size) == (0x2d, 4):  # d16(A5)
         addr = base + int.from_bytes(code[2:4], 'big', signed=True)
-    elif (op, site.size) in ((0x4a38, 4), (0x4a39, 6)):  # absolute .W or .L
+    elif (mode, site.size) in ((0x38, 4), (0x39, 6)):  # absolute .W or .L
         addr = int.from_bytes(code[2:site.size], 'big', signed=True)
     else:
-        raise ValueError(f'byte read at {read.pc:#x} is not a supported TST.B')
+        raise ValueError(f'read at {read.pc:#x} is not a supported TST')
     if addr & 0xffffff != read.address:
-        raise ValueError(f'byte read at {read.pc:#x} disagrees with the TST.B address')
+        raise ValueError(f'read at {read.pc:#x} disagrees with the TST address')
+
+
+def check_poll(image, sites, poll, base):
+    # Only the final sample IF the branch falls through. The backedge can
+    # execute indefinitely; its presence is not evidence of termination.
+    check_test_instruction(image, sites, poll, base, poll.size)
+    test = sites[poll.pc]
+    branch = sites.get(poll.branch)
+    opcode, name = (0x66, 'bne') if poll.zero else (0x67, 'beq')
+    if (poll.branch != poll.pc + test.size or image.available(poll.pc) <= test.size
+            or not branch or branch.entry or poll.branch in image.roots
+            or branch.flow != 'branch' or branch.target != poll.pc or branch.mnemonic != name):
+        raise ValueError(f'expected contiguous poll backedge at {poll.branch:#x}')
+    code = image.code(poll.branch)
+    size = 2 if code[1] else 4
+    offset = int.from_bytes(code[1:2] if size == 2 else code[2:4], 'big', signed=True)
+    if (code[0] != opcode or branch.size != size or poll.branch + 2 + offset != poll.pc
+            or image.available(poll.branch) <= size or not decoded(sites, poll.branch + size)):
+        raise ValueError(f'invalid poll backedge or fallthrough at {poll.branch:#x}')
 
 
 def check_crossing_instruction(image, pc, site):
@@ -599,7 +686,7 @@ def check_replay_paths(image, sites, pc, replay):
     # entry to the site that doesn't silently pass through an unlisted call.
     calls = {c.call for c in replay.crossings}
     ram = sites[pc].ram_replay
-    reads = {read.pc for read in ram.reads} if ram and ram.reads else None
+    reads = {read.pc for read in chain(ram.reads, ram.polls)} if ram and (ram.reads or ram.polls) else None
     predecessors = {replay.entry: []}
     pending = [replay.entry]
     while pending:
@@ -616,6 +703,19 @@ def check_replay_paths(image, sites, pc, replay):
                 predecessors[to] = []
                 pending.append(to)
             predecessors[to].append(at)
+    if ram and ram.joint:
+        # Each member undergoes this check. The other calls have to be
+        # predecessors in both directions, not just on a common prefix.
+        definition, members = ram.joint
+        seen, todo = set(), [pc]
+        while todo:
+            here = todo.pop()
+            if here in seen:
+                continue
+            seen.add(here)
+            todo.extend(predecessors.get(here, ()))
+        if definition not in seen or any(at not in seen for at, _ in members):
+            raise ValueError(f'joint calls at {pc:#x} lack a common loop and reaching definition')
     pending.append(pc)
     loops_through_goal = False
     while pending:
@@ -652,7 +752,41 @@ def check_replay_paths(image, sites, pc, replay):
             elif len(site.candidates) == 1:
                 pending.append(site.candidates[0])
     if reads:
-        raise ValueError(f'byte read at {min(reads):#x} is not reachable in replay at {pc:#x}')
+        raise ValueError(f'replay read at {min(reads):#x} is not reachable in replay at {pc:#x}')
+
+
+def check_joint(image, sites, pc, replay):
+    """Check a shared witness before removing any intra-proof dependencies."""
+    definition, members = replay.joint
+    visits = dict(members)
+    load = sites.get(definition)
+    if pc not in visits or not load or load.flow != 'next' or load.mnemonic != 'lea':
+        raise ValueError(f'missing joint member or load at {pc:#x}')
+    code = image.code(definition)
+    op = int.from_bytes(code[:2], 'big')
+    mode = op & 0xf1ff
+    if mode not in (0x41f8, 0x41f9, 0x41fa) or load.size != (6 if mode == 0x41f9 else 4):
+        raise ValueError(f'expected joint LEA at {definition:#x}')
+    base = definition + 2 if mode == 0x41fa else 0
+    target = (base + int.from_bytes(code[2:load.size], 'big', signed=True)) & 0xffffffff
+    register = op >> 9 & 7
+    common = replay._replace(crossings=(), visits=0)
+    external = tuple(c for c in replay.crossings if c.call not in visits)
+    witnesses = {}
+    for at, count in members:
+        site = sites.get(at)
+        if (not site or site.flow != 'call' or site.target is not None or site.size != 2
+                or site.candidates != (target,) or register == 7 or int.from_bytes(image.code(at)[:2], 'big') != 0x4e90 + register):
+            raise ValueError(f'joint JSR at {at:#x} does not use the shared LEA')
+        peer = site.ram_replay
+        if (not peer or peer.visits != count or peer._replace(crossings=(), visits=0) != common
+                or tuple(c for c in peer.crossings if c.call not in visits) != external
+                or {c.call for c in peer.crossings if c.call in visits} != visits.keys() - {at}):
+            raise ValueError(f'inconsistent joint replay at {at:#x}')
+        for crossing in peer.crossings:
+            if witnesses.setdefault(crossing.call, crossing) != crossing:
+                raise ValueError(f'inconsistent joint crossing at {crossing.call:#x}')
+    return visits
 
 
 def check_replay(image, sites, pc, dependencies):
@@ -661,10 +795,11 @@ def check_replay(image, sites, pc, dependencies):
     replay = ram or site.stack_replay
     if ram:
         for read in ram.reads:
-            check_byte_instruction(image, sites, read, ram.base)
+            check_test_instruction(image, sites, read, ram.base, 1)
     for at in (replay.entry, site.candidates[0]):
         if not decoded(sites, at) or not sites[at].entry:
             raise ValueError(f'replay at {pc:#x} requires a decoded function at {at:#x}')
+    joint = check_joint(image, sites, pc, ram) if ram and ram.joint else ()
     for crossing in replay.crossings:
         call, callee = crossing.call, crossing.callee
         prior = sites.get(call)
@@ -675,6 +810,8 @@ def check_replay(image, sites, pc, dependencies):
         if prior.target != callee and prior.candidates != (callee,):
             raise ValueError(f'replay crossing at {call:#x} does not call only {callee:#x}')
         check_crossing_instruction(image, call, prior)
+        if call in joint:
+            continue
         if prior.ram_replay and (not ram or prior.ram_replay.reads and not ram.reads):
             raise ValueError(f'replay crossing at {call:#x} requires stronger assumptions')
         if prior.stack_replay or prior.ram_replay:
@@ -705,10 +842,10 @@ def parse_frame_guard(value):
     stop = None
     if 'replay_stop' in value:
         s = value['replay_stop']
-        if (not isinstance(s, dict) or s.keys() != {'pc', 'reason', 'calls'}
+        if (not isinstance(s, dict) or s.keys() - {'polls'} != {'pc', 'reason', 'calls'}
                 or not isinstance(s['reason'], str) or not s['reason'] or not isinstance(s['calls'], list)):
             raise ValueError('expected replay stop PC, reason and call chain')
-        stop = ReplayStop(address(s['pc']), s['reason'], tuple(map(address, s['calls'])))
+        stop = ReplayStop(address(s['pc']), s['reason'], tuple(map(address, s['calls'])), parse_polls(s))
     return FrameGuard(tuple(crossings), 'stream' in value, definition, stop)
 
 
@@ -892,7 +1029,15 @@ def parse(lines, image, stack=None, a5=None, words=None, byte_values=None):
     if not sites:
         raise ValueError('empty disassembly')
     dependencies = defaultdict(set)
+    poll_branches = set()
     for pc, site in sites.items():
+        ram = site.ram_replay
+        proof = ram or (site.frame_guard and site.frame_guard.stop)
+        if proof and (proof.polls or ram and ram.fixed):
+            check_replay_io(image, stack, a5, words, byte_values, proof.polls, ram.fixed if ram else ())
+            for poll in proof.polls:
+                check_poll(image, sites, poll, a5)
+                poll_branches.add(poll.branch)
         if site.frame_guard:
             check_frame_guard(sites, pc, dependencies)
         if site.stack_replay or site.ram_replay:
@@ -922,6 +1067,10 @@ def parse(lines, image, stack=None, a5=None, words=None, byte_values=None):
             for write in writes.writes:
                 if write.call not in sites or sites[write.call].flow != 'call':
                     raise ValueError(f'A5 write at {write.call:#x} is not a decoded call')
+    if poll_branches:
+        for pc, site in sites.items():
+            if site.target in poll_branches or not poll_branches.isdisjoint(site.candidates):
+                raise ValueError(f'transfer at {pc:#x} bypasses a poll test')
     if dependencies:
         check_guard_cycles(sites, dependencies)
     if table_ranges:
@@ -1051,6 +1200,11 @@ def replay_evidence(replay):
     return dict(entry=hex(replay.entry), depth=replay.depth, steps=replay.steps, crossings=crossings)
 
 
+def poll_evidence(polls):
+    return [dict(pc=hex(p.pc), branch=hex(p.branch), address=hex(p.address), size=p.size, zero=p.zero)
+            for p in polls]
+
+
 def grouped_obligations(groups):
     return [dict(callee=hex(to), register=reg, count=len(pcs), sites=list(map(hex, sorted(pcs))))
             for (to, reg), pcs in sorted(groups.items(), key=lambda x: (-len(x[1]), x[0]))]
@@ -1083,6 +1237,8 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None, byte_v
     a5_guarded, a5_stack, a5_profile = [], [], []
     word_guarded, word_only = [], []
     ram_only, byte_only = [], []
+    replay_polls, stopped_polls = set(), set()
+    poll_replay_sites = poll_stop_sites = 0
     frame_sites, stream_sites = [], []
     obligations = defaultdict(set)
     blocked = defaultdict(set)
@@ -1147,6 +1303,18 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None, byte_v
                     reads = [dict(pc=hex(r.pc), address=hex(r.address), value=r.value) for r in replay.reads]
                     evidence['ram_replay'] = dict(replay_evidence(replay), base=hex(replay.base),
                                                   writes=fixed_writes(replay.writes), reads=reads, visits=replay.visits)
+                    if replay.joint:
+                        definition, members = replay.joint
+                        evidence['ram_replay']['joint'] = dict(definition=hex(definition), members=[
+                            dict(call=hex(at), visits=n) for at, n in members])
+                    if replay.polls or replay.fixed:
+                        check_replay_io(image, stack, a5, words, byte_values, replay.polls, replay.fixed)
+                    if replay.fixed:
+                        evidence['ram_replay']['fixed'] = fixed_writes(replay.fixed)
+                    if replay.polls:
+                        evidence['ram_replay']['polls'] = poll_evidence(replay.polls)
+                        replay_polls.update(p.pc for p in replay.polls)
+                        poll_replay_sites += 1
                     evidence['byte_resolved' if reads else 'ram_resolved'] = True
                     (byte_only if reads else ram_only).append(evidence['address'])
                 if site.a5_guard:
@@ -1177,6 +1345,11 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None, byte_v
                     if site.frame_guard.stop:
                         stop = site.frame_guard.stop
                         frame['replay_stop'] = dict(pc=hex(stop.pc), reason=stop.reason, calls=list(map(hex, stop.calls)))
+                        if stop.polls:
+                            check_replay_io(image, stack, a5, words, byte_values, stop.polls)
+                            frame['replay_stop']['polls'] = poll_evidence(stop.polls)
+                            stopped_polls.update(p.pc for p in stop.polls)
+                            poll_stop_sites += 1
                     for call, callee, reg in site.frame_guard.crossings:
                         frame['crossings'].append(dict(call=hex(call), callee=hex(callee), register=reg))
                         obligations[callee, reg].add(pc)
@@ -1280,6 +1453,9 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None, byte_v
     if a5 is not None:
         totals['ram_resolved_calls'] = len(ram_only)
         totals['resolved_indirect_calls_under_profile'] = combined
+        totals.update(poll_tests=len(replay_polls | stopped_polls),
+                      poll_replay_tests=len(replay_polls), poll_replay_sites=poll_replay_sites,
+                      poll_stop_tests=len(stopped_polls), poll_stop_sites=poll_stop_sites)
     if words:
         totals['word_resolved_calls'] = len(word_only)
         combined += len(word_only)

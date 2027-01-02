@@ -98,6 +98,17 @@ When a wrapper relies on a nested save, follow `save_dependencies` to
 the callee. Its `entry_offset` is measured from the wrapper's entry SP.
 Add it to the callee's slot offset to locate the protected bytes.
 
+For a recognized fixed-decimal conversion, `fixed_decimal` shows the
+candidate A6 scratch window, padding loops and the counted copy. The
+initial precision clamp is not a limit on the exponent or integer digits.
+`if_scratch_intact` applies only if the source and final cursor are ordered
+inside that window, the control slots and return PCs stay intact, and the
+prefix is absent or a single sign. The copy includes one extra byte; the
+sign is emitted separately. The inclusive padding limit reserves a leading
+carry byte, the point and the final byte. `next_wide_slot` is a neighboring
+direct reference, not proof of the caller's buffer size. These bounds do
+not by themselves prove that normalization fits or resolve a call.
+
 If the board's stack allocation is known, pass `--stack LOW:HIGH` to bloodcomp or
 `tools/firmware.py`. This declares that **all live stack bytes** lie in that interval,
 including LOW but excluding HIGH. The endpoints must be even, the interval at least
@@ -136,12 +147,24 @@ the A5 profile. Neither changes the strict score or the code discovered.
 
 `ram_replay` follows stores and reloads across calls under the same
 coherent-RAM condition. It requires `--stack` and an even `--a5`. The
-`writes` list covers the physical bytes that must be ordinary RAM, not
-device registers. These ranges lie within signed 16-bit reach of A5;
-the analysis checks every byte against ROM, stack and 24-bit mirrors.
+`writes` list covers physical bytes within signed 16-bit reach of A5.
+Except for identified status cells these must be ordinary RAM. `fixed`
+lists additional writes outside that window; they never supply a later
+value. Both lists must miss ROM and the stack, including 24-bit mirrors.
 At a join, only values that agree on all returns survive. `visits` counts
 checks of the goal on the explored paths, not observed executions.
+When several loop arms reuse a single loaded pointer, `joint` lists its
+definition and the number of checks per call. This is one proof from
+the entry, not a cycle of calls assuming one another's targets.
 Without a byte assumption, `ram_resolved` counts only in the A5 profile.
+
+`stack` lists `poll` records for a non-updating memory `TST` immediately
+followed by `BEQ` or `BNE` back to that test. `zero` describes the final
+sample **if the loop exits**. A write to a status byte, even through a
+mirror, never determines its next value. The `polls` in a replay or a
+stopped proof identify the loops it crossed. This assumes no interference
+with other tracked storage, not that an interrupt arrives or a device
+responds. Generated C performs every read and can stop on its budget.
 
 If an external specification constrains a RAM word, use
 `--word ADDRESS:MAX:STRIDE` on either command line. For example,
@@ -204,6 +227,9 @@ A selector read can produce both a selector event and a word event:
 an in-table offset can still violate a narrower declared input bound.
 `M68K_BYTE` and `M68K_BAD_BYTE` compare a sampled byte with its declared
 value. They retain the logical address, even on a physical mirror.
+At a recognized decimal copy, `M68K_COPY_WINDOW` or `M68K_BAD_COPY_WINDOW`
+reports the computed source, full count before word truncation, and scratch
+capacity. This does not check destination storage or change the copy.
 
 To watch for intervening writes, supply zero-initialized tracking state
 and storage for the maximum number of simultaneous saved slots:

@@ -502,6 +502,146 @@ class Coverage(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(suffix=[dict(tail[0], entry=False), *tail[1:]])
 
+    def test_replay_polls_validate_nested_tests_and_keep_stops_separate(self):
+        # BSR into another BSR. Both caller sites cite the same four tests;
+        # one replay succeeds and the other stops. A fifth test is detached.
+        data = ('6104 4e90 4e91 6102 4e75 4a55 66fc 4a2d ffff 6700 fffa '
+                '4ab8 fffc 66fa 4a79 ff00 0082 67f8 4a38 0070 4e75 4a55 66fc 4e75 60da')
+        rom = image(data)
+        stack, a5 = (0x1000100, 0x1000110), 0xff000080
+        polls = [dict(pc=hex(pc), branch=hex(branch), address=hex(addr), size=size, zero=zero)
+                 for pc, branch, addr, size, zero in [(10, 12, 128, 2, True), (14, 18, 127, 1, False),
+                                                      (22, 26, 0xfffffc, 4, True), (28, 34, 130, 2, False)]]
+        crossing = dict(call='0x0', callee='0x6', depth=8, outputs=[])
+        # A preceding write is not a sample of the status at normal exit.
+        proof = dict(entry='0x0', depth=8, steps=16, crossings=[crossing], visits=1, base=hex(a5),
+                     writes=[dict(address='0x80', size=2)], reads=[], polls=polls)
+        stop = dict(pc='0x24', reason='unknown read', calls=['0x0', '0x6'], polls=polls)
+        frame = dict(crossings=[dict(call='0x0', callee='0x6', register='a1')])
+        tail = [row(6, 'call', 'bsr.b $a', target=10, entry=True), row(8, 'return', 'rts', entry=True),
+                row(10, text='tst.w (a5)', entry=True), row(12, 'branch', 'bne.b $a', target=10),
+                row(14, text='tst.b -1(a5)', size=4), row(18, 'branch', 'beq.w $e', 4, 14),
+                row(22, text='tst.l $fffc.w', size=4), row(26, 'branch', 'bne.b $16', target=22),
+                row(28, text='tst.w $ff000082.l', size=6), row(34, 'branch', 'beq.b $1c', target=28),
+                row(36, text='tst.b $70.w', size=4), row(40, 'return', 'rts'),
+                row(42, text='tst.w (a5)', entry=True), row(44, 'branch', 'bne.b $2a', target=42),
+                row(46, 'return', 'rts')]
+
+        def check(ram=proof, stopped=stop, code=rom, suffix=tail, bounds=stack, base=a5, words=None, values=None):
+            goal = dict(row(2, 'call', 'jsr (a0)'), candidates=['0x8'])
+            if ram is not None:
+                goal['ram_replay'] = ram
+                goal['byte_resolved' if ram['reads'] else 'ram_resolved'] = True
+            rows = [row(0, 'call', 'bsr.b $6', target=6, entry=True), goal,
+                    dict(row(4, 'call', 'jsr (a1)'), candidates=['0x8'], frame_guard=dict(frame, replay_stop=stopped)),
+                    *suffix]
+            return fw.parse(map(json.dumps, rows), code, bounds, base, words, values)
+
+        sites = check()
+        result = fw.measure(rom, sites, None, None, stack, a5)
+        self.assertEqual(result['indirect'][0]['ram_replay'], proof)
+        self.assertEqual(result['indirect'][1]['frame_guard']['replay_stop'], stop)
+        totals = result['totals']
+        self.assertEqual((totals['poll_tests'], totals['poll_replay_tests'], totals['poll_stop_tests']), (4, 4, 4))
+        self.assertEqual((totals['poll_replay_sites'], totals['poll_stop_sites']), (1, 1))
+        self.assertEqual(totals['resolved_indirect_calls_under_stack'], 0)
+        self.assertEqual(totals['resolved_indirect_calls_under_profile'], 1)
+        values = fw.byte_values(['0x1000070:0'], rom, stack)
+        sampled = dict(proof, reads=[dict(pc='0x24', address='0x70', value=0)])
+        totals = fw.measure(rom, check(sampled, values=values), None, None, stack, a5, byte_values=values)['totals']
+        self.assertEqual(totals['resolved_indirect_calls_under_profile'], 0)
+        self.assertEqual(totals['resolved_indirect_calls_under_bytes'], 1)
+        totals = fw.measure(rom, check(None), None, None, stack, a5, byte_values=values)['totals']
+        self.assertEqual(totals['resolved_indirect_calls_under_bytes'], 0)
+        self.assertEqual((totals['poll_replay_sites'], totals['poll_stop_sites']), (0, 1))
+        with self.assertRaisesRegex(ValueError, 'not reachable'):
+            check(dict(proof, polls=[dict(polls[0], pc='0x2a', branch='0x2c')]))
+        for key in ('bounds', 'base'):
+            with self.assertRaises(ValueError):
+                check(None, **{key: None})
+        with self.assertRaises(ValueError):
+            check(None, base=a5 + 1)
+        with self.assertRaises(ValueError):
+            check(None, dict(stop, fixed=[dict(address='0x9000', size=2)]))
+        p = polls[0]
+        malformed = [None, {}, [], [None], [{}], [p, p], polls[::-1], [dict(p, extra=0)]]
+        malformed.extend([{k: v for k, v in p.items() if k != key}] for key in p)
+        malformed.extend([dict(p, **change)] for change in [
+            dict(pc=10), dict(pc='0x0'), dict(branch='0xe'), dict(address='0x1000080'), dict(address='0x82'),
+            dict(size=1), dict(size=2.0), dict(size=3), dict(zero=1), dict(zero=False)])
+        for bad in malformed:
+            with self.subTest(polls=bad):
+                with self.assertRaises(ValueError):
+                    check(dict(proof, polls=bad))
+                with self.assertRaises(ValueError):
+                    check(None, dict(stop, polls=bad))
+        for old, new in [('4a55', '4a54'), ('4a55', '4a95'), ('66fc', '67fc'), ('66fc', '66fa'),
+                         ('ffff', '0001'), ('6700', '6600'), ('fffa', 'fff8'), ('fffc', 'fffa'), ('0082', '0084')]:
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                check(code=image(data.replace(old, new, 1)))
+        for change in [dict(entry=True), dict(flow='jump'), dict(text='beq.b $a'), dict(target='0xc')]:
+            with self.assertRaises(ValueError):
+                check(suffix=[*tail[:3], dict(tail[3], **change), *tail[4:]])
+        for other in [row(48, 'jump', 'bra.b $c', target=12), dict(row(48, 'jump', 'jmp (a0)'), candidates=['0xc'])]:
+            with self.assertRaises(ValueError):
+                check(suffix=[*tail, other])
+        with self.assertRaises(ValueError):
+            check(None, suffix=[r for r in tail if r['address'] != '0x24'])
+        with self.assertRaises(ValueError):
+            check(None, code=image(data, '0:0:50', '0:0x2000082:2'))
+        with self.assertRaises(ValueError):
+            check(None, bounds=(0x2000080, 0x2000090))
+        for profiles in [dict(words=fw.word_bounds(['0x1fffffe:2:2'], rom, stack)),
+                         dict(values=fw.byte_values(['0x1000083:1'], rom, stack))]:
+            with self.assertRaises(ValueError):
+                check(**profiles)
+            with self.assertRaises(ValueError):
+                check(None, **profiles)
+        for addr in (0x81, 0x807e, 0x8080, 0xfffffe):
+            # Match the instruction as well: alignment, window edge and
+            # bus-end checks must not depend on an address mismatch.
+            code = image(data.replace('4a79 ff00 0082', f'4ab9 {addr:08x}'))
+            with self.subTest(addr=addr), self.assertRaises(ValueError):
+                check(None, dict(stop, polls=[dict(polls[3], address=hex(addr), size=4)]), code=code)
+
+    def test_ram_replay_fixed_outputs_are_physical_and_outside_the_whole_window(self):
+        rom = image('6102 4e90 4e75', '0:0x1000040:6')
+        stack = (0x2000100, 0x2000110)
+        first = row(0x1000040, 'call', 'bsr.b $1000044', target=0x1000044, entry=True)
+        last = row(0x1000044, 'return', 'rts', entry=True)
+        crossing = dict(call=first['address'], callee=last['address'], depth=4, outputs=[])
+        words = fw.word_bounds(['0x1000200:2:2'], rom, stack)
+        values = fw.byte_values(['0x3000300:1'], rom, stack, words)
+
+        def span(addr, size=1):
+            return dict(address=hex(addr), size=size)
+
+        def check(fixed, a5=0xff018000, writes=None):
+            proof = dict(entry=first['address'], depth=4, steps=3, crossings=[crossing], base=hex(a5),
+                         visits=1, writes=[span(a5 & 0xffffff)] if writes is None else writes, reads=[], fixed=fixed)
+            call = dict(row(0x1000042, 'call', 'jsr (a0)'), candidates=[last['address']],
+                        ram_replay=proof, ram_resolved=True)
+            return fw.parse(map(json.dumps, [first, call, last]), rom, stack, a5, words, values)
+
+        fixed = [span(0), span(0xffff), span(0x20000), span(0xfffffe, 2)]
+        result = fw.measure(rom, check(fixed), None, None, stack, 0xff018000, words, values)
+        self.assertEqual(result['indirect'][0]['ram_replay']['fixed'], fixed)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_profile'], 1)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_stack'], 0)
+        with self.assertRaises(ValueError):
+            check(fixed, writes=[])
+        for bad in [None, {}, [], [None], fixed[::-1], [span(0), span(0)], [span(0), span(1)],
+                    [span(0x1000000)], [span(0xffffff, 2)], [span(0x3f, 2)], [span(0xff, 2)],
+                    [span(0x201)], [span(0x2ff, 2)], [span(0xffff, 2)], [span(0x1ffff, 2)],
+                    [span(0xfffe, 0x10004)], [span(0x10000)], [span(0x1ffff)]]:
+            with self.subTest(fixed=bad), self.assertRaises(ValueError):
+                check(bad)
+        # The circular complement is [0x8080, 0xff8080).
+        self.assertTrue(check([span(0x8080), span(0xff807f)], 0x80)[0x1000042].ram_replay.fixed)
+        for bad in [span(0x807f), span(0xff807f, 2), span(0xffffff), span(0)]:
+            with self.subTest(fixed=bad), self.assertRaises(ValueError):
+                check([bad], 0x80)
+
     def test_ram_replay_bus_wrap_must_be_split_and_avoid_rom_mirrors(self):
         rom = image('6102 4e90 4e75', '0:0x1000040:6')
         first = row(0x1000040, 'call', 'bsr.b $1000044', target=0x1000044, entry=True)
@@ -565,6 +705,35 @@ class Coverage(unittest.TestCase):
         totals = fw.measure(rom, sites, None, None, stack, 128, words, values)['totals']
         self.assertEqual(totals['resolved_indirect_calls_under_words'], 0)
         self.assertEqual(totals['resolved_indirect_calls_under_bytes'], 2)
+
+    def test_joint_loop_needs_one_matching_witness_and_mutually_reachable_members(self):
+        # LEA 10(PC),A2; JSR (A2); JSR (A2); BNE first; RTS; RTS.
+        rom = image('45fa 000a 4e92 4e92 66fa 4e75 4e75')
+        joint = dict(definition='0x0', members=[dict(call=hex(a), visits=2) for a in (4, 6)])
+        base = dict(entry='0x0', depth=4, steps=15, base='0x80', writes=[dict(address='0x90', size=1)],
+                    reads=[], visits=2, joint=joint)
+
+        def call(at, other):
+            crossing = dict(call=hex(other), callee='0xc', depth=4, outputs=[])
+            return dict(row(at, 'call', 'jsr (a2)'), candidates=['0xc'], ram_resolved=True,
+                        ram_replay=dict(base, crossings=[crossing]))
+
+        def check(second, data=rom, back=4):
+            rows = [row(0, text='lea 10(pc),a2', size=4, entry=True), call(4, 6), second,
+                    row(8, 'branch', 'bne.b', target=back), row(10, 'return', 'rts'), row(12, 'return', 'rts', entry=True)]
+            return fw.parse(map(json.dumps, rows), data, (0x100, 0x110), 128)
+
+        second = call(6, 4)
+        self.assertEqual(check(second)[4].ram_replay.joint, (0, ((4, 2), (6, 2))))
+        for bad in [dict(visits=1), dict(steps=16), dict(joint=dict(joint, definition='0x4')),
+                    dict(joint=dict(joint, members=[dict(call='0x4', visits=0), joint['members'][1]]))]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(dict(second, ram_replay=dict(second['ram_replay'], **bad)))
+        for data in ['45fa 0008 4e92 4e92 66fa 4e75 4e75', '45fa 000a 4e92 4e93 66fa 4e75 4e75']:
+            with self.assertRaisesRegex(ValueError, 'shared LEA'):
+                check(second, image(data))
+        with self.assertRaisesRegex(ValueError, 'common loop'):
+            check(second, image('45fa 000a 4e92 4e92 66fc 4e75 4e75'), 6)
 
     def test_goal_return_can_sample_a_nested_callee_only_on_a_loop(self):
         # BSR $8; JSR (A0); BNE $2. The goal calls a service at $e.

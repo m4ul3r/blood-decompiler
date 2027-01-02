@@ -4,10 +4,17 @@
 namespace cfg
 
 @derive(Copy)
-priv struct M68kActivation { call: u64, resume: u64, slot: i32 }
+priv struct M68kActivation {
+    call: u64
+    resume: u64
+    slot: i32
+    /// Only a scheduling hint: join repeated alternatives over ranges.
+    bounded_index: bool = false
+}
 
 priv struct M68kReplayPath {
     pc: u64
+    defined: bool = false
     regs: [M68kValue; 16] = [M68kValue {}; 16]
     /// Only an outer call can publish an invocation-specific return.
     before: [M68kValue; 16] = [M68kValue {}; 16]
@@ -64,9 +71,14 @@ priv fn m68k_replay_output(mut spans: Vec<(u64, u64)>, first: u64, last: u64) ->
 priv fn m68k_replay_write(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image,
                            at: M68kValue, size: u8, value: M68kValue) -> bool {
     if at.hint || at.origin != .Input(15) {
+        if p.report.base is .Some(base) && !at.hint && at.origin is .Window(high) {
+            if m68k_ram_forget(mut p, mut f, im, base, at.delta.to_u32().to_u64(), high.to_u64() + size.to_u64()) { return true }
+            p.reason = "cannot separate the complete indexed write from stack or ROM"
+            return false
+        }
         if p.report.base is .Some(base) && !at.hint && at.origin == .Number {
             let addr = at.delta.to_u32().to_u64()
-            if m68k_ram_store(mut f.ram, im, base, addr, size, value, mut p.report.writes) { return true }
+            if m68k_replay_bus(mut p, mut f, im, base, addr, size, value) { return true }
             p.reason = "cannot exclude or bound RAM write at 0x${elf.hex(addr)}"
             return false
         }
@@ -119,6 +131,9 @@ priv fn m68k_replay_address(f: M68kReplayPath, op: m68k.Operand) -> M68kValue {
         .Indirect(n) => f.regs[8 + n]
         .Disp { base, offset } => m68k_replay_plus(m68k_replay_base(f, base), offset.to_i64())
         .Index { base, offset, reg, long } => {
+            if !long && !f.regs[reg].hint && f.regs[reg].origin is .WordSpan(high) {
+                return m68k_index_window(m68k_replay_base(f, base), high, offset.to_i64())
+            }
             let .Some(n) = m68k_replay_number(f.regs[reg], if long { 4 } else { 2 }) else { return M68kValue {} }
             let by = if long { n.to_i32().to_i64() } else { n.to_i16().to_i64() }
             m68k_replay_plus(m68k_replay_base(f, base), offset.to_i64() + by)
@@ -153,18 +168,28 @@ priv fn M68kReplayPath.finish_access(mut f: M68kReplayPath, mut p: M68kReplayPas
     f.assign(mut p, 8 + n, after)
 }
 
-priv fn M68kReplayPath.load(f: M68kReplayPath, im: raw.Image, at: M68kValue, size: u8) -> M68kValue {
+priv fn m68k_replay_operand(f: M68kReplayPath, im: raw.Image, at: M68kValue, size: u8) -> M68kValue {
     if at.origin == .Number && !at.hint && !f.ram.cells.is_empty() {
         let v = m68k_ram_load(f.ram, at.delta.to_u32().to_u64(), size)
         if v.origin != .Unknown { return v }
     }
-    m68k_replay_load(f.memory, im, at, size)
+    let v = m68k_replay_load(f.memory, im, at, size)
+    if v.origin != .Unknown || at.origin != .Input(15) || !m68k_replay_access(at, size) { return v }
+    // A MOVEM.L spill can have an unknown high half and a known index
+    // in the low word. Preserve the latter for Dn.W or EXT, never as a
+    // full pointer. The exact load used to validate a stacked PC is stricter.
+    if size == 4 {
+        let word = m68k_replay_load(f.memory, im, m68k_replay_plus(at, 2), 2)
+        if word.origin == .LowWord { return word }
+    }
+    if size > 1 { return m68k_replay_load(f.memory, im, m68k_replay_plus(at, size.to_i64() - 1), 1) }
+    v
 }
 
 priv fn M68kReplayPath.value(f: M68kReplayPath, im: raw.Image, op: m68k.Operand, at: M68kValue, size: u8) -> M68kValue {
     if m68k_proof_reg(op) is .Some(reg) { return f.regs[reg] }
     if op is .Imm(n) { return M68kValue { origin: .Number, delta: n.to_i32() } }
-    f.load(im, at, size)
+    m68k_replay_operand(f, im, at, size)
 }
 
 priv fn m68k_replay_extended(v: M68kValue, size: u8) -> M68kValue {
@@ -192,7 +217,7 @@ priv fn M68kReplayPath.multiple(mut f: M68kReplayPath, mut p: M68kReplayPass, im
             if !(op is .Postinc(r) && n == 8 + r) {
                 // Do not release the remaining slots halfway through MOVEM.
                 if n == 15 { return false }
-                f.regs[n] = m68k_replay_extended(f.load(im, at, i.size), i.size)
+                f.regs[n] = m68k_replay_extended(m68k_replay_operand(f, im, at, i.size), i.size)
             }
         } else {
             let value = if op is .Predec(r) && n == 8 + r { old } else { f.regs[n] }
@@ -207,7 +232,7 @@ priv fn M68kReplayPath.multiple(mut f: M68kReplayPath, mut p: M68kReplayPass, im
     f.finish_access(mut p, op, bytes)
 }
 
-priv fn m68k_replay_insn(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image, i: m68k.Insn) -> bool {
+priv fn m68k_replay_insn(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image, w: M68kWalk, i: m68k.Insn) -> bool {
     if i.op == .Nop { return true }
     if i.op == .Movem { return f.multiple(mut p, im, i) }
     if i.op == .Exg {
@@ -262,17 +287,31 @@ priv fn m68k_replay_insn(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.I
         .Adda | .Suba | .Addq | .Subq if op is .Address(_) => {
             let amount = m68k_replay_extended(src, i.size)
             let sub = i.op is .Suba | .Subq
-            if amount.origin == .Number { m68k_replay_plus(dst, if sub { -amount.delta.to_i64() } else { amount.delta.to_i64() }) }
+            if !sub && i.size == 2 && !src.hint && src.origin is .WordSpan(high) {
+                m68k_index_window(dst, high, 0)
+            } else if amount.origin == .Number { m68k_replay_plus(dst, if sub { -amount.delta.to_i64() } else { amount.delta.to_i64() }) }
             else if !sub && dst.origin == .Number { m68k_replay_plus(amount, dst.delta.to_i64()) }
             else { M68kValue {} }
         }
         _ => {
             let .Some(v) = m68k_replay_alu(i, src, dst, p.bounds, mut f.flags) else { return false }
+            // Even when the word is unknown, sign extension before DIVS
+            // rules out overflow except for -32768 / -1. A join or a
+            // second entry between the instructions defeats the argument.
+            if i.op == .Divs && f.flags.v.is_none() && m68k_replay_number(src, 2) is .Some(d) &&
+                d != 0xffff && m68k_loop_prior(im, w, i.addr) is .Some(ext) &&
+                ext.op == .Ext && ext.size == 4 && ext.first == i.second { f.flags.v = .Some(false) }
             v
         }
     }
     if !(i.op is .Cmp | .Cmpa | .Cmpi | .Cmpm | .Tst | .Btst) {
         if m68k_proof_reg(op) is .Some(reg) {
+            if reg < 8 && value.origin == .Unknown && p.report.base.is_some() &&
+                m68k_replay_range(i, src, dst) is .Some(range) {
+                value = range
+                let depth = f.calls.len()
+                if depth != 0 { f.calls[depth - 1].bounded_index = true }
+            }
             if !f.assign(mut p, reg, value) { return false }
         } else if !m68k_replay_write(mut p, mut f, im, at, i.size, value) { return false }
         if op == .Predec(7) && i.op == .Move && i.size == 4 && i.first is .Address(_) {
