@@ -690,6 +690,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   there that it would know, or if it keeps a value there although a register that calls preserve is free. This only counts
   once others have the address. All of the object then is one array. What a store that nobody reads could also be, an
   argument on the stack, is passed as well if nothing rules that out.
+  In unoptimized x86-64 code, clearing the x87 registers before a return does not make a reload of a local below a buffer
+  evidence that the local belongs to it. An explicit step from the object to the member still counts.
 - `unit` declares everything it reads through pointers `volatile` and keeps loads in their order
   (`Func.keeps_order`). Another thread or a signal handler may change memory between two reads, and
   then the C compiler must not merge them. This costs 0 to 30 % of the speed.
