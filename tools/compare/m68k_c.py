@@ -115,6 +115,11 @@ def fixtures(image):
     # branch and BGE the second, even though the wrapped signs say otherwise.
     # The branch over a NOP puts each compare in a fresh block with runtime inputs.
     add('signed overflow branches', '7080 7201 6002 4e71 b001 6d02 7407 707f 72ff 6002 4e71 b001 6c02 7607 4e75')
+    # A signed byte fill must do nothing at INT_MIN despite the positive
+    # wrapped result. A nonempty pass and a strided search share the bytes.
+    add('signed minimum fill', f'207c {STACK:08x} 203c 80000000 6004 10fc 0001 5380 6cf8 4e75')
+    add('fill and search', f'207c {STACK:08x} 2248 7002 6004 10fc 007f 5380 6cf8 4210 7cff'
+                           ' 4a11 6708 5246 43e9 0002 60f4 4e75')
     # CMP sets all four flags, then BTST replaces Z only. A grouped compare
     # must not erase that intervening write or change the following BEQ.
     add('mixed flag producers', '7002 7201 6002 4e71 b081 0800 0000 6702 747f 4e75')
@@ -780,6 +785,60 @@ static void check_threshold_bypass(void) {
     }
 }
 
+static void check_padding(uint32_t pc, bool enabled, uint32_t input, uint32_t stores,
+                          uint32_t final, unsigned flags) {
+    // Stop before the pretest. A zero BNE input would run through wrap;
+    // in that case observe only the test, not the first store.
+    const bool wrap = stores == UINT32_MAX;
+    const unsigned tests = wrap ? 1 : stores + 1;
+    struct observation events[3];
+    for (unsigned i = 0; i < tests; ++i) {
+        uint32_t n = pc == UP_PC ? input + i : input - i;
+        events[i] = (struct observation){i, M68K_PADDING, pc + 6, STACK + i, n, stores - i};
+    }
+    struct probe p = {0};
+    struct m68k_state s = probe_start(&p, pc, events, enabled ? tests : 0);
+    s.d[0] = input;
+    s.a[0] = STACK;
+    put_be(p.stack + STACK_BYTES - 4, 4, RETURN_PC);
+    if (m68k_run(&s, pc + 6, 2) != M68K_DONE || s.d[0] != input || p.accesses ||
+        m68k_run(&s, wrap ? pc + 2 : RETURN_PC, 10) != M68K_DONE || p.left ||
+        p.accesses != (wrap ? 0 : tests) || s.d[0] != final || s.a[0] != STACK + (wrap ? 0 : stores) ||
+        s.sr != flags || s.undefined_ccr || (stores == 2 && guest_read(p.stack, STACK, 2) != 0xa5a5)) {
+        fprintf(stderr, "padding %#x: input=%#x D0=%#x sr=%#x accesses=%u missing=%zu\n",
+                pc, input, s.d[0], s.sr, p.accesses, p.left);
+        exit(1);
+    }
+}
+
+static void check_record(bool enabled) {
+    const uint32_t first = 0xfffffff6u;
+    const struct observation events[] = {
+        {1, M68K_RECORD, RECORD_PC, first, 3, 6},
+        {2, M68K_RECORD, RECORD_PC, first + 6, 7, 6},
+        {3, M68K_RECORD, RECORD_PC, first + 12, 0, 6}
+    };
+    struct probe p = {0};
+    struct m68k_state s = probe_start(&p, RECORD_PC, events, enabled ? 3 : 0);
+    p.window = first;
+    s.a[1] = first;
+    s.a[7] = first + STACK_BYTES - 4;
+    s.d[6] = 0xbeeffffeu;
+    p.stack[0] = 3;
+    put_be(p.stack + STACK_BYTES - 4, 4, RETURN_PC);
+    if (m68k_run(&s, RETURN_PC, 2) != M68K_LIMIT || s.pc != RECORD_PC ||
+        s.a[1] != first + 6 || p.accesses != 1) {
+        fprintf(stderr, "record pause: pc=%#x accesses=%u\n", s.pc, p.accesses);
+        exit(1);
+    }
+    p.stack[6] = 7;  // A probe must not have sampled this byte early.
+    if (m68k_run(&s, RETURN_PC, 5) != M68K_DONE || p.accesses != 4 || p.left ||
+        s.a[1] != first + 12 || s.d[6] != 0xbeef0000u || s.sr != (M68K_X | M68K_Z) || s.undefined_ccr) {
+        fprintf(stderr, "record resume: pc=%#x sr=%#x accesses=%u missing=%zu\n", s.pc, s.sr, p.accesses, p.left);
+        exit(1);
+    }
+}
+
 static void observation_checks(void) {
     check_threshold_bypass();
     check_threshold(true, 7, 1, 0, true);
@@ -793,6 +852,12 @@ static void observation_checks(void) {
     check_unmatched_reload();
     check_wrapped_slots(true, true, false);
     for (int enabled = 0; enabled <= 1; ++enabled) {
+        check_padding(SIGNED_PC, enabled, 2, 2, UINT32_MAX, M68K_X | M68K_N | M68K_C);
+        check_padding(SIGNED_PC, enabled, 0x80000000u, 0, 0x7fffffffu, M68K_V);
+        check_padding(UP_PC, enabled, 0xfffffffdu, 2, 0, M68K_X | M68K_Z | M68K_C);
+        check_padding(DOWN_PC, enabled, 3, 2, 0, M68K_Z);
+        check_padding(DOWN_PC, enabled, 0, UINT32_MAX, UINT32_MAX, M68K_X | M68K_N | M68K_C);
+        check_record(enabled);
         check_threshold(enabled, 7, 1, 0, false);
         check_threshold(enabled, 0, 2, M68K_Z, false);
         check_threshold(enabled, 0x80000000u, 0, M68K_V, false);
@@ -898,6 +963,13 @@ def native(args, folder, image, inputs, extra_roots, fixture_pcs):
     extra_roots.append(bypass)
     fixture_pcs['THRESHOLD_BLT'] = bypass + 2 + len(loop) - 4
     image.extend(bytes.fromhex('671e') + scan)
+    for name, control in [('SIGNED_PC', '5380 6cf8'), ('UP_PC', '5280 66f8'), ('DOWN_PC', '5380 66f8')]:
+        fixture_pcs[name] = CODE + len(image)
+        extra_roots.append(fixture_pcs[name])
+        image.extend(bytes.fromhex(f'6004 10fc 00a5 {control} 4e75'))
+    fixture_pcs['RECORD_PC'] = CODE + len(image)
+    extra_roots.append(fixture_pcs['RECORD_PC'])
+    image.extend(bytes.fromhex('4a11 6708 5246 43e9 0006 60f4 4e75'))
     for code, sr, result, vector in PROBES:
         pc = CODE + len(image)
         extra_roots.append(pc)

@@ -41,7 +41,7 @@ FLOWS = TRANSFERS + ('next', 'return', 'trap', 'stop', 'bad')
 MAX_SIZE = 10  # MOVE.L with two absolute long addresses
 Site = namedtuple('Site', 'size entry flow target mnemonic candidates complete tables conditional barriers '
                           'stack_exclusions a5_guard frame_guard word_guard stack_replay ram_replay')
-StackReplay = namedtuple('StackReplay', 'entry depth steps crossings bounds')
+StackReplay = namedtuple('StackReplay', 'entry depth steps crossings bounds nested')
 RamReplay = namedtuple('RamReplay', StackReplay._fields + ('base', 'writes', 'reads', 'visits', 'polls', 'fixed', 'joint',
                                                            'word_reads'))
 Poll = namedtuple('Poll', 'pc branch address size zero')
@@ -49,7 +49,7 @@ StackCrossing = namedtuple('StackCrossing', 'call callee depth outputs')
 A5Guard = namedtuple('A5Guard', 'writes fixed ram')
 A5Write = namedtuple('A5Write', 'call offset size base assumed')
 FrameGuard = namedtuple('FrameGuard', 'crossings stream definition stop without_bytes')
-ReplayStop = namedtuple('ReplayStop', 'pc reason calls polls')
+ReplayStop = namedtuple('ReplayStop', 'pc reason calls polls need if_first_exit')
 WordBound = namedtuple('WordBound', 'address maximum stride')
 WordRead = namedtuple('WordRead', 'pc address maximum stride')
 WordGuard = namedtuple('WordGuard', 'reads exclusions')
@@ -480,6 +480,7 @@ def parse_replay(value, stack, *, ram=False):
     if ram:
         fields.update(('base', 'writes', 'reads', 'visits'))
     optional = {'polls', 'fixed', 'joint', 'word_reads'} if ram else set()
+    optional.add('nested')
     if (not isinstance(value, dict) or value.keys() - optional != fields
             or not isinstance(value['crossings'], list) or not value['crossings']):
         raise ValueError('expected replay entry, depth, steps, nonempty crossings and matching profile fields')
@@ -507,7 +508,18 @@ def parse_replay(value, stack, *, ram=False):
                 raise ValueError('expected sorted, merged replay outputs within the caller frame')
             outputs.append(tuple(span))
         crossings.append(StackCrossing(call, address(item['callee']), peak, tuple(outputs)))
-    return StackReplay(address(value['entry']), depth, steps, tuple(crossings), stack)
+    nested = []
+    if 'nested' in value:
+        if not isinstance(value['nested'], list) or not value['nested']:
+            raise ValueError('expected nonempty nested register checks')
+        for item in value['nested']:
+            if not isinstance(item, dict) or item.keys() != {'call', 'callee'}:
+                raise ValueError('expected a nested register call and callee')
+            call = address(item['call'])
+            if nested and call <= nested[-1][0]:
+                raise ValueError('expected sorted distinct nested register calls')
+            nested.append((call, address(item['callee'])))
+    return StackReplay(address(value['entry']), depth, steps, tuple(crossings), stack, tuple(nested))
 
 
 def check_byte_contract(read, values):
@@ -748,6 +760,15 @@ def check_replay_paths(image, sites, pc, replay):
         pending.extend(predecessors.pop(at, ()))
     if calls:
         raise ValueError(f'replay crossing at {min(calls):#x} is not on a reported path to {pc:#x}')
+    for at, callee in replay.nested:
+        inner = sites.get(at)
+        if (not inner or inner.flow != 'call' or inner.complete or inner.candidates != (callee,)
+                or inner.target is not None or not register_call(image, at, inner.size)
+                or not decoded(sites, callee) or not sites[callee].entry
+                or at == pc or any(c.call == at for c in replay.crossings)):
+            raise ValueError(f'expected a separate nested register call at {at:#x}')
+    if replay.nested:
+        reads = (reads or set()) | {at for at, _ in replay.nested}
     if not reads:
         return
     # Only outer calls appear in crossings. A sample may be taken inside
@@ -772,7 +793,7 @@ def check_replay_paths(image, sites, pc, replay):
             elif len(site.candidates) == 1:
                 pending.append(site.candidates[0])
     if reads:
-        raise ValueError(f'replay read at {min(reads):#x} is not reachable in replay at {pc:#x}')
+        raise ValueError(f'replay read or nested call at {min(reads):#x} is not reachable in replay at {pc:#x}')
 
 
 def check_joint(image, sites, pc, replay):
@@ -849,11 +870,117 @@ def check_replay(image, sites, pc, dependencies):
     check_replay_paths(image, sites, pc, replay)
 
 
+def check_replay_need(image, sites, stop, stack, a5):
+    """Authenticate the local condition, not the truth of its missing premise."""
+    need = stop.need
+    kind = need.get('kind') if isinstance(need, dict) else None
+    fields = {
+        'argument': {'kind', 'entry', 'slot', 'offset', 'width', 'sp'},
+        'padding': {'kind', 'entry', 'test', 'store', 'cursor', 'counter', 'first', 'last', 'room'},
+        'record': {'kind', 'test', 'cursor', 'counter', 'first', 'stride', 'width', 'room', 'last_disjoint_skip'},
+    }
+    if kind == 'padding' and 'if_chunks_intact' in need:
+        fields['padding'].add('if_chunks_intact')
+    if not isinstance(kind, str) or kind not in fields or need.keys() != fields[kind]:
+        raise ValueError('expected an argument, padding or record obligation')
+    if not decoded(sites, stop.pc):
+        raise ValueError('expected a decoded replay obligation site')
+
+    def integer(key, low, high):
+        value = need[key]
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f'invalid {kind} {key}')
+        return value
+
+    if kind != 'record':
+        entry = address(need['entry'])
+        if not decoded(sites, entry) or not sites[entry].entry:
+            raise ValueError('expected the entry of the stopped replay')
+    if kind != 'padding' and integer('width', 1, 4) == 3:
+        raise ValueError('expected a byte, word or long store')
+    if kind == 'argument':
+        if integer('slot', 4, 65536) % 2 or integer('sp', -65536, 0) % 2:
+            raise ValueError('expected an aligned argument and stack pointer')
+        integer('offset', -65536, 65536)
+        return
+
+    pc = address(need['test'])
+    if (not decoded(sites, pc) or not re.fullmatch(r'a[0-6]', str(need['cursor']))
+            or not re.fullmatch(r'd[0-7]', str(need['counter']))):
+        raise ValueError('expected a decoded test and cursor/counter register pair')
+    cursor, counter = int(need['cursor'][1]), int(need['counter'][1])
+    room = integer('room', 0, 65536)
+    if kind == 'padding':
+        store = address(need['store'])
+        first = integer('first', -65536, 65536)
+        last = integer('last', first, 65536)
+        if (last - first > 512 or room > max(-last, 0) or store + 4 != pc or not decoded(sites, store)
+                or sites[store].size != 4 or int.from_bytes(image.code(store)[:2], 'big') != 0x10fc | (cursor << 9)
+                or stop.pc != pc + sites[pc].size or sites[stop.pc].flow != 'branch'):
+            raise ValueError('invalid stack padding cursor or control flow')
+        code = image.code(pc)
+        op = int.from_bytes(code[:2], 'big')
+        if not (sites[pc].size == 2 and op in (0x5280 + counter, 0x5380 + counter)
+                or sites[pc].size == 6 and int.from_bytes(code[2:6], 'big') == 1
+                and op in (0x0480 + counter, 0x0680 + counter, 0x90bc | (counter << 9), 0xd0bc | (counter << 9))):
+            raise ValueError('expected a long unit update of the padding counter')
+        if 'if_chunks_intact' in need:
+            formula = need['if_chunks_intact']
+            if not isinstance(formula, dict) or formula.keys() != {'load', 'width', 'chunks', 'max_selected'}:
+                raise ValueError('expected the input load and chunk bounds')
+            load = address(formula['load'])
+            width, chunks, upper = formula['width'], formula['chunks'], formula['max_selected']
+            if (not decoded(sites, load) or sites[load].size != 4 or load >= store
+                    or int.from_bytes(image.code(load)[:2], 'big') != 0x202e | (counter << 9)
+                    or any(type(x) is not int or not 1 <= x <= 127 for x in (width, chunks))
+                    or type(upper) is not int or upper != (room // width + chunks) * width - 1):
+                raise ValueError('padding input or inverse chunk bound does not match the available room')
+        return
+
+    # TST.B (An); BEQ done; ADDQ.W #1,Dn; LEA stride(An),An; BRA test.
+    first = address(need['first'])
+    stride = integer('stride', 1, 32767)
+    branch = sites.get(pc + 2)
+    if (a5 is None or a5 % 2 or first > 0xffffff or cursor >= 5 or sites[pc].size != 2
+            or int.from_bytes(image.code(pc)[:2], 'big') != 0x4a10 + cursor
+            or not branch or branch.flow != 'branch' or image.code(pc + 2)[0] != 0x67):
+        raise ValueError('expected a zero-byte search in a RAM replay')
+    step = pc + 2 + branch.size
+    back = sites.get(step + 6)
+    if (not back or back.flow != 'jump' or back.target != pc or branch.target != step + 6 + back.size
+            or not decoded(sites, step) or not decoded(sites, step + 2) or image.code(step + 6)[0] != 0x60
+            or int.from_bytes(image.code(step)[:2], 'big') != 0x5240 + counter
+            or int.from_bytes(image.code(step + 2)[:2], 'big') != 0x41e8 | (cursor << 9) | cursor
+            or int.from_bytes(image.code(step + 2)[2:4], 'big') != stride):
+        raise ValueError('wrong register, stride or back edge for record search')
+    # Nearest excluded byte in the circular d16(A5) window, including
+    # mirrored stack and ROM. This is NOT a declaration of object extent.
+    available = max(0, 65536 - ((first - a5 + 32768) & 0xffffff))
+    for lo, hi in chain([stack], ((a, a + n) for _, a, n in image.maps)):
+        available = min(available, 0 if last_alias_end(lo, hi, first + 1) > first else (lo - first) & 0xffffff)
+    last = need['last_disjoint_skip']
+    expected = (room - need['width']) // stride if room >= need['width'] else None
+    if room != available or type(last) is not type(expected) or last != expected:
+        raise ValueError('search limit disagrees with RAM, stack, ROM or write width')
+
+
 def parse_replay_stop(s):
-    if (not isinstance(s, dict) or s.keys() - {'polls'} != {'pc', 'reason', 'calls'}
+    if (not isinstance(s, dict) or s.keys() - {'polls', 'need', 'if_first_exit'} != {'pc', 'reason', 'calls'}
             or not isinstance(s['reason'], str) or not s['reason'] or not isinstance(s['calls'], list)):
         raise ValueError('expected replay stop PC, reason and call chain')
-    return ReplayStop(address(s['pc']), s['reason'], tuple(map(address, s['calls'])), parse_polls(s))
+    need = s.get('need')
+    if 'need' in s and not isinstance(need, dict):
+        raise ValueError('expected a structured replay obligation')
+    following = None
+    if 'if_first_exit' in s:
+        item = s['if_first_exit']
+        if (not need or need.get('kind') not in ('padding', 'record') or not isinstance(item, dict)
+                or item.keys() != {'pc', 'reason', 'calls'}):
+            raise ValueError('expected a separate stop after an undecided loop')
+        following = parse_replay_stop(item)
+        if following.pc == address(s['pc']):
+            raise ValueError('expected a different stop after the immediate exit')
+    return ReplayStop(address(s['pc']), s['reason'], tuple(map(address, s['calls'])), parse_polls(s), need, following)
 
 
 def parse_frame_guard(value):
@@ -874,12 +1001,12 @@ def parse_frame_guard(value):
         crossings.append(crossing)
     stop = parse_replay_stop(value['replay_stop']) if 'replay_stop' in value else None
     other = parse_replay_stop(value['without_bytes']) if 'without_bytes' in value else None
-    if other and (not stop or stop.reason != 'no witnessed caller path' or stop.calls or stop.polls):
+    if other and (not stop or stop.reason != 'no witnessed caller path' or stop.calls or stop.polls or stop.need):
         raise ValueError('a without_bytes stop requires an unwitnessed sampled path')
     return FrameGuard(tuple(crossings), 'stream' in value, definition, stop, other)
 
 
-def check_frame_guard(sites, pc, dependencies):
+def check_frame_guard(image, sites, pc, dependencies, stack, a5):
     site = sites[pc]
     target = site.candidates[0]
     if not decoded(sites, target) or not sites[target].entry:
@@ -888,8 +1015,15 @@ def check_frame_guard(sites, pc, dependencies):
     if definition is not None and (definition not in sites or sites[definition].flow != 'next'):
         raise ValueError(f'frame definition at {definition:#x} is not a straight-line instruction')
     for stop in (site.frame_guard.stop, site.frame_guard.without_bytes):
-        if stop and any(at not in sites or sites[at].flow != 'call' for at in stop.calls):
-            raise ValueError('replay stop chain contains a non-call')
+        if not stop:
+            continue
+        if stop.need is not None:
+            check_replay_need(image, sites, stop, stack, a5)
+        if stop.if_first_exit and not decoded(sites, stop.if_first_exit.pc):
+            raise ValueError('expected a decoded first-exit stop')
+        for s in (stop, stop.if_first_exit):
+            if s and any(at not in sites or sites[at].flow != 'call' for at in s.calls):
+                raise ValueError('replay stop chain contains a non-call')
     for call, callee, _ in site.frame_guard.crossings:
         prior = sites.get(call)
         if not prior or prior.flow != 'call' or prior.tables:
@@ -1071,7 +1205,7 @@ def parse(lines, image, stack=None, a5=None, words=None, byte_values=None):
                 check_poll(image, sites, poll, a5)
                 poll_branches.add(poll.branch)
         if site.frame_guard:
-            check_frame_guard(sites, pc, dependencies)
+            check_frame_guard(image, sites, pc, dependencies, stack, a5)
         if site.stack_replay or site.ram_replay:
             check_replay(image, sites, pc, dependencies)
         for table in site.tables:
@@ -1229,7 +1363,10 @@ def word_evidence(bound):
 def replay_evidence(replay):
     crossings = [dict(call=hex(call), callee=hex(callee), depth=depth, outputs=list(map(list, outputs)))
                  for call, callee, depth, outputs in replay.crossings]
-    return dict(entry=hex(replay.entry), depth=replay.depth, steps=replay.steps, crossings=crossings)
+    result = dict(entry=hex(replay.entry), depth=replay.depth, steps=replay.steps, crossings=crossings)
+    if replay.nested:
+        result['nested'] = [dict(call=hex(at), callee=hex(to)) for at, to in replay.nested]
+    return result
 
 
 def poll_evidence(polls):
@@ -1385,6 +1522,11 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None, byte_v
                     for field, stop in [('replay_stop', site.frame_guard.stop), ('without_bytes', site.frame_guard.without_bytes)]:
                         if stop:
                             frame[field] = dict(pc=hex(stop.pc), reason=stop.reason, calls=list(map(hex, stop.calls)))
+                            if stop.need:
+                                frame[field]['need'] = stop.need
+                            if follow := stop.if_first_exit:
+                                frame[field]['if_first_exit'] = dict(pc=hex(follow.pc), reason=follow.reason,
+                                                                     calls=list(map(hex, follow.calls)))
                             if stop.polls:
                                 check_replay_io(image, stack, a5, words, byte_values, stop.polls)
                                 frame[field]['polls'] = poll_evidence(stop.polls)

@@ -1,0 +1,106 @@
+/// Bounds on the entire signed long, not just its low word. No interval
+/// supplies a concrete value to a branch, an instruction fetch or a load.
+namespace cfg
+
+priv fn m68k_count_interval(v: M68kValue) -> Option<(i64, i64)> {
+    if v.hint { return .None }
+    let lo = v.delta.to_i64()
+    match v.origin {
+        .Number => .Some((lo, lo))
+        .SignedSpan(hi) => .Some((lo, hi.to_i64()))
+        _ => .None
+    }
+}
+
+priv fn m68k_count_span(lo: i64, hi: i64) -> Option<M68kValue> {
+    if lo > hi || lo < std.i32.MIN.to_i64() || hi > std.i32.MAX.to_i64() { return .None }
+    .Some(M68kValue { origin: .SignedSpan(hi.to_i32()), delta: lo.to_i32() })
+}
+
+/// A nonnegative mask, or an explicit extension of a bounded word,
+/// establishes upper bits too. Ordinary word writes do not. Widen the
+/// operation before testing either extreme for signed overflow.
+priv fn m68k_count_result(i: m68k.Insn, src: M68kValue, dst: M68kValue) -> Option<M68kValue> {
+    if i.size != 4 || src.hint || dst.hint { return .None }
+    match i.op {
+        .And | .Andi if src.origin == .Number && src.delta >= 0 => m68k_count_span(0, src.delta.to_i64())
+        .Ext => {
+            let .WordSpan(hi) = dst.origin else { return .None }
+            if hi > 0x7fff { return .None }
+            m68k_count_span(dst.delta.to_i64(), hi.to_i64())
+        }
+        .Add | .Addq | .Addi | .Sub | .Subq | .Subi => {
+            if i.op == .Sub && m68k_stack_width(dst) is .Some(left) && m68k_stack_width(src) is .Some(right) {
+                let gap = dst.delta.to_i64() - src.delta.to_i64()
+                return m68k_count_span(gap - right.to_i64(), gap + left.to_i64())
+            }
+            let (lo, hi) = m68k_count_interval(dst)?
+            let (a, b) = m68k_count_interval(src)?
+            if i.op is .Add | .Addq | .Addi { m68k_count_span(lo + a, hi + b) }
+            else { m68k_count_span(lo - b, hi - a) }
+        }
+        _ => .None
+    }
+}
+
+/// Refine one arm of an undecided comparison. The branch must have no
+/// other flag producer. A bound is local to the successor, never a reason
+/// to discard the other arm. In particular, do not narrow a memory operand
+/// by reading it again, or use Z after a partial definition of Dn.
+priv fn m68k_count_guard(mut f: M68kReplayPath, im: raw.Image, w: M68kWalk, branch: m68k.Insn, taken: bool) {
+    let .Bcc(cc) = branch.op else { return }
+    let condition = if taken { cc } else { cc ^ 1 }
+    if !(condition == 3 || condition == 5 || condition >= 12) { return }
+    let .Some(i) = m68k_loop_prior(im, w, branch.addr) else { return }
+    if i.size != 4 { return }
+    let (n, k, reversed) = match (i.op, i.first, i.second) {
+        (.Cmp, .Imm(v), .Data(r)) | (.Cmpi, .Imm(v), .Data(r)) => (r, v.to_i32().to_i64(), false)
+        (.Cmp, .Data(a), .Data(b)) if a != b => {
+            if f.regs[a].origin == .Number && !f.regs[a].hint { (b, f.regs[a].delta.to_i64(), false) }
+            else if f.regs[b].origin == .Number && !f.regs[b].hint { (a, f.regs[b].delta.to_i64(), true) }
+            else { return }
+        }
+        (.Tst, .Data(r), _) | (.Move, _, .Data(r)) if condition >= 12 => (r, 0i64, false)
+        _ => return
+    }
+    let old = f.regs[n]
+    if old.hint || !(old.origin is .Unknown | .Input(_) | .SignedSpan(_)) { return }
+    let (lo, hi) = m68k_count_interval(old) ?? (std.i32.MIN.to_i64(), std.i32.MAX.to_i64())
+    if condition == 3 || condition == 5 {
+        // Unsigned <= or < a nonnegative constant excludes the sign bit.
+        if reversed || k < 0 { return }
+        lo = std.num.max(lo, 0)
+        hi = std.num.min(hi, if condition == 5 { k - 1 } else { k })
+    } else {
+        let strict = condition == 13 || condition == 14
+        let by = if strict { 1i64 } else { 0 }
+        if (condition == 12 || condition == 14) != reversed { lo = std.num.max(lo, k + by) }
+        else { hi = std.num.min(hi, k - by) }
+    }
+    if m68k_count_span(lo, hi) is .Some(span) { f.regs[n] = span }
+}
+
+/// Retain a numeric hull at return and frontier joins, never while
+/// weakening a loop head. The latter needs a finite descending chain.
+priv fn m68k_return_count(a: M68kValue, b: M68kValue) -> M68kValue {
+    if m68k_count_interval(a) is .Some((l, h)) && m68k_count_interval(b) is .Some((x, y)) {
+        return M68kValue { origin: .SignedSpan(std.num.max(h, y).to_i32()), delta: std.num.min(l, x).to_i32() }
+    }
+    if m68k_word_maximum(a) is .Some(p) && m68k_word_maximum(b) is .Some(q) && std.num.max(p, q) <= 0x7fff {
+        return M68kValue { origin: .WordSpan(std.num.max(p, q).to_u16()),
+            delta: std.num.min(m68k_word_minimum(a), m68k_word_minimum(b)).to_i32() }
+    }
+    M68kValue {}
+}
+
+/// A returned count may advance an existing stack cursor. A partial
+/// result cannot do so until a full-width extension has been executed.
+priv fn m68k_advance_stack(base: M68kValue, value: M68kValue, sub: bool) -> Option<M68kValue> {
+    if value.hint { return .None }
+    if base.origin is .StackWindow(_) && value.origin == .Number {
+        return m68k_stack_window(base, if sub { -value.delta.to_i64() } else { value.delta.to_i64() }, 0)
+    }
+    let .SignedSpan(hi) = value.origin else { return .None }
+    let by = if sub { -hi.to_i64() } else { value.delta.to_i64() }
+    m68k_stack_window(base, by, (hi.to_i64() - value.delta.to_i64()).to_u64())
+}

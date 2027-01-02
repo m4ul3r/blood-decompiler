@@ -1,0 +1,116 @@
+/// A counted byte fill entered at its update. The final update, not the
+/// last MOVE.B, produces all five arithmetic flags, even for an empty fill.
+namespace cfg
+
+priv fn m68k_pad_exit(kind: M68kPadKind, lo: i32, hi: i32, bounds: raw.StackBounds,
+                      mut flags: M68kReplayFlags) -> M68kValue {
+    // The last BNE test reaches zero. For SUB/BGE, the last operand is
+    // min(input, 0): negative inputs exit on their very first subtraction.
+    let last: i32 = match kind { .UpToZero => -1, .DownToZero => 1, _ => std.num.min(hi, 0) }
+    let op: m68k.Op = if kind == .UpToZero { .Add } else { .Sub }
+    let result = m68k_replay_sum(op, m68k_replay_bits(last.to_u32()), m68k_replay_bits(1), 4, bounds, mut flags)
+    if kind != .DownSigned || lo >= last { return result }
+    // Several possible final operands. Only 0 - 1 borrows. Only INT_MIN
+    // overflows, splitting the result across the signed longword boundary.
+    if last == 0 { flags.c = .None; flags.x = .None }
+    if lo == std.i32.MIN {
+        flags.n = .None
+        flags.v = .None
+        return M68kValue {}
+    }
+    M68kValue { origin: .SignedSpan(result.delta), delta: lo - 1 }
+}
+
+/// Record every possible write, forwarding a byte only if it lies in
+/// the intersection of all output spans. Each store still checks saves
+/// and stacked PCs, including slots in the caller of this invocation.
+priv fn m68k_fill_span(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image, byte: u8,
+                       first: i32, last: i32, least_end: i32, most_end: i32) -> bool {
+    let literal = m68k_replay_bits(byte.to_u32(), 1)
+    for pos in first..most_end {
+        let value = if pos >= last && pos < least_end { literal } else { M68kValue {} }
+        let at = M68kValue { origin: .Input(15), delta: pos }
+        if !m68k_replay_write(mut p, mut f, im, at, 1, value) { return false }
+    }
+    true
+}
+
+/// CMPA compares full unsigned pointers, not offsets on the 24-bit bus.
+/// Only use their common stack origin when neither endpoint, including
+/// the postincrement after an inclusive limit, can wrap a longword.
+priv fn m68k_pointer_fill(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image, pad: M68kPadding) -> Option<bool> {
+    let cursor = f.regs[8 + pad.cursor]
+    let limit = f.regs[8 + pad.counter]
+    let first = cursor.delta
+    let last = first + m68k_stack_width(cursor)?.to_i32()
+    let inclusive = pad.kind == .ThroughPointer
+    let width = m68k_stack_width(limit)?.to_i32()
+    let low = limit.delta + (if inclusive { 1i32 } else { 0 })
+    let high = low + width
+    if p.bounds.low.to_i64() + std.num.min(first, limit.delta).to_i64() < 0 ||
+        p.bounds.high.to_i64() + std.num.max(last, high).to_i64() > 0xffff_ffff { return .None }
+    let lo = std.num.max(first, low)
+    let hi = std.num.max(last, high)
+    let after = m68k_stack_window(M68kValue { origin: .Input(15), delta: lo }, 0, (hi - lo).to_u64())?
+    if high > first {
+        if (high - first).to_u64() > MOST_M68K_REPLAY_FACTS { return .None }
+        if !m68k_fill_span(mut p, mut f, im, pad.byte, first, last, low, high) { return .Some(false) }
+    }
+    // MOVE.B and CMPA both leave X intact. An exclusive loop may
+    // already have passed its limit on the first comparison.
+    let zero: Option<bool> = if inclusive || first > high { .Some(false) } else if last <= low { .Some(true) } else { .None }
+    f.flags = M68kReplayFlags { x: f.flags.x, n: .Some(false), c: .Some(false), z: zero,
+        v: if zero == .Some(true) { .Some(false) } else { .None } }
+    f.regs[8 + pad.cursor] = after
+    f.pc = pad.exit
+    .Some(true)
+}
+
+priv fn m68k_replay_padding(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image, w: M68kWalk) -> Option<bool> {
+    if !w.incoming.contains(f.pc) { return .None }
+    let pad = m68k_padding(im, w, m68k_fall_into(w, f.pc)?)?
+    if pad.test_pc != f.pc { return .None }
+    if pad.kind is .BeforePointer | .ThroughPointer { return m68k_pointer_fill(mut p, mut f, im, pad) }
+    let v = f.regs[pad.counter]
+    let cursor = f.regs[8 + pad.cursor]
+    let lo = std.i32.MIN
+    let hi = std.i32.MAX
+    let (least, most) = if !v.hint && v.origin is .Number | .SignedSpan(_) {
+        lo = v.delta
+        hi = if v.origin is .SignedSpan(top) { top } else { lo }
+        let .Some(counts) = m68k_pad_counts(pad.kind, lo, hi) else {
+            if m68k_stack_width(cursor).is_none() { return .None }
+            p.reason = "invalid or wrapping padding count in d${pad.counter}"
+            return .Some(false)
+        }
+        counts
+    } else {
+        // A conditional continuation bounds stores, not Dn. It cannot
+        // replace a known input, establish a sign or justify a first store.
+        let .Some((pc, limit)) = p.pad_limit else { return m68k_need_padding(mut p, f, im, w, pad) }
+        if pc != pad.test_pc { return .None }
+        (0u32, limit)
+    }
+    if most != 0 {
+        let width = m68k_stack_width(cursor)?.to_u64()
+        let span = width + most.to_u64()
+        let start = M68kValue { origin: .Input(15), delta: cursor.delta }
+        if !m68k_replay_access(start, 1) || start.delta < f.regs[15].delta || start.delta.to_i64() + span.to_i64() > 0 {
+            p.reason = "padding outside live stack storage"
+            return .Some(false)
+        }
+        if span > MOST_M68K_REPLAY_FACTS {
+            // A long exact fill can still be followed instruction by instruction.
+            if !v.hint && v.origin == .Number { return .None }
+            p.reason = "stack output window exceeds replay capacity"
+            return .Some(false)
+        }
+        let after = m68k_stack_window(cursor, least.to_i64(), (most - least).to_u64())?
+        if !m68k_fill_span(mut p, mut f, im, pad.byte, start.delta, start.delta + width.to_i32(),
+                           start.delta + least.to_i32(), start.delta + span.to_i32()) { return .Some(false) }
+        f.regs[8 + pad.cursor] = after
+    }
+    f.regs[pad.counter] = m68k_pad_exit(pad.kind, lo, hi, p.bounds, mut f.flags)
+    f.pc = pad.exit
+    .Some(true)
+}

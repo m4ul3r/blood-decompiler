@@ -115,6 +115,15 @@ mapped read reaches `INT32_MIN`, `signed_max_bytes` gives a separate
 bound for all signed values. That read can be outside the decimal table,
 even in code. A null bound means the analysis found no such stop.
 
+For a counted fill, `if_chunks_intact` links the remaining count to an
+earlier signed frame slot. Let `n` be that slot, replacing negative
+values with `fallback`; a separate constant path also uses `fallback`.
+With width `w` and `k` chunks the padding is
+`max(n - n % w - (k - 1) * w, 0)` bytes. This assumes calls return with
+the live counters and frame base intact and that no other write changes
+the iteration slot. It gives neither an exponent bound nor a guarantee
+that the destination fits.
+
 If the board's stack allocation is known, pass `--stack LOW:HIGH` to bloodcomp or
 `tools/firmware.py`. This declares that **all live stack bytes** lie in that interval,
 including LOW but excluding HIGH. The endpoints must be even, the interval at least
@@ -131,14 +140,39 @@ For each earlier outer call, `depth` includes the pushed PC and nested
 frames; `outputs` lists half-open ranges written in the caller. Both
 use SP just before the earlier call as zero. The proof applies only at
 the listed site. It is not a calling convention or a whole-stack bound.
+`nested` lists register calls whose actual operands were checked inside
+an earlier invocation. The result does not carry over to other callers
+of the same routine.
 If replay stops, `frame_guard.replay_stop` identifies the instruction,
 active call chain and reason. A stopped proof is not a witnessed overwrite.
 An offset such as `entry SP+4` names the slot supplying a pointer, not
 the pointed-to object. If `--byte` excludes the goal, `without_bytes`
 retains the earlier blocker on the path without those assumptions.
-For a moving zero-byte search, replay can use a previously established
-terminator at the correct record stride. It covers every possible earlier
-match. Otherwise a later store can report the scan PC and missing bound.
+For a moving zero-byte search, every possible starting cursor needs a
+terminator at its own stride. A confirmed zero bounds the scan but does
+not rule out earlier matches.
+
+`replay_stop.need` describes a missing fact on the stopped path:
+
+- `padding`: `first` and `last` are inclusive cursor offsets from the
+  replay entry SP. `room` is the number of consecutive bytes available
+  before a protected stack slot for **every** such cursor.
+  For a recognized reduction, `if_chunks_intact.max_selected` gives the
+  largest nonnegative input whose remaining padding fits that room. It
+  does not account for later stores or guarantee that the input is small.
+- `record`: `first` is the first undecided physical probe address.
+  `last_disjoint_skip` gives the largest number of strides that keeps the
+  reported store's entire range inside A5 RAM and outside ROM and stack.
+  Null means even the first store fails this check. This is not a record
+  count, a known terminator or a bound for other writes.
+- `argument`: `slot` supplies a pointer; `offset` and `width` describe
+  the store through it. `sp` is the current SP relative to the replay entry.
+
+When present, `if_first_exit` gives a **different failure** from a fresh
+replay in which undecided arrivals at that one loop exit immediately.
+It never supplies a target, return effect or score. Its absence does not
+mean the rest of the path is proved.
+
 `profile_return` rows in `stack` show which invocations gained a return
 effect under the declared profile. Their `depth`, like `normal_return.depth`,
 starts **after** the return PC is pushed. Proving a call's target does not
@@ -246,6 +280,10 @@ value. They retain the logical address, even on a physical mirror.
 `M68K_THRESHOLD` and `M68K_NEGATIVE_CHUNK` report the table base,
 raw chunk bits and nonnegative padding limit at the comparison. A negative
 chunk defeats that particular limit; it does not prove an overrun.
+`M68K_PADDING` reports a fill's current cursor, raw counter before the
+update and remaining byte stores, including modular counts for a zero
+input to a decrement-until-zero loop. `M68K_RECORD` reports the probe
+address, actual byte read and stride. Neither event predicts future input.
 At a recognized decimal copy, `M68K_COPY_WINDOW` or `M68K_BAD_COPY_WINDOW`
 reports the computed source, full count before word truncation, and scratch
 capacity. This does not check destination storage or change the copy.

@@ -666,6 +666,10 @@ For an earlier call on a failed path, replay a fresh prefix through its
 own return. Never publish facts straight from a partially explored path.
 Keep the supporting proof with a qualified return, including RAM accesses
 that are unnecessary to establish the target but necessary for its effects.
+An invocation can discharge a nested JSR through a register when its
+actual operand is known at every visit and agrees with the sole candidate.
+Keep these nested checks with the outer proof. Neither that site nor the
+callee in general acquires a return effect from this use.
 
 If stack-only replay stops, a separate pass can use coherent RAM under
 the explicit A5 and stack contracts. Require the base to agree at the
@@ -697,9 +701,17 @@ do not establish actual index values or the size of a declared object.
 
 Account for pending alternatives within the current invocation; a
 suspended caller cannot consume the callee's branch allowance. The
-shared instruction limit and maximum call depth still apply. A read-only
-scan can lose the moving pointer on an unknown exit but must preserve
-an exact cursor while each probe decides the next iteration.
+shared instruction limit and maximum call depth still apply. Keep known
+scan prefixes exact. For a strided probe with a range of possible starts,
+each starting address needs a zero on its own progression. Include all
+earlier undecided hits. The 16-bit iteration count can wrap independently
+of the cursor. A contiguous RAM write interval is not one fact per byte.
+
+For an unresolved moving store report the local separation requirement,
+not an assumed array size. Replaying a fresh prefix with an immediate exit
+at an undecided probe or fill can expose an independent obstacle. Only a
+different stop may escape this experiment. Do not reuse its path state,
+pending branches, return facts or instruction allowance for a real proof.
 
 For a decimal formatter the precision cap is local, not an output bound.
 Track the carry byte, point, directional padding loops and counted copy.
@@ -709,6 +721,18 @@ copy bound. Under ordered scratch pointers, a single sign contributes to
 the result and the full destination span but not to that copy. A stack
 window between direct frame references is not proof that every path
 stays inside it. Keep this evidence separate from register preservation.
+
+Use a signed long interval for a count only after a full-width definition
+or comparison. A partial word cannot supply a long count. At a bounded
+fill the union of writes matters for noninterference, the intersection
+for known bytes. The last arithmetic update defines the flags. In
+particular SUB of one from the signed minimum sets V and BGE exits.
+
+If a reduction first subtracts the remainder modulo the chunk width, all
+later nonzero counts are positive multiples of that width. Subtracting a
+whole width cannot wrap. Derive the width and maximum number of chunks
+from the instructions, and keep the requirement that the live registers
+and iteration slot survive intervening calls and stores explicit.
 
 In a signed threshold loop the zero after the positive powers of ten
 does not stop a negative input. Follow only the decoded stride within

@@ -180,6 +180,84 @@ class Coverage(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(guard, None)
 
+    def test_missing_record_bound_checks_the_probe_and_physical_limit_without_scoring_the_exit(self):
+        rom = image('6104 4e92 4e75 4a11 6708 5246 43e9 0006 60f4 4211 4210 4e75')
+        stack = (0x1000100, 0x1000200)
+        need = dict(kind='record', test='0x6', cursor='a1', counter='d6', stride=6,
+                    first='0xe0', width=1, room=32, last_disjoint_skip=5)
+        follow = dict(pc='0x14', reason='another writer', calls=['0x0'])
+
+        def check(bound, following=follow, base=0x80):
+            stop = dict(pc='0x12', reason='no known terminator', calls=['0x0'], need=bound, if_first_exit=following)
+            guard = dict(crossings=[dict(call='0x0', callee='0x6', register='a2')], replay_stop=stop)
+            rows = [row(0, 'call', 'bsr.b $6', target=6, entry=True),
+                    dict(row(2, 'call', 'jsr (a2)'), candidates=['0x4'], frame_guard=guard),
+                    row(4, 'return', 'rts', entry=True), row(6, text='tst.b (a1)', entry=True),
+                    row(8, 'branch', 'beq.b $12', target=18), row(10, text='addq.w #1,d6'),
+                    row(12, text='lea 6(a1),a1', size=4), row(16, 'jump', 'bra.b $6', target=6),
+                    row(18, text='clr.b (a1)'), row(20, text='clr.b (a0)'), row(22, 'return', 'rts')]
+            return fw.parse(map(json.dumps, rows), rom, stack, base)
+
+        result = fw.measure(rom, check(need), None, None, stack, 0x80)
+        stop = result['indirect'][0]['frame_guard']['replay_stop']
+        self.assertEqual((stop['need'], stop['if_first_exit']), (need, follow))
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_profile'], 0)
+        for bad in [dict(need, test='0x8'), dict(need, cursor='a2'), dict(need, counter='d5'),
+                    dict(need, stride=5), dict(need, width=True), dict(need, room=33),
+                    dict(need, last_disjoint_skip=6), dict(need, first='0x10000e0'), dict(need, complete=True)]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(bad)
+        for bad in [dict(follow, calls=['0x4']), dict(follow, pc='0x12'), dict(follow, pc='0x13'),
+                    dict(follow, need=need), dict(follow, resolved=True)]:
+            with self.assertRaises(ValueError):
+                check(need, bad)
+        with self.assertRaises(ValueError):
+            check(need, base=None)
+
+    def test_local_padding_room_and_incoming_pointer_are_distinct_non_scoring_obligations(self):
+        rom = image('6104 4e92 4e75 6004 12fc 0030 5382 6cf8 4210 4e75')
+        stack = (0x100, 0x200)
+        pad = dict(kind='padding', entry='0x0', store='0x8', test='0xc', counter='d2',
+                   cursor='a1', first=-12, last=-10, room=6)
+        arg = dict(kind='argument', entry='0x0', slot=4, offset=-2, width=1, sp=-12)
+
+        def check(need):
+            stop = dict(pc='0xe' if need['kind'] == 'padding' else '0x10', reason='unknown', calls=['0x0'], need=need)
+            guard = dict(crossings=[dict(call='0x0', callee='0x6', register='a2')], replay_stop=stop)
+            rows = [row(0, 'call', 'bsr.b $6', target=6, entry=True),
+                    dict(row(2, 'call', 'jsr (a2)'), candidates=['0x4'], frame_guard=guard),
+                    row(4, 'return', 'rts', entry=True), row(6, 'jump', 'bra.b $c', target=12, entry=True),
+                    row(8, text='move.b #48,(a1)+', size=4), row(12, text='subq.l #1,d2'),
+                    row(14, 'branch', 'bge.b $8', target=8), row(16, text='clr.b (a0)'), row(18, 'return', 'rts')]
+            return fw.parse(map(json.dumps, rows), rom, stack)
+
+        for condition in pad, arg:
+            result = fw.measure(rom, check(condition), None, None, stack)
+            self.assertEqual(result['indirect'][0]['frame_guard']['replay_stop']['need'], condition)
+            self.assertEqual(result['totals']['resolved_indirect_calls_under_stack'], 0)
+        for bad in [dict(pad, counter='d3'), dict(pad, cursor='a0'), dict(pad, room=11),
+                    dict(pad, first=-9), dict(pad, store='0x6'), dict(arg, entry='0x2'),
+                    dict(arg, offset=False), dict(arg, slot=2), dict(arg, sp=-7), dict(arg, width=3)]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(bad)
+
+    def test_conditional_input_limit_is_the_last_count_before_the_next_chunk(self):
+        # A selected slot load and a signed fill, width five and four chunks.
+        rom = image('242e fff8 6004 12fc 0030 5382 6cf8 4e75')
+        rows = [row(0, text='move.l -8(a6),d2', entry=True, size=4), row(4, 'jump', 'bra.b $a', target=10),
+                row(6, text='move.b #48,(a1)+', size=4), row(10, text='subq.l #1,d2'),
+                row(12, 'branch', 'bge.b $6', target=6), row(14, 'return', 'rts')]
+        sites = parse(rom, *rows)
+        chunks = dict(load='0x0', width=5, chunks=4, max_selected=24)
+        need = dict(kind='padding', entry='0x0', store='0x6', test='0xa', cursor='a1', counter='d2',
+                    first=-10, last=-8, room=6, if_chunks_intact=chunks)
+        stop = fw.parse_replay_stop(dict(pc='0xc', reason='unbounded input', calls=[], need=need))
+        fw.check_replay_need(rom, sites, stop, (256, 512), None)
+        for change in [dict(width=0), dict(chunks=True), dict(load='0x6'), dict(max_selected=25), dict(max_selected=23)]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                wrong = dict(need, if_chunks_intact=dict(chunks, **change))
+                fw.check_replay_need(rom, sites, stop._replace(need=wrong), (256, 512), None)
+
     def test_frame_guard_cycles_need_local_definitions_at_every_member(self):
         # lea $12(pc),a2; lea $14(pc),a3; loop: jsr (a2); jsr (a3); bne.s loop; jsr (a2); rts; rts; rts
         rom = image('45fa 0010 47fa 000e 4e92 4e93 66fa 4e92 4e75 4e75 4e75')
@@ -795,6 +873,32 @@ class Coverage(unittest.TestCase):
                 check(second, image(data))
         with self.assertRaisesRegex(ValueError, 'common loop'):
             check(second, image('45fa 000a 4e92 4e92 66fc 4e75 4e75'), 6)
+
+    def test_only_the_enclosing_call_gets_credit_for_a_nested_operand_check(self):
+        # BSR $6; JSR (A0); RTS. Inner JSR (A1) is reached only via BSR;
+        # there is a second, unconnected JSR (A1) later in the image.
+        rom = image('6104 4e90 4e75 4e91 4e75 4e75 4e91 4e75')
+        stack = (0x100, 0x120)
+
+        def check(calls):
+            proof = dict(entry='0x0', depth=8, steps=6, nested=calls,
+                         crossings=[dict(call='0x0', callee='0x6', depth=8, outputs=[])])
+            rows = [row(0, 'call', 'bsr.b $6', target=6, entry=True),
+                    dict(row(2, 'call', 'jsr (a0)'), stack_resolved=True, candidates=['0xa'], stack_replay=proof),
+                    row(4, 'return', 'rts'), dict(row(6, 'call', 'jsr (a1)', entry=True), candidates=['0xa']),
+                    row(8, 'return', 'rts'), row(10, 'return', 'rts', entry=True),
+                    dict(row(12, 'call', 'jsr (a1)', entry=True), candidates=['0xa']), row(14, 'return', 'rts')]
+            return fw.parse(map(json.dumps, rows), rom, stack)
+
+        nest = dict(call='0x6', callee='0xa')
+        result = fw.measure(rom, check([nest]), None, None, stack)
+        self.assertEqual(result['indirect'][0]['stack_replay']['nested'], [nest])
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_stack'], 1)
+        self.assertFalse(result['indirect'][1]['resolved'])
+        for bad in [[], [nest, nest], [dict(nest, callee='0x6')], [dict(nest, call='0x2')],
+                    [dict(nest, call='0xc')], [dict(nest, call='0x0')]]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(bad)
 
     def test_goal_return_can_sample_a_nested_callee_only_on_a_loop(self):
         # BSR $8; JSR (A0); BNE $2. The goal calls a service at $e.
