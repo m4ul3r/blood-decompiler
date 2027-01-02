@@ -1683,7 +1683,8 @@ proves correct behavior. For timing and peak memory, run one input per process.
   their debug information, and in DecBench one of 8,004 did. Before a jump to another function some do, as the address can be in the register. What a
   call left there is then also the result of that call (`World.note_spared`). The check does not show how wide a result is or
   whether there is a second word, and on ARM64 only GCC's form (`subs`, then a cleared register) says something, since
-  Clang compares in `x8` and `x9`. i386 was not measured and is left alone. It says nothing about others that call the same
+  Clang compares in `x8` and `x9`. On i386, the same check in another register than `eax` settled 4 of 51,519 functions in nine
+  programs, all of them right. It says nothing about others that call the same
   function: `void drop() { pass(); x = 9; }` and `int drop() { int n = pass(); x = 9; return n; }` are the same code. If only
   such a check shows the result of `pass` and nothing in the file can call `drop`, that one returns nothing
   (`World.ignores_guarded_result`). Any reference to it from code or data that the analysis does not see keeps the result.
