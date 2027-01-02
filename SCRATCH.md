@@ -252,6 +252,17 @@ the lists one short number for each look that says which list it means and how m
 index stores exactly these bytes, so unpacking a list is one copy and one pass over its form, a check builds
 nothing from it, and a group or a window of roots copies its list back as it came. Only bytes that are a list as
 `watch` writes one unpack at all (`sound`), so no reader checks its form again.
+A list can be sound and still not be about this image: it names a page or a symbol that the image does not have. The
+image gives such an owner no answer and counts it (`Image.strays`). A run that has counted one keeps nothing of what
+it made, and the index is removed and built again, as for a row that does not read. A list that the run made itself
+never names such an owner. The image only counts after it was told that lists may be saved
+(`Image.expect_saved_lists`), which a run with an index does before it reads one. Until then such an owner stops the
+program.
+What the image says about a page of the file and about a function is the same for a whole run. It is packed once,
+when the watching starts (`Image.prepare`), and a check copies it. So nothing may change the bytes or a function of
+the image between that and the last check; what renames a function for the output puts the name back first. A run
+in which a function came or went in between stops. One that changed where it is would go unnoticed, as a changed
+byte of the file always did.
 The index stores each result with its lookups and a hash of their answers. It can reuse that result whenever
 those answers match, whether after another edit, in another round of inference, or on
 undo. Results still take effect in order. An unchanged survey or an already registered edge need not be
@@ -808,6 +819,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   argument before it. What is left from exchanging two registers or from a calculation looks the same: `__mulsc3` got up to six
   numbers instead of four. So reading only does that for a constant right after the same one, if nothing else in the function
   has that value (`World.passes_copy`), and has a note otherwise.
+- For x86-64 and ARM64 ELF, `decompile` and `signatures` can follow a table of callbacks through registration
+  and a copy into a dispatch frame. The dispatcher has to use both words from the same call. This recovers
+  the tag and payload of jq builtins together, not the source-level names of the fields. A writable table,
+  an incompatible target or a broken link between the writer and the reader gives no such evidence.
 - On 32-bit machines but i386, a function also returns two words if all its callers only return both, up to callers that
   nothing here calls (`World.only_hands_on`). Each return has to have a second word that is there for nothing else
   (`fills_second`): behind a system call, the register can still have an argument.
@@ -1309,12 +1324,22 @@ proves correct behavior. For timing and peak memory, run one input per process.
   `r3`, `ip` and the vectors with their constants to their callers, which would otherwise take what is there after
   the call for results that the helper does not have, and pass parameters on to it that it never reads. GCC relies
   on the same for a function of the same file that it does not export. The rows were checked against the text of
-  every instruction in the three groups of encodings, and against Capstone where it lists operands. The register
-  with the address that a load or store without a model moves along holds `Undef` afterwards, also for a
-  coprocessor. Moving it comes along with the access, so it is nothing that the function has put there for its
-  caller (`Lifter.written`): a function that ends with it returns nothing. Giving the register its value was tried,
-  and changed results, arguments of calls through pointers and walks over the stack far beyond the loops that it
-  repaired. The instructions of the floating-point unit that have no model work on `s` and `d` registers one by one:
+  every instruction in the three groups of encodings, and against Capstone where it lists operands. A load or store
+  on vectors leaves the register with its address moved on by what it has transferred, or by what the register
+  that it names holds (`arm32.Insn.moved_by`, `Lifter.arm32_moved_on`). An address that nobody knows stays one, and
+  so does one that moves by a step that nobody knows. For a coprocessor the register still holds `Undef` afterwards.
+  Moving the address comes along with the access, so it is nothing that the function has put there for its caller
+  (`Lifter.written`), and for reading it is no result while it is in the register that the access left it in
+  (`Lifter.advanced`). The sum has a node of its own for that: the same sum by an instruction is a result, and so is
+  the moved address once the function puts it into another register. A unit returns it, since a caller can go on
+  with it. Where the step gives back what an instruction has taken off before, the register holds what was there
+  before that, and that keeps its node: a copy of the variable of a loop would be a second variable. A load or store
+  on vectors in the stack of the caller leaves an address that nobody knows, in the lifter and in the pass over the
+  stack before it (`step_arm32`, `arm32_forget_walks`): helpers written by hand walk over what their caller has put
+  there, and a pointer that moves on among the arguments is what a list of variable arguments looks like. With the
+  address known, those helpers would be functions with such a list, and their callers would lose the arguments in
+  registers that they really pass. The instructions of the floating-point unit that have no model work on `s` and
+  `d` registers one by one:
   numbers of 16 bits, `vmaxnm` and `vminnm`, conversions to and from halves, `vjcvt`. `arm32.Insn.read_numbers` has
   what each reads, as long as the instruction takes it, with the register for its result where a product is added to
   it, where it is compared or converted in place, and where a half goes next to the other half of it
@@ -1632,8 +1657,7 @@ proves correct behavior. For timing and peak memory, run one input per process.
   with up to three numbers its code is the same for both.
 - `return f()` and `f()` at the end are the same code, and so are `return *p = x` and `*p = x`. On ARM, so are
   `return a` and `return` for the first argument. Such a function only returns nothing if there are callers and none
-  of them looks. Two things say more. GCC checks the stack protector in the register for results if nothing is in there: of
-  8,004 functions in DecBench with all their checks in another one, one returns nothing (`Lifter.spares_result`). And where functions
+  of them looks. Two things say more. One is the register that checks the stack protector, see below. The other: where functions
   without optimization have a mark for their closing brace (`marks_closing_braces`), one without any mark returns what its last call
   left (`Lifted.returns_last`). Dropping a result is worse than showing one too many. Numbers are more
   careful (`World.shows_unwanted`): one goes once all callers were analyzed with it, and none of them looks at it or hands
@@ -1641,13 +1665,24 @@ proves correct behavior. For timing and peak memory, run one input per process.
   For reading, `src/lift/inference/unclaimed` takes results away once everybody has been looked at, if no caller needs them and the
   code shows that what is in the register was there for something else. A zero, a sum that nothing else needs and a number that
   a test has settled can be there on purpose, so those stay. So does a parameter from another register, which the code has moved there,
-  unless a caller ignores it (of 71 functions in DecBench that kept it then, 66 had no result), and a copy of a register that is still as it was
-  (`Lifted.leaves_copy`): whoever looks at the copy could have looked at that one, so only the return explains it
-  (`may_set` in `tests/fixtures/i386.c`, which `tools/climb.py` checks).
+  unless a caller ignores it (of 71 functions in DecBench that kept it then, 66 had no result). `Lifted.shows_word` stands for two more
+  that stay: what a check of the stack protector has spared, and a copy of a register that is still as it was. Whoever looks
+  at the copy could have looked at that one, so only the return explains it (`may_set` in `tests/fixtures/i386.c`, which
+  `tools/climb.py` checks).
   On ARM64, so does what the first argument makes way for, without a call that needs the register (`Lifted.frees_result`). On 32-bit
   ARM, that says nothing: of 38 functions in DecBench that it would give a result, 32 have none.
   The code can also contradict itself: no function returns a `float` on one path and a `double` on another. Only widths
   that it shows itself count for that (`Candidate.is_mixed`). The result of an unknown function is as wide as the others.
+- A check of the stack protector settles it for some of these. Compilers take `rax` or `x0` for it once nothing needs that
+  any more, so if they take others right before a return, the register has the result (`Lifter.spared_results`). In
+  21 programs and libraries of Ubuntu for x86-64 and ARM64, no function without a result did that on a way to `ret`, compared with
+  their debug information, and in DecBench one of 8,004 did. Before a jump to another function some do, as the address can be in the register. What a
+  call left there is then also the result of that call (`World.note_spared`). The check does not show how wide a result is or
+  whether there is a second word, and on ARM64 only GCC's form (`subs`, then a cleared register) says something, since
+  Clang compares in `x8` and `x9`. i386 was not measured and is left alone. It says nothing about others that call the same
+  function: `void drop() { pass(); x = 9; }` and `int drop() { int n = pass(); x = 9; return n; }` are the same code. If only
+  such a check shows the result of `pass` and nothing in the file can call `drop`, that one returns nothing
+  (`World.ignores_guarded_result`). Any reference to it from code or data that the analysis does not see keeps the result.
 - Whoever uses a word also uses what others returned for it, so that goes down the chain (`World.pass_use`), up to a
   function that has made a number itself. It does not settle that a function has a word: on ARM, what a call leaves in
   `r0` is also where the next one finds its first argument (`World.shown_words`).
@@ -1716,7 +1751,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - Most queries only analyze a few functions, so that no known caller looks at a result proves nothing by itself.
   `src/lift/inference/mentions` finds every call, jump and address of a function without analyzing the code around it, and
   `World.sees_callers` says whether all of them were analyzed. An address in code or data and an export count as a
-  caller that nobody knows.
+  caller that nobody knows. The zero displacement of a long x86-64 alignment nop does not.
+- On x86-64, a caller that only prepares registers and jumps on does not show that a result is unwanted unless its own
+  callers are all known, through any number of such jumps (`World.is_relayed_away`). This includes a callback selected
+  by a conditional move, as in `fold_either`. A separate call, memory access or another way out can still hide a result.
+- A named x86-64 function can end with another one whose other callers all ignore the result. If it also has a way out
+  that only leaves a word it has tested, up to four small callers of the other function are looked at, and the result
+  goes if none of them uses it or hands it on to somebody unknown (`World.ask_about_forwarded`).
 - A query by name analyzes the function with all that it leads to, as `unit` does, its callers (`World.find_callers`),
   and what else those call, but not what that leads to in turn: from a few callers, this is most of a large program. So
   the types that a caller has from further away are missing in the answer, and `decompile FILE` can show more. It can
@@ -1864,6 +1905,9 @@ proves correct behavior. For timing and peak memory, run one input per process.
 
 ## Known gaps
 
+- On ARM64, a function that leaves its first argument in `x0` and has no check of the stack protector shows nothing at the
+  return, and a caller that goes on with `x0` only shows that the register was kept. GCC knows which registers a local function
+  leaves alone, so that is no proof of a result. `rm_escape` of mawk returns its argument like that and is shown as `void`.
 - A number that a call left still counts as an argument of the next one if only some of the ways there put a word in place:
   `int e(int a) { if (gi) d(); int r = ei(a); gi = 2; return r; }` is a `double` for x86-64 with `-O2` if `d` returns one.
 - Files without section headers: a static program has no dynamic table, so its stubs for functions that it picks when it
@@ -1878,8 +1922,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   not be traced, next to `comiss`, `ptest` and `pcmpistri`, which have a model. Behind any other instruction without
   a model the flags are gone, unless it came with APX. So they are behind a vector instruction that the decoder has no
   name for, which shows as `(vector)`: `vcomxsd` of AVX10.2 is one, and the list of exceptions has it for the day
-  that it gets a name. A condition that needs a flag which the processor leaves undefined is unknown as well, as the
-  `jle` behind `sar rax, 2` in `csum_k` of OpenBLAS. And where the two ways behind a condition differ only in what
+  that it gets a name. A condition that needs a flag which the processor leaves undefined is unknown as well, as a
+  `jle` behind `shr rax, 2`. One such flag has a value for reading: the overflow flag behind `sar` by more than one
+  place counts as clear (`Lifter.overflow_behind_sar`). The loops of OpenBLAS count on that (`sar rax, 2; jle` in
+  `csum_k`), and an AMD Zen 3 and QEMU's emulation leave it clear for every count. A unit still takes that condition
+  as unknown, because only the manual binds it. Behind `shr` and `shl` by more places, those two left the flag as one
+  place would leave it, but no code in the nine libraries looked at asks for it there, so it stays unknown. And where
+  the two ways behind a condition differ only in what
   an instruction without a model reads, no `if` is printed, but the loads that the comparison reads stay as
   assignments that nothing uses (`ztrsm_iunncopy` of OpenBLAS).
 - Vectors on x86: `_mm_add_sd` and the like look the same as calculating with one `double`, so the upper half that they keep is not
@@ -1912,10 +1961,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   over, as all of the register even if its callers read a `float`. A wrapper that sets such a register for the
   function that it ends in gets a note that the number may be the result. The halves of a `q` register that one
   instruction writes are values of their own: if the function reads only one, the other looks made for the next call
-  through a pointer, which then gets it with all registers before it. The address that a load or store moves along
-  is not followed: a loop over it goes on with `UNDEFINED`, and a caller that uses the register after a call gets a
-  note. In a file that passes numbers in general registers, no vector register is a parameter and none leads to a
-  note. On
+  through a pointer, which then gets it with all registers before it. The address that a load or store for a
+  coprocessor moves along is not followed, and neither is one that a load on vectors moves over the stack of the
+  caller: a loop over it goes on with `UNDEFINED`. In a file that passes numbers in general registers, no vector
+  register is a parameter and none leads to a note. On
   ARM64, most of SVE is not decoded at all, so a function ends at the first such instruction, and the registers for
   predicates and `za` have no
   variable. A register that such an instruction saves on the stack counts as read like any other, so `str z8, [sp]`
@@ -1926,12 +1975,15 @@ proves correct behavior. For timing and peak memory, run one input per process.
 - A caller that takes a word from the register for results after a call whose callee returns a number gets the bits of
   that number, as `(int32_t)f64_to_bits(f())`, if it uses nothing else of the call (`Printer.own_result`). The word is
   only what the call left there.
-- 32-bit ARM: the address that a load or store without a model moves along is no result, and nothing that the
-  function leaves for its caller (`Lifter.arm32_unmodelled`). So a function that returns it has none:
-  `x264_nal_escape_neon` returns the end of what it wrote, and comes out as `void` for reading. Nothing in such a
-  function tells it from the many that return nothing, and only a call through a pointer uses what it returns. A
-  caller in the file that goes on with the register gets a note. In `unit`, the register is only returned if another
-  path puts something there, and is `UNDEFINED` after the store.
+- 32-bit ARM: the address that a load or store without a model has moved along is no result for reading, and
+  nothing that the function leaves for its caller (`Lifter.arm32_unmodelled`, `Lifter.advanced`). So a function that
+  returns it has none there: `x264_nal_escape_neon` returns the end of what it wrote, and comes out as `void` for
+  reading. Nothing in such a function tells it from the many that return nothing, and only a call through a pointer
+  uses what it returns. A caller in the file that goes on with the register makes it a result. In `unit`, the
+  function returns the address, with what is in `r1` as a second word, and so do the many functions of assembly that
+  end with such a store and return nothing. What a function computes from a moved address and leaves in `r0` is a
+  result for reading, too: the loops over rows of dav1d put the address at the start of the next row, and come out
+  with a result that they do not have.
 - What an instruction takes that is asked by a number is only counted for `rbx`, `rcx` and `rdx` of `encls`, `enclu`,
   `enclv`, `getsec` and `pconfig`. What an enclave and its host hand each other in other registers is not, nor what
   tboot leaves in `esi` and `edi` for the module that ENTERACCS starts, nor what `tdcall` and `seamcall` hand over
@@ -2177,8 +2229,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   It reads what every call passes, and of each study's report what the scheduler and `World.apply` take: the
   brief of the function, its notes and its direct calls. Applying those to the world is repeated in every run.
   A check still reads every owner of its list, and a list that several looks share once for each of them. It
-  asks the image about every function that the list names and packs the answer again, and it hashes all the
-  answers. The schedule of a project is packed and compressed in every run to see whether it has changed.
+  looks for the function of every address that the list names and copies what the image says about it, packs the
+  name of every symbol and the start of a following function again, and hashes all the answers. The image hashes
+  every page of the file at the start of every run. The schedule of a project is packed and compressed in every
+  run to see whether it has changed.
   A forward refresh still opens the three answer sections. On a miss it can need a whole component
   history, even for a local edit. Changed record or width
   contributions can require rejoining the observations. Numeric and extent propagation can still span
