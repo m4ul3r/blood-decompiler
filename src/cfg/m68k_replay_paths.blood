@@ -1,0 +1,317 @@
+/// Keep separate memory images while paths through an invocation diverge.
+/// At the caller's continuation nothing from just one return can justify
+/// a later pointer, and no store on either path can be omitted from the proof.
+namespace cfg
+
+@derive(Copy, Eq)
+pub struct M68kByteUse { pub pc: u64, pub address: u64, pub value: u8 }
+
+priv fn m68k_meet_return(mut f: M68kReplayPath, other: M68kReplayPath, counts: bool = false) -> bool {
+    if f.pc != other.pc || f.regs[15] != other.regs[15] || f.saves != other.saves { return false }
+    f.defined = f.defined && other.defined
+    f.arguments_clobbered = f.arguments_clobbered || other.arguments_clobbered
+    for n in 0..15 {
+        if f.regs[n] == other.regs[n] { continue }
+        f.regs[n] = if counts && n < 8 { m68k_return_count(f.regs[n], other.regs[n]) } else { M68kValue {} }
+    }
+    if f.flags != other.flags { f.flags = M68kReplayFlags {} }
+    let k = f.memory.cells.len()
+    while k != 0 {
+        k -= 1
+        let at = f.memory.cells.keys_view()[k]
+        if other.memory.cells.get_cloned(at) != .Some(f.memory.cells.values_view()[k]) {
+            let _ = f.memory.cells.remove(at)
+        }
+    }
+    m68k_ram_meet(mut f.ram, other.ram)
+    true
+}
+
+/// The same caller PC can name different argument lists. Do not merge
+/// a pair of pointers into an unknown destination before their consumer.
+priv fn m68k_replay_same_stack(a: M68kReplayMemory, b: M68kReplayMemory) -> bool {
+    if a.cells.len() != b.cells.len() { return false }
+    for k in 0..a.cells.len() {
+        if b.cells.get_cloned(a.cells.keys_view()[k]) != .Some(a.cells.values_view()[k]) { return false }
+    }
+    true
+}
+
+/// A conditional update can trade an exact sentinel for a bounded index.
+/// A pointwise join would lose both. Only separate complementary facts;
+/// different bounded indices still form their ordinary numeric hull.
+priv fn m68k_selection_arms(a: M68kReplayPath, b: M68kReplayPath, im: raw.Image, w: M68kWalk) -> bool {
+    let left = false
+    let right = false
+    let exact: u8 = 0
+    for n in 0..8 {
+        let x = a.regs[n]
+        let y = b.regs[n]
+        if x == y { continue }
+        let known = m68k_word_maximum(x).is_some()
+        if known == m68k_word_maximum(y).is_some() { continue }
+        if known { left = true } else { right = true }
+        if m68k_index_width(if known { x } else { y }) >= 2 { exact |= 1u8 << n.to_u8() }
+    }
+    if !left || !right || exact == 0 { return false }
+    // Avoid retaining unrelated scratch-register differences across
+    // every join in an enclosing loop. This is a scheduling choice:
+    // even a missed guard still takes the ordinary conservative join.
+    let pc = std.num.max(a.pc, b.pc)
+    for _ in 0..MOST_M68K_TRACE {
+        let .Some(step) = w.steps.get_cloned(pc) else { return false }
+        if !step.falls || step.call { return false }
+        let .Some(i) = m68k_read(im, w, pc) else { return false }
+        if i.op == .Cmpi && i.first is .Imm(k) && i.second is .Data(n) && exact & (1u8 << n) != 0 {
+            let literal = Option.Some(k.to_u32() & m68k_replay_mask(i.size))
+            if m68k_replay_number(a.regs[n], i.size) == literal || m68k_replay_number(b.regs[n], i.size) == literal { return true }
+        }
+        pc += step.size
+    }
+    false
+}
+
+/// Merge arrivals before switching to an earlier arm. In particular a
+/// search may exit to the same instruction on every pass. Leaving one
+/// waiting state per index can overflow the queue before any exit runs.
+priv fn m68k_replay_frontier(mut f: M68kReplayPath, mut pending: Vec<M68kReplayPath>, floor: u64, im: raw.Image, w: M68kWalk) {
+    let separate = false
+    let k = pending.len()
+    while k > floor {
+        k -= 1
+        if f.pc != pending[k].pc || pending[k].calls.len() != f.calls.len() ||
+            !m68k_replay_same_stack(f.memory, pending[k].memory) { continue }
+        // Retain at most one complementary arm at this join, including
+        // joins *inside* the loop before its induction variable changes.
+        if !separate && m68k_selection_arms(f, pending[k], im, w) { separate = true; continue }
+        if !m68k_meet_return(mut f, pending[k], true) { continue }
+        let .Some(last) = pending.try_pop() else { return }
+        if k < pending.len() { pending[k] = move last }
+    }
+    if pending.len() == floor { return }
+    let head = f.pc
+    for j in floor..pending.len() {
+        if pending[j].calls.len() == f.calls.len() && pending[j].pc < f.pc { std.mem.swap(mut f, mut pending[j]) }
+    }
+    // Let the other arm finish the same iteration before starting the
+    // next. Otherwise the first update at every possible index replays
+    // the whole remaining search. This changes order only, never edges.
+    if separate || f.pc != head { return }
+    let .Some(sources) = w.incoming.get_view(head) else { return }
+    for back in sources {
+        if back <= head { continue }
+        for j in floor..pending.len() {
+            let pc = pending[j].pc
+            if pc <= head || pc > back || pending[j].calls.len() != f.calls.len() ||
+                !w.incoming.contains(pc) || !m68k_selection_arms(f, pending[j], im, w) ||
+                !m68k_replay_same_stack(f.memory, pending[j].memory) { continue }
+            std.mem.swap(mut f, mut pending[j])
+            return
+        }
+    }
+}
+
+/// A full queue is a limit of the analysis, not a fact about the
+/// program. Distinguish many destinations from many states waiting
+/// on one continuation. Do not count suspended outer invocations.
+priv fn m68k_pending_note(p: M68kReplayPass) -> str {
+    let size = p.pending.len() - p.floor
+    let counts = Map.new<u64, u64>()
+    let most: u64 = 0
+    let site: u64 = 0
+    for k in p.floor..p.pending.len() {
+        let at = p.pending[k].pc
+        let n = (counts.get_cloned(at) ?? 0) + 1
+        counts.insert(at, n)
+        if n > most || n == most && at < site { most = n; site = at }
+    }
+    "too many open branches in one invocation; $size states at ${counts.len()} continuations, $most at 0x${elf.hex(site)}"
+}
+
+/// Only use declarations at directly attributable tests of the specified
+/// width. A zero maximum is the sole word contract with a unique value.
+priv fn m68k_replay_sample(mut p: M68kReplayPass, im: raw.Image, w: M68kWalk, i: m68k.Insn, at: M68kValue,
+                            value: M68kValue) -> M68kValue {
+    if at.hint || at.origin != .Number ||
+        !(i.first is .Disp { base: .Address(5), .. } | .Indirect(5) | .Absolute { .. }) { return value }
+    let .Some(base) = p.report.base else { return value }
+    let address = at.delta.to_u32().to_u64() & 0xff_ffff
+    if ((address + 0x8000).wrapping_sub(base) & 0xff_ffff) + i.size.to_u64() > 0x10000 { return value }
+    if i.size == 2 {
+        if !p.words || address & 1 != 0 || w.steps.get_cloned(i.addr + i.len) is .Some(step) && step.jump == .Some(i.addr) {
+            return value
+        }
+        let .Some(b) = im.word_bound(address) else { return value }
+        if b.maximum != 0 { return value }
+        let sample = M68kWordUse { pc: i.addr, address, maximum: b.maximum, stride: b.stride }
+        if !p.report.word_reads.contains(sample) {
+            if p.report.word_reads.len() == 32 { return value }
+            p.report.word_reads.push(sample)
+        }
+        return m68k_replay_bits(0, 2)
+    }
+    if p.bytes && im.byte_value(address) is .Some(b) {
+        let sample = M68kByteUse { pc: i.addr, address, value: b.value }
+        if !p.report.reads.contains(sample) {
+            if p.report.reads.len() == 32 { return value }
+            p.report.reads.push(sample)
+        }
+        return M68kValue { origin: .LowByte, delta: b.value.to_i32() }
+    }
+    if value.origin == .Unknown && p.unbound.is_none() { p.unbound = .Some((i.addr, address)) }
+    value
+}
+
+/// Nested calls finish before their caller's next alternative. Charge
+/// only the outstanding paths in this invocation. Depth and the shared
+/// instruction budget still bound total memory and work.
+priv fn m68k_can_fork(p: M68kReplayPass, count: u64) -> bool {
+    p.pending.len() - p.floor + count <= 32
+}
+
+/// Split before the copy, not at a later use that might have other
+/// predecessors. Prefer exact values. For larger domains, an immediate
+/// LSR.B can consume a whole group with the same high field. The original
+/// register still carries that group's interval and alignment for ANDI.
+priv fn m68k_selector_paths(mut p: M68kReplayPass, mut f: M68kReplayPath, i: m68k.Insn, next: u64,
+                            im: raw.Image, w: M68kWalk) -> bool {
+    if i.op != .Move || i.size != 1 || p.report.base.is_none() { return false }
+    let .Data(src) = i.first else { return false }
+    let .Data(dst) = i.second else { return false }
+    let v = f.regs[src]
+    if src == dst || v.hint { return false }
+    let size: u8 = match v.origin {
+        .WordSpan(_) => 2
+        .SignedSpan(_) => 4
+        _ => return false
+    }
+    let .Some(hi) = m68k_word_maximum(v) else { return false }
+    if hi > 255 { return false }
+    let step = 1u32 << v.low_zeros.to_u32()
+    let low = v.delta.to_u32()
+    let group = step
+    if (hi - low) / step >= 8 {
+        let .Some(shift) = m68k_read(im, w, next) else { return false }
+        if shift.op != .Lsr || shift.size != 1 || shift.second != i.second { return false }
+        let .Imm(by) = shift.first else { return false }
+        group = 1u32 << by.to_u32()
+        if group <= step { return false }
+    }
+    let base = low & ~(group - 1)
+    let forks = (hi - base) / group
+    if forks >= 8 || !m68k_can_fork(p, forks.to_u64()) { return false }
+    // All arms use the original upper lanes. MOVE.B preserves X and
+    // replaces the other condition bits independently on each arm.
+    let old = f.regs[dst]
+    f.pc = next
+    let j = forks
+    loop {
+        let start = base + j * group
+        let lo = std.num.max(start, low)
+        let top = std.num.min(start + group - 1, hi) & ~(step - 1)
+        let value = if lo == top { m68k_replay_bits(lo, size) }
+            else { M68kValue { delta: lo.to_i32(), low_zeros: v.low_zeros,
+                origin: if size == 2 { .WordSpan(top.to_u16()) } else { .SignedSpan(top.to_i32()) } } }
+        f.regs[src] = value
+        let copy = m68k_replay_move(value, old, 1, mut f.flags)
+        f.regs[dst] = if copy.origin == .Unknown { m68k_replay_range(i, value, old) ?? copy } else { copy }
+        if j == 0 { break }
+        p.pending.push(f.clone())
+        j -= 1
+    }
+    true
+}
+
+/// A small mask can feed a scaled address. Enumerate every possible
+/// submask, excluding only bits proved zero by scaling. Unknown higher
+/// lanes remain unknown. Each successor has its own logical flags.
+priv fn m68k_mask_paths(mut p: M68kReplayPass, mut f: M68kReplayPath, i: m68k.Insn, next: u64,
+                        im: raw.Image, w: M68kWalk) -> bool {
+    if i.op != .Andi || p.report.base.is_none() { return false }
+    let .Imm(bits) = i.first else { return false }
+    let .Data(reg) = i.second else { return false }
+    let mask = bits.to_u32()
+    if mask == 0 || mask.popcount() > 3 || m68k_replay_number(f.regs[reg], i.size).is_some() { return false }
+    let old = f.regs[reg]
+    if !old.hint { mask &= std.u32.MAX << old.low_zeros.to_u32() }
+    let count = 1u64 << mask.popcount().to_u64()
+    // For a contiguous low field, the distance from the first residue
+    // modulo the field width is the earliest occurrence in the interval.
+    // Only consider the low byte when the original mask fits that lane.
+    let first: u32 = 0
+    let width = mask
+    if bits <= 255 && bits & (bits + 1) == 0 && m68k_byte_span(old) is .Some(byte) && byte.origin is .ByteSpan(hi) {
+        first = byte.delta.to_u32() & mask
+        width = hi.to_u32() - byte.delta.to_u32()
+        count = std.num.min(count, (width.to_u64() >> byte.low_zeros.to_u64()) + 1)
+    }
+    // A low field scaled by a constant can stay as one progression.
+    // Preserve only Dn.W: even if all products fit, the old high half
+    // cannot supply an address before the multiply. A wrapped low
+    // field needs the full set of residues, not its two endpoints.
+    if count > 1 && i.size == 2 && mask == bits.to_u32() && mask & (mask + 1) == 0 &&
+        m68k_read(im, w, next) is .Some(scale) && scale.op == .Mulu && scale.second == i.second &&
+        scale.first is .Imm(factor) && factor > 1 && factor * mask.to_i64() <= 0x7fff {
+        if first + width > mask { first = 0; width = mask }
+        f.regs[reg] = M68kValue { origin: .WordSpan((first + width).to_u16()), delta: first.to_i32() }
+        f.flags = M68kReplayFlags { x: f.flags.x, n: .Some(false), c: .Some(false), v: .Some(false),
+            z: if first > 0 { .Some(false) } else { .None } }
+        f.pc = next
+        return true
+    }
+    if !m68k_can_fork(p, count - 1) { return false }
+    let choice = mask
+    loop {
+        if choice != first && (choice.wrapping_sub(first) & bits.to_u32()) <= width {
+            let other = f.clone()
+            other.regs[reg] = m68k_replay_move(m68k_replay_bits(choice), old, i.size, mut other.flags)
+            other.pc = next
+            p.pending.push(move other)
+        }
+        if choice == 0 { break }
+        choice = (choice - 1) & mask
+    }
+    f.regs[reg] = m68k_replay_move(m68k_replay_bits(first), old, i.size, mut f.flags)
+    f.pc = next
+    true
+}
+
+/// When replay loses the selector, a separately proved exhaustive JMP
+/// still visits only these destinations. Never use a candidate prefix or
+/// an assumed dispatch word. Different slots can share one destination.
+priv fn m68k_replay_table(mut p: M68kReplayPass, mut f: M68kReplayPath, w: M68kWalk) -> bool {
+    let pc = f.pc
+    if !w.complete.contains(pc) { return false }
+    let .Some(tables) = w.tables.get_view(pc) else { return false }
+    if tables.is_empty() || tables.any({ t => !t.complete || t.state_word.is_some() }) { return false }
+    let .Some(targets) = w.candidates.get_view(pc) else { return false }
+    if targets.is_empty() || !m68k_can_fork(p, targets.len() - 1) { return false }
+    for k in 1..targets.len() {
+        let other = f.clone()
+        other.pc = targets[k]
+        p.pending.push(move other)
+    }
+    f.pc = targets[0]
+    true
+}
+
+/// Check the sampled lanes even if the sample excluded the goal. A
+/// contradictory profile cannot establish which path was excluded.
+priv fn m68k_samples_intact(r: M68kReplay) -> bool {
+    for sample in r.reads {
+        for (lo, hi) in r.writes { if lo <= sample.address && sample.address < hi { return false } }
+    }
+    for sample in r.word_reads {
+        for (lo, hi) in r.writes { if lo < sample.address + 2 && sample.address < hi { return false } }
+    }
+    true
+}
+
+priv fn m68k_ram_certificate(mut r: M68kReplay, words: bool, bytes: bool) -> bool {
+    if r.writes.is_empty() || bytes != !r.reads.is_empty() { return false }
+    if !bytes && words != !r.word_reads.is_empty() { return false }
+    m68k_merge_fixed(mut r.writes)
+    r.word_reads.sort_by { a, b => if a.pc == b.pc { a.address.cmp(b.address) } else { a.pc.cmp(b.pc) } }
+    r.reads.sort_by { a, b => if a.pc == b.pc { a.address.cmp(b.address) } else { a.pc.cmp(b.pc) } }
+    true
+}

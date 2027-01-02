@@ -1,0 +1,311 @@
+/// A firmware program counter is not a host pointer. Transfers between routines
+/// go through a bounded dispatcher, including returns through modified stack PCs.
+/// Each fragment also works in isolation: its caller supplies the next dispatch.
+namespace emit
+
+/// Use braces even for single transfers. This avoids a large-file slowdown
+/// with GCC's misleading-indentation warning enabled.
+priv const M68K_C_HEADER: str = """
+// MC68000 machine-state C11. All addresses are guest addresses.
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <limits.h>
+
+enum m68k_result {
+    M68K_DONE, M68K_TRANSFER, M68K_UNMAPPED, M68K_LIMIT, M68K_EXCEPTION,
+    M68K_STOPPED, M68K_UNMODELLED, M68K_UNDEFINED, M68K_NO_BUS
+};
+
+enum m68k_observation {
+    M68K_SAVED, M68K_RELOADED, M68K_SELECTOR, M68K_BAD_SELECTOR,
+    M68K_CALL_TARGET, M68K_OTHER_TARGET, M68K_WORD, M68K_BAD_WORD,
+    M68K_SLOT_OVERLAP, M68K_WATCH_LOST, M68K_BYTE, M68K_BAD_BYTE,
+    M68K_COPY_WINDOW, M68K_BAD_COPY_WINDOW, M68K_THRESHOLD, M68K_NEGATIVE_CHUNK,
+    M68K_PADDING, M68K_RECORD
+};
+
+enum m68k_watch_loss { M68K_WATCH_FULL, M68K_NO_SAVE, M68K_NO_RELOAD };
+
+struct m68k_slot {
+    uint64_t depth;
+    uint32_t address;
+    unsigned reg;
+};
+
+// Initialize slots and capacity, zero the rest. Keep through transfers and
+// budget stops. Only emitted SAVED/RELOADED pairs are covered, not all frames.
+struct m68k_watch {
+    struct m68k_slot *slots;
+    size_t capacity, count;
+    uint64_t depth;
+    bool overlap, lost;  // Sticky observations, not a preservation proof.
+};
+
+struct m68k_state {
+    uint32_t d[8], a[8], pc, inactive_sp;
+    uint16_t sr, undefined_ccr;  // bit 4..0 = X,N,Z,V,C
+    uint32_t vector;
+    // One access per call. Transfer big-endian guest values, not host pointers.
+    void *user;
+    uint32_t (*read)(void *user, uint32_t address, unsigned bytes);
+    void (*write)(void *user, uint32_t address, unsigned bytes, uint32_t value);
+    void (*reset_devices)(void *user);
+    // Optional, read-only. pc names the instruction, not the block start.
+    // After a bus access: address and value are those just transferred.
+    // expected = An number for saves/reloads, last even table offset for
+    // selectors, or --word maximum (BAD_WORD also checks the stride).
+    // BYTE/BAD_BYTE: actual byte read, expected = declared --byte value.
+    // At a guarded call: return-PC slot, actual target, candidate target.
+    // COPY_WINDOW: computed source, full count before DBF truncation,
+    // and scratch capacity. Not a check of destination storage.
+    // THRESHOLD/NEGATIVE_CHUNK at CMP.L: table base, signed chunk bits,
+    // conditional maximum leading zeros per invocation. A negative chunk
+    // fails the nonnegative prerequisite; it does not report a bad write.
+    // PADDING: cursor, raw counter before the update, remaining byte stores.
+    // RECORD: probe address, actual byte read, stride to the next probe.
+    // SLOT_OVERLAP: writer PC/address/value, expected = bytes:An:slot (4:4:24 bits).
+    // WATCH_LOST: first missing coverage, slot address, m68k_watch_loss, An.
+    void (*observe)(void *user, enum m68k_observation kind, uint32_t pc,
+                    uint32_t address, uint32_t value, uint32_t expected);
+    struct m68k_watch *watch;  // Optional caller-owned storage, independent of observe.
+};
+
+#define M68K_ENTER(address) do { s->pc = (address); if (s->pc == until_pc) { return M68K_DONE; } if (!*budget) { return M68K_LIMIT; } --*budget; } while (0)
+
+#if defined(__clang__) || defined(__GNUC__)
+#define M68K_MATH static inline __attribute__((unused))
+#else
+#define M68K_MATH static inline
+#endif
+
+enum { M68K_X = 16, M68K_N = 8, M68K_Z = 4, M68K_V = 2, M68K_C = 1, M68K_NZVC = 15, M68K_XNZVC = 31 };
+enum m68k_alu { M68K_ADD, M68K_SUB, M68K_CMP };
+
+"""
+
+priv const M68K_C_STATE: str = """
+M68K_MATH enum m68k_result m68k_transfer(struct m68k_state *s, uint32_t to) {
+    s->pc = to;
+    return M68K_TRANSFER;
+}
+
+M68K_MATH void m68k_watch_lost(struct m68k_state *s, uint32_t pc, uint32_t address, enum m68k_watch_loss reason, unsigned reg) {
+    if (s->watch->lost) { return; }
+    s->watch->lost = true;
+    if (s->observe) { s->observe(s->user, M68K_WATCH_LOST, pc, address, reason, reg); }
+}
+
+M68K_MATH void m68k_observe_slot(struct m68k_state *s, enum m68k_observation kind, uint32_t pc, uint32_t address, uint32_t value, unsigned reg) {
+    if (s->observe) { s->observe(s->user, kind, pc, address, value, reg); }
+    struct m68k_watch *w = s->watch;
+    if (!w) { return; }
+    if (kind == M68K_SAVED) {
+        if (w->count == w->capacity) {
+            m68k_watch_lost(s, pc, address, M68K_WATCH_FULL, reg);
+        } else {
+            w->slots[w->count++] = (struct m68k_slot){w->depth, address, reg};
+        }
+        return;
+    }
+    // A MOVEM restore need not pop the slots in the order they were saved.
+    // Never let a missing child save consume an ancestor's slot.
+    for (size_t i = w->count; i; ) {
+        struct m68k_slot *slot = &w->slots[--i];
+        if (slot->depth != w->depth) { break; }
+        if (slot->reg != reg || ((slot->address ^ address) & 0xffffffu)) { continue; }
+        if (i != --w->count) { *slot = w->slots[w->count]; }
+        return;
+    }
+    m68k_watch_lost(s, pc, address, M68K_NO_SAVE, reg);
+}
+
+M68K_MATH void m68k_watch_return(struct m68k_state *s, uint32_t pc) {
+    struct m68k_watch *w = s->watch;
+    while (w->count && w->slots[w->count - 1].depth == w->depth) {
+        const struct m68k_slot *slot = &w->slots[--w->count];
+        m68k_watch_lost(s, pc, slot->address, M68K_NO_RELOAD, slot->reg);
+    }
+    if (w->depth) { --w->depth; }
+}
+
+M68K_MATH void m68k_write(struct m68k_state *s, uint32_t pc, uint32_t address, unsigned bytes, uint32_t value) {
+    s->write(s->user, address, bytes, value);
+    struct m68k_watch *w = s->watch;
+    if (!w) { return; }
+    // Test both starts on the circular bus. A save itself is registered
+    // only after this write, but can already overlap another live slot.
+    for (size_t i = 0; i < w->count; ++i) {
+        const struct m68k_slot *slot = &w->slots[i];
+        if (((address - slot->address) & 0xffffffu) >= 4 &&
+            ((slot->address - address) & 0xffffffu) >= bytes) { continue; }
+        w->overlap = true;
+        if (s->observe) {
+            uint32_t tag = ((uint32_t)bytes << 28) | ((uint32_t)slot->reg << 24) | (slot->address & 0xffffffu);
+            s->observe(s->user, M68K_SLOT_OVERLAP, pc, address, value, tag);
+        }
+    }
+}
+
+M68K_MATH void m68k_set_ccr(struct m68k_state *s, unsigned mask, unsigned flags, unsigned unknown) {
+    s->sr = (s->sr & ~mask) | flags;
+    s->undefined_ccr = (s->undefined_ccr & ~mask) | unknown;
+}
+
+M68K_MATH void m68k_logic_flags(struct m68k_state *s, unsigned bits, uint32_t value, bool unknown) {
+    uint32_t sign = (uint32_t)1 << (bits - 1);
+    unsigned flags = (value & sign ? M68K_N : 0) | (value == 0 ? M68K_Z : 0);
+    m68k_set_ccr(s, M68K_NZVC, flags, unknown ? M68K_N | M68K_Z : 0);
+}
+
+M68K_MATH void m68k_alu_flags(struct m68k_state *s, enum m68k_alu op, unsigned bits, uint32_t a, uint32_t b) {
+    uint32_t sign = (uint32_t)1 << (bits - 1);
+    uint32_t value = (op == M68K_ADD ? (uintmax_t)a + b : (uintmax_t)a - b) & (sign | (sign - 1u));
+    bool carry = op == M68K_ADD ? value < a : a < b;
+    bool overflow = ((a ^ value) & ((op == M68K_ADD ? b : ~b) ^ value) & sign) != 0;
+    unsigned flags = (value & sign ? M68K_N : 0) | (value == 0 ? M68K_Z : 0) | (overflow ? M68K_V : 0);
+    if (carry) { flags |= op == M68K_CMP ? M68K_C : M68K_X | M68K_C; }
+    m68k_set_ccr(s, op == M68K_CMP ? M68K_NZVC : M68K_XNZVC, flags, 0);
+}
+"""
+
+priv const M68K_C_RUN: str = """
+// Stop before executing until_pc. Budget counts lifted blocks, not cycles.
+enum m68k_result m68k_run(struct m68k_state *s, uint32_t until_pc, uint64_t budget) {
+    while (s->pc != until_pc) {
+        enum m68k_result result;
+        switch (s->pc) {
+"""
+
+priv const M68K_C_END: str = """
+        default: return M68K_UNMAPPED;
+        }
+        if (result != M68K_TRANSFER) { return result; }
+    }
+    return M68K_DONE;
+}
+"""
+
+/// In a reading, put the implementation of the machine helpers after the
+/// requested code. The single-line signatures are shared with the unit.
+priv fn m68k_preamble(source: str, mode: lift.OutputMode, mut out: std.bytes.Bytes) {
+    if mode != .Readable { out.push_str(source); out.push_byte('\n'); return }
+    for line in source.lines() {
+        if !line.starts_with("M68K_MATH ") { continue }
+        assert line.ends_with(" {")
+        out.push_str(line[..line.len() - 2])
+        out.push_str(";\n")
+    }
+}
+
+/// Use one lookup per image, not a copy of the board profile at every
+/// word read. The client still sees the full logical address on a mirror.
+priv fn m68k_word_hook(words: [raw.WordBound], declaration: bool, mut out: std.bytes.Bytes) {
+    if words.is_empty() { return }
+    out.push_str("M68K_MATH void m68k_observe_word(struct m68k_state *s, uint32_t pc, uint32_t address, uint16_t value)")
+    if declaration { out.push_str(";\n"); return }
+    out.push_str(" {\n    if (!s->observe) { return; }\n    unsigned maximum, stride;\n    switch (address & 0xffffffu) {\n")
+    for b in words {
+        out.push_str("    case 0x${elf.hex(b.address & 0xff_ffff)}u: maximum = ${b.maximum}u; stride = ${b.stride}u; break;\n")
+    }
+    out.push_str("    default: return;\n    }\n    const bool bad = value > maximum || value % stride != 0;\n")
+    out.push_str("    s->observe(s->user, bad ? M68K_BAD_WORD : M68K_WORD, pc, address, value, maximum);\n}\n")
+}
+
+priv fn m68k_byte_hook(values: [raw.ByteValue], declaration: bool, mut out: std.bytes.Bytes) {
+    if values.is_empty() { return }
+    out.push_str("M68K_MATH void m68k_observe_byte(struct m68k_state *s, uint32_t pc, uint32_t address, uint8_t value)")
+    if declaration { out.push_str(";\n"); return }
+    out.push_str(" {\n    if (!s->observe) { return; }\n    unsigned expected;\n    switch (address & 0xffffffu) {\n")
+    for b in values {
+        out.push_str("    case 0x${elf.hex(b.address & 0xff_ffff)}u: expected = ${b.value}u; break;\n")
+    }
+    out.push_str("    default: return;\n    }\n")
+    out.push_str("    s->observe(s->user, value == expected ? M68K_BYTE : M68K_BAD_BYTE, pc, address, value, expected);\n}\n")
+}
+
+priv fn m68k_routine(im: raw.Image, code: cfg.M68kCode, watches: lift.M68kWatches, entry: u64, sites: [u64], mode: lift.OutputMode,
+    mut math: bool, mut dispatch: std.bytes.Bytes, mut body: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    let name = "sub_${elf.hex(entry)}"
+    let flow = M68kFlow {}
+    body.clear()
+    let after: u64 = 0
+    for pc in sites {
+        if pc < after { continue }
+        let run = lift.m68k_region(im, code, entry, pc, watches)
+        after = run.next
+        if !math && run.f.nodes.any({ n => n.op is .Sext | .Shl | .Shr | .Sar | .Rol | .Ror | .Udiv | .Urem | .Sdiv | .Srem }) {
+            m68k_preamble(M68K_C_MATH, mode, mut out)
+            math = true
+        }
+        if mode == .Unit { dispatch.push_str("        case 0x${elf.hex(pc)}u:\n") }
+        m68k_piece(mut flow, m68k_body(code, entry, run, mut body))
+    }
+    if mode == .Unit { dispatch.push_str("            result = $name(s, until_pc, &budget); break;\n") }
+    out.push_byte('\n')
+    if mode == .Fragments { out.push_str("// Function: $name @ 0x${elf.hex(entry)}\n") }
+    out.push_str("enum m68k_result $name(struct m68k_state *s, uint32_t until_pc, uint64_t *budget) {\n")
+    m68k_flow(flow, body.view_of(), mut out)
+    out.push_str("}\n")
+}
+
+pub fn m68k_c(im: raw.Image, code: cfg.M68kCode, selected: Set<u64>, mode: lift.OutputMode,
+    failed: Map<u64, str>, mut out: std.bytes.Bytes) needs { lift.Progress } {
+    let sites: Map<u64, Vec<u64>> = Map.new()
+    for pc in code.sites {
+        if code.owner(pc) is .Some(entry) && (selected.is_empty() || selected.contains(entry)) { sites.push_entry(entry, pc) }
+    }
+    if im.stack is .Some(b) {
+        out.push_str("// --stack [0x${elf.hex(b.low)},0x${elf.hex(b.high)}) qualifies analysis only; actual guest addresses drive transfers.\n")
+    }
+    if im.a5 is .Some(base) {
+        out.push_str("// --a5 0x${elf.hex(base)} qualifies assumed_global names only at unbound uses; the guest register drives every access.\n")
+    }
+    for b in im.words {
+        out.push_str("// --word 0x${elf.hex(b.address)}:${b.maximum}:${b.stride} qualifies analysis only; the actual bus word is used.\n")
+    }
+    for b in im.byte_values {
+        out.push_str("// --byte 0x${elf.hex(b.address)}:${b.value} qualifies analysis only; the actual bus byte is used.\n")
+    }
+    out.push_str(M68K_C_HEADER)
+    out.push_byte('\n')
+    m68k_preamble(M68K_C_STATE, mode, mut out)
+    m68k_word_hook(im.words.view_of(), mode == .Readable, mut out)
+    m68k_byte_hook(im.byte_values.view_of(), mode == .Readable, mut out)
+    // A standalone fragment may be extracted with only the common preamble.
+    let math = mode == .Fragments
+    if math { m68k_preamble(M68K_C_MATH, mode, mut out) }
+    let body = std.bytes.Bytes.new()
+    let dispatch = std.bytes.Bytes.new()
+    let watches = lift.m68k_watches(code)
+    for f in code.functions {
+        let .Some(pcs) = sites.get_view(f.addr) else { continue }
+        if failed.get_view(f.addr) is .Some(reason) {
+            out.push_str("\n// Note: UNMODELLED(${f.name}): $reason\n")
+            if mode == .Unit {
+                for pc in pcs { dispatch.push_str("        case 0x${elf.hex(pc)}u:\n") }
+                dispatch.push_str("            return M68K_UNMODELLED;\n")
+            }
+            continue
+        }
+        lift.Progress.begin(f.addr)
+        m68k_routine(im, code, watches, f.addr, pcs.view_of(), mode, mut math, mut dispatch, mut body, mut out)
+        lift.Progress.end(f.addr)
+    }
+    if mode == .Readable {
+        out.push_str("\n// MC68000 support\n")
+        out.push_str(M68K_C_STATE)
+        m68k_word_hook(im.words.view_of(), false, mut out)
+        m68k_byte_hook(im.byte_values.view_of(), false, mut out)
+        if math { out.push_str(M68K_C_MATH) }
+    }
+    out.push_str("\n#undef M68K_MATH\n")
+    if mode == .Unit {
+        out.push_str("\n#undef M68K_ENTER\n\n")
+        out.push_str(M68K_C_RUN)
+        out.push_byte('\n')
+        out.push_bytes(dispatch.view_of())
+        out.push_str(M68K_C_END)
+        out.push_byte('\n')
+    }
+}

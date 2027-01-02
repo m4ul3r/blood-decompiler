@@ -1,0 +1,201 @@
+/// Observations on the settled graph, not a proof of the contents of RAM.
+namespace cfg
+
+@derive(Copy, Eq)
+pub struct M68kSelectorWrite {
+    pub pc: u64
+    /// Logical selector cell, even if the store uses another 24-bit mirror.
+    pub address: u64
+    /// Only a known, whole-word assignment. Other writes still matter.
+    pub value: Option<u16>
+}
+
+/// Keep alternatives separate until the store. Both walks spend the same
+/// budget; a cutoff, unknown input or unsupported edge discards the set.
+priv struct M68kWriterTrace {
+    paths: Set<M68kInput> = Set.new()
+    returns: Set<(u64, Option<u32>)> = Set.new()
+    addresses: Vec<u32> = []
+    left: u64 = 0
+}
+
+priv fn m68k_writer_constant(im: raw.Image, i: m68k.Insn) -> Option<u32> {
+    if i.address_constant() is .Some((_, value)) { return .Some(value) }
+    m68k_rom_pointer(im, i)
+}
+
+/// The ordinary return summary intersects registers at joins. If a helper
+/// chooses among constants, replay just the requested register from its own
+/// entry, not backwards from an RTS that other functions might also reach.
+priv fn M68kWriterTrace.returned(mut t: M68kWriterTrace, im: raw.Image, w: M68kWalk, saves: M68kSaves,
+                                 call: u64, path: M68kInput) -> Option<()> {
+    let entry = m68k_single_callee(im, w, call)?
+    let e = saves.effects.get_view(entry)?
+    let reg = e.regs[8 + path.bit.trailing_zeros()]
+    if reg.hint { return .None }
+    if reg.origin == .Number {
+        t.addresses.push(reg.delta.to_u32().wrapping_add(path.offset))
+        return .Some(())
+    }
+    if reg.origin != .Unknown { return .None }
+    t.returns.clear()
+    t.returns.insert((entry, .None))
+    let next: u64 = 0
+    let before = t.addresses.len()
+    while next < t.returns.len() {
+        if t.left == 0 { return .None }
+        t.left -= 1
+        let (pc, value) = t.returns.items_view()[next]
+        next += 1
+        let step = w.steps.get_cloned(pc)?
+        let i = m68k_read(im, w, pc)?
+        if i.op == .Rts {
+            t.addresses.push(value?.wrapping_add(path.offset))
+            continue
+        }
+        if i.flow() is .Branch | .Jump {
+            t.returns.insert((step.jump?, value))
+            if i.flow() == .Jump { continue }
+        } else if step.call {
+            if !m68k_keeps(im, w, saves.kept, pc, path.bit) { return .None }
+        } else if step.kills & path.bit != 0 {
+            if value is .Some(old) && m68k_prior_address(i, path.bit, 0) is .Some((bit, by)) && bit == path.bit {
+                value = .Some(old.wrapping_add(by))
+            } else { value = m68k_writer_constant(im, i) }
+        }
+        if !step.falls { return .None }
+        t.returns.insert((pc + step.size, value))
+    }
+    if t.addresses.len() == before { .None } else { .Some(()) }
+}
+
+/// Do not turn an arbitrary incoming address register into an alias. Stop
+/// at the local entry; across a return use only strict preservation or a
+/// finite set of definitions established by the callee itself.
+priv fn M68kWriterTrace.bases(mut t: M68kWriterTrace, im: raw.Image, w: M68kWalk, saves: M68kSaves,
+                              a5: M68kA5, site: u64, n: u8, offset: u32) -> Option<()> {
+    t.paths.clear()
+    t.paths.insert(M68kInput { at: site, bit: 1u8 << n, offset })
+    t.left = MOST_M68K_TRACE * 4
+    let next: u64 = 0
+    while next < t.paths.len() {
+        if t.left == 0 { return .None }
+        t.left -= 1
+        let path = t.paths.items_view()[next]
+        next += 1
+        if path.bit == M68K_A5_BIT && a5.known.get_cloned(path.at) is .Some(base) {
+            t.addresses.push(base.to_u32().wrapping_add(path.offset))
+            continue
+        }
+        if w.entries.contains(path.at) { return .None }
+        let fall = m68k_fall_into(w, path.at)
+        if w.incoming.get_view(path.at) is .Some(edges) {
+            if edges.len() > t.left { return .None }
+            t.left -= edges.len()
+            for from in edges {
+                if w.steps.get_cloned(from)?.jump != .Some(path.at) { return .None }
+                t.paths.insert(M68kInput { at: from, ..path })
+            }
+        } else if fall.is_none() { return .None }
+        let .Some(prev) = fall else { continue }
+        let step = w.steps.get_cloned(prev)?
+        if step.call {
+            if !m68k_keeps(im, w, saves.kept, prev, path.bit) {
+                t.returned(im, w, saves, prev, path)?
+                continue
+            }
+        } else if step.kills & path.bit != 0 {
+            let i = m68k_read(im, w, prev)?
+            if m68k_writer_constant(im, i) is .Some(value) {
+                t.addresses.push(value.wrapping_add(path.offset))
+                continue
+            }
+            let (bit, by) = m68k_prior_address(i, path.bit, path.offset)?
+            if bit == 0x80 { return .None }
+            path.bit = bit
+            path.offset = by
+        }
+        t.paths.insert(M68kInput { at: prev, ..path })
+    }
+    .Some(())
+}
+
+/// A source update takes effect before both destination base and index.
+priv fn m68k_writer_step(i: m68k.Insn, n: u8) -> i32 {
+    if i.second == .None { return 0 }
+    if i.first == .Predec(n) { return -i.size.to_i32() }
+    if i.first == .Postinc(n) { return i.size.to_i32() }
+    0
+}
+
+priv fn M68kWriterTrace.store(mut t: M68kWriterTrace, im: raw.Image, w: M68kWalk, saves: M68kSaves,
+                              a5: M68kA5, i: m68k.Insn) -> Option<u64> {
+    if i.flow() != .Next || i.op is .Pea | .Tst | .Btst | .Cmpm | .Cmpi { return .None }
+    let dest = if i.second == .None { i.first } else { i.second }
+    let width = if i.first is .List(mask) { mask.popcount().to_u64() * i.size.to_u64() } else { i.size.to_u64() }
+    if width == 0 { return .None }
+    t.addresses.clear()
+    let (n, by) = match dest {
+        .Absolute { addr, .. } => { t.addresses.push(addr); return .Some(width) }
+        .Indirect(n) | .Postinc(n) => (n, 0i32)
+        .Predec(n) => (n, -width.to_i32())
+        .Disp { base: .Address(n), offset } => (n, offset.to_i32())
+        .Index { base: .Address(n), offset, reg, long } if n != 7 && reg != 15 => {
+            let v = m68k_index_prefix(im, w, saves, i.addr).regs[reg]
+            let have = m68k_index_width(v)
+            if have < 2 || long && have < 4 { return .None }
+            let index = v.delta
+            if reg >= 8 { index = index.wrapping_add(m68k_writer_step(i, reg - 8)) }
+            if !long { index = index.to_i16().to_i32() }
+            (n, index.wrapping_add(offset.to_i32()))
+        }
+        _ => return .None
+    }
+    if n == 7 { return .None }
+    let offset = by.wrapping_add(m68k_writer_step(i, n))
+    t.bases(im, w, saves, a5, i.addr, n, offset.to_u32())?
+    .Some(width)
+}
+
+priv fn m68k_writer_word(im: raw.Image, w: M68kWalk, saves: M68kSaves, i: m68k.Insn) -> Option<u16> {
+    if i.size != 2 { return .None }
+    if i.op == .Clr { return .Some(0) }
+    if i.op != .Move { return .None }
+    if i.first is .Imm(k) { return .Some(k.to_u16()) }
+    if m68k_index_literal(im, i) is .Some(k) { return .Some(k.to_u16()) }
+    let n = m68k_proof_reg(i.first)?
+    let v = m68k_index_prefix(im, w, saves, i.addr).regs[n]
+    if m68k_index_width(v) >= 2 { .Some(v.delta.to_u16()) } else { .None }
+}
+
+priv fn m68k_selector_writes(im: raw.Image, w: M68kWalk, saves: M68kSaves, a5: M68kA5, t: M68kTable) -> Vec<M68kSelectorWrite> {
+    let cells: Set<u64> = Set.new()
+    for (call, by) in t.origins {
+        let .Some(base) = a5.base(call) else { continue }
+        let address = m68k_global_address(base, by)
+        if address & 1 == 0 { cells.insert(address) }
+    }
+    if cells.is_empty() { return [] }
+    let trace = M68kWriterTrace {}
+    let result: Vec<M68kSelectorWrite> = []
+    for pc in w.steps.keys_view() {
+        let .Some(i) = m68k_read(im, w, pc) else { continue }
+        let .Some(width) = trace.store(im, w, saves, a5, i) else { continue }
+        let start = result.len()
+        for address in cells.items_view() {
+            let cell = raw.StackBounds { low: address, high: address + 2 }
+            for at in trace.addresses {
+                // MOVEP touches exactly one byte per successive bus word.
+                let sparse = i.op == .Movep
+                if !sparse && width > 1 && at & 1 != 0 { continue }
+                let span = if sparse { 2 * width - 1 } else { width }
+                if cell.misses(at.to_u64(), at.to_u64() + span) { continue }
+                let value = if result.len() == start { m68k_writer_word(im, w, saves, i) } else { result[start].value }
+                result.push(M68kSelectorWrite { pc, address, value })
+                break
+            }
+        }
+    }
+    result.sort_by { a, b => if a.pc == b.pc { a.address.cmp(b.address) } else { a.pc.cmp(b.pc) } }
+    result
+}

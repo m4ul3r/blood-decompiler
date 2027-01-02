@@ -1,0 +1,424 @@
+/// A table jump can be the last instruction in a dispatcher called by other code.
+/// Also, an address taken by LEA can be a function pointer even when a later call
+/// through the register cannot be proved. Require a whole, independently framed
+/// routine, not just bytes that look like a prologue.
+namespace cfg
+
+priv const MOST_M68K_ROUTINE_INSNS: u64 = 2048
+
+@derive(Copy)
+priv enum M68kPrologue { Linked(u8), Multiple(u16), Single(m68k.Operand) }
+
+priv fn m68k_prologue(i: m68k.Insn) -> Option<M68kPrologue> {
+    if i.op == .Link && i.first is .Address(n) && n != 7 && i.second is .Imm(d) && d <= 0 && d & 1 == 0 {
+        return .Some(.Linked(n))
+    }
+    if i.size != 4 || i.second != .Predec(7) { return .None }
+    if i.op == .Movem && i.first is .List(mask) && mask != 0 && mask & 0x8000 == 0 { return .Some(.Multiple(mask)) }
+    if i.op == .Move && i.first is .Data(_) | .Address(_) && i.first != .Address(7) { return .Some(.Single(i.first)) }
+    .None
+}
+
+priv fn M68kPrologue.restored(p: M68kPrologue, i: m68k.Insn) -> bool {
+    match p {
+        .Linked(n) => i.op == .Unlk && i.first == .Address(n)
+        .Multiple(mask) => i.op == .Movem && i.size == 4 && i.first == .Postinc(7) && i.second == .List(mask)
+        .Single(reg) => (i.op is .Move | .Movea) && i.size == 4 && i.first == .Postinc(7) && i.second == reg
+    }
+}
+
+priv fn m68k_frame_reload(im: raw.Image, w: M68kWalk, pc: u64, first: m68k.Insn, save: m68k.Insn) -> bool {
+    if w.incoming.contains(pc) { return false }
+    let .Some(prev) = m68k_fall_into(w, pc) else { return false }
+    let .Some(i) = m68k_read(im, w, prev) else { return false }
+    if first.op != .Link { return m68k_prologue(save) is .Some(p) && p.restored(i) }
+    if i.op != .Unlk || i.first != first.first || w.incoming.contains(prev) { return false }
+    let .Some(at) = m68k_fall_into(w, prev) else { return false }
+    let .Some(load) = m68k_read(im, w, at) else { return false }
+    if load.size != 4 || load.second != save.first || !(load.op is .Movea | .Movem) { return false }
+    let .Disp { base: .Address(reg), offset } = load.first else { return false }
+    let .Imm(locals) = first.second else { return false }
+    let count = if save.first is .List(bits) { bits.popcount().to_i64() } else { 1i64 }
+    first.first == .Address(reg) && offset.to_i64() == locals - count * 4
+}
+
+/// Each exit must restore the entry frame immediately before RTS. No branch may
+/// enter a restore's return directly. New islands must additionally account for
+/// every word of their proposed extent, and may call only established functions.
+priv fn m68k_routine(im: raw.Image, w: M68kWalk, start: u64, limit: u64, reached: bool) -> Option<u64> {
+    let raw_bytes = im.bytes_at(start)?
+    if start >= limit { return .None }
+    let bytes = raw_bytes[..std.num.min(limit - start, raw_bytes.len())]
+    let prologue = m68k_prologue(m68k.decode(bytes, 0, start)?)?
+    let seen: Set<u64> = Set.new()
+    let words: Set<u64> = Set.new()
+    let landings: Set<u64> = Set.new()
+    let returns: Vec<u64> = []
+    let pending: Vec<u64> = [start]
+    let end = start
+    while (try pending.pop()).ok() is .Some(first) {
+        let at = first
+        let restored = false
+        while seen.insert(at) {
+            if seen.len() > MOST_M68K_ROUTINE_INSNS || at < start || at - start >= bytes.len() || w.entries.contains(at) { return .None }
+            let i = m68k.decode(bytes, at - start, at)?
+            if reached {
+                let step = w.steps.get_cloned(at)?
+                if step.bad || step.size != i.len { return .None }
+            } else {
+                for k in 0..i.len / 2 {
+                    let word = at + 2 * k
+                    if w.data.contains(word) || w.steps.contains(word) || w.extensions.contains(word) || !words.insert(word) { return .None }
+                }
+            }
+            end = std.num.max(end, at + i.len)
+            match i.flow() {
+                .Return => {
+                    if i.op != .Rts || !restored { return .None }
+                    returns.push(at)
+                    break
+                }
+                .Trap | .Stop => return .None
+                .Call => if !reached && !(i.target() is .Some(to) && w.entries.contains(to)) { return .None }
+                .Jump | .Branch => {
+                    if i.target() is .Some(to) {
+                        if landings.insert(to) { pending.push(to) }
+                    } else {
+                        if !reached || !w.complete.contains(at) { return .None }
+                        let targets = w.candidates.get_view(at)?
+                        for to in targets { if landings.insert(to) { pending.push(to) } }
+                    }
+                    if i.flow() == .Jump { break }
+                }
+                .Next => ()
+            }
+            restored = prologue.restored(i)
+            at += i.len
+        }
+    }
+    if returns.is_empty() || returns.any({ pc => landings.contains(pc) }) { return .None }
+    if reached {
+        for pc in seen.items_view() {
+            if pc == start { continue }
+            if w.incoming.get_view(pc) is .Some(edges) && edges.any({ from => !seen.contains(from) }) { return .None }
+            if m68k_fall_into(w, pc) is .Some(prev) && !seen.contains(prev) { return .None }
+        }
+    } else if words.len() * 2 != end - start { return .None }
+    .Some(end)
+}
+
+/// There is no frame to share when the called dispatcher only computes an
+/// index and jumps through a pointer table passed in by its callers.
+priv fn m68k_tail_dispatch(im: raw.Image, w: M68kWalk, site: u64) -> bool {
+    let .Some(tables) = w.tables.get_view(site) else { return false }
+    if tables.len() < 2 || tables.any({ t => t.width != 4 }) { return false }
+    let trace = m68k_trace(im, w, site)
+    if trace.is_empty() || !w.callers.contains(trace[0].addr) { return false }
+    for i in trace {
+        if !(i.op is .Andi | .And | .Lsl | .Asl | .Add | .Movea | .Jmp | .Nop) { return false }
+        if i.second == .Address(7) || i.first is .Predec(_) | .Postinc(_) { return false }
+    }
+    true
+}
+
+/// The use of the register establishes interest in a possible code address. A call
+/// in between prevents assuming that this is the actual target of the later JSR.
+priv fn m68k_used_for_call(w: M68kWalk, start: u64, reg: u8) -> bool {
+    let bit = 1u8 << reg
+    let pending: Vec<u64> = [start]
+    let seen: Set<u64> = Set.new()
+    while seen.len() < MOST_M68K_INPUTS && (try pending.pop()).ok() is .Some(pc) {
+        if w.entries.contains(pc) || !seen.insert(pc) { continue }
+        let .Some(step) = w.steps.get_cloned(pc) else { continue }
+        if step.call && step.via == bit && step.displacement == 0 { return true }
+        if !step.call && step.kills & bit != 0 { continue }
+        if step.falls { pending.push(pc + step.size) }
+        if step.jump is .Some(to) { pending.push(to) }
+    }
+    false
+}
+
+/// Some libraries put short register helpers and their stack-call veneers together.
+/// Only consider a complete run between established code, not arbitrary unclaimed
+/// offsets. These checks identify entry boundaries, not callee preservation facts.
+priv fn m68k_arg_slot(op: m68k.Operand) -> Option<i16> {
+    if op is .Disp { base: .Address(7), offset } && offset >= 4 && offset & 3 == 0 { return .Some(offset) }
+    .None
+}
+
+priv fn m68k_data_regs(op: m68k.Operand) -> bool {
+    op is .Data(_) || op is .List(mask) && mask != 0 && mask <= 0xff
+}
+
+/// Exclude arbitrary memory references, filler and changes to SP. A load through
+/// An must use a pointer fetched from the incoming arguments, not a different An.
+priv fn m68k_helper_step(i: m68k.Insn, mut pointers: u8) -> bool {
+    if i.size == 4 && i.op is .Move | .Movea | .Movem {
+        if m68k_arg_slot(i.first).is_some() {
+            if i.second is .Address(n) && n != 7 { pointers |= 1u8 << n; return true }
+            return m68k_data_regs(i.second)
+        }
+        if i.first is .Indirect(n) { return pointers & (1u8 << n) != 0 && m68k_data_regs(i.second) }
+        if m68k_arg_slot(i.second).is_some() { return m68k_data_regs(i.first) }
+    }
+    if !(i.first is .Data(_) | .Imm(_)) || !(i.second is .Data(_) | .None) { return false }
+    i.op is .Move | .Moveq | .Swap | .Add | .Addq | .Addi | .Addx | .Sub | .Subq | .Subi | .Subx |
+        .Asr | .Asl | .Lsr | .Lsl | .Roxr | .Roxl | .Tst
+}
+
+/// Where the cleanup starts, and the number of argument bytes skipped. Either
+/// slide the return PC up by longwords or pop it into the actual jump register.
+priv fn m68k_cleanup(run: [m68k.Insn]) -> Option<(u64, i16)> {
+    let k = run.len() - 1
+    let last = run[k]
+    if last.op == .Rts {
+        while k > 0 {
+            let i = run[k - 1]
+            if i.op != .Move || i.size != 4 || i.first != .Postinc(7) || i.second != .Indirect(7) { break }
+            k -= 1
+        }
+        return .Some((k, (run.len() - 1 - k).to_i16() * 4))
+    }
+    if last.op != .Jmp || k < 2 { return .None }
+    let .Indirect(n) = last.first else { return .None }
+    let pop = run[k - 2]
+    let skip = run[k - 1]
+    if n == 7 || pop.op != .Movea || pop.size != 4 || pop.first != .Postinc(7) || pop.second != .Address(n) { return .None }
+    let .Imm(by) = skip.first else { return .None }
+    if skip.op != .Addq || skip.second != .Address(7) || by & 1 != 0 { return .None }
+    .Some((k - 2, by.to_i16()))
+}
+
+/// A previously reached shared suffix must itself lead straight from another
+/// call through a result store to a callee-clean return. Do not split it off.
+priv fn m68k_shared_cleanup(im: raw.Image, w: M68kWalk, to: u64) -> bool {
+    let .Some(prev) = m68k_fall_into(w, to) else { return false }
+    if !(w.steps.get_cloned(prev) is .Some(step) && step.call) { return false }
+    let tail: Vec<m68k.Insn> = []
+    let at = to
+    while tail.len() < MOST_M68K_TRACE && !w.entries.contains(at) {
+        let .Some(i) = m68k_read(im, w, at) else { return false }
+        tail.push(i)
+        if i.flow() is .Return | .Jump {
+            let .Some((k, pop)) = m68k_cleanup(tail) else { return false }
+            if pop == 0 || k == 0 { return false }
+            let pointers: u8 = 0
+            for j in 0..k - 1 { if !m68k_helper_step(tail[j], mut pointers) { return false } }
+            let store = tail[k - 1]
+            return store.op is .Move | .Movem && store.size == 4 && m68k_data_regs(store.first) &&
+                store.second is .Indirect(n) && pointers & (1u8 << n) != 0
+        }
+        if !(w.steps.get_cloned(at) is .Some(step) && step.falls) { return false }
+        at += i.len
+    }
+    false
+}
+
+/// A stack-reordering stub can move its own PC aside before calling the
+/// adjacent helper. Track its slot relative to the changing SP until RTS.
+priv fn m68k_relocated_pc(stub: [m68k.Insn], dest: u64, pop: i16) -> bool {
+    if stub.len() < 4 || stub[1].flow() != .Call || stub[1].target() != .Some(dest) || stub[stub.len() - 1].op != .Rts { return false }
+    let slot: i16 = 0
+    for k in 0..stub.len() - 1 {
+        let i = stub[k]
+        if k == 1 {
+            if slot < pop { return false }
+            slot -= pop
+            continue
+        }
+        if i.op != .Move || i.size != 4 { return false }
+        let .Some(dst) = m68k_arg_slot(i.second) else { return false }
+        let src = if i.first == .Postinc(7) { 0i16 } else {
+            let .Some(off) = m68k_arg_slot(i.first) else { return false }
+            off
+        }
+        if src == slot { slot = dst }
+        else {
+            if src == 0 { slot -= 4 }
+            if slot < 0 || slot == dst { return false }
+        }
+    }
+    slot == 0
+}
+
+priv fn m68k_established(w: M68kWalk, to: u64) -> bool {
+    w.entries.contains(to) && w.steps.get_cloned(to) is .Some(step) && !step.bad
+}
+
+/// Require a matching frame across a join with already-reached code. A branch
+/// to that join and a fallthrough to it witness the boundary independently.
+priv fn m68k_joined_helper(w: M68kWalk, stub: [m68k.Insn], run: [m68k.Insn], join: u64) -> bool {
+    let .Some(.Multiple(mask)) = m68k_prologue(run[0]) else { return false }
+    let .Some((k, pop)) = m68k_cleanup(run) else { return false }
+    if k == 0 || pop == 0 || !m68k_relocated_pc(stub, run[0].addr, pop) { return false }
+    let restored = false
+    let branched = false
+    let called = false
+    let pointers: u8 = 0
+    for j in 1..k {
+        let i = run[j]
+        if i.flow() == .Call {
+            if !(i.target() is .Some(to) && m68k_established(w, to)) { return false }
+            pointers = 0
+            called = true
+        } else if i.flow() == .Branch && i.addr < join && i.target() == .Some(join) {
+            branched = true
+        } else if i.addr >= join && !restored && M68kPrologue.Multiple(mask).restored(i) {
+            restored = true
+        } else if !m68k_helper_step(i, mut pointers) { return false }
+    }
+    called && branched && restored
+}
+
+/// Every run starts after a non-fallthrough instruction. Local calls must
+/// name such starts, whereas jumps may only share an existing cleanup suffix.
+priv fn m68k_helper_gap(im: raw.Image, w: M68kWalk, start: u64, end: u64) -> Option<Vec<u64>> {
+    if end - start > 256 { return .None }
+    let bytes = im.bytes_at(start)?[..end - start]
+    let ops: Vec<m68k.Insn> = []
+    let starts: Vec<u64> = []
+    let cuts: Vec<u64> = [0]
+    let at = start
+    while at < end {
+        if cuts[cuts.len() - 1] == ops.len() { starts.push(at) }
+        let i = m68k.decode(bytes, at - start, at)?
+        for k in 0..i.len / 2 {
+            let word = at + 2 * k
+            if w.data.contains(word) || w.extensions.contains(word) || w.entries.contains(word) || w.incoming.contains(word) { return .None }
+        }
+        ops.push(i)
+        if i.flow() is .Return | .Jump { cuts.push(ops.len()) }
+        at += i.len
+    }
+    if !w.entries.contains(end) {
+        if starts.len() != 2 || cuts.len() != 2 || !w.incoming.contains(end) { return .None }
+        while ops.len() < 128 && !w.entries.contains(at) {
+            let i = m68k_read(im, w, at)?
+            ops.push(i)
+            if i.op == .Rts {
+                let run = ops.view_of()
+                if !m68k_joined_helper(w, run[..cuts[1]], run[cuts[1]..], end) { return .None }
+                return .Some(move starts)
+            }
+            if !w.steps.get_cloned(at)?.falls { return .None }
+            at += i.len
+        }
+        return .None
+    }
+    if cuts.len() != starts.len() + 1 { return .None }
+    let called: Set<u64> = Set.new()
+    if !m68k_established(w, end) { return .None }
+    for i in ops {
+        if i.flow() != .Call { continue }
+        let to = i.target()?
+        if m68k_established(w, to) { continue }
+        if starts.contains(to) { called.insert(to) }
+        else { return .None }
+    }
+    let tails: Set<u64> = Set.new()
+    for r in 0..starts.len() {
+        let run = ops.view_of()[cuts[r]..cuts[r + 1]]
+        let last = run[run.len() - 1]
+        let local = called.contains(run[0].addr)
+        let body = run.len() - 1
+        let shared = false
+        if last.flow() == .Jump && last.target() is .Some(to) {
+            if to >= start && to < end {
+                if to <= last.addr { return .None }
+                tails.insert(to)
+            } else if !m68k_shared_cleanup(im, w, to) { return .None }
+            shared = true
+        } else {
+            let (k, pop) = m68k_cleanup(run)?
+            if (pop == 0) != local { return .None }
+            if !local {
+                if k == 0 { return .None }
+                let store = run[k - 1]
+                if !(store.op is .Move | .Movem) || store.size != 4 || !m68k_data_regs(store.first) { return .None }
+                if last.op == .Rts {
+                    if m68k_arg_slot(store.second) != .Some(pop + 4) { return .None }
+                } else if !(store.second is .Indirect(_)) { return .None }
+            }
+            body = k
+        }
+        if body == 0 || !(m68k_arg_slot(run[0].first).is_some() || run[0].flow() == .Call || run[0].op == .Tst) { return .None }
+        let anchored = false
+        let output: u8 = 0
+        let pointers: u8 = 0
+        for j in 0..body {
+            let i = run[j]
+            if i.flow() == .Call {
+                let to = i.target()?
+                // Local jumps can join only after a call, before the result
+                // store in a later veneer. Never turn that suffix into an entry.
+                if !local && !shared { let _ = tails.remove(i.addr + i.len) }
+                if called.contains(to) {
+                    if local { return .None }
+                    // A local helper can supply the output pointer immediately
+                    // before its RTS. This is not proof it survives another call.
+                    for n in 0..starts.len() {
+                        if starts[n] != to || cuts[n + 1] - cuts[n] < 2 { continue }
+                        let load = ops[cuts[n + 1] - 2]
+                        if load.op == .Movea && load.second is .Address(reg) { output = 1u8 << reg }
+                    }
+                } else { anchored = true }
+                pointers = 0
+            } else if i.flow() == .Branch && local && last.op == .Rts {
+                let to = i.target()?
+                if to != last.addr && !m68k_established(w, to) { return .None }
+            } else if j + 1 == body && !local && !shared && i.second is .Indirect(n) && n != 7 {
+                if (pointers | output) & (1u8 << n) == 0 { return .None }
+            } else if !m68k_helper_step(i, mut pointers) { return .None }
+        }
+        if !local && !anchored || local && shared { return .None }
+    }
+    if !tails.is_empty() { return .None }
+    .Some(move starts)
+}
+
+priv fn m68k_more_entries(im: raw.Image, mut w: M68kWalk) -> bool {
+    let found: Set<u64> = Set.new()
+    for site in w.indirect {
+        if !m68k_tail_dispatch(im, w, site) { continue }
+        let .Some(targets) = w.candidates.get_view(site) else { continue }
+        for to in targets {
+            if w.entries.contains(to) || m68k_fall_into(w, to).is_some() { continue }
+            if w.incoming.get_view(to) is .Some(edges) && edges.any({ from => from != site }) { continue }
+            if m68k_routine(im, w, to, 0x1_0000_0000, true).is_some() {
+                found.insert(to)
+                w.dispatch_entries.insert(to)
+            }
+        }
+    }
+    let sites = w.steps.keys()
+    sites.sort()
+    for k in 0..sites.len() {
+        let pc = sites[k]
+        let .Some(i) = m68k_read(im, w, pc) else { continue }
+        if i.address_constant() is .Some((reg, value)) {
+            let to = value.to_u64()
+            if !found.contains(to) && !w.steps.contains(to) && m68k_routine(im, w, to, 0x1_0000_0000, false).is_some() &&
+                m68k_used_for_call(w, pc + i.len, reg) { found.insert(to) }
+        }
+        // Fill only an entire gap between a known return and a known entry, in the
+        // same mapping. Never skip filler or accept an isolated prologue in data.
+        if i.op != .Rts || k + 1 >= sites.len() { continue }
+        let end = sites[k + 1]
+        let at = pc + i.len
+        if end <= at || !(im.bytes_at(pc) is .Some(rest) && end - pc < rest.len()) { continue }
+        let gap: Vec<u64> = []
+        while w.entries.contains(end) && at < end && gap.len() < 64 {
+            let .Some(after) = m68k_routine(im, w, at, end, false) else { break }
+            gap.push(at)
+            at = after
+        }
+        if at == end { for addr in gap { found.insert(addr) } }
+        else if m68k_helper_gap(im, w, pc + i.len, end) is .Some(helpers) {
+            for addr in helpers { found.insert(addr) }
+        }
+    }
+    let entries = found.items()
+    entries.sort()
+    for addr in entries { w.entries.insert(addr) }
+    !entries.is_empty()
+}

@@ -1,0 +1,186 @@
+/// A5 can be a continuation PC during startup and a data pointer later. Keep
+/// facts at the instruction using the register, not one base for the image.
+namespace cfg
+
+pub struct M68kA5 {
+    /// Proven values on entry to each instruction, independent of --a5.
+    pub known: Map<u64, u64> = Map.new()
+    /// Immediate MOVEA and constant LEA assignments, indexed by the load PC.
+    pub loads: Map<u64, u64> = Map.new()
+    priv profile: Option<u64> = .None
+    priv assumed: Set<u64> = Set.new()
+}
+
+pub fn M68kA5.base(f: M68kA5, pc: u64) -> Option<u64> {
+    if f.assumed.contains(pc) { return f.profile }
+    f.known.get_cloned(pc)
+}
+
+priv const M68K_A5_BIT: u8 = 0x20
+
+/// An unbound input admits the explicit contract at a use. A conflicting
+/// definition or a local overwrite does not. Neither is ever a strict value.
+@derive(Copy, Eq)
+priv enum M68kA5Value { Unseen, Exact(u32), Input, Conflict }
+
+priv fn m68k_a5_meet(a: M68kA5Value, b: M68kA5Value, profile: Option<u64>) -> M68kA5Value {
+    if a == b || b == .Unseen { return a }
+    if a == .Unseen { return b }
+    match (a, b) {
+        (.Exact(n), .Input) | (.Input, .Exact(n)) if profile == .Some(n.to_u64()) => .Input
+        _ => .Conflict
+    }
+}
+
+priv fn M68kA5Value.adjust(v: M68kA5Value, by: u32) -> M68kA5Value {
+    if by == 0 { return v }
+    if v is .Exact(n) { return .Exact(n.wrapping_add(by)) }
+    .Conflict
+}
+
+priv struct M68kA5Trace {
+    facts: M68kA5
+    /// Indexed by the immutable walk's instruction map.
+    values: Vec<M68kA5Value>
+    pending: Vec<u64> = []
+    writes: Set<u64> = Set.new()
+}
+
+/// Only an overwrite on a path back to a return contradicts a contract
+/// about the caller's continuation. A jump into a reset loop can reach all
+/// the startup writes, but none of them flows back to this call. This is a
+/// veto on an explicit assumption, never a proof that an opaque call returns
+/// or preserves A5. Calls themselves have separate callee and fallthrough edges.
+priv fn M68kA5Trace.vetoes(mut t: M68kA5Trace, im: raw.Image, w: M68kWalk, saves: M68kSaves) {
+    let returning: Set<u64> = Set.new()
+    for k in 0..w.steps.len() {
+        let step = w.steps.values_view()[k]
+        if step.falls || step.jump.is_some() || step.bad { continue }
+        let pc = w.steps.keys_view()[k]
+        if m68k_read(im, w, pc) is .Some(i) && i.flow() == .Return { returning.insert(pc) }
+    }
+    for effect in saves.effects.values_view() {
+        for pc in effect.pc_returns.items_view() { returning.insert(pc) }
+    }
+    let next: u64 = 0
+    while next < returning.len() {
+        let pc = returning.items_view()[next]
+        next += 1
+        if w.steps.get_cloned(pc) is .Some(s) && !s.call && s.kills & M68K_A5_BIT != 0 { t.writes.insert(pc) }
+        if m68k_fall_into(w, pc) is .Some(prev) { returning.insert(prev) }
+        if w.incoming.get_view(pc) is .Some(edges) { for prev in edges { returning.insert(prev) } }
+    }
+    let k: u64 = 0
+    while k < t.writes.len() {
+        let pc = t.writes.items_view()[k]
+        k += 1
+        if m68k_fall_into(w, pc) is .Some(prev) { t.writes.insert(prev) }
+        if w.incoming.get_view(pc) is .Some(edges) { for prev in edges { t.writes.insert(prev) } }
+        if (saves.kept.get_cloned(pc) ?? 0) & M68K_A5_BIT != 0 { continue }
+        if w.callers.get_view(pc) is .Some(calls) {
+            for at in calls {
+                if returning.contains(at) && (w.site_kept.get_cloned(at) ?? 0) & M68K_A5_BIT == 0 { t.writes.insert(at) }
+            }
+        }
+    }
+}
+
+priv fn M68kA5Trace.returned(t: M68kA5Trace, w: M68kWalk, saves: M68kSaves, pc: u64, to: u64, before: M68kA5Value) -> M68kA5Value {
+    let kept = (saves.kept.get_cloned(to) ?? 0) | (w.site_kept.get_cloned(pc) ?? 0)
+    if kept & M68K_A5_BIT != 0 { return before }
+    if saves.effects.get_view(to) is .Some(effect) {
+        let v = effect.regs[13]
+        if v.hint { return .Conflict }
+        if v.origin == .Number { return .Exact(v.delta.to_u32()) }
+        if v.origin == .Input(13) { return before.adjust(v.delta.to_u32()) }
+        return .Conflict
+    }
+    if t.writes.contains(to) { return .Conflict }
+    m68k_a5_meet(before, .Input, t.facts.profile)
+}
+
+priv fn M68kA5Trace.assignment(mut t: M68kA5Trace, im: raw.Image, w: M68kWalk, saves: M68kSaves, pc: u64, before: M68kA5Value) -> M68kA5Value {
+    let .Some(i) = m68k_read(im, w, pc) else { return .Conflict }
+    if i.address_constant() is .Some((reg, n)) && reg == 5 {
+        t.facts.loads.insert(pc, n.to_u64())
+        return .Exact(n)
+    }
+    if m68k_prior_address(i, M68K_A5_BIT, 0) is .Some((bit, by)) && bit == M68K_A5_BIT { return before.adjust(by) }
+    // Replay a bounded straight-line prefix for copies from another register,
+    // fixed ROM reads and stack reloads. Never substitute an assumed input.
+    if m68k_replay(im, w, saves, pc, M68K_A5_BIT) is .Some((_, v)) && v.origin == .Number { return .Exact(v.delta.to_u32()) }
+    .Conflict
+}
+
+/// Each site can only move down the chain unseen -> exact -> input -> conflict.
+priv fn M68kA5Trace.visit(mut t: M68kA5Trace, w: M68kWalk, pc: u64, value: M68kA5Value) {
+    let .Some(k) = w.steps.index_of_opt(pc) else { return }
+    let old = t.values[k]
+    let merged = m68k_a5_meet(old, value, t.facts.profile)
+    if merged == old { return }
+    t.values[k] = merged
+    t.pending.push(k)
+}
+
+priv fn M68kA5Trace.walk(mut t: M68kA5Trace, im: raw.Image, w: M68kWalk, saves: M68kSaves) {
+    while t.pending.try_pop() is .Some(k) {
+        let pc = w.steps.keys_view()[k]
+        let step = w.steps.values_view()[k]
+        if step.bad { continue }
+        let before = t.values[k]
+        let after = before
+        if step.jump is .Some(to) { t.visit(w, to, before) }
+        else if !step.call && step.kills & M68K_A5_BIT != 0 { after = t.assignment(im, w, saves, pc, before) }
+        else if step.call || !step.falls {
+            // A call transfers the original register to its target. Only the
+            // fallthrough sees the return effect. An incomplete edge cannot
+            // establish a constant either at a candidate or on return.
+            let opaque = m68k_a5_meet(before, .Input, im.a5)
+            if w.candidates.get_view(pc) is .Some(targets) {
+                let complete = w.complete.contains(pc)
+                after = if complete { .Unseen } else { opaque }
+                for to in targets {
+                    t.visit(w, to, if complete { before } else { opaque })
+                    if step.call { after = m68k_a5_meet(after, t.returned(w, saves, pc, to, before), im.a5) }
+                }
+            } else if step.call {
+                after = opaque
+                if m68k_read(im, w, pc) is .Some(i) && i.target() is .Some(to) {
+                    t.visit(w, to, before)
+                    after = t.returned(w, saves, pc, to, before)
+                }
+            }
+        }
+        if step.falls { t.visit(w, pc + step.size, after) }
+    }
+}
+
+priv fn m68k_a5(im: raw.Image, w: M68kWalk, saves: M68kSaves) -> M68kA5 {
+    let t = M68kA5Trace { facts: M68kA5 { profile: im.a5 }, values: Vec.filled(w.steps.len(), M68kA5Value.Unseen) }
+    if im.a5.is_some() { t.vetoes(im, w, saves) }
+    for entry in im.entries { t.visit(w, entry, .Input) }
+    // A recovered island can have callees of its own. Start at the island's
+    // head, not at every called entry downstream of a constant assignment.
+    for entry in w.entries.items_view() {
+        if !w.callers.contains(entry) && !w.incoming.contains(entry) && m68k_fall_into(w, entry).is_none() {
+            t.visit(w, entry, .Input)
+        }
+    }
+    t.walk(im, w, saves)
+    // Disconnected cycles may have no head. Their edges can still invalidate
+    // a fact at an already visited join.
+    for entry in w.entries.items_view() {
+        if w.steps.index_of_opt(entry) is .Some(k) && t.values[k] == .Unseen { t.visit(w, entry, .Input) }
+    }
+    t.walk(im, w, saves)
+    for k in 0..w.steps.len() {
+        if w.steps.values_view()[k].bad { continue }
+        let pc = w.steps.keys_view()[k]
+        match t.values[k] {
+            .Exact(n) => t.facts.known.insert(pc, n.to_u64())
+            .Input if im.a5.is_some() => { let _ = t.facts.assumed.insert(pc) }
+            _ => ()
+        }
+    }
+    move t.facts
+}

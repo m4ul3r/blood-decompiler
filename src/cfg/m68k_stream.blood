@@ -1,0 +1,326 @@
+/// Track nonzero bytes above a sentinel, including the two-byte stride
+/// of a byte push on A7. A proved quotient bound can limit the depth and
+/// output span; whether those two spans can alias is a separate question.
+namespace cfg
+
+/// An unsigned interval plus 0..upper extra high words. Keeping the words
+/// separate across DIVU and SWAP lets byte arithmetic touch just the remainder.
+@derive(Copy, Eq)
+priv struct M68kDigit {
+    low: i64 = 0
+    high: i64 = 0xffff_ffff
+    upper: i64 = 0
+}
+
+priv fn M68kDigit.maximum(d: M68kDigit) -> i64 { d.high + (d.upper << 16) }
+
+priv fn m68k_digit(op: m68k.Operand, regs: [M68kDigit; 8]) -> Option<M68kDigit> {
+    match op {
+        .Data(n) => .Some(regs[n])
+        .Imm(k) => .Some(M68kDigit { low: k, high: k })
+        _ => .None
+    }
+}
+
+priv struct M68kStream {
+    kept: u16 = 0x7fff
+    saved: u16 = 0
+    output: u8 = 7
+    argument_at: i32 = 0
+    prefix_bytes: u64 = 0
+    largest: i64 = 0
+    drain: Option<u64> = .None
+    peak: u64 = 0
+    output_bytes: u64 = 0
+    unbounded: bool = false
+    states: Map<(u64, u64, u64), [M68kDigit; 8]> = Map.new()
+    pending: Vec<(u64, u64, u64)> = []
+}
+
+/// Also check each implicit edge: an adjacent mapped bank is not a fallthrough.
+priv fn m68k_stream_next(im: raw.Image, w: M68kWalk, mut pc: u64) -> Option<m68k.Insn> {
+    let step = w.steps.get_cloned(pc)?
+    let i = m68k_read(im, w, pc)?
+    if step.size != i.len || i.addr != pc { return .None }
+    if i.op is .Bra | .Bcc(_) | .Dbcc(_) && (step.jump.is_none() || step.jump != i.target()) { return .None }
+    if i.op != .Bra && i.op != .Rts && !step.falls { return .None }
+    pc += i.len
+    .Some(i)
+}
+
+priv fn m68k_stream_mask(op: m68k.Operand) -> Option<u16> {
+    if op is .List(bits) { return .Some(bits) }
+    .Some(1u16 << m68k_proof_reg(op)?.to_u16())
+}
+
+/// Only whole arguments above the entry PC, never a local or part of a spill.
+priv fn M68kStream.argument(s: M68kStream, op: m68k.Operand) -> bool {
+    let .Disp { base: .Address(7), offset } = op else { return false }
+    offset & 3 == 0 && offset.to_i32() >= 4 + 4 * s.saved.popcount().to_i32()
+}
+
+priv fn M68kStream.prefix(mut s: M68kStream, im: raw.Image, w: M68kWalk, entry: u64) -> Option<u64> {
+    let pc = entry
+    for _ in 0..MOST_M68K_TRACE {
+        let i = m68k_stream_next(im, w, mut pc)?
+        if i.op == .Move && i.size == 1 && i.first == .Imm(0) && i.second == .Predec(7) && s.output != 7 { return .Some(pc) }
+        if i.op == .Bcc(10) {
+            // BPL skips NEG.L Dn; MOVE.B #'-',(An)+. Both arms enter the
+            // same frame, with an unknown output pointer and magnitude.
+            let neg = m68k_stream_next(im, w, mut pc)?
+            let sign = m68k_stream_next(im, w, mut pc)?
+            let .Data(n) = neg.first else { return .None }
+            if neg.op != .Neg || neg.size != 4 || sign.op != .Move || sign.size != 1 || !(sign.first is .Imm(_)) ||
+                s.output == 7 || sign.second != .Postinc(s.output) || i.target() != .Some(pc) { return .None }
+            s.kept &= ~(1u16 << n.to_u16())
+            s.prefix_bytes += 1
+            continue
+        }
+        if i.size != 4 { return .None }
+        if i.op is .Move | .Movem && i.second == .Predec(7) {
+            let bits = m68k_stream_mask(i.first)?
+            if s.saved != 0 || bits == 0 || bits & s.kept != bits { return .None }
+            s.saved = bits
+        } else {
+            if !(i.op is .Move | .Movea) || !s.argument(i.first) || i.second == .Address(7) { return .None }
+            if i.second is .Address(n) {
+                if s.output != 7 { return .None }
+                let .Disp { offset, .. } = i.first else { return .None }
+                s.output = n
+                s.argument_at = offset.to_i32() - 4 * s.saved.popcount().to_i32()
+            }
+            s.kept &= ~m68k_stream_mask(i.second)?
+        }
+    }
+    .None
+}
+
+/// A digit gives another opportunity to divide a smaller value. Do not
+/// merge its quotient with the original dividend. Beyond the partition
+/// budget we retain the sentinel proof, but never publish a saturated size.
+priv fn M68kStream.visit(mut s: M68kStream, pc: u64, pushed: u64, emitted: u64, regs: [M68kDigit; 8]) {
+    if pushed > 64 || emitted > 64 { s.unbounded = true }
+    s.peak = std.num.max(s.peak, pushed)
+    s.output_bytes = std.num.max(s.output_bytes, pushed + emitted)
+    let key = (pc, std.num.min(pushed, 64), std.num.min(emitted, 64))
+    if s.states.index_of_opt(key) is .Some(k) {
+        let states = s.states.values_view_mut()
+        let changed = false
+        for n in 0..8 {
+            let a = states[k][n]
+            let b = regs[n]
+            let joined = M68kDigit { low: std.num.min(a.low, b.low), high: std.num.max(a.high, b.high), upper: std.num.max(a.upper, b.upper) }
+            if joined != a { states[k][n] = joined; changed = true }
+        }
+        if !changed { return }
+    } else { s.states.insert(key, regs) }
+    s.pending.push(key)
+}
+
+/// LSL.L #1,Dv; ROXL.L #1,Dr; CMP.B radix,Dr; BCS next;
+/// SUB.B radix,Dr; ADDQ.B #1,Dv; next: DBF Dc,loop.
+/// For each fixed radix b, 0 <= r < b implies 2*r+X < 2*b <= 256.
+/// Both paths restore r < b. The counter and shifted input need no bounds.
+priv fn M68kStream.divide(mut s: M68kStream, im: raw.Image, w: M68kWalk, shift: m68k.Insn,
+                         mut pc: u64, mut regs: [M68kDigit; 8]) -> Option<()> {
+    let rotate = m68k_stream_next(im, w, mut pc)?
+    let cmp = m68k_stream_next(im, w, mut pc)?
+    let skip = m68k_stream_next(im, w, mut pc)?
+    let sub = m68k_stream_next(im, w, mut pc)?
+    let add = m68k_stream_next(im, w, mut pc)?
+    let back = m68k_stream_next(im, w, mut pc)?
+    let .Data(v) = shift.second else { return .None }
+    let .Data(r) = rotate.second else { return .None }
+    let .Data(c) = back.first else { return .None }
+    if v == r || v == c || r == c || cmp.first == shift.second || cmp.first == rotate.second || cmp.first == back.first { return .None }
+    if shift.size != 4 || shift.first != .Imm(1) || rotate.op != .Roxl || rotate.size != 4 || rotate.first != .Imm(1) ||
+        !(cmp.op is .Cmp | .Cmpi) || cmp.size != 1 || cmp.second != rotate.second || skip.op != .Bcc(5) || skip.target() != .Some(back.addr) ||
+        !(sub.op is .Sub | .Subi) || sub.size != 1 || sub.first != cmp.first || sub.second != rotate.second ||
+        add.op != .Addq || add.size != 1 || add.first != .Imm(1) || add.second != shift.second ||
+        back.op != .Dbcc(1) || back.target() != .Some(shift.addr) { return .None }
+    let radix = m68k_digit(cmp.first, regs)?
+    if regs[r].maximum() >= radix.low || radix.maximum() > 128 { return .None }
+    // Exactly 32 rounds with a zero remainder consume the entire dividend.
+    // LSL clears bit zero, so adding the quotient bit cannot carry out of
+    // the low byte. A shorter loop still bounds the remainder, not the quotient.
+    let full = regs[r].maximum() == 0 && regs[c].low == 31 && regs[c].maximum() == 31
+    regs[r] = M68kDigit { high: radix.maximum() - 1 }
+    regs[v] = if full { M68kDigit { high: regs[v].maximum() / radix.low } } else { M68kDigit {} }
+    regs[c] = M68kDigit {}
+    s.kept &= ~((1u16 << v.to_u16()) | (1u16 << c.to_u16()) | (1u16 << r.to_u16()))
+    .Some(())
+}
+
+/// The only variable-depth memory accesses allowed before the drain are
+/// pushes. Revisit every join that widens a register, including back edges.
+priv fn M68kStream.body(mut s: M68kStream, im: raw.Image, w: M68kWalk, start: u64) -> Option<u64> {
+    s.visit(start, 1, s.prefix_bytes, [M68kDigit {}; 8])
+    let left = MOST_M68K_PROOF_EDGES
+    while (try s.pending.pop()).ok() is .Some(key) {
+        let (at, pushed, emitted) = key
+        if left == 0 || at < start { return .None }
+        left -= 1
+        let regs = s.states.get_cloned(key)?
+        let pc = at
+        let i = m68k_stream_next(im, w, mut pc)?
+        match i.op {
+            .Bra => { s.visit(i.target()?, pushed, emitted, regs); continue }
+            .Bcc(_) => s.visit(i.target()?, pushed, emitted, regs)
+            .Cmp | .Cmpi if i.size == 4 => {
+                let .Data(n) = i.second else { return .None }
+                let src = m68k_digit(i.first, regs)?
+                let branch = m68k_stream_next(im, w, mut pc)?
+                let .Bcc(cc) = branch.op else { return .None }
+                if cc < 2 || cc > 5 { return .None }
+                // CS/CC separate < from >=, HI/LS separate <= from >.
+                let by: i64 = if cc <= 3 { 1 } else { 0 }
+                let lower = if cc & 1 != 0 { branch.target()? } else { pc }
+                let higher = if cc & 1 != 0 { pc } else { branch.target()? }
+                let old = regs[n]
+                regs[n] = M68kDigit { low: old.low, high: std.num.min(old.maximum(), src.maximum() + by - 1) }
+                if regs[n].low <= regs[n].high { s.visit(lower, pushed, emitted, regs) }
+                regs[n] = M68kDigit { low: std.num.max(old.low, src.low + by), high: old.maximum() }
+                if regs[n].low <= regs[n].high { s.visit(higher, pushed, emitted, regs) }
+                continue
+            }
+            .Lsl => s.divide(im, w, i, mut pc, mut regs)?
+            .Move if i.size == 1 => {
+                if i.first == .Postinc(7) {
+                    if s.drain.is_some() && s.drain != .Some(at) { return .None }
+                    s.drain = .Some(at)
+                    continue
+                }
+                let d = m68k_digit(i.first, regs)?
+                if i.second == .Predec(7) {
+                    if d.low <= 0 || d.high > 255 { return .None }
+                    s.largest = std.num.max(s.largest, d.high)
+                    pushed += 1
+                } else if i.second == .Postinc(s.output) { emitted += 1 }
+                else { return .None }
+            }
+            .Swap => {
+                let .Data(n) = i.first else { return .None }
+                let d = regs[n]
+                if d.high > 0xffff { return .None }
+                regs[n] = M68kDigit { high: d.upper, upper: d.high }
+                s.kept &= ~(1u16 << n.to_u16())
+            }
+            .Divu | .Moveq | .Addi | .Andi => {
+                let .Data(n) = i.second else { return .None }
+                let d = regs[n]
+                let src = m68k_digit(i.first, regs)?
+                regs[n] = match i.op {
+                    .Moveq if src.low >= 0 => src
+                    // The quotient must fit: on overflow DIVU does not produce a remainder.
+                    .Divu if src.low > 0 && src.maximum() <= 0xffff && d.maximum() <= 0xffff =>
+                        M68kDigit { high: d.maximum() / src.low, upper: src.maximum() - 1 }
+                    .Addi if i.size == 1 && d.high + src.high <= 255 =>
+                        M68kDigit { low: d.low + src.low, high: d.high + src.high, upper: d.upper }
+                    .Andi if i.size == 1 && src.high == 0 && d.high <= 255 => M68kDigit { high: 0, upper: d.upper }
+                    _ => return .None
+                }
+                s.kept &= ~(1u16 << n.to_u16())
+            }
+            _ => return .None
+        }
+        s.visit(pc, pushed, emitted, regs)
+    }
+    s.drain
+}
+
+/// MOVE.B (SP)+,(An)+; BNE back, or a Dn temporary and an unsigned
+/// correction for letters. Zero skips the correction; no digit may wrap.
+priv fn M68kStream.finish(mut s: M68kStream, im: raw.Image, w: M68kWalk, drain: u64) -> Option<()> {
+    let pc = drain
+    let pop = m68k_stream_next(im, w, mut pc)?
+    if pop.second is .Data(n) {
+        let cmp = m68k_stream_next(im, w, mut pc)?
+        let skip = m68k_stream_next(im, w, mut pc)?
+        let add = m68k_stream_next(im, w, mut pc)?
+        let store = m68k_stream_next(im, w, mut pc)?
+        let .Imm(k) = add.first else { return .None }
+        if cmp.op != .Cmpi || cmp.size != 1 || cmp.second != pop.second || skip.op != .Bcc(3) || skip.target() != .Some(store.addr) ||
+            add.op != .Addq || add.size != 1 || add.second != pop.second || s.largest + k > 255 ||
+            store.op != .Move || store.size != 1 || store.first != pop.second || store.second != .Postinc(s.output) { return .None }
+        s.kept &= ~(1u16 << n.to_u16())
+    } else if pop.second != .Postinc(s.output) { return .None }
+    let back = m68k_stream_next(im, w, mut pc)?
+    if back.op != .Bcc(6) || back.target() != .Some(drain) { return .None }
+    // Exactly one +2 for each -2 including the sentinel. The remaining
+    // frame contains only the fixed longword saves and entry PC.
+    for _ in 0..MOST_M68K_TRACE {
+        let i = m68k_stream_next(im, w, mut pc)?
+        if i.op == .Rts && s.saved == 0 { return .Some(()) }
+        if i.size != 4 { return .None }
+        if i.op is .Move | .Movea | .Movem && i.first == .Postinc(7) {
+            if s.saved == 0 || m68k_stream_mask(i.second)? != s.saved { return .None }
+            s.kept |= s.saved
+            s.saved = 0
+            continue
+        }
+        let .Data(n) = i.second else { return .None }
+        match i.op {
+            .Move if i.first == .Address(s.output) => ()
+            .Subq => ()
+            .Sub if s.argument(i.first) => ()
+            _ => return .None
+        }
+        s.kept &= ~(1u16 << n.to_u16())
+    }
+    .None
+}
+
+/// Guard only: requires adequate intact stack storage, including all live
+/// stream bytes, spills and return PCs, disjoint from the output stores.
+priv fn m68k_stream(im: raw.Image, w: M68kWalk, entry: u64) -> Option<M68kEffect> {
+    let s = M68kStream {}
+    let start = s.prefix(im, w, entry)?
+    let drain = s.body(im, w, start)?
+    let save_bytes = 4 * s.saved.popcount().to_i32()
+    s.finish(im, w, drain)?
+    let result = M68kEffect { pop: 0, unknown: s.unbounded, variable_depth: s.unbounded, stream: true, private_slots: true }
+    if !s.unbounded {
+        let width = s.output_bytes.to_i32()
+        result.lowest_sp = -save_bytes - 2 * s.peak.to_i32()
+        result.writes.push(M68kWrite { address: M68kValue { origin: .Argument(s.argument_at) }, width })
+        result.stream_output = .Some((s.argument_at, width))
+    }
+    for n in 0..15u8 {
+        if s.kept & (1u16 << n.to_u16()) != 0 { result.regs[n].origin = .Input(n) }
+    }
+    result.regs[15].origin = .Input(15)
+    .Some(move result)
+}
+
+/// A stronger relation than just the peak stream depth: after draining
+/// the zero byte the routine returns the complete cursor difference less
+/// one. The caller still has to separate the output from the argument
+/// reread here and from every byte of the live stack.
+@derive(Copy)
+priv struct M68kDigitReturn { argument: i32, width: i32, depth: i32, kept: u16 }
+
+priv fn m68k_digit_return(im: raw.Image, w: M68kWalk, entry: u64) -> Option<M68kDigitReturn> {
+    let s = M68kStream {}
+    let start = s.prefix(im, w, entry)?
+    let drain = s.body(im, w, start)?
+    if s.unbounded || s.saved & 1 != 0 || s.output_bytes == 0 { return .None }
+    let saved = 4 * s.saved.popcount().to_i32()
+    let pc = drain
+    let pop = m68k_stream_next(im, w, mut pc)?
+    if pop.second != .Postinc(s.output) { return .None }
+    let _ = m68k_stream_next(im, w, mut pc)?
+    let cursor = m68k_copy_long(im, w, mut pc, .Move)?
+    let less = m68k_copy_long(im, w, mut pc, .Subq)?
+    let diff = m68k_copy_long(im, w, mut pc, .Sub)?
+    if cursor.first != .Address(s.output) || cursor.second != .Data(0) || less.first != .Imm(1) ||
+        less.second != .Data(0) || diff.second != .Data(0) ||
+        diff.first != m68k_copy_sp((s.argument_at + saved).to_i16()) { return .None }
+    if saved != 0 {
+        let restore = m68k_stream_next(im, w, mut pc)?
+        if restore.first != .Postinc(7) { return .None }
+    }
+    if m68k_stream_next(im, w, mut pc)?.op != .Rts { return .None }
+    s.finish(im, w, drain)?
+    .Some(M68kDigitReturn { argument: s.argument_at, width: s.output_bytes.to_i32(),
+        depth: saved + 2 * s.peak.to_i32(), kept: s.kept })
+}

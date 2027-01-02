@@ -1,0 +1,142 @@
+/// Local A7 displacement along the discovered control-flow edges, not a bound on
+/// a whole call chain. The incoming PC is outside the frame; each outgoing PC is in it.
+namespace cfg
+
+pub struct M68kDepth {
+    pub depth: u64 = 0
+    pub peak_at: u64
+    /// A nonempty list makes `depth` a partial observation, not an upper bound.
+    pub blocked: Vec<u64> = []
+}
+
+priv fn M68kDepth.observe(mut d: M68kDepth, pc: u64, sp: i32) {
+    if sp < 0 && (-sp).to_u64() > d.depth {
+        d.depth = (-sp).to_u64()
+        d.peak_at = pc
+    }
+}
+
+/// A return summary describes net cleanup and registers, not which saved
+/// longwords survived. Never infer a zero pop from a register-only proof.
+priv fn m68k_depth_call(mut f: M68kFrame, mut effect: M68kEffect, code: M68kCode, pc: u64, to: u64) -> bool {
+    let (kept, cleanup) = code.call_effects(pc, to)
+    let .Some(pop) = cleanup else { return false }
+    let callee = M68kEffect { pop: pop.to_i32(), unknown: true }
+    for n in 0..15u16 {
+        if kept & (1u16 << n) != 0 { callee.regs[n].origin = .Input(n.to_u8()) }
+    }
+    m68k_apply_call(mut f, mut effect, callee)
+}
+
+priv struct M68kDepthWalk {
+    entry: u64
+    result: M68kDepth
+    work: M68kProof = M68kProof { left: MOST_M68K_PROOF_EDGES }
+    active: Map<u64, i32> = Map.new()
+}
+
+/// A different SP on another arm of a diamond is fine (UNLK can join
+/// them). On the current DFS path it closes a changing-depth cycle. Stop
+/// at the edge rather than reporting a peak chosen by an unrolling limit.
+priv fn M68kDepthWalk.edge(mut w: M68kDepthWalk, code: M68kCode, from: u64, to: u64, f: M68kFrame) {
+    if code.size(to) == 0 || w.active.get_cloned(to) is .Some(sp) && sp != f.regs[15].delta ||
+        !m68k_visit(mut w.work, to, f) {
+        w.result.blocked.push(from)
+    }
+}
+
+priv fn M68kDepthWalk.run(mut w: M68kDepthWalk, im: raw.Image, code: M68kCode, key: (u64, i32)) {
+    let (start, _) = key
+    let .Some(f) = w.work.frames.get_cloned(key) else { assert false; return }
+    let .Some(bytes) = im.bytes_at(start) else { w.result.blocked.push(start); return }
+    let effect = M68kEffect {}
+    let pc = start
+    loop {
+        if w.work.left == 0 { w.result.blocked.push(pc); return }
+        w.work.left -= 1
+        let .Some(site) = code.claims.get_cloned(pc) else { w.result.blocked.push(pc); return }
+        let offset = pc - start
+        let .Some(i) = m68k.decode(bytes[offset..offset + site.size], 0, pc) else { w.result.blocked.push(pc); return }
+        let next = pc + i.len
+        let sp = f.regs[15].delta
+        let flow = i.flow()
+        match flow {
+            .Next => {
+                // Only the frame travels to successors, not an outgoing write summary.
+                effect.writes.clear()
+                effect.fixed.clear()
+                let valid = m68k_apply_insn(mut f, mut effect, i)
+                // Include transient A7 changes, even if a second operand undid one.
+                w.result.observe(pc, effect.lowest_sp)
+                if !valid { w.result.blocked.push(pc); return }
+            }
+            .Call | .Branch | .Jump => {
+                if flow == .Jump && code.pc_returns.contains((w.entry, pc)) { return }
+                if flow == .Call {
+                    w.result.observe(pc, sp - 4)
+                    if !site.falls { w.result.blocked.push(pc); return }
+                } else if i.op is .Dbcc(_) && i.first is .Data(n) { f.regs[n] = M68kValue {} }
+                if i.target() is .Some(to) {
+                    if flow == .Call {
+                        if !m68k_depth_call(mut f, mut effect, code, pc, to) { w.result.blocked.push(pc); return }
+                    } else { w.edge(code, pc, to, f) }
+                } else if (code.complete.contains(pc) || code.profile_resolved(pc)) && code.candidates.get_view(pc) is .Some(targets) && !targets.is_empty() {
+                    for to in targets {
+                        if flow == .Call {
+                            let after = f.clone()
+                            if m68k_depth_call(mut after, mut effect, code, pc, to) { w.edge(code, pc, next, after) }
+                            else { w.result.blocked.push(pc) }
+                        } else { w.edge(code, pc, to, f) }
+                    }
+                    return
+                } else { w.result.blocked.push(pc); return }
+                if flow == .Jump { return }
+            }
+            .Return => {
+                // A normal exception frame sits above this handler's local
+                // storage. Do not extend this to unlisted RTEs or fault frames.
+                if i.op == .Rte && sp == 0 && im.exceptions.get_view(w.entry) is .Some(slots) && slots.all({ v => v > 3 }) { return }
+                // RTS above entry SP needs the original PC copied over arguments.
+                if i.op != .Rts || sp < 0 || sp > 0 && !std.slice.any(f.spills[..f.count], { slot =>
+                    slot.at == sp && slot.value == (M68kValue { origin: .Pc })
+                }) {
+                    w.result.blocked.push(pc)
+                }
+                return
+            }
+            .Trap | .Stop => { w.result.blocked.push(pc); return }
+        }
+        if !site.falls { w.result.blocked.push(pc); return }
+        if code.is_label(next) { w.edge(code, pc, next, f); return }
+        pc = next
+    }
+}
+
+/// Use discover_m68k(im, true) to request return summaries even on direct-only
+/// graphs. Follow jumps across shared tails regardless of listing ownership.
+pub fn m68k_depth(im: raw.Image, code: M68kCode, entry: u64) -> M68kDepth {
+    let w = M68kDepthWalk { entry, result: M68kDepth { peak_at: entry } }
+    let initial = M68kFrame {}
+    for n in 0..16u8 { initial.regs[n].origin = .Input(n) }
+    w.edge(code, entry, entry, initial)
+    // The proof worklist is LIFO. A block stays active until every successor
+    // above its starting worklist height (including frame refinements) is done.
+    let path: Vec<(u64, u64)> = []
+    while (try w.work.pending.pop()).ok() is .Some(key) {
+        let (pc, sp) = key
+        if !w.active.contains(pc) {
+            w.active.insert(pc, sp)
+            path.push((pc, w.work.pending.len()))
+        }
+        w.run(im, code, key)
+        while !path.is_empty() {
+            let (at, height) = path[path.len() - 1]
+            if w.work.pending.len() != height { break }
+            let _ = w.active.remove(at)
+            path.truncate(path.len() - 1)
+        }
+    }
+    w.result.blocked.sort()
+    w.result.blocked.dedup()
+    move w.result
+}

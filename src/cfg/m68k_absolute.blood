@@ -1,0 +1,180 @@
+/// Absolute A7 facts are independent of an analyst's stack contract. Seed an
+/// unshared reset vector or an explicit load. At a join every predecessor must
+/// agree. A later constant load can establish a new origin after a lost fact.
+namespace cfg
+
+priv const M68K_NO_SP: u64 = 0x1_0000_0000
+
+priv fn m68k_sp_assignment(i: m68k.Insn) -> Option<u64> {
+    if i.second != .Address(7) { return .None }
+    if i.op == .Movea && i.first is .Imm(n) {
+        return .Some(if i.size == 2 { n.to_i16().to_u32().to_u64() } else { n.to_u32().to_u64() })
+    }
+    if i.op == .Lea {
+        if i.first is .Absolute { addr, .. } { return .Some(addr.to_u64()) }
+        if i.first is .Disp { base: .Pc(pc), offset } { return .Some(pc.wrapping_add(offset.to_u32()).to_u64()) }
+    }
+    .None
+}
+
+priv fn m68k_adjust_sp(sp: u64, delta: i64) -> u64 {
+    if sp == M68K_NO_SP { return sp }
+    let next = sp.to_i64() + delta
+    if next < 0 || next > 0xffff_ffff || next & 1 != 0 { M68K_NO_SP } else { next.to_u64() }
+}
+
+/// Only the numeric A7 is tracked here. In particular, UNLK cannot be justified
+/// just by finding a LINK earlier in the instruction stream.
+priv fn m68k_absolute_step(i: m68k.Insn, sp: u64) -> u64 {
+    if i.op == .Pea { return m68k_adjust_sp(sp, -4) }
+    if i.op == .Link && i.first != .Address(7) && i.second is .Imm(d) { return m68k_adjust_sp(sp, d - 4) }
+    if i.op is .Unlk | .Link || i.op == .Exg && i.first == .Address(7) { return M68K_NO_SP }
+    if i.second == .Sr {
+        // A successful privileged write begins in supervisor mode. Anything
+        // that could clear S can also select the other stack bank.
+        let .Imm(k) = i.first else { return M68K_NO_SP }
+        let same = match i.op {
+            .Move | .Andi => k & 0x2000 != 0
+            .Ori => true
+            .Eori => k & 0x2000 == 0
+            _ => false
+        }
+        return if same { sp } else { M68K_NO_SP }
+    }
+    if i.second == .Address(7) && i.op != .Cmpa {
+        if i.op == .Lea && i.first is .Disp { base: .Address(7), offset } { return m68k_adjust_sp(sp, offset.to_i64()) }
+        let .Imm(k) = i.first else { return M68K_NO_SP }
+        let by = if i.size == 2 { k.to_i16().to_i64() } else { k.to_i32().to_i64() }
+        return match i.op {
+            .Addq | .Adda => m68k_adjust_sp(sp, by)
+            .Subq | .Suba => m68k_adjust_sp(sp, -by)
+            _ => M68K_NO_SP
+        }
+    }
+    if i.op == .Movem {
+        if i.first is .List(mask) && i.second == .Predec(7) { return m68k_adjust_sp(sp, -i.size.to_i64() * mask.popcount().to_i64()) }
+        if i.second is .List(mask) {
+            if i.first == .Postinc(7) { return m68k_adjust_sp(sp, i.size.to_i64() * mask.popcount().to_i64()) }
+            if mask & 0x8000 != 0 { return M68K_NO_SP }
+        }
+        return sp
+    }
+    let value = sp
+    let stride = if i.size == 1 { 2i64 } else { i.size.to_i64() }
+    for op in [i.first, i.second] {
+        if op == .Predec(7) { value = m68k_adjust_sp(value, -stride) }
+        if op == .Postinc(7) { value = m68k_adjust_sp(value, stride) }
+    }
+    value
+}
+
+priv struct M68kSpTrace {
+    seen: Map<u64, u64> = Map.new()
+    pending: Vec<u64> = []
+}
+
+/// A site changes at most twice: unseen -> a single value -> unknown. This
+/// also bounds recursion, cycles growing a frame and conflicting call depths.
+priv fn M68kSpTrace.visit(mut t: M68kSpTrace, w: M68kWalk, at: u64, sp: u64) {
+    if !w.steps.contains(at) { return }
+    let value = sp
+    if t.seen.get_cloned(at) is .Some(old) {
+        if old == M68K_NO_SP || old == sp { return }
+        value = M68K_NO_SP
+    }
+    t.seen.insert(at, value)
+    t.pending.push(at)
+}
+
+priv fn M68kSpTrace.walk(mut t: M68kSpTrace, im: raw.Image, w: M68kWalk, saves: M68kSaves) {
+    while t.pending.try_pop() is .Some(pc) {
+        let .Some(step) = w.steps.get_cloned(pc) else { continue }
+        if step.bad { continue }
+        let sp = t.seen.get_cloned(pc) ?? M68K_NO_SP
+        let after = sp
+        if step.call {
+            let stacked = m68k_adjust_sp(sp, -4)
+            after = M68K_NO_SP
+            if w.candidates.get_view(pc) is .Some(targets) {
+                let complete = w.complete.contains(pc)
+                for k in 0..targets.len() {
+                    let to = targets[k]
+                    t.visit(w, to, if complete { stacked } else { M68K_NO_SP })
+                    let next = if complete && stacked != M68K_NO_SP && saves.returns.get_cloned(to) is .Some(r) {
+                        m68k_adjust_sp(sp, r.pop.to_i64())
+                    } else { M68K_NO_SP }
+                    if k == 0 { after = next } else if after != next { after = M68K_NO_SP }
+                }
+            } else if m68k_read(im, w, pc) is .Some(i) && i.target() is .Some(to) {
+                t.visit(w, to, stacked)
+                if stacked != M68K_NO_SP && saves.returns.get_cloned(to) is .Some(r) { after = m68k_adjust_sp(sp, r.pop.to_i64()) }
+            }
+        } else if step.jump is .Some(to) { t.visit(w, to, sp) }
+        else if w.candidates.get_view(pc) is .Some(targets) {
+            for to in targets { t.visit(w, to, sp) }
+        } else if w.initializers.get_cloned(pc) is .Some(value) {
+            after = if value & 1 == 0 { value } else { M68K_NO_SP }
+        } else if step.falls && sp != M68K_NO_SP {
+            after = if m68k_read(im, w, pc) is .Some(i) { m68k_absolute_step(i, sp) } else { M68K_NO_SP }
+        }
+        if step.falls { t.visit(w, pc + step.size, after) }
+    }
+}
+
+priv fn m68k_absolute(im: raw.Image, w: M68kWalk, saves: M68kSaves) -> Map<u64, u64> {
+    let known: Map<u64, u64> = Map.new()
+    if w.initializers.is_empty() && !im.reset_only { return known }
+    let t = M68kSpTrace {}
+    for entry in w.entries.items_view() {
+        if im.reset_only && im.reset == .Some(entry) && im.initial_sp is .Some(top) && top != 0 && top & 1 == 0 {
+            t.visit(w, entry, top)
+        } else if im.entries.contains(entry) || !w.callers.contains(entry) { t.visit(w, entry, M68K_NO_SP) }
+    }
+    t.walk(im, w, saves)
+    // An independently discovered component can feed a previously visited
+    // join. Never certify the join by ignoring the disconnected component.
+    for pc in w.steps.keys_view() { if !t.seen.contains(pc) { t.visit(w, pc, M68K_NO_SP) } }
+    t.walk(im, w, saves)
+    t.seen.for_each { pc, value =>
+        if value != M68K_NO_SP && (w.entries.contains(pc) || w.steps.get_cloned(pc) is .Some(s) && s.call) { known.insert(pc, value) }
+    }
+    known
+}
+
+/// A stronger save/restore result belongs to this invocation only. The
+/// callee's footprint is relative to its stacked return PC; include all
+/// nested frames. A supplied --stack interval is deliberately not consulted.
+priv fn m68k_anchored(im: raw.Image, mut w: M68kWalk, saves: M68kSaves) -> bool {
+    if w.initializers.is_empty() && !im.reset_only { return false }
+    let exact = m68k_absolute(im, w, saves)
+    let bases: Option<M68kA5> = .None
+    let changed = false
+    for pc in exact.keys_view() {
+        let .Some(sp) = exact.get_cloned(pc) else { continue }
+        if !(w.steps.get_cloned(pc) is .Some(step) && step.call) { continue }
+        let .Some(to) = m68k_single_callee(im, w, pc) else { continue }
+        let kept = saves.kept.get_cloned(to) ?? 0
+        let restored = saves.restored.get_cloned(to) ?? 0
+        if kept == restored || w.site_kept.contains(pc) { continue }
+        let .Some(e) = saves.effects.get_view(to) else { continue }
+        if e.unknown || e.writes.is_empty() && e.fixed.is_empty() { continue }
+        let .Some(r) = saves.returns.get_cloned(to) else { continue }
+        if sp < 4 + r.depth { continue }
+        let window = raw.StackBounds { low: sp - 4 - r.depth, high: sp }
+        if !window.excludes(e.fixed) { continue }
+        if !e.writes.is_empty() {
+            if !m68k_only_a5(e) { continue }
+            if bases.is_none() { bases = .Some(m68k_a5(im, w, saves)) }
+            let .Some(facts) = bases else { continue }
+            let .Some(base) = facts.known.get_cloned(pc) else { continue }
+            if e.writes.any({ item =>
+                let start = m68k_global_address(base, item.address.delta)
+                !window.misses(start, start + item.width.to_u64())
+            }) { continue }
+        }
+        w.site_kept.insert(pc, restored)
+        changed = true
+    }
+    w.absolute = move exact
+    changed
+}

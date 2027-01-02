@@ -1,0 +1,323 @@
+/// Locations to protect, not evidence of noninterference. A frame summary can
+/// preserve an input entirely in a nested callee; that is not a local save.
+namespace cfg
+
+pub struct M68kSaveSlot {
+    pub reg: u8
+    /// First byte relative to the entry SP pointing at the stacked PC.
+    pub offset: i32
+    pub save: u64
+    pub reloads: Vec<u64> = []
+}
+
+/// A wrapper can leave the register alone but depend on a nested save.
+/// Add entry_offset to the child's slot coordinates, not to the call PC.
+@derive(Copy, Eq)
+pub struct M68kSaveDependency {
+    pub reg: u8
+    pub call: u64
+    pub callee: u64
+    pub entry_offset: i32
+}
+
+/// The decoder already reverses predecrement MOVEM masks. In increasing
+/// memory order every selected Dn precedes every selected An. Sample the
+/// base after saving (predecrement) and before reloading (postincrement).
+@derive(Copy)
+priv struct M68kSlotList { base: i32, bits: u16 }
+
+priv fn M68kSlotList.offset(list: M68kSlotList, reg: u8) -> Option<i32> {
+    let bit = 0x100u16 << reg.to_u16()
+    if list.bits & bit == 0 { return .None }
+    .Some(list.base + 4 * (list.bits & (bit - 1)).popcount().to_i32())
+}
+
+priv fn m68k_slot_list(f: M68kFrame, i: m68k.Insn, save: bool) -> Option<M68kSlotList> {
+    let (op, bits) = match (save, i.op, i.first, i.second) {
+        (true, .Link, .Address(n), _) | (false, .Unlk, .Address(n), _) => (m68k.Operand.Indirect(n), 0x100u16 << n.to_u16())
+        (true, .Pea, .Indirect(n), _) => (m68k.Operand.Indirect(7), 0x100u16 << n.to_u16())
+        (true, .Move, .Address(n), dst) | (false, .Movea, dst, .Address(n)) if i.size == 4 => (dst, 0x100u16 << n.to_u16())
+        (true, .Movem, .List(mask), ea) | (false, .Movem, ea, .List(mask)) if i.size == 4 => (ea, mask)
+        _ => return .None
+    }
+    let (base, disp) = match op {
+        .Predec(7) if save => (7u8, 0i32)
+        .Postinc(7) if !save => (7u8, 0i32)
+        .Indirect(n) => (n, 0i32)
+        .Disp { base: .Address(n), offset } => (n, offset.to_i32())
+        _ => return .None
+    }
+    let v = f.regs[8 + base]
+    if v.hint || v.origin != .Input(15) { return .None }
+    .Some(M68kSlotList { base: v.delta + disp, bits })
+}
+
+/// Even an identical value written back by a different instruction is no
+/// longer the original spill. The frame engine also drops partial overlaps,
+/// released slots and stores through known aliases, including nested writes.
+priv fn m68k_slot_live(f: M68kFrame, reg: u8, offset: i32, save: u64) -> bool {
+    for k in 0..f.count {
+        let spill = f.spills[k]
+        if spill.at == offset {
+            return spill.saved_at == save && spill.value == (M68kValue { origin: .Input(8 + reg) })
+        }
+    }
+    false
+}
+
+priv struct M68kSlotPath {
+    frame: M68kFrame = M68kFrame {}
+    restored: u8 = 0
+    reloads: Vec<(u64, u8)> = []
+}
+
+priv struct M68kSlotPass {
+    slots: Vec<M68kSaveSlot> = []
+    pending: Vec<(u64, i32)> = []
+    paths: Map<(u64, i32), M68kSlotPath> = Map.new()
+    effect: M68kEffect = M68kEffect { private_slots: true }
+    left: u64 = MOST_M68K_PROOF_EDGES
+    prefix: u8
+    valid: u8
+    inherited: u8
+    dependencies: Vec<M68kSaveDependency> = []
+    returned: bool = false
+}
+
+/// Intersect what every path restored, union the witnesses. Carry the latter
+/// to exits instead of collecting reloads from dead ends or closed loops.
+priv fn M68kSlotPass.visit(mut p: M68kSlotPass, pc: u64, path: M68kSlotPath) -> bool {
+    if p.left == 0 { return false }
+    p.left -= 1
+    let key = (pc, path.frame.regs[15].delta)
+    if p.paths.index_of_opt(key) is .Some(k) {
+        let prior = p.paths.values_view_mut()
+        let changed = m68k_merge_frame(mut prior[k].frame, path.frame)
+        if prior[k].restored & ~path.restored != 0 { prior[k].restored &= path.restored; changed = true }
+        for item in path.reloads {
+            if !prior[k].reloads.contains(item) { prior[k].reloads.push(item); changed = true }
+        }
+        if !changed { return true }
+    } else { p.paths.insert(key, path.clone()) }
+    p.pending.push(key)
+    true
+}
+
+priv fn M68kSlotPass.insn(mut p: M68kSlotPass, mut path: M68kSlotPath, i: m68k.Insn, kills: u8) -> bool {
+    path.restored &= ~kills
+    p.inherited &= ~kills
+    if !p.slots.is_empty() && m68k_slot_list(path.frame, i, false) is .Some(list) {
+        let loaded: u8 = 0
+        for slot in p.slots {
+            if list.offset(slot.reg) == .Some(slot.offset) && m68k_slot_live(path.frame, slot.reg, slot.offset, slot.save) {
+                loaded |= 1u8 << slot.reg
+            }
+        }
+        if loaded != 0 {
+            path.restored |= loaded
+            if !path.reloads.contains((i.addr, loaded)) { path.reloads.push((i.addr, loaded)) }
+        }
+    }
+    if !m68k_apply_insn(mut path.frame, mut p.effect, i) { return false }
+    // Only name an initial, dominating save of the still-unmodified input.
+    if p.prefix != 0 && m68k_slot_list(path.frame, i, true) is .Some(list) {
+        for reg in 0..7u8 {
+            let bit = 1u8 << reg
+            if p.prefix & bit == 0 { continue }
+            let .Some(offset) = list.offset(reg) else { continue }
+            if offset > -4 || offset & 1 != 0 || !m68k_slot_live(path.frame, reg, offset, i.addr) { continue }
+            p.slots.push(M68kSaveSlot { reg, offset, save: i.addr })
+            p.prefix &= ~bit
+        }
+    }
+    p.prefix &= ~kills
+    true
+}
+
+priv fn M68kSlotPass.invoke(mut p: M68kSlotPass, mut path: M68kSlotPath, saves: M68kSaves, proof: M68kProof, pc: u64, to: u64) -> bool {
+    let delta = path.frame.regs[15].delta - 4
+    if proof.guarded.get_view(to) is .Some(e) {
+        if !m68k_apply_call(mut path.frame, mut p.effect, e) { return false }
+    } else {
+        let .Some(e) = saves.effects.get_view(to) else { return false }
+        if !m68k_apply_call(mut path.frame, mut p.effect, e) { return false }
+    }
+    let dependent = p.inherited & ~(saves.kept.get_cloned(to) ?? 0)
+    if dependent != 0 {
+        let restored = if proof.guarded.get_view(to) is .Some(e) { m68k_frame_mask(e) } else { saves.restored.get_cloned(to) ?? 0 }
+        for reg in 0..7u8 {
+            let bit = 1u8 << reg
+            if dependent & bit == 0 { continue }
+            if restored & bit == 0 || path.frame.regs[8 + reg] != (M68kValue { origin: .Input(8 + reg) }) {
+                p.inherited &= ~bit
+                continue
+            }
+            p.dependencies.push(M68kSaveDependency { reg, call: pc, callee: to, entry_offset: delta })
+        }
+    }
+    for slot in p.slots {
+        let n = 8 + slot.reg
+        if path.frame.regs[n] != (M68kValue { origin: .Input(n) }) { path.restored &= ~(1u8 << slot.reg) }
+    }
+    true
+}
+
+priv fn M68kSlotPass.finish(mut p: M68kSlotPass, path: M68kSlotPath) {
+    p.returned = true
+    p.valid &= path.restored
+    for slot in mut p.slots {
+        let bit = 1u8 << slot.reg
+        if p.valid & bit == 0 { continue }
+        for (pc, bits) in path.reloads {
+            if bits & bit != 0 && !slot.reloads.contains(pc) { slot.reloads.push(pc) }
+        }
+    }
+}
+
+/// Some epilogues discard arguments by moving the stacked PC up, or pop
+/// the PC into a register and jump through that register.
+priv fn M68kSlotPath.returns(path: M68kSlotPath, i: m68k.Insn) -> bool {
+    let sp = path.frame.regs[15].delta
+    let pc = M68kValue { origin: .Pc }
+    if i.op == .Jmp && i.first is .Indirect(n) { return sp >= 4 && path.frame.regs[8 + n] == pc }
+    if i.op != .Rts || sp < 0 { return false }
+    if sp == 0 { return true }
+    for k in 0..path.frame.count {
+        let spill = path.frame.spills[k]
+        if spill.at == sp { return spill.value == pc }
+    }
+    false
+}
+
+priv fn M68kSlotPass.walk(mut p: M68kSlotPass, im: raw.Image, w: M68kWalk, saves: M68kSaves, proof: M68kProof, entry: u64) -> Option<()> {
+    let initial = M68kSlotPath {}
+    for n in 0..16u8 { initial.frame.regs[n].origin = .Input(n) }
+    if !p.visit(entry, initial) { return .None }
+    while p.pending.try_pop() is .Some(key) {
+        let path = p.paths.get_cloned(key)?
+        let (pc, _) = key
+        loop {
+            if p.left == 0 || p.valid | p.inherited == 0 { return .None }
+            p.left -= 1
+            let step = w.steps.get_cloned(pc)?
+            let i = m68k_read(im, w, pc)?
+            let flow = i.flow()
+            if flow != .Next { p.prefix = 0 }
+            if p.prefix == 0 && p.slots.is_empty() && p.inherited == 0 { return .None }
+            if path.returns(i) {
+                p.finish(path)
+                break
+            }
+            match flow {
+                .Next => if !p.insn(mut path, i, step.kills) { return .None }
+                .Branch | .Jump => {
+                    if i.op is .Dbcc(_) && i.first is .Data(n) { path.frame.regs[n] = M68kValue {} }
+                    if step.jump is .Some(to) {
+                        if flow == .Jump && to != entry && w.entries.contains(to) && m68k_no_exit(im, w, to) { break }
+                        if !p.visit(to, path) { return .None }
+                    } else {
+                        if !w.complete.contains(pc) { return .None }
+                        let targets = w.candidates.get_view(pc)?
+                        if targets.is_empty() { return .None }
+                        for to in targets { if !p.visit(to, path) { return .None } }
+                    }
+                    if flow == .Jump { break }
+                }
+                .Call => {
+                    if !step.falls { return .None }
+                    let to = if i.target() is .Some(direct) { direct }
+                    else if proof.admitted.get_cloned(pc) is .Some((target, _)) { target }
+                    else {
+                        if !w.complete.contains(pc) { return .None }
+                        let targets = w.candidates.get_view(pc)?
+                        if targets.is_empty() { return .None }
+                        if targets.len() > 1 {
+                            for target in targets {
+                                let after = path.clone()
+                                if !p.invoke(mut after, saves, proof, pc, target) || !p.visit(pc + step.size, after) { return .None }
+                            }
+                            break
+                        }
+                        targets[0]
+                    }
+                    if !p.invoke(mut path, saves, proof, pc, to) { return .None }
+                }
+                _ => return .None
+            }
+            if !step.falls { return .None }
+            pc += step.size
+            if w.incoming.contains(pc) {
+                if !p.visit(pc, path) { return .None }
+                break
+            }
+        }
+    }
+    .Some(())
+}
+
+priv fn m68k_save_slots(im: raw.Image, w: M68kWalk, saves: M68kSaves, proof: M68kProof, entry: u64, mask: u8)
+                        -> (Vec<M68kSaveSlot>, Vec<M68kSaveDependency>) {
+    let p = M68kSlotPass { prefix: mask & 0x7f, valid: mask, inherited: mask }
+    if p.prefix == 0 || p.walk(im, w, saves, proof, entry).is_none() || !p.returned { return ([], []) }
+    let result: Vec<M68kSaveSlot> = []
+    while p.slots.try_pop() is .Some(slot) {
+        if p.valid & (1u8 << slot.reg) == 0 || slot.reloads.is_empty() { continue }
+        slot.reloads.sort()
+        result.push(move slot)
+    }
+    result.sort_by { a, b => a.reg.cmp(b.reg) }
+    let edges = [edge for edge in p.dependencies if p.inherited & (1u8 << edge.reg) != 0]
+    edges.sort_by { a, b =>
+        if a.reg != b.reg { a.reg.cmp(b.reg) }
+        else if a.call != b.call { a.call.cmp(b.call) }
+        else if a.callee != b.callee { a.callee.cmp(b.callee) }
+        else { a.entry_offset.cmp(b.entry_offset) }
+    }
+    edges.dedup()
+    (move result, move edges)
+}
+
+/// Work from located slots outwards. All calls on all paths that need a
+/// conditional restore must lead to a location. A cycle cannot prove itself.
+priv fn m68k_linked_slots(im: raw.Image, w: M68kWalk, saves: M68kSaves, proof: M68kProof,
+                          mut returns: Map<u64, M68kFrameReturn>, mut slots: Map<u64, Vec<M68kSaveSlot>>) {
+    let known: Map<u64, u8> = Map.new()
+    let links: Map<u64, Vec<M68kSaveDependency>> = Map.new()
+    returns.for_each { entry, r =>
+        if r.extra != 0 {
+            let (located, via) = m68k_save_slots(im, w, saves, proof, entry, r.extra)
+            if !located.is_empty() {
+                let mask: u8 = 0
+                for slot in located { mask |= 1u8 << slot.reg }
+                known.insert(entry, mask)
+                slots.insert(entry, move located)
+            }
+            if !via.is_empty() { links.insert(entry, move via) }
+        }
+    }
+    for _ in 0..MOST_M68K_PROOF_ROUNDS {
+        let changed = false
+        links.for_each { entry, edges =>
+            let mask = known.get_cloned(entry) ?? 0
+            let required: u8 = 0
+            let missing: u8 = 0
+            for edge in edges {
+                let bit = 1u8 << edge.reg
+                required |= bit
+                if (known.get_cloned(edge.callee) ?? 0) & bit == 0 { missing |= bit }
+            }
+            let add = required & ~(missing | mask)
+            if add != 0 { known.insert(entry, mask | add); changed = true }
+        }
+        if !changed { break }
+    }
+    for entry in links.keys_view() {
+        let .Some(k) = returns.index_of_opt(entry) else { continue }
+        let .Some(edges) = links.get_view(entry) else { continue }
+        let mask = known.get_cloned(entry) ?? 0
+        let info = returns.values_view_mut()
+        for edge in edges {
+            if mask & (1u8 << edge.reg) != 0 { info[k].dependencies.push(edge) }
+        }
+    }
+}

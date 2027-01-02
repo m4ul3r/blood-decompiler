@@ -1,0 +1,124 @@
+/// A conditional footprint for a direct call in a counted loop. The memory
+/// bound holds at each comparison; its value need not stay constant.
+namespace cfg
+
+priv fn m68k_loop_branch(im: raw.Image, w: M68kWalk, at: u64) -> Option<m68k.Insn> {
+    let incoming = w.incoming.get_view(at)?
+    if w.entries.contains(at) || incoming.len() != 1 || w.steps.get_cloned(incoming[0])?.jump != .Some(at) { return .None }
+    let branch = m68k_read(im, w, incoming[0])?
+    if branch.target() != .Some(at) { return .None }
+    .Some(branch)
+}
+
+priv fn m68k_loop_prior(im: raw.Image, w: M68kWalk, pc: u64) -> Option<m68k.Insn> {
+    if w.entries.contains(pc) || w.incoming.contains(pc) { return .None }
+    m68k_read(im, w, m68k_fall_into(w, pc)?)
+}
+
+/// The only stores or SP changes in argument preparation are long pushes.
+/// Exclude implicit destinations as well as direct definitions of either Dn.
+priv fn m68k_loop_setup(i: m68k.Insn, index: u8, counter: u8) -> bool {
+    if i.flow() != .Next || i.op is .Exg | .Movem | .Link | .Unlk | .Pea ||
+        i.first is .Predec(7) | .Postinc(7) || i.address_kills() & M68K_A5_BIT != 0 { return false }
+    let dest = if i.second == .None { i.first } else { i.second }
+    match dest {
+        .Data(n) => n != index && n != counter
+        .Address(n) => n != 7
+        .Predec(7) => i.op == .Move && i.size == 4
+        .None => i.op == .Nop
+        _ => false
+    }
+}
+
+priv fn m68k_loop_bound(im: raw.Image, a5: M68kA5, base: u64, cmp: m68k.Insn) -> Option<M68kWordUse> {
+    let .Disp { base: .Address(5), offset } = cmp.first else { return .None }
+    if cmp.op != .Cmp || cmp.size != 2 || a5.base(cmp.addr) != .Some(base) { return .None }
+    let at = base.to_i64() + offset.to_i64()
+    if at < 0 || at > 0xffff_fffe || at & 1 != 0 { return .None }
+    let address = at.to_u64()
+    let b = im.word_bound(address)?
+    if b.maximum == 0 || b.maximum > 64 { return .None }
+    .Some(M68kWordUse { pc: cmp.addr, address, maximum: b.maximum, stride: b.stride })
+}
+
+priv fn m68k_loop_writes(im: raw.Image, w: M68kWalk, saves: M68kSaves, a5: M68kA5, site: u64, entry: u64)
+                        -> Option<(M68kWordUse, Vec<(i32, i32)>)> {
+    if im.words.is_empty() { return .None }
+    let base = a5.base(site)?
+    let pc = site
+    let call = m68k_stream_next(im, w, mut pc)?
+    if call.flow() != .Call || call.target() != .Some(entry) { return .None }
+    let advance = m68k_stream_next(im, w, mut pc)?
+    let count = m68k_stream_next(im, w, mut pc)?
+    let pop = m68k_stream_next(im, w, mut pc)?
+    let cmp = m68k_stream_next(im, w, mut pc)?
+    let back = m68k_stream_next(im, w, mut pc)?
+    let .Data(index) = advance.second else { return .None }
+    let .Imm(step) = advance.first else { return .None }
+    let .Data(counter) = cmp.second else { return .None }
+    if index == counter || advance.op != .Addq || advance.size != 2 ||
+        count.op != .Addq || count.size != 2 || count.first != .Imm(1) || count.second != cmp.second ||
+        pop.op != .Addq || pop.size != 4 || pop.first != .Imm(8) || pop.second != .Address(7) || back.op != .Bcc(13) { return .None }
+    for at in [advance.addr, count.addr, pop.addr, back.addr] {
+        if w.entries.contains(at) || w.incoming.contains(at) { return .None }
+    }
+    let read = m68k_loop_bound(im, a5, base, cmp)?
+
+    // CMP has exactly two predecessors: the cleanup and a BRA past the
+    // body. Every such BRA must first define both induction variables.
+    let enter = m68k_loop_branch(im, w, cmp.addr)?
+    let clear = m68k_loop_prior(im, w, enter.addr)?
+    let init = m68k_loop_prior(im, w, clear.addr)?
+    if enter.op != .Bra || clear.op != .Clr || clear.size != 2 || clear.first != cmp.second || init.second != advance.second { return .None }
+    let .Imm(k) = init.first else { return .None }
+    if init.op != .Moveq && !(init.op == .Move && init.size == 2) { return .None }
+    let seed = k.to_i16().to_i64()
+    if seed + step * read.maximum.to_i64() > 0x7fff { return .None }
+
+    let ordinary = saves.effects.get_view(entry)?
+    if ordinary.pop != 0 || ordinary.below_sp || !ordinary.fixed.is_empty() { return .None }
+    // A hinted restore is conditional on *all* the spans below missing
+    // live stack slots, including the spill that carries the next iteration.
+    for n in [index, counter, 13u8] {
+        let v = ordinary.regs[n]
+        if v.origin != .Input(n) || v.delta != 0 { return .None }
+    }
+    let body = back.target()?
+    if body >= site || m68k_fall_into(w, body).is_some() || m68k_loop_branch(im, w, body)? != back { return .None }
+    let setup: Vec<m68k.Insn> = []
+    pc = site
+    while pc != body {
+        if pc < body || setup.len() >= MOST_M68K_TRACE { return .None }
+        let i = m68k_loop_prior(im, w, pc)?
+        if !m68k_loop_setup(i, index, counter) { return .None }
+        setup.push(i)
+        pc = i.addr
+    }
+    setup.reverse()
+
+    // BLT admits exactly a prefix of 0..maximum. Even for stride two,
+    // the counter advances by one. Start each body with no other facts.
+    let spans: Vec<(i32, i32)> = []
+    let left = MOST_M68K_PROOF_EDGES
+    let scratch = M68kEffect { indexed: true }
+    for n in 0..read.maximum {
+        if left < setup.len() { return .None }
+        left -= setup.len()
+        let caller = m68k_index_blank()
+        let value = (seed + n.to_i64() * step).to_i32()
+        caller.regs[counter] = M68kValue { origin: .LowWord, delta: n.to_i32() }
+        caller.regs[index] = M68kValue { origin: .LowWord, delta: value.to_u16().to_i32() }
+        for i in setup { if !m68k_index_insn(im, mut caller, mut scratch, i) { return .None } }
+        if caller.regs[15].delta != -8 || caller.count == 0 || caller.spills[0].at != -4 ||
+            caller.spills[0].value != (M68kValue { origin: .Number, delta: value }) { return .None }
+        let effect = m68k_index_effect(im, w, saves.effects, entry, caller, 1, mut left)?
+        if effect.pop != 0 || !effect.fixed.is_empty() || effect.writes.is_empty() { return .None }
+        for item in effect.writes {
+            let lo = item.address.delta
+            let hi = lo + item.width
+            if base.to_i64() + lo.to_i64() < 0 || base.to_i64() + hi.to_i64() > 0x1_0000_0000 || spans.len() >= 64 { return .None }
+            spans.push((lo, hi))
+        }
+    }
+    .Some((read, move spans))
+}

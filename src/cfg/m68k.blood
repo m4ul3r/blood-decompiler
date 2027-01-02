@@ -1,0 +1,427 @@
+/// Recursive disassembly of mapped 68000 code. No instruction or function is inferred from padding.
+namespace cfg
+
+@derive(Copy)
+priv struct M68kClaim { owner: u64, size: u64, label: bool, falls: bool }
+
+/// Function ranges cover only the initial contiguous run. A jump can reach other runs, even in
+/// other banks, so select a function's instructions by `owner`, not by its estimated range.
+pub struct M68kCode {
+    pub functions: Vec<elf.Function>
+    pub sites: Vec<u64>
+    /// Distinct destinations of indirect transfers. Only `complete` sites have all paths accounted for.
+    pub candidates: Map<u64, Vec<u64>>
+    pub complete: Set<u64>
+    /// Local code pointers whose use would require an unproved register preservation.
+    pub conditional: Set<u64>
+    /// Unproved crossings in the last strict trace: (earlier call site, An bit).
+    pub barriers: Map<u64, Vec<(u64, u8)>>
+    /// Half-open ranges that must miss the live stack for the singleton
+    /// candidate to follow. These are conditions, never complete targets.
+    pub stack_exclusions: Map<u64, Vec<(u64, u64)>>
+    /// Site-local proofs of stores and return slots under --stack, never discovery edges.
+    pub stack_replays: Map<u64, M68kReplay>
+    pub ram_replays: Map<u64, M68kReplay>
+    pub polls: Map<u64, M68kPoll>
+    pub decimals: Map<u64, M68kDecimalBounds>
+    /// Keyed by the actual comparison, never the consuming branch.
+    pub thresholds: Map<u64, M68kThreshold>
+    /// Counted fills and strided byte probes, keyed by the test instruction.
+    pub padding: Map<u64, M68kPadding>
+    pub scans: Map<u64, M68kRecordScan>
+    pub a5: M68kA5
+    pub a5_guards: Map<u64, M68kA5Guard>
+    /// These require noninterference with live slots, not merely a board layout.
+    pub frame_guards: Map<u64, M68kFrameGuard>
+    pub frame_returns: Map<u64, M68kFrameReturn>
+    pub save_slots: Map<u64, Vec<M68kSaveSlot>>
+    pub profile_returns: Map<u64, (u64, M68kReturn)>
+    pub return_proofs: M68kReturnProofs
+    /// The profile never participates in discovery or the strict complete set.
+    pub stack: Option<raw.StackBounds>
+    priv profile_kept: Map<u64, u8>
+    pub site_kept: Map<u64, u8>
+    pub initializers: Map<u64, u64>
+    pub absolute: Map<u64, u64>
+    pub tables: Map<u64, Vec<M68kTable>>
+    /// Self-contained routines reached by a table jump, also part of the dispatcher's paths.
+    pub dispatch_entries: Set<u64>
+    /// No summary means that even the returning SP is uncertain.
+    pub returns: Map<u64, M68kReturn>
+    /// A shared tail may implement a return for one entry but not another.
+    pub pc_returns: Set<(u64, u64)>
+    /// A0..A6 proven unchanged even when the stack effect cannot be summarized.
+    pub address_kept: Map<u64, u8>
+    priv claims: Map<u64, M68kClaim>
+}
+
+pub fn M68kCode.stack_resolved(code: M68kCode, at: u64) -> bool {
+    code.stack_replays.contains(at) || code.stack is .Some(bounds) &&
+        code.stack_exclusions.get_view(at) is .Some(writes) && bounds.excludes(writes.view_of())
+}
+
+pub fn M68kCode.profile_resolved(code: M68kCode, at: u64) -> bool {
+    code.stack_resolved(at) || code.ram_replays.contains(at) ||
+        code.a5_guards.get_view(at) is .Some(guard) && guard.satisfied
+}
+
+pub fn M68kCode.byte_resolved(code: M68kCode, at: u64) -> bool {
+    code.ram_replays.get_view(at) is .Some(r) && !r.reads.is_empty()
+}
+
+pub fn M68kCode.word_resolved(code: M68kCode, at: u64) -> bool {
+    if code.ram_replays.get_view(at) is .Some(r) { return r.reads.is_empty() && !r.word_reads.is_empty() }
+    code.a5_guards.get_view(at) is .Some(g) && g.satisfied && !g.reads.is_empty()
+}
+
+/// A conditional summary is scoped to both the invocation and the target.
+pub fn M68kCode.return_at(code: M68kCode, site: u64, to: u64) -> Option<M68kReturn> {
+    if code.profile_returns.get_cloned(site) is .Some((dest, r)) && dest == to { return .Some(r) }
+    code.returns.get_cloned(to)
+}
+
+/// The pop belongs to the callee. A stronger preservation mask can depend
+/// on an exact call-site A7, or on an explicitly supplied stack interval.
+pub fn M68kCode.call_effects(code: M68kCode, site: u64, to: u64) -> (u16, Option<u64>) {
+    if code.return_at(site, to) is .Some(r) {
+        let extra = (code.profile_kept.get_cloned(to) ?? 0) | (code.site_kept.get_cloned(site) ?? 0)
+        return (r.kept | (extra.to_u16() << 8), .Some(r.pop))
+    }
+    let address = code.address_kept.get_cloned(to) ?? 0
+    (address.to_u16() << 8, .None)
+}
+
+pub fn M68kTable.selector_note(t: M68kTable) -> str {
+    let .Some((reg, offset)) = t.state_word else { return "" }
+    let base = if reg == 7 { "sp" } else { "a$reg" }
+    let note = "state word at $offset($base) must be even and in 0..${(t.targets.len() - 1) * 2} for these slots"
+    if !t.origins.is_empty() {
+        note.push("; selector from")
+        for (pc, by) in t.origins { note.push(" $by(a5) at 0x${elf.hex(pc)}") }
+    }
+    if !t.transitions.is_empty() { note.push("; ${t.transitions.len()} observed state writes in the cases") }
+    if t.selector_writes.any({ item => item.value.is_none() }) { note.push("; other writes have unknown values") }
+    note
+}
+
+pub fn M68kCode.selector_note(code: M68kCode, at: u64) -> str {
+    let .Some(tables) = code.tables.get_view(at) else { return "" }
+    for t in tables { if t.state_word.is_some() { return t.selector_note() } }
+    ""
+}
+
+/// This identifies an outstanding obligation, not evidence that the callee
+/// actually changed the register. Keep the complete list in the JSON listing.
+pub fn M68kCode.barrier_note(code: M68kCode, at: u64) -> str {
+    if code.stack is .Some(bounds) && code.stack_resolved(at) {
+        if code.stack_replays.get_view(at) is .Some(r) {
+            return "target relies on --stack [0x${elf.hex(bounds.low)},0x${elf.hex(bounds.high)}); replay from 0x${elf.hex(r.entry)}, earlier calls: ${r.crossings.len()}, peak ${r.depth} bytes"
+        }
+        return "target relies on --stack [0x${elf.hex(bounds.low)},0x${elf.hex(bounds.high)})"
+    }
+    if code.ram_replays.get_view(at) is .Some(r) && r.base is .Some(base) {
+        let note = "target relies on --stack and --a5 0x${elf.hex(base)} with coherent RAM"
+        for read in r.word_reads {
+            note.push("; --word 0x${elf.hex(read.address)}:${read.maximum}:${read.stride} at 0x${elf.hex(read.pc)}")
+        }
+        for read in r.reads { note.push("; --byte 0x${elf.hex(read.address)}:${read.value} at 0x${elf.hex(read.pc)}") }
+        for poll in r.polls { note.push("; on exit from poll at 0x${elf.hex(poll.pc)}") }
+        if !r.joint.is_empty() { note.push("; ${r.joint.len()} loop calls checked together from 0x${elf.hex(r.definition)}") }
+        if !r.fixed.is_empty() { note.push("; fixed writes must miss the stack") }
+        note.push("; ${r.writes.len()} disjoint RAM ranges, peak ${r.depth} bytes")
+        return note
+    }
+    if code.word_resolved(at) {
+        if code.tables.contains(at) { return "dispatch relies on --word bounds at every selector source; ${code.selector_note(at)}" }
+        return "target relies on --word and exclusion of all indexed writes from --stack"
+    }
+    if code.tables.contains(at) { return code.selector_note(at) }
+    if code.a5_guards.get_view(at) is .Some(guard) {
+        let first = guard.writes[0].0
+        if guard.satisfied {
+            let note = "target relies on --stack"
+            for (call, _, _) in guard.writes {
+                if !code.a5.known.contains(call) || guard.ram {
+                    if code.a5.base(call) is .Some(base) { note.push(" and --a5 0x${elf.hex(base)}") }
+                    break
+                }
+            }
+            if guard.ram { note.push(" with coherent RAM") }
+            return note
+        }
+        let note = "the stack must avoid A5-relative writes from 0x${elf.hex(first)}"
+        if !guard.fixed.is_empty() { note.push(" and fixed writes") }
+        if !guard.reads.is_empty() { note.push(" under the supplied --word bounds") }
+        if guard.ram { note.push("; requires --a5 with coherent RAM") }
+        return note
+    }
+    if code.stack_exclusions.get_view(at) is .Some(ranges) {
+        let note = "target holds if the stack avoids writes to"
+        for (start, end) in ranges {
+            note.push(" 0x${elf.hex(start)}")
+            if end > start + 1 { note.push("..0x${elf.hex(end - 1)}") }
+        }
+        return note
+    }
+    if code.frame_guards.get_view(at) is .Some(g) {
+        let (call, to, bit) = g.crossings[0]
+        let note = "proving a${bit.trailing_zeros()} survives sub_${elf.hex(to)} at 0x${elf.hex(call)} requires intact live frames"
+        if g.crossings.len() > 1 { note.push(" (+${g.crossings.len() - 1} other crossings)") }
+        if g.stream { note.push("; requires space for a variable byte stack and an intact sentinel") }
+        if g.stop is .Some(s) {
+            for poll in s.polls { note.push("; after poll at 0x${elf.hex(poll.pc)} if it exits") }
+            note.push("; stack replay stopped at 0x${elf.hex(s.pc)}: ${s.reason}")
+        }
+        if g.without_bytes is .Some(other) {
+            note.push("; without --byte stopped at 0x${elf.hex(other.pc)}: ${other.reason}")
+        }
+        return note
+    }
+    let .Some(items) = code.barriers.get_view(at) else { return "" }
+    let (call, bit) = items[0]
+    let text = "cannot prove a${bit.trailing_zeros()} survives the call at 0x${elf.hex(call)}"
+    if items.len() > 1 { text.push(" (+${items.len() - 1} other crossings)") }
+    text
+}
+
+pub fn M68kCode.owner(code: M68kCode, addr: u64) -> Option<u64> {
+    let claim = code.claims.get_cloned(addr)?
+    .Some(claim.owner)
+}
+
+/// Explicit branch targets split basic blocks even when reached by fallthrough as well.
+pub fn M68kCode.is_label(code: M68kCode, addr: u64) -> bool {
+    code.claims.get_cloned(addr) is .Some(site) && site.label
+}
+
+pub fn M68kCode.falls_through(code: M68kCode, addr: u64) -> bool {
+    code.claims.get_cloned(addr) is .Some(site) && site.falls
+}
+
+/// Bound the listing decoder to this many bytes. Even an otherwise valid instruction may have
+/// been cut short by another entry. Zero means this address was never reached as an opcode.
+pub fn M68kCode.size(code: M68kCode, addr: u64) -> u64 {
+    if code.claims.get_cloned(addr) is .Some(claim) { claim.size } else { 0 }
+}
+
+@derive(Copy)
+priv struct M68kStep {
+    size: u64
+    falls: bool = false
+    jump: Option<u64> = .None
+    kills: u8 = 0xff
+    via: u8 = 0
+    displacement: i16 = 0
+    call: bool = false
+    bad: bool = false
+}
+
+priv struct M68kWalk {
+    thresholds: Map<u64, M68kThreshold> = Map.new()
+    entries: Set<u64> = Set.new()
+    branches: Vec<u64> = []
+    dispatch_entries: Set<u64> = Set.new()
+    steps: Map<u64, M68kStep> = Map.new()
+    initializers: Map<u64, u64> = Map.new()
+    absolute: Map<u64, u64> = Map.new()
+    site_kept: Map<u64, u8> = Map.new()
+    extensions: Set<u64> = Set.new()
+    next_entry: u64 = 0
+    indirect: Vec<u64> = []
+    /// Non-fallthrough predecessors, not callers. A branch past a bounds check invalidates it.
+    incoming: Map<u64, Vec<u64>> = Map.new()
+    callers: Map<u64, Vec<u64>> = Map.new()
+    complete: Set<u64> = Set.new()
+    conditional: Set<u64> = Set.new()
+    barriers: Map<u64, Vec<(u64, u8)>> = Map.new()
+    tables: Map<u64, Vec<M68kTable>> = Map.new()
+    data: Set<u64> = Set.new()
+    candidates: Map<u64, Vec<u64>> = Map.new()
+}
+
+/// Never consume an entry or an already decoded instruction as an extension word. Conversely,
+/// a later transfer into a claimed extension word cannot create a second stream of instructions.
+priv fn M68kWalk.reserve(mut w: M68kWalk, i: m68k.Insn) -> bool {
+    let word: u64 = 2
+    while word < i.len {
+        if w.entries.contains(i.addr + word) || w.steps.contains(i.addr + word) || w.data.contains(i.addr + word) { return false }
+        word += 2
+    }
+    word = 2
+    while word < i.len { w.extensions.insert(i.addr + word); word += 2 }
+    true
+}
+
+/// Consume the fallthrough path before following branch targets. `bytes` ends at the first
+/// mapping boundary, so neither extension words nor implicit successors spill into the next bank.
+priv fn M68kWalk.run(mut w: M68kWalk, im: raw.Image, start: u64) {
+    let .Some(bytes) = im.bytes_at(start) else { return }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let addr = start + at
+        if w.steps.contains(addr) || w.extensions.contains(addr) || w.data.contains(addr) { return }
+        let .Some(i) = m68k.decode(bytes, at, addr) else {
+            w.steps.insert(addr, M68kStep { size: std.num.min(2, bytes.len() - at), bad: true })
+            return
+        }
+        if !w.reserve(i) { w.steps.insert(addr, M68kStep { size: 2, bad: true }); return }
+        let flow = i.flow()
+        let falls = (flow is .Next | .Branch | .Call) && i.len < bytes.len() - at
+        let step = M68kStep { size: i.len, falls, kills: i.address_kills(), call: flow == .Call }
+        if m68k_sp_assignment(i) is .Some(sp) { w.initializers.insert(addr, sp) }
+        let target = i.target()
+        if flow is .Call | .Jump && target.is_none() {
+            w.indirect.push(addr)
+            match i.first {
+                .Indirect(n) => step.via = 1u8 << n
+                .Disp { base: .Address(n), offset } => { step.via = 1u8 << n; step.displacement = offset }
+                _ => ()
+            }
+        }
+        if target is .Some(to) && to & 1 == 0 && !w.extensions.contains(to) && !w.data.contains(to) {
+            if flow == .Call {
+                if im.bytes_at(to).is_some() {
+                    w.entries.insert(to)
+                    let _ = w.callers.update_or_insert(to, { => [addr] }, { mut sources => sources.push(addr) })
+                }
+            } else if flow is .Branch | .Jump {
+                step.jump = .Some(to)
+                let _ = w.incoming.update_or_insert(to, { => [addr] }, { mut sites => sites.push(addr) })
+                if !w.steps.contains(to) { w.branches.push(to) }
+            }
+        }
+        w.steps.insert(addr, step)
+        if !falls { return }
+        at += i.len
+    }
+}
+
+/// Drain explicit transfers first, so a later inference never displaces known code with table data.
+priv fn M68kWalk.drain(mut w: M68kWalk, im: raw.Image) {
+    loop {
+        while w.next_entry < w.entries.len() {
+            let addr = w.entries.items_view()[w.next_entry]
+            w.next_entry += 1
+            w.run(im, addr)
+        }
+        let .Some(addr) = (try w.branches.pop()).ok() else { break }
+        w.run(im, addr)
+    }
+}
+
+priv fn m68k_direct(im: raw.Image) -> M68kWalk {
+    let w = M68kWalk {}
+    for addr in im.entries { w.entries.insert(addr) }
+    w.drain(im)
+    w
+}
+
+/// A call can promote a site already visited on another path. Assign owners only after finding
+/// all entries. Breadth-first from sorted entries gives a shared tail to the closest entry (fewest
+/// edges), breaking ties by address. Each site propagates its owner just once, even in a loop.
+priv fn M68kWalk.owners(w: M68kWalk, entries: Vec<u64>) -> Map<u64, M68kClaim> {
+    let claims: Map<u64, M68kClaim> = Map.new()
+    let front = [(addr, addr) for addr in entries]
+    let next: Vec<(u64, u64)> = []
+    while !front.is_empty() {
+        for (addr, owner) in front {
+            if claims.contains(addr) { continue }
+            let .Some(step) = w.steps.get_cloned(addr) else { continue }
+            claims.insert(addr, M68kClaim { owner, size: step.size, label: w.entries.contains(addr) || w.incoming.contains(addr), falls: step.falls })
+            if step.falls { next.push((addr + step.size, owner)) }
+            if step.jump is .Some(to) { next.push((to, owner)) }
+            if !step.call && w.candidates.get_view(addr) is .Some(targets) {
+                for to in targets { next.push((to, owner)) }
+            }
+        }
+        front.clear()
+        std.mem.swap(mut front, mut next)
+    }
+    claims
+}
+
+pub fn discover_m68k(im: raw.Image, for_lift: bool = false) -> M68kCode {
+    let w = m68k_direct(im)
+    let saves = M68kSaves {}
+    // New code can add incoming paths to an old dispatch. Re-establish every proof on the
+    // enlarged graph, including the callee facts that were used to cross calls.
+    for _ in 0..32u64 {
+        if w.indirect.is_empty() || !m68k_transfers(im, mut w, mut saves) {
+            if !m68k_more_entries(im, mut w) { break }
+            saves = M68kSaves {}
+        }
+        w.complete.clear()
+        w.site_kept.clear()
+        w.absolute.clear()
+        w.drain(im)
+    }
+    if saves.kept.is_empty() && (for_lift || im.stack.is_some() ||
+        std.slice.any(w.tables.values_view(), { tables => tables.any({ t => t.state_word.is_some() }) })) {
+        saves = m68k_preserved(im, w)
+    }
+    if (for_lift || im.stack.is_some()) && w.absolute.is_empty() { let _ = m68k_anchored(im, mut w, saves) }
+    let profile_kept: Map<u64, u8> = Map.new()
+    let pc_returns: Set<(u64, u64)> = Set.new()
+    for to in saves.effects.keys_view() {
+        let .Some(e) = saves.effects.get_view(to) else { continue }
+        for pc in e.pc_returns.items_view() { pc_returns.insert((to, pc)) }
+        if im.stack is .Some(bounds) && m68k_fixed_restore(saves, to) && bounds.excludes(e.fixed) {
+            profile_kept.insert(to, saves.restored.get_cloned(to) ?? 0)
+        }
+    }
+    let a5 = m68k_a5(im, w, saves)
+    m68k_table_origins(im, mut w, saves)
+    if !saves.restored.is_empty() { m68k_spill_hints(im, mut w, saves) }
+    let stack_exclusions = m68k_stack_exclusions(im, w, saves)
+    let save_slots: Map<u64, Vec<M68kSaveSlot>> = Map.new()
+    let (frame_guards, frame_returns, derived) = m68k_frame_guards(im, mut w, saves, a5, stack_exclusions, mut save_slots)
+    let (a5_guards, profile_returns, frames) = m68k_a5_guards(im, w, saves, a5, stack_exclusions, move derived)
+    saves.frames = move frames
+    for at in a5_guards.keys_view() {
+        let _ = frame_guards.remove(at)
+        let _ = w.conditional.remove(at)
+    }
+    m68k_selector_evidence(im, mut w, saves, a5, mut a5_guards)
+    let padding = Map.new<u64, M68kPadding>()
+    let scans = Map.new<u64, M68kRecordScan>()
+    if for_lift || im.stack.is_some() {
+        let thresholds = Map.new<u64, M68kThreshold>()
+        for to in w.incoming.keys_view() {
+            let .Some(edges) = w.incoming.get_view(to) else { continue }
+            if for_lift && edges.any({ at => at > to }) {
+                if m68k_padding(im, w, to) is .Some(pad) && !(pad.kind is .BeforePointer | .ThroughPointer) {
+                    padding.insert(pad.test_pc, pad)
+                }
+                if m68k_read(im, w, to) is .Some(probe) && probe.op == .Tst &&
+                    m68k_read(im, w, to + probe.len) is .Some(branch) &&
+                    m68k_record_scan(im, w, branch) is .Some(scan) && scan.test_pc == to { scans.insert(to, scan) }
+            }
+            for back in edges {
+                if back > to && m68k_threshold(im, w, back) is .Some(t) { thresholds.insert(t.compare, t) }
+            }
+        }
+        w.thresholds = move thresholds
+    }
+    let (stack_replays, ram_replays, return_proofs, polls) = m68k_replays(im, w, saves, a5, stack_exclusions, a5_guards,
+        mut frame_guards, mut profile_returns)
+    for at in stack_replays.keys_view() { let _ = w.conditional.remove(at) }
+    for at in ram_replays.keys_view() { let _ = w.conditional.remove(at) }
+    let entries = w.entries.items()
+    entries.sort()
+    let claims = w.owners(entries)
+    let sites = claims.keys()
+    sites.sort()
+    let decimals = if for_lift { m68k_decimals(im, w, claims, sites.view_of(), w.thresholds) } else { Map.new() }
+    let functions: Vec<elf.Function> = []
+    for addr in entries {
+        let .Some(bytes) = im.bytes_at(addr) else { continue }
+        let size: u64 = 0
+        while size < bytes.len() && claims.get_cloned(addr + size) is .Some(site) && site.owner == addr { size += site.size }
+        functions.push(elf.Function { name: "sub_${elf.hex(addr)}", addr, size, estimated: true, is_part: false })
+    }
+    M68kCode { functions, sites, claims, candidates: move w.candidates, complete: move w.complete, tables: move w.tables,
+        stack: im.stack, profile_kept, initializers: move w.initializers, absolute: move w.absolute, site_kept: move w.site_kept,
+        conditional: move w.conditional, pc_returns, returns: move saves.returns, address_kept: move saves.kept,
+        barriers: move w.barriers, stack_exclusions, stack_replays, ram_replays, a5, a5_guards, profile_returns, frame_guards, frame_returns, save_slots,
+        return_proofs, polls, decimals, padding, scans, thresholds: move w.thresholds, dispatch_entries: move w.dispatch_entries }
+}

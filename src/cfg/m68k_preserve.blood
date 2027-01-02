@@ -1,0 +1,1020 @@
+/// What a call leaves in A0..A6, without a calling convention. A summary needs a witnessed
+/// return and an explanation for every path. In particular, a missing callee is not a leaf.
+namespace cfg
+
+/// A longword can name an entry register (D0..A7), an incoming stack argument,
+/// or the original return PC. A7 on entry is the origin of all local offsets.
+@derive(Copy, Eq)
+priv enum M68kOrigin {
+    Unknown, Input(u8), Argument(i32), Pc, Resume(u32), Number, LowWord, LowByte,
+    /// Replay only: bounded low lanes, guest address, or entry-SP displacement.
+    ByteSpan(u8), WordSpan(u16), Window(u16), StackWindow(u16),
+    /// Inclusive signed long bounds: delta is the lower endpoint.
+    SignedSpan(i32),
+    /// Diagnostic only: test PC with the first undecided physical byte in
+    /// delta, or -1 when the cursor has no single absolute start.
+    Scan(u32),
+    /// An unresolved MULU literal and a base plus its signed low word.
+    /// Neither is a bound, even if the scale itself fits in a word.
+    Product(u16), ScaledAddress(u16)
+}
+
+@derive(Copy, Eq)
+priv struct M68kValue {
+    origin: M68kOrigin = .Unknown
+    delta: i32 = 0
+    /// The value was reloaded after a possibly aliasing store. This is never an
+    /// address proof, even if it happens to describe the frame pointer.
+    hint: bool = false
+    /// Known trailing zero bits of a scaled, nonnegative interval.
+    low_zeros: u8 = 0
+    /// A small scaled word index or its derived address may occupy
+    /// only every stride-th byte. Zero means use the entire hull.
+    stride: u16 = 0
+    /// Replay-local name of a captured StackWindow. Equal endpoints
+    /// alone never mean that two unknown displacements are equal.
+    basis: u32 = 0
+    /// For a bounded retreat the upper endpoint translates with the
+    /// captured choice, but the actual cursor can be earlier still.
+    behind: bool = false
+}
+
+priv const MOST_M68K_STACK_OFFSET: i64 = 65536
+
+priv fn M68kValue.plus(v: M68kValue, by: i64) -> M68kValue {
+    if v.origin == .Unknown { return v }
+    if by != 0 && v.origin is .LowWord | .LowByte | .ByteSpan(_) | .WordSpan(_) | .SignedSpan(_) | .Scan(_) | .Product(_) {
+        return M68kValue {}
+    }
+    let d = v.delta.to_i64() + by
+    if !(v.origin is .Number | .Window(_) | .ScaledAddress(_)) &&
+        (d < -MOST_M68K_STACK_OFFSET || d > MOST_M68K_STACK_OFFSET) { return M68kValue {} }
+    M68kValue { delta: d.to_i32(), ..v }
+}
+
+priv fn m68k_replay_plus(value: M68kValue, by: i64) -> M68kValue { value.plus(by) }
+
+priv fn M68kValue.stack(v: M68kValue) -> bool { !v.hint && v.origin == .Input(15) }
+
+priv fn M68kValue.meet(mut v: M68kValue, other: M68kValue) -> bool {
+    if v.origin == .Unknown { return false }
+    if v.origin != other.origin || v.delta != other.delta || v.basis != other.basis || v.behind != other.behind ||
+        v.low_zeros != other.low_zeros || v.stride != other.stride {
+        v = M68kValue {}
+        return true
+    }
+    if !v.hint && other.hint { v.hint = true; return true }
+    false
+}
+
+@derive(Copy, Eq)
+priv struct M68kWrite { address: M68kValue, width: i32 }
+
+priv struct M68kEffect {
+    /// Symbolic results allow a caller to substitute its own register and stack
+    /// values. Intersect at every return, including returns reached via back edges.
+    regs: [M68kValue; 16] = [M68kValue {}; 16]
+    pop: i32 = -1
+    /// Lowest possible stacked PC, including calls inside this one.
+    lowest_pc: i32 = 0
+    /// Lowest verified A7, including local slots below the deepest stacked PC.
+    lowest_sp: i32 = 0
+    /// Only effects that may reach out of this frame need to travel to callers.
+    writes: Vec<M68kWrite> = []
+    /// Fixed byte ranges that could alias live stack storage. A fixed address
+    /// is not by itself proof of disjointness, even for a device-looking store.
+    fixed: Vec<(u64, u64)> = []
+    /// Only JMPs through the function's unchanged stacked entry PC.
+    pc_returns: Set<u64> = Set.new()
+    unknown: bool = false
+    /// Only the separate site proof can assume disjointness from its A5 writes.
+    indexed: bool = false
+    /// A stack-relative store outside the live frame need not hit stack memory.
+    below_sp: bool = false
+    /// Even an unbounded drain may have a known net pop. Keep its depth
+    /// separate from the use of a stream with a verified finite peak.
+    stream: bool = false
+    stream_output: Option<(i32, i32)> = .None
+    variable_depth: bool = false
+    /// Conditional analysis only: nonlocal stores miss live frame slots.
+    private_slots: bool = false
+    /// A frame-only target, even several callees down, forbids discharge
+    /// by a finite memory footprint alone.
+    conditional_edge: bool = false
+}
+
+/// A descent beyond the model's limit loses its stack origin in plus().
+/// Never use a saturated or speculative offset as the bottom of a frame.
+priv fn M68kEffect.observe_sp(mut e: M68kEffect, sp: M68kValue) -> bool {
+    if !sp.stack() || sp.delta & 1 != 0 { return false }
+    e.lowest_sp = std.num.min(e.lowest_sp, sp.delta)
+    true
+}
+
+priv fn M68kEffect.fixed_write(mut e: M68kEffect, start: u64, end: u64) {
+    if e.unknown || e.fixed.contains((start, end)) { return }
+    if start >= end || end > 0x1_0000_0000 || e.fixed.len() >= 32 { e.unknown = true; return }
+    e.fixed.push((start, end))
+}
+
+priv fn M68kEffect.include(mut e: M68kEffect, f: M68kFrame, pop: i32) -> bool {
+    if e.pop < 0 { e.pop = pop; e.regs = f.regs }
+    else {
+        if e.pop != pop { return false }
+        for n in 0..15 { let _ = e.regs[n].meet(f.regs[n]) }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct M68kSpill { at: i32 = 0, value: M68kValue = M68kValue {}, saved_at: u64 = std.u64.MAX }
+
+/// Remember full, live longwords by location, not by the register that saved them.
+/// A second copy need not replace the first. Dropping excess saves loses only facts.
+priv struct M68kFrame {
+    regs: [M68kValue; 16] = [M68kValue {}; 16]
+    spills: [M68kSpill; 24] = [M68kSpill {}; 24]
+    count: u64 = 0
+    /// A live, local word saved from SR. Zero is not a local offset.
+    saved_sr: i32 = 0
+    /// Hull of writes to incoming stack data. A disjoint argument or return
+    /// address can still be read; an unknown pointer covers the whole range.
+    dirty_start: i32 = std.i32.MAX
+    dirty_end: i32 = 0
+}
+
+priv fn M68kFrame.load(f: M68kFrame, address: M68kValue) -> M68kValue {
+    if !address.stack() { return M68kValue {} }
+    let at = address.delta
+    if at >= 0 && (at + 4 <= f.dirty_start || at >= f.dirty_end) {
+        if at == 0 { return M68kValue { origin: .Pc } }
+        if at >= 4 { return M68kValue { origin: .Argument(at) } }
+    }
+    if f.slot_at(at) is .Some(slot) { return slot.value }
+    M68kValue {}
+}
+
+priv fn M68kFrame.slot_at(f: M68kFrame, at: i32) -> Option<M68kSpill> {
+    for k in 0..f.count { if f.spills[k].at == at { return .Some(f.spills[k]) } }
+    .None
+}
+
+priv fn M68kFrame.remove(mut f: M68kFrame, k: u64) {
+    f.count -= 1
+    f.spills[k] = f.spills[f.count]
+}
+
+/// The caller keys states by SP, so only the other registers need a meet.
+priv fn m68k_merge_frame(mut f: M68kFrame, other: M68kFrame) -> bool {
+    let changed = false
+    for n in 0..15 { if f.regs[n].meet(other.regs[n]) { changed = true } }
+    if f.saved_sr != 0 && f.saved_sr != other.saved_sr { f.saved_sr = 0; changed = true }
+    if other.dirty_start < f.dirty_start { f.dirty_start = other.dirty_start; changed = true }
+    if other.dirty_end > f.dirty_end { f.dirty_end = other.dirty_end; changed = true }
+    let k = f.count
+    while k != 0 {
+        k -= 1
+        let prior = f.spills[k]
+        let slot = other.slot_at(prior.at)
+        let v = if slot is .Some(s) { s.value } else { other.load(M68kValue { origin: .Input(15), delta: prior.at }) }
+        if f.spills[k].value.meet(v) { changed = true }
+        if f.spills[k].value.origin == .Unknown { f.remove(k) }
+        else if prior.saved_at != std.u64.MAX && !(slot is .Some(s) && s.saved_at == prior.saved_at) {
+            f.spills[k].saved_at = std.u64.MAX
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn M68kFrame.ambiguous(mut f: M68kFrame, private_slots: bool) {
+    f.saved_sr = 0
+    f.dirty_start = 0
+    f.dirty_end = std.i32.MAX
+    if !private_slots { for k in 0..f.count { f.spills[k].value.hint = true } }
+}
+
+/// A definite overlap, even by just one byte, destroys both proof and hint.
+/// A store through an input pointer is ambiguous here, but a caller may have
+/// supplied a known local address. Keep the entire byte range for substitution.
+priv fn M68kFrame.store(mut f: M68kFrame, mut e: M68kEffect, address: M68kValue, width: i32) -> bool {
+    if address.stack() {
+        let at = address.delta
+        let end = at + width
+        if at < f.regs[15].delta { e.below_sp = true }
+        if e.indexed && (e.below_sp || end > 0) { return false }
+        if at < 4 && end > 0 { return false }
+        if f.saved_sr < end && f.saved_sr + 2 > at { f.saved_sr = 0 }
+        let k = f.count
+        while k != 0 {
+            k -= 1
+            if f.spills[k].at < end && f.spills[k].at + 4 > at { f.remove(k) }
+        }
+        if end <= 0 { return true }
+        f.dirty_start = std.num.min(f.dirty_start, at)
+        f.dirty_end = std.num.max(f.dirty_end, end)
+    } else if e.indexed {
+        if address.hint || address.origin != .Input(13) { return false }
+    } else {
+        f.ambiguous(e.private_slots)
+        if !address.hint && address.origin == .Number {
+            let start = address.delta.to_u32().to_u64()
+            e.fixed_write(start, start + width.to_u64())
+            return true
+        }
+        if address.hint || !(address.origin is .Input(_) | .Argument(_)) { e.unknown = true; return true }
+    }
+    // Adjacent field writes through the same input need only one range in
+    // the caller. Never merge across a gap or lose either end of an overlap.
+    for prior in mut e.writes {
+        if prior.address.origin != address.origin { continue }
+        let start = prior.address.delta
+        let end = start + prior.width
+        if address.delta > end || address.delta + width < start { continue }
+        prior.address.delta = std.num.min(start, address.delta)
+        prior.width = std.num.max(end, address.delta + width) - prior.address.delta
+        return true
+    }
+    if e.writes.len() >= 32 { return false }
+    e.writes.push(M68kWrite { address, width })
+    true
+}
+
+priv fn M68kFrame.save(mut f: M68kFrame, address: M68kValue, value: M68kValue, saved_at: u64 = std.u64.MAX) {
+    if !address.stack() || value.origin == .Unknown || f.count == f.spills.len() { return }
+    if address.delta < f.regs[15].delta { return }
+    // A callee can discard stack arguments by copying the original PC over them
+    // with MOVE.L (sp)+,(sp). Its writes still count as writes in the caller.
+    if address.delta > -4 && !(address.delta >= 4 && value == (M68kValue { origin: .Pc })) { return }
+    f.spills[f.count] = M68kSpill { at: address.delta, value, saved_at }
+    f.count += 1
+}
+
+priv fn M68kFrame.valid(mut f: M68kFrame, mut e: M68kEffect) -> bool {
+    let sp = f.regs[15]
+    if !e.observe_sp(sp) { return false }
+    if sp.delta > 0 {
+        let pc = M68kValue { origin: .Pc }
+        if f.load(sp) != pc && !std.slice.any(f.regs[..15], { v => v == pc }) { return false }
+    }
+    // A released slot must not resurrect when space is allocated again.
+    if f.saved_sr < sp.delta { f.saved_sr = 0 }
+    let k = f.count
+    while k != 0 {
+        k -= 1
+        if f.spills[k].at < sp.delta { f.remove(k) }
+    }
+    true
+}
+
+/// Evaluate operands in machine order. An updating access changes the symbolic
+/// register too, so later uses of the same alias see the new displacement.
+priv fn M68kFrame.slot(mut f: M68kFrame, op: m68k.Operand, width: i32) -> M68kValue {
+    match op {
+        .Absolute { addr, .. } => M68kValue { origin: .Number, delta: addr.to_i32() }
+        .Indirect(n) => f.regs[8 + n]
+        .Disp { base: .Address(n), offset } => f.regs[8 + n].plus(offset.to_i64())
+        .Index { base: .Address(n), offset, reg, long } => {
+            let index = f.regs[reg]
+            if index.hint || !(index.origin == .Number || !long && index.origin == .LowWord) { return M68kValue {} }
+            let by = if long { index.delta.to_i64() } else { index.delta.to_i16().to_i64() }
+            f.regs[8 + n].plus(by + offset.to_i64())
+        }
+        .Predec(n) | .Postinc(n) => {
+            let at = f.regs[8 + n]
+            let by = if n == 7 && width == 1 { 2i64 } else { width.to_i64() }
+            let next = at.plus(if op is .Predec(_) { -by } else { by })
+            f.regs[8 + n] = next
+            if op is .Predec(_) { next } else { at }
+        }
+        _ => M68kValue {}
+    }
+}
+
+priv fn m68k_proof_reg(op: m68k.Operand) -> Option<u8> {
+    match op { .Data(n) => .Some(n), .Address(n) => .Some(8 + n), _ => .None }
+}
+
+priv fn M68kFrame.movem(mut f: M68kFrame, mut e: M68kEffect, i: m68k.Insn) -> bool {
+    let (list, op, load) = match (i.first, i.second) {
+        (.List(bits), dst) => (bits, dst, false)
+        (src, .List(bits)) => (bits, src, true)
+        _ => return false
+    }
+    if list == 0 { return true }
+    let width = i.size.to_i32() * list.popcount().to_i32()
+    let updating: Option<u8> = match op {
+        .Predec(n) | .Postinc(n) => .Some(8 + n)
+        _ => .None
+    }
+    let before = if op is .Predec(n) { f.regs[8 + n] } else { M68kValue {} }
+    let address = f.slot(op, width)
+    if !load && !f.store(mut e, address, width) { return false }
+    // The decoder normalizes predecrement masks. The 68000 saves the original
+    // base; a postincrement load into the base itself leaves the updated pointer.
+    for n in 0..16u8 {
+        if list & (1u16 << n.to_u16()) == 0 { continue }
+        if load {
+            if updating != .Some(n) {
+                let value = if i.size == 4 { f.load(address) } else { M68kValue {} }
+                f.regs[n] = value
+            }
+        } else if i.size == 4 {
+            let value = if updating == .Some(n) { before } else { f.regs[n] }
+            f.save(address, value, i.addr)
+        }
+        address = address.plus(i.size.to_i64())
+    }
+    true
+}
+
+priv fn M68kFrame.execute(mut f: M68kFrame, mut e: M68kEffect, i: m68k.Insn, scalar: bool) -> bool {
+    if i.op is .Link | .Unlk {
+        let .Address(n) = i.first else { return false }
+        if n == 7 { return false }
+        let old = f.regs[8 + n]
+        if i.op == .Link {
+            let .Imm(d) = i.second else { return false }
+            let at = f.regs[15].plus(-4)
+            if !e.observe_sp(at) { return false }
+            f.regs[15] = at
+            if !f.store(mut e, at, 4) { return false }
+            f.save(at, old, i.addr)
+            f.regs[8 + n] = at
+            f.regs[15] = at.plus(d)
+            return true
+        }
+        let saved = f.load(old)
+        f.regs[8 + n] = saved
+        f.regs[15] = old.plus(4)
+        // UNLK sets SP to the frame pointer before popping the old value.
+        return e.observe_sp(old)
+    }
+    if i.op is .Trapv | .Chk | .Reset || i.second == .Usp { return false }
+    if i.second == .Sr {
+        // Writing SR requires supervisor mode. A change of the interrupt mask that leaves
+        // the S bit set cannot switch from the supervisor to the user stack.
+        if i.op == .Move && f.saved_sr != 0 {
+            // A normal write to SR is privileged. Every intervening operation
+            // preserved S, so the original word must also have had S set.
+            let src = f.slot(i.first, 2)
+            if src.stack() && src.delta == f.saved_sr { return true }
+        }
+        let .Imm(value) = i.first else { return false }
+        return match i.op {
+            .Move | .Andi => value & 0x2000 != 0
+            .Ori => true
+            .Eori => value & 0x2000 == 0
+            _ => false
+        }
+    }
+    if i.op == .Movem { return f.movem(mut e, i) }
+    if i.op == .Exg {
+        let .Some(a) = m68k_proof_reg(i.first) else { return false }
+        let .Some(b) = m68k_proof_reg(i.second) else { return false }
+        let tmp = f.regs[a]
+        f.regs[a] = f.regs[b]
+        f.regs[b] = tmp
+        return true
+    }
+    let width = i.size.to_i32()
+    let src = f.slot(i.first, width)
+    // The destination can undo a source predecrement, e.g. MOVE.L -(SP),(SP)+.
+    if i.first == .Predec(7) && !e.observe_sp(src) { return false }
+    let value = match i.first {
+        .Address(n) => f.regs[8 + n]
+        .Data(n) => f.regs[n]
+        .Imm(k) => M68kValue { origin: .Number, delta: k.to_i32() }
+        _ if i.op is .Lea | .Pea => src
+        _ if i.size == 4 && i.op is .Move | .Movea => f.load(src)
+        _ if scalar && i.op is .Move | .Movea => m68k_index_load(f, src, i.size)
+        _ => M68kValue {}
+    }
+    let unary = i.second == .None
+    let dest = if i.op == .Pea { m68k.Operand.Predec(7) } else if unary { i.first } else { i.second }
+    let dst = if unary && i.op != .Pea { src } else { f.slot(dest, width) }
+    if i.op is .Cmp | .Cmpa | .Cmpi | .Cmpm | .Tst | .Btst { return true }
+    if m68k_proof_reg(dest) is .Some(n) {
+        let result = match i.op {
+            .Lea | .Moveq => value
+            .Move | .Movea if i.size == 4 => value
+            _ if scalar && n < 8 => m68k_index_data(i, f.regs[n], value)
+            .Movea if scalar && value.origin == .LowWord && !value.hint => M68kValue { origin: .Number, delta: value.delta.to_i16().to_i32() }
+            .Movea if value.origin == .Number && !value.hint => M68kValue { origin: .Number, delta: value.delta.to_i16().to_i32() }
+            .Clr if i.size == 4 => M68kValue { origin: .Number }
+            .Adda | .Addq | .Suba | .Subq if (n >= 8 || i.size == 4) && value.origin == .Number && !value.hint => {
+                let by = if i.size == 2 { value.delta.to_i16().to_i64() } else { value.delta.to_i64() }
+                f.regs[n].plus(if i.op is .Suba | .Subq { -by } else { by })
+            }
+            _ => M68kValue {}
+        }
+        f.regs[n] = result
+    } else if dest is .Indirect(_) | .Predec(_) | .Postinc(_) | .Disp { .. } | .Index { .. } | .Absolute { .. } {
+        // MOVEP's bytes are two apart, so invalidate the entire span.
+        if i.op == .Movep { width = width * 2 - 1 }
+        if !f.store(mut e, dst, width) { return false }
+        if i.first == .Sr && dst.stack() && dst.delta <= -2 { f.saved_sr = dst.delta }
+        if i.size == 4 && i.op is .Move | .Pea { f.save(dst, value, i.addr) }
+    }
+    true
+}
+
+/// A bad stack state is not a starting point for a later operand or call.
+priv fn m68k_apply_insn(mut f: M68kFrame, mut e: M68kEffect, i: m68k.Insn, scalar: bool = false) -> bool {
+    f.execute(mut e, i, scalar) && f.valid(mut e)
+}
+
+priv fn m68k_apply_call(mut f: M68kFrame, mut e: M68kEffect, callee: M68kEffect) -> bool {
+    f.call(mut e, callee) && f.valid(mut e)
+}
+
+/// A register may be returned in another register, or reloaded from a pushed
+/// argument. Replay just the unbranched prefix ending at a blocked definition.
+/// Name all registers relative to its beginning, not to a guessed function frame.
+/// A surviving input can then go back to the ordinary worklist, including joins.
+priv fn m68k_replay(im: raw.Image, w: M68kWalk, saves: M68kSaves, at: u64, bit: u8) -> Option<(u64, M68kValue)> {
+    let start = at
+    for _ in 0..MOST_M68K_TRACE {
+        if w.entries.contains(start) || w.incoming.contains(start) { break }
+        let .Some(prev) = m68k_fall_into(w, start) else { break }
+        if w.steps.get_cloned(prev)?.call && !(m68k_single_callee(im, w, prev) is .Some(to) && saves.effects.contains(to)) { break }
+        start = prev
+    }
+    let f = M68kFrame {}
+    for n in 0..16u8 { f.regs[n].origin = .Input(n) }
+    let effect = M68kEffect {}
+    let pc = start
+    loop {
+        let i = m68k_read(im, w, pc)?
+        if i.flow() == .Call {
+            let callee = saves.effects.get_view(m68k_single_callee(im, w, pc)?)?
+            if !m68k_apply_call(mut f, mut effect, callee) { return .None }
+        } else if i.flow() == .Branch {
+            if i.op is .Dbcc(_) && i.first is .Data(n) { f.regs[n] = M68kValue {} }
+        } else {
+            if !m68k_apply_insn(mut f, mut effect, i) { return .None }
+            if i.address_constant() is .Some((reg, v)) {
+                f.regs[8 + reg] = M68kValue { origin: .Number, delta: v.to_i32() }
+            } else if i.second is .Address(n) && m68k_rom_pointer(im, i) is .Some(v) {
+                f.regs[8 + n] = M68kValue { origin: .Number, delta: v.to_i32() }
+            }
+        }
+        if pc == at { break }
+        pc += i.len
+    }
+    let result = f.regs[8 + bit.trailing_zeros()]
+    if result.hint { return .None }
+    .Some((start, result))
+}
+
+/// Substitute at call entry, before any clobbers or stores. The return PC pushed
+/// by BSR/JSR is four bytes below the caller's current SP.
+priv fn M68kFrame.substitute(f: M68kFrame, value: M68kValue) -> M68kValue {
+    let v = match value.origin {
+        .Input(15) => f.regs[15].plus(value.delta.to_i64() - 4)
+        .Input(n) => f.regs[n].plus(value.delta.to_i64())
+        .Argument(at) => f.load(f.regs[15].plus(at.to_i64() - 4)).plus(value.delta.to_i64())
+        .Number | .LowWord | .LowByte => value
+        _ => M68kValue {}
+    }
+    v.hint = v.hint || value.hint
+    v
+}
+
+/// At call entry, every output other than the independently guarded A5
+/// stores must lie wholly in the caller's allocated frame. In particular
+/// the argument can point above the new return PC, never below it.
+priv fn m68k_local_outputs(f: M68kFrame, writes: [M68kWrite]) -> bool {
+    for item in writes {
+        if item.address.origin == .Input(13) { continue }
+        let at = f.substitute(item.address)
+        if !at.stack() || at.delta < f.regs[15].delta || at.delta + item.width > 0 { return false }
+    }
+    true
+}
+
+priv fn M68kFrame.call(mut f: M68kFrame, mut result: M68kEffect, callee: M68kEffect) -> bool {
+    if callee.variable_depth || callee.private_slots {
+        if !result.private_slots { return false }
+        result.variable_depth = result.variable_depth || callee.variable_depth
+        result.stream = result.stream || callee.stream
+        result.conditional_edge = result.conditional_edge || callee.conditional_edge
+    }
+    if callee.below_sp { result.below_sp = true }
+    let sp = f.regs[15].delta
+    if sp + callee.pop > 0 { return false }
+    let bottom = f.regs[15].plus(callee.lowest_sp.to_i64() - 4)
+    if !result.observe_sp(bottom) { return false }
+    let lowest_pc = sp - 4 + callee.lowest_pc
+    result.lowest_pc = std.num.min(result.lowest_pc, lowest_pc)
+    let before = f.clone()
+    // Every hinted spill was live at or above the SP that saved it. A write
+    // into caller storage or ending at/below the deepest A7 cannot hit one.
+    // Keep fixed and unknown destinations as separate obligations.
+    let disjoint = !callee.unknown && callee.fixed.is_empty() && !callee.writes.is_empty()
+    let overlap = false
+    for write in callee.writes {
+        let at = before.substitute(write.address)
+        if !at.stack() { disjoint = false }
+        else if at.delta < sp {
+            // A pointer forwarded through a wrapper may hit a deeper return PC.
+            let end = at.delta + write.width
+            if result.private_slots && (callee.variable_depth || end > bottom.delta) { return false }
+            if end > lowest_pc { return false }
+            if end > bottom.delta { overlap = true }
+        }
+        if !f.store(mut result, at, write.width) { return false }
+    }
+    if callee.unknown { f.ambiguous(result.private_slots); result.unknown = true }
+    else if !callee.fixed.is_empty() {
+        f.ambiguous(result.private_slots)
+        for (start, end) in callee.fixed { result.fixed_write(start, end) }
+    }
+    for n in 0..15 {
+        let value = callee.regs[n]
+        if value.hint {
+            if overlap { value = M68kValue {} }
+            else if disjoint || result.private_slots { value.hint = false }
+        }
+        // Substitution may itself introduce a weak value from the caller.
+        f.regs[n] = before.substitute(value)
+    }
+    f.regs[15].delta += callee.pop
+    true
+}
+
+/// Keep different outgoing argument depths separate until e.g. UNLK joins them
+/// again. Charge every instruction and branch edge, including stack-changing loops.
+priv const MOST_M68K_PROOF_EDGES: u64 = 4096
+priv const MOST_M68K_PROOF_ROUNDS: u64 = 16
+
+priv struct M68kProof {
+    pending: Vec<(u64, i32)> = []
+    frames: Map<(u64, i32), M68kFrame> = Map.new()
+    left: u64 = 0
+    blocked: bool = false
+    /// The only failed check so far was an uncertain frame pointer at UNLK.
+    weak_end: bool = false
+    index_depth: u64 = 0
+    no_exit: Map<u64, bool> = Map.new()
+    private_slots: bool = false
+    /// Conditional effects and targets never enter the ordinary summary table.
+    guarded: Map<u64, M68kEffect> = Map.new()
+    admitted: Map<u64, (u64, bool)> = Map.new()
+    buffers: Map<u64, Option<M68kStreamCall>> = Map.new()
+}
+
+/// The output is measured from the caller's SP just before the call.
+/// The stacked PC and the entire temporary byte stack lie below zero.
+/// Retain a location only when all visits agree on the same live local.
+priv fn M68kProof.buffer(mut p: M68kProof, pc: u64, to: u64, f: M68kFrame) {
+    let .Some(e) = p.guarded.get_view(to) else { return }
+    let .Some((arg, width)) = e.stream_output else { return }
+    let address = f.substitute(M68kValue { origin: .Argument(arg) })
+    let sp = f.regs[15].delta
+    let observed: Option<M68kStreamCall> = .None
+    if address.stack() && address.delta >= sp && address.delta + width <= 0 {
+        observed = .Some(M68kStreamCall { pc, to, offset: address.delta - sp, width, depth: 4 - e.lowest_sp })
+    }
+    if p.buffers.get_cloned(pc) is .Some(old) && old != observed { observed = .None }
+    p.buffers.insert(pc, observed)
+}
+
+priv fn m68k_visit(mut p: M68kProof, pc: u64, frame: M68kFrame) -> bool {
+    if p.left == 0 { return false }
+    p.left -= 1
+    let key = (pc, frame.regs[15].delta)
+    if p.frames.index_of_opt(key) is .Some(k) {
+        let states = p.frames.values_view_mut()
+        if !m68k_merge_frame(mut states[k], frame) { return true }
+    } else { p.frames.insert(key, frame.clone()) }
+    p.pending.push(key)
+    true
+}
+
+priv fn M68kProof.invoke(mut p: M68kProof, im: raw.Image, w: M68kWalk, known: Map<u64, M68kEffect>,
+                         to: u64, mut f: M68kFrame, mut result: M68kEffect) -> bool {
+    if p.private_slots && p.guarded.get_view(to) is .Some(extra) {
+        return m68k_apply_call(mut f, mut result, extra)
+    }
+    let .Some(callee) = known.get_view(to) else { p.blocked = true; return false }
+    if result.indexed { return m68k_apply_index_call(im, w, known, to, callee, mut f, mut result, p.index_depth, mut p.left) }
+    m68k_apply_call(mut f, mut result, callee)
+}
+
+/// A tail into a closed control region cannot contribute to a normal
+/// return. Never prune an edge merely because it leaves the current owner.
+priv fn M68kProof.terminal(mut p: M68kProof, im: raw.Image, w: M68kWalk, to: u64) -> bool {
+    if !w.entries.contains(to) { return false }
+    if p.no_exit.get_cloned(to) is .Some(value) { return value }
+    let value = m68k_no_exit(im, w, to)
+    p.no_exit.insert(to, value)
+    value
+}
+
+/// Some subroutines discard their own return PC on one path to share a caller's
+/// epilogue. Each proof starts from a single caller. Another caller cannot affect
+/// this BSR's continuation; a merge that loses the continuation cannot prove RTS.
+priv fn M68kProof.local_call(mut p: M68kProof, mut f: M68kFrame, mut result: M68kEffect, to: u64, next: u64) -> bool {
+    let at = f.regs[15].plus(-4)
+    if !result.observe_sp(at) || at.delta >= 0 || next > 0xffff_ffff { return false }
+    f.regs[15] = at
+    if !f.store(mut result, at, 4) { return false }
+    f.save(at, M68kValue { origin: .Resume(next.to_u32()) })
+    result.lowest_pc = std.num.min(result.lowest_pc, at.delta)
+    m68k_visit(mut p, to, f)
+}
+
+priv fn M68kProof.summary(mut p: M68kProof, im: raw.Image, w: M68kWalk, entry: u64, known: Map<u64, M68kEffect>) -> Option<M68kEffect> {
+    p.left = MOST_M68K_PROOF_EDGES
+    let initial = M68kFrame {}
+    for n in 0..16u8 { initial.regs[n].origin = .Input(n) }
+    m68k_start_proof(mut p, im, w, entry, known, initial)
+}
+
+priv fn m68k_start_proof(mut p: M68kProof, im: raw.Image, w: M68kWalk, entry: u64,
+                         known: Map<u64, M68kEffect>, initial: M68kFrame) -> Option<M68kEffect> {
+    p.frames.clear()
+    p.pending.clear()
+    p.buffers.clear()
+    p.blocked = false
+    p.weak_end = false
+    let result = M68kEffect { indexed: p.index_depth != 0, private_slots: p.private_slots }
+    let _ = m68k_visit(mut p, entry, initial)
+    while (try p.pending.pop()).ok() is .Some(key) {
+        let f = p.frames.get_cloned(key)?
+        let (pc, _) = key
+        // Straight line code needs no per-instruction frame snapshot.
+        loop {
+            if p.left == 0 { return .None }
+            p.left -= 1
+            let step = w.steps.get_cloned(pc)?
+            if step.bad { return .None }
+            let i = m68k.decode(im.bytes_at(pc)?[..step.size], 0, pc)?
+            let sp = f.regs[15].delta
+            if i.op == .Rts {
+                if sp < 0 {
+                    let back = f.load(f.regs[15])
+                    let .Resume(next) = back.origin else { return .None }
+                    if back.delta != 0 || back.hint { return .None }
+                    f.regs[15] = f.regs[15].plus(4)
+                    if !f.valid(mut result) || !m68k_visit(mut p, next.to_u64(), f) { return .None }
+                    break
+                }
+                if sp > 0 && f.load(f.regs[15]) != (M68kValue { origin: .Pc }) { return .None }
+                if !result.include(f, sp) { return .None }
+                break
+            }
+            if i.op == .Jmp && i.first is .Indirect(n) && f.regs[8 + n] == (M68kValue { origin: .Pc }) && sp >= 4 {
+                if !result.include(f, sp - 4) { return .None }
+                if !w.candidates.contains(pc) { result.pc_returns.insert(pc) }
+                break
+            }
+            let flow = i.flow()
+            match flow {
+                .Next => {
+                    if result.indexed && i.first is .Postinc(_) &&
+                        m68k_literal_copy(im, w, i, mut f, mut p.left) is .Some((next, start, count)) {
+                        if count != 0 { result.fixed_write(start, start + count) }
+                        pc = next
+                        continue
+                    }
+                    let ok = if result.indexed { m68k_index_insn(im, mut f, mut result, i) }
+                             else { m68k_apply_insn(mut f, mut result, i) }
+                    if !ok {
+                        let after = f.regs[15]
+                        p.weak_end = i.op == .Unlk && after.origin == .Input(15) && after.delta == 0 && after.hint
+                        return .None
+                    }
+                }
+                .Jump | .Branch => {
+                    if i.op is .Dbcc(_) && i.first is .Data(n) { f.regs[n] = M68kValue {} }
+                    if step.jump is .Some(to) {
+                        if flow == .Jump && to != entry && p.terminal(im, w, to) { break }
+                        if !m68k_visit(mut p, to, f) { return .None }
+                    } else {
+                        if !w.complete.contains(pc) { return .None }
+                        let targets = w.candidates.get_view(pc)?
+                        if targets.is_empty() { return .None }
+                        for to in targets { if !m68k_visit(mut p, to, f) { return .None } }
+                    }
+                    if flow == .Jump { break }
+                }
+                .Call => {
+                    if i.target() is .Some(to) {
+                        if !result.indexed && i.op == .Bsr && step.falls && to != entry && !known.contains(to) && !p.guarded.contains(to) {
+                            p.blocked = true
+                            if !p.local_call(mut f, mut result, to, pc + step.size) { return .None }
+                            break
+                        }
+                        if p.private_slots { p.buffer(pc, to, f) }
+                        if !p.invoke(im, w, known, to, mut f, mut result) { return .None }
+                    } else if p.private_slots && p.admitted.get_cloned(pc) is .Some((to, stream)) {
+                        if !p.invoke(im, w, known, to, mut f, mut result) { return .None }
+                        result.stream = result.stream || stream
+                        result.conditional_edge = true
+                    } else {
+                        if !step.falls { return .None }
+                        if !w.complete.contains(pc) { p.blocked = p.private_slots; return .None }
+                        let targets = w.candidates.get_view(pc)?
+                        if targets.is_empty() { return .None }
+                        for to in targets {
+                            let after = f.clone()
+                            if !p.invoke(im, w, known, to, mut after, mut result) || !m68k_visit(mut p, pc + step.size, after) { return .None }
+                        }
+                        break
+                    }
+                }
+                _ => return .None
+            }
+            if !step.falls { return .None }
+            pc += step.size
+            // At a specialized call, interpret the fallthrough's arguments
+            // before joining it with a branch passing a different literal.
+            if w.incoming.contains(pc) && !(result.indexed && w.steps.get_cloned(pc)?.call) {
+                if !m68k_visit(mut p, pc, f) { return .None }
+                break
+            }
+        }
+    }
+    if result.pop < 0 { .None } else { .Some(move result) }
+}
+
+/// Register bits use the same order as MOVEM, D0-D7 then A0-A6. SP is described by
+/// the number of bytes discarded in addition to the return PC.
+@derive(Copy)
+pub struct M68kReturn {
+    pub kept: u16
+    pub pop: u64
+    /// Maximum verified A7 descent in bytes for this normal-return summary.
+    /// Includes nested calls, not the incoming PC or arbitrary memory operands.
+    pub depth: u64 = 0
+}
+
+priv struct M68kSaves {
+    kept: Map<u64, u8> = Map.new()
+    restored: Map<u64, u8> = Map.new()
+    returns: Map<u64, M68kReturn> = Map.new()
+    effects: Map<u64, M68kEffect> = Map.new()
+    /// Not visible to discovery or the strict summary pass. Replay must
+    /// discharge the complete write footprint before using such a return.
+    frames: Map<u64, M68kEffect> = Map.new()
+}
+
+/// Some routines have no provable stack adjustment. In a linked wrapper a
+/// nested store may alias the saved frame pointer. A leaf may build a string
+/// on the byte stack and pop until a sentinel, possibly overwritten. Neither
+/// uncertainty allows a pop or a spill reload, but a register never written
+/// on any path still has its input value on every normal return.
+priv struct M68kUntouched {
+    pending: Vec<(u64, i32, i32)> = []
+    seen: Map<u64, (i32, i32)> = Map.new()
+    blocked: bool = false
+}
+
+/// A frameless wrapper can balance its own pushes and cleanups even when a
+/// callee's SP is not proven. This is a structural check only: never use it
+/// to locate a reload, infer a return PC, or publish a pop. Keep explicit
+/// stack stores and escaping aliases out of this fallback.
+priv fn m68k_wrapper_depth(i: m68k.Insn, depth: i32) -> Option<i32> {
+    if i.first == .Address(7) || i.first is .List(bits) && bits & 0x8000 != 0 { return .None }
+    if i.second == .Address(7) {
+        let by = match (i.op, i.first) {
+            (.Addq, .Imm(d)) | (.Adda, .Imm(d)) => if i.size == 2 { d.to_i16().to_i64() } else { d.to_i32().to_i64() }
+            (.Subq, .Imm(d)) | (.Suba, .Imm(d)) => if i.size == 2 { -d.to_i16().to_i64() } else { -d.to_i32().to_i64() }
+            (.Lea, .Disp { base: .Address(7), offset }) => offset.to_i64()
+            _ => return .None
+        }
+        let after = depth.to_i64() - by
+        if after < 0 || after > MOST_M68K_STACK_OFFSET || after & 1 != 0 { return .None }
+        return .Some(after.to_i32())
+    }
+    let from_sp = i.first is .Indirect(7) | .Disp { base: .Address(7), .. } | .Index { base: .Address(7), .. }
+    if from_sp && (i.op is .Lea | .Pea || i.second == .None) { return .None }
+    if i.second is .Indirect(7) | .Disp { base: .Address(7), .. } | .Index { base: .Address(7), .. } |
+        .Postinc(7) { return .None }
+    if i.first == .Predec(7) {
+        if i.op == .Clr && i.size == 4 { return .Some(depth + 4) }
+        return .None
+    }
+    if i.op == .Pea { return .Some(depth + 4) }
+    if i.second == .Predec(7) {
+        if i.first == .Postinc(7) || i.size != 4 { return .None }
+        if i.op == .Move { return .Some(depth + 4) }
+        if i.op == .Movem && i.first is .List(bits) { return .Some(depth + 4 * bits.popcount().to_i32()) }
+        return .None
+    }
+    if i.first == .Postinc(7) {
+        let width = match (i.op, i.second) {
+            (.Movem, .List(bits)) => 4 * bits.popcount().to_i32()
+            (.Move, .Data(_)) | (.Movea, .Address(_)) => 4i32
+            _ => return .None
+        }
+        if i.size != 4 || width > depth { return .None }
+        return .Some(depth - width)
+    }
+    .Some(depth)
+}
+
+/// Only consult established register masks. For a frameless wrapper count
+/// argument bytes actually consumed by a known callee, and reject any known
+/// incoming write that would straddle the wrapper's return slot.
+priv fn M68kUntouched.cross(mut p: M68kUntouched, saves: M68kSaves, to: u64, frame: u8, depth: i32) -> Option<(u8, i32, bool)> {
+    let .Some(mask) = saves.kept.get_cloned(to) else { p.blocked = true; return .None }
+    let .Some(effect) = saves.effects.get_view(to) else { return .Some((mask, depth, true)) }
+    if frame != 0 { return .Some((mask, depth, false)) }
+    if effect.pop > depth { return .None }
+    for write in effect.writes {
+        if write.address.stack() && write.address.delta < depth + 8 && write.address.delta + write.width > depth + 4 { return .None }
+    }
+    .Some((mask, depth - effect.pop, false))
+}
+
+priv fn M68kUntouched.summary(mut p: M68kUntouched, im: raw.Image, w: M68kWalk, entry: u64,
+                              saves: M68kSaves, weak_end: bool) -> Option<u8> {
+    p.pending.clear()
+    p.seen.clear()
+    p.blocked = false
+    let first = m68k_read(im, w, entry)?
+    let frame = match (first.op, first.first, first.second) {
+        (.Link, .Address(n), .Imm(d)) if n < 7 && d <= 0 && d & 1 == 0 => 1u8 << n
+        _ => 0u8
+    }
+    let kept: u8 = 0x7f
+    let returned = false
+    let partial = weak_end
+    let grows = false
+    let drains = false
+    let called = false
+    let stream = false
+    p.pending.push((entry, 0, 0))
+    while (try p.pending.pop()).ok() is .Some((pc, saved_depth, saved_bytes)) {
+        let depth = saved_depth
+        let bytes = saved_bytes
+        if p.seen.get_cloned(pc) is .Some((prior, _)) {
+            if prior != depth { return .None }
+            continue
+        }
+        if p.seen.len() >= MOST_M68K_PROOF_EDGES { return .None }
+        p.seen.insert(pc, (depth, bytes))
+        let step = w.steps.get_cloned(pc)?
+        if step.bad { return .None }
+        let i = m68k.decode(im.bytes_at(pc)?[..step.size], 0, pc)?
+        let next = pc + step.size
+        if i.op == .Rts {
+            if frame != 0 || depth != 0 { return .None }
+            returned = true
+            continue
+        }
+        if i.op == .Unlk {
+            let .Address(n) = i.first else { return .None }
+            if frame != 1u8 << n || !step.falls || m68k_read(im, w, next)?.op != .Rts { return .None }
+            returned = true
+            continue
+        }
+        let flow = i.flow()
+        if flow == .Call {
+            // No assumption about an unknown call, recursive edge or partial
+            // target list. A register-only callee is not an effect summary.
+            called = true
+            if i.target() is .Some(to) {
+                let (mask, after, uncertain) = p.cross(saves, to, frame, depth)?
+                kept &= mask
+                depth = after
+                partial = partial || uncertain
+            } else {
+                if !w.complete.contains(pc) { return .None }
+                let targets = w.candidates.get_view(pc)?
+                if targets.is_empty() { return .None }
+                let after: i32 = -1
+                for to in targets {
+                    let (mask, next_depth, uncertain) = p.cross(saves, to, frame, depth)?
+                    if after >= 0 && after != next_depth { return .None }
+                    after = next_depth
+                    kept &= mask
+                    partial = partial || uncertain
+                }
+                depth = after
+            }
+        } else {
+            kept &= ~step.kills
+            if flow == .Next {
+                if i.op is .Trapv | .Chk | .Reset || i.second is .Sr | .Usp { return .None }
+                if i.op == .Link {
+                    if pc != entry || frame == 0 { return .None }
+                } else if step.kills & frame != 0 { return .None }
+                if frame != 0 && i.second == .Address(7) && !(i.op is .Addq | .Subq | .Adda | .Suba | .Lea) { return .None }
+                if i.first == .Address(7) && i.op == .Exg { return .None }
+                if i.second is .List(bits) && bits & 0x8000 != 0 { return .None }
+                if frame == 0 {
+                    // Ignore only the variable byte stream. Surrounding
+                    // longword saves must still balance on every path.
+                    if i.op == .Move && i.size == 1 && i.second == .Predec(7) && i.first is .Data(_) | .Imm(_) {
+                        stream = true
+                        bytes += 1
+                    } else if i.op == .Move && i.size == 1 && i.first == .Postinc(7) && !(i.second is .Predec(7) | .Postinc(7)) {
+                        stream = true
+                        bytes -= 1
+                    } else { depth = m68k_wrapper_depth(i, depth)? }
+                }
+            } else if flow is .Jump | .Branch {
+                if step.jump is .Some(to) {
+                    // An isolated unmatched push is not a variable-depth loop.
+                    if to <= pc && p.seen.get_cloned(to) is .Some((_, before)) {
+                        if bytes > before { grows = true }
+                        if bytes < before { drains = true }
+                    }
+                    p.pending.push((to, depth, bytes))
+                } else {
+                    if !w.complete.contains(pc) { return .None }
+                    let targets = w.candidates.get_view(pc)?
+                    if targets.is_empty() || targets.len() + p.pending.len() > MOST_M68K_PROOF_EDGES { return .None }
+                    for to in targets { p.pending.push((to, depth, bytes)) }
+                }
+                if flow == .Jump { continue }
+            } else { return .None }
+        }
+        if !step.falls { return .None }
+        p.pending.push((next, depth, bytes))
+    }
+    if !returned { return .None }
+    if stream {
+        if called || !grows || !drains { return .None }
+    } else if !partial { return .None }
+    .Some(kept)
+}
+
+/// Start at leaves. Publish a caller only after all its callees have proofs; recursive
+/// cycles without independent evidence remain unknown rather than proving one another.
+priv fn m68k_preserved(im: raw.Image, w: M68kWalk) -> M68kSaves {
+    let proof = M68kProof {}
+    let known: Map<u64, M68kEffect> = Map.new()
+    let weak: Set<u64> = Set.new()
+    let current = w.entries.items()
+    current.sort()
+    let next: Vec<u64> = []
+    for _ in 0..MOST_M68K_PROOF_ROUNDS {
+        let before = known.len()
+        while (try current.pop()).ok() is .Some(entry) {
+            if proof.summary(im, w, entry, known) is .Some(effect) { known.insert(entry, move effect) }
+            else if proof.blocked { next.push(entry) }
+            else if proof.weak_end { weak.insert(entry) }
+        }
+        if known.len() == before || next.is_empty() { break }
+        std.mem.swap(mut current, mut next)
+    }
+    let masks = M68kSaves {}
+    current.clear()
+    next.clear()
+    for entry in w.entries.items_view() {
+        let kept: u8 = 0
+        let restored: u8 = 0
+        if known.get_view(entry) is .Some(effect) {
+            let regs: u16 = 0
+            for n in 0..8u8 {
+                let v = effect.regs[n]
+                if v.origin == .Input(n) && v.delta == 0 && !v.hint { regs |= 1u16 << n.to_u16() }
+            }
+            for n in 0..7u8 {
+                let v = effect.regs[8 + n]
+                if v.origin != .Input(8 + n) || v.delta != 0 { continue }
+                restored |= 1u8 << n
+                if !v.hint { kept |= 1u8 << n }
+            }
+            masks.returns.insert(entry, M68kReturn {
+                kept: regs | (kept.to_u16() << 8), pop: effect.pop.to_u64(), depth: (-effect.lowest_sp).to_u64()
+            })
+        } else {
+            current.push(entry)
+            continue
+        }
+        masks.kept.insert(entry, kept)
+        masks.restored.insert(entry, restored)
+    }
+    masks.effects = move known
+    let unwritten = M68kUntouched {}
+    for _ in 0..MOST_M68K_PROOF_ROUNDS {
+        let before = masks.kept.len()
+        while (try current.pop()).ok() is .Some(entry) {
+            if unwritten.summary(im, w, entry, masks, weak.contains(entry)) is .Some(mask) {
+                masks.kept.insert(entry, mask)
+                masks.restored.insert(entry, mask)
+            } else if unwritten.blocked { next.push(entry) }
+        }
+        if masks.kept.len() == before || next.is_empty() { break }
+        std.mem.swap(mut current, mut next)
+    }
+    for entry in w.entries.items_view() {
+        if masks.kept.contains(entry) { continue }
+        masks.kept.insert(entry, 0)
+        masks.restored.insert(entry, 0)
+    }
+    masks
+}
+
+/// The second pass can read strict summaries, never the reverse. Its
+/// normal returns depend on the caller protecting the live frame slots.
+priv fn m68k_private_summary(mut p: M68kProof, im: raw.Image, w: M68kWalk, entry: u64, saves: M68kSaves) -> Option<M68kEffect> {
+    assert p.private_slots
+    p.summary(im, w, entry, saves.effects)
+}

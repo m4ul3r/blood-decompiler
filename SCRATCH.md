@@ -405,7 +405,8 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `src/arch/x86/` | Opcode maps as text (`tables`, with AMD's FMA4, XOP and 3DNow!; `evex` for AVX-512; `apx`), decoder, Intel-syntax printer, and what instructions change apart from their operands (`effects`) |
 | `src/arch/arm64/` | ARM64 decoder, printer, and which registers an instruction reads and writes |
 | `src/arch/arm32/`, `src/arch/mips/` | ARM/Thumb and MIPS32 instruction decoders and printers |
-| `src/image/` | Shared image model and address lookups (`image`); `elf/`, `pe/` and `macho/` read the three executable formats. All use `namespace elf` |
+| `src/arch/m68k/`, `src/cfg/m68k.blood` | MC68000 decoder, printer and recursive discovery from ROM entry points |
+| `src/image/` | Shared image model and address lookups (`image`); `elf/`, `pe/` and `macho/` read linked formats. `raw/` maps headerless ROM banks |
 | `src/debug/dwarf/` | Source prototypes and layouts from embedded debug info |
 | `src/debug/pdb/` | Native MSF 7, procedure and public symbols, CodeView types and field lists |
 | `src/cfg/` | Basic blocks, tail calls, functions that never return; `discover` finds functions that nothing lists |
@@ -421,6 +422,8 @@ Stack expressions without sufficient evidence still carry a diagnostic.
 | `src/lift/arm32/` | ARM and Thumb lifting, call arguments, division helpers, context switches and return recognition |
 | `src/lift/arm64/` | ARM64 integers and memory (`arm64`), `float`, `vector`, `crypto`, `atomic` (also system calls), `call`, `frame` |
 | `src/lift/mips/` | MIPS32 delay slots (`mips`), `integer`, `memory` (also `lwl` with `lwr`), `float` (coprocessor 1), `frame`. O32 argument handling shares `src/lift/arm32/arguments` (`Taken.leads`) |
+| `src/lift/m68k/` | Raw MC68000 blocks and register SSA, memory addressing, status, calls, integer and shift operations |
+| `src/emit/m68k/` | C11 for raw MC68000 machine state, ordered memory hooks and guest control flow |
 | `src/driver/` | Command parsing, selectors and worker supervision. A failed worker leaves out the function that stopped it on the next attempt (`World.failed`, exit status 3). `BLOODCOMP_FAIL=NAME:HOW` has a function fail on purpose (`trap`, `recursion`, `memory` or `print`) |
 | `src/project/` | `session` opens a linked file or saved project for a command. `database` stores immutable inputs; `edits` and `history` keep analyst decisions. `cache` and the whole-image `index` are disposable. Both the index and the renderer use `src/emit/batch.blood` to print functions |
 | `src/emit/` | Print functions (`print`, `batch`) and disassembly (`listing`) |
@@ -516,6 +519,356 @@ tools/thumb_calls.py target/bloodcomp --verbose                 # generated func
 tools/thumb_calls.py OLD NEW --seed 2 --callers               # fails if a function got worse. Also with --plain
 tools/thumb_calls.py --strict --builds 'gcc -O2' -- TOOL       # fails if any function is not right, as in GitHub's checks
 ```
+
+## The firmware climb
+
+`tools/firmware.py` measures static discovery and decoding, separately from the C round trip.
+Use [the same mappings and roots](README.md#raw-68000-firmware) for both builds. The harness
+takes `--base-address` for a flat ROM because `--base` names an earlier build of bloodcomp.
+
+```sh
+python3 tools/firmware.py target/bloodcomp rom.bin --base-address 0x8000 --entry 0x8100 \
+    --base target/old --capstone --metrics --json target/firmware.json
+```
+
+With `--capstone`, climb `agreement_bytes`: the bytes of reached instructions whose length
+and mnemonic agree with the reference decoder. This does not check operands or behavior.
+Without a reference, `decoded_bytes` measures reach alone. In both cases, the denominator
+is all mapped bytes, including data and padding; 100% is not the goal. A reviewed, complete
+list of function starts (`--functions FILE`, one address per line, `#` comments) adds precision
+and recall without using those addresses to guide discovery.
+
+Work from the largest group of unresolved transfers or disagreements. With `--base`, loss
+of a decoded instruction, function entry, destination, table slot or resolved transfer fails
+even if totals improve. Exit 1 means a regression or no decoded code, 2 an unusable run.
+The JSON records the ROM digest, layout, entries, indirect transfers and example PCs. The
+ROM is never run.
+
+Raw `funcs` sizes cover the initial contiguous run only. `disasm` includes detached branch
+targets and assigns shared tails to the nearest root in control-flow edges, breaking ties
+by address. Unknown opcodes, unresolved jumps and mapping boundaries stop a path.
+Register values are traced through incoming paths and across calls only where the callee
+preserves the register. A new incoming path can invalidate a previous conclusion. A
+matched save and reload with a possible intervening overwrite can only suggest an
+already known callee. It cannot make new code reachable or count as resolved.
+A register that is never written can survive even without a known stack adjustment.
+The caller can sometimes prove a saved register survives: substitute the actual
+pointer arguments on every path and check all writes against the stacked PC
+and the callee's save area. A frame-relative argument can meet this test; a
+different address register by itself cannot. `barriers` lists earlier calls
+that stop a strict trace. Report counts are per affected site and register,
+not proof that a called routine actually overwrites the register.
+When a matched restore is uncertain only because of writes to fixed addresses,
+the listing gives a sufficient condition as `stack_exclusions` (address and
+byte count). The target must follow on a fresh trace under just that condition.
+It does not seed code or change the stack model, and it is not counted as resolved.
+The `stack` query separates the vector SP and explicit assignments from the
+observed minimum A7 relative to each function. A normal-return summary accounts
+for nested frames, whereas the local measurement counts only the outgoing
+return PC. Neither includes the incoming PC. The absolute analysis loses a fact
+at disagreeing arrivals, stack bank changes or calls with unknown pops; a new
+explicit A7 assignment can establish it again. If every arrival places the
+callee's saved registers away from its fixed writes, that particular crossing
+can be proved without any board assumption.
+When an indirect jump uses the untouched stacked PC after releasing the
+frame, it is a return for that entry only. Keep the register expression and
+do not pop again. The listing still counts the machine jump, not a made-up
+destination. Handler-local depths exclude the hardware frame. A fault and a
+regular exception sharing an address are reported with separate frame sizes.
+
+`--stack LOW:HIGH` is a separate contract for all active stacks. Account for
+24-bit bus aliases even when the 32-bit guest addresses differ. Keep conditional
+answers out of `complete`, the graph and comparison gates; use `stack_resolved`
+and `resolved_indirect_calls_under_stack` for the supplied interval. In the IR
+these facts may justify a call summary under the stated contract; the C always
+computes the guest PC. The base binary and Ghidra never receive the contract.
+
+`globals` reports constant A5 loads separately from the base reaching each
+use. A5 can hold a code continuation before it holds a data pointer. Meet
+callers, incoming branches, external roots and returning register effects;
+never turn the most frequent assignment into a default. A displacement or
+straight-line copy identifies a relative reference even when the absolute
+address is unknown. An index is a variable term, not an exact address.
+`--a5 ADDRESS` supplies an otherwise unbound data base at marked uses. It
+cannot override a conflicting definition. For opaque calls only a write on
+a path to a return contradicts the assumption about the continuation; a
+reset loop alone neither proves nor disproves it. C names assumed addresses
+separately, evaluates the actual register and retains bus reads and writes.
+
+An A5-relative store may hit a spill. A proved base and a proved A7 can
+separate them for a particular call. Otherwise `a5_guard` lists relative
+byte intervals per crossing, along with any fixed writes. Specializing an
+index needs the actual caller's arguments, including the right big-endian
+lanes. A zero-terminated copy from a mapped literal can bound a fixed
+output span, including when two branches pass different literals. A missing
+terminator or a ROM alias rules that out. Following a pointer just stored
+to an A5 cell requires an intact longword and a separate `ram` condition:
+explicit even `--a5`, coherent data RAM, no asynchronous changes, no ROM
+aliases. A prior guarded call's target and its preservation conditions
+travel separately. A fresh trace
+must reach the same singleton; none of this information goes back into
+discovery. `resolved_indirect_calls_under_profile` includes the declared
+base, whereas `resolved_indirect_calls_under_stack` excludes assumptions
+about A5. Both are separate from the unconditional count.
+
+At a join, preserve only facts true on every incoming path. Interleaved calls in a
+loop must each have an independent local definition and meet every crossed call's
+preservation obligations. `conditional: true` is a weaker hint for a saved, locally
+defined pointer crossing a call without a preservation summary. It never supplies
+evidence for the next discovery round. The comparison reports these hints separately.
+Raw queries do not use the linked-image cache or saved projects.
+
+When a computed jump chooses one of several continuations, trace the
+destination and the equality required by the earlier edge on the same
+paths. Use only complete selector edges. A tail into a closed region has
+no normal exit only if every successor is present, including the return
+site of every call. An SP assignment does not establish that property.
+
+`preserves` in `stack` lists address registers unchanged on normal returns.
+The independent frame pass checks the save, any nested calls, the exact
+reload, and the return on each path assuming that nonlocal writes cannot
+overwrite live frame slots. `if_frame_intact` is not a return summary for
+lifting. A zero-terminated byte stack must push only nonzero bytes above
+the sentinel and drain exactly through it. Keep different push counts
+apart while bounding the quotient after each division. Count a bitwise
+division as a full quotient only after 32 rounds with an initially zero
+remainder. Losing a numeric bound need not lose the conditional pop;
+never report a saturated iteration count as a depth. Compare the entire
+output, including sign and terminator, with the callee's stack window.
+`frame_guard` records the local load
+and earlier crossings needed by the call. Joint loop proofs require a
+definition for every member; conditional callee summaries may use only
+previously established targets. Neither these guards nor the observed
+`selector_origins` of a mutable table index make a target exhaustive.
+Only a bounded frame with no conditional edges or unknown stores can
+be discharged by a finite write check. Prove any output pointers land
+in the caller's allocated frame on every path, and retain the remaining
+absolute and A5 writes as exclusions. Any resulting return summary belongs
+to that invocation alone, never to the callee in general.
+Register locations in `save_slots` require the original saving instruction
+to reach matching reloads on every returning path. Equality of values at
+a join does not imply a common save site. The optional C observation hook
+uses the address and value of the original bus operation, never a new load.
+
+An alternative to a generic write summary is to replay an individual
+caller's paths to a register transfer under `--stack`. Start at one entry
+with arbitrary registers and no saved values. Track the same entry-relative
+A7 through nested calls. Exact mapped loads can supply bytes of a literal;
+other nonstack reads are unknown. Forget released bytes, reject writes to
+live register pushes and return PCs, and require the matching return address
+at the original stack position. An unknown caller store invalidates the
+stack facts. An unknown callee store ends the proof. Do not prune an
+unknown branch, count an unverified earlier call, or report a truncated
+loop as a bound. The resulting `stack_replay` does not supply a general
+callee return mask. Each outer call on a successfully checked prefix
+can use its own verified pop and the intersection of all returning paths.
+Test the last invocation separately: failing to verify its return must
+not lose its independently proved target. A stop describes the limit of
+this proof only.
+For an earlier call on a failed path, replay a fresh prefix through its
+own return. Never publish facts straight from a partially explored path.
+Keep the supporting proof with a qualified return, including RAM accesses
+that are unnecessary to establish the target but necessary for its effects.
+An invocation can discharge a nested JSR through a register when its
+actual operand is known at every visit and agrees with the sole candidate.
+Keep these nested checks with the outer proof. Neither that site nor the
+callee in general acquires a return effect from this use.
+
+If stack-only replay stops, a separate pass can use coherent RAM under
+the explicit A5 and stack contracts. Require the base to agree at the
+fresh entry and never rebind a clobbered A5. Follow absolute and relative
+accesses by physical byte, including bus wrap. Start with no RAM facts.
+Union all output ranges but intersect returned bytes, registers and flags
+before the next outer call. A bounded mask must cover every submask.
+For a loop-carried call, compute the actual target at each visit and
+verify the return before continuing. The call cannot justify itself.
+Unknown stores and exhausted bounds stop the proof. A side-effect-free
+status test with a sole EQ/NE back edge has one possible exit condition.
+Check the state there without assuming that the exit ever occurs. Never
+forward any byte of a polled cell, including aliases through other widths.
+Fixed outputs outside the data window can be excluded from the stack but
+cannot supply inputs. Reuse register-only arithmetic summaries without
+guessing numeric results or the CCR. These are facts about normal returns,
+not a model of interrupt delivery.
+Close small counter loops only when rechecking every possible back edge
+stops weakening the head. Union all writes and intersect returning facts
+even when the trip count is unknown. Leave moving stores to instruction
+replay. For a bounded digit stream, check the actual destination against
+live saves, stacked PCs and the reread pointer, and retain every possible
+length rather than assuming a typical number of digits.
+After a zero-extended byte, a shifted or scaled word can bound a
+nonnegative index. Charge the whole span unless a constant multiplication
+or counted walk establishes a progression. In that case check every
+possible write, not any gaps between records. Reject word wrap or an
+unknown long index, and invalidate every overlapping
+RAM fact, including pointers starting before that span. These bounds
+do not establish actual index values or the size of a declared object.
+
+Account for pending alternatives within the current invocation; a
+suspended caller cannot consume the callee's branch allowance. The
+shared instruction limit and maximum call depth still apply. Keep known
+scan prefixes exact. For a strided probe with a range of possible starts,
+each starting address needs a zero on its own progression. Include all
+earlier undecided hits. The 16-bit iteration count can wrap independently
+of the cursor. A contiguous RAM write interval is not one fact per byte.
+An independently counted walk can have one more exit: the post-loop
+comparison rejects the one-past cursor. Require the same counter, signed
+word limit and stride on the back edge. A limit from one search says
+nothing about another search over the same bytes.
+
+At a repeated call sequence that increments a local counter, recheck
+the body after every loss of facts at the loop head. An already covered
+back edge is not a return. Keep the pending exit paths and still require
+an actual normal return before applying effects to a caller.
+
+For an unresolved moving store report the local separation requirement,
+not an assumed array size. Replaying a fresh prefix with an immediate exit
+at an undecided probe or fill can expose an independent obstacle. Retain
+the separate stop or the sites reached on completion, and local checks.
+Do not reuse its path state, pending branches, return facts or instruction
+allowance for a real proof.
+For a store through an incoming pointer, the independent question can
+instead grant separation from the stack, ROM and sampled inputs. Discard
+RAM facts that might alias it. The observed prefix of output offsets
+does not establish the size of the object or any callee-wide effect.
+
+For a decimal formatter the precision cap is local, not an output bound.
+Track the carry byte, point, directional padding loops and counted copy.
+The count passed to a DBF loop entered at its test is the low word of
+the cursor difference plus one. Require no truncation before deriving a
+copy bound. Under ordered scratch pointers, a single sign contributes to
+the result and the full destination span but not to that copy. A stack
+window between direct frame references is not proof that every path
+stays inside it. Keep this evidence separate from register preservation.
+
+Copies of one ranged stack cursor have a common unknown displacement,
+not independently chosen endpoints. Only a full copy or a fixed offset
+keeps that exact identity. A varying addend still translates the upper
+endpoint by at most its maximum. A backward update can establish a one-sided order
+if an intact earlier byte stops propagation and cannot itself be skipped.
+This can bound the difference without making either pointer concrete.
+A separately bounded low word is enough for DBF itself, but its unknown
+high word stays unknown on exit.
+
+For a conditional selector update, the arm with no index can still have
+the original sentinel. Do not forget the sentinel and the selected index
+at the same join before the default test. Word indexing and long indexing
+require separate checks, especially after extending and scaling a selector.
+Retain the scale through an intact byte lane only if the whole interval
+survives narrowing. A word reload cannot use that lane as a complete
+index. If two fields come from one small selection, consider each possible
+value once rather than combining unrelated choices of its fields.
+
+Use a signed long interval for a count only after a full-width definition
+or comparison. A partial word cannot supply a long count. At a bounded
+fill the union of writes matters for noninterference, the intersection
+for known bytes. The last arithmetic update defines the flags. In
+particular SUB of one from the signed minimum sets V and BGE exits.
+An intact, live long can carry a signed guard across a nested call.
+Infer a summand's bounds from a tested sum only when no possible sum
+wraps. A negative sign alone does not bound an ADDQ/BNE fill tightly
+enough. The same long may be read again after the loop: keeping the
+stacked PC safe and keeping the input intact can require different limits.
+
+If a reduction first subtracts the remainder modulo the chunk width, all
+later nonzero counts are positive multiples of that width. Subtracting a
+whole width cannot wrap. Derive the width and maximum number of chunks
+from the instructions, and keep the requirement that the live registers
+and iteration slot survive intervening calls and stores explicit.
+
+In a signed threshold loop the zero after the positive powers of ten
+does not stop a negative input. Follow only the decoded stride within
+the same mapping. A later read of the signed minimum bounds the stores
+even if the chunk is reloaded each time. It is not an extension of the
+table. Check the whole resulting range of stack cursors, not just one
+possible length or the final copy count.
+
+For directly attributable TST.W reads a zero maximum fixes the whole
+word. Neither lane may overlap a write. This proof sits between coherent
+RAM and explicit byte values. A test of a different width cannot use it.
+
+Only a further pass may consume explicit `--byte` values at directly
+attributable byte tests. Keep sampled bytes separate from all written
+bytes and all declared words. A zero written during startup cannot
+establish a permanent transport mode. Instrument the real byte read
+when requested; never replace the input with its declared value.
+
+Runtime watches open after the actual save and close at the matching
+reload in that invocation. Test intervening stores against both ends of
+each circular 24-bit interval, even when the reloaded value is unchanged.
+Report missing coverage separately. The watch does not see external
+stores and cannot establish a static target.
+
+`--word` is a separate contract on a physical 16-bit read. For a mutable
+selector, list constant and unknown writes to witnessed addresses and
+state changes in each case. Do not infer a bound from those sightings.
+Require a compatible declaration for every incoming selector address and
+reject conflicting known writes. For a loop, enumerate each induction
+value below the declared limit, not just the multiples allowed for the
+limit itself. Discharge the resulting writes only if the stack avoids all
+of them. These facts do not enter discovery or the earlier score tiers.
+
+An indirect instruction still has a null `target`. Its `candidates` are distinct destinations.
+Only `complete: true` and a decoded instruction at every destination count as resolved.
+For indexed dispatch, `tables` gives the first slot address, the width in bytes and
+the ordered `targets` (including repeats). Several callers may pass different tables to
+one dispatch. A bounded selector can establish the complete set; a return path that
+skips over inline offsets can identify possible callees but cannot prove a bound. A
+state word indexing offsets directly behind a jump can also suggest labels when the
+first offset skips the entire array and all the others point to code beyond it.
+`state_word` names a witnessed base register and displacement when a loaded
+word directly selects a byte offset. The slot guard is then an even, in-range
+value, not an assertion about RAM. A signed upper bound alone does not exclude
+negative selectors. For a selector from 4(SP), independently established caller
+pushes on every incoming path can settle that question.
+Jump destinations normally stay labels. A called dispatcher that jumps through
+several pointer tables can also reach independent routines with their own matched
+frames. A gap after a return must be entirely accounted for, either by framed
+routines or by a bounded group of helpers with known callees and matching stack
+cleanup or a verified shared suffix. An address taken for a register call can
+also identify a separately framed function without proving the register survived
+an intervening call. `table_slots` counts each mapped slot only once.
+
+Use `--ghidra CAPTURE` for a separate Ghidra project initialized only from the ROM,
+its maps and the declared roots. On first use this needs PyGhidra 3 and
+`GHIDRA_INSTALL_DIR`. A cached reference must match the input digest, mapping,
+vectors and roots. Ghidra's independently discovered listing is distinct from its
+SLEIGH decoder applied at other aligned addresses. `listing_targets` records the
+machine edges, `switch_cases` the decompiler's higher-level view, which can include
+a default reached by a separate guard. A tail jump classified as a call by Ghidra
+can have the same destination. The JSON keeps both differences for review.
+
+`ir` on raw 68000 code uses the recovered transfer graph, not the contiguous `funcs`
+size. Unknown destinations remain explicit, including a default edge when indirect
+targets are incomplete. Inputs 0–7 are D0–D7, 8–15 A0–A7, 16–20 the XNZVC bits,
+21 the upper SR and 22 the inactive stack pointer. `sp0` denotes A7 on entry.
+Memory accesses are big-endian and retained in order even when a load looks dead.
+These are instruction semantics, not a simulation of bus cycles, peripherals,
+alignment faults or asynchronous interrupts. `m68k_raise_if` marks synchronous
+exceptions; the graph describes the normal path, not execution of a handler.
+
+Calls expose the machine register inputs, stacked PC and status, not a guessed C
+argument list. `call` and `.high` stand for the D0 and D1 outputs. Other register
+values and SP after the call require callee evidence or become undefined. `return`
+uses the same D0/D1 convention, with the popped PC and other changed values shown
+alongside it. Raw `diagnostics` reports unsupported instructions, unresolved jumps
+and uncertain stack adjustments; an empty report is not a behavioral verdict.
+
+Raw C uses the same instruction lifter but materializes state at block boundaries.
+In particular it does not use a predicted callee's clobber mask or stack adjustment
+to execute a call. It stacks the real continuation and dispatches on the calculated
+PC, including for returns that edit or discard that continuation. A jump to a block
+not in the selected unit reports `M68K_UNMAPPED`. The standalone `sub_...` definitions
+run local edges and return `M68K_TRANSFER` to request dispatch elsewhere. The
+`unit` dispatcher shares a block budget across all calls. Unobserved loads are
+still bus operations. A conditional value carries only the chosen arm's uncertainty;
+undefined flags remain marked until overwritten or consumed. Synchronous exceptions
+return a vector and faulting PC, not an emulated exception frame.
+For local loops and forward conditionals the C follows lexical control flow.
+Every block remains addressable through the resume switch, even inside a loop.
+Register and load names refer to the current block, not inferred source variables.
+Only group CCR updates when all affected bits match the same operation; an
+intervening flag write can require independent expressions instead.
 
 ## The climb
 

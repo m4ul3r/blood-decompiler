@@ -1,0 +1,158 @@
+namespace lift
+
+priv fn m68k_example(move bytes: Vec<u8>, spec: raw.Spec = raw.Spec {}) -> M68kLifted fails { elf.Unsupported } {
+    let im = raw.load(move bytes, spec)?
+    let code = cfg.discover_m68k(im, true)
+    lift_m68k(im, code, im.entries[0])
+}
+
+priv fn m68k_output(result: M68kLifted, block: u32, name: str) -> u32 fails { NotFound } {
+    for (key, id) in result.outputs.get(block)? { if key == name { return result.f.resolve(id) } }
+    fail NotFound {}
+}
+
+test "m68k a machine return exposes the PC, stack, register outputs and both result words" {
+    // moveq #4,d0; subq.w #1,d0; moveq #-1,d2; rts
+    let r = m68k_example(b"\x70\x04\x53\x40\x74\xff\x4e\x75")?
+    let .Return { value, high, .. } = r.f.blocks[1].end else { assert false; return }
+    assert r.f.as_const(value) == .Some(3) && r.f.node(high).op == .Input && r.f.node(high).imm == 1
+    assert r.f.as_const(m68k_output(r, 1, "d2")?) == .Some(0xffff_ffff)
+    assert r.f.as_const(m68k_output(r, 1, "n")?) == .Some(1)
+    let pc = r.f.node(m68k_output(r, 1, "pc")?)
+    let sp = r.f.node(m68k_output(r, 1, "sp")?)
+    assert pc.op == .Load && pc.bits == 32 && r.f.node(pc.a).op == .Frame && r.f.node(pc.a).imm == 0
+    assert sp.op == .Frame && sp.imm == 4 && r.problems.is_empty()
+}
+
+test "a conditional merge and a DBF back edge use m68k SSA phis" {
+    // tst.l d0; beq $8; moveq #3,d0; bra $a; moveq #7,d0; rts
+    let r = m68k_example(b"\x4a\x80\x67\x04\x70\x03\x60\x02\x70\x07\x4e\x75")?
+    let .Branch { cond, yes, no } = r.f.blocks[1].end else { assert false; return }
+    assert r.f.node(cond).op == .Eq && r.f.blocks[yes].addr == 8 && r.f.blocks[no].addr == 4
+    let join = r.f.blocks.find({ b => b.addr == 10 })
+    let .Some(b) = join else { assert false; return }
+    let .Return { value, .. } = b.end else { assert false; return }
+    let phi = r.f.node(value)
+    assert phi.op == .Phi && b.preds.len() == 2
+    let args = [r.f.as_const(arg) for arg in r.f.phis[phi.imm].args]
+    assert args.contains(.Some(3)) && args.contains(.Some(7))
+    // moveq #1,d0; addq.l #1,d1; dbf d0,$2; rts
+    let looped = m68k_example(b"\x70\x01\x52\x81\x51\xc8\xff\xfc\x4e\x75")?
+    let .Branch { yes: back, no: leave, .. } = looped.f.blocks[2].end else { assert false; return }
+    assert back == 2 && looped.f.blocks[leave].addr == 8
+    assert looped.f.phis.any({ p => p.block == back && p.variable == 0 && p.args.len() == 2 })
+}
+
+test "DBcc preserves the upper half and skips decrement on true, including zero rollover" {
+    // dbeq d0,$0
+    let .Some(i) = m68k.decode(b"\x57\xc8\xff\xfe", 0, 0) else { assert false; return }
+    for (word, z, after, taken) in [(0xabcd0002u64, 1u64, 0xabcd0002u64, 0u64), (0xabcd0002, 0, 0xabcd0001, 1), (0xabcd0000, 0, 0xabcdffff, 0)] {
+        let l = m68k_test_lifter()
+        l.write(0, l.f.constant(32, word))
+        l.write(M68K_Z, l.f.constant(32, z))
+        let cond = m68k_branch(mut l, i)
+        assert l.f.as_const(cond) == .Some(taken)
+        assert l.f.as_const(l.read(0)) == .Some(after) && l.f.as_const(l.m68k_flag(M68K_Z)) == .Some(z)
+    }
+}
+
+test "an indirect stack return uses the loaded PC without a second pop or an invented destination" {
+    // MOVEA.L (sp),a0; ADDA.W #12,sp; JMP (a0). The callee removes two arguments.
+    let r = m68k_example(b"\x20\x57\xde\xfc\0\x0c\x4e\xd0")?
+    assert r.problems.is_empty() && r.f.blocks[1].end is .Return { .. }
+    let pc = m68k_output(r, 1, "pc")?
+    let sp = r.f.node(m68k_output(r, 1, "sp")?)
+    assert r.f.node(pc).op == .Load && pc == m68k_output(r, 1, "a0")?
+    assert sp.op == .Frame && sp.imm == 12 && r.f.blocks[1].stmts.len() == 1
+    // The pointer came from an argument, not the stacked PC.
+    let bad = m68k_example(b"\x20\x6f\0\x04\xde\xfc\0\x0c\x4e\xd0")?
+    assert bad.f.blocks[1].end is .Unknown(_) && bad.problems.any({ p => p.category == .UnresolvedJump })
+}
+
+test "a raw call pushes its return PC and a proved callee cleanup reaches the next load" {
+    // pea (a0); bsr $8; move.l (sp),d0; rts; movea.l (sp),a0; adda.w #8,sp; jmp (a0)
+    let r = m68k_example(b"\x48\x50\x61\x04\x20\x17\x4e\x75\x20\x57\xde\xfc\0\x08\x4e\xd0")?
+    assert r.problems.is_empty() && r.f.calls.len() == 1 && r.f.calls[0].callee == .Direct(8)
+    let .Store { addr, value } = r.f.blocks[1].stmts[1] else { assert false; return }
+    assert r.f.node(addr).op == .Frame && r.f.node(addr).imm.to_i64() == -8 && r.f.as_const(value) == .Some(4)
+    assert r.f.calls[0].args[15] == addr
+    let .Return { value: x, .. } = r.f.blocks[1].end else { assert false; return }
+    let load = r.f.node(x)
+    assert load.op == .Load && r.f.node(load.a).op == .Frame && r.f.node(load.a).imm == 0
+}
+
+test "an unresolved register call preserves the dynamic target but not an unproved SP" {
+    // jsr (sp); move.l (sp),d0; rts
+    let r = m68k_example(b"\x4e\x97\x20\x17\x4e\x75")?
+    let .Pointer(target) = r.f.calls[0].callee else { assert false; return }
+    assert r.f.node(target).op == .Frame && r.f.node(target).imm == 0
+    assert r.problems.any({ p => p.category == .UnresolvedJump }) && r.problems.any({ p => p.category == .Stack })
+    let .Return { value, .. } = r.f.blocks[1].end else { assert false; return }
+    assert r.f.node(r.f.node(value).a).left_by() == .Some((M68K_SP, 0))
+}
+
+test "proved table slots become computed PC cases and partial ones retain an unknown exit" {
+    // cmpi.w #2,d0; bhi $1c; add.w d0,d0; move.w 6(pc,d0.w),d0; jmp 2(pc,d0.w); 3 slots with one repeat
+    let r = m68k_example(b"\x0c\x40\0\x02\x62\x16\xd0\x40\x30\x3b\0\x06\x4e\xfb\0\x02\0\x0a\0\x06\0\x0a\x4e\x75\x4e\x71\x4e\x75\x4e\x75")?
+    let .Switch { cases, default, .. } = r.f.blocks[3].end else { assert false; return }
+    assert default == ir.NONE && cases.len() == 2
+    for c in cases { assert r.f.blocks[c.block].addr == c.value && (c.value == 22 || c.value == 26) }
+    // move.w (a3),d0; move.w 6(pc,d0.w),d0; jmp 2(pc,d0.w); 2 unchecked slots
+    let s = m68k_example(b"\x30\x13\x30\x3b\0\x06\x4e\xfb\0\x02\0\x04\0\x06\x4e\x75\x4e\x75")?
+    let .Switch { value, default: other, .. } = s.f.blocks[1].end else { assert false; return }
+    assert other != ir.NONE && s.f.blocks[other].end is .Unknown(dest) && dest == value
+    assert s.problems.any({ p => p.category == .UnresolvedJump && p.addr == 6 })
+}
+
+test "MC68000 status writes distinguish CCR from a supervisor-to-user stack switch" {
+    let l = m68k_test_lifter()
+    l.write(M68K_SR, l.f.constant(32, 0x2700))
+    l.write(M68K_SP, l.f.constant(32, 0x3000))
+    l.write(M68K_OTHER_SP, l.f.constant(32, 0x4000))
+    // move.w #$15,ccr; seq d0; move.w #2,sr
+    l.write(0, l.f.constant(32, 0xabc000))
+    let .Some(ccr) = m68k.decode(b"\x44\xfc\0\x15", 0, 0) else { assert false; return }
+    assert m68k_special(mut l, ccr)
+    assert l.f.as_const(m68k_status(mut l, true)) == .Some(0x2715)
+    let .Some(seq) = m68k.decode(b"\x57\xc0", 0, 4) else { assert false; return }
+    assert m68k_special(mut l, seq)
+    assert l.f.as_const(l.read(0)) == .Some(0xabc0ff)
+    let .Some(sr) = m68k.decode(b"\x46\xfc\0\x02", 0, 6) else { assert false; return }
+    assert m68k_special(mut l, sr)
+    assert l.f.as_const(l.read(M68K_SP)) == .Some(0x4000) && l.f.as_const(l.read(M68K_OTHER_SP)) == .Some(0x3000)
+    assert l.f.as_const(m68k_status(mut l, true)) == .Some(2) && l.f.calls.is_empty()
+}
+
+test "raw MCU loads are ordered even when overwritten, and bank boundaries stop fallthrough" {
+    // move.w (a0),d0; moveq #3,d0; rts. The final instruction is in a separate mapping.
+    let r = m68k_example(b"\x30\x10\x70\x03\x4e\x75", raw.Spec { maps: [(0, 0, 4), (4, 4, 2)], entries: [0, 4] })?
+    assert r.f.blocks[1].end is .Unknown(to) && r.f.as_const(to) == .Some(4)
+    let .Load(id) = r.f.blocks[1].stmts[0] else { assert false; return }
+    assert r.f.live()[id] && r.problems.any({ p => p.category == .IncompleteAnalysis })
+}
+
+test "m68k calls retain a saved data register but not an unprotected partial overwrite" {
+    // moveq #42,d2; bsr 8; move.l d2,d0; rts; [save d2]; clr.w d2; [restore d2]; rts
+    for saved in [false, true] {
+        let bytes: Vec<u8> = b"\x74\x2a\x61\x04\x20\x02\x4e\x75"
+        if saved { bytes.push_bytes(b"\x2f\x02") }
+        bytes.push_bytes(b"\x42\x42")
+        if saved { bytes.push_bytes(b"\x24\x1f") }
+        bytes.push_bytes(b"\x4e\x75")
+        let r = m68k_example(move bytes)?
+        let .Return { value, .. } = r.f.blocks[1].end else { assert false; return }
+        if saved { assert r.f.as_const(value) == .Some(42) }
+        else { assert r.f.node(value).left_by() == .Some((2, 0)) }
+    }
+}
+
+test "a verified untouched address register survives in SSA without guessing a stack adjustment" {
+    // lea 28(pc),a2; bsr 10; move.l a2,d0; rts. The wrapper calls a leaf
+    // whose store may hit the saved A6, but neither writes A2.
+    let r = m68k_example(b"\x45\xfa\0\x1c\x61\x04\x20\x0a\x4e\x75\x4e\x56\0\0\x61\x04\x4e\x5e\x4e\x75\x4e\x56\0\0\x42\x90\x4e\x5e\x4e\x75")?
+    let .Return { value, .. } = r.f.blocks[1].end else { assert false; return }
+    assert r.f.as_const(value) == .Some(30)
+    assert r.problems.any({ p => p.category == .Stack && p.addr == 4 })
+    let popped = r.f.node(m68k_output(r, 1, "pc")?)
+    assert popped.op == .Load && r.f.node(popped.a).left_by() == .Some((M68K_SP, 0))
+}

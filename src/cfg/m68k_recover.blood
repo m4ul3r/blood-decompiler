@@ -1,0 +1,268 @@
+/// Follow indirect edges only after direct discovery has settled. The edges can lead to
+/// previously unseen code, which in turn can add more predecessors to a dispatch.
+namespace cfg
+
+priv const MOST_M68K_TRACE: u64 = 24
+priv const MOST_M68K_DISPATCH_PATHS: u64 = 64
+
+/// A guard in front of the last join is no proof about the other path. Keep branches in
+/// execution order, including the distinction between taking one and falling through it.
+priv fn m68k_trace(im: raw.Image, w: M68kWalk, at: u64) -> Vec<m68k.Insn> {
+    let trace: Vec<m68k.Insn> = []
+    let pc = at
+    while trace.len() < MOST_M68K_TRACE {
+        let .Some(i) = m68k_read(im, w, pc) else { break }
+        if !trace.is_empty() && (i.flow() == .Call || i.flow() == .Jump && i.target().is_none()) { break }
+        trace.push(i)
+        if w.entries.contains(pc) { break }
+        let prev = m68k_fall_into(w, pc)
+        if w.incoming.get_view(pc) is .Some(edges) {
+            if edges.len() != 1 || prev.is_some() { break }
+            pc = edges[0]
+        } else if prev is .Some(from) { pc = from }
+        else { break }
+        if pc == at { break }
+    }
+    trace.reverse()
+    trace
+}
+
+/// Code after an inline call table, or a dispatcher table supplied by a caller, can
+/// delimit the data independently of the index. Never scan past the largest legal array.
+priv fn m68k_next_code(w: M68kWalk, trace: [m68k.Insn], shared: bool) -> Option<u64> {
+    let i = trace[trace.len() - 1]
+    let load = trace.len() - 2
+    let .Index { base: from, offset, .. } = trace[load].first else { return .None }
+    if !shared && (i.op != .Jsr || !(i.first is .Index { .. })) { return .None }
+    let base = m68k_slot_base(trace, load, from)?.wrapping_add(offset.to_u32()).to_u64()
+    for slot in 1..=MOST_M68K_SLOTS * 2 {
+        let addr = base + 2 * slot
+        if w.steps.get_cloned(addr) is .Some(step) && !step.bad { return .Some(addr) }
+    }
+    .None
+}
+
+/// A long pushed immediately before a direct call is read at 4(SP) on entry:
+/// the only intervening store is the return PC in the adjacent four bytes.
+priv fn m68k_pushed_long(im: raw.Image, w: M68kWalk, push: m68k.Insn) -> Option<u32> {
+    if push.op == .Pea && push.first is .Absolute { addr, .. } { return .Some(addr) }
+    if push.op != .Move || push.size != 4 || push.second != .Predec(7) { return .None }
+    if push.first is .Imm(value) { return .Some(value.to_u32()) }
+    let .Data(reg) = push.first else { return .None }
+    if w.entries.contains(push.addr) || w.incoming.contains(push.addr) { return .None }
+    let set = m68k_read(im, w, m68k_fall_into(w, push.addr)?)?
+    if !(set.op is .Moveq | .Move) || set.size != 4 || set.second != .Data(reg) { return .None }
+    let .Imm(value) = set.first else { return .None }
+    .Some(value.to_u32())
+}
+
+/// Check every caller against the independently witnessed table extent, not the
+/// signed compare alone. Follow joins of pushes but no potential alias, call
+/// return or change of SP. Cycles and excessive fan-in exhaust the same budget.
+priv fn m68k_arguments_fit(im: raw.Image, w: M68kWalk, entry: u64, slots: u64) -> bool {
+    if im.entries.contains(entry) || w.incoming.contains(entry) || m68k_fall_into(w, entry).is_some() { return false }
+    let .Some(calls) = w.callers.get_view(entry) else { return false }
+    if calls.is_empty() || calls.len() > MOST_M68K_DISPATCH_PATHS { return false }
+    let pending: Vec<u64> = []
+    for at in calls {
+        let .Some(call) = m68k_read(im, w, at) else { return false }
+        if call.target() != .Some(entry) { return false }
+        pending.push(at)
+    }
+    let left = MOST_M68K_DISPATCH_PATHS
+    while (try pending.pop()).ok() is .Some(pc) {
+        if left == 0 || w.entries.contains(pc) { return false }
+        left -= 1
+        if w.incoming.get_view(pc) is .Some(edges) {
+            if edges.len() + pending.len() > left { return false }
+            for from in edges {
+                let .Some(branch) = m68k_read(im, w, from) else { return false }
+                if branch.op != .Bra { return false }
+                pending.push(from)
+            }
+        }
+        if m68k_fall_into(w, pc) is .Some(prev) {
+            let .Some(push) = m68k_read(im, w, prev) else { return false }
+            if push.op == .Nop { pending.push(prev); continue }
+            let .Some(value) = m68k_pushed_long(im, w, push) else { return false }
+            if value.to_u64() >= slots { return false }
+        } else if !w.incoming.contains(pc) { return false }
+    }
+    true
+}
+
+priv struct M68kDispatch {
+    tables: Vec<M68kTable> = []
+    complete: bool = true
+}
+
+priv fn m68k_include_table(mut d: M68kDispatch, move found: Option<M68kTable>) {
+    let .Some(t) = move found else { d.complete = false; return }
+    if !t.complete { d.complete = false }
+    for other in mut d.tables {
+        if other.address != t.address { continue }
+        if other.state_word != t.state_word { other.state_word = .None }
+        if t.width != other.width || t.targets != other.targets { d.complete = false }
+        return
+    }
+    d.tables.push(move t)
+}
+
+/// A shared dispatcher can receive the address of a different table from each predecessor.
+/// In particular the sequence that sets up An can end in a BSR/JSR *to* the dispatcher.
+/// That edge enters the callee: this is not propagation across a call's return.
+priv fn m68k_dispatch(im: raw.Image, w: M68kWalk, at: u64) -> M68kDispatch {
+    let d = M68kDispatch {}
+    let trace = m68k_trace(im, w, at)
+    if trace.len() < 2 || !(trace[trace.len() - 2].first is .Index { .. }) { return d }
+    let next = m68k_next_code(w, trace, false)
+    if m68k_table(im, w, trace, next) is .Some(t) { m68k_include_table(mut d, .Some(move t)); return d }
+    let start = trace[0].addr
+    if !w.entries.contains(start) || !w.callers.contains(start) { return d }
+    let paths: Vec<u64> = []
+    if im.entries.contains(start) { d.complete = false }
+    if w.callers.get_view(start) is .Some(calls) {
+        if calls.len() > MOST_M68K_DISPATCH_PATHS { return d }
+        for source in calls { paths.push(source) }
+    }
+    if w.incoming.get_view(start) is .Some(edges) {
+        if edges.len() + paths.len() > MOST_M68K_DISPATCH_PATHS { return d }
+        for source in edges { paths.push(source) }
+    }
+    if m68k_fall_into(w, start) is .Some(prev) {
+        if w.steps.get_cloned(prev) is .Some(step) && step.call { d.complete = false }
+        else { paths.push(prev) }
+    }
+    for source in paths {
+        let joined = m68k_trace(im, w, source)
+        if joined.is_empty() { d.complete = false; continue }
+        let last = joined[joined.len() - 1]
+        if last.flow() is .Call | .Jump && last.target() != .Some(start) { d.complete = false; continue }
+        for i in trace { joined.push(i) }
+        m68k_include_table(mut d, m68k_table(im, w, joined, m68k_next_code(w, joined, true)))
+    }
+    d.tables.sort_by { a, b => a.address.cmp(b.address) }
+    d
+}
+
+/// Keep the original slot order for the listing, but only one graph edge for a repeated
+/// destination. Never let a proposed table or a target displace an established instruction.
+priv fn m68k_table_targets(w: M68kWalk, d: M68kDispatch) -> Option<Vec<u64>> {
+    let targets: Vec<u64> = []
+    for t in d.tables {
+        for k in 0..t.targets.len() * (t.width / 2) {
+            let word = t.address + k * 2
+            if w.steps.contains(word) || w.extensions.contains(word) || w.entries.contains(word) || w.incoming.contains(word) { return .None }
+        }
+        for to in t.targets {
+            if w.extensions.contains(to) || w.data.contains(to) { return .None }
+            for other in d.tables {
+                if to >= other.address && to - other.address < other.targets.len() * other.width { return .None }
+            }
+            targets.push(to)
+        }
+    }
+    targets.sort()
+    targets.dedup()
+    .Some(move targets)
+}
+
+/// Discovery is monotone. Proofs are not: every destination must still be justified and
+/// independently decode as a start in this graph before the transfer counts as complete.
+priv fn m68k_follow(mut w: M68kWalk, at: u64, targets: [u64], complete: bool) -> bool {
+    if targets.is_empty() { return false }
+    let old = w.candidates.remove(at) ?? []
+    let count = old.len()
+    let call = w.steps.get_cloned(at) is .Some(step) && step.call
+    let all = complete
+    for to in targets {
+        if (try std.slice.binary_search_by(old.view_of()[..count], { n => n.cmp(to) })).is_ok() {
+            if !(w.steps.get_cloned(to) is .Some(step) && !step.bad) { all = false }
+            continue
+        }
+        if !call || !w.entries.contains(to) || !(w.steps.get_cloned(to) is .Some(step) && !step.bad) { all = false }
+        old.push(to)
+        if call {
+            w.entries.insert(to)
+            let _ = w.callers.update_or_insert(to, { => [at] }, { mut sources => sources.push(at) })
+        } else {
+            let _ = w.incoming.update_or_insert(to, { => [at] }, { mut sources => sources.push(at) })
+            if !w.steps.contains(to) { w.branches.push(to) }
+        }
+    }
+    let changed = old.len() != count
+    if changed { old.sort() }
+    if all && old.len() == targets.len() { w.complete.insert(at) }
+    w.candidates.insert(at, move old)
+    changed
+}
+
+priv fn m68k_tables(im: raw.Image, mut w: M68kWalk) -> bool {
+    let changed = false
+    // Discovery retains candidates from earlier rounds, but a new predecessor
+    // can bypass the state load. Keep its provenance only if re-established.
+    let prior_tables = w.tables.values_view_mut()
+    for tables in mut prior_tables {
+        for t in mut tables { t.state_word = .None }
+    }
+    for k in 0..w.indirect.len() {
+        let at = w.indirect[k]
+        let .Some(prev) = m68k_fall_into(w, at) else { continue }
+        if !(m68k_read(im, w, prev) is .Some(read) && read.first is .Index { .. }) { continue }
+        let d = m68k_dispatch(im, w, at)
+        if d.tables.is_empty() { continue }
+        let .Some(targets) = m68k_table_targets(w, d) else { continue }
+        // A newly found incoming path can make the former dispatch shape incomplete.
+        if w.candidates.get_view(at) is .Some(prior) && prior.any({ to => !targets.contains(to) }) { continue }
+        for t in d.tables {
+            for word in 0..t.targets.len() * (t.width / 2) { w.data.insert(t.address + word * 2) }
+        }
+        if m68k_follow(mut w, at, targets, d.complete) { changed = true }
+        w.tables.insert(at, move d.tables)
+    }
+    changed
+}
+
+/// Do not infer call preservation from the address that inference itself would expose. Start
+/// each graph with no such facts; each additional proof can make the next one possible.
+priv fn m68k_transfers(im: raw.Image, mut w: M68kWalk, mut saves: M68kSaves) -> bool {
+    if m68k_tables(im, mut w) { return true }
+    let inputs = M68kInputs {}
+    let masks = M68kSaves {}
+    for round in 0..32u64 {
+        w.barriers.clear()
+        let before = w.complete.len()
+        let changed = false
+        let unresolved = false
+        if round > 0 { masks = m68k_preserved(im, w) }
+        for k in 0..w.indirect.len() {
+            let at = w.indirect[k]
+            if w.complete.contains(at) || w.tables.contains(at) { continue }
+            let .Some(step) = w.steps.get_cloned(at) else { continue }
+            if step.via == 0 || step.via == 0x80 { continue }
+            m68k_register(im, w, masks, at, step, mut inputs)
+            if m68k_follow(mut w, at, inputs.targets, inputs.complete) { changed = true }
+            if !changed && !step.call && !inputs.complete && m68k_correlated(im, w, at, step) is .Some(targets) {
+                if m68k_follow(mut w, at, targets, true) { changed = true }
+            }
+            if !w.complete.contains(at) {
+                unresolved = true
+                if step.call && !inputs.barriers.is_empty() {
+                    inputs.barriers.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+                    inputs.barriers.dedup()
+                    w.barriers.insert(at, std.mem.take(mut inputs.barriers))
+                }
+            }
+        }
+        if changed { return true }
+        if !unresolved { break }
+        if round > 0 && w.complete.len() == before {
+            // Absolute SPs become useful only once ordinary return summaries
+            // and the caller graph have settled. Never consult --stack here.
+            if m68k_anchored(im, mut w, masks) { continue }
+            saves = move masks
+            break
+        }
+    }
+    false
+}

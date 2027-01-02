@@ -1,0 +1,299 @@
+/// Recover dispatches from the code selecting a slot, never from runs of plausible pointers.
+namespace cfg
+
+/// Slot k is at address + k * width. Keep repeated destinations in their original order.
+pub struct M68kTable {
+    pub address: u64
+    pub width: u64
+    pub targets: Vec<u64>
+    /// Every possible selection on this path is covered, not merely a known part of the table.
+    pub complete: bool
+    /// The word loaded from d(An) is itself the signed byte offset from `address`.
+    /// This identifies the selector, not a bound on the contents of RAM.
+    pub state_word: Option<(u8, i16)> = .None
+    /// All incoming (direct call PC, selector byte displacement from A5 at
+    /// that call), or empty if any path is unknown. Not a RAM value proof.
+    pub origins: Vec<(u64, i32)> = []
+    pub selector_pc: Option<u64> = .None
+    pub selector_writes: Vec<M68kSelectorWrite> = []
+    pub transitions: Vec<M68kTransition> = []
+}
+
+priv const MOST_M68K_SLOTS: u64 = 1024
+
+/// Entering a direct callee changes SP, but preserves Dn, A0..A6 and the condition codes.
+/// A call crossed on the way to its return site makes no such promise.
+priv fn m68k_enters(trace: [m68k.Insn], at: u64) -> bool {
+    let i = trace[at]
+    (i.op is .Jsr | .Bsr) && i.target() == .Some(trace[at + 1].addr)
+}
+
+/// These can be interleaved with the selector arithmetic, even between a compare and a branch.
+/// Check the address register separately, at the point where the table is read.
+priv fn m68k_selector_end(trace: [m68k.Insn], end: u64) -> u64 {
+    let n = end
+    while n > 0 && ((trace[n - 1].op is .Nop | .Bra | .Movea | .Lea | .Adda | .Suba) || m68k_enters(trace, n - 1)) { n -= 1 }
+    n
+}
+
+priv fn m68k_slot_base(trace: [m68k.Insn], load: u64, base: m68k.Base) -> Option<u32> {
+    let .Address(reg) = base else {
+        let .Pc(pc) = base else { return .None }
+        return .Some(pc)
+    }
+    if reg == 7 { return .None }
+    let n = load
+    while n > 0 {
+        n -= 1
+        let i = trace[n]
+        if i.address_kills() & (1u8 << reg) == 0 || m68k_enters(trace, n) { continue }
+        let (dest, value) = i.address_constant()?
+        if dest == reg { return .Some(value) }
+        break
+    }
+    .None
+}
+
+/// A half-open interval in the comparison's own signed or unsigned domain, before bias and scale.
+@derive(Copy)
+priv struct M68kBounds {
+    low: i64 = 0
+    end: i64 = 0
+    size: u8 = 0
+    signed: bool = false
+    argument: bool = false
+}
+
+priv fn m68k_sign_bit(size: u8) -> i64 {
+    if size == 2 { 0x8000 } else { 0x8000_0000 }
+}
+
+priv fn m68k_bounds(trace: [m68k.Insn], end: u64, reg: u8, size: u8) -> M68kBounds {
+    let b = M68kBounds {}
+    let n = end
+    while n > 0 {
+        let branch = trace[n - 1]
+        if branch.op is .Andi | .And {
+            let .Imm(mask) = branch.first else { break }
+            if branch.second != .Data(reg) || branch.size < size || branch.size < b.size { break }
+            // A sparse mask does not describe a contiguous range of slots.
+            if mask & (mask + 1) != 0 { return M68kBounds {} }
+            if b.size == 0 { return M68kBounds { end: mask + 1, size: branch.size } }
+            if b.signed && mask >= m68k_sign_bit(b.size) { break }
+            b.low = std.num.max(b.low, 0)
+            b.end = std.num.min(b.end, mask + 1)
+            break
+        }
+        let .Bcc(cond) = branch.op else { break }
+        let next = trace[n].addr
+        let taken = branch.target() == .Some(next)
+        // Coincident taken and fallthrough edges constrain nothing.
+        if taken == (next == branch.addr + branch.len) { break }
+        let cc = if taken { cond } else { cond ^ 1 }
+        n = m68k_selector_end(trace, n - 1)
+        if n == 0 { break }
+        let cmp = trace[n - 1]
+        if cmp.size < size { break }
+        let value: i64 = 0
+        if cmp.op is .Cmpi | .Cmp {
+            let .Imm(k) = cmp.first else { break }
+            if cmp.second != .Data(reg) { break }
+            value = k
+        } else if cmp.op == .Move {
+            // Unlike a normal MOVE, reading SR leaves the previous flags intact.
+            if cmp.first == .Sr || cmp.second != .Data(reg) { break }
+        } else if cmp.op != .Tst || cmp.first != .Data(reg) { break }
+        let signed = cc >= 10
+        if b.size == 0 {
+            let half = m68k_sign_bit(cmp.size)
+            b = M68kBounds {
+                low: if signed { -half } else { 0 }
+                end: if signed { half } else { 2 * half }
+                size: cmp.size, signed
+            }
+        } else if b.size != cmp.size || b.signed != signed { break }
+        if signed { value = if cmp.size == 2 { value.to_i16().to_i64() } else { value.to_i32().to_i64() } }
+        match cc {
+            2 | 14 => b.low = std.num.max(b.low, value + 1)
+            3 | 15 => b.end = std.num.min(b.end, value + 1)
+            4 | 12 => b.low = std.num.max(b.low, value)
+            5 | 13 => b.end = std.num.min(b.end, value)
+            10 if value == 0 => b.low = std.num.max(b.low, 0)
+            11 if value == 0 => b.end = std.num.min(b.end, 0)
+            _ => break
+        }
+        if cmp.op == .Move { break }
+        n = m68k_selector_end(trace, n - 1)
+    }
+    // The backwards walk consumed only guards and operations preserving Dn.
+    // A load at the very start can therefore name the incoming long argument.
+    if n == 1 {
+        let i = trace[0]
+        b.argument = i.op == .Move && i.size == 4 && i.first == .Disp { base: .Address(7), offset: 4 } && i.second == .Data(reg)
+    }
+    b
+}
+
+/// The brief extension selects a signed word or a full long *after* the arithmetic. For a word
+/// index the high bits are immaterial, but a byte operation cannot establish the whole index.
+priv fn m68k_slot_offset(value: i64, long: bool) -> i64 {
+    if long { value.to_i32().to_i64() } else { value.to_i16().to_i64() }
+}
+
+@derive(Copy, Eq)
+priv enum M68kExtent { Proven, SignedPrefix, ArgumentPrefix }
+
+priv fn m68k_selection(trace: [m68k.Insn], load: u64, reg: u8, long: bool, width: u64) -> Option<(i64, u64, M68kExtent)> {
+    let size: u8 = if long { 4 } else { 2 }
+    let n = m68k_selector_end(trace, load)
+    let factor = width
+    while factor > 1 {
+        if n == 0 { return .None }
+        let scale = trace[n - 1]
+        if scale.size < size || scale.second != .Data(reg) { return .None }
+        match scale.op {
+            .Add if scale.first == .Data(reg) => factor /= 2
+            .Asl | .Lsl if scale.first == .Imm(1) => factor /= 2
+            .Asl | .Lsl if scale.first == .Imm(2) && factor == 4 => factor = 1
+            _ => return .None
+        }
+        n = m68k_selector_end(trace, n - 1)
+    }
+    let bias: i64 = 0
+    if n > 0 {
+        let i = trace[n - 1]
+        if i.size >= size && i.second == .Data(reg) && i.first is .Imm(k) && i.op is .Subi | .Subq | .Sub | .Addi | .Addq | .Add {
+            bias = if i.op is .Subi | .Subq | .Sub { -k } else { k }
+            n = m68k_selector_end(trace, n - 1)
+        }
+    }
+    let b = m68k_bounds(trace, n, reg, size)
+    if b.low >= b.end { return .None }
+    // A signed upper check alone still allows negative inputs. Only consider the nonnegative
+    // prefix of an absolute table, and require independent code evidence of its end below.
+    if b.signed && b.low == -m68k_sign_bit(b.size) && b.end > 0 && width == 4 && bias == 0 {
+        if b.end.to_u64() > MOST_M68K_SLOTS { return .None }
+        return .Some((0, b.end.to_u64(), if b.argument { .ArgumentPrefix } else { .SignedPrefix }))
+    }
+    let stride = width.to_i64()
+    let first = m68k_slot_offset((b.low + bias) * stride, long)
+    let last = m68k_slot_offset((b.end - 1 + bias) * stride, long)
+    if last - first != (b.end - b.low - 1) * stride { return .None }
+    .Some((first, (b.end - b.low).to_u64(), .Proven))
+}
+
+/// An unguarded inline JSR can have return code immediately before the table. Require a branch
+/// in that code to the known instruction just past the slots, and no fallthrough into the data.
+priv fn m68k_inline_call(im: raw.Image, call: m68k.Insn, start: u64, end: u64) -> Option<u64> {
+    if start <= call.addr + call.len || end <= start || end & 1 != 0 { return .None }
+    let bytes = im.bytes_at(call.addr)?
+    if end - call.addr > bytes.len() { return .None }
+    let at = call.len
+    let skips = false
+    while call.addr + at < start {
+        let i = m68k.decode(bytes, at, call.addr + at)?
+        at += i.len
+        if i.flow() is .Branch | .Jump && i.target() == .Some(end) { skips = true }
+        if i.flow() is .Jump | .Return {
+            if skips && call.addr + at == start { return .Some((end - start) / 2) }
+            break
+        }
+        if i.flow() != .Next && i.flow() != .Branch { break }
+    }
+    .None
+}
+
+/// Require a direct word load immediately before the indexed read. In particular,
+/// postincrement changes An, and even an intervening store through another An can alias.
+priv fn m68k_state_word(trace: [m68k.Insn], load: u64, reg: u8) -> Option<(u8, i16)> {
+    if load == 0 { return .None }
+    let i = trace[load - 1]
+    if i.op != .Move || i.size != 2 || i.second != .Data(reg) { return .None }
+    match i.first {
+        .Indirect(n) => .Some((n, 0))
+        .Disp { base: .Address(n), offset } => .Some((n, offset))
+        _ => .None
+    }
+}
+
+/// For an already byte-indexed state word there may be no local check. Only infer a
+/// possible extent when the first offset lands exactly at the end of an inline array
+/// and the other offsets corroborate it. This never establishes exhaustiveness.
+priv fn m68k_inline_jump(im: raw.Image, jump: m68k.Insn, start: u64) -> Option<u64> {
+    if start != jump.addr + jump.len { return .None }
+    let code = im.bytes_at(jump.addr)?
+    let r = std.bytes.Reader.new(code[jump.len..])
+    let end = r.u16_be()?.to_u64()
+    if end < 4 || end & 1 != 0 || end > 2 * MOST_M68K_SLOTS || jump.len + end >= code.len() { return .None }
+    let distinct = false
+    for _ in 1..end / 2 {
+        let d = r.u16_be()?.to_u64()
+        if d < end || d >= 0x8000 || jump.len + d >= code.len() { return .None }
+        if d != end { distinct = true }
+    }
+    if distinct { .Some(end / 2) } else { .None }
+}
+
+/// `trace` ends at the transfer, in execution order. `next_code`, when known, is the first
+/// reached instruction after the table base; it never supplies a proof of the selector range.
+priv fn m68k_table(im: raw.Image, w: M68kWalk, trace: [m68k.Insn], next_code: Option<u64> = .None) -> Option<M68kTable> {
+    if trace.len() < 2 { return .None }
+    let jump = trace[trace.len() - 1]
+    if jump.op != .Jmp && jump.op != .Jsr { return .None }
+    let load = trace.len() - 2
+    let read = trace[load]
+    let .Index { base, offset, reg, long } = read.first else { return .None }
+    if reg >= 8 { return .None }
+    let width = read.size.to_u64()
+    let origin: u32 = match jump.first {
+        .Index { base: .Pc(pc), offset: d, reg: r, long: false } if r < 8 && read.op == .Move && width == 2 && read.second == .Data(r) && base is .Pc(_) => pc.wrapping_add(d.to_u32())
+        .Indirect(r) if read.op == .Movea && width == 4 && read.second == .Address(r) => 0
+        .Disp { base: .Address(r), offset: d } if read.op == .Movea && width == 4 && read.second == .Address(r) => d.to_u32()
+        _ => return .None
+    }
+    let start = m68k_slot_base(trace, load, base)?.wrapping_add(offset.to_u32())
+    let address = start.to_u64()
+    let count: u64 = 0
+    let complete = false
+    let state_word: Option<(u8, i16)> = .None
+    if m68k_selection(trace, load, reg, long, width) is .Some((first, slots, extent)) {
+        address = start.wrapping_add(first.to_u32()).to_u64()
+        count = slots
+        complete = extent == .Proven
+        if !complete {
+            let boundary = next_code ?? std.u64.MAX
+            for i in trace { if i.addr >= address { boundary = std.num.min(boundary, i.addr) } }
+            if boundary <= address || boundary > address + count * width || (boundary - address) % width != 0 { return .None }
+            count = (boundary - address) / width
+            if extent == .ArgumentPrefix {
+                complete = m68k_arguments_fit(im, w, trace[0].addr, count)
+            }
+        }
+        if extent == .Proven && width == 4 && first == 0 && next_code is .Some(end) && end > address && end < address + count * width {
+            // A shared selector can mask off more values than an individual caller uses.
+            // A known code boundary can shorten its table but cannot prove that shorter range.
+            if (end - address) % width != 0 { return .None }
+            count = (end - address) / width
+            complete = false
+        }
+    } else if width == 2 && !long && start == origin {
+        state_word = m68k_state_word(trace, load, reg)
+        if jump.op == .Jsr { count = m68k_inline_call(im, jump, address, next_code?)? }
+        else if state_word.is_some() { count = m68k_inline_jump(im, jump, address)? }
+        else { return .None }
+    } else { return .None }
+    if address & 1 != 0 || count == 0 || count > MOST_M68K_SLOTS { return .None }
+    let bytes = im.bytes_at(address)?
+    if bytes.len() < count * width { return .None }
+    let targets: Vec<u64> = Vec.with_capacity(count)
+    let reader = std.bytes.Reader.new(bytes)
+    for _ in 0..count {
+        let displacement = if width == 2 { reader.i16_be()?.to_u32() } else { reader.u32_be()? }
+        let to = origin.wrapping_add(displacement).to_u64()
+        let i = m68k.decode(im.bytes_at(to)?, 0, to)?
+        if to < address + count * width && to + i.len > address { return .None }
+        targets.push(to)
+    }
+    let selector_pc: Option<u64> = if state_word.is_some() { .Some(trace[load - 1].addr) } else { .None }
+    .Some(M68kTable { address, width, targets, complete, state_word, selector_pc })
+}

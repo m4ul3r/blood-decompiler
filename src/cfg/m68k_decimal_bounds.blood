@@ -1,0 +1,269 @@
+/// Bounds at a decimal conversion's padding and copy sites, not a model
+/// of floating-point arithmetic. In particular the digit limit applied to
+/// precision need not limit the integer part or the leading zero run.
+namespace cfg
+
+@derive(Copy)
+pub struct M68kDecimalCaller {
+    pub entry: u64
+    pub call: u64
+    pub push: u64
+    pub offset: i32
+    pub next_wide: i32
+}
+
+@derive(Copy, Eq)
+pub struct M68kDecimalClamp { pub pc: u64, pub slot: i32, pub maximum: u8 }
+
+pub struct M68kDecimalBounds {
+    pub copy: M68kCopyEnvelope
+    pub start: i32
+    pub end: i32
+    pub point: i32
+    pub sign: u64
+    pub places: u8
+    pub clamp: Option<M68kDecimalClamp>
+    pub digits_and_places: u32
+    pub result: u32
+    pub copied: u32
+    pub padding: Vec<M68kPadding>
+    pub thresholds: Vec<M68kThreshold>
+    pub residuals: Vec<M68kResidual> = []
+    pub callers: Vec<M68kDecimalCaller> = []
+}
+
+priv fn m68k_decimal_offset(op: m68k.Operand) -> Option<i32> {
+    let .Disp { base: .Address(6), offset } = op else { return .None }
+    .Some(offset.to_i32())
+}
+
+/// Nearby direct references delimit a candidate window. Neither the LINK
+/// nor the absence of intermediate references proves the size of an object.
+priv fn m68k_decimal_end(im: raw.Image, w: M68kWalk, sites: [u64], start: i32, wide: bool) -> Option<i32> {
+    if sites.is_empty() || start >= 0 { return .None }
+    let link = m68k_read(im, w, sites[0])?
+    let .Imm(low) = link.second else { return .None }
+    if link.op != .Link || link.first != .Address(6) || low > start.to_i64() { return .None }
+    let end: i32 = 0
+    for pc in sites {
+        let i = m68k_read(im, w, pc)?
+        if wide && i.size == 1 { continue }
+        for op in [i.first, i.second] {
+            if m68k_decimal_offset(op) is .Some(by) && start < by && by < end { end = by }
+        }
+    }
+    .Some(end)
+}
+
+/// LEA scratch,An; MOVE.B #' ',(An)+; MOVE.L An,first(A6).
+/// The leading space leaves one byte for a carry during rounding.
+priv fn m68k_decimal_start(im: raw.Image, w: M68kWalk, i: m68k.Insn, copy: M68kCopyEnvelope) -> Option<i32> {
+    if i.op != .Lea || i.second != .Address(copy.cursor) { return .None }
+    let pc = i.addr
+    let _ = m68k_stream_next(im, w, mut pc)?
+    let space = m68k_stream_next(im, w, mut pc)?
+    let first = m68k_copy_long(im, w, mut pc, .Move)?
+    if space.op != .Move || space.size != 1 || space.first != .Imm(32) || space.second != .Postinc(copy.cursor) ||
+        first.first != i.second || m68k_decimal_offset(first.second) != .Some(copy.source) { return .None }
+    m68k_decimal_offset(i.first)
+}
+
+/// The optional sign goes to the destination before the bulk copy. Its
+/// byte is included in the length result but not in the DBF count.
+priv fn m68k_decimal_sign(im: raw.Image, w: M68kWalk, i: m68k.Insn, copy: M68kCopyEnvelope) -> bool {
+    let .Postinc(n) = i.second else { return false }
+    if n >= 6 || i.op != .Move || i.size != 1 || i.first != .Imm(45) { return false }
+    let .Some(dst) = m68k_loop_prior(im, w, i.addr) else { return false }
+    let pc = i.addr + i.len
+    let .Some(advance) = m68k_copy_long(im, w, mut pc, .Move) else { return false }
+    let .Some(count) = m68k_copy_long(im, w, mut pc, .Addq) else { return false }
+    dst.op == .Movea && dst.size == 4 && dst.first == .Data(copy.output) && dst.second == .Address(n) &&
+        advance.first == dst.second && advance.second == dst.first && count.first == .Imm(1) &&
+        m68k_decimal_offset(count.second) == .Some(copy.prefix) && w.steps.get_cloned(i.addr) is .Some(s) && s.falls
+}
+
+/// The byte before the fractional run is a literal decimal point. Locate
+/// the stored pointer again in the computation of the inclusive pad limit.
+priv fn m68k_decimal_limit(im: raw.Image, w: M68kWalk, pad: M68kPadding, point: i32) -> Option<u8> {
+    if pad.kind != .ThroughPointer { return .None }
+    let enter = m68k_loop_branch(im, w, pad.test_pc)?
+    let limit = m68k_loop_prior(im, w, enter.addr)?
+    let add = m68k_loop_prior(im, w, limit.addr)?
+    let load = m68k_loop_prior(im, w, add.addr)?
+    let .Data(n) = load.first else { return .None }
+    let .Address(tmp) = load.second else { return .None }
+    if load.op != .Movea || load.size != 4 || tmp >= 6 || tmp == pad.cursor ||
+        add.op != .Adda || add.size != 4 || add.second != load.second || m68k_decimal_offset(add.first) != .Some(point) ||
+        limit.op != .Movea || limit.size != 4 || limit.first != load.second || limit.second != .Address(pad.counter) { return .None }
+    .Some(n)
+}
+
+/// With the space at B, the decimal point is at B+1+digits. The pad
+/// limit is point+places+1. The inclusive endpoint must be strictly below E.
+priv fn m68k_decimal_capacity(room: i32) -> Option<(u32, u32, u32)> {
+    if room < 3 { return .None }
+    let available = (room - 2).to_u32()
+    let total = available - 1
+    if m68k_pad_bytes(.ThroughPointer, total.to_i32(), available) != .Some(available) { return .None }
+    let (result, copied) = m68k_copy_extent(0, room - 1, 1)?
+    .Some((total, result, copied))
+}
+
+/// Follow the stack position of the destination argument back to PEA.
+/// Report distance to the next wide slot, not a non-aliasing guarantee.
+priv fn m68k_decimal_caller(im: raw.Image, w: M68kWalk, sites: [u64], call: u64, arg: i32) -> Option<M68kDecimalCaller> {
+    if arg < 8 || arg & 3 != 0 { return .None }
+    let left = arg - 8
+    let pc = call
+    for _ in 0..16u64 {
+        let i = m68k_loop_prior(im, w, pc)?
+        pc = i.addr
+        if i.op == .Nop { continue }
+        if i.op is .Movea | .Lea && i.second is .Address(n) && n < 6 && !(i.first is .Postinc(6) | .Predec(6) | .Postinc(7) | .Predec(7)) { continue }
+        if left == 0 {
+            if i.op != .Pea { return .None }
+            let offset = m68k_decimal_offset(i.first)?
+            let next_wide = m68k_decimal_end(im, w, sites, offset, true)?
+            return .Some(M68kDecimalCaller { entry: sites[0], call, push: pc, offset, next_wide })
+        }
+        if i.op != .Pea && !(i.op == .Move && i.size == 4 && i.second == .Predec(7) &&
+            !(i.first is .Postinc(6) | .Predec(6) | .Postinc(7) | .Predec(7))) { return .None }
+        left -= 4
+    }
+    .None
+}
+
+/// Record the local minimum of a field count and an immediate. This does
+/// not constrain the exponent or prove that the slot is never updated.
+priv fn m68k_decimal_clamp(im: raw.Image, w: M68kWalk, at: u64, places: u8) -> Option<M68kDecimalClamp> {
+    let pc = at
+    let store = m68k_copy_long(im, w, mut pc, .Move)?
+    if store.first != .Data(places) { return .None }
+    let slot = m68k_decimal_offset(store.second)?
+    let cap = m68k_copy_long(im, w, mut pc, .Moveq)?
+    let .Imm(maximum) = cap.first else { return .None }
+    let cmp = m68k_copy_long(im, w, mut pc, .Cmp)?
+    let skip = m68k_stream_next(im, w, mut pc)?
+    let load = m68k_copy_long(im, w, mut pc, .Moveq)?
+    let set = m68k_copy_long(im, w, mut pc, .Move)?
+    if slot > -4 || maximum <= 0 || cmp.first != store.second || cmp.second != cap.second ||
+        skip.op != .Bcc(12) || skip.target() != .Some(pc) || load.first != cap.first ||
+        set.first != load.second || set.second != store.second { return .None }
+    .Some(M68kDecimalClamp { pc: at, slot, maximum: maximum.to_u8() })
+}
+
+priv fn m68k_decimal_body(im: raw.Image, w: M68kWalk, sites: [u64], copy: M68kCopyEnvelope,
+                          thresholds: Map<u64, M68kThreshold>) -> Option<(M68kDecimalBounds, i32)> {
+    if copy.cursor >= 6 { return .None }
+    let scratch: Option<i32> = .None
+    let point_slot: Option<i32> = .None
+    let sign_pc: Option<u64> = .None
+    let argument: Option<i32> = .None
+    let prefix_zero = false
+    let padding: Vec<M68kPadding> = []
+    let leading: Vec<M68kThreshold> = []
+    for pc in sites {
+        if pc >= copy.start { break }
+        let i = m68k_read(im, w, pc)?
+        if i.op == .Move && i.size == 4 && i.second == .Data(copy.output) && m68k_decimal_offset(i.first) is .Some(arg) && arg >= 8 {
+            if argument.is_some() { return .None }
+            argument = .Some(arg)
+        }
+        if i.op == .Clr && i.size == 4 && m68k_decimal_offset(i.first) == .Some(copy.prefix) { prefix_zero = true }
+        if m68k_decimal_sign(im, w, i, copy) {
+            if !prefix_zero || argument.is_none() || sign_pc.is_some() { return .None }
+            sign_pc = .Some(pc)
+        }
+        if m68k_decimal_start(im, w, i, copy) is .Some(by) {
+            if scratch.is_some() { return .None }
+            scratch = .Some(by)
+        }
+        if scratch.is_some() && i.op == .Cmp && thresholds.get_cloned(pc) is .Some(t) && t.cursor == copy.cursor {
+            leading.push(t)
+        }
+        if scratch.is_none() || i.op != .Move || i.size != 1 || i.second != .Postinc(copy.cursor) { continue }
+        // Rounding may insert another literal point. Only a point with
+        // its address captured immediately beforehand defines this slot.
+        if i.first == .Imm(46) && m68k_loop_prior(im, w, pc) is .Some(mark) &&
+            mark.op == .Move && mark.size == 4 && mark.first == .Address(copy.cursor) &&
+            m68k_decimal_offset(mark.second) is .Some(slot) {
+            if point_slot.is_some() && point_slot != .Some(slot) { return .None }
+            point_slot = .Some(slot)
+        }
+        if i.first == .Imm(48) && m68k_padding(im, w, pc) is .Some(pad) { padding.push(pad) }
+    }
+    let start = scratch?
+    let end = m68k_decimal_end(im, w, sites, start, false)?
+    let point = point_slot?
+    if point < end || point > -4 || copy.source < end || copy.prefix < end || copy.source > -4 || copy.prefix > -4 ||
+        point < copy.source + 4 && copy.source < point + 4 ||
+        point < copy.prefix + 4 && copy.prefix < point + 4 { return .None }
+    let count: Option<u8> = .None
+    for pad in padding {
+        if m68k_decimal_limit(im, w, pad, point) is .Some(n) {
+            if count.is_some() { return .None }
+            count = .Some(n)
+        }
+    }
+    let (digits_and_places, result, copied) = m68k_decimal_capacity(end - start)?
+    let places = count?
+    let clamp: Option<M68kDecimalClamp> = .None
+    for at in sites {
+        if at >= copy.start { break }
+        if m68k_decimal_clamp(im, w, at, places) is .Some(bound) { clamp = .Some(bound); break }
+    }
+    .Some((M68kDecimalBounds { copy, start, end, point, sign: sign_pc?, places, clamp, digits_and_places,
+        result, copied, padding, thresholds: leading }, argument?))
+}
+
+/// Start at verified copy helpers. Group only the routines needed for
+/// these suffixes and their direct callers; jump tables can split a body.
+priv fn m68k_decimals(im: raw.Image, w: M68kWalk, claims: Map<u64, M68kClaim>, sites: [u64],
+                      thresholds: Map<u64, M68kThreshold>) -> Map<u64, M68kDecimalBounds> {
+    let result: Map<u64, M68kDecimalBounds> = Map.new()
+    let tails: Vec<(u64, M68kCopyEnvelope)> = []
+    let bodies: Map<u64, Vec<u64>> = Map.new()
+    for helper in w.callers.keys_view() {
+        if m68k_copy_loop(im, w, helper).is_none() { continue }
+        let .Some(calls) = w.callers.get_view(helper) else { continue }
+        for call in calls {
+            let .Some(entry) = claims.get_cloned(call) else { continue }
+            let start = call
+            for _ in 0..7u64 {
+                let .Some(i) = m68k_loop_prior(im, w, start) else { break }
+                start = i.addr
+            }
+            let .Some(copy) = m68k_copy_envelope(im, w, start) else { continue }
+            if copy.call != call { continue }
+            tails.push((entry.owner, copy))
+            bodies.insert(entry.owner, [])
+            if w.callers.get_view(entry.owner) is .Some(users) {
+                for pc in users { if claims.get_cloned(pc) is .Some(site) { bodies.insert(site.owner, []) } }
+            }
+        }
+    }
+    if tails.is_empty() { return move result }
+    for pc in sites {
+        if claims.get_cloned(pc) is .Some(c) && bodies.contains(c.owner) { bodies.push_entry(c.owner, pc) }
+    }
+    for (entry, copy) in tails {
+        let .Some(body) = bodies.get_view(entry) else { continue }
+        if body.is_empty() || body[0] != entry { continue }
+        let .Some((info, arg)) = m68k_decimal_body(im, w, body.view_of(), copy, thresholds) else { continue }
+        for pad in info.padding {
+            if pad.kind == .DownSigned && m68k_residual(im, w, pad) is .Some(r) { info.residuals.push(r) }
+        }
+        if w.callers.get_view(entry) is .Some(users) {
+            for call in users {
+                let .Some(site) = claims.get_cloned(call) else { continue }
+                let .Some(outer) = bodies.get_view(site.owner) else { continue }
+                if !outer.is_empty() && outer[0] == site.owner && m68k_decimal_caller(im, w, outer.view_of(), call, arg) is .Some(c) {
+                    info.callers.push(c)
+                }
+            }
+            info.callers.sort_by { a, b => a.call.cmp(b.call) }
+        }
+        result.insert(entry, move info)
+    }
+    move result
+}

@@ -1,0 +1,416 @@
+/// Keep the reset word, local frame observations, verified call-chain effects
+/// and a board-supplied interval separate. None of the first three is a limit
+/// on nesting asynchronous exceptions.
+namespace bloodcomp
+
+priv fn rom_optional_address(value: Option<u64>, mut out: std.bytes.Bytes) {
+    if value is .Some(n) { out.push_str("\"0x${elf.hex(n)}\"") } else { out.push_str("null") }
+}
+
+priv fn rom_exclusions(ranges: [(u64, u64)], mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for k in 0..ranges.len() {
+        if k != 0 { out.push_byte(',') }
+        let (start, end) = ranges[k]
+        out.push_str("{\"address\":\"0x${elf.hex(start)}\",\"size\":${end - start}}")
+    }
+    out.push_byte(']')
+}
+
+/// A declared interval cannot exclude an outgoing PC at a known A7 or a
+/// verified nested footprint below it. Sort so diagnostics choose the first PC.
+priv fn rom_stack_conflict(im: raw.Image, code: cfg.M68kCode, bounds: raw.StackBounds) -> Option<str> {
+    let pcs = code.absolute.keys()
+    pcs.sort()
+    for pc in pcs {
+        let .Some(sp) = code.absolute.get_cloned(pc) else { continue }
+        let .Some(bytes) = im.bytes_at(pc) else { continue }
+        let .Some(i) = m68k.decode(bytes[..code.size(pc)], 0, pc) else { continue }
+        if i.flow() != .Call { continue }
+        if sp < bounds.low + 4 || sp > bounds.high {
+            return .Some("--stack excludes the return PC pushed at 0x${elf.hex(pc)}")
+        }
+        let depth: u64 = 0
+        if i.target() is .Some(to) {
+            if code.return_at(pc, to) is .Some(r) { depth = r.depth }
+        } else if (code.complete.contains(pc) || code.profile_resolved(pc)) && code.candidates.get_view(pc) is .Some(targets) {
+            for to in targets {
+                if code.return_at(pc, to) is .Some(r) { depth = std.num.max(depth, r.depth) }
+            }
+        }
+        if depth > sp - 4 - bounds.low {
+            return .Some("--stack does not cover the recovered frame at call 0x${elf.hex(pc)}")
+        }
+    }
+    .None
+}
+
+/// Vectors 2 and 3 on the original MC68000 add fault information to the
+/// six-byte SR and PC. A shared handler can have both types of arrival.
+priv fn rom_exception_frames(slots: [u8], depth: u64, mut out: std.bytes.Bytes) {
+    out.push_str(",\"exception_frames\":[")
+    let any = false
+    for size in [6u64, 14] {
+        let first = true
+        for v in slots {
+            if (v <= 3) != (size == 14) { continue }
+            if first {
+                if any { out.push_byte(',') }
+                out.push_str("{\"bytes\":$size,\"local_with_frame\":${depth + size},\"slots\":[")
+            } else { out.push_byte(',') }
+            out.push_u64(v.to_u64())
+            first = false
+        }
+        if !first { any = true; out.push_str("]}") }
+    }
+    out.push_byte(']')
+}
+
+priv fn rom_stack_header(im: raw.Image, code: cfg.M68kCode, mut out: std.bytes.Bytes) {
+    out.push_str("{\"kind\":\"stack\",\"initial_sp\":")
+    rom_optional_address(im.initial_sp, mut out)
+    out.push_str(",\"reset_pc\":")
+    rom_optional_address(im.reset, mut out)
+    out.push_str(",\"reset_only\":${im.reset_only},\"assumed\":")
+    if im.stack is .Some(bounds) {
+        out.push_str("{\"low\":\"0x${elf.hex(bounds.low)}\",\"high\":\"0x${elf.hex(bounds.high)}\"}")
+    } else { out.push_str("null") }
+    out.push_str(",\"assumed_a5\":")
+    rom_optional_address(im.a5, mut out)
+    out.push_str(",\"assumed_words\":[")
+    for k in 0..im.words.len() {
+        if k != 0 { out.push_byte(',') }
+        let b = im.words[k]
+        out.push_str("{\"address\":\"0x${elf.hex(b.address)}\",\"maximum\":${b.maximum},\"stride\":${b.stride}}")
+    }
+    out.push_byte(']')
+    if !im.byte_values.is_empty() {
+        out.push_str(",\"assumed_bytes\":[")
+        for k in 0..im.byte_values.len() {
+            if k != 0 { out.push_byte(',') }
+            let b = im.byte_values[k]
+            out.push_str("{\"address\":\"0x${elf.hex(b.address)}\",\"value\":${b.value}}")
+        }
+        out.push_byte(']')
+    }
+    out.push_str(",\"sp_loads\":[")
+    let pcs = code.initializers.keys()
+    pcs.sort()
+    for k in 0..pcs.len() {
+        if k != 0 { out.push_byte(',') }
+        out.push_str("{\"pc\":\"0x${elf.hex(pcs[k])}\",\"sp\":")
+        rom_optional_address(code.initializers.get_cloned(pcs[k]), mut out)
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+}
+
+priv fn rom_address_regs(mask: u8, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    let first = true
+    for n in 0..7u8 {
+        if mask & (1u8 << n) == 0 { continue }
+        if !first { out.push_byte(',') }
+        out.push_str("\"a$n\"")
+        first = false
+    }
+    out.push_byte(']')
+}
+
+priv fn rom_polls(polls: [cfg.M68kPoll], mut out: std.bytes.Bytes) {
+    if polls.is_empty() { return }
+    out.push_str(",\"polls\":[")
+    for k in 0..polls.len() {
+        if k != 0 { out.push_byte(',') }
+        let s = polls[k]
+        out.push_str("{\"pc\":\"0x${elf.hex(s.pc)}\",\"branch\":\"0x${elf.hex(s.branch)}\",\"address\":\"0x${elf.hex(s.address)}\",\"size\":${s.size},\"zero\":${s.zero}}")
+    }
+    out.push_byte(']')
+}
+
+priv fn rom_replay(site: u64, r: cfg.M68kReplay, mut out: std.bytes.Bytes) {
+    if r.base.is_some() {
+        if !r.reads.is_empty() { out.push_str(",\"byte_resolved\":true") }
+        else if !r.word_reads.is_empty() { out.push_str(",\"word_resolved\":true") }
+        else { out.push_str(",\"ram_resolved\":true") }
+        out.push_str(",\"ram_replay\":")
+    } else { out.push_str(",\"stack_resolved\":true,\"stack_replay\":") }
+    rom_replay_body(.Some(site), r, mut out)
+}
+
+priv fn rom_replay_body(goal: Option<u64>, r: cfg.M68kReplay, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    if r.base is .Some(base) {
+        out.push_str("\"base\":\"0x${elf.hex(base)}\",\"visits\":${r.visits},\"writes\":")
+        rom_exclusions(r.writes.view_of(), mut out)
+        out.push_str(",\"reads\":[")
+        for k in 0..r.reads.len() {
+            if k != 0 { out.push_byte(',') }
+            let s = r.reads[k]
+            out.push_str("{\"pc\":\"0x${elf.hex(s.pc)}\",\"address\":\"0x${elf.hex(s.address)}\",\"value\":${s.value}}")
+        }
+        out.push_byte(']')
+        if !r.word_reads.is_empty() {
+            out.push_str(",\"word_reads\":")
+            rom_word_reads(r.word_reads.view_of(), mut out)
+        }
+        rom_polls(r.polls.view_of(), mut out)
+        if !r.joint.is_empty() {
+            out.push_str(",\"joint\":{\"definition\":\"0x${elf.hex(r.definition)}\",\"members\":[")
+            for k in 0..r.joint.len() {
+                if k != 0 { out.push_byte(',') }
+                let (at, visits) = r.joint[k]
+                out.push_str("{\"call\":\"0x${elf.hex(at)}\",\"visits\":$visits}")
+            }
+            out.push_str("]}")
+        }
+        if !r.fixed.is_empty() {
+            out.push_str(",\"fixed\":")
+            rom_exclusions(r.fixed.view_of(), mut out)
+        }
+        out.push_byte(',')
+    }
+    out.push_str("\"entry\":\"0x${elf.hex(r.entry)}\",\"depth\":${r.depth},\"steps\":${r.steps},\"crossings\":[")
+    let first = true
+    for c in r.crossings {
+        // A verified loop visit is not an earlier proof of its own target.
+        if goal == .Some(c.call) { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"call\":\"0x${elf.hex(c.call)}\",\"callee\":\"0x${elf.hex(c.callee)}\",\"depth\":${c.depth},\"outputs\":[")
+        for n in 0..c.outputs.len() {
+            if n != 0 { out.push_byte(',') }
+            let (lo, hi) = c.outputs[n]
+            out.push_str("[$lo,$hi]")
+        }
+        out.push_str("]}")
+    }
+    out.push_byte(']')
+    if !r.nested.is_empty() {
+        out.push_str(",\"nested\":[")
+        for k in 0..r.nested.len() {
+            if k != 0 { out.push_byte(',') }
+            let (pc, to) = r.nested[k]
+            out.push_str("{\"call\":\"0x${elf.hex(pc)}\",\"callee\":\"0x${elf.hex(to)}\"}")
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+priv fn rom_replay_need(need: cfg.M68kReplayNeed, mut out: std.bytes.Bytes) {
+    out.push_str(",\"need\":{")
+    match need {
+        .Padding { entry, pad, first, last, room, chunks, negative } => {
+            out.push_str("\"kind\":\"padding\",\"entry\":\"0x${elf.hex(entry)}\",\"store\":\"0x${elf.hex(pad.store)}\",\"test\":\"0x${elf.hex(pad.test_pc)}\"")
+            out.push_str(",\"cursor\":\"a${pad.cursor}\",\"counter\":\"d${pad.counter}\",\"first\":$first,\"last\":$last,\"room\":$room")
+            if chunks is .Some(r) {
+                out.push_str(",\"if_chunks_intact\":{\"load\":\"0x${elf.hex(r.load)}\",\"width\":${r.width},\"chunks\":${r.chunks},\"max_selected\":${r.max_selected(room)}}")
+            }
+            if negative is .Some(n) {
+                out.push_str(",\"negative\":{\"min\":${n.low},\"max\":${n.high},\"min_for_room\":${-1 - room.to_i32()}")
+                if n.reread is .Some(r) {
+                    out.push_str(",\"reread\":{\"load\":\"0x${elf.hex(r.load)}\",\"reload\":\"0x${elf.hex(r.reload)}\"")
+                    out.push_str(",\"slot\":${r.slot},\"min_to_preserve\":${r.minimum}}")
+                }
+                out.push_byte('}')
+            }
+        }
+        .Record { scan, first, width, room } => {
+            out.push_str("\"kind\":\"record\",\"test\":\"0x${elf.hex(scan.test_pc)}\",\"cursor\":\"a${scan.cursor}\",\"counter\":\"d${scan.counter}\",\"stride\":${scan.stride}")
+            out.push_str(",\"first\":\"0x${elf.hex(first)}\",\"width\":$width,\"room\":$room,\"last_disjoint_skip\":")
+            if room >= width.to_u64() { out.push_u64((room - width.to_u64()) / scan.stride) }
+            else { out.push_str("null") }
+        }
+        .Argument { entry, slot, offset, width, low } => {
+            out.push_str("\"kind\":\"argument\",\"entry\":\"0x${elf.hex(entry)}\",\"slot\":$slot,\"offset\":$offset,\"width\":$width,\"sp\":$low")
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn rom_trial_start(span: Option<(i32, i32)>, mut out: std.bytes.Bytes) {
+    if span is .Some((lo, hi)) {
+        out.push_str(",\"if_argument_disjoint\":{\"offsets\":[$lo,$hi],")
+    } else { out.push_str(",\"if_first_exit\":{") }
+}
+
+priv fn rom_trial_end(checked: [cfg.M68kTrialBound], mut out: std.bytes.Bytes) {
+    if !checked.is_empty() {
+        out.push_str(",\"checked\":[")
+        for k in 0..checked.len() {
+            if k != 0 { out.push_byte(',') }
+            let b = checked[k]
+            let kind = if b.copy { "copy_bytes" } else { "word_index" }
+            out.push_str("{\"pc\":\"0x${elf.hex(b.pc)}\",\"kind\":\"$kind\",\"min\":${b.low},\"max\":${b.high}}")
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+priv fn rom_replay_stop(s: cfg.M68kReplayStop, mut out: std.bytes.Bytes) {
+    out.push_str("{\"pc\":\"0x${elf.hex(s.pc)}\",\"reason\":")
+    std.json.push_str_bytes(mut out, s.reason)
+    out.push_str(",\"calls\":")
+    rom_addresses(s.calls.view_of(), mut out)
+    rom_polls(s.polls.view_of(), mut out)
+    if s.need is .Some(need) { rom_replay_need(need, mut out) }
+    if s.following is .Some(next) {
+        rom_trial_start(next.output_span, mut out)
+        out.push_str("\"pc\":\"0x${elf.hex(next.pc)}\",\"reason\":")
+        std.json.push_str_bytes(mut out, next.reason)
+        out.push_str(",\"calls\":")
+        rom_addresses(next.calls.view_of(), mut out)
+        if next.need is .Some(obligation) { rom_replay_need(obligation, mut out) }
+        rom_trial_end(next.checked.view_of(), mut out)
+    } else if s.finished is .Some(done) {
+        rom_trial_start(done.output_span, mut out)
+        out.push_str("\"steps\":${done.steps},\"reached\":")
+        rom_addresses(done.reached.view_of(), mut out)
+        rom_trial_end(done.checked.view_of(), mut out)
+    }
+    out.push_byte('}')
+}
+
+priv fn rom_frame_guard(g: cfg.M68kFrameGuard, mut out: std.bytes.Bytes) {
+    out.push_str(",\"frame_guard\":{\"definition\":\"0x${elf.hex(g.definition)}\",\"crossings\":[")
+    for k in 0..g.crossings.len() {
+        if k != 0 { out.push_byte(',') }
+        let (pc, to, bit) = g.crossings[k]
+        out.push_str("{\"call\":\"0x${elf.hex(pc)}\",\"callee\":\"0x${elf.hex(to)}\",\"register\":\"a${bit.trailing_zeros()}\"}")
+    }
+    out.push_byte(']')
+    if g.stream { out.push_str(",\"stream\":true") }
+    if g.stop is .Some(s) {
+        out.push_str(",\"replay_stop\":")
+        rom_replay_stop(s, mut out)
+    }
+    if g.without_bytes is .Some(other) {
+        out.push_str(",\"without_bytes\":")
+        rom_replay_stop(other, mut out)
+    }
+    out.push_byte('}')
+}
+
+priv fn rom_stack(im: raw.Image, code: cfg.M68kCode, selected: Set<u64>, mut out: std.bytes.Bytes) {
+    rom_stack_header(im, code, mut out)
+    for f in code.functions {
+        if !selected.is_empty() && !selected.contains(f.addr) { continue }
+        let local = cfg.m68k_depth(im, code, f.addr)
+        let sp = code.absolute.get_cloned(f.addr)
+        out.push_str("{\"kind\":\"function\",\"function\":\"${f.name}\",\"entry\":\"0x${elf.hex(f.addr)}\",\"entry_sp\":")
+        rom_optional_address(sp, mut out)
+        out.push_str(",\"local_depth\":${local.depth},\"peak_at\":\"0x${elf.hex(local.peak_at)}\",\"blocked\":")
+        rom_addresses(local.blocked.view_of(), mut out)
+        if im.exceptions.get_view(f.addr) is .Some(slots) { rom_exception_frames(slots.view_of(), local.depth, mut out) }
+        out.push_str(",\"preserves\":")
+        rom_address_regs(code.address_kept.get_cloned(f.addr) ?? 0, mut out)
+        if code.save_slots.get_view(f.addr) is .Some(slots) {
+            out.push_str(",\"save_slots\":[")
+            for k in 0..slots.len() {
+                if k != 0 { out.push_byte(',') }
+                let s: view cfg.M68kSaveSlot = slots[k]
+                out.push_str("{\"register\":\"a${s.reg}\",\"offset\":${s.offset},\"size\":4,\"save\":\"0x${elf.hex(s.save)}\",\"reloads\":")
+                rom_addresses(s.reloads.view_of(), mut out)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        }
+        if code.frame_returns.get_view(f.addr) is .Some(r) {
+            out.push_str(",\"if_frame_intact\":{\"extra_preserved\":")
+            rom_address_regs(r.extra, mut out)
+            out.push_str(",\"pop\":${r.pop},\"stream\":${r.stream}")
+            if r.depth is .Some(depth) { out.push_str(",\"depth\":$depth") }
+            if r.output is .Some((arg, width)) {
+                out.push_str(",\"stream_output\":{\"argument\":$arg,\"max_bytes\":$width}")
+            }
+            if !r.buffers.is_empty() {
+                out.push_str(",\"separated_buffers\":[")
+                for k in 0..r.buffers.len() {
+                    if k != 0 { out.push_byte(',') }
+                    let b = r.buffers[k]
+                    out.push_str("{\"call\":\"0x${elf.hex(b.pc)}\",\"callee\":\"0x${elf.hex(b.to)}\",\"output\":[${b.offset},${b.offset + b.width}],\"stack\":[${-b.depth},0]}")
+                }
+                out.push_byte(']')
+            }
+            if !r.dependencies.is_empty() {
+                out.push_str(",\"save_dependencies\":[")
+                for k in 0..r.dependencies.len() {
+                    if k != 0 { out.push_byte(',') }
+                    let d = r.dependencies[k]
+                    out.push_str("{\"register\":\"a${d.reg}\",\"call\":\"0x${elf.hex(d.call)}\",\"callee\":\"0x${elf.hex(d.callee)}\",\"entry_offset\":${d.entry_offset}}")
+                }
+                out.push_byte(']')
+            }
+            out.push_byte('}')
+        }
+        if code.decimals.get_view(f.addr) is .Some(d) { rom_decimal(d, mut out) }
+        out.push_str(",\"normal_return\":")
+        if code.returns.get_cloned(f.addr) is .Some(r) {
+            out.push_str("{\"pop\":${r.pop},\"depth\":${r.depth},\"low\":")
+            let low: Option<u64> = if sp is .Some(at) && at >= r.depth { .Some(at - r.depth) } else { .None }
+            rom_optional_address(low, mut out)
+            out.push_byte('}')
+        } else { out.push_str("null") }
+        out.push_str("}\n")
+    }
+    let writes: Vec<(u64, u64)> = [(s.addr, s.addr + s.size) for s in im.segments]
+    let guarded = code.stack_exclusions.keys()
+    guarded.sort()
+    for at in guarded {
+        if !selected.is_empty() && !(code.owner(at) is .Some(entry) && selected.contains(entry)) { continue }
+        let .Some(ranges) = code.stack_exclusions.get_view(at) else { continue }
+        let .Some(targets) = code.candidates.get_view(at) else { continue }
+        out.push_str("{\"kind\":\"guarded_call\",\"address\":\"0x${elf.hex(at)}\",\"target\":\"0x${elf.hex(targets[0])}\",\"stack_exclusions\":")
+        rom_exclusions(ranges.view_of(), mut out)
+        out.push_str(",\"stack_resolved\":${code.stack_resolved(at)},\"conditional_min_low_if_high_is_vector_sp\":")
+        writes.truncate(im.segments.len())
+        for span in ranges { writes.push(span) }
+        rom_optional_address(raw.stack_floor(im.initial_sp ?? 0, writes), mut out)
+        out.push_str("}\n")
+    }
+    let relative = code.a5_guards.keys()
+    for pc in code.frame_guards.keys_view() { relative.push(pc) }
+    for pc in code.stack_replays.keys_view() { relative.push(pc) }
+    for pc in code.ram_replays.keys_view() { relative.push(pc) }
+    relative.sort()
+    for at in relative {
+        if !selected.is_empty() && !(code.owner(at) is .Some(entry) && selected.contains(entry)) { continue }
+        let relative_guard = code.a5_guards.get_view(at)
+        let .Some(targets) = code.candidates.get_view(at) else { continue }
+        out.push_str("{\"kind\":\"guarded_call\",\"address\":\"0x${elf.hex(at)}\"")
+        if code.tables.contains(at) {
+            out.push_str(",\"candidates\":")
+            rom_addresses(targets.view_of(), mut out)
+        } else { out.push_str(",\"target\":\"0x${elf.hex(targets[0])}\"") }
+        if relative_guard is .Some(g) { rom_a5_guard(code, g, mut out) }
+        else if code.stack_replays.get_view(at) is .Some(r) { rom_replay(at, r, mut out) }
+        else if code.ram_replays.get_view(at) is .Some(r) { rom_replay(at, r, mut out) }
+        else if code.frame_guards.get_view(at) is .Some(g) { rom_frame_guard(g, mut out) }
+        out.push_str("}\n")
+    }
+    let tests = code.polls.keys()
+    tests.sort()
+    for pc in tests {
+        if !selected.is_empty() && !(code.owner(pc) is .Some(entry) && selected.contains(entry)) { continue }
+        let .Some(s) = code.polls.get_cloned(pc) else { continue }
+        out.push_str("{\"kind\":\"poll\",\"pc\":\"0x${elf.hex(pc)}\",\"branch\":\"0x${elf.hex(s.branch)}\",\"address\":\"0x${elf.hex(s.address)}\",\"size\":${s.size},\"zero\":${s.zero}}\n")
+    }
+    let calls = code.profile_returns.keys()
+    calls.sort()
+    for at in calls {
+        if !selected.is_empty() && !(code.owner(at) is .Some(entry) && selected.contains(entry)) { continue }
+        if code.candidates.contains(at) && !code.complete.contains(at) && !code.profile_resolved(at) { continue }
+        let .Some((callee, r)) = code.profile_returns.get_cloned(at) else { continue }
+        out.push_str("{\"kind\":\"profile_return\",\"address\":\"0x${elf.hex(at)}\",\"callee\":\"0x${elf.hex(callee)}\",\"pop\":${r.pop},\"depth\":${r.depth},\"preserves\":")
+        rom_address_regs((r.kept >> 8).to_u8(), mut out)
+        if code.return_proofs.sites.get_cloned(at) is .Some(site) {
+            out.push_str(",\"replay_site\":\"0x${elf.hex(site)}\"")
+        } else if code.return_proofs.through.get_view(at) is .Some(proof) {
+            out.push_str(",\"return_replay\":")
+            rom_replay_body(.None, proof, mut out)
+        }
+        out.push_str("}\n")
+    }
+}

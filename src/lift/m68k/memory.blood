@@ -1,0 +1,201 @@
+/// A resolved operand holds a register number, an address node or an immediate node.
+/// Resolve each operand once: reading and writing the same place must not step An twice.
+namespace lift
+
+@derive(Copy)
+pub enum M68kPlace { Register(u32), Memory(u32), Immediate(u32) }
+
+priv fn Lifter.m68k_offset(mut l: Lifter, start: u32, bytes: i64) -> u32 {
+    if bytes == 0 { return start }
+    let delta = l.f.constant(32, bytes.to_u64())
+    l.f.bin(.Add, 32, start, delta)
+}
+
+priv fn Lifter.m68k_base(mut l: Lifter, base: m68k.Base, offset: i64) -> u32 {
+    match base {
+        .Address(n) => {
+            let start = l.read(8 + n.to_u32())
+            l.m68k_offset(start, offset)
+        }
+        // The decoder records the address of this particular extension word.
+        .Pc(pc) => l.f.constant(32, pc.wrapping_add(offset.to_u32()).to_u64())
+    }
+}
+
+/// Control modes compute an address, not a load from it.
+pub fn Lifter.m68k_ea(mut l: Lifter, op: m68k.Operand) -> u32 {
+    match op {
+        .Indirect(n) => l.read(8 + n.to_u32())
+        .Absolute { addr, .. } | .Target(addr) => l.f.constant(32, addr.to_u64())
+        .Disp { base, offset } => l.m68k_base(base, offset.to_i64())
+        .Index { base, offset, reg, long } => {
+            let start = l.m68k_base(base, offset.to_i64())
+            let index = l.read(reg.to_u32())
+            if !long { index = l.f.sext(32, l.f.trunc(16, index)) }
+            l.f.bin(.Add, 32, start, index)
+        }
+        _ => { assert false; ir.NONE }
+    }
+}
+
+pub fn Lifter.m68k_place(mut l: Lifter, op: m68k.Operand, bits: u8) -> M68kPlace {
+    match op {
+        .Data(n) => .Register(n.to_u32())
+        .Address(n) => .Register(8 + n.to_u32())
+        .Imm(n) => .Immediate(l.f.constant(bits, n.to_u64()))
+        .Postinc(n) | .Predec(n) => {
+            let r = 8 + n.to_u32()
+            let old = l.read(r)
+            let step = if r == M68K_SP && bits == 8 { 2 } else { bits.to_i64() / 8 }
+            let before = op is .Predec(_)
+            let next = l.m68k_offset(old, if before { -step } else { step })
+            l.write(r, next)
+            .Memory(if before { next } else { old })
+        }
+        _ => .Memory(l.m68k_ea(op))
+    }
+}
+
+pub fn Lifter.m68k_get(mut l: Lifter, place: M68kPlace, bits: u8) -> u32 {
+    match place {
+        .Register(r) => l.f.trunc(bits, l.read(r))
+        .Memory(addr) => l.load(addr, bits)
+        .Immediate(value) => value
+    }
+}
+
+pub fn Lifter.m68k_put(mut l: Lifter, place: M68kPlace, bits: u8, value: u32) {
+    match place {
+        .Register(r) => {
+            // Only data registers have independently writable low bytes and words.
+            let whole = if bits == 32 { value } else if r >= 8 { l.f.sext(32, value) } else {
+                let old = l.read(r)
+                l.f.insert(old, value, 0)
+            }
+            l.write(r, whole)
+        }
+        .Memory(addr) => l.store(addr, value)
+        .Immediate(_) => assert false
+    }
+}
+
+pub fn Lifter.m68k_read(mut l: Lifter, op: m68k.Operand, bits: u8) -> u32 {
+    let place = l.m68k_place(op, bits)
+    l.m68k_get(place, bits)
+}
+
+/// One byte per peripheral word, most significant byte of the transfer first.
+priv fn Lifter.m68k_movep(mut l: Lifter, mem: m68k.Operand, reg: u8, size: u8, load: bool) {
+    let start = l.m68k_ea(mem)
+    let r = reg.to_u32()
+    let value = if load && size == 4 { l.f.constant(32, 0) } else { l.read(r) }
+    for k in 0..size.to_u64() {
+        let addr = l.m68k_offset(start, k.to_i64() * 2)
+        let shift = (size.to_u64() - 1 - k) * 8
+        if load {
+            let byte = l.load(addr, 8)
+            value = l.f.insert(value, byte, shift)
+        } else {
+            let part = if shift == 0 { value } else { l.f.bin(.Shr, 32, value, l.f.constant(32, shift)) }
+            l.store(addr, l.f.trunc(8, part))
+        }
+    }
+    if load { l.write(r, value) }
+}
+
+/// The decoder has normalized the mask. Delay writeback: a 68000 saves the original
+/// base even if it occurs late in a predecrement list. A postincrement load still
+/// reads the base's memory operand but the incremented address wins.
+priv fn Lifter.m68k_movem(mut l: Lifter, mem: m68k.Operand, mask: u16, bits: u8, load: bool) {
+    if mask == 0 { return }
+    let update = match mem { .Predec(n) | .Postinc(n) => 8 + n.to_u32(), _ => ir.NONE }
+    let start = if update == ir.NONE { l.m68k_ea(mem) } else { l.read(update) }
+    let reverse = mem is .Predec(_)
+    let step = bits.to_i64() / 8
+    let offset: i64 = 0
+    for k in 0..16u32 {
+        let r = if reverse { 15 - k } else { k }
+        if mask.to_u32() & (1u32 << r) == 0 { continue }
+        if reverse { offset -= step }
+        let addr = l.m68k_offset(start, offset)
+        if load {
+            let part = l.load(addr, bits)
+            if r != update { l.write(r, l.f.sext(32, part)) }
+        } else {
+            let value = l.read(r)
+            l.store(addr, l.f.trunc(bits, value))
+        }
+        if !reverse { offset += step }
+    }
+    if update != ir.NONE { l.write(update, l.m68k_offset(start, offset)) }
+}
+
+pub fn Lifter.m68k_move(mut l: Lifter, i: m68k.Insn) -> bool {
+    let bits = i.size * 8
+    match i.op {
+        .Move | .Movea | .Moveq => {
+            if i.first is .Sr | .Ccr | .Usp || i.second is .Sr | .Ccr | .Usp { return false }
+            let value = l.m68k_read(i.first, bits)
+            let dst = l.m68k_place(i.second, bits)
+            l.m68k_put(dst, bits, value)
+            if i.op != .Movea { l.m68k_logic(value) }
+        }
+        .Movep => {
+            if i.first is .Data(n) { l.m68k_movep(i.second, n, i.size, false) }
+            else if i.second is .Data(n) { l.m68k_movep(i.first, n, i.size, true) }
+            else { return false }
+        }
+        .Movem => {
+            if i.first is .List(mask) { l.m68k_movem(i.second, mask, bits, false) }
+            else if i.second is .List(mask) { l.m68k_movem(i.first, mask, bits, true) }
+            else { return false }
+        }
+        .Lea | .Pea => {
+            let addr = l.m68k_ea(i.first)
+            let dst = l.m68k_place(if i.op == .Pea { .Predec(7) } else { i.second }, 32)
+            l.m68k_put(dst, 32, addr)
+        }
+        .Exg => {
+            let a = l.m68k_place(i.first, 32)
+            let b = l.m68k_place(i.second, 32)
+            let x = l.m68k_get(a, 32)
+            let y = l.m68k_get(b, 32)
+            l.m68k_put(a, 32, y)
+            l.m68k_put(b, 32, x)
+        }
+        .Swap => {
+            let dst = l.m68k_place(i.first, 32)
+            let x = l.m68k_get(dst, 32)
+            let value = l.f.bin(.Rol, 32, x, l.f.constant(32, 16))
+            l.m68k_put(dst, 32, value)
+            l.m68k_logic(value)
+        }
+        .Ext => {
+            let dst = l.m68k_place(i.first, bits)
+            let part = l.m68k_get(dst, bits / 2)
+            let value = l.f.sext(bits, part)
+            l.m68k_put(dst, bits, value)
+            l.m68k_logic(value)
+        }
+        .Link => {
+            let .Address(n) = i.first else { return false }
+            let .Imm(disp) = i.second else { return false }
+            let r = 8 + n.to_u32()
+            let frame = l.m68k_offset(l.read(M68K_SP), -4)
+            // LINK A7 saves the already decremented stack pointer.
+            l.write(M68K_SP, frame)
+            l.store(frame, l.read(r))
+            l.write(r, frame)
+            l.write(M68K_SP, l.m68k_offset(frame, disp))
+        }
+        .Unlk => {
+            let .Address(n) = i.first else { return false }
+            let r = 8 + n.to_u32()
+            l.write(M68K_SP, l.read(r))
+            let saved = l.m68k_read(.Postinc(7), 32)
+            l.write(r, saved)
+        }
+        _ => return false
+    }
+    true
+}

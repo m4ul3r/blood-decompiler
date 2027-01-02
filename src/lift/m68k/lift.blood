@@ -1,0 +1,125 @@
+/// A raw lift is a machine-state graph. It uses the same sealed SSA builder, expressions,
+/// ordered statements and joins as a linked function, without inventing a C prototype.
+namespace lift
+
+pub struct M68kLifted {
+    pub f: ir.Func
+    pub problems: Vec<diagnostic.Problem>
+    pub outputs: Map<u32, Vec<(str, u32)>>
+}
+
+pub const M68K_NAMES: [str; 23] = [
+    "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "sp",
+    "x", "n", "z", "v", "c", "sr_upper", "inactive_sp"
+]
+
+/// Bind a computed jump to the addresses, not the ordinal numbers of table slots. An
+/// incomplete set retains an explicit default path carrying the original expression.
+priv fn m68k_computed(mut l: Lifter, code: cfg.M68kCode, i: m68k.Insn, mut problems: Vec<diagnostic.Problem>) {
+    let pc = l.m68k_ea(i.first)
+    let end = std.mem.replace(mut l.f.blocks[l.block].end, ir.End.Stop)
+    if move end is .Switch { cases, default, .. } {
+        l.f.blocks[l.block].end = .Switch { value: pc, cases, default }
+        if default == ir.NONE { return }
+        l.f.blocks[default].end = .Unknown(pc)
+    } else { l.f.blocks[l.block].end = .Unknown(pc) }
+    let detail = "indirect jump without an exhaustive set of targets"
+    let note = code.selector_note(i.addr)
+    if !note.is_empty() { detail.push("; $note") }
+    problems.push(diagnostic.at(.UnresolvedJump, i.addr, move detail))
+}
+
+priv fn m68k_unmodelled(mut l: Lifter, addr: u64, move detail: str, mut problems: Vec<diagnostic.Problem>) {
+    let text = l.f.asms.len().to_u32()
+    l.f.asms.push("UNMODELLED(\"$detail\") at 0x${elf.hex(addr)}")
+    l.push(.Asm(text))
+    problems.push(diagnostic.at(.UnsupportedInstruction, addr, move detail, false))
+    for r in 0..=M68K_OTHER_SP { l.write(r, l.f.unknown_from(32, text)) }
+}
+
+priv fn m68k_operation(mut l: Lifter, i: m68k.Insn) -> bool {
+    m68k_special(mut l, i) || l.m68k_move(i) || l.m68k_integer(i) || l.m68k_shift(i)
+}
+
+priv fn m68k_translate(mut l: Lifter, code: cfg.M68kCode, run: M68kRun, mut problems: Vec<diagnostic.Problem>) -> u32 {
+    let block = l.block
+    let pc = ir.NONE
+    for i in run.code {
+        match i.flow() {
+            .Branch => {
+                let cond = m68k_branch(mut l, i)
+                let .Branch { yes, no, .. } = l.f.blocks[block].end else { assert false; return ir.NONE }
+                l.f.blocks[block].end = .Branch { cond, yes, no }
+            }
+            .Call => m68k_call(mut l, code, i, mut problems)
+            .Jump if !run.stacked_return => if i.target().is_none() { m68k_computed(mut l, code, i, mut problems) }
+            .Jump | .Return => {
+                // A return through An has already adjusted A7 and loaded the PC.
+                pc = if run.stacked_return { l.m68k_ea(i.first) } else { m68k_return_pc(mut l, i) }
+                let value = l.read(0)
+                let high = l.read(1)
+                l.f.blocks[block].end = .Return { value, high, float: ir.NONE, rest: ir.NONE }
+            }
+            .Next | .Trap | .Stop => {
+                if m68k_operation(mut l, i) { continue }
+                let text = std.bytes.Bytes.new()
+                m68k.push_insn(i, mut text)
+                m68k_unmodelled(mut l, i.addr, std.bytes.Bytes.into_str_lossy(move text), mut problems)
+            }
+        }
+    }
+    if run.bad is .Some(addr) { m68k_unmodelled(mut l, addr, "invalid or truncated MC68000 instruction", mut problems) }
+    if run.outside is .Some(to) {
+        let dest = l.f.constant(32, to)
+        l.f.blocks[block].end = .Unknown(dest)
+        let message = if code.owner(to) == .Some(to) { "transfer to another entry" } else { "control leaves mapped code" }
+        problems.push(diagnostic.at(.IncompleteAnalysis, l.f.blocks[block].addr, "$message at 0x${elf.hex(to)}"))
+    }
+    pc
+}
+
+/// Registers other than D0/D1 may be observable by callers too. Preserve the changed
+/// outputs, including the popped PC and flags, without pretending they are source results.
+priv fn m68k_outputs(mut l: Lifter, exits: [(u32, u32)]) -> Map<u32, Vec<(str, u32)>> {
+    let outputs: Map<u32, Vec<(str, u32)>> = Map.new()
+    for (block, pc) in exits {
+        let values: Vec<(str, u32)> = []
+        if pc != ir.NONE { values.push(("pc", pc)); l.f.consumed.push(pc) }
+        let first: u32 = if pc != ir.NONE { 2 } else { 0 }
+        for r in first..=M68K_OTHER_SP {
+            let id = l.read_in(block, r)
+            let n = l.f.node(id)
+            if n.op == .Input && n.imm == r.to_u64() { continue }
+            let value = if r >= M68K_X && r <= M68K_C { l.f.trunc(1, id) } else { id }
+            l.f.consumed.push(value)
+            values.push((M68K_NAMES[r].clone(), value))
+        }
+        if !values.is_empty() { outputs.insert(block, move values) }
+    }
+    outputs
+}
+
+pub fn lift_m68k(im: raw.Image, code: cfg.M68kCode, entry: u64) -> M68kLifted {
+    let g = m68k_graph(im, code, entry)
+    let frames: Vec<[i64; 32]> = Vec.filled(g.blocks.len(), [UNKNOWN; 32])
+    frames[0][M68K_SP] = 0
+    let l = Lifter.new(move g.blocks, [], move frames, abi.M68K)
+    l.f.keeps_order = true
+    l.seal(0)
+    let problems: Vec<diagnostic.Problem> = []
+    let exits: Vec<(u32, u32)> = []
+    for b in 1..l.f.blocks.len().to_u32() {
+        l.block = b
+        l.f.lift_block(b)
+        if l.f.blocks[b].preds.all({ p => p < b }) { l.seal(b) }
+        let pc = m68k_translate(mut l, code, g.runs[b], mut problems)
+        if l.f.blocks[b].end is .Return | .Unknown(_) | .Stop { exits.push((b, pc)) }
+        // Even a discarded read may acknowledge a device register.
+        for stmt in l.f.blocks[b].stmts { if stmt is .Load(id) { l.f.consumed.push(id) } }
+    }
+    l.f.lift_block(ir.NONE)
+    for b in 1..l.f.blocks.len().to_u32() { l.seal(b) }
+    let outputs = m68k_outputs(mut l, exits)
+    l.f.settle()
+    M68kLifted { f: move l.f, problems, outputs }
+}

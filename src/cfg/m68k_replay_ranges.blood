@@ -1,0 +1,170 @@
+/// A zero-extended byte can index RAM without having a known value.
+/// WordSpan bounds only the low word, from delta through its payload.
+/// Window is a possible address plus 0..maximum, never a definite
+/// pointer, stack offset or branch target.
+namespace cfg
+
+priv fn m68k_word_maximum(v: M68kValue) -> Option<u32> {
+    if v.hint { return .None }
+    if v.origin is .WordSpan(n) { return .Some(n.to_u32()) }
+    if v.origin is .SignedSpan(high) && v.delta >= 0 && high <= 0x7fff { return .Some(high.to_u32()) }
+    m68k_replay_number(v, 2)
+}
+
+priv fn m68k_word_minimum(v: M68kValue) -> u32 {
+    if !v.hint && v.origin is .WordSpan(_) | .SignedSpan(_) && m68k_word_maximum(v).is_some() {
+        return v.delta.to_u32()
+    }
+    m68k_replay_number(v, 2) ?? 0
+}
+
+/// A wrapped interval cannot use the truncated endpoints as if they
+/// were the extremes of the image. Keep only a nonwrapping low byte.
+priv fn m68k_byte_span(v: M68kValue) -> Option<M68kValue> {
+    if v.hint { return .None }
+    if v.origin is .ByteSpan(_) { return .Some(v) }
+    if !(v.origin is .WordSpan(_) | .SignedSpan(_)) { return .None }
+    let hi = m68k_word_maximum(v)?
+    if hi > 255 || hi == 255 && v.delta == 0 && v.low_zeros == 0 { return .None }
+    .Some(M68kValue { origin: .ByteSpan(hi.to_u8()), ..v })
+}
+
+/// For nonzero LSR.B counts, a constant quotient fixes N and Z.
+/// C and X also need the last discarded bit, which may vary even if
+/// all results agree. A bounded byte cannot supply any higher lanes.
+priv fn m68k_replay_byte_field(dst: M68kValue, by: u64, mut flags: M68kReplayFlags) -> M68kValue {
+    let .Some(byte) = m68k_byte_span(dst) else { return M68kValue {} }
+    let .ByteSpan(hi) = byte.origin else { return M68kValue {} }
+    let low = byte.delta.to_u64()
+    let high = hi.to_u64()
+    let result = low >> by
+    if result != high >> by { return M68kValue {} }
+    if low >> (by - 1) == high >> (by - 1) {
+        flags.c = .Some((low >> (by - 1)) & 1 != 0)
+        flags.x = flags.c
+    }
+    m68k_replay_nz(result.to_u32(), 1, mut flags)
+    let size: u8 = match dst.origin { .SignedSpan(_) => 4, .WordSpan(_) => 2, _ => 1 }
+    m68k_replay_bits(result.to_u32(), size)
+}
+
+/// AS and LS agree on a nonnegative interval until a left shift sets
+/// the sign bit. Check before shifting: a register count can reach 63.
+/// Only a full-width input can establish a full-width result.
+priv fn m68k_replay_scale(i: m68k.Insn, src: M68kValue, dst: M68kValue) -> Option<M68kValue> {
+    let by = m68k_replay_shift_count(i, src)?.to_i64()
+    let (lo, hi) = if i.size == 2 {
+        let top = m68k_word_maximum(dst)?
+        if top > 0x7fff { return .None }
+        (m68k_word_minimum(dst).to_i64(), top.to_i64())
+    } else {
+        m68k_count_interval(dst)?
+    }
+    if lo < 0 { return .None }
+    if i.op is .Asl | .Lsl {
+        let limit = if i.size == 2 { 0x7fffi64 } else { std.i32.MAX.to_i64() }
+        if hi > limit >> by { return .None }
+        lo = lo << by
+        hi = hi << by
+    } else {
+        lo = lo >> by
+        hi = hi >> by
+    }
+    let scaled = if i.size == 4 { m68k_count_span(lo, hi)? }
+        else { M68kValue { origin: .WordSpan(hi.to_u16()), delta: lo.to_i32() } }
+    if lo != hi && i.op is .Asl | .Lsl {
+        scaled.low_zeros = std.num.min(8, dst.low_zeros.to_i64() + by).to_u8()
+    }
+    .Some(scaled)
+}
+
+/// Do not infer any flag from an upper bound. Only the low word is
+/// available, and only while it is nonnegative even as a signed index.
+priv fn m68k_replay_range(i: m68k.Insn, src: M68kValue, dst: M68kValue) -> Option<M68kValue> {
+    if i.op == .Move && i.size == 1 {
+        if m68k_byte_span(src) is .Some(byte) && byte.origin is .ByteSpan(hi) {
+            if (m68k_word_maximum(dst) ?? 256) > 255 { return .Some(byte) }
+            return .Some(M68kValue { origin: .WordSpan(hi.to_u16()), ..byte })
+        }
+        if m68k_word_maximum(dst)? > 255 { return .None }
+        return .Some(M68kValue { origin: .WordSpan(255) })
+    }
+    if i.size != 2 { return .None }
+    let (low, high) = match i.op {
+        .Move => (m68k_word_minimum(src), m68k_word_maximum(src)?)
+        .Add | .Addq | .Addi => (m68k_word_minimum(dst) + m68k_word_minimum(src), m68k_word_maximum(dst)? + m68k_word_maximum(src)?)
+        .Sub | .Subq | .Subi => {
+            let least = m68k_word_minimum(dst)
+            let most = m68k_word_maximum(src)?
+            if least < most { return .None }
+            (least - most, m68k_word_maximum(dst)? - m68k_word_minimum(src))
+        }
+        .Mulu => (m68k_word_minimum(dst) * m68k_word_minimum(src), m68k_word_maximum(dst)? * m68k_word_maximum(src)?)
+        .Andi => (0u32, std.num.min(m68k_word_maximum(dst)?, m68k_word_maximum(src)?))
+        .Asl | .Lsl | .Asr | .Lsr => return m68k_replay_scale(i, src, dst)
+        _ => return .None
+    }
+    if high > 0x7fff { return .None }
+    // A constant scale of a small field creates a finite arithmetic
+    // progression. A translation retains its spacing. Never retain it
+    // through a second varying addend or a wrapped word.
+    let stride: u16 = 0
+    if low < high && m68k_replay_number(src, 2) is .Some(k) {
+        if i.op == .Mulu && k > 1 && high - low <= 7 * k { stride = k.to_u16() }
+        else if i.op is .Add | .Addi | .Addq | .Sub | .Subi | .Subq { stride = dst.stride }
+    }
+    .Some(M68kValue { origin: .WordSpan(high.to_u16()), delta: low.to_i32(), stride,
+        low_zeros: if i.op == .Move { src.low_zeros } else { 0 } })
+}
+
+/// Word index addressing discards the upper half. Long addressing
+/// requires evidence for both halves, even for a small positive range.
+priv fn m68k_range_index(base: M68kValue, v: M68kValue, long: bool, by: i64) -> Option<M68kValue> {
+    if v.hint { return .None }
+    let hi = match v.origin {
+        .WordSpan(top) if !long && top <= 0x7fff => top.to_i64()
+        .SignedSpan(top) if long || v.delta >= -32768 && top <= 32767 => top.to_i64()
+        _ => return .None
+    }
+    let width = hi - v.delta.to_i64()
+    if width > 0xffff { return .None }
+    let address = m68k_index_window(base, width.to_u16(), by + v.delta.to_i64())
+    if base.origin == .Number && address.origin is .Window(_) { address.stride = v.stride }
+    .Some(address)
+}
+
+priv fn m68k_index_window(base: M68kValue, high: u16, by: i64) -> M68kValue {
+    if base.hint { return M68kValue {} }
+    let span = match base.origin {
+        .Number => high.to_u64()
+        .Window(n) => n.to_u64() + high.to_u64()
+        _ => return M68kValue {}
+    }
+    // This interval costs one descriptor, not one stored fact per byte.
+    if span > 0xffff { return M68kValue {} }
+    M68kValue { origin: .Window(span.to_u16()), delta: (base.delta.to_i64() + by).to_i32() }
+}
+
+/// Charge the complete hull, including gaps between strided writes. The
+/// interval may wrap on the bus. A symbolic pointer can begin as many as
+/// three bytes before the first possible byte and still be destroyed.
+priv fn m68k_ram_forget(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image, base: u64,
+                         address: u64, count: u64) -> bool {
+    let mask = M68K_RAM_BUS - 1
+    let start = address & mask
+    let end = start + count
+    let by = (start + 0x8000).wrapping_sub(base) & mask
+    if by + count > 0x1_0000 || !p.bounds.misses(start, end) ||
+        !im.misses_rom(start, end) || !m68k_ram_span(mut p.report.writes, start, end) { return false }
+    let k = f.ram.cells.len()
+    while k != 0 {
+        k -= 1
+        let key = f.ram.cells.keys_view()[k]
+        let overlaps = (key.wrapping_sub(start) & mask) < count
+        if !overlaps && f.ram.cells.values_view()[k].origin is .Input(_) {
+            overlaps = (start.wrapping_sub(key) & mask) < 4
+        }
+        if overlaps { let _ = f.ram.cells.remove(key) }
+    }
+    true
+}

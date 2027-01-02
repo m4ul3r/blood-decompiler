@@ -1,0 +1,374 @@
+/// One straight-line graph, in construction order. Keep effectful reads as
+/// statements, and name shared or long expressions instead of expanding a DAG.
+namespace emit
+
+/// An input may be substituted at its use only within the same stretch between
+/// callbacks, and only if the state writes before that use cannot change it.
+@derive(Copy)
+priv struct M68kUse {
+    count: u32 = 0
+    since: u32 = ir.NONE
+    written: u32 = 0
+    result: u32 = ir.NONE
+    as_u32: bool = false
+    address: bool = false
+}
+
+priv fn M68kUse.add(mut u: M68kUse, since: u32, written: u32 = 0, as_u32: bool = false) {
+    u.count += 1
+    u.since = std.num.min(u.since, since)
+    u.written |= written
+    u.as_u32 = as_u32
+}
+
+priv struct M68kValues {
+    uses: Vec<M68kUse>
+    a5: Option<u64>
+    assumed: bool
+    names: Map<str, u32> = Map.new()
+    text: Vec<str>
+    /// Empty for a known value, otherwise a C predicate. Unknown bits must not
+    /// escape into memory, addresses or control flow as if they were known.
+    unknown: Vec<str>
+    cursor: u32 = 0
+}
+
+/// Node IDs below this bound have been processed by the time the hook runs.
+priv fn m68k_limit(s: ir.Stmt) -> u32 {
+    match s {
+        .Load(id) | .Call(id) => id
+        .Store { addr, value } => std.num.max(addr, value) + 1
+        .Asm(_) => 0
+    }
+}
+
+priv fn m68k_values(run: lift.M68kRegion, a5: Option<u64> = .None, assumed: bool = false) -> M68kValues {
+    let f: view ir.Func = run.f
+    let size = f.nodes.len()
+    let uses = Vec.filled(size, M68kUse {})
+    let since: u32 = 0
+    for s in f.blocks[0].stmts {
+        match s {
+            .Load(id) => {
+                let addr = f.nodes[id].a
+                uses[addr].add(since, 0, true)
+                uses[addr].address = true
+            }
+            .Store { addr, value } => {
+                uses[addr].add(since, 0, true)
+                uses[addr].address = true
+                uses[value].add(since, 0, true)
+                // PEA can pass a displaced pointer without dereferencing it.
+                if f.nodes[value].op == .Add { uses[value].address = true }
+            }
+            .Call(id) => for arg in f.calls[f.nodes[id].imm].args { uses[arg].add(since) }
+            .Asm(_) => ()
+        }
+        since = std.num.max(since, m68k_limit(s))
+    }
+    // Retain the actual bus arguments across the callback. This also names
+    // loads even when the register receiving the result is later overwritten.
+    for event in run.observed {
+        uses[event.addr].count += 1
+        uses[event.value].count += 1
+    }
+    let written: u32 = 0
+    for (r, _) in run.changes { written |= 1u32 << r }
+    let grouped = match run.ccr {
+        .Separate => ir.NONE
+        .Logic(id) => { uses[id].add(since, written); lift.M68K_N }
+        .Arithmetic { a, b, extend, .. } => {
+            uses[a].add(since, written)
+            uses[b].add(since, written)
+            if extend { lift.M68K_X } else { lift.M68K_N }
+        }
+    }
+    for (r, id) in run.changes {
+        if r >= grouped && r <= lift.M68K_C { continue }
+        // Reading a register in its own assignment is safe, but an exchange
+        // or a condition evaluated after the assignments needs the old value.
+        uses[id].add(since, written & ~(1u32 << r), r < lift.M68K_X || r == lift.M68K_OTHER_SP)
+        if r >= 8 && r <= lift.M68K_SP { uses[id].address = true }
+        if uses[id].result == ir.NONE { uses[id].result = r }
+    }
+    match run.end {
+        .Branch { cond, .. } => uses[cond].add(since, written)
+        .Jump(id) | .Call(id) | .Return(id) => uses[id].add(since, written)
+        _ => ()
+    }
+    if run.expected_call.is_some() && run.end is .Call(id) { uses[id].count += 1 }
+    // No phis or replacements in a region. Every operand predates its consumer.
+    let id = size
+    while id > 0 {
+        id -= 1
+        let n = f.nodes[id]
+        let u = uses[id]
+        if u.count == 0 || n.op is .Load | .Call { continue }
+        // Shared expressions have a declaration no later than the first
+        // consumer, before any register writes. Loads are always statements.
+        let prior = if u.count == 1 { u.written } else { 0 }
+        if n.a != ir.NONE { uses[n.a].add(u.since, prior) }
+        if n.b != ir.NONE { uses[n.b].add(u.since, prior) }
+        if n.c != ir.NONE { uses[n.c].add(u.since, prior) }
+    }
+    M68kValues { uses, a5, assumed, text: Vec.filled(size, ""), unknown: Vec.filled(size, "") }
+}
+
+priv fn m68k_register(r: u32) -> str {
+    if r < 8 { return "s->d[$r]" }
+    if r < 16 { return "s->a[${r - 8}]" }
+    if r <= lift.M68K_C { return "((s->sr >> ${lift.M68K_C - r}) & 1u)" }
+    if r == lift.M68K_SR { "(s->sr & 0xa700u)" } else { "s->inactive_sp" }
+}
+
+priv fn m68k_width_name(bits: u8) -> str {
+    match bits { 1 => "bit", 8 => "byte", 16 => "word", 32 => "long", _ => "quad" }
+}
+
+/// Relative to the register at the start of this region, not a presumed frame
+/// or calling convention. Only identify displacements actually in the graph.
+priv fn m68k_input_offset(f: ir.Func, n: ir.Node) -> Option<(u64, u64)> {
+    if n.op == .Input { return .Some((n.imm, 0)) }
+    if n.op != .Add || n.bits != 32 || f.node(n.a).op != .Input { return .None }
+    .Some((f.node(n.a).imm, f.as_const(n.b)?))
+}
+
+priv fn m68k_location(f: ir.Func, id: u32) -> Option<str> {
+    let n = f.node(id)
+    if n.is_fixed() { return .Some("0x${elf.hex(n.imm)}") }
+    let (reg, k) = m68k_input_offset(f, n)?
+    let base: view str = lift.M68K_NAMES[reg]
+    if k == 0 { return .Some(base.to_owned()) }
+    let offset = ir.signed(k, 32)
+    let sign = if offset < 0 { "m" } else { "" }
+    let distance = if offset < 0 { -offset } else { offset }
+    if distance <= 32 { .Some("${base}_$sign$distance") }
+    else { .Some("${base}_${sign}0x${elf.hex(distance.to_u64())}") }
+}
+
+priv fn m68k_stem(f: ir.Func, id: u32) -> str {
+    let n = f.node(id)
+    match n.op {
+        .Load => {
+            let width = m68k_width_name(n.bits)
+            if m68k_location(f, n.a) is .Some(place) { "${width}_at_$place" } else { "${width}_read" }
+        }
+        .Trunc => {
+            let width = m68k_width_name(n.bits)
+            if f.node(n.a).op == .Input { "${lift.M68K_NAMES[f.node(n.a).imm]}_$width" } else { "low_$width" }
+        }
+        .Add => {
+            if m68k_location(f, id) is .Some(place) { return place }
+            if f.as_const(n.b) is .Some(k) && k > ir.mask(n.bits) >> 1 { "difference" } else { "sum" }
+        }
+        .Sub => "difference"
+        .Mul => "product"
+        .Udiv | .Sdiv => "quotient"
+        .Urem | .Srem => "remainder"
+        .Neg => "negated"
+        .Not => "complement"
+        .And => "masked"
+        .Or => "combined"
+        .Xor => "flipped"
+        .Shl | .Shr | .Sar => "shifted"
+        .Rol | .Ror => "rotated"
+        .Zext => "zero_extended"
+        .Sext => "sign_extended"
+        .Insert => "merged"
+        .Eq => "equal"
+        .Ne => "unequal"
+        .Ult | .Slt => "less"
+        .Ule | .Sle => "at_most"
+        .LogicalNot => "inverted"
+        .LogicalAnd => "both_set"
+        .LogicalOr => "either_set"
+        .Select => "selected"
+        _ => "result"
+    }
+}
+
+priv fn M68kValues.name(mut p: M68kValues, f: ir.Func, id: u32) -> str {
+    let r = p.uses[id].result
+    if r != ir.NONE { return "next_${lift.M68K_NAMES[r]}" }
+    p.distinct(m68k_stem(f, id))
+}
+
+priv fn M68kValues.distinct(mut p: M68kValues, move stem: str) -> str {
+    let count = (p.names.get_cloned(stem) ?? 0) + 1
+    p.names.insert(stem.clone(), count)
+    // No stem ends in _r<number>. A bare numeric suffix could instead be a
+    // displacement (the fourth read at SP is not a read at SP+4).
+    if count == 1 { stem } else { "${stem}_r$count" }
+}
+
+/// A select does not observe its untaken arm. A single known false operand
+/// suffices for AND, and a single known true operand suffices for OR.
+priv fn m68k_poison(p: M68kValues, n: ir.Node) -> str {
+    if n.a == ir.NONE { return "" }
+    let a: view str = p.unknown[n.a]
+    let b: view str = if n.b == ir.NONE { "" } else { p.unknown[n.b] }
+    let c: view str = if n.c == ir.NONE { "" } else { p.unknown[n.c] }
+    if a.is_empty() && b.is_empty() && c.is_empty() { return "" }
+    let x: view str = if a.is_empty() { "false" } else { a }
+    let y: view str = if b.is_empty() { "false" } else { b }
+    let z: view str = if c.is_empty() { "false" } else { c }
+    if n.op == .Select { return "$x || (${p.text[n.a]} ? $y : $z)" }
+    if n.op is .LogicalAnd | .LogicalOr || (n.bits == 1 && n.op is .And | .Or) {
+        let invert = if n.op is .LogicalAnd | .And { "" } else { "!" }
+        return "($x && ($y || $invert${p.text[n.b]})) || ($y && $invert${p.text[n.a]})"
+    }
+    if b.is_empty() && c.is_empty() { return a.to_owned() }
+    if a.is_empty() && c.is_empty() { return b.to_owned() }
+    if c.is_empty() { "$x || $y" } else { "$x || $y || $z" }
+}
+
+priv fn M68kValues.before(mut p: M68kValues, f: ir.Func, limit: u32, mut out: std.bytes.Bytes) -> bool {
+    while p.cursor < limit {
+        let id = p.cursor
+        p.cursor += 1
+        let u = p.uses[id]
+        if u.count == 0 { continue }
+        let n = f.nodes[id]
+        if n.op is .Load | .Call { continue }
+        // Name the address, not the memory contents. Only the original A5
+        // input plus a constant qualifies, never a reloaded base or an index.
+        // The name can reflect a profile; the value always uses runtime A5.
+        if u.address && p.a5 is .Some(base) && m68k_input_offset(f, n) is .Some((13, k)) {
+            let at = base.to_u32().wrapping_add(k.to_u32()).to_u64()
+            let prefix = if p.assumed { "assumed_global" } else { "global" }
+            let name = p.distinct("${prefix}_${elf.hex(at)}")
+            let expr = if n.op == .Input { m68k_register(13) }
+                else { m68k_arithmetic(f, n, p.text[n.a], p.text[n.b], true) }
+            out.push_str("    const uint32_t $name = $expr;\n")
+            p.text[id] = move name
+            continue
+        }
+        if n.op == .Input {
+            let r = n.imm.to_u32()
+            if r < lift.M68K_X && u.count == 1 && id >= u.since && u.written & (1u32 << r) == 0 {
+                p.text[id] = m68k_register(r)
+                continue
+            }
+            let name: view str = lift.M68K_NAMES[r]
+            out.push_str("    const uint32_t $name = ${m68k_register(r)};\n")
+            p.text[id] = name.to_owned()
+            if r >= lift.M68K_X && r <= lift.M68K_C {
+                out.push_str("    const bool undefined_$name = (s->undefined_ccr & ${1u32 << (lift.M68K_C - r)}u) != 0;\n")
+                p.unknown[id] = "undefined_$name"
+            }
+            continue
+        }
+        if n.op is .Undef | .Unknown {
+            // The number is immaterial. Its validity travels with it, including
+            // through selections whose other arm is a perfectly defined value.
+            p.text[id] = "0u /* UNDEFINED */"
+            p.unknown[id] = "true"
+            continue
+        }
+        let a: view str = if n.a == ir.NONE { "" } else { p.text[n.a] }
+        let b: view str = if n.b == ir.NONE { "" } else { p.text[n.b] }
+        let c: view str = if n.c == ir.NONE { "" } else { p.text[n.c] }
+        let converted = u.count > 1 || (u.as_u32 && n.bits == 32)
+        let .Some(expr) = m68k_expression(f, id, a, b, c, converted) else { return false }
+        let poison = m68k_poison(p, n)
+        let inline = n.is_fixed() || (u.count == 1 && expr.len() <= 80)
+        let predicate = poison.contains(" ")
+        let name = if inline && !predicate { "" } else { p.name(f, id) }
+        if predicate {
+            out.push_str("    const bool undefined_$name = $poison;\n")
+            p.unknown[id] = "undefined_$name"
+        } else { p.unknown[id] = move poison }
+        if inline { p.text[id] = move expr } else {
+            let bits = std.num.max(n.bits, 8u8)
+            out.push_str("    const uint${bits}_t $name = $expr;\n")
+            p.text[id] = move name
+        }
+    }
+    true
+}
+
+priv fn m68k_require(p: M68kValues, id: u32, mut out: std.bytes.Bytes) {
+    if !p.unknown[id].is_empty() { out.push_str("    if (${p.unknown[id]}) { return M68K_UNDEFINED; }\n") }
+}
+
+priv fn m68k_intrinsic(p: M68kValues, f: ir.Func, call: ir.Call, mut out: std.bytes.Bytes) -> bool {
+    let .Helper(name) = call.callee else { return false }
+    match f.asms[name] {
+        "m68k_raise_if" => {
+            let cond = call.args[0]
+            m68k_require(p, cond, mut out)
+            out.push_str("    if (${p.text[cond]}) { s->vector = ${p.text[call.args[1]]}; s->pc = ${p.text[call.args[2]]}; return M68K_EXCEPTION; }\n")
+        }
+        "m68k_reset_devices" => out.push_str("    if (!s->reset_devices) { return M68K_NO_BUS; }\n    s->reset_devices(s->user);\n")
+        // The changed SR and stack bank are committed with the other outputs.
+        "m68k_stop" => ()
+        _ => return false
+    }
+    true
+}
+
+priv fn m68k_observe_bus(p: M68kValues, event: lift.M68kObserved, mut out: std.bytes.Bytes) {
+    let addr: view str = p.text[event.addr]
+    let value: view str = p.text[event.value]
+    let pc = "0x${elf.hex(event.pc)}u"
+    let (kind, expected) = match event.kind {
+        .Saved(reg) => ("M68K_SAVED", reg.to_u16())
+        .Reloaded(reg) => ("M68K_RELOADED", reg.to_u16())
+        .Selector(last) => ("($value & 1u) || $value > ${last}u ? M68K_BAD_SELECTOR : M68K_SELECTOR", last)
+        .Record(stride) => ("M68K_RECORD", stride)
+        .Word => {
+            out.push_str("    m68k_observe_word(s, $pc, $addr, $value);\n")
+            return
+        }
+        .Byte => {
+            out.push_str("    m68k_observe_byte(s, $pc, $addr, $value);\n")
+            return
+        }
+    }
+    if event.kind is .Saved(_) | .Reloaded(_) {
+        out.push_str("    m68k_observe_slot(s, $kind, $pc, $addr, $value, ${expected}u);\n")
+    } else {
+        out.push_str("    if (s->observe) { s->observe(s->user, $kind, $pc, $addr, $value, ${expected}u); }\n")
+    }
+}
+
+priv fn m68k_statements(mut p: M68kValues, run: lift.M68kRegion, mut out: std.bytes.Bytes) -> bool {
+    let f: view ir.Func = run.f
+    let watch: u64 = 0
+    let read = false
+    let stores: u64 = 0
+    for k in 0..f.blocks[0].stmts.len() {
+        let s = f.blocks[0].stmts[k]
+        if !p.before(f, m68k_limit(s), mut out) { return false }
+        match s {
+            .Load(id) => {
+                let n = f.nodes[id]
+                m68k_require(p, n.a, mut out)
+                if !read { out.push_str("    if (!s->read) { return M68K_NO_BUS; }\n"); read = true }
+                if p.uses[id].count == 0 { out.push_str("    (void)") } else {
+                    let name = p.name(f, id)
+                    out.push_str("    const uint${n.bits}_t $name = ")
+                    p.text[id] = move name
+                }
+                out.push_str("s->read(s->user, ${p.text[n.a]}, ${n.bits / 8});\n")
+            }
+            .Store { addr, value } => {
+                m68k_require(p, addr, mut out)
+                m68k_require(p, value, mut out)
+                if stores == 0 { out.push_str("    if (!s->write) { return M68K_NO_BUS; }\n") }
+                let pc = run.store_pcs[stores]
+                stores += 1
+                out.push_str("    m68k_write(s, 0x${elf.hex(pc)}u, ${p.text[addr]}, ${f.nodes[value].bits / 8}, ${p.text[value]});\n")
+            }
+            .Call(id) => {
+                if !m68k_intrinsic(p, f, f.calls[f.nodes[id].imm], mut out) { return false }
+            }
+            .Asm(_) => return false
+        }
+        while watch < run.observed.len() && run.observed[watch].statement == k {
+            m68k_observe_bus(p, run.observed[watch], mut out)
+            watch += 1
+        }
+    }
+    p.before(f, f.nodes.len().to_u32(), mut out)
+}
