@@ -1,0 +1,174 @@
+namespace cfg
+
+/// In the writer, skip counts below -9 and counts >= 0. A nested
+/// arithmetic call may change D0 before the reload. ADDQ/BNE then
+/// writes at most eight bytes (the update reaching zero does not write).
+priv fn m68k_negative_fill() -> Vec<u16> {
+    let words = m68k_guarded_fill().slice(0, 15)
+    // LINK #-4; MOVEQ #-9,D1; CMP.L -4(A6),D1; BGT done;
+    // TST.L -4(A6); BGE done; BSR leaf; MOVE.L -4(A6),D0.
+    for op in [0x4e56u16, 0xfffc, 0x4e71, 0x72f7, 0xb2ae, 0xfffc, 0x6e16,
+               0x4aae, 0xfffc, 0x6c10, 0x6114, 0x202e, 0xfffc, 0x6004, 0x10fc, 0xa5,
+               0x5280, 0x66f8, 0x4e5e, 0x245f, 0x4e75, 0x5280, 0x4e75] { words.push(op) }
+    move words
+}
+
+test "either compare order can bound a reloaded negative count across a nested call" {
+    let words = m68k_negative_fill()
+    for direct in [false, true] {
+        if direct {
+            // CMPI.L #-9,-4(A6); BLT done.
+            words[17] = 0x0cae
+            words[18] = 0xffff
+            words[19] = 0xfff7
+            words[21] = 0x6d16
+        }
+        for test_op in [0x4aaeu16, 0x242e] { // TST.L or MOVE.L -4(A6),D2.
+            words[22] = test_op
+            let code = m68k_a5_code(words, m68k_replay_profile())?
+            assert code.stack_replays.get(16)?.crossings[0].outputs == [(4, 12)]
+            assert code.call_effects(12, 24).0 & 0x400 != 0
+        }
+        if direct { words[19] = 0xfff6 } else { words[18] = 0x72f6 }
+        assert !m68k_a5_code(words, m68k_replay_profile())?.profile_resolved(16)
+    }
+}
+
+test "a sign alone, stale flags or a nested partial store cannot discharge a fill" {
+    for (index, op) in [(21u64, 0x4e71u16), (22, 0x4a6e), (22, 0x6100), (36, 0x426e)] {
+        let words = m68k_negative_fill()
+        words[index] = op
+        if op == 0x6100 { words[23] = 26 } // BSR.W leaf instead of the test.
+        if op == 0x426e { words[37] = 0xfffe; words.push(0x4e75) } // CLR.W -2(A6).
+        let code = m68k_a5_code(words, m68k_replay_profile())?
+        assert !code.profile_resolved(16) && !code.profile_returns.contains(12)
+    }
+}
+
+/// Execute one producer, then look at just one of the two successors.
+priv fn m68k_guard_edge(mut f: M68kReplayPath, words: [u16], taken: bool) fails { elf.Unsupported } {
+    let bytes: Vec<u8> = []
+    for op in words { bytes.push_u16_be(op) }
+    bytes.push_u16_be(0x4e75)
+    bytes.push_u16_be(0x4e75)
+    let im = raw.load(move bytes, m68k_replay_profile())?
+    let w = m68k_direct(im)
+    let .Some(i) = m68k_read(im, w, 0) else { assert false; return }
+    let .Some(branch) = m68k_read(im, w, i.len) else { assert false; return }
+    let p = m68k_pad_pass()
+    assert m68k_replay_insn(mut p, mut f, im, w, i)
+    assert m68k_replay_branch(mut f, branch).is_none()
+    m68k_count_guard(mut f, im, w, branch, taken)
+}
+
+test "reversed signed compare intersects both edges without borrowing an overflowed sign" {
+    for taken in [false, true] {
+        let f = m68k_pad_path(replay_bits(7))
+        // CMP.L (A0),D0; BGE. The target means 7 >= slot.
+        m68k_guard_edge(mut f, [0xb090, 0x6c02], taken)?
+        let v = f.memory.cells.get(-12)?
+        assert v == (if taken { M68kValue { origin: .SignedSpan(7), delta: std.i32.MIN } }
+            else { M68kValue { origin: .SignedSpan(std.i32.MAX), delta: 8 } })
+        assert f.regs[0] == replay_bits(7)
+        m68k_replay_forget(mut f.memory, -8)
+        assert f.memory.cells.is_empty()
+        for (k, cc) in [(0x7fff_ffffu32, 0x6d02u16), (0x8000_0000, 0x6e02), (7, 0x6b02)] {
+            f.regs[0] = replay_bits(k)
+            m68k_guard_edge(mut f, [0xb090, cc], taken)?
+            assert f.memory.cells.is_empty()
+        }
+    }
+}
+
+test "a long move to a stack cell guards both copies and keeps a scaled selector aligned" {
+    let f = m68k_pad_path(M68kValue { origin: .Input(0) })
+    m68k_guard_edge(mut f, [0x2080, 0x6b02], true)? // MOVE.L D0,(A0); BMI.
+    let negative = M68kValue { origin: .SignedSpan(-1), delta: std.i32.MIN }
+    assert f.regs[0] == negative && f.memory.cells.get(-12)? == negative
+    f.regs[0] = M68kValue { origin: .SignedSpan(16), low_zeros: 2 }
+    m68k_guard_edge(mut f, [0x0c80, 0, 5, 0x6c02], true)? // CMPI.L #5,D0; BGE.
+    assert f.regs[0] == M68kValue { origin: .SignedSpan(16), delta: 8, low_zeros: 2 }
+}
+
+test "a long guard cannot claim an unstable address or destroy other stack and RAM evidence" {
+    let im = raw.load(b"\0\0", m68k_replay_profile())?
+    for at in [replay_local(-22), replay_local(-11), replay_local(-6), replay_local(4),
+               M68kValue { origin: .StackWindow(2), delta: -12 }, replay_bits(0x9000)] {
+        let f = m68k_pad_path(M68kValue {})
+        f.regs[8] = at
+        f.ram.cells.insert(0x9000, replay_local(-12))
+        m68k_guard_edge(mut f, [0x4a90, 0x6c02], false)? // TST.L (A0); BGE.
+        assert f.memory.cells.is_empty() && f.ram.cells.get(0x9000)? == replay_local(-12)
+    }
+    let f = m68k_pad_path(M68kValue {})
+    m68k_guard_edge(mut f, [0x4a98, 0x6c02], false)? // TST.L (A0)+.
+    assert f.regs[8] == replay_local(-8) && f.memory.cells.is_empty()
+    for (pos, size) in [(-14i32, 4u8), (-12, 4), (-10, 4), (-11, 1), (-10, 2)] {
+        let g = m68k_pad_path(M68kValue {})
+        let v = if size == 4 { M68kValue { origin: .StackWindow(4), delta: -20, basis: 1 } } else { replay_bits(3) }
+        assert m68k_replay_store(mut g.memory, im, replay_local(pos), size, v, -20)
+        let before = g.memory.clone()
+        m68k_guard_edge(mut g, [0x4a90, 0x6c02], false)?
+        assert m68k_replay_same_stack(g.memory, before)
+    }
+}
+
+test "a different producer, a call or a second entry breaks the slot to branch link" {
+    // TST.L (A0); TST.L D1 or JSR (A1); BGE done.
+    // In the last case BNE skips the TST.L and enters the BGE directly.
+    for prefix in [[0x4a90u16, 0x4a81], [0x4a90, 0x4e91], [0x6602, 0x4a90]] {
+        let bytes: Vec<u8> = []
+        for word in prefix { bytes.push_u16_be(word) }
+        for word in [0x6c02u16, 0x4e75, 0x4e75] { bytes.push_u16_be(word) }
+        let im = raw.load(move bytes, m68k_replay_profile())?
+        let w = m68k_direct(im)
+        let .Some(branch) = m68k_read(im, w, 4) else { assert false; return }
+        let f = m68k_pad_path(M68kValue {})
+        m68k_count_guard(mut f, im, w, branch, false)
+        assert f.memory.cells.is_empty()
+        assert (f.regs[1].origin == .SignedSpan(-1)) == (prefix[1] == 0x4a81)
+    }
+}
+
+test "a signed sum guard bounds the live summand only when addition cannot wrap" {
+    // D0 = -12(A6) + -8(A6); MOVEQ #12,D1; CMP.L D0,D1; BGT.
+    let bytes: Vec<u8> = []
+    for word in [0x202eu16, 0xfff4, 0xd0ae, 0xfff8, 0x720c, 0xb280, 0x6e02, 0x4e75, 0x4e75] {
+        bytes.push_u16_be(word)
+    }
+    let im = raw.load(move bytes, m68k_replay_profile())?
+    let w = m68k_direct(im)
+    let .Some(branch) = m68k_read(im, w, 12) else { assert false; return }
+    for upper in [16i32, std.i32.MAX] {
+        for taken in [false, true] {
+            let p = m68k_pad_pass()
+            let f = m68k_pad_path(M68kValue {})
+            f.regs[14] = replay_local(-4)
+            let value = M68kValue { origin: .SignedSpan(upper) }
+            assert m68k_replay_store(mut f.memory, im, replay_local(-16), 4, replay_bits(4), -20)
+            assert m68k_replay_store(mut f.memory, im, replay_local(-12), 4, value, -20)
+            for pc in [0u64, 4, 8, 10] {
+                let .Some(i) = m68k_read(im, w, pc) else { assert false; return }
+                assert m68k_replay_insn(mut p, mut f, im, w, i)
+            }
+            m68k_count_guard(mut f, im, w, branch, taken)
+            let x = m68k_replay_load(f.memory, im, replay_local(-12), 4)
+            if upper == std.i32.MAX { assert x == value }
+            else if taken { assert x == M68kValue { origin: .SignedSpan(7) } }
+            else { assert x == M68kValue { origin: .SignedSpan(16), delta: 8 } }
+        }
+    }
+}
+
+test "a signed comparison can decide ordering across overflow without inventing N or V" {
+    let p = m68k_pad_pass()
+    let flags = M68kReplayFlags { x: .Some(true) }
+    let negative = M68kValue { origin: .SignedSpan(-1), delta: std.i32.MIN }
+    let _ = m68k_replay_sum(.Cmp, replay_bits(11), negative, 4, p.bounds, mut flags)
+    assert m68k_replay_test(flags, 14) == .Some(true) && flags.n.is_none() && flags.v.is_none()
+    assert flags.x == .Some(true) && flags.c.is_none()
+    let _ = m68k_replay_sum(.Cmp, negative, replay_bits(11), 4, p.bounds, mut flags)
+    assert m68k_replay_test(flags, 13) == .Some(true) && flags.n.is_none() && flags.v.is_none()
+    let _ = m68k_replay_sum(.Add, negative, replay_bits(11), 4, p.bounds, mut flags)
+    assert flags.v == .Some(false) && m68k_replay_test(flags, 13).is_none()
+}

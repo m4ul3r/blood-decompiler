@@ -128,6 +128,17 @@ def fixtures(image):
                                      ' 0c21 002e 6602 5389 5211 1611 0c03 0039 6f06 12bc 0030 60e8 4e75')
     # Shift an extended selector, then use its low word for a word store.
     add('scaled word store', f'207c {STACK:08x} 7403 48c2 e782 3602 31bc 1234 3000 4e75')
+    # A negative long starts ADDQ/BNE at the test. Either stop exactly
+    # before its spill, or change one byte of the subsequent reload.
+    for name, count in [('intact negative count', -9), ('touched negative count', -10)]:
+        add(name, f'4e56 fff0 76{count & 255:02x} 2d43 fff8 41ee fff0 4aae fff8 6c12'
+                  ' 242e fff8 6004 10fc 0030 5282 66f8 282e fff8 4e5e 4e75')
+    # Use the two fields of one selector without destroying D1's high lanes.
+    add('partitioned selector', f'207c {STACK:08x} 223c aabb ccdd 7412 1202 e609'
+                                ' 0242 0007 43f0 2000 1281 4e75')
+    # A nested call through a stack pointer repeats, including the last increment.
+    add('local counter retry', '4e56 fffc 426e fffe 526e fffe 486e fffe 610e 588f'
+                               ' 0c6e 0004 fffe 6dec 4e5e 4e75 206f 0004 3210 4e75')
     # CMP sets all four flags, then BTST replaces Z only. A grouped compare
     # must not erase that intervening write or change the following BEQ.
     add('mixed flag producers', '7002 7201 6002 4e71 b081 0800 0000 6702 747f 4e75')

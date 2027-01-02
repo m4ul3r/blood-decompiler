@@ -160,6 +160,11 @@ not rule out earlier matches.
   For a recognized reduction, `if_chunks_intact.max_selected` gives the
   largest nonnegative input whose remaining padding fits that room. It
   does not account for later stores or guarantee that the input is small.
+  For an increment-to-zero fill, `negative` gives the signed interval
+  established on this path. The final increment writes nothing, so
+  `min_for_room` is `-room - 1`. If the code reloads the same count after
+  the loop, `reread.min_to_preserve` also keeps the fill short of that
+  slot. Neither limit is a bound on the actual exponent.
 - `record`: `first` is the first undecided physical probe address.
   `last_disjoint_skip` gives the largest number of strides that keeps the
   reported store's entire range inside A5 RAM and outside ROM and stack.
@@ -168,15 +173,18 @@ not rule out earlier matches.
 - `argument`: `slot` supplies a pointer; `offset` and `width` describe
   the store through it. `sp` is the current SP relative to the replay entry.
 
-When present, `if_first_exit` gives a **different failure** from a fresh
-replay in which undecided arrivals at that one loop exit immediately.
+`if_first_exit` reports a fresh replay in which undecided arrivals at
+that one loop exit immediately. A known count is not shortened.
 `if_argument_disjoint` asks instead what would still fail if writes
 through that one incoming pointer missed the live stack, ROM and sampled
 inputs. Other RAM values are forgotten. `offsets` encloses the writes
 seen before the new stop, relative to the argument value, with an
 exclusive upper endpoint. It is **not** a buffer size. Neither experiment
-supplies a target, return effect or score. Absence of a second stop does
-not mean the rest of the path is proved.
+supplies a target, return effect or score. A different stop has a `pc`,
+`reason`, `calls` and, when available, its own `need`. If the experiment
+finishes, `reached` lists the call sites visited and `steps` counts the
+work shared by those sites. This is not evidence that the premise holds.
+An absent experiment gives no conclusion.
 
 `checked` inside an experiment lists up to 32 local bounds inspected
 before it stopped. `copy_bytes` counts the remaining bytes at a DBF

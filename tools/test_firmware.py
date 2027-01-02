@@ -202,6 +202,15 @@ class Coverage(unittest.TestCase):
         stop = result['indirect'][0]['frame_guard']['replay_stop']
         self.assertEqual((stop['need'], stop['if_first_exit']), (need, follow))
         self.assertEqual(result['totals']['resolved_indirect_calls_under_profile'], 0)
+        finished = dict(steps=33, reached=['0x2'])
+        result = fw.measure(rom, check(need, finished), None, None, stack, 0x80)
+        self.assertEqual(result['indirect'][0]['frame_guard']['replay_stop']['if_first_exit'], finished)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_profile'], 0)
+        for bad in [dict(finished, reached=xs) for xs in [[], ['0x0'], ['0x2', '0x4'], ['0x2', '0x2']]] + [
+                dict(finished, steps=True), dict(finished, steps=0), dict(finished, pc='0x2'),
+                dict(finished, steps=2**21), dict(finished, resolved=True)]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(need, bad)
         for bad in [dict(need, test='0x8'), dict(need, cursor='a2'), dict(need, counter='d5'),
                     dict(need, stride=5), dict(need, width=True), dict(need, room=33),
                     dict(need, last_disjoint_skip=6), dict(need, first='0x10000e0'), dict(need, complete=True)]:
@@ -287,6 +296,44 @@ class Coverage(unittest.TestCase):
             check(if_first_exit=follow)
         with self.assertRaises(ValueError):
             check(if_argument_disjoint=follow, if_first_exit=follow)
+
+    def test_a_negative_count_preserves_its_reload_only_up_to_the_nearer_boundary(self):
+        # A disjoint-output question reaches MOVE.L -8(A6),D2;
+        # BRA test; MOVE.B #48,(A1)+; ADDQ.L #1,D2; BNE store; reload D0.
+        rom = image('6104 4e92 4e75 4210 242e fff8 6004 12fc 0030 5282 66f8 202e fff8 4e75')
+        need = dict(kind='argument', entry='0x0', slot=4, offset=0, width=1, sp=-24)
+        reload = dict(load='0x8', reload='0x16', slot=-12, min_to_preserve=-7)
+        span = dict(min=-(1 << 31), max=-1, min_for_room=-15, reread=reload)
+        pad = dict(kind='padding', entry='0x0', store='0xe', test='0x12', counter='d2',
+                   cursor='a1', first=-20, last=-18, room=14, negative=span)
+        stack = (256, 512)
+
+        def check(bound, code=rom):
+            later = dict(pc='0x14', reason='need a lower bound', calls=['0x0'], offsets=[0, 1], need=bound)
+            stop = dict(pc='0x6', reason='argument', calls=['0x0'], need=need, if_argument_disjoint=later)
+            guard = dict(crossings=[dict(call='0x0', callee='0x6', register='a2')], replay_stop=stop)
+            rows = [row(0, 'call', 'bsr.b $6', target=6, entry=True),
+                    dict(row(2, 'call', 'jsr (a2)'), candidates=['0x4'], frame_guard=guard),
+                    row(4, 'return', 'rts', entry=True), row(6, text='clr.b (a0)', entry=True),
+                    row(8, text='move.l -8(a6),d2', size=4), row(12, 'jump', 'bra.b $12', target=18),
+                    row(14, text='move.b #48,(a1)+', size=4), row(18, text='addq.l #1,d2'),
+                    row(20, 'branch', 'bne.b $e', target=14), row(22, text='move.l -8(a6),d0', size=4),
+                    row(26, 'return', 'rts')]
+            return fw.parse(map(json.dumps, rows), code, stack)
+
+        result = fw.measure(rom, check(pad), None, None, stack)
+        actual = result['indirect'][0]['frame_guard']['replay_stop']['if_argument_disjoint']
+        self.assertEqual(actual['need'], pad)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_stack'], 0)
+        for bad in [dict(span, min=-15), dict(span, max=0), dict(span, max=False),
+                    dict(span, min_for_room=-14), dict(span, min=-(1 << 31) - 1)] + [
+                dict(span, reread=dict(reload, **change)) for change in
+                [dict(min_to_preserve=-8), dict(slot=-11), dict(load='0x6'), dict(reload='0x8')]]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(dict(pad, negative=bad))
+        for old, new in [('5282', '5382'), ('66f8', '67f8'), ('202efff8', '202efffc'), ('242e', '342e')]:
+            with self.subTest(op=new), self.assertRaises(ValueError):
+                check(pad, image(rom.data.hex().replace(old, new)))
 
     def test_conditional_input_limit_is_the_last_count_before_the_next_chunk(self):
         # A selected slot load and a signed fill, width five and four chunks.

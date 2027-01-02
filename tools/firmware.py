@@ -50,7 +50,8 @@ A5Guard = namedtuple('A5Guard', 'writes fixed ram')
 A5Write = namedtuple('A5Write', 'call offset size base assumed')
 FrameGuard = namedtuple('FrameGuard', 'crossings stream definition stop without_bytes')
 ReplayStop = namedtuple('ReplayStop', 'pc reason calls polls need following')
-NextStop = namedtuple('NextStop', 'pc reason calls offsets checked')
+NextStop = namedtuple('NextStop', 'pc reason calls offsets checked need')
+TrialFinish = namedtuple('TrialFinish', 'steps reached offsets checked')
 WordBound = namedtuple('WordBound', 'address maximum stride')
 WordRead = namedtuple('WordRead', 'pc address maximum stride')
 WordGuard = namedtuple('WordGuard', 'reads exclusions')
@@ -871,6 +872,53 @@ def check_replay(image, sites, pc, dependencies):
     check_replay_paths(image, sites, pc, replay)
 
 
+def check_negative_fill(image, sites, branch, op, need, room, last):
+    """The sign is a path fact. Check the distinct local limits against the code."""
+    count = need['negative']
+    if (not isinstance(count, dict) or count.keys() - {'reread'} != {'min', 'max', 'min_for_room'}
+            or any(type(count[k]) is not int for k in ('min', 'max', 'min_for_room'))
+            or not -(1 << 31) <= count['min'] < count['max'] < 0
+            or count['min_for_room'] != -1 - room or count['min'] >= -1 - room):
+        raise ValueError('invalid negative fill interval or inverse limit')
+    counter, cursor = int(need['counter'][1]), int(need['cursor'][1])
+    store = address(need['store'])
+    if op not in (0x5280 + counter, 0x0680 + counter, 0xd0bc | (counter << 9)):
+        raise ValueError('expected an increment towards zero')
+
+    def jumps(at, opcode, target):
+        site = sites.get(at)
+        if not site or site.size not in (2, 4) or site.target != target:
+            return False
+        code = image.code(at)
+        disp = code[1:2] if code[1] else code[2:4]
+        return (code[0] == opcode and len(disp) * 2 == site.size
+                and at + 2 + int.from_bytes(disp, 'big', signed=True) == target)
+
+    after = branch + sites[branch].size
+    if jumps(branch, 0x66, store):
+        exit_pc = after
+    else:
+        exit_pc = sites[branch].target
+        if not jumps(branch, 0x67, exit_pc) or not jumps(after, 0x60, store):
+            raise ValueError('expected BNE or inverted BEQ back to the fill')
+    if 'reread' not in count:
+        return
+    r = count['reread']
+    if not isinstance(r, dict) or r.keys() != {'load', 'reload', 'slot', 'min_to_preserve'}:
+        raise ValueError('expected the two loads and the reloaded slot limit')
+    load, reload, slot = address(r['load']), address(r['reload']), r['slot']
+    if (type(slot) is not int or not last <= slot <= -4 or slot % 2
+            or type(r['min_to_preserve']) is not int or r['min_to_preserve'] != -1 - min(slot - last, room)
+            or reload != exit_pc or not jumps(load + 4, 0x60, address(need['test']))
+            or any(not decoded(sites, at) or sites[at].size != 4 or sites[at].flow != 'next' for at in (load, reload))):
+        raise ValueError('invalid reloaded slot, limit or fill entry')
+    before, after = image.code(load)[:4], image.code(reload)[:4]
+    source = int.from_bytes(before[:2], 'big')
+    if (source & 0xfff8 != 0x2028 | (counter << 9) or source & 7 == cursor
+            or source & 0xf1ff != int.from_bytes(after[:2], 'big') & 0xf1ff or before[2:] != after[2:]):
+        raise ValueError('expected the same stable d16(An) long before and after the fill')
+
+
 def check_replay_need(image, sites, stop, stack, a5):
     """Authenticate the local condition, not the truth of its missing premise."""
     need = stop.need
@@ -882,6 +930,8 @@ def check_replay_need(image, sites, stop, stack, a5):
     }
     if kind == 'padding' and 'if_chunks_intact' in need:
         fields['padding'].add('if_chunks_intact')
+    elif kind == 'padding' and 'negative' in need:
+        fields['padding'].add('negative')
     if not isinstance(kind, str) or kind not in fields or need.keys() != fields[kind]:
         raise ValueError('expected an argument, padding or record obligation')
     if not decoded(sites, stop.pc):
@@ -925,6 +975,8 @@ def check_replay_need(image, sites, stop, stack, a5):
                 or sites[pc].size == 6 and int.from_bytes(code[2:6], 'big') == 1
                 and op in (0x0480 + counter, 0x0680 + counter, 0x90bc | (counter << 9), 0xd0bc | (counter << 9))):
             raise ValueError('expected a long unit update of the padding counter')
+        if 'negative' in need:
+            check_negative_fill(image, sites, stop.pc, op, need, room, last)
         if 'if_chunks_intact' in need:
             formula = need['if_chunks_intact']
             if not isinstance(formula, dict) or formula.keys() != {'load', 'width', 'chunks', 'max_selected'}:
@@ -1013,12 +1065,12 @@ def parse_replay_stop(s):
         if alternatives != {field} or not need or need.get('kind') not in ('argument', 'padding', 'record'):
             raise ValueError('expected a single alternative matching the unresolved obligation')
         item = s[field]
-        fields = {'pc', 'reason', 'calls'}
+        finished = isinstance(item, dict) and 'reached' in item
+        fields = {'steps', 'reached'} if finished else {'pc', 'reason', 'calls'}
         if argument:
             fields.add('offsets')
-        if (not isinstance(item, dict) or item.keys() - {'checked'} != fields or not isinstance(item['reason'], str)
-                or not item['reason'] or not isinstance(item['calls'], list)):
-            raise ValueError('expected a separate failure in the diagnostic replay')
+        if not isinstance(item, dict) or item.keys() - ({'checked'} if finished else {'checked', 'need'}) != fields:
+            raise ValueError('expected a distinct stop or a completed diagnostic replay')
         offsets = item.get('offsets')
         if argument:
             if (not isinstance(offsets, list) or len(offsets) != 2 or any(type(x) is not int for x in offsets)
@@ -1028,9 +1080,23 @@ def parse_replay_stop(s):
         checked = item.get('checked', ())
         if 'checked' in item and (not isinstance(checked, list) or not 1 <= len(checked) <= 32):
             raise ValueError('expected a nonempty, bounded trial observation list')
-        following = NextStop(address(item['pc']), item['reason'], tuple(map(address, item['calls'])), offsets, checked)
-        if following.pc == address(s['pc']):
-            raise ValueError('expected a different stop in the diagnostic replay')
+        if finished:
+            steps, reached = item['steps'], item['reached']
+            if (type(steps) is not int or not 1 <= steps <= 8 * 131072
+                    or not isinstance(reached, list) or not 1 <= len(reached) <= min(steps, 8)):
+                raise ValueError('expected bounded diagnostic work and reached calls')
+            members = tuple(map(address, reached))
+            if tuple(sorted(set(members))) != members:
+                raise ValueError('expected distinct ordered trial calls')
+            following = TrialFinish(steps, members, offsets, checked)
+        else:
+            other = item.get('need')
+            if (not isinstance(item['reason'], str) or not item['reason'] or not isinstance(item['calls'], list)
+                    or 'need' in item and (not isinstance(other, dict) or other == need)):
+                raise ValueError('expected a separate failure in the diagnostic replay')
+            following = NextStop(address(item['pc']), item['reason'], tuple(map(address, item['calls'])), offsets, checked, other)
+            if following.pc == address(s['pc']):
+                raise ValueError('expected a different stop in the diagnostic replay')
     return ReplayStop(address(s['pc']), s['reason'], tuple(map(address, s['calls'])), parse_polls(s), need, following)
 
 
@@ -1068,14 +1134,23 @@ def check_frame_guard(image, sites, pc, dependencies, stack, a5):
     for stop in (site.frame_guard.stop, site.frame_guard.without_bytes):
         if not stop:
             continue
-        if stop.need is not None:
-            check_replay_need(image, sites, stop, stack, a5)
-        if stop.following and not decoded(sites, stop.following.pc):
-            raise ValueError('expected a decoded diagnostic replay stop')
-        if stop.following:
-            check_trial_bounds(image, sites, stop.following.checked, a5)
-        for s in (stop, stop.following):
-            if s and any(at not in sites or sites[at].flow != 'call' for at in s.calls):
+        trial = stop.following
+        if trial:
+            check_trial_bounds(image, sites, trial.checked, a5)
+        if isinstance(trial, TrialFinish):
+            if (pc not in trial.reached or any(not decoded(sites, at) or sites[at].flow != 'call'
+                    or sites[at].target is not None or sites[at].candidates != (target,)
+                    or sites[at].size != 2 or image.code(at)[:2] != image.code(pc)[:2]
+                    or int.from_bytes(image.code(at)[:2], 'big') & 0xfff8 != 0x4e90 for at in trial.reached)):
+                raise ValueError('unrelated register call in diagnostic replay')
+        for s in (stop, trial):
+            if not isinstance(s, (ReplayStop, NextStop)):
+                continue
+            if s.need is not None:
+                check_replay_need(image, sites, s, stack, a5)
+            if isinstance(s, NextStop) and not decoded(sites, s.pc):
+                raise ValueError('expected a decoded diagnostic replay stop')
+            if any(at not in sites or sites[at].flow != 'call' for at in s.calls):
                 raise ValueError('replay stop chain contains a non-call')
     for call, callee, _ in site.frame_guard.crossings:
         prior = sites.get(call)
@@ -1578,7 +1653,12 @@ def measure(image, sites, ref, reviewed, stack=None, a5=None, words=None, byte_v
                             if stop.need:
                                 frame[field]['need'] = stop.need
                             if follow := stop.following:
-                                extra = dict(pc=hex(follow.pc), reason=follow.reason, calls=list(map(hex, follow.calls)))
+                                if isinstance(follow, TrialFinish):
+                                    extra = dict(steps=follow.steps, reached=list(map(hex, follow.reached)))
+                                else:
+                                    extra = dict(pc=hex(follow.pc), reason=follow.reason, calls=list(map(hex, follow.calls)))
+                                    if follow.need:
+                                        extra['need'] = follow.need
                                 if follow.checked:
                                     extra['checked'] = follow.checked
                                 if follow.offsets is not None:

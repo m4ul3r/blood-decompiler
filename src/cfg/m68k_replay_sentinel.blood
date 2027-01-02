@@ -11,10 +11,10 @@ pub struct M68kRecordScan {
     pub exit: u64
 }
 
-/// TST.B (An); BEQ found; ADDQ.W #1,Dn; LEA stride(An),An; BRA test.
+/// TST.B (An); BEQ found; ADDQ.W #1,Dn; LEA stride(An),An.
 /// The BEQ can only consume this TST. Neither an address-register update
 /// of the data base nor a change to the stack is part of the transfer.
-priv fn m68k_record_scan(im: raw.Image, w: M68kWalk, branch: m68k.Insn) -> Option<M68kRecordScan> {
+priv fn m68k_record_step(im: raw.Image, w: M68kWalk, branch: m68k.Insn) -> Option<(M68kRecordScan, u64)> {
     if branch.op != .Bcc(7) { return .None }
     let probe = m68k_loop_prior(im, w, branch.addr)?
     let .Indirect(n) = probe.first else { return .None }
@@ -24,13 +24,80 @@ priv fn m68k_record_scan(im: raw.Image, w: M68kWalk, branch: m68k.Insn) -> Optio
     let pc = branch.addr + branch.len
     let update = m68k_stream_next(im, w, mut pc)?
     let advance = m68k_stream_next(im, w, mut pc)?
-    let back = m68k_stream_next(im, w, mut pc)?
     let .Data(index) = update.second else { return .None }
     let .Disp { base: .Address(reg), offset } = advance.first else { return .None }
-    if branch.target() != .Some(pc) || update.op != .Addq || update.size != 2 || update.first != .Imm(1) ||
+    let exit = branch.target()?
+    if update.op != .Addq || update.size != 2 || update.first != .Imm(1) ||
         advance.op != .Lea || reg != n || advance.second != .Address(n) || offset <= 0 ||
-        back.op != .Bra || back.target() != .Some(probe.addr) || w.steps.get_cloned(pc)?.bad { return .None }
-    .Some(M68kRecordScan { test_pc: probe.addr, cursor: n, counter: index, stride: offset.to_u64(), exit: pc })
+        w.steps.get_cloned(exit)?.bad { return .None }
+    .Some((M68kRecordScan { test_pc: probe.addr, cursor: n, counter: index, stride: offset.to_u64(), exit }, pc))
+}
+
+priv fn m68k_record_scan(im: raw.Image, w: M68kWalk, branch: m68k.Insn) -> Option<M68kRecordScan> {
+    let (scan, pc) = m68k_record_step(im, w, branch)?
+    let back = m68k_stream_next(im, w, mut pc)?
+    if scan.exit != pc || back.op != .Bra || back.target() != .Some(scan.test_pc) { return .None }
+    .Some(scan)
+}
+
+/// For a counted walk the post-loop compare distinguishes a hit from
+/// exhaustion. Do not merge the one-past cursor with the possible hits.
+/// Both comparisons must use the same signed word limit and counter.
+priv fn m68k_counted_record(im: raw.Image, w: M68kWalk, branch: m68k.Insn) -> Option<(M68kRecordScan, u64, u64, u64)> {
+    let (scan, pc) = m68k_record_step(im, w, branch)?
+    let bound = m68k_stream_next(im, w, mut pc)?
+    let .Imm(limit) = bound.first else { return .None }
+    if bound.op != .Cmpi || bound.size != 2 || bound.second != .Data(scan.counter) || limit <= 0 || limit > 0x7fff { return .None }
+    let back = m68k_stream_next(im, w, mut pc)?
+    if back.op != .Bcc(13) || back.target() != .Some(scan.test_pc) || scan.exit != pc { return .None }
+    let cmp = m68k_stream_next(im, w, mut pc)?
+    let guard = m68k_stream_next(im, w, mut pc)?
+    if cmp.op != bound.op || cmp.size != bound.size || cmp.first != bound.first || cmp.second != bound.second ||
+        m68k_loop_prior(im, w, guard.addr)?.addr != cmp.addr { return .None }
+    let target = guard.target()?
+    if w.steps.get_cloned(target)?.bad || w.steps.get_cloned(pc)?.bad { return .None }
+    match guard.op {
+        .Bcc(12) => .Some((scan, limit.to_u64(), pc, target))
+        .Bcc(13) => .Some((scan, limit.to_u64(), target, pc))
+        _ => .None
+    }
+}
+
+/// At the first unknown probe all prior skips were executed literally.
+/// A nonnegative word less than the signed limit cannot wrap before
+/// exhaustion. Each hit has CMP.W flags for a strictly smaller word.
+priv fn m68k_counted_search(mut p: M68kReplayPass, mut f: M68kReplayPath, im: raw.Image, w: M68kWalk,
+                           branch: m68k.Insn) -> bool {
+    let .Some((scan, limit, hit, miss)) = m68k_counted_record(im, w, branch) else { return false }
+    let (first, old) = scan.inputs(f)
+    let .Some(word) = m68k_replay_number(old, 2) else { return false }
+    let start = word.to_u64()
+    if first.hint || first.origin != .Number || start >= limit || limit - start > MOST_M68K_RAM_SPANS { return false }
+    let (end, exhausted) = for index in (start + 1)..limit {
+        if m68k_record_zero(f, im, first, (index - start) * scan.stride) == .Some(true) {
+            break (index + 1, false)
+        }
+    } else { (limit, true) }
+    let width = (end - 1 - start) * scan.stride
+    if width > 0xffff { return false }
+    if exhausted {
+        if !m68k_can_fork(p, 1) { return false }
+        let other = f.clone()
+        other.pc = miss
+        other.regs[8 + scan.cursor] = m68k_replay_plus(first, (width + scan.stride).to_i64())
+        other.regs[scan.counter] = m68k_replay_merge(m68k_replay_bits(limit.to_u32()), old, 2)
+        other.flags = M68kReplayFlags { x: .Some(false), c: .Some(false), n: .Some(false), z: .Some(true), v: .Some(false) }
+        p.pending.push(move other)
+    }
+    let x = f.flags.x
+    if width != 0 {
+        if x != .Some(false) { x = .None }
+        f.regs[8 + scan.cursor] = M68kValue { origin: .Window(width.to_u16()), delta: first.delta, stride: scan.stride.to_u16() }
+        f.regs[scan.counter] = M68kValue { origin: .WordSpan((end - 1).to_u16()), delta: word.to_i32() }
+    }
+    f.flags = M68kReplayFlags { x, c: .Some(true), n: .Some(true), z: .Some(false), v: .Some(false) }
+    f.pc = hit
+    true
 }
 
 priv fn M68kRecordScan.inputs(scan: M68kRecordScan, f: M68kReplayPath) -> (M68kValue, M68kValue) {

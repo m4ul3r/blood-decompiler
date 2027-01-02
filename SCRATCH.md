@@ -694,8 +694,10 @@ replay. For a bounded digit stream, check the actual destination against
 live saves, stacked PCs and the reread pointer, and retain every possible
 length rather than assuming a typical number of digits.
 After a zero-extended byte, a shifted or scaled word can bound a
-nonnegative index. Keep the full possible span, including gaps. Reject
-word wrap or an unknown long index, and invalidate every overlapping
+nonnegative index. Charge the whole span unless a constant multiplication
+or counted walk establishes a progression. In that case check every
+possible write, not any gaps between records. Reject word wrap or an
+unknown long index, and invalidate every overlapping
 RAM fact, including pointers starting before that span. These bounds
 do not establish actual index values or the size of a declared object.
 
@@ -706,12 +708,22 @@ scan prefixes exact. For a strided probe with a range of possible starts,
 each starting address needs a zero on its own progression. Include all
 earlier undecided hits. The 16-bit iteration count can wrap independently
 of the cursor. A contiguous RAM write interval is not one fact per byte.
+An independently counted walk can have one more exit: the post-loop
+comparison rejects the one-past cursor. Require the same counter, signed
+word limit and stride on the back edge. A limit from one search says
+nothing about another search over the same bytes.
+
+At a repeated call sequence that increments a local counter, recheck
+the body after every loss of facts at the loop head. An already covered
+back edge is not a return. Keep the pending exit paths and still require
+an actual normal return before applying effects to a caller.
 
 For an unresolved moving store report the local separation requirement,
 not an assumed array size. Replaying a fresh prefix with an immediate exit
 at an undecided probe or fill can expose an independent obstacle. Retain
-only a different stop and the local bounds checked in the trial. Do not reuse its path state,
-pending branches, return facts or instruction allowance for a real proof.
+the separate stop or the sites reached on completion, and local checks.
+Do not reuse its path state, pending branches, return facts or instruction
+allowance for a real proof.
 For a store through an incoming pointer, the independent question can
 instead grant separation from the stack, ROM and sampled inputs. Discard
 RAM facts that might alias it. The observed prefix of output offsets
@@ -728,7 +740,8 @@ stays inside it. Keep this evidence separate from register preservation.
 
 Copies of one ranged stack cursor have a common unknown displacement,
 not independently chosen endpoints. Only a full copy or a fixed offset
-keeps that identity. A backward update can establish a one-sided order
+keeps that exact identity. A varying addend still translates the upper
+endpoint by at most its maximum. A backward update can establish a one-sided order
 if an intact earlier byte stops propagation and cannot itself be skipped.
 This can bound the difference without making either pointer concrete.
 A separately bounded low word is enough for DBF itself, but its unknown
@@ -748,6 +761,11 @@ or comparison. A partial word cannot supply a long count. At a bounded
 fill the union of writes matters for noninterference, the intersection
 for known bytes. The last arithmetic update defines the flags. In
 particular SUB of one from the signed minimum sets V and BGE exits.
+An intact, live long can carry a signed guard across a nested call.
+Infer a summand's bounds from a tested sum only when no possible sum
+wraps. A negative sign alone does not bound an ADDQ/BNE fill tightly
+enough. The same long may be read again after the loop: keeping the
+stacked PC safe and keeping the input intact can require different limits.
 
 If a reduction first subtracts the remainder modulo the chunk width, all
 later nonzero counts are positive multiples of that width. Subtracting a

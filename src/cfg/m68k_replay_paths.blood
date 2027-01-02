@@ -169,11 +169,12 @@ priv fn m68k_can_fork(p: M68kReplayPass, count: u64) -> bool {
     p.pending.len() - p.floor + count <= 32
 }
 
-/// A selector can be copied for a high-byte field test while a second
-/// use masks low bits of the original. Splitting the two independently
-/// creates a cross product. For a small, provably complete domain, carry
-/// the same choice through both uses. Never materialize an unknown lane.
-priv fn m68k_selector_paths(mut p: M68kReplayPass, mut f: M68kReplayPath, i: m68k.Insn, next: u64) -> bool {
+/// Split before the copy, not at a later use that might have other
+/// predecessors. Prefer exact values. For larger domains, an immediate
+/// LSR.B can consume a whole group with the same high field. The original
+/// register still carries that group's interval and alignment for ANDI.
+priv fn m68k_selector_paths(mut p: M68kReplayPass, mut f: M68kReplayPath, i: m68k.Insn, next: u64,
+                            im: raw.Image, w: M68kWalk) -> bool {
     if i.op != .Move || i.size != 1 || p.report.base.is_none() { return false }
     let .Data(src) = i.first else { return false }
     let .Data(dst) = i.second else { return false }
@@ -188,26 +189,44 @@ priv fn m68k_selector_paths(mut p: M68kReplayPass, mut f: M68kReplayPath, i: m68
     if hi > 255 { return false }
     let step = 1u32 << v.low_zeros.to_u32()
     let low = v.delta.to_u32()
-    let forks = (hi - low) / step
-    if forks >= 8 || !m68k_can_fork(p, forks.to_u64()) { return false }
-    for j in 0..forks {
-        let other = f.clone()
-        let value = m68k_replay_bits(low + (j + 1) * step, size)
-        other.regs[src] = value
-        other.regs[dst] = m68k_replay_move(value, f.regs[dst], 1, mut other.flags)
-        other.pc = next
-        p.pending.push(move other)
+    let group = step
+    if (hi - low) / step >= 8 {
+        let .Some(shift) = m68k_read(im, w, next) else { return false }
+        if shift.op != .Lsr || shift.size != 1 || shift.second != i.second { return false }
+        let .Imm(by) = shift.first else { return false }
+        group = 1u32 << by.to_u32()
+        if group <= step { return false }
     }
-    f.regs[src] = m68k_replay_bits(low, size)
-    f.regs[dst] = m68k_replay_move(f.regs[src], f.regs[dst], 1, mut f.flags)
+    let base = low & ~(group - 1)
+    let forks = (hi - base) / group
+    if forks >= 8 || !m68k_can_fork(p, forks.to_u64()) { return false }
+    // All arms use the original upper lanes. MOVE.B preserves X and
+    // replaces the other condition bits independently on each arm.
+    let old = f.regs[dst]
     f.pc = next
+    let j = forks
+    loop {
+        let start = base + j * group
+        let lo = std.num.max(start, low)
+        let top = std.num.min(start + group - 1, hi) & ~(step - 1)
+        let value = if lo == top { m68k_replay_bits(lo, size) }
+            else { M68kValue { delta: lo.to_i32(), low_zeros: v.low_zeros,
+                origin: if size == 2 { .WordSpan(top.to_u16()) } else { .SignedSpan(top.to_i32()) } } }
+        f.regs[src] = value
+        let copy = m68k_replay_move(value, old, 1, mut f.flags)
+        f.regs[dst] = if copy.origin == .Unknown { m68k_replay_range(i, value, old) ?? copy } else { copy }
+        if j == 0 { break }
+        p.pending.push(f.clone())
+        j -= 1
+    }
     true
 }
 
 /// A small mask can feed a scaled address. Enumerate every possible
 /// submask, excluding only bits proved zero by scaling. Unknown higher
 /// lanes remain unknown. Each successor has its own logical flags.
-priv fn m68k_mask_paths(mut p: M68kReplayPass, mut f: M68kReplayPath, i: m68k.Insn, next: u64) -> bool {
+priv fn m68k_mask_paths(mut p: M68kReplayPass, mut f: M68kReplayPath, i: m68k.Insn, next: u64,
+                        im: raw.Image, w: M68kWalk) -> bool {
     if i.op != .Andi || p.report.base.is_none() { return false }
     let .Imm(bits) = i.first else { return false }
     let .Data(reg) = i.second else { return false }
@@ -216,16 +235,43 @@ priv fn m68k_mask_paths(mut p: M68kReplayPass, mut f: M68kReplayPath, i: m68k.In
     let old = f.regs[reg]
     if !old.hint { mask &= std.u32.MAX << old.low_zeros.to_u32() }
     let count = 1u64 << mask.popcount().to_u64()
+    // For a contiguous low field, the distance from the first residue
+    // modulo the field width is the earliest occurrence in the interval.
+    // Only consider the low byte when the original mask fits that lane.
+    let first: u32 = 0
+    let width = mask
+    if bits <= 255 && bits & (bits + 1) == 0 && m68k_byte_span(old) is .Some(byte) && byte.origin is .ByteSpan(hi) {
+        first = byte.delta.to_u32() & mask
+        width = hi.to_u32() - byte.delta.to_u32()
+        count = std.num.min(count, (width.to_u64() >> byte.low_zeros.to_u64()) + 1)
+    }
+    // A low field scaled by a constant can stay as one progression.
+    // Preserve only Dn.W: even if all products fit, the old high half
+    // cannot supply an address before the multiply. A wrapped low
+    // field needs the full set of residues, not its two endpoints.
+    if count > 1 && i.size == 2 && mask == bits.to_u32() && mask & (mask + 1) == 0 &&
+        m68k_read(im, w, next) is .Some(scale) && scale.op == .Mulu && scale.second == i.second &&
+        scale.first is .Imm(factor) && factor > 1 && factor * mask.to_i64() <= 0x7fff {
+        if first + width > mask { first = 0; width = mask }
+        f.regs[reg] = M68kValue { origin: .WordSpan((first + width).to_u16()), delta: first.to_i32() }
+        f.flags = M68kReplayFlags { x: f.flags.x, n: .Some(false), c: .Some(false), v: .Some(false),
+            z: if first > 0 { .Some(false) } else { .None } }
+        f.pc = next
+        return true
+    }
     if !m68k_can_fork(p, count - 1) { return false }
     let choice = mask
-    while choice != 0 {
-        let other = f.clone()
-        other.regs[reg] = m68k_replay_move(m68k_replay_bits(choice), old, i.size, mut other.flags)
-        other.pc = next
-        p.pending.push(move other)
+    loop {
+        if choice != first && (choice.wrapping_sub(first) & bits.to_u32()) <= width {
+            let other = f.clone()
+            other.regs[reg] = m68k_replay_move(m68k_replay_bits(choice), old, i.size, mut other.flags)
+            other.pc = next
+            p.pending.push(move other)
+        }
+        if choice == 0 { break }
         choice = (choice - 1) & mask
     }
-    f.regs[reg] = m68k_replay_move(m68k_replay_bits(0), old, i.size, mut f.flags)
+    f.regs[reg] = m68k_replay_move(m68k_replay_bits(first), old, i.size, mut f.flags)
     f.pc = next
     true
 }
