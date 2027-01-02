@@ -2,8 +2,10 @@
 
     python3 ci/regressions.py lint BASE_DIRECTORY
     python3 ci/regressions.py roundtrip OLD_TOOL NEW_TOOL SOURCE... [ROUNDTRIP_OPTIONS]
+    python3 ci/regressions.py index-version BASE [MERGE]
 """
 import collections
+import functools
 import json
 import pathlib
 import re
@@ -82,6 +84,62 @@ def compare_roundtrip(base, head, *args):
     return failed
 
 
+INDEX_SOURCE = "src/project/index.blood"
+# A PR can straddle a move of the file. Its earlier commits still use the old paths.
+INDEX_PATHS = (INDEX_SOURCE, "project/index.blood", "project_index.blood")
+
+
+def compare_index_version(base, merge="HEAD"):
+    """Compare the tested merge with its first parent, not with the branch point."""
+    def git(*args):
+        done = subprocess.run(["git", *args], capture_output=True, text=True)
+        if done.returncode:
+            sys.exit(f"git {' '.join(args)}: {done.stderr.strip()}")
+        return done.stdout.strip()
+
+    @functools.cache
+    def version(commit):
+        paths = git("ls-tree", "--full-tree", "--name-only", commit, "--", *INDEX_PATHS).splitlines()
+        if not paths and commit not in (base, merge):
+            # A parent on an old branch can predate the index itself.
+            return None
+        if len(paths) != 1:
+            sys.exit(f"{commit}: expected one source for INDEX_VERSION, found {len(paths)}")
+        source = git("cat-file", "blob", f"{commit}:{paths[0]}")
+        values = re.findall(r"^[ \t]*(?:priv|pub)\s+const\s+INDEX_VERSION\s*:\s*i64\s*=\s*([0-9]+)[ \t]*(?://.*)?$",
+                            source, re.MULTILINE)
+        if len(values) != 1:
+            sys.exit(f"{commit}: expected one decimal INDEX_VERSION in {paths[0]}")
+        return int(values[0])
+
+    if git("rev-parse", "--is-shallow-repository") != "false":
+        sys.exit("Checking INDEX_VERSION needs the full history (fetch-depth: 0)")
+    base, merge = [git("rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}") for rev in (base, merge)]
+    old, new = version(base), version(merge)
+    print(f"INDEX_VERSION: base {old}, merge {new}")
+    if new > old:
+        return False
+    if new < old:
+        print(f"::error file={INDEX_SOURCE}::INDEX_VERSION would go backwards from {old} to {new}. "
+              f"Keep {old} if the layout is unchanged, otherwise raise it to {old + 1}.")
+        return True
+
+    # When both sides raise the number to the same value, Git merges the edits without a conflict.
+    # Even the branch point can have that value after a merge from main. Walk both sides of every
+    # merge, including those where Git would normally follow just one parent for this file.
+    history = git("log", "--full-history", "--format=%H %P", f"{base}..{merge}", "--",
+                  *(f":(top){path}" for path in INDEX_PATHS))
+    for line in history.splitlines():
+        commit, *parents = line.split()
+        # A merge that inherits the number from either parent did not choose a number of its own.
+        number = version(commit)
+        if number is not None and all(number != version(parent) for parent in parents):
+            print(f"::error file={INDEX_SOURCE}::{commit[:8]} changed INDEX_VERSION, but the base already uses "
+                  f"{old}. Raise INDEX_VERSION to {old + 1}.")
+            return True
+    return False
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["lint"] and len(sys.argv) == 3:
         base = sys.argv[2]
@@ -90,4 +148,6 @@ if __name__ == "__main__":
         sys.exit(compare_lint(base, "."))
     if sys.argv[1:2] == ["roundtrip"] and len(sys.argv) >= 5:
         sys.exit(compare_roundtrip(*sys.argv[2:]))
+    if sys.argv[1:2] == ["index-version"] and len(sys.argv) in (3, 4):
+        sys.exit(compare_index_version(*sys.argv[2:]))
     sys.exit(__doc__)
