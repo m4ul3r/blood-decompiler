@@ -1704,6 +1704,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   the lower half alone wants a `float`, also if the upper one stays where the next call may look.
 - `xor eax,eax` before the return can be `return 0`, but compilers also clear the registers that were in use if they are
   asked to (`-fzero-call-used-regs=used`). Next to a number that a call left, nothing in the function tells the two apart.
+  If all registers are cleared that callers do not expect to keep (`=all`, as in OpenSSH), the last instructions tell exactly what
+  there is (`Lifter.cleared`, `Lifter.wipes_result`, `Lifter.wipes_all_else`). With the register for results among them, there is no
+  word. Without it, there is one, whatever it holds: `return 0` clears it earlier, before the frame is given back. In the 24,433
+  functions of OpenSSH in DecBench, that left 96 wrong about having a result, from 410 before, and made none worse.
   In `unit`, a proven non-returning tail call ends that path without contributing result registers. Reading does
   the same for a word that a call supplies across a branch if it comes from a calculation or reaches a shared
   return (`World.keeps_call_word`). A lone comparison of a loaded word can just be a check. Otherwise a jump

@@ -117,3 +117,32 @@ int64_t grows_from_first(int64_t x, int64_t *mem) {
     for (int32_t i = 0; i < 8; i++) { v += mem[i] & v; mem[i] = v; }
     return v;
 }
+
+// Asked to, compilers clear all registers that callers do not expect to keep before a function returns, except for the one with the
+// result. So there is one, although the only caller here does not look at it, and a call has left it there.
+#if defined(__x86_64__) || defined(__aarch64__)
+#define CLEARS __attribute__((noinline, zero_call_used_regs("all")))
+#else
+#define CLEARS __attribute__((noinline))
+#endif
+
+//@ i32 clears_the_rest i32 i32*
+CLEARS int32_t clears_the_rest(int32_t x, int32_t *mem) {
+    int32_t r = change(x);
+    mem[1] = 7;
+    return r;
+}
+
+// A zero can be the result. Then the code puts it there before the others are cleared, and not together with them.
+//@ i32 clears_all_but_a_zero i32 i32*
+CLEARS int32_t clears_all_but_a_zero(int32_t x, int32_t *mem) {
+    if (x > 5) mem[1] = x; else mem[2] = change(x);
+    return 0;
+}
+
+//@ void ignores_what_is_left i32 i32*
+void ignores_what_is_left(int32_t x, int32_t *mem) {
+    clears_the_rest(x, mem);
+    clears_all_but_a_zero(x, mem + 4);
+    mem[2] = 9;
+}
