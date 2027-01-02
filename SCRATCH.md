@@ -698,6 +698,11 @@ proves correct behavior. For timing and peak memory, run one input per process.
   some functions asked for, not all are searched for that, and a notice names the slots.
 - On ARM64, `x29` and `x30` next to each other on the stack are what the function saves, unless it does not load them
   again and a pointer leads there, or it gives out the address of the two (`src/lift/slots.stack_uses`). Then both are values.
+- Who gets the address of a member can go back to the fields before it (`src/lift/members`). So what is below an address
+  that the function gives away is part of the same object if a store there has no reader, if the code loads a number from
+  there that it would know, or if it keeps a value there although a register that calls preserve is free. This only counts
+  once others have the address. All of the object then is one array. What a store that nobody reads could also be, an
+  argument on the stack, is passed as well if nothing rules that out.
 - `unit` declares everything it reads through pointers `volatile` and keeps loads in their order
   (`Func.keeps_order`). Another thread or a signal handler may change memory between two reads, and
   then the C compiler must not merge them. This costs 0 to 30 % of the speed.
@@ -1629,11 +1634,13 @@ proves correct behavior. For timing and peak memory, run one input per process.
   as wide as the code made them (`wide_rest` in `tests/fixtures/casts.c`).
 - Code that nobody optimized still has the statements of its source. `src/lift/plain` recognizes a function like that: it
   uses no parameter straight from the register, and what changes in its loops is on the stack. Without loops, it loads what it has
-  just stored, reads a parameter from its place on the stack although hardly any register is saved, or has an instruction that does
-  nothing in front of its end. For readable output, `World.lift_as_written` then lifts it once more with its variables
+  just stored, reads a parameter from its place on the stack although hardly any register is saved, saves one that nothing reads
+  again, or has an instruction that does nothing in front of its end. For readable output, `World.lift_as_written` then lifts it once more with its variables
   in memory (`Slot.in_memory`), and `src/emit/variables/locals` stands for each of them with a phi of all that is stored there. All
-  analysis uses the first form, so a wrong guess changes the style and not the meaning. The one exception: a test that
-  leads straight to the return shows that there is no result (`Lifter.skips_result`), unless a caller uses one.
+  analysis uses the first form, so a wrong guess changes the style and hardly the meaning. There are two exceptions. A test that
+  leads straight to the return shows that there is no result (`Lifter.skips_result`), unless a caller uses one. And only the first
+  form finds the fields that a callee can get back to from the address of a later one (`find_members`). With a wrong guess, a loop that
+  waits for such a field lost its test. So a saved parameter that nothing reads again only counts if no address above it is passed on.
 - In such code, GCC has a `nop` for each `break`, `continue`, `goto` and `return` that only depends on a test, and Clang
   a block with nothing but a jump right after the test (`Func.jumps`, `Tree.Pin`). GCC marks the closing brace like that as well,
   so a `nop` right before the function returns only stands for `return` if it returns somewhere else, too. A way out of a loop without
@@ -1919,6 +1926,10 @@ proves correct behavior. For timing and peak memory, run one input per process.
   leaves alone, so that is no proof of a result. `rm_escape` of mawk returns its argument like that and is shown as `void`.
 - A number that a call left still counts as an argument of the next one if only some of the ways there put a word in place:
   `int e(int a) { if (gi) d(); int r = ei(a); gi = 2; return r; }` is a `double` for x86-64 with `-O2` if `d` returns one.
+- A field before the one whose address is passed can still become a separate variable if the compiler forms the address
+  in one step and nothing shows where the object starts. An integer field can look like a private spill when every
+  call-preserved register is busy, or only some paths store or read it. A floating-point field can be missed if the slot
+  also holds an integer. In these cases the output can lose effects without a note (`src/lift/members`, #513).
 - Files without section headers: a static program has no dynamic table, so its stubs for functions that it picks when it
   starts have no names. If such a file has constants in the same segment as its code and no `.fini` of the linker before
   them, they count as code. `.gcc_except_table` and `.ARM.extab` count as constants of the program.

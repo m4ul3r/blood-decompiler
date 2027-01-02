@@ -182,32 +182,267 @@ priv fn near_in_loop(f: ir.Func, flow: Flow, p: Planner, block: u32, count: u32)
     false
 }
 
+/// The numbers that `value` is one of: from `first` up to `last`, around the end of its bits where `last` is
+/// the lower one.
+@derive(Copy)
+priv struct Stretch { value: u32, first: u64, last: u64 }
+
+/// The numbers of `a` that are also from `first` up to `last`, where `most` is the highest number of these
+/// bits. `.None` if there are none, or if they are two runs with a gap.
+priv fn common_stretch(a: Stretch, first: u64, last: u64, most: u64) -> Option<Stretch> {
+    if (last.wrapping_sub(first) & most) == most { return .Some(a) }
+    if (a.last.wrapping_sub(a.first) & most) == most { return .Some(Stretch { first, last, ..a }) }
+    // Counted from where `a` begins, which has it from 0 to `end`.
+    let end = a.last.wrapping_sub(a.first) & most
+    let p = first.wrapping_sub(a.first) & most
+    let q = last.wrapping_sub(a.first) & most
+    if p > q {
+        // The others go around the end here: they are 0 to `q` and `p` to the highest.
+        if q >= end { return .Some(a) }
+        if p <= end { return .None }
+        return .Some(Stretch { last: q.wrapping_add(a.first) & most, ..a })
+    }
+    if p > end { return .None }
+    .Some(Stretch { first: p.wrapping_add(a.first) & most, last: (if q < end { q } else { end }).wrapping_add(a.first) & most, ..a })
+}
+
+/// What a comparison with a constant says about the other value where it holds, or where it does not.
+priv fn tested_stretch(f: ir.Func, cond: u32, holds: bool) -> Option<Stretch> {
+    let b = bounds_of(f, cond)?
+    let most = ir.mask(f.nodes[b.value].bits)
+    let sign = if b.is_signed { (most >> 1) + 1 } else { 0 }
+    let first = b.low ^ sign
+    let last = b.high ^ sign
+    if b.hole is .Some(k) {
+        first = k.wrapping_add(1) & most
+        last = k.wrapping_sub(1) & most
+    }
+    // A test that every number passes says nothing, and nothing fails it.
+    if (last.wrapping_sub(first) & most) == most { return .None }
+    if holds { return .Some(Stretch { value: b.value, first, last }) }
+    .Some(Stretch { value: b.value, first: last.wrapping_add(1) & most, last: first.wrapping_sub(1) & most })
+}
+
+/// What the numbers of `s.value` say, neither more nor less, about the value that `s.value` is widened from
+/// or that it adds a constant to.
+priv fn stretch_inside(f: ir.Func, s: Stretch) -> Option<Stretch> {
+    let n = f.nodes[s.value]
+    let most = ir.mask(n.bits)
+    match n.op {
+        .Add | .Sub => {
+            if n.op == .Sub && f.as_const(n.a) is .Some(k) {
+                // k - x is one of them for every x from k - last to k - first.
+                return .Some(Stretch { value: f.resolve(n.b), first: k.wrapping_sub(s.last) & most, last: k.wrapping_sub(s.first) & most })
+            }
+            let k = f.as_const(n.b)?
+            let by = if n.op == .Add { k } else { (0u64).wrapping_sub(k) }
+            .Some(Stretch { value: f.resolve(n.a), first: s.first.wrapping_sub(by) & most, last: s.last.wrapping_sub(by) & most })
+        }
+        .Zext | .Sext => {
+            let value = f.resolve(n.a)
+            let narrow = ir.mask(f.nodes[value].bits)
+            // What the narrow value can become: 0 to its highest number, or with a sign the upper half of
+            // them moved to the top, so that they come right before 0.
+            let half = (narrow >> 1) + 1
+            let image = if n.op == .Sext { Stretch { value, first: (0u64).wrapping_sub(half) & most, last: half - 1 } } else { Stretch { value, first: 0, last: narrow } }
+            let kept = common_stretch(image, s.first, s.last, most)?
+            let inner = Stretch { value, first: kept.first & narrow, last: kept.last & narrow }
+            if (inner.last.wrapping_sub(inner.first) & narrow) == narrow { return .None }
+            .Some(inner)
+        }
+        _ => .None
+    }
+}
+
+/// Numbers for the value that `s.value` is made from which are enough to put `s.value` into `s`. There can
+/// be others that do so as well.
+priv fn stretch_before(f: ir.Func, s: Stretch) -> Option<Stretch> {
+    let n = f.nodes[s.value]
+    match n.op {
+        // The same numbers in more bits are still the same when the upper bits are cut off. Where they go
+        // around the end, the ones right below 0 in more bits end in the upper numbers of the fewer bits.
+        .Trunc => {
+            let value = f.resolve(n.a)
+            let upper = ir.mask(f.nodes[value].bits) ^ ir.mask(n.bits)
+            .Some(Stretch { value, first: if s.first > s.last { s.first | upper } else { s.first }, last: s.last })
+        }
+        // Taking bits away makes a number no larger.
+        .And => if s.first != 0 || f.as_const(n.b).is_none() { .None } else { .Some(Stretch { value: f.resolve(n.a), ..s }) }
+        // A shift to the left by a constant is a product as well.
+        .Mul => {
+            // Whatever is at most the last number divided by the factor stays below it without going around.
+            let by = f.as_const(n.b)?
+            if s.first > s.last || by == 0 { return .None }
+            let first = s.first / by + (if s.first % by == 0 { 0 } else { 1 })
+            if first > s.last / by { return .None }
+            .Some(Stretch { value: f.resolve(n.a), first, last: s.last / by })
+        }
+        _ => stretch_inside(f, s)
+    }
+}
+
+/// How many sums, widenings and cuts lie between a tested value and the one that is asked about.
+priv const DEEPEST_STRETCH: u64 = 6
+
+/// Adds what the test `cond` says, given that it held or did not, to `out`.
+priv fn add_tested(f: ir.Func, cond: u32, holds: bool, mut out: Vec<Stretch>) {
+    let n = f.node(cond)
+    match n.op {
+        .LogicalNot => add_tested(f, n.a, !holds, mut out)
+        .LogicalAnd if holds => { add_tested(f, n.a, true, mut out); add_tested(f, n.b, true, mut out) }
+        .LogicalOr if !holds => { add_tested(f, n.a, false, mut out); add_tested(f, n.b, false, mut out) }
+        _ => {
+            let .Some(s) = tested_stretch(f, cond, holds) else { return }
+            out.push(s)
+            for _ in 0..DEEPEST_STRETCH {
+                let .Some(inner) = stretch_inside(f, s) else { break }
+                out.push(inner)
+                s = inner
+            }
+        }
+    }
+}
+
+/// What the tests on every way into `block` say about the values that they compare with constants. A test
+/// counts where one of its sides is the only way on towards `block`.
+priv fn tested_before(f: ir.Func, flow: Flow, block: u32) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    let to = block
+    loop {
+        let from = flow.idom[to]
+        if from == to || from == ir.NONE { return out }
+        if flow.forward[to] == 1 && f.blocks[from].end is .Branch { cond, yes, no } && yes != no && (yes == to || no == to) {
+            add_tested(f, cond, yes == to, mut out)
+        }
+        to = from
+    }
+}
+
+/// Whether what `known` says about the value of `goal` leaves only numbers of `goal`.
+priv fn is_within(f: ir.Func, known: Vec<Stretch>, goal: Stretch) -> bool {
+    let most = ir.mask(f.nodes[goal.value].bits)
+    let left = Stretch { value: goal.value, first: 0, last: most }
+    // Memory can change between two loads.
+    let quiet: Set<u32> = Set.new()
+    // One that goes around the end may only fit after another has taken numbers away, so ask them all
+    // again until nothing changes. Each can take numbers away once.
+    for _ in 0..=known.len() {
+        let before = left
+        for s in known {
+            if same(f, s.value, goal.value, quiet, 0) && common_stretch(left, s.first, s.last, most) is .Some(less) { left = less }
+        }
+        if left.first == before.first && left.last == before.last { break }
+    }
+    // Counted from where the goal begins.
+    let end = goal.last.wrapping_sub(goal.first) & most
+    let p = left.first.wrapping_sub(goal.first) & most
+    let q = left.last.wrapping_sub(goal.first) & most
+    p <= q && q <= end
+}
+
+/// A shift by a register is computed in `block`, and tests on every way there leave its count, the lowest
+/// byte of that register, below 32. So the count of an unsigned byte that was tested before its cut is
+/// known, and that of a signed one is not unless a second test took the negative numbers away. `tested`
+/// keeps what was found for a block, for the next shift in it.
+priv fn near_by_tests(f: ir.Func, flow: Flow, block: u32, count: u32, mut tested: Map<u32, Vec<Stretch>>) -> bool {
+    if !tested.contains(block) { tested.insert(block, tested_before(f, flow, block)) }
+    let .Some(known) = tested.get_view(block) else { return false }
+    if known.is_empty() { return false }
+    let goal = Stretch { value: f.resolve(count), first: 0, last: 31 }
+    for _ in 0..DEEPEST_STRETCH {
+        if is_within(f, known, goal) { return true }
+        let .Some(before) = stretch_before(f, goal) else { return false }
+        goal = before
+    }
+    false
+}
+
+/// The comparisons that nobody reads once the choices in `near` are written as their shifts alone: each has
+/// a variable, and every use of it is such a choice. One that may be written as a floating-point number
+/// still asks.
+priv fn unread_tests(f: ir.Func, order: Vec<u32>, p: Planner, near: Set<u32>) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    if near.is_empty() { return out }
+    for id in order {
+        if !near.contains(id) || f.nodes[id].op != .Select { continue }
+        let far = f.resolve(f.nodes[id].a)
+        if !p.named[far] || out.contains(far) { continue }
+        let is_read = false
+        for s in p.sites[far] {
+            let .Inside(user) = s else { is_read = true; break }
+            let n = f.nodes[user]
+            if !near.contains(user) || n.op != .Select { is_read = true; break }
+            for part in [user, n.b, f.resolve(n.b), n.c, f.resolve(n.c)] {
+                if part.to_u64() < p.floating.len() && p.floating[part] { is_read = true }
+            }
+        }
+        if !is_read { out.insert(far) }
+    }
+    out
+}
+
+/// An arithmetic shift by a register takes the lowest byte of it as its count, or 31 if that is more:
+/// `31 < x ? 31 : x & 31`. Where the byte is not more, cutting it to five bits changes nothing, so the count
+/// can be written as the byte itself. This is that byte, widened like the cut one, unless a variable already
+/// holds the cut one or it is spelled in another way.
+priv fn uncut_count(p: Printer, n: ir.Node) -> Option<ir.Node> {
+    let f: view ir.Func = p.f
+    if n.op != .Select || !f.is_const(n.b, 31) { return .None }
+    let far = f.node(n.a)
+    if far.op != .Ult || !f.is_const(far.a, 31) { return .None }
+    let wide = f.resolve(n.c)
+    let widened = f.nodes[wide]
+    if widened.op != .Zext || p.plan.is_named(wide) || p.spellings.get_cloned(wide).is_some() { return .None }
+    let cut = f.resolve(widened.a)
+    let mask = f.nodes[cut]
+    if mask.op != .And || p.plan.is_named(cut) || p.spellings.get_cloned(cut).is_some() { return .None }
+    if !f.is_const(mask.b, 31) || f.resolve(mask.a) != f.resolve(far.b) { return .None }
+    .Some(ir.Node { a: mask.a, ..widened })
+}
+
+/// The shift that the choice `id` belongs to, and its count, if it only stands for what 32-bit ARM makes of counts above 31.
+/// ASR saturates its count; LSL and LSR select a zero result, sometimes already cut to the width of a store.
+pub fn guarded_shift(f: ir.Func, id: u32) -> Option<(u32, u32)> {
+    let n = f.node(id)
+    if n.op != .Select { return .None }
+    let far = f.node(n.a)
+    if far.op != .Ult || !f.is_const(far.a, 31) { return .None }
+    let moved = f.resolve(n.c)
+    let result = f.is_const(n.b, 0)
+    if result && f.nodes[moved].op == .Trunc { moved = f.resolve(f.nodes[moved].a) }
+    if result {
+        if !(f.nodes[moved].op is .Shl | .Shr) || f.nodes[moved].bits != 32 { return .None }
+    } else if !f.is_const(n.b, 31) || n.bits != 32 { return .None }
+    let low = f.node(if result { f.nodes[moved].b } else { moved })
+    let mask = if low.op == .Zext { f.node(low.a) } else { low }
+    if mask.op != .And || !f.is_const(mask.b, 31) || f.resolve(mask.a) != f.resolve(far.b) { return .None }
+    .Some((moved, far.b))
+}
+
+/// The comparisons of such choices.
+pub fn shift_guards(f: ir.Func) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for i in 0..f.nodes.len() {
+        let id = i.to_u32()
+        if f.forward[i] == id && f.nodes[i].op == .Select && guarded_shift(f, id).is_some() { out.insert(f.resolve(f.nodes[i].a)) }
+    }
+    out
+}
+
 /// Mark the choice, never the underlying comparison: it can be shared
 /// with flags or an unguarded use after the loop. The planner's point is
 /// the actual assignment or a common dominator of every inline use,
 /// including phi inputs on their predecessor edges.
 priv fn arm_near_shifts(f: ir.Func, flow: Flow, order: Vec<u32>, p: Planner) -> Set<u32> {
     let near: Set<u32> = Set.new()
+    let tested: Map<u32, Vec<Stretch>> = Map.new()
     for id in order {
-        let n = f.nodes[id]
-        if n.op != .Select || p.evaluated[id].block == ir.NONE { continue }
-        let far = f.node(n.a)
-        if far.op != .Ult || !f.is_const(far.a, 31) { continue }
-        // ASR saturates its count; LSL and LSR select a zero result,
-        // sometimes already cut to the width of a store.
-        let moved = f.resolve(n.c)
-        let result = f.is_const(n.b, 0)
-        if result && f.nodes[moved].op == .Trunc { moved = f.resolve(f.nodes[moved].a) }
-        let op = f.nodes[moved].op
-        if result {
-            if !(op is .Shl | .Shr) || f.nodes[moved].bits != 32 { continue }
-        } else if !f.is_const(n.b, 31) || n.bits != 32 { continue }
-        let low = f.node(if result { f.nodes[moved].b } else { moved })
-        let mask = if low.op == .Zext { f.node(low.a) } else { low }
-        if mask.op != .And || !f.is_const(mask.b, 31) || f.resolve(mask.a) != f.resolve(far.b) { continue }
-        if near_in_loop(f, flow, p, p.evaluated[id].block, far.b) {
+        let at = p.evaluated[id].block
+        if at == ir.NONE { continue }
+        let .Some((moved, count)) = guarded_shift(f, id) else { continue }
+        if near_in_loop(f, flow, p, at, count) || near_by_tests(f, flow, at, count, mut tested) {
             near.insert(id)
-            if op == .Shl { near.insert(moved) }
+            if f.nodes[moved].op == .Shl { near.insert(moved) }
         }
     }
     near
