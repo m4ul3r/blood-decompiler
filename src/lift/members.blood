@@ -1,0 +1,603 @@
+/// Finds objects on the stack of which the function only passes on the address of a later part.
+///
+/// Whoever gets the address of a member can also reach the fields before it, as `container_of` does. Nothing in the
+/// address shows that, but what the function does with these fields does. A compiler keeps no store that nobody reads, does
+/// not load a number that it knows, and only keeps a value on the stack during a call if no register is left for it. Where one
+/// of these seems to happen right below such an address, somebody else looks at that place.
+///
+/// If calls preserve no register for numbers, a number before such an address looks the same whether it is a field or not,
+/// so it counts as one.
+///
+/// Taking too much for a field keeps a variable in memory, where it has the same value. The other way round, the output
+/// would lose what the callee reads or writes.
+namespace lift
+
+/// Something that a block does, as far as it matters here.
+@derive(Copy)
+priv enum StackEvent {
+    /// The value and whether anything needs it.
+    Read { at: i64, size: i64, id: u32, is_used: bool, index: u64 }
+    Write { at: i64, size: i64 }
+    /// The index of the call, and the statement.
+    Call(u64, u64)
+}
+
+/// A store below an address that the function gives away, and what becomes of it.
+@derive(Copy)
+priv struct KeptStore {
+    block: u32
+    at: i64
+    size: i64
+    /// The address above it.
+    end: i64
+    value: u32
+    /// Something loads it, or seems to.
+    is_read: bool
+    /// Some call comes after it that can look at memory, when others have that address.
+    is_shown: bool
+    /// Some call may take it as an argument.
+    is_passed: bool
+}
+
+/// A load that finds what the function stored before some call.
+priv struct LaterLoad { id: u32, block: u32, at: i64, size: i64, sources: Vec<u64>, is_late: bool }
+
+/// What lies around the variables on the stack.
+priv struct Surroundings {
+    /// Where the registers of the caller are saved.
+    walls: Vec<i64>
+    /// All addresses that the function lets out of sight, in order, and those of them that somebody unknown gets.
+    ends: Vec<i64>
+    given: Map<i64, Gift>
+}
+
+/// The address above a place that only the function seems to use, if that place could be in the same object.
+priv fn Surroundings.above(s: Surroundings, u: Uses, at: i64, size: i64) -> Option<i64> {
+    if at + size > 0 || is_exposed(u.escapes, s.walls, at, size) || is_reached(u.reached, at, size) { return .None }
+    for end in s.ends {
+        if end < at + size { continue }
+        return if s.given.contains(end) && !(s.walls.any { wall => wall >= at && wall < end }) { .Some(end) } else { .None }
+    }
+    .None
+}
+
+/// Notes that the object above `at` starts there or even lower.
+priv fn Surroundings.note(s: Surroundings, u: Uses, at: i64, size: i64, mut found: Map<i64, i64>) {
+    if s.above(u, at, size) is .Some(end) && at < (found.get_cloned(end) ?? end) { found.insert(end, at) }
+}
+
+/// A register saved below a local array can survive several calls to
+/// helpers that only index into that array. An unused preserved register
+/// in the caller is not evidence of a member in that case. Account for
+/// every use of the pointer, including stores of it and returned pointers.
+priv fn only_forward_access(f: ir.Func, reg: u64) -> bool {
+    if !f.consumed.is_empty() || !f.overwritten.is_empty() { return false }
+    let live = f.live()
+    let base = ir.NONE
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if !live[i] || n.op != .Input || n.imm != reg || f.resolve(i.to_u32()) != i.to_u32() { continue }
+        if base != ir.NONE || n.bits != 64 { return false }
+        base = i.to_u32()
+    }
+    if base == ir.NONE { return false }
+    let users = f.users(live)
+    let addresses: Vec<u32> = [base]
+    let ends: u64 = 0
+    let used = false
+    let i: u64 = 0
+    while i < addresses.len() {
+        for u in users[addresses[i]] {
+            if u == ir.NONE { ends += 1; continue }
+            let n = f.nodes[u]
+            if n.op == .Load { used = true; continue }
+            if i != 0 || n.op != .Add || n.bits != 64 { return false }
+            let by = if f.resolve(n.a) == base { n.b } else { n.a }
+            if !forward_offset(f, by) { return false }
+            addresses.push(u)
+        }
+        i += 1
+    }
+    // Stores, exits and unmodelled uses all have the same sentinel. Only
+    // the destination of a store is accounted for by the address above.
+    if ends != 0 {
+        let reachable = f.reachable()
+        for k in 0..f.blocks.len() {
+            if !reachable[k] { continue }
+            for stmt in f.blocks[k].stmts {
+                if stmt is .Store { addr, .. } && addresses.contains(f.resolve(addr)) {
+                    ends -= 1
+                    used = true
+                }
+            }
+        }
+    }
+    used && ends == 0
+}
+
+priv fn forward_only(w: World, call: ir.Call, k: u64) -> bool {
+    let .Direct(to) = call.callee else { return false }
+    let c = w.convention
+    let pos = call.place_of(k)
+    if c.word != 64 || c.style == .Windows || pos >= c.int_count || w.is_partial(to) || w.is_foreign(to) { return false }
+    let .Some(last) = w.metadata(to) else { return false }
+    if last.lifted.is_open || last.lifted.survey.is_partial || last.signature.registers != 0 || last.signature.place != 0 { return false }
+    w.with_code(last, { f => only_forward_access(f, c.ints[pos].to_u64()) })
+}
+
+/// What calls may pass to callees that nobody knows, with the index of each call. This has to be found before `outgoing_arguments` only
+/// leaves certain ones. Where a copy ends can be left over in a register and says nothing.
+pub fn passed_values(w: World, l: Lifter) -> Vec<(u64, u32)> {
+    let f: view ir.Func = l.f
+    let out: Vec<(u64, u32)> = []
+    for k in 0..f.calls.len() {
+        let call: view ir.Call = f.calls[k]
+        if call.callee is .Helper(_) || call.node == ir.NONE || stays_inside(w, call.callee) { continue }
+        for i in 0..call.args.len() {
+            if l.copy_ends.contains((call.addr, i)) { continue }
+            if frame_offset(f, call.args[i]).is_some() && forward_only(w, call, i) { continue }
+            out.push((k, call.args[i]))
+        }
+        for a in call.extra { out.push((k, a)) }
+    }
+    out
+}
+
+/// Where the function gives an address away.
+priv struct Gift {
+    /// The block, and the statement in it.
+    places: Vec<(u32, u64)>
+    /// The blocks that can come after one of these.
+    after: Vec<bool>
+}
+
+/// Whether others can have the address when statement `index` of `block` runs, a call that may itself pass it.
+priv fn Gift.is_known(g: Gift, block: u32, index: u64) -> bool {
+    g.after[block] || (g.places.any { place => place.0 == block && place.1 <= index })
+}
+
+/// The addresses on the stack that the function passes to somebody unknown or stores somewhere.
+priv fn given_to_others(w: World, f: ir.Func, o: Outgoing, passed: Vec<(u64, u32)>, lists: Set<i64>) -> Map<i64, Gift> {
+    let out: Map<i64, Gift> = Map.new()
+    let values: Map<u64, Vec<(u32, i64)>> = Map.new()
+    for (k, a) in passed { values.push_entry(k, (a, 0)) }
+    let reachable = f.reachable()
+    for b in 0..f.blocks.len() {
+        if !reachable[b] { continue }
+        for k in 0..f.blocks[b].stmts.len() {
+            let work: Vec<(u32, i64)> = match f.blocks[b].stmts[k] {
+                .Call(raw) if f.node(raw).op == .Call => values.get_cloned(f.node(raw).imm) ?? []
+                .Store { addr, value } => {
+                    if frame_offset(f, addr) is .Some(at) {
+                        // Saving the address of the register area in a va_list does not give
+                        // anyone access to the list or the spills below that area.
+                        if lists.contains(at) || f.calls.any({ c => stays_inside(w, c.callee) && o.written.contains((c.addr, at)) }) { continue }
+                    }
+                    [(value, 0)]
+                }
+                _ => continue
+            }
+            for at in frames_among(f, move work).items() {
+                let gift = out.remove(at) ?? Gift { places: [], after: [] }
+                gift.places.push((b.to_u32(), k))
+                out.insert(at, move gift)
+            }
+        }
+    }
+    for at in out.keys() {
+        let Some(gift) = out.remove(at) else { continue }
+        gift.after = Vec.filled(f.blocks.len(), false)
+        let work = [block for (block, _) in gift.places]
+        while (try work.pop()).ok() is .Some(from) { for to in f.blocks[from].end.targets() { if !gift.after[to] { gift.after[to] = true; work.push(to) } } }
+        out.insert(at, move gift)
+    }
+    out
+}
+
+/// How many numbers that are added to a value are looked at.
+priv const MOST_VISITS: u64 = 4
+
+/// The places on the stack that the values can be addresses of, each with a number added to it.
+priv fn frames_among(f: ir.Func, move work: Vec<(u32, i64)>) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    let seen: Set<(u32, i64)> = Set.new()
+    let visits: Map<u32, u64> = Map.new()
+    while (try work.pop()).ok() is .Some((raw, by)) {
+        if raw == ir.NONE { continue }
+        let id = f.resolve(raw)
+        let n = f.nodes[id]
+        if n.op == .Frame { out.insert(n.imm.to_i64().wrapping_add(by)); continue }
+        if !(n.op is .Phi | .Select | .Add) { continue }
+        // A pointer that a loop moves comes by again with another number each time. Few rounds show where it starts.
+        let count = visits.get_cloned(id) ?? 0
+        if count == MOST_VISITS || !seen.insert((id, by)) { continue }
+        visits.insert(id, count + 1)
+        match n.op {
+            .Phi => for a in f.phis[n.imm].args { work.push((a, by)) }
+            .Select => { work.push((n.b, by)); work.push((n.c, by)) }
+            _ => if f.as_const(n.b) is .Some(k) { work.push((n.a, by.wrapping_add(ir.signed(k, n.bits)))) }
+        }
+    }
+    out
+}
+
+/// Whether the callee is a function of the library whose arguments are known. None of those goes back from an address to an
+/// object around it.
+priv fn stays_inside(w: World, callee: ir.Callee) -> bool { callee is .Direct(to) && w.table_signature(to).is_some() }
+
+/// Whether a register that calls preserve is left over in the function, one that compilers take without hesitation.
+priv fn has_spare_register(c: abi.Convention, written: u64) -> bool {
+    let usable: u64 = match c.style {
+        // Thumb code has to pay for the upper ones.
+        .Aapcs32 => 0xf0
+        .Aapcs64 => 0x1ff8_0000
+        .O32 | .O32Big => 0xff_0000
+        _ => c.preserved
+    }
+    usable & ~written != 0
+}
+
+/// Whether the value of a store was in a general register, as far as that shows. `written` is from `Survey.written`, and
+/// `has_extended` says whether the function uses the x87 unit.
+priv fn is_word(c: abi.Convention, f: ir.Func, id: u32, written: u64, has_extended: bool) -> bool {
+    let vectors = written >> 32
+    if has_extended && f.node(id).bits > c.word { return false }
+    if vectors == 0 && !has_extended && !(f.node(id).op == .Input && f.node(id).imm >= XMM_LOW.to_u64()) { return true }
+    // With registers for numbers that calls preserve, those would do as well.
+    if c.preserved_halves & ~vectors & 0xffff_ffff != 0 { return true }
+    let n = f.node(id)
+    while n.op is .Trunc | .Zext | .Sext { n = f.node(n.a) }
+    match n.op {
+        .Input => n.imm < XMM_LOW.to_u64()
+        .Call | .Sub | .Mul | .And | .Or | .Xor | .Shl | .Shr | .Sar | .Neg | .Not | .Address | .Frame | .FloatToInt => true
+        .Add => is_word_part(f, n.a) || is_word_part(f, n.b)
+        _ => n.op.is_comparison()
+    }
+}
+
+priv fn is_word_part(f: ir.Func, id: u32) -> bool { f.node(id).op is .Const | .Address | .Frame | .Mul | .Shl | .Zext | .Sext }
+
+/// Whether a caller can have put an argument into `variable`, if that is a register.
+priv fn may_be_given(c: abi.Convention, variable: u64) -> bool {
+    if variable < XMM_LOW.to_u64() { return c.int_index(variable).is_some() }
+    if variable >= XMM_HIGH.to_u64() { return true }
+    let k = variable - XMM_LOW.to_u64()
+    k >= c.first_number() && k < c.first_number() + c.float_count
+}
+
+/// Whether all registers for numbers that calls preserve are in use, or there are none. `written` is from `Survey.written`.
+priv fn loses_numbers(c: abi.Convention, written: u64) -> bool { c.vectors > 0 && c.preserved_halves & ~(written >> 32) & 0xffff_ffff == 0 }
+
+/// The values that were in registers for numbers as such: arithmetic uses or makes them, or they come or go in one of
+/// the registers that the convention has for them.
+priv struct KeptNumbers { used: Vec<bool>, moved: Set<u32> }
+
+priv fn KeptNumbers.new(f: ir.Func, live: Vec<bool>) -> KeptNumbers {
+    let moved: Set<u32> = Set.new()
+    for call in f.calls { for v in call.floats { if v != ir.NONE { moved.insert(f.resolve(v)) } } }
+    for b in f.blocks { if b.end is .Return { float, .. } && float != ir.NONE { moved.insert(f.resolve(float)) } }
+    KeptNumbers { used: number_uses(f, live), moved }
+}
+
+priv fn KeptNumbers.has(s: KeptNumbers, f: ir.Func, raw: u32) -> bool {
+    let id = f.resolve(raw)
+    loop {
+        if s.used[id] || s.moved.contains(id) { return true }
+        let n = f.nodes[id]
+        match n.op {
+            .Input => return n.imm >= XMM_LOW.to_u64() && n.imm < X87.to_u64()
+            .CallExtra => return ir.extra_of(n).number().is_some()
+            .Trunc | .Zext => id = f.resolve(n.a)
+            _ => return n.op.is_float()
+        }
+    }
+}
+
+/// The blocks from which the function can still return, or all of them if it never does.
+priv fn can_return(f: ir.Func) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let reachable = f.reachable()
+    let work: Vec<u32> = []
+    for b in 0..f.blocks.len() { if reachable[b] && f.blocks[b].end is .Return { out[b] = true; work.push(b.to_u32()) } }
+    if work.is_empty() { return Vec.filled(f.blocks.len(), true) }
+    while (try work.pop()).ok() is .Some(at) { for from in f.blocks[at].preds { if !out[from] { out[from] = true; work.push(from) } } }
+    out
+}
+
+/// The blocks that every way from the start of the function to a return goes through.
+priv fn always_run(f: ir.Func, blocks: Vec<u32>) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    if blocks.is_empty() { return out }
+    let tried: Set<u32> = Set.new()
+    let reachable = f.reachable()
+    let returns = false
+    for b in 0..f.blocks.len() { if reachable[b] && f.blocks[b].end is .Return { returns = true } }
+    if !returns { return out }
+    for block in blocks {
+        if !tried.insert(block) || !reachable[block] { continue }
+        let seen: Vec<bool> = Vec.filled(f.blocks.len(), false)
+        seen[block] = true
+        let work: Vec<u32> = []
+        if !seen[0] { seen[0] = true; work.push(0) }
+        let avoids = false
+        while (try work.pop()).ok() is .Some(at) {
+            if f.blocks[at].end is .Return { avoids = true; break }
+            for to in f.blocks[at].end.targets() {
+                if seen[to] { continue }
+                // A counted loop may have an exit edge but be certain to
+                // enter the body on this edge (e.g. i starts at 0, i < 3).
+                // Do not mark the header seen for other incoming edges.
+                let next: view ir.Block = f.blocks[to]
+                if next.end is .Branch { cond, yes, no } && (yes == block || no == block) &&
+                    (for i in 0..next.preds.len() {
+                        if next.preds[i] == at && f.truth_on_edge(cond, to, i) == .Some(yes == block) { break true }
+                    } else { false }) { continue }
+                seen[to] = true
+                work.push(to)
+            }
+        }
+        if !avoids { out.insert(block) }
+    }
+    out
+}
+
+/// Whether the call may take the word at `at` from the stack as an argument, where those that are not in registers begin at `start`.
+/// Below that is only room for calls. `stored` has all places that the function stores something at.
+priv fn may_pass(w: World, call: ir.Call, start: i64, at: i64, stored: Set<i64>) -> bool {
+    let c = w.convention
+    let bytes = c.bytes().to_i64()
+    if at < start { return true }
+    // What a function of the library takes is loaded for it. Others can have parameters that they do not use.
+    if call.callee is .Direct(to) && w.table_signature(to) is .Some(s) && !s.open && s.format == 0 { return false }
+    // Arguments leave no gap.
+    let word = start
+    while word < at & -bytes {
+        if !stored.contains(word) { return false }
+        word += bytes
+    }
+    // On Darwin, variable arguments are on the stack whatever the registers have.
+    if c.int_count == 0 || c.stack_varargs { return true }
+    // On 32-bit machines, a large number skips the last register.
+    let enough = if c.is_narrow() { c.int_count - 1 } else { c.int_count }
+    call.written >= enough || (c.float_count > 0 && call.written_floats >= c.float_count)
+}
+
+/// Whether `g` has all the code of the function. Unlike for `is_followed`, a call may be the last of it: on MIPS, it often does not show
+/// before its graph is settled that one never comes back.
+priv fn has_all_code(g: cfg.Graph, j: Jumps) -> bool {
+    g.problems.is_empty() && !leaves_lifted(g) && !(g.blocks.any { b => j.misses_cases(b) })
+}
+
+/// The objects of which the function only gives away the address of a later part, as the places where each starts and where
+/// that part is. `u` is what it does with its stack while everything is in memory. `reloads` says that the function also loads what
+/// it still has in a register. Then no load says anything about the place, but a store that nobody reads still does.
+priv fn find_members(w: World, g: cfg.Graph, j: Jumps, l: Lifter, o: Outgoing, u: Uses, passed: Vec<(u64, u32)>, lists: Set<i64>, is_plain: bool, keeps_frame: bool, reloads: bool) -> Vec<(i64, i64)> {
+    let f: view ir.Func = l.f
+    let c = w.convention
+    if !has_all_code(g, j) || l.lost_stack.len() > 0 || (w.image.function_at(f.blocks[0].addr) is .Some(own) && own.is_part) { return [] }
+    let given = given_to_others(w, f, o, passed, lists)
+    if given.is_empty() { return [] }
+    let frame = Surroundings { walls: [at for at in u.saved.items_view() if !u.unsaved.contains(at)], ends: [e.offset for e in u.escapes if e.offset <= 0], given }
+    frame.ends.sort()
+    let live = f.live()
+    let reachable = f.reachable()
+    let popped: Set<u32> = Set.new()
+    for id in l.popped.items_view() { popped.insert(f.resolve(id)) }
+    // What only makes room, and on MIPS the global pointer. The function can store something else there later.
+    let spare: Set<(u32, i64, u32)> = Set.new()
+    for (block, at, value) in l.reserved { spare.insert((block, at, f.resolve(value))) }
+    for (block, addr, value) in l.pointer_places { if frame_offset(f, addr) is .Some(at) { spare.insert((block, at, f.resolve(value))) } }
+    let events: Vec<Vec<StackEvent>> = []
+    let stored: Set<i64> = Set.new()
+    let kept: Vec<KeptStore> = []
+    let starts: Vec<u64> = []
+    let has_calls = false
+    for b in 0..f.blocks.len() {
+        let list: Vec<StackEvent> = []
+        if reachable[b] {
+            for k in 0..f.blocks[b].stmts.len() {
+                match f.blocks[b].stmts[k] {
+                    .Load(raw) => {
+                        let id = f.resolve(raw)
+                        let n = f.nodes[id]
+                        if n.op != .Load || (popped.contains(id) && !live[id]) { continue }
+                        if frame_offset(f, n.a) is .Some(at) { list.push(.Read { at, size: n.bits.to_i64() / 8, id, is_used: live[id], index: k }) }
+                    }
+                    .Store { addr, value } => if frame_offset(f, addr) is .Some(at) {
+                        let size = f.node(value).bits.to_i64() / 8
+                        list.push(.Write { at, size })
+                        let word = at & -c.bytes().to_i64()
+                        while word < at + size { stored.insert(word); word += c.bytes().to_i64() }
+                        let end = frame.above(u, at, size) ?? continue
+                        if spare.remove((b.to_u32(), at, f.resolve(value))) { continue }
+                        let v = f.node(value)
+                        if is_kept(c, v) || is_return_address(c, v) || v.op is .Undef | .Unknown { continue }
+                        if v.op == .Input && !may_be_given(c, v.imm) { continue }
+                        // `va_start` stores that, and a list is a variable of its own.
+                        if v.op == .Frame && v.imm.to_i64() >= c.stack_start && c.has_list_pointer() { continue }
+                        // No program stores where the linker keeps what it needs for a variable of threads.
+                        if f.as_fixed(value) is .Some(slot) && w.image.relocations.threads.contains(slot) { continue }
+                        starts.push(list.len())
+                        kept.push(KeptStore { block: b.to_u32(), at, size, end, value: f.resolve(value), is_read: false, is_shown: false, is_passed: false })
+                    }
+                    .Call(raw) => if f.node(raw).op == .Call {
+                        let call: view ir.Call = f.calls[f.node(raw).imm]
+                        if call.callee is .Helper(_) { continue }
+                        // What was set before such a call has to be in memory when it returns again.
+                        if call.callee is .Direct(to) && w.returns_twice(to) { return [] }
+                        has_calls = true
+                        list.push(.Call(f.node(raw).imm, k))
+                    }
+                    .Asm(_) => ()
+                }
+            }
+        }
+        events.push(list)
+    }
+    if !has_calls { return [] }
+    let tops: Map<u64, i64> = Map.new()
+    for (addr, sp) in l.tops { if frame_offset(f, sp) is .Some(at) { tops.insert(addr, at) } }
+    let again: Vec<LaterLoad> = []
+    let again_at: Map<u32, u64> = Map.new()
+    for k in 0..kept.len() {
+        let (at, size) = (kept[k].at, kept[k].size)
+        // Each block can be entered before and after a call.
+        let seen: Vec<bool> = Vec.filled(2 * f.blocks.len(), false)
+        let work: Vec<(u32, u64, bool)> = [(kept[k].block, starts[k], false)]
+        while (try work.pop()).ok() is .Some((block, from, was_called)) {
+            let is_called = was_called
+            let overwritten = for i in from..events[block].len() {
+                match events[block][i] {
+                    .Read { at: place, size: bytes, id, is_used, .. } => if place < at + size && at < place + bytes {
+                        kept[k].is_read = true
+                        if !is_used || reloads { continue }
+                        let index = again_at.get_cloned(id) ?? again.len()
+                        if index == again.len() { again_at.insert(id, index); again.push(LaterLoad { id, block, at: place, size: bytes, sources: [], is_late: false }) }
+                        if !again[index].sources.contains(k) { again[index].sources.push(k) }
+                        if is_called { again[index].is_late = true }
+                    }
+                    .Write { at: place, size: bytes } => if place <= at && place + bytes >= at + size { break true }
+                    .Call(index, stmt) => {
+                        let call: view ir.Call = f.calls[index]
+                        let was_shown = is_called
+                        if frame.given.get_view(kept[k].end) is .Some(gift) && gift.is_known(block, stmt) { is_called = true; kept[k].is_shown = true }
+                        let .Some(top) = tops.get_cloned(call.addr) else { kept[k].is_passed = true; continue }
+                        // A later call that fills its registers can look as if it takes the field too.
+                        // A spill that the caller reads back does not fill the gap below it. Retain
+                        // the veto for a word actually prepared or carried to this call.
+                        if was_shown && c.style == .SystemV && at > top && !o.words.contains((ir.NONE, top)) &&
+                            !o.written.contains((call.addr, at)) && !o.stored.contains((call.addr, at)) { continue }
+                        if may_pass(w, call, top, at, stored) { kept[k].is_passed = true }
+                    }
+                }
+            } else { false }
+            if overwritten { continue }
+            for to in f.blocks[block].end.targets() {
+                let state = 2 * to.to_u64() + if is_called { 1 } else { 0 }
+                if !seen[state] { seen[state] = true; work.push((to, 0, is_called)) }
+            }
+        }
+    }
+    // Where each object starts.
+    let found: Map<i64, i64> = Map.new()
+    let returns = can_return(f)
+    let has_spare = has_spare_register(c, l.survey.written)
+    // Where the function uses all of them, its code can still show that one was free.
+    let pressure: Option<Pressure> = if has_spare || w.image.machine != .X86 || kept.is_empty() { .None } else { .Some(Pressure.new(w, g, l)) }
+    let numbers: Option<KeptNumbers> = if loses_numbers(c, l.survey.written) && !kept.is_empty() { .Some(KeptNumbers.new(f, live)) } else { .None }
+    // The calls that can look at what is below each address.
+    let informed: Map<i64, Set<u64>> = Map.new()
+    for s in kept {
+        if s.is_read || !s.is_shown || s.is_passed { continue }
+        // Without optimization, functions also store the parameters that they have no use for.
+        if is_plain && keeps_frame && f.node(s.value).op == .Input { continue }
+        // Compilers keep a value during a call that never returns, if they do not know that. When they run out of registers,
+        // they also leave behind the store of a value that they no longer need.
+        if f.as_const(s.value).is_none() {
+            if !returns[s.block] { continue }
+            if !has_spare && !(numbers is .Some(known) && known.has(f, s.value)) {
+                if !informed.contains(s.end) {
+                    let calls: Set<u64> = Set.new()
+                    if frame.given.get_view(s.end) is .Some(gift) {
+                        for b in 0..events.len() { for e in events[b] { if e is .Call(index, stmt) && gift.is_known(b.to_u32(), stmt) { calls.insert(f.calls[index].addr) } } }
+                    }
+                    informed.insert(s.end, move calls)
+                }
+                if !(pressure is .Some(p) && informed.get_view(s.end) is .Some(calls) && p.has_room_until(f, s.block, s.at, s.size, calls)) { continue }
+            }
+        }
+        frame.note(u, s.at, s.size, mut found)
+    }
+    let is_optimized = !(is_plain && keeps_frame)
+    let is_spare = is_optimized && (has_spare || pressure.is_some())
+    let rooms: Map<(i64, i64), bool> = Map.new()
+    // Numbers that could be fields.
+    let alike: Vec<(i64, i64)> = []
+    let bytes = c.bytes().to_i64()
+    let has_extended = f.nodes.any { n => n.bits == 80 }
+    let places: Vec<u32> = []
+    if is_spare { for a in again { if a.is_late { places.push(a.block); for s in a.sources { places.push(kept[s].block) } } } }
+    let always = always_run(f, places)
+    let users = if has_spare || again.is_empty() { Vec<Vec<u32>>.new() } else { f.users(live) }
+    for a in again {
+        if !a.is_late || (a.sources.any { s => kept[s].at > a.at || kept[s].at + kept[s].size < a.at + a.size }) { continue }
+        if is_optimized && numbers is .Some(known) && (known.has(f, a.id) || (a.sources.any { s => known.has(f, kept[s].value) })) {
+            // A place that also has other values is one where the compiler keeps what it has no register for.
+            let is_mixed = kept.any { s => s.at < a.at + a.size && a.at < s.at + s.size && (s.at != a.at || s.size != a.size
+                || (f.as_const(s.value).is_none() && !known.has(f, s.value) && is_word(c, f, s.value, l.survey.written, has_extended))) }
+            if !is_mixed { alike.push((a.at, a.size)) }
+            continue
+        }
+        let had_room = has_spare
+        if pressure is .Some(p) {
+            had_room = rooms.get_cloned((a.at, a.size)) ?? p.had_room(f, a.at, a.size)
+            rooms.insert((a.at, a.size), had_room)
+        }
+        let first = f.as_const(kept[a.sources[0]].value)
+        // Without a register left, a number can also be there to be copied, as a part of a structure. No compiler tests what it knows.
+        let is_known = first.is_some() && (a.sources.all { s => f.as_const(kept[s].value) == first && kept[s].at == a.at })
+            && (had_room || (users[a.id].any { u => u != ir.NONE && f.nodes[u].op.is_comparison() }))
+        // Saving a register costs one store and one load, so a value that needs at least as many gets one.
+        let is_cheap = is_spare && had_room && always.contains(a.block) && (a.sources.all { s => always.contains(kept[s].block) && (pressure.is_some() || is_word(c, f, kept[s].value, l.survey.written, has_extended)) })
+        if is_known || is_cheap { frame.note(u, a.at, a.size, mut found) }
+    }
+    // Nothing tells a number that is a field from one that is only kept during the call. In memory, both are right. With a place
+    // for something else in between, it is no field.
+    alike.sort()
+    while (try alike.pop()).ok() is .Some((at, size)) {
+        let end = frame.above(u, at, size) ?? continue
+        if (at + size + bytes - 1) & -bytes >= (found.get_cloned(end) ?? end) { frame.note(u, at, size, mut found) }
+    }
+    // What the function reads after that and never writes, somebody else has written there.
+    for b in 0..events.len() {
+        for e in events[b] {
+            let .Read { at, size, is_used: true, index, .. } = e else { continue }
+            let word = at & -c.bytes().to_i64()
+            let is_written = false
+            while word < at + size { if stored.contains(word) { is_written = true }; word += c.bytes().to_i64() }
+            if is_written { continue }
+            if frame.above(u, at, size) is .Some(end) && frame.given.get_view(end) is .Some(gift) && gift.is_known(b.to_u32(), index) { frame.note(u, at, size, mut found) }
+        }
+    }
+    let out: Vec<(i64, i64)> = []
+    for to in found.keys() {
+        let from = found.get_cloned(to) ?? to
+        // A store that nobody reads right below could also be an argument. If not, it is another field.
+        loop {
+            let next = kept.find({ s => !s.is_read && s.is_shown && s.at < from && s.at + s.size == from && s.end == to && f.node(s.value).op != .Frame })
+            let .Some(s) = next else { break }
+            from = s.at
+        }
+        out.push((from, to))
+    }
+    out.sort()
+    out
+}
+
+/// The words in the objects that calls can only seem to take: no call fills the registers that come before those, and the function
+/// does not have as many arguments to hand on, of which callers have shown `given`. A structure among the arguments has at least three.
+pub fn Outgoing.keep_fields(mut o: Outgoing, c: abi.Convention, f: ir.Func, tops: Vec<(u64, u32)>, given: u64) {
+    if o.members.is_empty() || c.style != .SystemV || given >= c.int_count { return }
+    let bytes = c.bytes().to_i64()
+    for k in 0..o.members.len() {
+        let (from, to) = o.members[k]
+        let fields: Vec<i64> = []
+        for place in o.words.keys() {
+            let word = place.1 & -bytes
+            if place.1 >= from && place.1 < to && !fields.contains(word) { fields.push(word) }
+        }
+        if fields.is_empty() { continue }
+        fields.sort()
+        let is_open = fields.len() > 2
+        for call in f.calls {
+            for (addr, sp) in tops {
+                if addr != call.addr || call.callee is .Helper(_) || !(frame_offset(f, sp) is .Some(top) && top <= fields[fields.len() - 1] && fields[0] - top < 3 * bytes) { continue }
+                if call.written >= c.int_count || call.written_floats >= c.float_count { is_open = true }
+            }
+        }
+        if is_open { continue }
+        for place in o.words.keys() { if fields.contains(place.1 & -bytes) { o.words.remove(place) } }
+        for place in o.stored.keys() { if fields.contains(place.1 & -bytes) { o.stored.remove(place) } }
+        for place in o.carried.items() { if fields.contains(place.1 & -bytes) { let _ = o.carried.remove(place) } }
+    }
+}
