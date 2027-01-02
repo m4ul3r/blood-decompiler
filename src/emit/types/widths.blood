@@ -1,175 +1,30 @@
-/// Finds parameters that are smaller than their registers. On 32-bit ARM, whoever calls a function extends them first. So the function has
-/// nothing to cut off, and what it does hardly shows their size. But all that callers pass fits, and some of them cut it to that.
+/// Finds parameters that are smaller than their registers. Code without optimization saves each one with the size that its type has.
 namespace emit
 
-/// How many bits hold what a caller passes, without a sign and with one. If it cut something larger to that, `cut` says to how many.
-/// Not `is_known` is what another function returns.
-@derive(Copy, Eq, bind.Pack)
-priv struct ArgSize { unsigned: u8 = 8, signed: u8 = 8, cut: u8 = 0, is_known: bool = true }
-
-/// What a function does with a parameter: the bits that matter apart from where it hands it on, and the largest part that it takes of
-/// the register, or 0. It has no need to extend that if the caller did.
-@derive(Copy, Eq, bind.Pack)
-priv struct ParamUse { bits: u64, part: u8, is_extended: bool }
-
-priv fn slot_bits(bits: u64) -> u8 { if bits <= 8 { 8 } else if bits <= 16 { 16 } else { 32 } }
-
-priv fn both_sizes(a: ArgSize, b: ArgSize) -> ArgSize {
-    ArgSize { unsigned: std.num.max(a.unsigned, b.unsigned), signed: std.num.max(a.signed, b.signed), cut: std.num.max(a.cut, b.cut), is_known: a.is_known && b.is_known }
-}
-priv fn ArgSize.size(s: ArgSize) -> u8 { std.num.min(s.unsigned, s.signed) }
-priv fn ArgSize.as_type(s: ArgSize, bits: u8) -> Type { if s.unsigned <= bits { uint_type(bits) } else { int_type(bits) } }
-
-/// What a caller shows with one of the values that it passes.
-priv fn size_shown(p: Collector, f: ir.Func, id: u32) -> ArgSize {
-    let n = f.nodes[id]
-    match n.op {
-        .Const => {
-            let signed: u8 = if n.imm < 0x80 || n.imm >= 0xffff_ff80 { 8 } else if n.imm < 0x8000 || n.imm >= 0xffff_8000 { 16 } else { 32 }
-            ArgSize { unsigned: slot_bits(64 - n.imm.leading_zeros()), signed }
-        }
-        .Zext | .Sext => {
-            let part = f.node(n.a)
-            let bits = slot_bits(part.bits.to_u64())
-            let cut: u8 = if part.bits == 1 || part.op == .Load { 0 } else { bits }
-            if n.op == .Sext { ArgSize { unsigned: 32, signed: bits, cut } } else { ArgSize { unsigned: bits, signed: slot_bits(part.bits.to_u64() + 1), cut } }
-        }
-        .Call => {
-            let small = if f.calls[n.imm].callee is .Direct(to) { p.narrow.get_cloned(to) } else { Option<Type>.None }
-            let .Some(t) = small else { return ArgSize { is_known: false } }
-            let bits = slot_bits(t.bits.to_u64())
-            if t.sort == .Int { ArgSize { unsigned: 32, signed: bits, cut: bits } } else { ArgSize { unsigned: bits, signed: slot_bits(t.bits.to_u64() + 1), cut: bits } }
-        }
-        _ => {
-            let top = 64 - f.possible_bits(id, 6).leading_zeros()
-            ArgSize { unsigned: slot_bits(top), signed: slot_bits(top + 1) }
-        }
-    }
-}
-
-/// Adds what the function at `addr` shows about the sizes of its parameters, and of those of the functions that it calls.
-priv fn note_sizes(p: Collector, w: lift.World, addr: u64, lifted: lift.Lifted, live: Vec<bool>, users: Vec<Vec<u32>>, mut out: Vec<Shown>) {
+/// Notes with how many bits the function at `addr` saves its parameters, as long as it does not look at more of them.
+priv fn note_saved(w: lift.World, addr: u64, lifted: lift.Lifted, live: Vec<bool>, users: Vec<Vec<u32>>, mut out: Vec<Shown>) {
     let f: view ir.Func = lifted.f
-    let inputs: Vec<(u32, Port)> = []
-    for i in 0..f.nodes.len() {
-        let id = i.to_u32()
-        if live[i] && f.nodes[i].op == .Input && f.forward[i] == id && source(w, lifted, addr, id) is .Some(port) { inputs.push((id, port)) }
-    }
     for (v, bits) in f.saved {
         if bits >= 32 { continue }
         let .Some(k) = input_port(w.convention_of(addr), lifted.slots, v) else { continue }
-        let is_small = inputs.all { i => f.nodes[i.0].imm != v || users[i.0].all { u => u != ir.NONE && f.nodes[u].op == .Trunc && f.nodes[u].bits <= bits } }
-        if is_small { out.push(.Saved(port_of(addr, k), bits, inputs.any({ i => f.nodes[i.0].imm == v }))) }
-    }
-    if w.convention.style != .Aapcs32 || inputs.is_empty() && f.calls.is_empty() { return }
-    let wanted: Map<u32, Vec<u64>> = Map.new()
-    let work: Vec<u32> = []
-    let seen: Vec<u32> = []
-    for i in 0..f.nodes.len() {
-        if !live[i] || f.nodes[i].op != .Call || f.forward[i] != i.to_u32() { continue }
-        let call: view ir.Call = f.calls[f.nodes[i].imm]
-        let .Direct(to) = call.callee else { continue }
-        let .Some(sig) = w.found.get_view(to) else { continue }
-        if !w.finished.contains(to) { continue }
-        let masks = Vec.filled(call.args.len(), std.u64.MAX)
-        let k: u64 = 0
-        for kind in sig.params {
-            if kind.is_float() { continue }
-            if k >= masks.len() { break }
-            let formal = port_of(to, k)
-            let arg = f.resolve(call.args[k])
-            if inputs.any({ i => i.0 == arg }) { masks[k] = 0 }
-            k += 1
-            work.clear()
-            seen.clear()
-            work.push(arg)
-            let all = Option<ArgSize>.None
-            while (try work.pop()).ok() is .Some(at) {
-                if seen.contains(at) { continue }
-                if seen.len() == MOST_ORIGINS { all = .Some(ArgSize { unsigned: 32, signed: 32 }); break }
-                seen.push(at)
-                let n = f.nodes[at]
-                if n.op == .Phi { for a in f.phis[n.imm].args { work.push(f.resolve(a)) }; continue }
-                if n.op == .Select { work.push(f.resolve(n.b)); work.push(f.resolve(n.c)); continue }
-                if inputs.find({ i => i.0 == at }) is .Some((_, own)) { if own != formal { out.push(.Handed(own, formal)) }; continue }
-                let one = size_shown(p, f, at)
-                all = .Some(if all is .Some(others) { both_sizes(others, one) } else { one })
-            }
-            if all is .Some(span) { out.push(.Fits(formal, span)) }
+        let is_read = false
+        let is_small = true
+        for i in 0..f.nodes.len() {
+            if !live[i] || f.nodes[i].op != .Input || f.nodes[i].imm != v || f.forward[i] != i.to_u32() { continue }
+            is_read = true
+            if !(users[i].all { u => u != ir.NONE && f.nodes[u].op == .Trunc && f.nodes[u].bits <= bits }) { is_small = false }
         }
-        wanted.insert(i.to_u32(), masks)
-    }
-    if inputs.is_empty() { return }
-    let bits = ir.demanded_by(f, [], .All, wanted)
-    for (id, own) in inputs {
-        // The source declares an `int` if that much is saved, so nobody has to extend it.
-        let need = ParamUse { bits: bits[id], part: 0, is_extended: f.saved.any({ s => s.0 == f.nodes[id].imm && s.1 >= 32 }) }
-        for u in users[id] {
-            if u == ir.NONE { continue }
-            let n = f.nodes[u]
-            if n.op == .And && (f.is_const(n.b, 0xff) || f.is_const(n.b, 0xffff)) { need.is_extended = true }
-            if n.op != .Trunc || n.bits < 8 { continue }
-            need.part = std.num.max(need.part, n.bits)
-            if users[u].any({ user => user != ir.NONE && (f.nodes[user].op is .Zext | .Sext) }) { need.is_extended = true }
-        }
-        out.push(.Needs(own, need))
+        if is_small { out.push(.Saved(port_of(addr, k), bits, is_read)) }
     }
 }
 
-/// Decides which parameters are small. Either nothing looks at the rest of the register, or all that is ever in it fits.
-pub fn Prototypes.find_small(mut p: Prototypes, w: lift.World, links: Links) {
+/// Decides which parameters are small.
+pub fn Prototypes.find_small(mut p: Prototypes, links: Links) {
     links.saved.for_each { port, home =>
         let (bits, is_read) = home
         // If nothing reads it, all that shows is what callers pass.
         if p.is_open(port.addr, port.index) { p.small.insert(port, uint_type(if !is_read && bits == 8 && p.truths.contains(port) { 1 } else { bits })) }
     }
-    if links.needs.is_empty() { return }
-    // Whatever a function needs of a parameter, those need of their own that hand it on.
-    let bits: Map<Port, u64> = Map.new()
-    links.needs.for_each { port, need => bits.insert(port, need.bits) }
-    let work = bits.keys()
-    while (try work.pop()).ok() is .Some(port) {
-        let used = bits.get_cloned(port) ?? 0
-        let .Some(owners) = links.handed.get_view(port) else { continue }
-        for own in owners.view_of() {
-            let before = bits.get_cloned(own) ?? 0
-            if before | used != before { bits.insert(own, before | used); work.push(own) }
-        }
-    }
-    let open: Vec<Port> = []
-    links.needs.for_each { port, need => if !need.is_extended && p.is_open(port.addr, port.index) && !p.small.contains(port) { open.push(port) } }
-    // Each one that is small can show that for others that it is handed on to.
-    loop {
-        let count = open.len()
-        open.retain { port =>
-            let .Some(t) = p.small_type(w, links, port, bits.get_cloned(port) ?? 0) else { return true }
-            p.small.insert(port, t)
-            false
-        }
-        if open.len() == count { return }
-    }
-}
-
-priv fn Prototypes.small_type(p: Prototypes, w: lift.World, links: Links, port: Port, needs: u64) -> Option<Type> {
-    let all = links.spans.get_cloned(port)
-    let is_known = all.is_none() || all?.is_known
-    if links.handed.get_view(port) is .Some(owners) {
-        for own in owners.view_of() {
-            let .Some(t) = p.small.get_cloned(own) else { is_known = false; continue }
-            let bits = slot_bits(t.bits.to_u64())
-            let one = if t.sort == .Int { ArgSize { unsigned: 32, signed: bits, cut: bits } } else { ArgSize { unsigned: bits, signed: bits * 2, cut: bits } }
-            all = .Some(if all is .Some(others) { both_sizes(others, one) } else { one })
-        }
-    }
-    if all.is_none() && is_known { return .None }
-    let span = all ?? ArgSize {}
-    let size = span.size()
-    if size == 32 { return .None }
-    let is_certain = is_known && w.sees_callers(port.addr)
-    if is_certain && span.cut == size { return .Some(span.as_type(size)) }
-    if needs == 0xff || needs == 0xffff { return .Some(span.as_type(std.num.max(size, if needs == 0xff { 8 } else { 16 }))) }
-    let part = links.needs.get_cloned(port)?.part
-    if is_certain && part < 32 && part >= size { .Some(span.as_type(part)) } else { .None }
 }
 
 /// Has the function take only as much of each register as its small parameters fill.
@@ -183,8 +38,7 @@ pub fn Prototypes.cut_parameters(p: Prototypes, w: lift.World, addr: u64, mut li
         let .Some(own) = source(w, lifted, addr, id) else { continue }
         let .Some(t) = p.small.get_cloned(own) else { continue }
         let part = lifted.f.input(n.imm.to_u32(), t.bits)
-        let whole = if t.sort == .Int { lifted.f.sext(32, part) } else { lifted.f.zext(32, part) }
-        lifted.f.replace(id, whole)
+        lifted.f.replace(id, lifted.f.zext(32, part))
         is_changed = true
     }
     if is_changed { lifted.f.settle() }
