@@ -662,6 +662,27 @@ can use its own verified pop and the intersection of all returning paths.
 Test the last invocation separately: failing to verify its return must
 not lose its independently proved target. A stop describes the limit of
 this proof only.
+For an earlier call on a failed path, replay a fresh prefix through its
+own return. Never publish facts straight from a partially explored path.
+Keep the supporting proof with a qualified return, including RAM accesses
+that are unnecessary to establish the target but necessary for its effects.
+
+If stack-only replay stops, a separate pass can use coherent RAM under
+the explicit A5 and stack contracts. Require the base to agree at the
+fresh entry and never rebind a clobbered A5. Follow absolute and relative
+accesses by physical byte, including bus wrap. Start with no RAM facts.
+Union all output ranges but intersect returned bytes, registers and flags
+before the next outer call. A bounded mask must cover every submask.
+For a loop-carried call, compute the actual target at each visit and
+verify the return before continuing. The call cannot justify itself.
+Unknown stores, polling without a proved exit and exhausted bounds stop
+the proof. The reported stop is a limit, not a claim about the hardware.
+
+Only a further pass may consume explicit `--byte` values at directly
+attributable byte tests. Keep sampled bytes separate from all written
+bytes and all declared words. A zero written during startup cannot
+establish a permanent transport mode. Instrument the real byte read
+when requested; never replace the input with its declared value.
 
 Runtime watches open after the actual save and close at the matching
 reload in that invocation. Test intervening stores against both ends of

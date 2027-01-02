@@ -120,6 +120,9 @@ active call chain and reason. A stopped proof is not a witnessed overwrite.
 effect under the declared profile. Their `depth`, like `normal_return.depth`,
 starts **after** the return PC is pushed. Proving a call's target does not
 by itself prove how the callee returns.
+When a replay justifies that return, `replay_site` points to the guarded
+call whose proof crossed it. Otherwise `return_replay` lists a separate
+check through the return, including any extra writes made by the callee.
 
 `a5_guard` lists additional conditions on a call: each relative write names
 the earlier call whose incoming A5 it uses. `a5_resolved` requires a known
@@ -130,6 +133,15 @@ RAM, with no intervening device, interrupt, DMA or other external changes.
 Their base must be even and their physical bytes must not overlap ROM.
 The climb separates calls resolved by stack bounds alone from those requiring
 the A5 profile. Neither changes the strict score or the code discovered.
+
+`ram_replay` follows stores and reloads across calls under the same
+coherent-RAM condition. It requires `--stack` and an even `--a5`. The
+`writes` list covers the physical bytes that must be ordinary RAM, not
+device registers. These ranges lie within signed 16-bit reach of A5;
+the analysis checks every byte against ROM, stack and 24-bit mirrors.
+At a join, only values that agree on all returns survive. `visits` counts
+checks of the goal on the explored paths, not observed executions.
+Without a byte assumption, `ram_resolved` counts only in the A5 profile.
 
 If an external specification constrains a RAM word, use
 `--word ADDRESS:MAX:STRIDE` on either command line. For example,
@@ -145,6 +157,16 @@ For a counted loop the analysis must still check the induction, each
 possible write and the stack exclusions. `word_guard` records the reads
 and writes; only `word_resolved` counts in the additional
 `resolved_indirect_calls_under_words` total. No earlier score includes it.
+
+For a mode byte known from outside the ROM, `--byte ADDRESS:VALUE`
+declares the value (0–255) of each 8-bit read. For example, `--byte 0x8011:0`
+is **not** a claim about a 16-bit read at `0x8010`. Do not infer it from
+startup code. Repeat for distinct physical bytes, avoiding ROM, stack,
+and both lanes of every declared word. RAM replay can use these values
+at `TST.B` through A5 or an absolute address. It records the test PCs
+in `reads` and rejects writes to a sampled byte. `byte_resolved` is
+counted only in `resolved_indirect_calls_under_bytes`, which includes
+any supplied word profile. Neither flag changes the actual bus accesses.
 
 For `ir`, replace `NAME` with a function from `funcs` or one of its instruction
 addresses. The graph shows register and flag values, big-endian memory accesses,
@@ -180,6 +202,8 @@ disagreements without clamping the value, rereading memory or changing
 the transfer. The observer must not mutate guest state or the bus.
 A selector read can produce both a selector event and a word event:
 an in-table offset can still violate a narrower declared input bound.
+`M68K_BYTE` and `M68K_BAD_BYTE` compare a sampled byte with its declared
+value. They retain the logical address, even on a physical mirror.
 
 To watch for intervening writes, supply zero-initialized tracking state
 and storage for the maximum number of simultaneous saved slots:
@@ -219,6 +243,7 @@ python3 tools/compare/m68k_c.py target/bloodcomp --mode all --all
 python3 tools/compare/m68k_c.py target/bloodcomp --mode all --all --stack-profile
 python3 tools/compare/m68k_c.py target/bloodcomp --mode all --all --stack-profile --a5-profile
 python3 tools/compare/m68k_c.py target/bloodcomp --mode all --all --stack-profile --a5-profile --word-profile
+python3 tools/compare/m68k_c.py target/bloodcomp --mode all --all --stack-profile --a5-profile --word-profile --byte-profile
 ```
 
 The first command runs generated register operations, lists Ghidra differences separately

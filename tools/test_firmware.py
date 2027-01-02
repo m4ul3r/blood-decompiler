@@ -425,6 +425,167 @@ class Coverage(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'cyclic stack replay'):
             fw.parse(map(json.dumps, rows), rom, (0x100, 0x104))
 
+    def test_ram_replay_checks_circular_window_samples_and_original_instruction(self):
+        # Caller tests d16(A5); its callee tests (A5), abs.W and abs.L.
+        data = '4a2d fffe 6104 4e90 4e75 4a15 4a38 ffff 4a39 ff00 0082 4e75 4a15'
+        rom = image(data)
+        head = [row(0, text='tst.b -2(a5)', size=4, entry=True), row(4, 'call', 'bsr.b $a', target=10)]
+        call = dict(row(6, 'call', 'jsr (a0)'), candidates=['0x8'])
+        tail = [row(8, 'return', 'rts', entry=True), row(10, text='tst.b (a5)', entry=True),
+                row(12, text='tst.b $ffff.w', size=4), row(16, text='tst.b $ff000082.l', size=6),
+                row(22, 'return', 'rts'), row(24, text='tst.b (a5)', entry=True)]
+        stack, a5 = (0x1000100, 0x1000110), 0xff000080
+        values = fw.byte_values(['0x7e:255', '0x1000080:0', '0xffffffff:1', '0x82:2', '0x8080:3'], rom, stack)
+        reads = [dict(pc=hex(pc), address=hex(addr), value=v) for pc, addr, v in
+                 [(0, 0x7e, 255), (10, 0x80, 0), (12, 0xffffff, 1), (16, 0x82, 2)]]
+        writes = [dict(address='0x807f', size=1), dict(address='0xff8080', size=2)]
+        crossing = dict(call='0x4', callee='0xa', depth=4, outputs=[[0, 2]])
+        common = dict(entry='0x0', steps=10, depth=6, crossings=[crossing])
+        proof = dict(common, base=hex(a5), visits=1, writes=writes, reads=reads)
+        valid = dict(call, ram_replay=proof, byte_resolved=True)
+
+        def check(site=valid, bounds=stack, base=a5, samples=values, code=rom, suffix=tail):
+            return fw.parse(map(json.dumps, [*head, site, *suffix]), code, bounds, base, byte_values=samples)
+
+        sites = check()
+        result = fw.measure(rom, sites, None, None, stack, a5, byte_values=values)
+        self.assertEqual(result['indirect'][0]['ram_replay'], proof)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_profile'], 0)
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_bytes'], 1)
+        self.assertNotIn('resolved_indirect_calls_under_words', result['totals'])
+        for bounds, base, samples in [(None, a5, values), ((0x100, 0x104), a5, values), (stack, None, values),
+                                      (stack, 0x80, values), (stack, a5, None), (stack, a5, {0x7e: values[0x7e]})]:
+            with self.subTest(bounds=bounds, base=base, samples=samples):
+                with self.assertRaises(ValueError):
+                    check(bounds=bounds, base=base, samples=samples)
+                with self.assertRaises(ValueError):
+                    fw.measure(rom, sites, None, None, bounds, base, byte_values=samples)
+        # Use the RAM-only grade for an odd base test so the TST cannot
+        # mask a missing alignment check.
+        ram = dict(proof, reads=[], writes=[dict(address='0x90', size=2)])
+        marked = dict(call, ram_replay=ram, ram_resolved=True)
+        self.assertTrue(check(marked, samples=None)[6].ram_replay)
+        with self.assertRaises(ValueError):
+            check(dict(marked, ram_replay=dict(ram, base='0x81')), base=0x81)
+        invalid = [dict(call, ram_resolved=True), dict(call, byte_resolved=True), dict(call, ram_replay=ram),
+                   dict(call, ram_replay=proof), dict(valid, ram_resolved=True), dict(marked, byte_resolved=True),
+                   dict(valid, ram_replay=ram), dict(marked, ram_replay=proof), dict(valid, stack_resolved=True),
+                   dict(valid, flow='jump'), dict(valid, candidates=['0x8', '0xa']), dict(valid, complete=True),
+                   dict(valid, conditional=True), dict(valid, stack_replay=common, stack_resolved=True),
+                   dict(valid, stack_exclusions=writes, stack_resolved=True), dict(valid, word_guard={}),
+                   dict(valid, frame_guard={}), dict(valid, a5_guard={})]
+        for v in [None, False, 1, 'yes']:
+            invalid.extend([dict(valid, byte_resolved=v), dict(marked, ram_resolved=v)])
+        proofs = [None, {}, dict(proof, extra=True), dict(proof, entry='0x8'), dict(proof, base='0x80'),
+                  dict(proof, crossings=[]), dict(proof, crossings=[dict(crossing, call='0x6', callee='0x8')]),
+                  dict(proof, crossings=[dict(crossing, outputs=[[0, 3]])])]
+        proofs.extend({k: v for k, v in proof.items() if k != key} for key in proof)
+        proofs.extend(dict(proof, visits=v) for v in (None, True, 0, -1, 1.0, 11))
+        proofs.extend(dict(proof, writes=v) for v in [None, [], writes[::-1], [writes[0], writes[0]],
+                      [writes[1], dict(address='0xff8082', size=1)]])
+        proofs.extend(dict(proof, writes=[dict(address=addr, size=n)]) for addr, n in [
+            ('0x1000084', 1), ('0xffffff', 2), ('0xff807f', 2), ('0x807f', 2), ('0x100', 1), ('0xff', 2),
+            ('0x19', 1), ('0x7d', 2), ('0x80', 1), ('0x81', 2), ('0x90', True)])
+        proofs.extend(dict(proof, reads=v) for v in [None, {}, [None], [reads[0], reads[0]], reads[::-1]])
+        proofs.extend(dict(proof, reads=[v]) for v in [dict(reads[0], value=254), dict(reads[0], value=255.0),
+                      dict(reads[2], value=True), dict(reads[1], address='0x1000080'), dict(reads[0], extra=True),
+                      dict(reads[1], pc='0x4'), dict(reads[1], pc='0x8'), dict(reads[1], pc='0x18'),
+                      dict(reads[1], pc='0x1a'), dict(reads[0], address='0x8080', value=3)])
+        invalid.extend(dict(valid, ram_replay=p) for p in proofs)
+        for site in invalid:
+            with self.subTest(site=site), self.assertRaises(ValueError):
+                check(site)
+        for field, other in [('4a2d', '4a6d'), ('4a2d', '4a2c'), ('fffe', '0002'), ('4a15', '4a55'),
+                             ('ffff', 'fffe'), ('0082', '0080'), ('6104', '6102'), ('4e90', '4e97')]:
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                check(code=image(data.replace(field, other, 1)))
+        with self.assertRaises(ValueError):
+            check(suffix=[dict(tail[0], entry=False), *tail[1:]])
+
+    def test_ram_replay_bus_wrap_must_be_split_and_avoid_rom_mirrors(self):
+        rom = image('6102 4e90 4e75', '0:0x1000040:6')
+        first = row(0x1000040, 'call', 'bsr.b $1000044', target=0x1000044, entry=True)
+        last = row(0x1000044, 'return', 'rts', entry=True)
+        crossing = dict(call=first['address'], callee=last['address'], depth=4, outputs=[])
+
+        def check(*ranges):
+            proof = dict(entry=first['address'], depth=4, steps=3, crossings=[crossing], base='0x0',
+                         visits=1, writes=[dict(address=hex(a), size=n) for a, n in ranges], reads=[])
+            call = dict(row(0x1000042, 'call', 'jsr (a0)'), candidates=[last['address']],
+                        ram_replay=proof, ram_resolved=True)
+            return fw.parse(map(json.dumps, [first, call, last]), rom, (0x100, 0x110), 0)
+
+        sites = check((0, 2), (0xfffffe, 2))
+        self.assertEqual(sites[0x1000042].ram_replay.writes, ((0, 2), (0xfffffe, 0x1000000)))
+        for span in [(0xfffffe, 4), (0x3f, 2), (0x45, 1), (0xff7fff, 1), (0x8000, 1)]:
+            with self.subTest(span=span), self.assertRaises(ValueError):
+                check(span)
+
+    def test_ram_loop_visits_allow_later_crossings_not_circular_proofs_or_stronger_grades(self):
+        rom = image('4a15 3010 6108 4e90 4e91 66fa 4e75 4e75')
+        head = [row(0, text='tst.b (a5)', entry=True), row(2, text='move.w (a0),d0'),
+                row(4, 'call', 'bsr.b $e', target=14)]
+        tail = [row(10, 'branch', 'bne.b $6', target=6), row(12, 'return', 'rts'), row(14, 'return', 'rts', entry=True)]
+        goal, later = [dict(row(pc, 'call', f'jsr (a{n})'), candidates=['0xe']) for n, pc in enumerate((6, 8))]
+        stack = (0x100, 0x110)
+        words = fw.word_bounds(['64:2:2'], rom, stack)
+        values = fw.byte_values(['128:0'], rom, stack, words)
+        reads = [dict(pc='0x0', address='0x80', value=0)]
+        crossings = [dict(call=hex(pc), callee='0xe', depth=4, outputs=[]) for pc in (4, 6, 8)]
+        common = dict(entry='0x0', depth=4, steps=15, crossings=crossings[:2])
+        ram = dict(common, base='0x80', writes=[dict(address='0x90', size=1)], reads=[], visits=2)
+        loop = dict(ram, crossings=crossings[::2])
+        first = dict(goal, ram_resolved=True, ram_replay=loop)
+        second = dict(later, ram_resolved=True, ram_replay=ram)
+
+        def check(left, right):
+            return fw.parse(map(json.dumps, [*head, left, right, *tail]), rom, stack, 128, words, values)
+
+        write = dict(call='0x4', base='0x80', assumed=True, offset=16, size=1)
+        guard = dict(writes=[write], fixed=[], ram=True)
+        for prior in [dict(later, complete=True), dict(later, a5_guard=guard, a5_resolved=True),
+                      dict(later, stack_exclusions=ram['writes'], stack_resolved=True)]:
+            sites = check(first, prior)
+            self.assertEqual(sites[6].ram_replay.visits, 2)
+        with self.assertRaisesRegex(ValueError, 'cyclic RAM replay'):
+            check(first, second)
+        word = dict(writes=[write], fixed=[], reads=[dict(pc='0x2', address='0x40', maximum=2, stride=2)])
+        for prior in [later, dict(later, conditional=True), dict(later, word_guard=word, word_resolved=True),
+                      dict(later, a5_guard=dict(guard, writes=[dict(write, offset=128)])),
+                      dict(later, candidates=['0x0', '0xe'], complete=True)]:
+            with self.subTest(prior=prior), self.assertRaises(ValueError):
+                check(first, prior)
+        sampled = dict(goal, ram_replay=dict(loop, crossings=crossings[:1], reads=reads), byte_resolved=True)
+        with self.assertRaises(ValueError):
+            check(sampled, second)
+        with self.assertRaises(ValueError):
+            check(dict(first, ram_replay=dict(loop, crossings=crossings[:1])),
+                  dict(later, stack_replay=common, stack_resolved=True))
+        sites = check(sampled, dict(later, ram_replay=dict(ram, reads=reads), byte_resolved=True))
+        totals = fw.measure(rom, sites, None, None, stack, 128, words, values)['totals']
+        self.assertEqual(totals['resolved_indirect_calls_under_words'], 0)
+        self.assertEqual(totals['resolved_indirect_calls_under_bytes'], 2)
+
+    def test_goal_return_can_sample_a_nested_callee_only_on_a_loop(self):
+        # BSR $8; JSR (A0); BNE $2. The goal calls a service at $e.
+        proof = dict(entry='0x0', base='0x80', steps=12, depth=8, visits=1,
+                     crossings=[dict(call='0x0', callee='0x8', depth=4, outputs=[])],
+                     writes=[dict(address='0x90', size=1)], reads=[dict(pc='0xe', address='0x80', value=0)])
+
+        def check(loop):
+            rom = image('6106 4e90 ' + ('66fc' if loop else '4e71') + ' 4e75 4e75 6102 4e75 4a15 4e75')
+            rows = [row(0, 'call', 'bsr.b $8', target=8, entry=True),
+                    dict(row(2, 'call', 'jsr (a0)'), candidates=['0xa'], ram_replay=proof, byte_resolved=True),
+                    row(4, 'branch', 'bne.b $2', target=2) if loop else row(4),
+                    row(6, 'return', 'rts'), row(8, 'return', 'rts', entry=True),
+                    row(10, 'call', 'bsr.b $e', target=14, entry=True), row(12, 'return', 'rts'),
+                    row(14, text='tst.b (a5)', entry=True), row(16, 'return', 'rts')]
+            return fw.parse(map(json.dumps, rows), rom, (256, 272), 128, byte_values=fw.byte_values(['128:0'], rom))
+
+        self.assertEqual(check(True)[2].ram_replay.reads[0].pc, 14)
+        with self.assertRaisesRegex(ValueError, 'not reachable'):
+            check(False)
+
     def test_a5_guard_schema_and_call_provenance(self):
         rom = image('6102 4e92 4e75 fffe')
         first, end = row(0, 'call', 'bsr.b $4', target=4, entry=True), row(4, 'return', 'rts')
@@ -543,6 +704,19 @@ class Coverage(unittest.TestCase):
                       ['2:4'], ['2:4:1:2'], ['2:32768:2'], ['2:-2:2'], ['2:3:2'], ['2:4:0'], ['2:6:3']]:
             with self.subTest(specs=specs), self.assertRaises(ValueError):
                 fw.word_bounds(specs, rom, stack)
+
+    def test_byte_contract_checks_both_word_lanes_rom_and_stack_on_the_bus(self):
+        rom = image('4e71 4e75', '0:0xfffffe:4')
+        stack = (0xff000100, 0xff000200)
+        words = fw.word_bounds(['0x1000020:2:1'], rom, stack)
+        values = fw.byte_values(['0xff000002:0', '0x1f:0xff', '34:255', '255:1', '512:2'], rom, stack, words)
+        self.assertEqual(values[2], (0xff000002, 0))
+        self.assertEqual(values[31], (31, 255))
+        for specs in [['2:0', '0x1000002:0'], ['3:1', '3:2'], ['0x1000001:0'], ['0xffffffff:2'],
+                      ['0x1000100:2'], ['0x1ff:2'], ['32:0'], ['0xff000021:1'], ['0x100000000:0'],
+                      ['2:256'], ['3:-1'], ['-1:0'], ['2:'], [':1'], ['2'], ['2:4:1'], ['2:+1'], [' 2:0']]:
+            with self.subTest(specs=specs), self.assertRaises(ValueError):
+                fw.byte_values(specs, rom, stack, words)
 
     def test_register_word_guard_needs_matching_reads_and_all_writes_disjoint(self):
         rom = image('3010 6102 4e92 4e75')
@@ -970,11 +1144,12 @@ class Harness(unittest.TestCase):
         self.rom.write_bytes(bytes.fromhex('4e71 4e75'))
         self.report = self.root / 'report.json'
 
-    def tool(self, name, rows, status=0, stack=None, a5=None, words=()):
+    def tool(self, name, rows, status=0, stack=None, a5=None, words=(), byte_values=()):
         script = self.root / name
         # Simulate an old tool rejecting unknown flags, or a new tool requiring the requested profile.
         check = ''
-        for flag, value in [('--stack', stack), ('--a5', a5), *(('--word', spec) for spec in words or [None])]:
+        for flag, value in [('--stack', stack), ('--a5', a5), *(('--word', spec) for spec in words or [None]),
+                            *(('--byte', spec) for spec in byte_values or [None])]:
             check += (f'case " $* " in *" {flag} "*) exit 2;; esac\n' if value is None else
                       f'case " $* " in *" {flag} {value} "*) ;; *) exit 2;; esac\n')
         script.write_text('#!/bin/sh\n' + check + 'cat <<\'LINES\'\n' + ''.join(json.dumps(r) + '\n' for r in rows)
@@ -1220,6 +1395,86 @@ class Harness(unittest.TestCase):
                                      dict(row(8, 'call', 'jsr (a3)'), candidates=['0xc'], complete=True), calls[3], end])
         self.assertEqual(self.invoke(new, '--base', strict, *args).returncode, 1)
         self.assertEqual(json.loads(self.report.read_text())['regressions'], {'lost_resolved': ['0x8']})
+
+    def test_byte_contract_alone_implies_no_other_profile(self):
+        rows = [row(0, entry=True), row(2, 'return', 'rts')]
+        tool = self.tool('new', rows, byte_values=['0xffffffff:255'])
+        done = self.invoke(tool, '--byte', '0xffffffff:255', '--base', self.tool('old', rows))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result = json.loads(self.report.read_text())
+        self.assertEqual(result['bytes']['profile'], [dict(address='0xffffffff', value=255)])
+        self.assertEqual(result['totals']['resolved_indirect_calls_under_bytes'], 0)
+        for key in ('stack', 'a5', 'words'):
+            self.assertNotIn(key, result)
+        self.assertNotIn('bytes', result['base'])
+        for args, error in [(('--byte',), 'argument --byte'), (('--byte', '4:256'), 'VALUE in 0..255'),
+                            (('--byte', '4:0', '--word', '4:0:1'), '--byte must not overlap'),
+                            (('--word', '4:0:1', '--byte', '5:0'), '--byte must not overlap')]:
+            with self.subTest(args=args):
+                done = self.invoke(tool, *args)
+                self.assertEqual(done.returncode, 2)
+                self.assertIn(error, done.stderr)
+
+    def test_ram_and_byte_replay_compose_without_leaking_into_strict_or_listing_evidence(self):
+        data = '3010 610e 4e90 4e91 4e92 4a15 4e93 4e94 4e75 4e75'
+        self.rom.write_bytes(bytes.fromhex(data))
+        head = [row(0, text='move.w (a0),d0', entry=True), row(2, 'call', 'bsr.b $12', target=18)]
+        calls = [dict(row(pc, 'call', f'jsr (a{n})'), candidates=['0x12']) for n, pc in enumerate((4, 6, 8, 12, 14))]
+        calls[0].update(complete=True)
+
+        def rows(c):
+            return [*head, *c[:3], row(10, text='tst.b (a5)'), *c[3:], row(16, 'return', 'rts'),
+                    row(18, 'return', 'rts', entry=True)]
+
+        old = self.tool('old', rows(calls))
+        strict = self.tool('strict', rows([*calls[:2], dict(calls[2], complete=True),
+                                          dict(calls[3], complete=True), calls[4]]))
+        more = self.tool('more', rows([*calls[:3], dict(calls[3], candidates=['0x0', '0x12']), calls[4]]))
+        crossings = [dict(call=hex(pc), callee='0x12', depth=4, outputs=[]) for pc in (2, 4, 6, 8)]
+        replay = dict(entry='0x0', depth=4, steps=8, crossings=crossings[:2])
+        ram = dict(replay, steps=10, crossings=crossings[:3], base='0x80', writes=[dict(address='0x90', size=1)],
+                   reads=[], visits=1)
+        sampled = dict(ram, steps=15, crossings=crossings, reads=[dict(pc='0xa', address='0x80', value=255)])
+        guard = dict(writes=[dict(call='0x2', base='0x80', assumed=True, offset=16, size=1)], fixed=[],
+                     reads=[dict(pc='0x0', address='0x40', maximum=2, stride=2)])
+        calls[1].update(stack_replay=replay, stack_resolved=True)
+        calls[2].update(ram_replay=ram, ram_resolved=True)
+        calls[3].update(ram_replay=sampled, byte_resolved=True)
+        calls[4].update(word_guard=guard, word_resolved=True)
+        specs = ['0xff000080:0xff', '0x81:0']
+        tool = self.tool('new', rows(calls), stack='256:512', a5='128', words=['64:2:2'], byte_values=specs)
+        args = ['--stack', '256:512', '--a5', '128', '--byte', specs[0], '--word', '64:2:2',
+                '--byte', specs[1], '--metrics']
+        done = self.invoke(tool, '--base', old, *args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for metric in ['resolved_indirect_calls=1', 'resolved_indirect_calls_under_stack=2',
+                       'resolved_indirect_calls_under_profile=3', 'resolved_indirect_calls_under_words=4',
+                       'resolved_indirect_calls_under_bytes=5', 'ram_resolved_calls=1', 'byte_resolved_calls=1']:
+            self.assertIn(f'METRIC {metric}\n', done.stdout)
+        result = json.loads(self.report.read_text())
+        self.assertEqual(result['bytes']['contract_only'], ['0xc'])
+        self.assertEqual(result['a5']['ram_only'], ['0x8'])
+        self.assertNotIn('resolved_indirect_calls_under_bytes', result['base']['totals'])
+        for key in ('resolved', 'unresolved', 'resolved_indirect_calls', 'candidate_edges', 'functions', 'instructions'):
+            self.assertEqual(result['totals'][key], result['base']['totals'][key])
+        for site, proof, flag in zip(result['indirect'][2:4], [ram, sampled], ['ram_resolved', 'byte_resolved']):
+            self.assertEqual(site['ram_replay'], proof)
+            self.assertTrue(site[flag])
+            self.assertFalse(site['resolved'] or site['complete'])
+        rom = image(data)
+        sites = fw.parse(map(json.dumps, rows(calls)), rom, (256, 512), 128,
+                         fw.word_bounds(['64:2:2'], rom), fw.byte_values(specs, rom))
+        ref = dict(listing={8: [2, 'jsr', 'call', [18]], 12: [2, 'jsr', 'call', [18]]}, extra={}, functions=[],
+                   failed=[], switches={8: [0]}, version='fixture', language=ghidra_rom.LANGUAGE)
+        totals = fw.compare_ghidra(sites, ref)['totals']
+        self.assertEqual(totals['ram_replay_listing_indirect_edges'], 1)
+        self.assertEqual(totals['byte_replay_listing_indirect_edges'], 1)
+        for key in ('indirect_exact', 'proven_listing_indirect_edges', 'stack_replay_listing_indirect_edges'):
+            self.assertEqual(totals[key], 0)
+        for base, losses in [(strict, {'lost_resolved': ['0x8', '0xc']}), (more, {'lost_candidates': ['0xc']})]:
+            done = self.invoke(tool, '--base', base, *args)
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertEqual(json.loads(self.report.read_text())['regressions'], losses)
 
     def test_a5_accepts_only_unsigned_guest_addresses_and_does_not_imply_stack(self):
         rows = [row(0, entry=True), row(2, 'return', 'rts')]
